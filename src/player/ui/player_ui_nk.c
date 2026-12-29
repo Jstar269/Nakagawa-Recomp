@@ -1988,6 +1988,9 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
     }
     model->local_play_sentence = player->settings_local_play_sentence;
     model->local_play_card = app->local_play_card;
+    model->hosting_room = player_app_can_show_room(app);
+    model->discovery = &app->discovery;
+    model->discovery_status = app->discovery_status;
     model->local_play_card_ready = false;
     player->settings_local_play_card_line[0] = '\0';
     if (app->local_play_card) {
@@ -8446,6 +8449,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                    (unsigned)action.primary == PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN) {
             /* Local play's JOIN ANOTHER DEVICE (#4085): Online play's server editor, for the
                hosting device's address; its Done reopens the card naming it. */
+            player_app_discovery_stop(app);
             player->nickname_return_focus = PLAYER_UI_ID_LOCAL_PLAY_JOIN;
             player_ui_nickname_open(player, false, true);
             player->nickname_is_local_play = true;

@@ -11203,7 +11203,7 @@ class AndroidPermissionTests(unittest.TestCase):
             "android.permission.MANAGE_EXTERNAL_STORAGE", "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.READ_MEDIA_IMAGES",
             # Location, and the Wi-Fi permission that stands in for it: Local play opens sockets
-            # by address and uses no Wi-Fi API, scan, broadcast or multicast.
+            # by address and uses no Wi-Fi API, scan or multicast.
             "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION",
             "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.NEARBY_WIFI_DEVICES",
             "android.permission.ACCESS_WIFI_STATE", "android.permission.CHANGE_WIFI_MULTICAST_STATE",
@@ -11273,11 +11273,12 @@ class AndroidPermissionTests(unittest.TestCase):
         for other in ("NakagawaHost.java", "TitleActivity.java", "TitleLibrary.java",
                       "ToolchainArchive.java", "BuildService.java"):
             self.assertNotIn("requestPermissions(", self._java(other), other)
-        # The native side: the two TURN ONs are the only places that ask for the network, and the
+        # Only TURN ON and the discovery buttons ask for the network. The
         # build's state goes to the host from the frame loop only when it changed.
         state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
-        self.assertEqual(state.count("app->local_network_ask = true;"), 2)
+        self.assertEqual(state.count("app->local_network_ask = true;"), 3)
         for turn_on, asks in (
+                ("void player_app_discovery_request(PlayerApp *app) {", "    app->local_network_ask = true;"),
                 ("bool player_app_local_play_turn_on(PlayerApp *app) {", "    app->local_network_ask = true;"),
                 # Online play asks only for a server on the home network.
                 ("bool player_app_online_play_turn_on(PlayerApp *app) {",

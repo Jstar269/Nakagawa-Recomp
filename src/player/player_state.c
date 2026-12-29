@@ -7552,6 +7552,69 @@ const char *player_app_online_play_blocked_text(const PlayerApp *app) {
     return NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED);
 }
 
+bool player_app_can_show_room(const PlayerApp *app) {
+    return app->running_local_play && player_app_local_play_hosting(app) &&
+           player_app_local_play_consented(&app->settings) &&
+           !strcmp(app->settings.local_play_address, app->launch_session.config.local_play_host);
+}
+
+void player_app_discovery_stop(PlayerApp *app) {
+    nk_lan_discovery_close(&app->discovery);
+    app->discovery.count = 0;
+    app->discovery_requested = false;
+    app->discovery_status = NULL;
+}
+
+void player_app_discovery_request(PlayerApp *app) {
+    player_app_discovery_stop(app);
+    if (nk_offline() || !app->local_play_card || app->active_view != VIEW_ONLINE_PLAY_CARD) return;
+    app->discovery.hosting = player_app_can_show_room(app);
+    app->discovery_requested = true;
+    app->local_network_ask = true;
+}
+
+void player_app_discovery_tick(PlayerApp *app, uint64_t now, bool allowed) {
+    NkLanDiscovery *d = &app->discovery;
+    if (!app->discovery_requested) return;
+    if (nk_offline() || !app->local_play_card || app->active_view != VIEW_ONLINE_PLAY_CARD ||
+        d->hosting != player_app_can_show_room(app)) {
+        player_app_discovery_stop(app);
+        return;
+    }
+    if (!allowed) {
+        nk_lan_discovery_close(d);
+        app->discovery_status = NK_UI_STR(SETTINGS_LOCAL_PLAY_NETWORK_REFUSED);
+        return;
+    }
+    /* Use only the chosen interface. A saved join address names a peer,
+       so start on the first home network in that case. */
+    if (!d->open || now >= d->next) {
+        NkLanHostAddress list[NK_LAN_HOST_MAX_ADDRESSES];
+        size_t count = nk_lan_host_local_addresses(list, NK_LAN_HOST_MAX_ADDRESSES);
+        const char *target = d->open ? d->net.text : d->hosting ? app->launch_session.config.local_play_host
+                                                               : app->local_play_card_address;
+        size_t i = 0;
+        if (strchr(target, '/')) while (i < count && strcmp(list[i].text, target)) i++;
+        if (i == count || (!d->open && !nk_lan_discovery_start(d, list[i], d->hosting, now))) goto failed;
+    }
+    const unsigned first = d->count;
+    if (!nk_lan_discovery_tick(d, now, app->launch_session.game_title,
+                               app->launch_session.config.nickname)) goto failed;
+    for (unsigned i = first; i < d->count; i++) {
+        char shown[sizeof d->rooms[i].label];
+        size_t n = player_visible_text(d->rooms[i].label, strlen(d->rooms[i].label), shown, sizeof shown);
+        memcpy(d->rooms[i].label, shown, n + 1u);
+    }
+    app->discovery_requested = d->open;
+    app->discovery_status = d->hosting ? NK_UI_STR(SETTINGS_ROOM_SHOWN)
+                           : d->open ? NK_UI_STR(SETTINGS_ROOM_SEARCHING)
+                           : d->count ? NULL : NK_UI_STR(SETTINGS_ROOM_NONE);
+    return;
+failed:
+    player_app_discovery_stop(app);
+    app->discovery_status = NK_UI_STR(SETTINGS_ROOM_FAILED);
+}
+
 static void player_local_play_open_card(PlayerApp *app, const char *address) {
     const bool asked = app->local_play_ask_again;
     app->local_play_ask_again = false;   /* asked now: not again in a later session */
@@ -9302,6 +9365,7 @@ static bool player_view_is_online_card(PlayerView view) {
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    if (app->active_view == VIEW_ONLINE_PLAY_CARD) player_app_discovery_stop(app);
     /* Play online's game waits only between the card and its picker, so a card opened later
        from Settings starts nothing. */
     if (!player_view_is_online_card(view) || !player_view_is_online_card(app->active_view))

@@ -964,6 +964,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM, /* the question's SIGN OUT */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY,        /* its STAY SIGNED IN (and Back) */
     PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
+    PLAYER_UI_SETTINGS_ROOM_DETAILS,
+    PLAYER_UI_SETTINGS_DISCOVER,
+    PLAYER_UI_SETTINGS_PICK_ROOM,
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
     PLAYER_UI_SETTINGS_REFRESH_NEWS,             /* the About card's Refresh button */
@@ -1307,6 +1310,9 @@ typedef struct {
     bool local_play;
     const char *local_play_sentence;      /* the switch's sentence: off, hosting or joining */
     bool local_play_card;
+    bool hosting_room;
+    const struct NkLanDiscovery *discovery;
+    const char *discovery_status;
     const char *local_play_card_line;     /* what TURN ON turns on: the role and the address */
     bool local_play_card_ready;           /* the card names an address: TURN ON is enabled */
     /* Third-party notices: "name version · licence" per downloaded tool */
@@ -2102,6 +2108,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
     PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
     PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */
+    PLAYER_UI_ID_ROOM_DETAILS = 0x4714u,
+    PLAYER_UI_ID_DISCOVER = 0x4715u,
+    PLAYER_UI_ID_ROOM_FIRST = 0x4720u,
     PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u    /* + the picker's row */
 };
 

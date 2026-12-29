@@ -490,7 +490,7 @@ off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in
 that says on without it is read as off. A consent card older than version 2 reads as off; version
 2 or 3 keeps its existing yes, with the newer permissions withheld until **TURN ON** on card 4.
 `online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
-[Local play](#local-play) both off, zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and
+[Local play](#local-play) both off, games open no host sockets. Lone-console `sceNetAdhocctl` follows PSP measurements and
 strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
 imports run, but only to the home-network room Local play's card names.
 
@@ -849,11 +849,19 @@ client already speaks, so the same client serves Local play and Online play.
   way to turn it on. The card names the exact role and address (`local_play_address`: `a.b.c.d/nn` to host on this
   device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
   address. **Host here** offers this device's private
-  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
-  discovery. Turning Local play on turns Online play off, and the other way round:
+  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. Turning Local play on turns Online play off, and the other way round:
   both cards say so, Online play's while Local play is on. When this device no longer has
   the address it hosts at (another network, or a new address from the router), the switch's row and each game's page
   say so before a game starts; turning Local play off and on again offers the new one.
+- **Finding rooms.** On the Local play card, **Find rooms** sends `NKQ1` once a second for ten seconds
+  to the IPv4 broadcast address of the network shown by **Host here** (the first home network if joining).
+  While hosting, open **Room details** under Local play and choose **Show room** to answer. Leave the card
+  to stop. Neither button grants permission for a later visit. Android 17 asks for Nearby devices here too.
+  Anyone on that network can read or fake these messages. Check the address before choosing **TURN ON**.
+  Picking a result uses the same checks as typing. If the network blocks broadcast, type the address.
+  The launcher uses UDP from port 27315 to 27314 and replies in reverse, with no gateway and a TTL of one.
+  A reply is 76 bytes. It carries `NKR1`, the sender's address, port 27312, the launch nickname and game
+  title (up to 32 UTF-8 bytes each). The card reads at most 16 packets a second and lists up to eight hosts.
 - **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
   implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end
@@ -994,7 +1002,11 @@ results. They do not measure a game, hardware, a TCP relay or the LAN host's sep
   `tests/native/test_player_screens.c`. Ad hoc play is tested on the in-process medium
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
   of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
-  client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
+  client and hostile peers (`lan-host-selftest`), including discovery on two loopback sockets.
+  In `hle_thread_selftest.exe --local-play-two-process`, one runtime creates the group and serves it on
+  loopback. The other scans and joins the result. They check matching, PDP in both directions, a PTP stream
+  and teardown through guest calls. This covers the proposed PSPSDK sequence without compiling a PSPSDK
+  program. Peer behaviour is PPSSPP-derived. The test measures neither a PSP nor a real game on two devices.
 - **The real services are checked by hand.** Before a release the maintainer runs
   `python tools/check_online_services.py`. It prints `PASS` or `FAIL` with the reason for each feature, asks the hosts
   the features use, and also checks what [the page](#check-online-features) can't: that the player's reader accepts

@@ -107491,6 +107491,10 @@ static int adh2p_pdp_exchanged(int role) {
     return s_adh2p_pdp_got && (s_adh2p_pdp_sent >= 20u || room_closed);
 }
 
+/* #4085: PSPSDK pspnet_adhocctl.h and pspnet_adhoc.h calls through the runtime.
+ * Peer results follow the project's d7 relay test above, not a PSP measurement. */
+static int adh2p_request_ended(int events);
+
 static void adh2p_main_fn(CpuState *cpu) {
     const int role = s_adh2p_role;
     const bool local_host = s_adh2p_local_ready && role == ADH2P_ROLE_HOST;
@@ -107513,8 +107517,18 @@ static void adh2p_main_fn(CpuState *cpu) {
         return;
     }
     expect(net_up && init_rc == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u, msg);
-    snprintf(msg, sizeof(msg), "%s: %s(NKTWOPRC) returns 0", tag, local_host ? "Create" : "Connect");
-    expect(adh(local_host ? ADH_NID_CREATE : ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    if (s_adh2p_local_ready && !local_host) {
+        expect(adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u && adh2p_wait(cpu, adh2p_request_ended, 1) &&
+                   ADH_AT(0).event == 3 && ADH_AT(0).error == 0u, "local play: Scan completes");
+        MEM_W32(ADH_P2_LEN, 256u);
+        expect(adh(0x81aee1beu /* GetScanInfo */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
+                   MEM_R32(ADH_P2_LEN) == 28u, "local play: one group");
+        s_adh_events = 0u;
+        expect(adh(0x5e7f79c9u /* Join */, ADH_P2_BUF, 0u, 0u) == 0u, "local play: Join the scan result");
+    } else {
+        snprintf(msg, sizeof(msg), "%s: %s(NKTWOPRC) returns 0", tag, local_host ? "Create" : "Connect");
+        expect(adh(local_host ? ADH_NID_CREATE : ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    }
     const int connected = adh2p_wait(cpu, adh2p_connected, 0);
     snprintf(msg, sizeof(msg), "%s: the handler gets CONNECT (1) with error 0 and the state is CONNECTED "
              "(state=%u events=%u event=%d error=0x%08x)", tag, adh_state(), s_adh_events,
@@ -107622,6 +107636,13 @@ static void adh2p_main_fn(CpuState *cpu) {
     s_adh2p_pdp_id = (int)(int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, ADH2P_PDP_PORT, 0x1000u);
     snprintf(msg, sizeof(msg), "%s: PdpCreate on port 0x%04x returns a socket id", tag, ADH2P_PDP_PORT);
     expect(s_adh2p_pdp_id > 0, msg);
+    /* Have the listener ready before the PDP exchange lets the other side connect. */
+    int32_t listener = 0;
+    if (local_host) {
+        listener = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29], ADH_P2_SELF_MAC,
+                                          0x4301u, 0x1000u, 100000u, 3u, 4u, 0u, 0u);
+        expect(listener > 0, "local play: PtpListen");
+    }
     s_adh2p_pdp_got = 0;
     s_adh2p_pdp_sent = 0u;
     s_adh2p_sp = cpu->r[29];
@@ -107630,7 +107651,27 @@ static void adh2p_main_fn(CpuState *cpu) {
              "(got=%d sent after=%u)", tag, s_adh2p_pdp_got, s_adh2p_pdp_sent);
     expect(exchanged, msg);
 
-    /* Leave in an order a game uses; the host waits a little so the joiner's last datagrams land. */
+    if (s_adh2p_local_ready) {
+        const uint32_t wait = 5000000u;
+        const int32_t stream = local_host
+            ? (int32_t)adh_call5(0x9df81198u /* PtpAccept */, listener, ADH_P2_BUF + 64u, ADH_P2_PORT, wait, 0u)
+            : (int32_t)adh_call_full(0x877f6d66u /* PtpOpen */, cpu->r[29], ADH_P2_SELF_MAC, 0u,
+                                     ADH_P2_PEER_MAC, 0x4301u, 0x1000u, 100000u, 3u, 0u);
+        expect(stream > 0, "local play: PtpAccept or PtpOpen");
+        MEM_W32(ADH_P2_LEN, 1u);
+        if (local_host) {
+            MEM_W8(ADH_P2_BUF, 0u);
+            expect(adh_call5(0x8bea2b3eu /* PtpRecv */, stream, ADH_P2_BUF, ADH_P2_LEN, wait, 0u) == 0u &&
+                       MEM_R32(ADH_P2_LEN) == 1u && MEM_R8(ADH_P2_BUF) == 'Q', "local play: PtpRecv Q");
+            expect(adh(0x157e6225u, listener, 0u, 0u) == 0u, "local play: close listener");
+        } else {
+            expect(adh(0xfc6fc07bu, stream, wait, 0u) == 0u, "local play: PtpConnect");
+            MEM_W8(ADH_P2_BUF, 'Q');
+            expect(adh_call5(0x4da4c788u /* PtpSend */, stream, ADH_P2_BUF, ADH_P2_LEN, wait, 0u) == 0u &&
+                       MEM_R32(ADH_P2_LEN) == 1u, "local play: PtpSend Q");
+        }
+        expect(adh(0x157e6225u, stream, 0u, 0u) == 0u, "local play: close stream");
+    }
     snprintf(msg, sizeof(msg), "%s: PdpDelete, Matching Stop/Delete/Term, AdhocTerm, Disconnect, "
              "AdhocctlTerm and sceNetTerm return 0", tag);
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)s_adh2p_pdp_id, 0u, 0u) == 0u &&

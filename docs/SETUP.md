@@ -2532,7 +2532,8 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only after **TURN ON** on the [newest Online play card](ONLINE_FEATURES.md#update-check), while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
-| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
+| Find or show rooms (Experimental) | One home network. **Find rooms** broadcasts a four-byte question to the subnet on UDP 27314. **Show room** replies to the sender on UDP 27315 with the host address, lobby port, game and nickname. Devices can see the sender's address. | Only after you press that button on the Local play card. Search lasts ten seconds. Only a running host can reply. | Leave the card or choose **Go offline**. Neither choice is saved. |
+| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed or picked, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Check online features (Experimental) | No host of its own: for each feature that is on, the host that feature already uses in this table | Only when you select **CHECK NOW** on **Check online features** (Settings > Online and developer); a feature that is off is not contacted | That button, per check, and each feature's own switch |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
@@ -2618,7 +2619,7 @@ everyone plays the original game ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#onli
 own device, so it cannot stop a person who changes the program. Custom server entries stay local in `settings.json`. Starting a game with Online play on also asks
 GitHub whether a newer version is out, when its newest card allows the check, the same request as **Check for updates**
 ([when, and what you see](ONLINE_FEATURES.md#update-check)). When Online play and Local play are
-both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
+both off, games open no host sockets and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
 `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`,
@@ -2667,12 +2668,16 @@ Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp
 same ad hoc multiplayer between devices on one home network, with no server on the internet. One
 device hosts the room: its game serves the lobby and data relay (`src/core/nk_adhoc_lan_host.c`) on
 the one address its card names, and its own game joins it there; the others choose **Join another
-device** on their card and type that address. The card is the only way to turn it on: it names the
+device** and type that address or use **Find rooms** and pick an address. Either way, check it
+before you choose **TURN ON**. To let others find you, start hosting in the game, then open
+**Settings > Online and developer > Room details** and choose **Show room**. Keep that card open.
+[Finding rooms](ONLINE_FEATURES.md#local-play) sends unencrypted messages on your home network.
+The card is the only way to turn Local play on. It names the
 exact address and role (host, with the subnet it accepts, or join), what the other players'
 devices receive (the same items Online play sends a server), and that the traffic is unencrypted
 plain TCP on ports `27312` and `27313`, so devices on the network can read it and any program that
 speaks this protocol can join the room. **Host here** names this device's next private or link-local
-IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
+IPv4 address. The game listens on that address only, never on
 every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
 private or link-local devices inside that address's subnet, at most 16 players, with bounded
 buffers, rates and timeouts, and it never opens an outbound connection. A player who

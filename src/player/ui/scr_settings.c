@@ -8,6 +8,7 @@
    saved as it is made. */
 
 #include "player_ui_nk.h"
+#include "nk_adhoc_lan_host.h"
 #include "player_state.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
@@ -3479,7 +3480,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                         nk_ui_text_break(ui, safe_text(model->local_play_card_line, ""), &line_style,
                                          inner - 32.0f),
                         NK_UI_TYPE_BODY_S, model->local_play_card_ready ? theme->paper : theme->warning);
-        {
+        if (!model->hosting_room) {
             NkUiLayout pick = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
             if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x790u, &pick, NULL)) {
                 if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE, NK_UI_STR(SETTINGS_HOST_HERE),
@@ -3493,12 +3494,31 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                 nk_ui_end_container(ui);
             }
         }
+        const NkLanDiscovery *d = model->discovery;
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ROOM_CONSENT),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        if (nk_ui_button(ui, PLAYER_UI_ID_DISCOVER, model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW)
+                                                                      : NK_UI_STR(SETTINGS_ROOM_FIND),
+                         d && d->open ? NK_UI_BUTTON_DISABLED : 0u))
+            *result = settings_op(PLAYER_UI_SETTINGS_DISCOVER);
+        if (model->discovery_status)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x792u, model->discovery_status, NK_UI_TYPE_BODY_S, theme->info);
+        for (unsigned i = 0; d && i < d->count; i++) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x793u + i,
+                            nk_ui_text_break(ui, d->rooms[i].label, &line_style, inner - 32.0f),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+            if (nk_ui_button(ui, PLAYER_UI_ID_ROOM_FIRST + i, d->rooms[i].address, 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_PICK_ROOM);
+                result->choice_index = (int)i;
+            }
+        }
         nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, data_line, NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0x787u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_NETWORK),
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0x788u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_PAUSE),
                         NK_UI_TYPE_BODY_S, theme->paper);
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
+        if (!model->hosting_room)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
                         model->local_play_card_already_on ? NK_UI_STR(SETTINGS_LOCAL_CONSENT_ALREADY_ON)
                                                           : NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
                         NK_UI_TYPE_BODY_S, theme->paper);
@@ -3512,12 +3532,14 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
+            if (!model->hosting_room &&
+                nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
                              NK_UI_BUTTON_PRIMARY |
                                  (model->local_play_card_ready ? 0u : NK_UI_BUTTON_DISABLED))) {
                 *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
+                             model->hosting_room ? NK_UI_STR(SETTINGS_BACK) : NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW);
             }
             nk_ui_end_container(ui);
@@ -3531,7 +3553,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
    past rows the box has clipped away, and a move down must reach each row in turn. `after` is
    the control under the last row (Developer log while it shows, else BACK). */
 typedef struct {
-    NkUiId order[16];   /* at most 14 rows are on the page together */
+    NkUiId order[16];   /* at most 15 rows are on the page together */
     size_t count;
     NkUiId after;
 } SettingsOnlineNav;
@@ -3800,6 +3822,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CROSS_PLAY;
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+                if (model->hosting_room) nav.order[nav.count++] = PLAYER_UI_ID_ROOM_DETAILS;
                 if (cover_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
                 if (steam_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_STEAM_ART;
                 if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
@@ -3880,6 +3903,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                   NK_UI_STR(SETTINGS_LOCAL_PLAY), local_play_sentence,
                                   model->local_play, false, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
+            }
+            if (model->hosting_room) {
+                column.down = settings_online_down(&nav, PLAYER_UI_ID_ROOM_DETAILS);
+                if (scr_wizard_value(ui, PLAYER_UI_ID_ROOM_DETAILS, SET_ID_TEXT + 0x79Cu,
+                                     NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_STR(SETTINGS_ROOM_DETAILS),
+                                     "", false, inner - 32.0f, &column))
+                    *result = settings_op(PLAYER_UI_SETTINGS_ROOM_DETAILS);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
             if (cover_art_row &&

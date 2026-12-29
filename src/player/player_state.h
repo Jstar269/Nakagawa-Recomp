@@ -17,6 +17,7 @@
 #include "nk_psp_psar_fonts.h"
 #include "nk_nickname.h"
 #include "nk_adhoc_relay.h"
+#include "nk_adhoc_lan_host.h"
 #include "nk_shared_helpers.h"
 #include "input_settings.h"
 #include "package_builder.h"
@@ -1972,6 +1973,9 @@ struct PlayerApp {
        VIEW_ONLINE_PLAY_CARD and its page with Online play's), and the address it names: ""
        while this device has no home-network address to host on and none was typed. */
     bool local_play_card;
+    NkLanDiscovery discovery;
+    bool discovery_requested;
+    const char *discovery_status;
     char local_play_card_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
@@ -3892,6 +3896,10 @@ bool player_app_boot_event_is_window_ready(const char *line);
 /* True while the running game hosts an open Local play room: its launch asked to host and the
    runtime has reported the room open and not closed (#4747). */
 bool player_app_local_play_hosting(const PlayerApp *app);
+bool player_app_can_show_room(const PlayerApp *app);
+void player_app_discovery_request(PlayerApp *app);
+void player_app_discovery_tick(PlayerApp *app, uint64_t now, bool allowed);
+void player_app_discovery_stop(PlayerApp *app);
 bool player_app_child_window_ready(PlayerApp *app);
 /* Fit a requested client rectangle into a display. `usable` is the display's
  * usable bounds and `frame` the window decoration, so the client area is

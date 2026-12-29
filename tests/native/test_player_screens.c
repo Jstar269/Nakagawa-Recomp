@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "player_ui_nk.h"
+#include "nk_adhoc_lan_host.h"
 #include "player_state.h"
 #include "nk_ui_text.h"
 #include "nk_ui_theme.h"
@@ -622,6 +623,7 @@ static const char *g_local_play_card_line = NULL;
 /* The Local play row's sentence, with Local play on; NULL leaves it off. */
 static const char *g_local_play_sentence = NULL;
 static bool g_local_play_on;
+static NkLanDiscovery g_discovery;
 static bool g_cross_play = true;
 static bool g_online_play_already_on = false;
 static bool g_cross_play_waits = false;
@@ -1110,6 +1112,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : strcmp(g_online_play_host, "relay.arenaanywhere.site") == 0 ? g_online_play_host : NULL;
     if (g_online_play_note != NULL) settings.online_play_console_note = g_online_play_note;
     settings.local_play = g_local_play_on;
+    settings.discovery = &g_discovery;
+    settings.hosting_room = g_discovery.hosting;
     if (g_local_play_sentence != NULL) {
         settings.local_play = true;
         settings.local_play_sentence = g_local_play_sentence;
@@ -7500,6 +7504,24 @@ static void test_settings_pages(void) {
                                                       FLOW_SETTINGS_ONLINE_PLAY_CARD),
                                  PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
               "the Local play card's HOST HERE, JOIN ANOTHER DEVICE and TURN ON ask for theirs");
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  dump_says(dump, "Find rooms") && dump_says(dump, "home network"),
+              "Local play offers a search and names who sees it (#4085)");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_DISCOVER, FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                             PLAYER_UI_SETTINGS_DISCOVER), "Find rooms needs a press");
+        g_discovery.count = 1;
+        strcpy(g_discovery.rooms[0].label, "Sam / Tennis");
+        strcpy(g_discovery.rooms[0].address, "192.168.1.21");
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  dump_says(dump, "Sam / Tennis") &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_ROOM_FIRST, FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                                 PLAYER_UI_SETTINGS_PICK_ROOM), "pick a room by player and game");
+        g_discovery.count = 0;
+        g_discovery.hosting = true;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"SHOW ROOM\"") && !strstr(dump, "\"FIND ROOMS\""),
+              "only the host can offer its room");
+        g_discovery.hosting = false;
         g_local_play_card_line = "";
         CHECK(!settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
                                                    FLOW_SETTINGS_ONLINE_PLAY_CARD),
