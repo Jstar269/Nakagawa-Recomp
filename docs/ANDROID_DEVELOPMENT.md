@@ -1303,7 +1303,7 @@ registered stack, then returns to the guest. A nested call stays there. The laun
 | Surface, play state and keep-awake | The presenter switches for the Java surface lookup, `ANativeWindow_fromSurface`, the activity call and `SDL_EnableScreenSaver` or `SDL_DisableScreenSaver`. Frame rate and performance hints use native APIs. |
 | System dialog | After refusing unattended runs, `gui_dialog_box_show` switches for `SDL_GetWindows` and `SDL_ShowMessageBox`. One held event pump covers the box. |
 | Sound | The driver calls `SDL_InitSubSystem` and `SDL_OpenAudioDevice` before the guest. A lazy open without the scheduler has no guest stack. The title shim switches for exit handlers, including `SDL_CloseAudioDevice` and `SDL_QuitSubSystem`. SDL 3.4.22 pauses and resumes a logical device with a native flag. Stream, queue, name and format calls use native state. |
-| Folders, discs and fonts | The title imports paths and opens a picked disc before the guest. `SDL_GetBasePath` returns `./`. No preference folder lookup. Font reads, including deferred reads, switch because `SDL_LoadFile` can ask Java for storage or APK assets. |
+| Folders, discs and fonts | The title imports paths and opens a picked disc before the guest. `SDL_GetBasePath` returns `./`. No preference folder lookup. Font lookups and reads, deferred ones included, switch because `SDL_GetPathInfo` and `SDL_LoadFile` can ask Java for storage or APK assets. |
 | Drawing, window size, key and pad state, clocks and locks | Software rendering, cached SDL state and native operations. Worker threads run on their own stacks. |
 | Reduce motion | The launcher sends on or off. Both overlays switch for a system lookup if a direct launch asks for Automatic. High contrast returns false on Android. |
 

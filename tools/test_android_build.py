@@ -1349,7 +1349,7 @@ class AndroidAppContractTests(unittest.TestCase):
         "SDL_SetTextInputArea", "SDL_ScreenKeyboardShown", "SDL_HasClipboardText",
         "SDL_OpenAudioDevice", "SDL_CloseAudioDevice", "SDL_OpenAudioDeviceStream",
         "SDL_GetAndroidInternalStoragePath", "SDL_GetAndroidExternalStoragePath",
-        "SDL_GetAndroidCachePath", "SDL_GetUserFolder", "SDL_LoadFile", "SDL_IOFromFile",
+        "SDL_GetAndroidCachePath", "SDL_GetUserFolder", "SDL_LoadFile", "SDL_IOFromFile", "SDL_GetPathInfo",
         "SDL_GetClipboardData", "SDL_SetClipboardData", "SDL_HasClipboardData", "SDL_ClearClipboardData",
         "SDL_OpenJoystick", "SDL_CloseJoystick", "SDL_RumbleJoystick", "SDL_UpdateJoysticks",
         "SDL_UpdateGamepads", "SDL_OpenHaptic", "SDL_CloseHaptic", "SDL_PlayHapticRumble",
@@ -1362,7 +1362,8 @@ class AndroidAppContractTests(unittest.TestCase):
         stack it registered for the thread, for a stack overflow. SDL leaves that
         StackOverflowError pending, and the thread's next JNI call aborts the process under
         CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
-        Check the runtime and its shared UI, including calls split across lines."""
+        Check the runtime and its shared UI, including calls split across lines, and that a function
+        written for the thread stack is called by name only from another one."""
         from test_platform_seam import tree_sources
 
         presenter = "src/rt/gpu_sdl3vk/sdl3vk.c"
@@ -1386,15 +1387,25 @@ class AndroidAppContractTests(unittest.TestCase):
                 continue
             source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
             source = re.sub(r"//[^\n]*", "", source)
+            # A build without coroutines calls the same function in the #else branch.
+            source = re.sub(r"(sr_coro_call_on_thread_stack\([^;]*;\n)#else\n[^#]*#endif", r"\1#endif", source)
             on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
             owners = list(definition.finditer(source))
-            found = 0
+            found, direct = 0, set()
             for call in calls.finditer(source):
                 found += 1
                 owner = next((m[1] for m in reversed(owners) if m.start() < call.start()), None)
+                direct.add(owner)
                 with self.subTest(file=name, call=call[1], line=source.count("\n", 0, call.start()) + 1,
                                   function=owner):
                     self.assertIn(owner, on_thread_stack | helpers.get(name, set()))
+            # A definition or a prototype starts in the first column, a call does not.
+            for call in re.finditer(r"\b(\w+)\(", source):
+                if call[1] in direct & on_thread_stack and source[source.rfind("\n", 0, call.start()) + 1].isspace():
+                    owner = next((m[1] for m in reversed(owners) if m.start() < call.start()), None)
+                    with self.subTest(file=name, direct_call=call[1],
+                                      line=source.count("\n", 0, call.start()) + 1, function=owner):
+                        self.assertIn(owner, on_thread_stack)
             if found:
                 seen.add(name)
             if name == presenter:
