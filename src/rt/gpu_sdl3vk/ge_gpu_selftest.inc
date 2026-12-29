@@ -15136,7 +15136,8 @@ static int coherence_run_pipeline_minmax(void) {
  *                          (not asserted: a driver keeps a disk cache of its own).
  *   pipeline-cache-reject  re-opens the cache over a truncated, a foreign, a corrupt and a
  *                          changed-key file, and with the switch off or refused. Each start must
- *                          run without the file's data, and the run must still draw. */
+ *                          run without the file's data, and the run must still draw. A file that
+ *                          another run writes meanwhile is not replaced by less. */
 
 static int pcache_set_env(const char *name, const char *value) {
 #ifdef _WIN32
@@ -15624,6 +15625,25 @@ static int coherence_run_pipeline_cache_reject(void) {
                 ok = 0;
             } else {
                 printf("gpu coherence selftest: PASS %-22s %-24s loaded again, %zu bytes\n", name, "good file", sz);
+            }
+        }
+        /* Another run writes the good file while this one, which started without a file, has a pipeline or two to save: it stays. */
+        if (ok) {
+            const char *why = NULL;
+            pcache_close(0);
+            ok = remove(path) == 0;
+            pcache_open(pdev);
+            pcache_drop_pipelines();
+            ok = ok && s_pcache && !s_pcache_loaded && blend_frames(0, 1u, 1u, &hash) && nk_pcache_write_file(path, good, n, &why);
+            pcache_close(1);
+            const size_t holds = pcache_file_holds(path);
+            pcache_open(pdev);
+            if (!ok || holds != sz) {
+                fprintf(stderr, "gpu coherence selftest [%s]: FAIL a file that another run wrote meanwhile: ran %d, it holds %zu bytes, want "
+                        "%zu\n", name, ok, holds, sz);
+                ok = 0;
+            } else {
+                printf("gpu coherence selftest: PASS %-22s %-24s kept over a shorter run's\n", name, "another run's file");
             }
         }
     }
