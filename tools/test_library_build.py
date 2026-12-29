@@ -29,6 +29,7 @@ import library_build  # noqa: E402
 from nk_core import decrypt_tool, disc_verify, git_isolation  # noqa: E402
 from test_iso_parity import (
     build_plain_mips_elf, build_psp_container, create_test_iso, create_test_iso_with_executables,
+    create_test_iso_with_modules,
 )  # noqa: E402
 
 # A stand-in for `nk_cli.py bringup`: what it does depends on the disc file's name.
@@ -1195,6 +1196,33 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertEqual(copy.read_bytes(), elves[0])
         self.assertEqual(len(said), 1, said)
         self.assertIn("decrypted from another disc image with this disc ID", said[0])
+
+    def test_inspect_says_whose_program_it_is_only_for_the_program(self) -> None:
+        """#6207: a module kept from another image says nothing about whose program follows."""
+        import nk_cli
+        disc = self.discs / "TEST70074.iso"
+        program = build_plain_mips_elf()
+        create_test_iso_with_modules(disc, program, sysdir_modules={"SCENE.PRX": program},
+                                     usrdir_modules={}, disc_id="TEST70074")
+        kept = self.data / "titles" / "TEST70074" / "decrypted"
+        kept.mkdir(parents=True)
+        for name, others in (("SCENE.PRX", False), ("EBOOT.elf", True)):
+            with self.subTest(copy=name):
+                copy = b"another image's " + name.encode("ascii")
+                (kept / name).write_bytes(copy)
+                (kept / f"{name}.source").write_text(
+                    f"sha256:{'0' * 64} sha256:{hashlib.sha256(copy).hexdigest()}\n", encoding="ascii")
+                with self.assertRaises(decrypt_tool.OtherDiscCopyError) as found:
+                    decrypt_tool.renew_decrypted_copies(disc, self.data, "TEST70074", check_only=True)
+                self.assertEqual(found.exception.name, name)
+                self.assertTrue(str(found.exception).startswith(f"{name} was decrypted from another"))
+                said: list[str] = []
+                nk_cli._disc_check(disc, self.data, "TEST70074", said.append)
+                self.assertEqual(said, [
+                    "A file kept there was decrypted from another disc image with this disc ID, so what "
+                    "follows describes that image's program. Building from this image decrypts its own."
+                ] if others else [])
+                self.assertEqual((kept / name).read_bytes(), copy)
 
     def test_another_thread_cannot_renew_the_builds_copy(self) -> None:
         import nk_cli

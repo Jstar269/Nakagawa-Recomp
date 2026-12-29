@@ -207,7 +207,14 @@ class StaleDecryptedCopyError(ValueError):
 
 
 class OtherDiscCopyError(StaleDecryptedCopyError):
-    """A look without changing anything (``check_only``) found a copy decrypted from another disc."""
+    """A look without changing anything (``check_only``) found a copy decrypted from another disc.
+
+    ``name`` is the copy's: ``EBOOT.elf`` is the title's program, any other one a module.
+    """
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
 
 
 def _member_sha256(stream: IO[bytes], file_size: int, extent: tuple[int, int]) -> str:
@@ -291,7 +298,7 @@ def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Pat
                     continue
                 if check_only:
                     raise OtherDiscCopyError(
-                        f"{name} was decrypted from another disc image with this disc ID. Run this "
+                        name, f"{name} was decrypted from another disc image with this disc ID. Run this "
                         "again without --no-decrypt to make it from this one.")
                 copy.unlink()
             except (OSError, ii.IsoInspectionError) as exc:
