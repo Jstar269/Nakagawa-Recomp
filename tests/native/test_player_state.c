@@ -58706,6 +58706,14 @@ static int run_player_state_test(int argc, char **argv) {
         assert(old != NULL && fputs("{", old) >= 0 && fclose(old) == 0);
         assert(input_settings_load(&first->input_settings, controls) != NK_OK);
         assert(first->input_settings.profile.touch_pad_off == tv);
+        /* So does its game, which could not read that file either. */
+        assert(player_app_apply_input_profile_to_session(first, &game) == NK_OK);
+        assert((strcmp(profile, controls) == 0) == !tv);
+        if (tv) {
+            assert(nk_input_profile_load(&handed, profile, diag, sizeof(diag)) == NK_OK);
+            assert(handed.touch_pad_off);
+            remove(profile);
+        }
         remove(settings);
         remove(controls);
         free(first);

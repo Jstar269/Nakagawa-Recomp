@@ -14069,11 +14069,13 @@ static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *g
         if (app->input_settings.profile_path[0]) {
             snprintf(out, out_size, "%s", app->input_settings.profile_path);
         }
-        /* Without that file the game starts on its own defaults, which have the touch pad on. A
-         * TV's start with it off (#5109), so its disc gets a file of its own that says so. */
+        /* Without that file, or with one that can't be read, the game starts on its own defaults,
+         * which have the touch pad on. A TV's start with it off (#5109), so its disc gets a file
+         * of its own that says so. */
         const bool says_pad_off = app->input_settings.file.global.touch_pad_off &&
                                   app->input_settings.profile_path[0] &&
-                                  !nk_platform_file_exists(app->input_settings.profile_path);
+                                  (app->input_settings.has_load_diagnostic ||
+                                   !nk_platform_file_exists(app->input_settings.profile_path));
         if (!says_pad_off && !input_settings_file_newer_than_mapping(&app->input_settings)) return NK_OK;
         /* Or that file is of a schema only the newest games read, and this mapping does not need
          * it: the disc gets a file of its own, which an older game reads too (#5727). */
