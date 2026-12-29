@@ -299,6 +299,8 @@ void player_ui_test_begin_removal(void);
 void player_ui_test_removal_ended(bool stopped);
 /* NK_UI_TEST_REMOVE_HOLD_MS holds the worker for a time or until RELEASE_REMOVAL. Stop cancels either. */
 void player_ui_test_hold_removal(SDL_AtomicInt *stop);
+/* NK_UI_TEST_SYNC_HANG_MS holds save sync's worker as a dead drive does: nothing stops the wait. */
+void player_ui_test_hang_sync(void);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
    the picker stays open, until the script has picked a file. After PICK_HOLD it is true at once:
@@ -501,6 +503,7 @@ static inline void player_ui_test_hold_build_disc_check(void) {}
 static inline void player_ui_test_begin_removal(void) {}
 static inline void player_ui_test_removal_ended(bool stopped) { (void)stopped; }
 static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
+static inline void player_ui_test_hang_sync(void) {}
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {
     (void)callback; (void)userdata;

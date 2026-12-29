@@ -789,6 +789,8 @@ own menu. If the game has given a room name, the card shows it. A link cannot jo
 A version 1 link carries the disc ID, the same build ID described below, one server or home address,
 room text and the sender's nickname. It carries no game files or console ID. A missing game, different
 build, running game or **Go offline** blocks the start. Opening a link never gets a game or turns on a service.
+[Save sync](SETUP.md#save-sync-experimental) runs after **Play once**, and the build and the network choice are checked
+once more after it, right before the game starts.
 Only one question can be open. Other links are dropped. If the link opened Nakagawa, normal startup
 resumes after either answer, including any update check you turned on.
 

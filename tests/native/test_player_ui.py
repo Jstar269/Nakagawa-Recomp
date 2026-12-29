@@ -10977,6 +10977,28 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("1", {frame["launch_pending"] for frame in before},
                          "no frame waited for the music")
 
+    def test_a_dead_sync_folder_holds_neither_a_start_nor_the_exit(self) -> None:
+        """#3833: a drive that no longer answers holds save sync's worker for two minutes, and nothing can
+        stop that wait. PLAY waits for its few seconds, then the game starts with the save on this device,
+        and closing Nakagawa leaves the worker behind. A folder that answers holds nothing up."""
+        for hang in ("120000", ""):
+            with self.subTest(hang=hang), tempfile.TemporaryDirectory() as folder:
+                started = time.monotonic()
+                run = self.run_player(
+                    "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_VIEW=error,30000"),
+                    post_build_ready=True, wait_background=True, settings={"sync_folder": folder},
+                    env_extra={**self.MUSIC_AUDIO, "NK_UI_TEST_SYNC_HANG_MS": hang},
+                )
+                stdout = str(run["stdout"])
+                self.assertLess(time.monotonic() - started, 100.0, stdout)
+                self.assertEqual("[PLAYER_UI_TEST] sync_hangs" in stdout, bool(hang), stdout)
+                workers = self.music_workers(stdout)
+                self.assertEqual(len(workers), 1, stdout)
+                lines = stdout.splitlines()
+                before = parse_frames("\n".join(lines[:lines.index(workers[0])]))
+                self.assertIn("1", {frame["launch_pending"] for frame in before},
+                              "the start waited for the folder")
+
     def test_launch_waits_for_the_ui_sounds_to_close(self) -> None:
         """Audit F-a027d10e, F-fa0d42d8: with the UI sounds on, the sounds' audio stream
         (opened by the chime that opened the title page) closes once the launch is pending,

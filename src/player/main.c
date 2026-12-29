@@ -4839,6 +4839,7 @@ static bool sync_cancelled(void *unused) {
 }
 
 static int SDLCALL sync_worker(void *unused) {
+    player_ui_test_hang_sync();
     if (s_sync.checking) {
         const char *why = nk_sync_check_folder(s_sync.picker.path);
         strcpy(s_sync.copy->sync_status, why ? why : "");

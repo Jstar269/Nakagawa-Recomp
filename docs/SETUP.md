@@ -377,7 +377,8 @@ you want both devices to see. Nakagawa only uses files. You can copy the folder 
 or use a separate program. Anyone with access to it can read or change your saves.
 
 Sync is off until you pick a folder. **Sync now** checks the library. Play checks that game before and after
-it runs. If the folder takes too long, Play uses this device's save. Look here for the result or choose
+it runs. Play waits up to four seconds for the folder, then uses this device's save. An invite link's **Play once**
+waits the same way, after you answer its question. Opening the link alone syncs nothing. Look here for the result or choose
 **Cancel** to stop between saves. **Turn off sync** leaves all copies in place. Android's picker gives access
 to documents without a lasting folder path, so the setting is hidden there.
 
@@ -2399,6 +2400,11 @@ they were is not noticed, and the game then reads the new bytes.
 plays the original game; recordings, replays and save states, because they have to work without a folder beside them; and
 acceptance runs. A game started with `SR_MODS` set earns no
 [achievements](ONLINE_FEATURES.md), as with cheats.
+
+**Mods and a game's own switches work together.** A mod changes files of the disc, a switch
+([Ace](ENHANCEMENT_CONTRACT.md) only) changes the running game. Both can be on, and neither turns the other off. In a
+room everyone plays the original game: an ordinary start leaves the mods out, and with a switch on the game starts but
+refuses to go online. **Play online** and an [invite link](ONLINE_FEATURES.md#invite-links-experimental) leave out both.
 
 ### Public synthetic verification routes
 

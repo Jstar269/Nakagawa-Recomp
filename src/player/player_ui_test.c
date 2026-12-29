@@ -4340,6 +4340,13 @@ void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
         SDL_Delay(1u);
 }
 
+void player_ui_test_hang_sync(void) {
+    const char *hang = getenv("NK_UI_TEST_SYNC_HANG_MS");
+    if (!hang || !hang[0]) return;
+    printf("[PLAYER_UI_TEST] sync_hangs\n");
+    SDL_Delay((Uint32)strtoul(hang, NULL, 10));
+}
+
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can
    capture one view at two different times since SDL started (#2124). */
 void player_ui_test_delay_screenshot(void) {
