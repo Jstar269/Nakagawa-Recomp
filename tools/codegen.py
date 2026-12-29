@@ -2770,7 +2770,7 @@ def _nanv(pc, op, vd, out, nout, a, na, b=None, nb=0, options=None):
             f'{a},{na},{b},{nb});')
 
 
-def _nan_matrix(pc, op, vd, out_exprs, in_exprs, in_exprs2=(), options=None):
+def _nan_matrix(pc, op, vd, out_exprs, in_exprs, in_exprs2=(), options=None, compute=""):
     """SR_NAN_TRAP check for a form whose operands are scattered v[] elements.
 
     The matrix forms (vmmul, vtfm) read and write raw physical registers instead
@@ -2778,21 +2778,21 @@ def _nan_matrix(pc, op, vd, out_exprs, in_exprs, in_exprs2=(), options=None):
     first. `in_exprs2`, when given, is a SECOND operand group (vtfm's vector
     lanes) with its own array and its own macro argument, so the report lists
     every consumed lane instead of the matrix alone. Only emitted under
-    --nan-trap.
+    --nan-trap. For overlaps run compute after gathering the inputs.
     """
     options = _options_for_call(options)
     if not options.nan_trap:
-        return ""
+        return compute
     outs = " ".join(f"_ntout[{i}]={expr};" for i, expr in enumerate(out_exprs))
     ins = " ".join(f"_ntin[{i}]={expr};" for i, expr in enumerate(in_exprs))
     if not in_exprs2:
-        return (f"{{ float _ntin[{len(in_exprs)}], _ntout[{len(out_exprs)}]; {ins} {outs} "
+        return (f"{{ float _ntin[{len(in_exprs)}], _ntout[{len(out_exprs)}]; {ins} {compute}{outs} "
                 + _nanm(pc, op, vd, "_ntout", "_ntin", len(out_exprs), len(in_exprs),
                         options=options)
                 + "}")
     ins2 = " ".join(f"_ntin2[{i}]={expr};" for i, expr in enumerate(in_exprs2))
     return (f"{{ float _ntin[{len(in_exprs)}], _ntout[{len(out_exprs)}],"
-            f" _ntin2[{len(in_exprs2)}]; {ins} {ins2} {outs} "
+            f" _ntin2[{len(in_exprs2)}]; {ins} {ins2} {compute}{outs} "
             + _nanm(pc, op, vd, "_ntout", "_ntin", len(out_exprs), len(in_exprs),
                     "_ntin2", len(in_exprs2), options=options)
             + "}")
@@ -3831,6 +3831,10 @@ def _vfpu4_vcst(addr, w, options, delay_branch_pc):
 
 def _vfpu4_integer_conversion(addr, w, options, delay_branch_pc):
     idx7 = (w >> 16) & 0x1F
+    if idx7 in (22, 23) and vec_size(w) == 1:  # vsbz.s, vlgb.s (PSP-VFPU-PREFIX-004)
+        dst = vreg_indices(w & 127, 1)[0]
+        src = vreg_indices((w >> 8) & 127, 1)[0]
+        return f"{{ sr_vfpu_exponent(s,{dst},{src},{idx7 - 22});{_EAT} }}", None, 0
     handler = _VFPU4_INTEGER_CONVERSION_FORMS.get(idx7)
     if handler is None:
         raise Unsupported(f"VFPU7 op 0x{idx7:02x} at 0x{addr:08x}")
@@ -4000,6 +4004,21 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
     return "{ " + body + " }", None, 0
 
 
+def _ordered_lanes(addr, name, vd, di, si, expr, sp, options, ti=None):
+    # PSP-VFPU-PREFIX-004: vrcp and vdiv. Extend to the other last-lane functions.
+    n = len(di)
+    tp = "s->vfpuCtrl[1]" if ti else "0xe4u"
+    body = (f"float _s[4],_d[4]; " + ("float _t[4]; " if ti else "")
+            + f"for(int _i={n-1};_i>=0;_i--){{ int _last=_i=={n-1}; "
+            f"sr_vread(_s+_i,s,{_arr(si)}+_i,1,_last?{sp}:0xe4u); ")
+    if ti:
+        body += f"sr_vread(_t+_i,s,{_arr(ti)}+_i,1,_last?{tp}:0xe4u); "
+    body += (f"_d[_i]={expr}; if(_last) sr_vfpu_last_lane_zero(_d,{n},{sp},{tp}); "
+             f"sr_vwrite(s,{_arr(di)}+_i,_d+_i,1,_last?s->vfpuCtrl[2]:0u); }} "
+             + _nanv(addr, name, vd, "_d", n, "_s", n, "_t" if ti else None, n, options=options))
+    return "{ " + body + _EAT + " }", None, 0
+
+
 def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     # Optype 28 is vrexp2, which a PSP-3000 measured as exp2(-x) (PSP-VFPU-TRANSCENDENTAL-001,
     # 2026-10-15), not a negated exp2. The other negated entries (25, 27, 29, 30, 31) are
@@ -4020,6 +4039,8 @@ def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     # vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing.
     # The prefix rule is INFERRED for vnsin and vnasin.
     sprefix = "s->vfpuCtrl[0]&~0x10000u" if optype in (24, 26, 28, 31) else "s->vfpuCtrl[0]"
+    if any(di[i] in si[:i] for i in range(1, n)):
+        return _ordered_lanes(addr, _TRANS_NAME[optype], vd, di, si, trans[optype], sprefix, options)
     body = (f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={trans[optype]}; "
             f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],0xe4u); "
@@ -4253,6 +4274,16 @@ def _vfpu3_vcmp(addr, w, options, delay_branch_pc):
             f"for(int _i=0;_i<{n};_i++){{ float _x=sr_vfpu_ftz(_a[_i]),_y=sr_vfpu_ftz(_b[_i]); (void)_x; (void)_y; int _c=({_C}); "
             f"_cc|=(_c<<_i);_or|=_c;_and&=_c;_aff|=1<<_i; }} "
             f"s->vfpuCtrl[3]=(s->vfpuCtrl[3]&~_aff)|((_cc|(_or<<4)|(_and<<5))&_aff);{_EAT}")
+    if n < 4:
+        # PSP-VFPU-PREFIX-004. Keep the fixed-width loop for identity prefixes.
+        body = (f"if(s->vfpuCtrl[0]==0xe4u && s->vfpuCtrl[1]==0xe4u){{ {body} }}else{{ "
+                f"float _a[4],_b[4]; unsigned _lanes=15u&~(sr_vfpu_read4(_a,s,{_arr(si)},{n},s->vfpuCtrl[0])|"
+                f"sr_vfpu_read4(_b,s,{_arr(ti)},{n},s->vfpuCtrl[1])); unsigned _cc=0; "
+                f"for(int _i=0;_i<4;_i++) if(_lanes&(1u<<_i)){{ "
+                f"float _x=sr_vfpu_ftz(_a[_i]),_y=sr_vfpu_ftz(_b[_i]); (void)_x; (void)_y; "
+                f"if({_C}) _cc|=1u<<_i; }} "
+                f"if(_lanes) s->vfpuCtrl[3]=(s->vfpuCtrl[3]&~(_lanes|48u))|_cc|"
+                f"(_cc?16u:0u)|(_cc==_lanes?32u:0u);{_EAT} }}")
     return "{ " + body + " }", None, 0
 def _vfpu3_minmax(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
@@ -4356,8 +4387,33 @@ def _vfpu_matrix_one(addr, w, options, delay_branch_pc):
     return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
+def _matrix_lanes(reg, side):
+    return {mreg_index(reg, side, j, i) for j in range(side) for i in range(side)}
+
+
+def _ordered_columns(addr, w, scalar, options):
+    # Snapshot a column at a time. The next column can see the new scalar or a transposed write.
+    vd, vs, n = w & 127, (w >> 8) & 127, vec_size(w)
+    lines = []
+    for j in reversed(range(n)):
+        src = [mreg_index(vs, n, j, i) for i in range(n)]
+        dst = [mreg_index(vd, n, j, i) for i in range(n)]
+        lines.append(f"{{ float _s[4]; sr_vread(_s,s,{_arr(src)},{n},0xe4u);")
+        if scalar is not None:
+            lines.append(f"float _sc = s->v[{scalar}]; float _d[4];")
+            for i in range(n):
+                lines.append(f"_d[{i}] = sr_vfpu_mul(_s[{i}], _sc);")
+            if _options_for_call(options).nan_trap:
+                lines.append(_nanv(addr, "vmscl", vd, "_d", n, "_s", n, "&_sc", 1, options=options))
+        result = "_s" if scalar is None else "_d"
+        lines.append(f"sr_vwrite(s,{_arr(dst)},{result},{n},0u); }}")
+    return _vfpu_prefix_route(addr, w, " ".join(lines) + _EAT), None, 0
+
+
 def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
     vd, vs, side = w & 0x7F, (w >> 8) & 0x7F, vec_size(w)
+    if _matrix_lanes(vd, side) & _matrix_lanes(vs, side):
+        return _ordered_columns(addr, w, None, options)
     writes = []
     for row in range(side - 1):
         for col in range(side):
@@ -4374,9 +4430,11 @@ def _vfpu_matrix_scale(addr, w, options, delay_branch_pc):
 
 
 def _vmscl_effect(addr, w, scalar_vidx, options):
-    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_vmscl, which
+    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_columns, which
     runs it when a prefix is pending."""
     vd, vs, side = w & 0x7F, (w >> 8) & 0x7F, vec_size(w)
+    if _matrix_lanes(vd, side) & (_matrix_lanes(vs, side) | {scalar_vidx}):
+        return _ordered_columns(addr, w, scalar_vidx, options)
     writes = [f"float _sc = s->v[{scalar_vidx}];"]
     for row in range(side - 1):
         for col in range(side):
@@ -4473,6 +4531,9 @@ def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
     # A swizzle past the width makes the lane +0, ahead of the NaN trap: it reports what is written.
     zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); " if n < 4 else ""
     if sub == 7:  # vdiv: the prefixes reach the last lane only
+        if any(di[i] in si[:i] or di[i] in ti[:i] for i in range(1, n)):
+            return _ordered_lanes(addr, "vdiv.s", vd, di, si, "sr_vfpu_div(_s[_i],_t[_i])",
+                                  "s->vfpuCtrl[0]", options, ti)
         read = "sr_vfpu_last_lane_read("
         zero = f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); "
         write = f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
@@ -4557,6 +4618,18 @@ def _vfpu_cross_effect(addr, w, options, delay_branch_pc):
             + _nanv(addr, "vcrs.t", vd, "_d", n, "_s", n, "_t", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
+def _matrix_product(addr, w, name, vd, lines, dst, results, overlap, inputs, options, vector=()):
+    writes = [f"s->v[{d}]={r};" for d, r in zip(dst, results, strict=True)]
+    if overlap:
+        # Both descending orders fit vmmul. Use columns first, as in the interpreter.
+        compute = " ".join(f"{line} {write}" for line, write in reversed(list(zip(lines, writes, strict=True))))
+        body = _nan_matrix(addr, name, vd, results, inputs, vector, options, compute)
+    else:
+        trap = _nan_matrix(addr, name, vd, results, inputs, vector, options)
+        body = " ".join(lines) + " " + trap + " " + " ".join(writes)
+    return _vfpu_prefix_route(addr, w, body + _EAT), None, 0
+
+
 def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4574,15 +4647,14 @@ def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
             va = ",".join(f"s->v[{mreg_index(vs, side, b, c)}]" for c in range(side))
             vb = ",".join(f"s->v[{mreg_index(vt, side, a, c)}]" for c in range(side))
             lines.append(f"float _m{a}_{b}=sr_vfpu_sop((const float[]){{{va}}},(const float[]){{{vb}}},{side});")
-    writes = " ".join(f"s->v[{mreg_index(vd, side, a, b)}]=_m{a}_{b};"
-                      for a in range(side) for b in range(side))
-    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
-        addr, "vmmul", vd,
-        [f"_m{a}_{b}" for a in range(side) for b in range(side)],
+    dst = [mreg_index(vd, side, a, b) for a in range(side) for b in range(side)]
+    overlap = set(dst) & (_matrix_lanes(vs, side) | _matrix_lanes(vt, side))
+    return _matrix_product(addr, w, "vmmul", vd, lines, dst,
+        [f"_m{a}_{b}" for a in range(side) for b in range(side)], overlap,
         [f"s->v[{mreg_index(vs, side, b, a)}]" for a in range(side) for b in range(side)]
-        + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)],
-        options=options,
-    ) + " " + writes + _EAT), None, 0
+        + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)], options)
+
+
 def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4604,13 +4676,14 @@ def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
             vb.append("1.0f")
         lines.append(f"float _v{i}=sr_vfpu_sop((const float[]){{{','.join(va)}}},"
                      f"(const float[]){{{','.join(vb)}}},{len(va)});")
-    writes = " ".join(f"s->v[{di[i]}]=_v{i};" for i in range(side))
-    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
-        addr, "vtfm", vd,
-        [f"_v{i}" for i in range(side)],
-        [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)],
-        [f"s->v[{ti[k]}]" for k in range(tn)], options=options,
-    ) + " " + writes + _EAT), None, 0
+    # Extend vtfm4's order to vtfm2, vtfm3 and vhtfm.
+    columns = set(range(tn)) | {ins}
+    overlap = set(di) & ({mreg_index(vs, side, i, k) for i in range(side) for k in columns} | set(ti[:tn]))
+    return _matrix_product(addr, w, "vtfm", vd, lines, di, [f"_v{i}" for i in range(side)], overlap,
+        [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)], options,
+        [f"s->v[{ti[k]}]" for k in range(tn)])
+
+
 def _vfpu_scale_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)

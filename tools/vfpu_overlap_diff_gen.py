@@ -94,7 +94,7 @@ PREFIX_RECORDED_WORDS: tuple[int, ...] = (
     0xF3A5C080, 0xF3A5E080, 0xF3AA0080, 0xF3AA2080, 0xF3AA8000, 0xF3AA8080, 0xF3AAA000, 0xF3AAA080, 0xF3AAC000,
     0xF3AAC080, 0xF3AAE080, 0xF3B20080, 0xF3B22080, 0xF3B28000, 0xF3B28080, 0xF3B2A000, 0xF3B2A080, 0xF3B2C000,
     0xF3B2C080, 0xF3B2E080, 0xF3B70080, 0xF3B72080, 0xF3B78000, 0xF3B78080, 0xF3B7A000, 0xF3B7A080, 0xF3B7C000,
-    0xF3B7C080, 0xF3B7E080,
+    0xF3B7C080, 0xF3B7E080, 0xD0360400, 0xD0370400,
 )
 
 
@@ -125,7 +125,7 @@ PREFIX_ROUTED_WORDS = (
 )
 
 
-# The directly emitted words of the checks of the prefix rules that no record holds, in vfpu_interp_selftest.c:
+# The directly emitted words of the prefix rule checks, in vfpu_interp_selftest.c:
 # check_lane_past_width_is_zero() at .s, .p and .t, a matrix form from .p on, and
 # check_prefix_constants_a_form_selects() at every width, the scalar of vscl and vmscl in each row.
 _RULE_SIZES = (0, 0x80, 0x8000, 0x8080)
@@ -148,7 +148,7 @@ ZERO_BASE = (
     0xE8050101, 0xE8058181, 0xE80A8010, 0xF8000000, 0xF801810F, 0xF8050101,
 )
 REFUSED = (0x486200FF, 0x48E000FF, 0x6101807F, 0x61018180, 0x610700FF, 0x66800000,
-           0x66808090, 0x66810190, 0x67000000, 0xD0360008, 0xD0370008, 0xD0360400, 0xD0370400, 0xFC000000, 0xFFFFFFFF)
+           0x66808090, 0x66810190, 0x67000000, 0xFC000000, 0xFFFFFFFF)
 BARRIERS = (0xFFFF0000, 0xFFFF0320, 0xFFFF040D)
 ROUTED = (0xD04A0000, 0xD04A80FF, 0xD0598090)
 
@@ -478,6 +478,9 @@ def build_sweep_cases() -> tuple[tuple[str, ...], tuple[tuple[int, int, str], ..
                   and not (name == "t" and rep >> 21 == 0x79C)]
         encoded = alias_signature(rep)
         candidates.append((rep, index, encoded))
+        for word in vfpu_coverage_report.PREFIX_REST:
+            if word in words:
+                candidates.append((word, index, alias_signature(word)))
         if not active:
             continue
         combos: list[tuple[int, ...]] = [()]
@@ -558,7 +561,9 @@ def _sweep_lines(forms: tuple[str, ...], cases: tuple[tuple[int, int, str], ...]
     out.append("static const uint32_t residual_words[] = {" + ", ".join(f"0x{w:08x}u" for w in words) + "};")
     out.extend(["static void residual_run(CpuState *s, uint32_t w) {",
                 "    sweep_stopped = 0;", "    switch (w) {"])
-    for w in words:
+    # The mutant writes to a spare bank. Every read then sees the original operands.
+    snapshots = tuple(w | 0x10 for w in vfpu_coverage_report.ORDER_WORDS)
+    for w in words + vfpu_coverage_report.PREFIX_REST + snapshots:
         out.append(f"    case 0x{w:08x}u: {codegen.normal_line(SWEEP_ADDR, w)} break;")
     out.extend(["    default: sweep_stopped = -1; return;", "    }", "    s->r[7] = 1;", "}"])
     # Run every digest cell, including refusals. Missing words must fail even if the

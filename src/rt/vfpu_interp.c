@@ -38,7 +38,7 @@
  * float32), viim/vfim/vcst/vzero/vone/vidt/vmidt/vmzero/vmone (constant
  * broadcasts, which have no input to be non-finite relative to), lv/sv memory
  * forms (guest data, not a computed result), and the raw per-element v[]
- * element writes of the VFPUMatrix1 row copies (vmmov/vmscl rows), which move
+ * element writes of the VFPUMatrix1 column copies (vmmov), which move
  * an existing lane rather than compute one. */
 #ifdef SR_NAN_TRAP
 #define VFPU_NAN(OP, OUT, NOUT, A, NA, B, NB) \
@@ -189,71 +189,30 @@ static const uint32_t sr_cst_bits[32] = {
     0x3f060a92,0x3e9a209b,0x40549a78,0x3f5db3d7,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
-/* Whether vmmov, or vmscl by scalar_reg (-1: none), with a prefix is one PSP-VFPU-PREFIX-002 and -003 record: a
- * destination that holds neither a lane of the source nor the scalar, from .p on (no assembler writes .s). The order
- * of the writes in the other case is unknown. */
-static int vfpu_matrix_prefix_recorded(int vd, int vs, int scalar_reg, int side) {
-    uint8_t sc[1] = {0xffu}; /* no lane */
-    if (side < 2) return 0;
+/* PSP-VFPU-PREFIX-004: vmmov and vmscl read one column at a time, last first.
+ * Only that column uses the prefixes. Read the scalar again for every column. */
+static void vfpu_columns(CpuState *s, int vd, int vs, int scalar_reg, int side) {
+    uint8_t src[4], dst[4], sc[1];
     if (scalar_reg >= 0) vreg_idx(scalar_reg, 1, sc);
-    for (int d = 0; d < side * side; d++) {
-        const uint8_t at = (uint8_t)mreg_idx(vd, side, d / side, d % side);
-        if (at == sc[0]) return 0;
-        for (int k = 0; k < side * side; k++)
-            if (at == (uint8_t)mreg_idx(vs, side, k / side, k % side)) return 0;
-    }
-    return 1;
-}
-
-/* The first constant that sr_vfpu_scalar_read (recomp.h) takes by a scalar's row other than 0. */
-void sr_vfpu_scalar_row_note(void) {
-    static int s_logged;
-    if (s_logged) return;
-    s_logged = 1;
-    fprintf(stderr, "VFPU: PPSSPP-derived, not PSP-measured: a constant in the T prefix of vscl or vmscl is chosen "
-                    "by the scalar's row\n");
-}
-
-/* vmscl: matrix * scalar (op 0x3c sub 4, and its VFPUMatrix1 alias). A prefix reaches only the last
- * column, which then is a vscl of its own (PSP-VFPU-PREFIX-002, .q; -003, .p and .t; pspautotests 49ed32cd
- * prefix_consume.expected shows C000 as with no prefix). The final row reads the scalar again, after the
- * earlier rows are written. `vd` is named so VFPU_NAN reports the destination. Each caller keeps its own return, so the VFPU census
- * (tools/vfpu_coverage_report.py) still tells the two encodings apart by return site. */
-static void vfpu_vmscl(CpuState *s, int vd, int vs, int scalar_reg, int side) {
-    uint8_t sc[1], src[4], dst[4], scv[4];
-    float row[4], t[4], d[4];
-    vreg_idx(scalar_reg, 1, sc);
-    float scalar = s->v[sc[0]];
-    if (!sr_vfpu_pfx_none(s)) {
-        const int k = side - 1;
+    for (int k = side - 1; k >= 0; k--) {
+        float col[4], t[4], d[4];
         for (int i = 0; i < side; i++) {
             src[i] = (uint8_t)mreg_idx(vs, side, k, i);
             dst[i] = (uint8_t)mreg_idx(vd, side, k, i);
         }
-        sr_vread(row, s, src, side, s->vfpuCtrl[0]);
-        sr_vfpu_scalar_read(t, s, sc[0], side, s->vfpuCtrl[1]);
-        for (int i = 0; i < side; i++) d[i] = sr_vfpu_mul(row[i], t[i]);
-        sr_vfpu_zero_outside(d, side, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
-        for (int j = 0; j < k; j++)
-            for (int i = 0; i < side; i++)
-                s->v[mreg_idx(vd, side, j, i)] = sr_vfpu_mul(s->v[mreg_idx(vs, side, j, i)], scalar);
-        VFPU_NAN("vmscl", d, side, row, side, t, side);
-        sr_vwrite(s, dst, d, side, s->vfpuCtrl[2]);
-        return;
+        sr_vread(col, s, src, side, s->vfpuCtrl[0]);
+        if (scalar_reg >= 0) {
+            sr_vfpu_scalar_read(t, s, sc[0], side, s->vfpuCtrl[1]);
+            for (int i = 0; i < side; i++) d[i] = sr_vfpu_mul(col[i], t[i]);
+            sr_vfpu_zero_outside(d, side, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+            VFPU_NAN("vmscl", d, side, col, side, t, side);
+            sr_vwrite(s, dst, d, side, s->vfpuCtrl[2]);
+        } else {
+            sr_vfpu_zero_outside(col, side, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+            sr_vwrite(s, dst, col, side, s->vfpuCtrl[2]);
+        }
+        eat_prefix(s);
     }
-    for (int i = 0; i < side - 1; i++)
-        for (int j = 0; j < side; j++)
-            s->v[mreg_idx(vd, side, j, i)] = sr_vfpu_mul(s->v[mreg_idx(vs, side, j, i)], scalar);
-    for (int j = 0; j < side; j++) {
-        src[j] = (uint8_t)mreg_idx(vs, side, j, side - 1);
-        dst[j] = (uint8_t)mreg_idx(vd, side, j, side - 1);
-        scv[j] = sc[0];
-    }
-    sr_vread(row, s, src, side, SR_VFPU_PFX_ID);
-    sr_vread(t, s, scv, side, SR_VFPU_PFX_ID);
-    for (int j = 0; j < side; j++) d[j] = sr_vfpu_mul(row[j], t[j]);
-    VFPU_NAN("vmscl", d, side, row, side, t, side);
-    sr_vwrite(s, dst, d, side, 0u);
 }
 
 int sr_vfpu_interp(CpuState *s, uint32_t w) {
@@ -441,10 +400,18 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             int cond = w & 0xF;
             float a[4], b[4];
             vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
-            sr_vread(a, s, si, n, s->vfpuCtrl[0]);
-            sr_vread(b, s, ti, n, s->vfpuCtrl[1]);
-            int cc = 0, orv = 0, andv = 1, affected = (1 << 4) | (1 << 5);
+            /* PSP-VFPU-PREFIX-004: both operands must supply a lane, even for unary tests. */
+            uint32_t outside = 0;
+            if (n < 4 && (s->vfpuCtrl[0] != SR_VFPU_PFX_ID || s->vfpuCtrl[1] != SR_VFPU_PFX_ID)) {
+                outside = sr_vfpu_read4(a, s, si, n, s->vfpuCtrl[0]) | sr_vfpu_read4(b, s, ti, n, s->vfpuCtrl[1]);
+                n = 4;
+            } else {
+                sr_vread(a, s, si, n, s->vfpuCtrl[0]);
+                sr_vread(b, s, ti, n, s->vfpuCtrl[1]);
+            }
+            int cc = 0, orv = 0, andv = 1, affected = 0;
             for (int i = 0; i < n; i++) {
+                if ((outside >> i) & 1u) continue;
                 float x = sr_vfpu_ftz(a[i]), y = sr_vfpu_ftz(b[i]);
                 int c;  /* 0 or 1: glibc's isinf() returns -1 for -inf (see codegen.py _vfpu3_vcmp) */
                 switch (cond) {
@@ -459,6 +426,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 }
                 cc |= (c << i); orv |= c; andv &= c; affected |= 1 << i;
             }
+            if (affected) affected |= 0x30;
             s->vfpuCtrl[3] = (s->vfpuCtrl[3] & ~affected) | ((cc | (orv << 4) | (andv << 5)) & affected);
             eat_prefix(s); return SR_VFPU_STATE;
         }
@@ -750,6 +718,11 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
              * stays unsupported, with the .p and .t size bits; tools/codegen.py
              * _byte_unpack_source_ok is the same test. */
             const int byte_unpack_q = n == 4 && !(vs & 0x60);
+            if ((idx7 == 22 || idx7 == 23) && n == 1) {
+                vreg_idx(vd, 1, di); vreg_idx(vs, 1, si);
+                sr_vfpu_exponent(s, di[0], si[0], idx7 == 23);
+                eat_prefix(s); return SR_VFPU_COMPUTE;
+            }
             if (idx7 == 27) {  /* vs2i: each 16-bit half of a lane widens to one 32-bit lane.
                                 * Output is double-width: .s -> pair, .p -> quad (PPSSPP
                                 * Int_Vx2i). Low half lands in the even lane's high bits. */
@@ -966,9 +939,11 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         const int form_neg = optype == 24 || optype == 26 || optype == 28 || optype == 31;
         const uint32_t sp = form_neg ? s->vfpuCtrl[0] & ~0x10000u : s->vfpuCtrl[0], dp = s->vfpuCtrl[2];
         vreg_idx(vs, n, si);
-        if (optype >= 16) sr_vfpu_last_lane_read(v, s, si, n, sp);
+        if (optype >= 16) sr_vread(v + n - 1, s, si + n - 1, 1, sp);
         else sr_vread(v, s, si, n, optype == 1 ? sr_vfpu_abs_prefix(sp) : optype == 2 ? sr_vfpu_neg_prefix(sp) : sp);
-        for (int i = 0; i < n; i++) {
+        /* PSP-VFPU-PREFIX-004 measured vrcp and vdiv. Extend their order to the other last-lane forms. */
+        for (int i = n - 1; i >= 0; i--) {
+            if (optype >= 16 && i != n - 1) v[i] = s->v[si[i]];
             switch (optype) {
                 case 0: case 1: case 2: d[i] = v[i]; break;
                 case 4: d[i] = v[i] <= 0.0f ? 0.0f : (v[i] > 1.0f ? 1.0f : v[i]); break;
@@ -993,12 +968,14 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 case 31: d[i] = -sr_vfpu_asin(v[i]); break;
                 default: return SR_VFPU_OTHER;
             }
+            if (optype >= 16) {
+                if (i == n - 1) sr_vfpu_last_lane_zero(d, n, sp, SR_VFPU_PFX_ID);
+                sr_vwrite(s, di + i, d + i, 1, i == n - 1 ? dp : 0u);
+            }
         }
-        if (optype >= 16) sr_vfpu_last_lane_zero(d, n, sp, SR_VFPU_PFX_ID);
-        else sr_vfpu_zero_outside(d, n, sp, SR_VFPU_PFX_ID); /* vneg.t: +0, not -0 (PSP-VFPU-PREFIX-003) */
+        if (optype < 16) sr_vfpu_zero_outside(d, n, sp, SR_VFPU_PFX_ID);
         VFPU_NAN1(optype <= 5 ? "vv2op.s" : "vtrig.s", d, n, v, n);
-        if (optype >= 16) sr_vfpu_last_lane_write(s, di, d, n, dp);
-        else sr_vwrite(s, di, d, n, optype == 5 ? dp & 0xf00u : dp); /* vsat1's own [-1:1] replaces D's */
+        if (optype < 16) sr_vwrite(s, di, d, n, optype == 5 ? dp & 0xf00u : dp);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
 
@@ -1010,21 +987,24 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         const int vdiv = sub == 7;
         vreg_idx(vd, n, di); vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         if (vdiv) {
-            sr_vfpu_last_lane_read(a, s, si, n, sp);
-            sr_vfpu_last_lane_read(b, s, ti, n, tp);
+            for (int i = n - 1; i >= 0; i--) {
+                sr_vread(a + i, s, si + i, 1, i == n - 1 ? sp : SR_VFPU_PFX_ID);
+                sr_vread(b + i, s, ti + i, 1, i == n - 1 ? tp : SR_VFPU_PFX_ID);
+                d[i] = sr_vfpu_div(a[i], b[i]);
+                if (i == n - 1) sr_vfpu_last_lane_zero(d, n, sp, tp);
+                sr_vwrite(s, di + i, d + i, 1, i == n - 1 ? dp : 0u);
+            }
         } else {
             sr_vread(a, s, si, n, sp);
             sr_vread(b, s, ti, n, tp);
+            for (int i = 0; i < n; i++)
+                d[i] = op == 0x19 ? sr_vfpu_mul(a[i], b[i])
+                      : sub == 0 ? sr_vfpu_add(a[i], b[i]) : sr_vfpu_sub(a[i], b[i]);
+            sr_vfpu_zero_outside(d, n, sp, tp);
         }
-        for (int i = 0; i < n; i++)
-            d[i] = op == 0x19 ? sr_vfpu_mul(a[i], b[i])
-                  : sub == 0 ? sr_vfpu_add(a[i], b[i]) : sub == 1 ? sr_vfpu_sub(a[i], b[i]) : sr_vfpu_div(a[i], b[i]);
-        if (vdiv) sr_vfpu_last_lane_zero(d, n, sp, tp);
-        else sr_vfpu_zero_outside(d, n, sp, tp);
         VFPU_NAN(op == 0x19 ? "vmul.s" : sub == 0 ? "vadd.s"
                  : sub == 1 ? "vsub.s" : "vdiv.s", d, n, a, n, b, n);
-        if (vdiv) sr_vfpu_last_lane_write(s, di, d, n, dp);
-        else sr_vwrite(s, di, d, n, dp);
+        if (!vdiv) sr_vwrite(s, di, d, n, dp);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x19 && sub == 1) {  /* vdot */
@@ -1106,37 +1086,33 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
     if (op == 0x3c && sub == 0) {  /* vmmul */
         int side = n;
         float r[16];
-        for (int a = 0; a < side; a++)
-            for (int b = 0; b < side; b++) {
-                float ta[4], tb[4];
-                for (int c = 0; c < side; c++) {
-                    ta[c] = s->v[mreg_idx(vs, side, b, c)];
-                    tb[c] = s->v[mreg_idx(vt, side, a, c)];
-                }
-                r[a * side + b] = sr_vfpu_sop(ta, tb, side);
-            }
-        /* Only the last element takes the prefixes, as a vdot does (PSP-VFPU-PREFIX-002, .q;
-         * -003, .p and .t; INFERRED for .s). */
-        float last[1], sa[4], ta[4];
-        uint8_t dst[1];
-        for (int k = 0; k < side; k++) {
-            si[k] = (uint8_t)mreg_idx(vs, side, side - 1, k);
-            ti[k] = (uint8_t)mreg_idx(vt, side, side - 1, k);
-        }
-        last[0] = r[side * side - 1] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti, s->vfpuCtrl[1], side);
-        dst[0] = (uint8_t)mreg_idx(vd, side, side - 1, side - 1);
+        /* PSP-VFPU-PREFIX-004 fits both descending column-first and descending lane-first order. */
 #ifdef SR_NAN_TRAP
-        {   float _nt_in[32]; int _nt_n = 0;
-            for (int a = 0; a < side; a++)
-                for (int b = 0; b < side; b++) _nt_in[_nt_n++] = s->v[mreg_idx(vs, side, b, a)];
-            for (int a = 0; a < side; a++)
-                for (int b = 0; b < side; b++) _nt_in[_nt_n++] = s->v[mreg_idx(vt, side, a, b)];
-            VFPU_NAN1("vmmul", r, side * side, _nt_in, _nt_n); }
-#endif
+        float _nt_in[32]; int _nt_n = 0;
         for (int a = 0; a < side; a++)
-            for (int b = 0; b < side; b++)
-                if (a + b < 2 * side - 2) s->v[mreg_idx(vd, side, a, b)] = r[a * side + b];
-        sr_vwrite(s, dst, last, 1, s->vfpuCtrl[2]);
+            for (int b = 0; b < side; b++) _nt_in[_nt_n++] = s->v[mreg_idx(vs, side, b, a)];
+        for (int a = 0; a < side; a++)
+            for (int b = 0; b < side; b++) _nt_in[_nt_n++] = s->v[mreg_idx(vt, side, a, b)];
+#endif
+        for (int a = side - 1; a >= 0; a--)
+            for (int b = side - 1; b >= 0; b--) {
+                float ta[4], tb[4];
+                const int i = a * side + b;
+                for (int c = 0; c < side; c++) {
+                    si[c] = (uint8_t)mreg_idx(vs, side, b, c);
+                    ti[c] = (uint8_t)mreg_idx(vt, side, a, c);
+                }
+                di[0] = (uint8_t)mreg_idx(vd, side, a, b);
+                if (i == side * side - 1) {
+                    r[i] = sr_vfpu_dot4(ta, tb, s, si, s->vfpuCtrl[0], ti, s->vfpuCtrl[1], side);
+                    sr_vwrite(s, di, r + i, 1, s->vfpuCtrl[2]);
+                } else {
+                    sr_vread(ta, s, si, side, SR_VFPU_PFX_ID);
+                    sr_vread(tb, s, ti, side, SR_VFPU_PFX_ID);
+                    s->v[di[0]] = r[i] = sr_vfpu_sop(ta, tb, side);
+                }
+            }
+        VFPU_NAN1("vmmul", r, side * side, _nt_in, _nt_n);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && (sub == 1 || sub == 2 || sub == 3)) {  /* vtfm / vhtfm */
@@ -1148,7 +1124,24 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         if (prefixed && n != ins && n != side) return SR_VFPU_OTHER;
         vreg_idx(vt, side, ti); vreg_idx(vd, side, di);
         float r[4];
-        for (int i = 0; i < side; i++) {
+#ifdef SR_NAN_TRAP
+        /* Two operand groups, matrix then vector: the vector lanes are consumed
+         * just as much as the matrix lanes, so a report that omitted them would
+         * call this instruction the origin of a NaN the vector already carried. */
+        float _nt_mat[16], _nt_vec[4];
+        for (int a = 0; a < side; a++)
+            for (int b = 0; b < side; b++) _nt_mat[a * side + b] = s->v[mreg_idx(vs, side, a, b)];
+        for (int k = 0; k < tn; k++) _nt_vec[k] = s->v[ti[k]];
+#endif
+        /* PSP-VFPU-PREFIX-004 measured vtfm4. Extend its order to vtfm2, vtfm3 and vhtfm. */
+        if (prefixed) {
+            float sa[4], ta[4];
+            for (int k = 0; k < side; k++) si[k] = (uint8_t)mreg_idx(vs, side, ins, k);
+            r[ins] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti,
+                                  ins >= n ? sr_vfpu_one_lane(s->vfpuCtrl[1], ins) : s->vfpuCtrl[1], side);
+            sr_vwrite(s, di + ins, r + ins, 1, s->vfpuCtrl[2]);
+        }
+        for (int i = ins - prefixed; i >= 0; i--) {
             float ta[4], tb[4];
             int tc = tn;
             for (int k = 0; k < tn; k++) {
@@ -1159,73 +1152,32 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 ta[tc] = s->v[mreg_idx(vs, side, i, ins)];
                 tb[tc++] = 1.0f;
             }
-            r[i] = sr_vfpu_sop(ta, tb, tc);
+            s->v[di[i]] = r[i] = sr_vfpu_sop(ta, tb, tc);
         }
-        if (prefixed) {
-            float sa[4], ta[4];
-            for (int k = 0; k < side; k++) si[k] = (uint8_t)mreg_idx(vs, side, ins, k);
-            r[ins] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti,
-                                  ins >= n ? sr_vfpu_one_lane(s->vfpuCtrl[1], ins) : s->vfpuCtrl[1], side);
-        }
-#ifdef SR_NAN_TRAP
-        /* Two operand groups, matrix then vector: the vector lanes are consumed
-         * just as much as the matrix lanes, so a report that omitted them would
-         * call this instruction the origin of a NaN the vector already carried. */
-        {   float _nt_mat[16], _nt_vec[4];
-            for (int a = 0; a < side; a++)
-                for (int b = 0; b < side; b++) _nt_mat[a * side + b] = s->v[mreg_idx(vs, side, a, b)];
-            for (int k = 0; k < tn; k++) _nt_vec[k] = s->v[ti[k]];
-            VFPU_NAN("vtfm", r, side, _nt_mat, side * side, _nt_vec, tn); }
-#endif
-        for (int i = 0; i < ins; i++) s->v[di[i]] = r[i];
-        sr_vwrite(s, di + ins, r + ins, 1, s->vfpuCtrl[2]);
+        VFPU_NAN("vtfm", r, side, _nt_mat, side * side, _nt_vec, tn);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && sub == 4) {  /* vmscl: matrix * scalar */
-        if (!sr_vfpu_pfx_none(s) && !vfpu_matrix_prefix_recorded(vd, vs, vt, n)) return SR_VFPU_OTHER;
-        vfpu_vmscl(s, vd, vs, vt, n);
-        eat_prefix(s); return SR_VFPU_COMPUTE;
+        if (n < 2 && !sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
+        vfpu_columns(s, vd, vs, vt, n);
+        return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && sub == 7) {
         int idx = (w >> 21) & 0x1F;
         if (idx == 28) {  /* VFPUMatrix1: vmmov (0) / vmidt (3) / vmzero (6) / vmone (7) */
             int which = (w >> 16) & 0xF;
             if (which == 0) { /* vmmov */
-                /* A prefix reaches only the last column, which then is a vmov of its own; T changes
-                 * nothing (PSP-VFPU-PREFIX-002, .q; -003, .p and .t; pspautotests 49ed32cd
-                 * prefix_consume.expected shows C000 as with none). The +0 of a negated lane from outside
-                 * the width is vneg.t's, not recorded here. */
-                int side = n;
-                if (!sr_vfpu_pfx_none(s) && !vfpu_matrix_prefix_recorded(vd, vs, -1, side)) return SR_VFPU_OTHER;
-                if (s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[2] != 0u) {
-                    float col[4];
-                    for (int i = 0; i < side; i++) {
-                        si[i] = (uint8_t)mreg_idx(vs, side, side - 1, i);
-                        di[i] = (uint8_t)mreg_idx(vd, side, side - 1, i);
-                    }
-                    sr_vread(col, s, si, side, s->vfpuCtrl[0]);
-                    sr_vfpu_zero_outside(col, side, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
-                    for (int j = 0; j < side - 1; j++)
-                        for (int i = 0; i < side; i++)
-                            s->v[mreg_idx(vd, side, j, i)] = s->v[mreg_idx(vs, side, j, i)];
-                    sr_vwrite(s, di, col, side, s->vfpuCtrl[2]);
-                    eat_prefix(s); return SR_VFPU_COMPUTE;
-                }
-                for (int i = 0; i < side - 1; i++)
-                    for (int j = 0; j < side; j++)
-                        s->v[mreg_idx(vd, side, j, i)] = s->v[mreg_idx(vs, side, j, i)];
-                float row[4];
-                for (int j = 0; j < side; j++) row[j] = s->v[mreg_idx(vs, side, j, side - 1)];
-                for (int j = 0; j < side; j++) s->v[mreg_idx(vd, side, j, side - 1)] = row[j];
-                eat_prefix(s); return SR_VFPU_COMPUTE;
+                if (n < 2 && !sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
+                vfpu_columns(s, vd, vs, -1, n);
+                return SR_VFPU_COMPUTE;
             }
             if (which != 3 && which != 6 && which != 7) {
                 if (which > 7) return SR_VFPU_OTHER;
                 /* which 1/2/4/5: vmscl alias decoded by the static emitter (codegen.py
                  * VFPUMatrix1 "which <= 7" path); scalar register number = which. */
                 if (!sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER; /* no record of this encoding with a prefix */
-                vfpu_vmscl(s, vd, vs, which & 7, n);
-                eat_prefix(s); return SR_VFPU_COMPUTE;
+                vfpu_columns(s, vd, vs, which & 7, n);
+                return SR_VFPU_COMPUTE;
             }
             int side = n;
             for (int j = 0; j < side - 1; j++)

@@ -204,7 +204,9 @@ def main(argv: list[str]) -> int:
 
             corpus = sorted(sweep_words())
         else:
-            corpus = generate_synthetic_corpus() + extended
+            from vfpu_coverage_report import PREFIX_REST
+
+            corpus = generate_synthetic_corpus() + extended + list(PREFIX_REST)
         # Assign synthetic addresses starting at 0x08900000 (typical MIPS text base)
         words = {w: 0x08900000 + 4 * i for i, w in enumerate(corpus)}
         mode_label = "SYNTHETIC"

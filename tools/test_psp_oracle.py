@@ -14404,11 +14404,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
         dest = {"PF_PLAIN": 0x08, "PF_MATRIX": 0x08, "PF_SEED": 0x00, "PF_ON_S": 0x00, "PF_ON_T": 0x01}
         for name, word, operands, result in self.forms + self.widths:
             with self.subTest(form=name):
-                try:
-                    codegen.vfpu_effect(0x08804000, word)   # raises Unsupported for a word it does not know
-                except codegen.Unsupported:
-                    # Known to run, with no rule read so far: issues #326 and #5706.
-                    self.assertIn(name, ("vsbz-s", "vlgb-s"))
+                codegen.vfpu_effect(0x08804000, word)  # PSP-VFPU-PREFIX-004 adds vsbz.s and vlgb.s
                 # vhtfm and vtfm differ in the size bits alone, so vhtfm carries those of one lane less.
                 lanes = name.split("-")[1]
                 self.assertEqual(word & 0x8080, size["sspt"["sptq".index(lanes)] if "vhtfm" in name else lanes])

@@ -537,24 +537,14 @@ int main(void) {{
         self.assertNotRegex(effect, r"float _d=0\.0f\+",
                             "chained vhdp expression reintroduces the NaN payload split")
 
-    def test_vmscl_snapshots_scalar_before_destructive_writes(self):
-        # Issue #40: vmscl must snapshot the scalar before any destination write
-        # so overlapping scalar-in-destination reads the original value.
-        word=(0x3c<<26)|(4<<23)|(0<<16)|(1<<15)|(0x20<<8)|(0x20)  # vmscl.t 3x3, vd=0x20, vs=0x20, vt=0x00
-        effect,_,_=codegen.vfpu_effect(0x5300,word)
-        self.assertIn("float _sc = s->v[0];",effect)
-        self.assertIn("s->v[0] = sr_vfpu_mul(s->v[0], _sc);",effect)
-        self.assertNotIn("sr_vfpu_mul(s->v[0], s->v[0])",effect,
-                         "vmscl must not read the scalar fresh after it is overwritten")
-
-    def test_vmscl_alias_snapshots_scalar_before_destructive_writes(self):
-        # Issue #40: Matrix1 vmscl alias path has the same scalar-overlap contract.
-        word=(0x3c<<26)|(7<<23)|(1<<16)|(1<<15)|(0x20<<8)|(0x20)  # Matrix1 which=1, vd=0x20, vs=0x20
-        effect,_,_=codegen.vfpu_effect(0x5400,word)
-        self.assertIn("float _sc = s->v[4];",effect)
-        self.assertIn("s->v[0] = sr_vfpu_mul(s->v[0], _sc);",effect)
-        self.assertNotIn("sr_vfpu_mul(s->v[0], s->v[4])",effect,
-                         "vmscl alias must not read the scalar fresh after it is overwritten")
+    def test_vmscl_reads_the_scalar_once_per_column(self):
+        # PSP-VFPU-PREFIX-004. Apply the same order to the Matrix1 alias.
+        for word, scalar in ((0xF200A020, 0), (0xF381A020, 4)):
+            with self.subTest(word=word):
+                effect = codegen.vfpu_effect(0x5300, word)[0]
+                self.assertEqual(effect.count(f"float _sc = s->v[{scalar}];"), 3)
+                self.assertLess(effect.index("{2,6,10}"), effect.index("{0,4,8}"))
+                self.assertEqual(effect.count("_d[0] = sr_vfpu_mul(_s[0], _sc);"), 3)
 
     def test_lane_arithmetic_goes_through_the_nan_rule_helpers(self):
         # Issue #326: C leaves the NaN a NaN-producing + - * / returns to the host, and an

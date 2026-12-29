@@ -349,6 +349,82 @@ static int check_census_boundaries(void) {
     return bad;
 }
 
+/* Synthetic states from the rules of PSP-VFPU-PREFIX-004 (vfpu-prefix-rest). */
+static int check_rest(CpuState before, uint32_t w, int lane, uint32_t want) {
+    CpuState a = before, b = before;
+    int bad = 0;
+    int kind = sr_vfpu_interp(&a, w);
+    residual_run(&b, w);
+    a.r[7] = 1;
+    a.pc = b.pc;
+    int ok = kind == (lane < 0 ? SR_VFPU_STATE : SR_VFPU_COMPUTE) && !sweep_stopped &&
+             (lane < 0 ? a.vfpuCtrl[3] : a.vi[lane]) == want && sr_vfpu_pfx_none(&a) &&
+             !memcmp(&a, &b, sizeof a);
+    if (!ok) fprintf(stderr, "prefix-rest %08x lane %d: %08x / %08x want %08x\n", w, lane,
+                     lane < 0 ? a.vfpuCtrl[3] : a.vi[lane], lane < 0 ? b.vfpuCtrl[3] : b.vi[lane], want);
+    CHECKB(bad, ok, "prefix-rest result, next instruction and prefix consumption");
+    return bad;
+}
+
+static int check_prefix_rest(void) {
+    static const struct { uint32_t w, sp; int lane; float want; } order[] = {
+        {0xd010a380, 0xe4, 0, 2}, {0x6384a380, 0xe4, 0, 0.5f}, {0x63a38480, 0xe4, 0, 2},
+        {0xf1808480, 0xe4, 0, 380}, {0xf1848080, 0xe4, 0, 100},
+        {0xf0048080, 0xe4, 11, 128}, {0xf0008480, 0xe4, 14, 44},
+        {0xf2008480, 0xe4, 3, 4}, {0xf2638480, 0xe4, 0, 8},
+        {0xf200a080, 0x100e4, 3, -8}, {0xf2638480, 0xf00e4, 0, -8},
+        {0xf380a080, 0x100e4, 3, -4}, {0xf380a000, 0x100e4, 2, -4},
+    };
+    static const uint32_t bits[][3] = { /* input, vsbz.s, vlgb.s */
+        {0, 0, 0xff800000}, {0x80000001, 0x80000001, 0xff800000},
+        {0xff800000, 0x3f800000, 0xff800000}, {0x7f800000, 0x3f800000, 0x7f800000},
+        {0xffc01235, 0xffc01235, 0xffb50000}, {0xc1200000, 0x3fa00000, 0x40400000},
+        {0x00800000, 0x3f800000, 0xc2fc0000},
+    };
+    int bad = 0;
+    CpuState s;
+    setup_identity_compute(&s);
+    s.vfpuCtrl[3] = 0x15;
+    s.vfpuCtrl[0] = 0xb1;
+    for (int c = 0; c < 16; c++) bad |= check_rest(s, 0x6c040000u | c, -1, 0x15);
+    s.vfpuCtrl[0] = s.vfpuCtrl[1] = 0; /* both broadcast x */
+    bad |= check_rest(s, 0x6c040001, -1, 0x3f);
+    s.vfpuCtrl[0] = s.vfpuCtrl[1] = 0xf0e4;
+    bad |= check_rest(s, 0x6c040001, -1, 0x3f);
+    s.vfpuCtrl[1] = 0xe4; /* only x supplied by T, preserve z */
+    bad |= check_rest(s, 0x6c040001, -1, 0x35);
+    s.vfpuCtrl[0] = s.vfpuCtrl[1] = 0x03; /* skip x, fill yzw from x */
+    s.vfpuCtrl[3] = 0;
+    bad |= check_rest(s, 0x6c040081, -1, 0x3e);
+    bad |= check_rest(s, 0x6c048001, -1, 0x3e);
+    setup_identity_compute(&s);
+    for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; i++) {
+        s.vi[16] = bits[i][0];
+        bad |= check_rest(s, 0xd0360400, 0, bits[i][1]);
+        bad |= check_rest(s, 0xd0370400, 0, bits[i][2]);
+    }
+    s.v[0] = -2;
+    bad |= check_rest(s, 0xd0360008, 32, 0x3f800000);
+    bad |= check_rest(s, 0xd0370008, 32, 0x3f800000);
+    s.vfpuCtrl[0] = 0x1002; /* constant 2 */
+    bad |= check_rest(s, 0xd0360400, 0, 0x3f800000);
+    bad |= check_rest(s, 0xd0370400, 0, 0x3f800000);
+    for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++) {
+        const uint32_t w = order[i].w;
+        const int lane = order[i].lane;
+        s.vfpuCtrl[0] = order[i].sp;
+        for (int j = 0; j < 32; j++) s.v[j] = 2;
+        if (w >> 16 == 0xf380) s.v[lane] = 4;
+        bad |= check_rest(s, w, lane, sr_vfpu_bits(order[i].want));
+        if (w == 0xf2008480) continue; /* S000 is written last, so a snapshot also gets it right. */
+        CpuState mutant = s;
+        residual_run(&mutant, w | 0x10u);
+        CHECKB(bad, !sweep_stopped && mutant.r[7] && mutant.v[64 + lane] != order[i].want,
+               "reading every operand before writing misses the alias");
+    }
+    return bad;
+}
+
 static int check_generated_vfpu_memory(void) {
     const uint32_t base = 0x08001000u;
     /* The scalar trace field cannot describe partial quads. The write observer
@@ -748,9 +824,7 @@ static int check_vhdp_vmscl_overlap(void) {
 
     /* vmscl.t (op 0x3C sub 4): scalar inside destination matrix.
      * vd=0x20 (v[0..10]), vs=0x20 (v[0..10]), vt=0x00 (scalar at v[0]).
-     * The scalar is read once before the early-row loop, but the last row
-     * re-reads it via sr_vread from the live v[] array, so if the scalar
-     * register lies inside the destination it sees the clobbered value. */
+     * PSP-VFPU-PREFIX-004: column 0 writes the scalar last. */
     setup_identity_compute(&s);
     s.v[0] = 3.0f;  /* scalar */
     s.v[1] = 2.0f;  /* source row 0 col 1 */
@@ -761,13 +835,12 @@ static int check_vhdp_vmscl_overlap(void) {
     CHECK(s.v[0] == 3.0f * 3.0f, "vmscl.t row0col0 uses original scalar");
     CHECK(s.v[1] == 2.0f * 3.0f, "vmscl.t row0col1 uses original scalar");
     CHECK(s.v[4] == 5.0f * 3.0f, "vmscl.t row1col0 uses original scalar");
-    CHECK(s.v[9] == 7.0f * 9.0f, "vmscl.t row2col1 sees clobbered scalar");
+    CHECK(s.v[9] == 7.0f * 3.0f, "vmscl.t row2col1 uses original scalar");
     if (s.v[0] != 3.0f * 3.0f || s.v[1] != 2.0f * 3.0f ||
-        s.v[4] != 5.0f * 3.0f || s.v[9] != 7.0f * 9.0f) bad = 1;
+        s.v[4] != 5.0f * 3.0f || s.v[9] != 7.0f * 3.0f) bad = 1;
 
     /* vmscl alias (Matrix1 which=1): scalar at register which (v[4] for which=1).
-     * vs=0x20, vd=0x20. The scalar v[4] is overwritten by row 1 col 0, so the
-     * last row reads the product through sr_vread. */
+     * vs=0x20, vd=0x20. Column 0 again writes the scalar last. */
     setup_identity_compute(&s);
     s.v[0] = 4.0f;  /* source row 0 col 0 */
     s.v[1] = 3.0f;  /* source row 0 col 1 */
@@ -778,9 +851,9 @@ static int check_vhdp_vmscl_overlap(void) {
     CHECK(s.v[0] == 4.0f * 6.0f, "vmscl alias row0col0 uses original scalar");
     CHECK(s.v[1] == 3.0f * 6.0f, "vmscl alias row0col1 uses original scalar");
     CHECK(s.v[4] == 6.0f * 6.0f, "vmscl alias row1col0 overwrites scalar");
-    CHECK(s.v[9] == 8.0f * 36.0f, "vmscl alias row2col1 sees clobbered scalar");
+    CHECK(s.v[9] == 8.0f * 6.0f, "vmscl alias row2col1 uses original scalar");
     if (s.v[0] != 4.0f * 6.0f || s.v[1] != 3.0f * 6.0f ||
-        s.v[4] != 6.0f * 6.0f || s.v[9] != 8.0f * 36.0f) bad = 1;
+        s.v[4] != 6.0f * 6.0f || s.v[9] != 8.0f * 6.0f) bad = 1;
 
     return bad;
 }
@@ -4006,14 +4079,32 @@ static int check_pspautotests_vdet(void) {
     }
     /* vdet.s (undefined.expected records +0 for one input, too little to fix a rule) stays refused. */
     bad |= psp_autotest_refused("vdet.s", 0x67080400u, 0xe4u, 0xe4u, 0u);
-    /* The matrix forms with a prefix that neither PSP-VFPU-PREFIX-002 nor -003 records, each under an S, a
-     * T and a D prefix: a destination on an operand of vmscl or on the source of vmmov, vmscl's second encoding,
-     * and the sizes no assembler writes. */
+    /* PSP-VFPU-PREFIX-004 resolves the overlaps. Check the same S, T and D prefixes and plain forms. */
+    static const struct { uint32_t w; int lane; float plain; } aliases[] = {
+        {0xf2048080, 12, 4}, {0xf2088088, 44, 4},
+        {0xf38000a0, 1, 2}, {0xf3808020, 2, 2}, {0xf38080a0, 3, 2},
+    };
+    for (unsigned i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
+        CpuState s;
+        setup_identity_compute(&s);
+        for (int j = 0; j < 48; j++) s.v[j] = 2;
+        const uint32_t w = aliases[i].w;
+        const int lane = aliases[i].lane;
+        const float x = aliases[i].plain;
+        bad |= check_rest(s, w, lane, sr_vfpu_bits(x));
+        s.vfpuCtrl[0] = 0xf00e4u;
+        bad |= check_rest(s, w, lane, sr_vfpu_bits(-x));
+        eat_prefix(&s);
+        s.vfpuCtrl[1] = 0x1bu;
+        bad |= check_rest(s, w, lane, sr_vfpu_bits(x));
+        eat_prefix(&s);
+        s.vfpuCtrl[2] = 1;
+        bad |= check_rest(s, w, lane, sr_vfpu_bits(1));
+    }
+    /* The second encoding and the sizes no assembler writes remain unrecorded. */
     static const struct { const char *label; uint32_t w; } matrix[] = {
-        {"vmscl.q in place", 0xf2048080u}, {"vmscl.q, scalar in the destination", 0xf2088088u},
         {"vmscl.q, second encoding", 0xf3818088u}, {"vmscl.s", 0xf2040008u},
-        {"vmmov.p onto its source", 0xf38000a0u}, {"vmmov.t onto its source", 0xf3808020u},
-        {"vmmov.q onto its source", 0xf38080a0u}, {"vmmov.s", 0xf3800008u},
+        {"vmmov.s", 0xf3800008u},
         {"vtfm2 of size .t", 0xf0848008u}, {"vtfm2 of size .q", 0xf0848088u}, {"vtfm3 of size .s", 0xf1040008u},
         {"vtfm3 of size .q", 0xf1048088u}, {"vtfm4 of size .s", 0xf1840008u}, {"vtfm4 of size .p", 0xf1840088u},
     };
@@ -4204,8 +4295,7 @@ static int prefix_rule_cell(const char *label, uint32_t w, const CpuState *befor
 
 static const uint32_t prefix_rule_size[4] = {0u, 0x80u, 0x8000u, 0x8080u};     /* .s, .p, .t, .q */
 
-/* The +0 lane where no record holds it: PSP-VFPU-PREFIX-003 has the forms below at .t only, of vcmov only vcmovt
- * with conditions 1 and 6, a negated lane only in vneg.t, and a positive finite scalar in vscl and vmscl. Each lane
+/* The +0 rule from PSP-VFPU-PREFIX-003 and -004, extended to the other widths and conditions. Each lane
  * in turn names a register past the width, in S and in T, with its negate bit clear and set. It must be +0, and
  * every other lane what the form gives without a prefix. D is C200 or M200, S C000 or M000, T C100; vcmov reads D
  * as T. */
@@ -4258,8 +4348,7 @@ static int check_lane_past_width_is_zero(void) {
 /* A constant lane where a form chooses the constant itself. vabs takes the one its abs bit selects, 3 for 0 to 1/6 for
  * 1/2, under the prefix's negate (PSP-VFPU-PREFIX-003 at .t; the other widths by the same rule, as PPSSPP has it).
  * vscl and the last column of vmscl read T by the scalar's own row, so a constant there is entry `row` of the table
- * whatever the swizzle says: row 0 is recorded (prefix_consume.expected, prefixes.expected, PSP-VFPU-PREFIX-002 and
- * -003), rows 1 to 3 are PPSSPP-derived, not PSP-measured. */
+ * whatever the swizzle says (PSP-VFPU-PREFIX-002 to -004). */
 static int check_prefix_constants_a_form_selects(void) {
     static const uint32_t constants[8] = {0x00000000u, 0x3f800000u, 0x40000000u, 0x3f000000u,
                                           0x40400000u, 0x3eaaaaabu, 0x3e800000u, 0x3e2aaaabu};
@@ -4302,9 +4391,7 @@ static int check_prefix_constants_a_form_selects(void) {
     return bad;
 }
 
-/* vtfm3.t with S and T as [x, y, z, 1]: the lane past the width joins the sum, as recorded for vdot.t, vhdp.t and
- * vdet.p (prefix_lanes.expected). No record shows it for a transform. PPSSPP wires T's lane there to the constant 0,
- * which gives a NaN in PSP-VFPU-PREFIX-003's vtfm2.p row s1, where a PSP has 0. */
+/* PSP-VFPU-PREFIX-004: the lane past the width joins the sum when both operands fill it. */
 static int check_transform_lane_past_width(void) {
     CpuState before, expect;
     setup_identity_compute(&before);
@@ -4557,9 +4644,9 @@ static int check_pspautotests_prefixes(void) {
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         {"vsbn.s", 0x61050400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vsbz.s", 0xd0360400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vsbz.s", 0xd0360400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vlgb.s", 0xd0370400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vlgb.s", 0xd0370400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         /* prefix_sat.expected */
         {"vrcp.q plain", 0xd0108480u, 0x000e4u, 0x000e4u, 0x000u, 1, PR_BOTH,
@@ -4989,7 +5076,7 @@ static int check_pspautotests_prefixes(void) {
 }
 
 /* PSP-VFPU-PREFIX-002 and, from vdiv.t on, -003 (PSP-3000, 2026-12-27 and 28, probe cases vfpu-prefix-forms and
- * vfpu-prefix-widths, issues #326 and #5706; vsbz.s and vlgb.s of -003 still stop by name): 69 and 64 forms, each
+ * vfpu-prefix-widths, issues #326 and #5706; vsbz.s and vlgb.s tested above): 69 and 64 forms, each
  * without a prefix over three operand sets (row n) and under eight vpfxs, eight vpfxt and eight vpfxd or combined
  * words over two of them (rows s0 to d1). A digest is the FNV-1a hash of one recorded row: for each cell a word of
  * flags (another register changed, VFPU_CC changed, a prefix is left; against the same set without a prefix: the
@@ -6130,6 +6217,7 @@ int main(void) {
     bad |= check_quad_memops();
     bad |= check_generated_vfpu_memory();
     bad |= check_census_boundaries();
+    bad |= check_prefix_rest();
     bad |= check_generated_svq_alignment();
     bad |= check_quad_wb_measured();
     bad |= check_vcrs_widths();

@@ -1357,8 +1357,8 @@ static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
  * vadd, vsub, vmul, vscl, vmov, vabs, vneg, vsat0, vsat1, vmin, vmax, vscmp, vsge, vslt and vcmov, the last column
  * of vmscl and vmmov, and the last lane of the forms below. Recorded: vadd.s/.p/.t (prefix_ctrl.expected and
  * prefix_sat.expected) and, at .t, vmov to vslt and vcmovt with conditions 1 and 6 (PSP-VFPU-PREFIX-003; vneg.t is
- * its one negated lane). By extension: vsub, vmul, the other widths and conditions, vcmovf, and vscl and vmscl under
- * a scalar that would make the product -0 or a NaN. docs/HARDWARE_ORACLE.md lists where PPSSPP differs. */
+ * its one negated lane). PSP-VFPU-PREFIX-004 adds narrow arithmetic, moves and conditional moves.
+ * Unrecorded widths and conditions follow the same rule by extension. */
 static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
     const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
     for (int i = 0; i < n && lanes != 0u; i++)
@@ -1414,11 +1414,7 @@ static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32
 
 /* The T operand of vscl and of vmscl's last column: one register in every lane, under the prefix's abs, constant and
  * negate bits. The swizzle is the scalar's own row, not the prefix's, so a constant lane is entry `row` of the table:
- * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). Every record has its scalar in row 0
- * (prefix_consume.expected vscl.q, prefixes.expected checkVScl, PSP-VFPU-PREFIX-002 and -003). Rows 1 to 3 are
- * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
- * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. sr_vfpu_scalar_row_note logs the first use once per run. */
-void sr_vfpu_scalar_row_note(void);
+ * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). PSP-VFPU-PREFIX-002 and -003 record row 0, -004 rows 1 to 3. */
 static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
     const uint8_t lanes[4] = {idx, idx, idx, idx};
     const uint32_t row = idx & 3u, constants = (prefix >> 12) & ((1u << n) - 1u);
@@ -1426,7 +1422,6 @@ static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx,
     if (row != 0u && constants != 0u) {
         for (int i = 0; i < n; i++)
             if ((constants >> i) & 1u) prefix |= row << (2 * i);
-        sr_vfpu_scalar_row_note();
     }
     sr_vread(r, s, lanes, n, prefix ? prefix : SR_VFPU_PFX_ID);
 }
@@ -1508,6 +1503,20 @@ static inline float sr_vfpu_from_bits(uint32_t u) {
     float x;
     memcpy(&x, &u, 4);
     return x;
+}
+/* PSP-VFPU-PREFIX-004. vsbz.s and vlgb.s use the raw bits even for denormals and NaNs. */
+static inline void sr_vfpu_exponent(CpuState *s, uint8_t dst, uint8_t src, int vlgb) {
+    float x;
+    sr_vread(&x, s, &src, 1, s->vfpuCtrl[0]);
+    const uint32_t u = sr_vfpu_bits(x), m = u & 0x7fffffu;
+    const int e = (u >> 23) & 255;
+    if (vlgb) {
+        if (!e) x = sr_vfpu_from_bits(0xff800000u);
+        else if (e == 255) x = sr_vfpu_from_bits((u & 0xff800000u) | ((m & 127u) << 16));
+        else x = (float)(e - 127);
+    } else if (e && (e != 255 || !m)) x = sr_vfpu_from_bits(0x3f800000u | m);
+    sr_vfpu_zero_outside(&x, 1, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+    sr_vwrite(s, &dst, &x, 1, s->vfpuCtrl[2]);
 }
 static inline float sr_vfpu_daz(float x) {
     const uint32_t u = sr_vfpu_bits(x);

@@ -94,6 +94,15 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# PSP-VFPU-PREFIX-004. Keep both directions of the destructive aliases in the census.
+ORDER_WORDS = (0xD010A380, 0x6384A380, 0x63A38480, 0xF1808480, 0xF1848080, 0xF0048080,
+               0xF0008480, 0xF2008480, 0xF2638480, 0xF200A080, 0xF380A080, 0xF380A000)
+PREFIX_REST = ORDER_WORDS + (0xF2048080, 0xF2088088, 0xF38000A0, 0xF3808020, 0xF38080A0,
+                             0xD0360400, 0xD0370400, 0xD0360008, 0xD0370008,
+                             0x6C040081, 0x6C048001) + tuple(
+    0x6C040000 | cond for cond in range(16))
+
+
 @lru_cache(maxsize=1)
 def production_vfpu_opcodes() -> tuple[tuple[int, ...], tuple[int, ...]]:
     routed: set[int] = set()
@@ -133,7 +142,7 @@ MEASURED_PROBE_WORDS = (0xD9400002, 0xF9400002, codegen.VUS2I_T_C000_C200)
 
 def systematic_words() -> tuple[int, ...]:
     routed, controls = production_vfpu_opcodes()
-    words: set[int] = set()
+    words: set[int] = set(PREFIX_REST)
     for op in routed:
         for selector21 in range(32):
             for selector16 in range(32):
@@ -611,6 +620,8 @@ def _differential_tests(record: Record, synthetic_words: set[int]) -> list[str]:
     tests: list[str] = []
     if word in codegen.VFPU_BARRIERS or word in (0xD04A0000, 0xD04A80FF, 0xD0598090):
         tests.append("vfpu-interp-selftest:check_census_boundaries")
+    if word in PREFIX_REST and record["interpreter_supported"]:
+        tests.append("vfpu-interp-selftest:check_rest")
     if word in overlap_diff_words() and record["interpreter_supported"]:
         tests.append("vfpu-interp-selftest:check_overlap_diff")
     if word in sweep_words() and record["interpreter_supported"]:

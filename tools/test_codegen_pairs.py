@@ -105,6 +105,7 @@ int main(int argc, char **argv) {
         s.r[2] = 0u; s.r[4] = a0; s.r[5] = a1; s.r[6] = a2;
         s.r[29] = 0x09F00000u; s.r[31] = SR_HOST_RETURN_PC;
         s.hi = 0x11223344u; s.lo = 0x55667788u;
+        s.vfpuCtrl[0] = s.vfpuCtrl[1] = 0xe4u;
         s.fpcond = fcc; s.fcr31 = fcc << 23; s.vfpuCtrl[3] = cc;
         s.pc = entry;
         if (!all) memset(ram, 0x5A, size);

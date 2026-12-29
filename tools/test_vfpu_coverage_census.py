@@ -602,6 +602,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
             self.assertEqual(fuzz.main(["fuzz", "--synthetic", "--aliases", str(path)]), 0)
             words = {int(w, 16) for w in re.findall(r"\{0x([0-9a-f]{8})u,", path.read_text())}
             self.assertEqual(words, gen.sweep_words())
+            self.assertLessEqual(set(census.PREFIX_REST), words)
             # Four overlap signatures missed by the old sample of 600 encodings.
             self.assertTrue({0x608203E0, 0x670021A1, 0x6F836083, 0xF0802100} <= words)
 
