@@ -31805,13 +31805,14 @@ static int rfb_run(int gpu, uint32_t fmt, uint8_t *out) {
  * rows, a mip level or a palette that the second target drew must be its pixels; a texture that runs
  * past the last column or the last row reads the bytes ge.c reads there, not the edge of the
  * image; one of buffer width 0 has rows of its own width, as ge.c reads it; and a texture that meets
- * the rows the scissor lets the draw write, at any level, stays on ge.c. RFB_NEAR_BLEND reads no texture:
+ * the rows the draw can write, at any level, stays on ge.c: the scissor's, or under a region start the
+ * 32 rows it moves the pixels to. RFB_NEAR_BLEND reads no texture:
  * one blended sprite over each tile of the 8888 target takes the fixed-function blend, as in a VRAM
  * target, so guest memory may differ from ge.c's by PARITY_FF_BOUND a colour channel, never in alpha. */
 enum { RFB_NEAR_5650, RFB_NEAR_8888, RFB_NEAR_LEVEL, RFB_NEAR_PALETTE, RFB_NEAR_COLUMNS, RFB_NEAR_ROWS,
        RFB_NEAR_WIDTH0, RFB_NEAR_WIDTH0_STRIDE, RFB_NEAR_BELOW, RFB_NEAR_ABOVE, RFB_NEAR_BLEND,
        RFB_NEAR_INTO, RFB_NEAR_SELF, RFB_NEAR_SELF_LEVEL, RFB_NEAR_SCISSOR_LAST, RFB_NEAR_SCISSOR_FIRST,
-       RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
+       RFB_NEAR_REGION, RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
 #define RFB_NEXT (RFB_BASE + 0x40000u)
 #define RFB_NEAR_BYTES (0x40000u + FB_W * (FB_H + 32u) * 4u)   /* with the bytes below the last row */
 
@@ -31820,6 +31821,15 @@ static uint32_t rfb_near_list(int kind) {
     StpList l; stp_begin(&l, RFB_BASE, 3u, 0);
     uint32_t vaddr = 0x08060000u;
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
+    if (kind == RFB_NEAR_REGION) {   /* 64 pixels wide: rows 8 to 31 land on rows 0 to 23, and the texture is rows 0 to 3 */
+        stp_emit(&l, 0x9D, 64u | ((RFB_BASE & 0xFF000000u) >> 8));
+        stp_emit(&l, 0x15, 8u << 10);
+        stp_emit(&l, 0xD4, 8u << 10); stp_emit(&l, 0xD5, (31u << 10) | 63u);
+        rfb_read_level(&l, &vaddr, RFB_BASE, 8u, 0u, 3u, 8u, 1.0f, 8.0f);
+        stp_emit(&l, 0x15, 0);
+        stp_end(&l);
+        return 0x08040000u;
+    }
     for (uint32_t t = 0; t < 2u; t++) {
         rfb_target(&l, t ? RFB_NEXT : RFB_BASE, 3u);
         for (uint32_t i = 0; i < (t ? 40u : 32u); i++) {   /* tiles over 480 x 128, or 480 x 240 */
@@ -31903,7 +31913,7 @@ static int rfb_near_cells(void) {
         "sprites blended into the 8888 target",
         "a texture that runs into the framebuffer", "a texture inside the framebuffer",
         "a mip level inside the framebuffer", "a texture from the scissor's last row",
-        "a texture to the scissor's first row" };
+        "a texture to the scissor's first row", "a texture above the scissor's rows, under a region start" };
     const uint32_t total = RFB_NEAR_BYTES + FB_W * FB_H * 4u;
     uint8_t *gpu_out = (uint8_t *)malloc(total), *sw_out = (uint8_t *)malloc(total);
     if (!gpu_out || !sw_out) { free(gpu_out); free(sw_out); return 0; }

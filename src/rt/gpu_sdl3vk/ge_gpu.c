@@ -11904,14 +11904,15 @@ static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, ui
  * framebuffer (an off-screen part of the buffer used as a texture)? Then no batch of the draw, and
  * no primitive before it in the same state, changes a texel. Answered only where the texture's
  * texels are the framebuffer's pixels: the same format and stride, a whole pixel offset from the base, no
- * swizzle, no mip level and no reordering view of VRAM. The texture unit clamps or wraps each texel
- * index inside the texture's size (ge.c tex_coord), so it reads nothing outside the rectangle. */
+ * swizzle, no mip level, no reordering view of VRAM and no region start, which moves the pixels out of the
+ * scissor. The texture unit clamps or wraps each texel index inside the texture's size (ge.c tex_coord), so
+ * it reads nothing outside the rectangle. */
 static int tex_outside_scissor(void) {
     const GeState *g = s_ge;
     const uint32_t stride = g->fbw ? g->fbw : 512u, bpp = (g->fbfmt & 3u) == 3u ? 4u : 2u;
     if (g->tex_fmt != (g->fbfmt & 3u) || g->tex_bufw != stride || g->tex_swizzle || ge_tex_mip_active(g) ||
         (is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u)) || (is_vram(g->fbp) && (g->fbp & 0x00200000u)) ||
-        g->tex_w <= 0 || g->tex_h <= 0)
+        g->tex_w <= 0 || g->tex_h <= 0 || ge_region_start(g))
         return 0;
     const uint32_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
     if (t0 < fb0 || (t0 - fb0) % bpp != 0u) return 0;
@@ -11928,15 +11929,17 @@ static int tex_reads_own_fb_tested(void) {
     return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, 0u, FB_H) && !tex_outside_scissor();
 }
 
-/* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the scissor
- * lets the draw write (a texture may stand right after a small framebuffer's last row). ge.c samples
+/* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the draw can
+ * write: the scissor's, or under a region start all 32 its pixels may move to (a texture may stand right
+ * after a small framebuffer's last row). ge.c samples
  * each pixel the draw has already stored; the GPU samples a copy from before the batch, the limit a
  * framebuffer in VRAM has. One in main RAM stays on ge.c for such a draw (#3286). */
 static int ram_fb_feedback(void) {
     const GeState *g = s_ge;
     if (is_vram(g->fbp) || g->clear || !g->tex_enable || !g->tex_addr) return 0;
-    const uint32_t row0 = (uint32_t)g->scis_y1;
-    const uint32_t row1 = (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
+    const int moved = ge_region_start(g) != 0u;
+    const uint32_t row0 = moved ? 0u : (uint32_t)g->scis_y1;
+    const uint32_t row1 = moved ? 32u : (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
     if (tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, row0, row1)) return 1;
     for (uint32_t i = 0; ge_tex_mip_active(g) && i < g->tex_max_level; i++)
         if (tex_level_meets_own_fb(g->tex_mip_addr[i], g->tex_mip_bufw[i], 1 << g->tex_mip_wlog2[i],
