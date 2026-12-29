@@ -289,7 +289,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - `ge_light_pow`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
   (between the `BEGIN ge_light_pow` and `END ge_light_pow` markers): the PSP's own rough power, a
   straight line between powers of two, from one integer-to-float conversion and one product.
-  `tools/test_shader_embed.py` keeps the two copies identical and runs the shader's copy as C
+  `tools/test_ge_light_curves.py` keeps the two copies identical and runs the shader's copy as C
   against ge.c's, and the `specular`, `specular-fraction` and `light-4-power` parity cells compare
   the routes on a device that runs the T&L stage. The `lighting` cells of `gpu-coherence-selftest`
   compare both renderers with recorded PSP colours, and its `lighting-highlight` shapes hold a

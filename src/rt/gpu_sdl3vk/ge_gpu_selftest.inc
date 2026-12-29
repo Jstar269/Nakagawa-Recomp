@@ -12063,7 +12063,7 @@ static int coherence_run_highlight_shapes(void) {
     return ok;
 }
 
-/* tools/test_ge_light_curves.py checks this 1x readback against pspautotests c7536502. */
+/* The Python test of these recordings (docs/HARDWARE_ORACLE.md) compares this 1x readback with a PSP's. */
 static int coherence_run_light_curves(void) {
     FILE *in = fopen("light-curves.bin", "rb");
     if (!in) return 0;
