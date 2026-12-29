@@ -1163,9 +1163,10 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* Cheats turned on name the title's own file under the per-user data directory (#2639). */
     session.config.cheats = true;
     session.config.pause_in_background = true;
-    /* An Ace Mode session exports its line and, with it, the report path. */
+    /* Automatic travels separately, even when the clock rules in the runtime
+       prevent it from running (enhancement contract 10.15.1). */
     snprintf(session.config.ace_spec, sizeof(session.config.ace_spec),
-             "v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off");
+             "v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;load=auto");
     int ace_report_len = snprintf(session.config.ace_report_path,
                                   sizeof(session.config.ace_report_path),
                                   "%s%cace%cTEST00001.json", root, sep, sep);
@@ -1199,6 +1200,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_CONFIRM_BUTTON=east\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
+    assert(strstr(observed, "SR_ACE_LOAD_AUTO=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_PORT_OFFSET=12345\n") != NULL);
     {
@@ -1594,6 +1596,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_RECORD=played.nkrec\nSR_RECORD_PLAYED=1\nSR_DETERMINISTIC_CLOCK=1\n"
                                 "SR_REPLAY_CHECKPOINT_EVERY=3600\nSR_REPLAY=<unset>\nSR_SAVESTATE_DIR=<unset>\n") != NULL);
+        assert(strstr(observed, "SR_ACE_LOAD_AUTO=1\n") != NULL);
         restore_environment_value("SR_REPLAY", NULL, false);
         restore_environment_value("SR_SAVESTATE_DIR", NULL, false);
         session.config.record_path[0] = '\0';

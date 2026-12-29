@@ -21921,7 +21921,6 @@ class NativePlayerUiTests(unittest.TestCase):
         """#2055: Enhanced options opens Settings > Enhanced for that game: its rows show the
         game's own values and change only them, and Escape returns to its title page with
         Enhanced options focused."""
-        settings_with_auto_load = {"enhanced": {**self.LIBRARY_ENHANCED["enhanced"], "load": "auto"}}
         run = self.next_ui_run(
             "library",
             (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
@@ -21930,7 +21929,7 @@ class NativePlayerUiTests(unittest.TestCase):
              *(("KEY_DOWN", "WAIT_MS=80") * 3),
              "KEY_RETURN", "WAIT_MS=120", "KEY_RETURN", "WAIT_MS=120",
              "KEY_ESCAPE", "WAIT_MS=200"),
-            wait_background=True, settings=settings_with_auto_load)
+            wait_background=True, settings=self.LIBRARY_ENHANCED)
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, "Right reaches Enhanced options")
         self.assertIn(self.ENHANCED_PAGE_PART, trail, "Down reaches the first part's row")
@@ -22066,7 +22065,7 @@ class NativePlayerUiTests(unittest.TestCase):
                      "cull": "on", "upscale": "fsr1"}
     EVERY_PART_WORDS = ("16x texture filtering", "crisp system text", "speed readout",
                         "game badge", "widescreen", "clean pitched sound", "2x finer patches",
-                        "wider culling", "sharper enlarging")
+                        "wider culling", "sharper enlarging", "automatic loading speed")
 
     def every_part_play_line(self, title: dict[str, str]) -> str:
         """The title page's play line for the packaged TEST00006 with every Enhanced part on in
@@ -22088,7 +22087,7 @@ class NativePlayerUiTests(unittest.TestCase):
         enhanced = self.every_part_play_line({"mode": "enhanced"})
         self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertTrue(enhanced.endswith("smooth motion, clean pitched sound, 2x finer patches, "
-                                          "wider culling, sharper enlarging."), enhanced)
+                                          "wider culling, sharper enlarging, automatic loading speed."), enhanced)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})

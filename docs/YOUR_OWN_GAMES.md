@@ -366,9 +366,9 @@ choose. Turn HDR on in your system's display settings first; without it the opti
 follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
 the option's panel says that it has no effect.
 
-To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
-page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
-to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
+In Enhanced and Ace, **Advanced > Loading speed** defaults to **Automatic** for silent disc reads.
+Choose **Off** for the library or for one game to keep normal speed.
+Older game packages keep their other enhancements and need a rebuild to use Automatic.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
 
 **Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
