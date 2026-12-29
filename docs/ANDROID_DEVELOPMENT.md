@@ -926,14 +926,28 @@ installs with plain `adb install` and runs the same way.
 
 A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
 ([Android emulator smoke](CI.md#android-emulator-smoke)).
-The same check runs locally on an emulator that doesn't have the app yet. The first command, with the NDK
-installed, writes the game and its export; the second installs the app and plays it:
+Use a fresh English Google APIs emulator for each command below that installs the app. Build both APKs
+together so their debug signatures match. From the repository root with the NDK installed:
 
 ```bash
-NK_ANDROID_EXPORT_APK=<Nakagawa APK> NK_ANDROID_SMOKE_DIR=<new folder> \
+gradle -p android assembleDebug assembleDebugAndroidTest -Pnk.abis=arm64-v8a --dependency-verification strict
+apk=android/app/build/outputs/apk
+game=$(mktemp -d)
+NK_ANDROID_EXPORT_APK="$PWD/$apk/debug/app-debug.apk" NK_ANDROID_SMOKE_DIR="$game" \
+NK_ANDROID_EXPORT_REQUIRED=1 ANDROID_SDL3_INCLUDE="$PWD/build/android-deps/SDL/include" \
 python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
-python tools/android_test_runner.py app-smoke --apk <Nakagawa APK> --payload <new folder> --artifacts <folder>
+python tools/android_test_runner.py app-smoke --apk "$apk/debug/app-debug.apk" --payload "$game" --artifacts build/inbox
+# On another fresh emulator
+python tools/android_test_runner.py picker-smoke --apk "$apk/debug/app-debug.apk" --payload "$game" \
+  --test-apk "$apk/androidTest/debug/app-debug-androidTest.apk" --artifacts build/picker
 ```
+
+`picker-smoke` gives the single-file export only to the test APK. Android's own picker opens over
+the game's page. The test checks Cancel, a file that cannot be read, a withdrawn read grant and Add.
+The launcher must play the result after a restart. This test has no green emulator or device run yet.
+The [release APK check](#the-release-apk) also checks for the test provider, instrumentation, file and
+debug focus log. Only [the test manifest](../android/app/src/androidTest/AndroidManifest.xml)
+registers the provider.
 
 Runs of the `nk.demos` APK this way (Android 17 x86_64 image, ARM translation, SwiftShader, no
 host GPU) are an emulator check of the demo route, not a device result. The last one measured:

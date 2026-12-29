@@ -420,8 +420,8 @@ static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize
 }
 
 /* The name and size the document's provider gives, NULL and *size unchanged when it gives none.
- * *refused: 0, or why the address cannot be a Java string (EILSEQ or ENOMEM, as
- * nk_platform_android_new_string says), so nothing may pass it on to Java (#5130). */
+ * *refused: 0, a lost read grant (EACCES), or why the address cannot be a Java string
+ * (EILSEQ or ENOMEM). In all three cases SDL must not try the address again. */
 static char *player_host_document_metadata(const char *uri, int64_t *size, int *refused) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     if (!env || (*env)->PushLocalFrame(env, 8) != JNI_OK) {
@@ -439,6 +439,7 @@ static char *player_host_document_metadata(const char *uri, int64_t *size, int *
     jobjectArray metadata = document
         ? (jobjectArray)(*env)->CallObjectMethod(env, activity, query, document) : NULL;
     char *name = NULL;
+    if (document && !metadata && !(*env)->ExceptionCheck(env)) *refused = EACCES;
     if (!(*env)->ExceptionCheck(env) && metadata) {
         name = player_host_metadata_text(env, metadata, 0);
         if (!(*env)->ExceptionCheck(env)) {
@@ -509,8 +510,12 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     name = player_host_document_metadata(uri, &size, &refused);
     if (refused) {   /* SDL_IOFromFile would hand the same text to Java */
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa could not open the picked file (%s).",
-                     refused == ENOMEM ? "not enough memory" : "its address is not valid text");
+            if (refused == EACCES) {
+                snprintf(error, error_size, "Nakagawa could not open the picked file.");
+            } else {
+                snprintf(error, error_size, "Nakagawa could not open the picked file (%s).",
+                         refused == ENOMEM ? "not enough memory" : "its address is not valid text");
+            }
         }
         return false;
     }

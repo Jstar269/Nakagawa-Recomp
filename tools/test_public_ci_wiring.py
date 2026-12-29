@@ -2975,6 +2975,9 @@ class AndroidBuildWiringTests(unittest.TestCase):
         play = _step_script(_named_step(text, "Import and play the test game in the app"))
         self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
         self.assertIn("tools/android_test_runner.py app-smoke", play)
+        self.assertIn("assembleDebugAndroidTest", route)
+        self.assertIn("tools/android_test_runner.py picker-smoke", play)
+        self.assertIn('--test-apk "$RUNNER_TEMP/android-smoke/picker.apk"', play)
         self.assertIn('exit "$status"', play)
         # Its limit ends before the job's, so the log and the screens are kept then too.
         self.assertIn("        timeout-minutes: 35\n", _named_step(text, "Import and play the test game in the app"))

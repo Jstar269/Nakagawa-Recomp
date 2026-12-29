@@ -9955,6 +9955,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
     {
         NkUiId focus_now = nk_ui_focused(player->ui);
+#if (defined(__ANDROID__) && !defined(NDEBUG)) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+        /* Android sees one SDL surface. Tell the picker test which button would take Enter. */
+        if (focus_now != player->sound_focus)
+            printf("[PLAYER] ANDROID_FOCUS %x\n", (unsigned)focus_now);
+#endif
         if (player->pending_sound < 0 && player->sound_focus != 0u && focus_now != 0u &&
             focus_now != player->sound_focus) {
             player->pending_sound = PLAYER_UI_SOUND_MOVE;

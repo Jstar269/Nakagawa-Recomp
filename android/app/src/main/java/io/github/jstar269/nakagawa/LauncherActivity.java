@@ -119,6 +119,10 @@ public class LauncherActivity extends SDLActivity {
                 }
             }
         } catch (RuntimeException failure) {
+            // A missing name or size is fine. A lost read grant must stop the open in SDL.
+            if (failure instanceof SecurityException && checkUriPermission(Uri.parse(uri),
+                    Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    != PackageManager.PERMISSION_GRANTED) return null;
             Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable: "
                     + NakagawaHost.reason(failure));
         }

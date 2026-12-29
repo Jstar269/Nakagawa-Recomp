@@ -4053,6 +4053,12 @@ jobs:
             echo "the Build for Android export route must run without a skip" >&2
             exit 1
           fi
+          if [ -n "${NK_ANDROID_SMOKE_DIR:-}" ]; then
+            JAVA_HOME="$JAVA_HOME_27_X64" GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home" \
+              gradle --no-daemon -p android assembleDebugAndroidTest -Pnk.abis=arm64-v8a \
+              --dependency-verification strict "-Pnk.depsDir=$RUNNER_TEMP/android-deps"
+            cp android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$NK_ANDROID_SMOKE_DIR/picker.apk"
+          fi
 
       # The synthetic test title of the step above, its export and its disc image: no game data.
       - name: Keep the exported test game for the emulator smoke
@@ -4152,8 +4158,7 @@ jobs:
             disk.dataPartition.size=4G >> "$config"
           df -h "$HOME" "$ANDROID_HOME"
 
-      # Its own limit, a minute above what the program's waits add up to: past the job's, the next step
-      # would not run and its logs would be lost.
+      # Both routes share one limit so the next step can keep the logs on a timeout.
       - name: Import and play the test game in the app
         timeout-minutes: 35
         run: |
@@ -4167,6 +4172,13 @@ jobs:
           NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py app-smoke \
             --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
             --artifacts "$RUNNER_TEMP/smoke-evidence" || status=$?
+          if [ "$status" -eq 0 ]; then
+            "$ANDROID_HOME/platform-tools/adb" uninstall io.github.jstar269.nakagawa
+            NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py picker-smoke \
+              --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
+              --test-apk "$RUNNER_TEMP/android-smoke/picker.apk" \
+              --artifacts "$RUNNER_TEMP/smoke-evidence/picker" || status=$?
+          fi
           if [ "$status" -ne 0 ]; then
             echo "the emulator's own last lines:" >&2
             tail -n 40 "$RUNNER_TEMP/smoke-evidence/emulator.txt" >&2

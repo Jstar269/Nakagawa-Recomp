@@ -1139,7 +1139,8 @@ static jobject CallObjectMethod(JNIEnv *e, jobject o, jmethodID m, ...) {
     static Object name = { .count = 5, .units = { 'a', '.', 'i', 's', 'o' } };
     static Object size = { .count = 2, .units = { '4', '2' } };
     static Object both = { .count = 2, .items = { &name, &size } };
-    (void)e; (void)o; (void)m; clean(); return &both;
+    (void)e; (void)o; (void)m; clean();
+    return s_fail_at == -1 ? NULL : &both;   /* null means the read grant was taken back */
 }
 static void GetByteArrayRegion(JNIEnv *e, jbyteArray a, jsize first, jsize count, jbyte *out) {
     (void)e; clean(); for (jsize i = 0; i < count; i++) out[i] = (jbyte)a->units[first + i];
@@ -3277,6 +3278,9 @@ int main(int argc, char **argv) {
             self.assertEqual(run(2, "content://a/b"), [
                 "NK_JAVA_TEXT_REFUSED the document address: no memory for the Java string", "name=",
                 "Nakagawa could not open the picked file (not enough memory).", "imported=0"])
+            # #4972: do not pass a revoked grant on to SDL's openFileDescriptor.
+            self.assertEqual(run(-1, "content://a/b"), [
+                "name=", "Nakagawa could not open the picked file.", "imported=0"])
             # A picked game file's name is asked for first, with the same address (#4871).
             self.assertEqual(run(0, "content://a/b", "name"), ["document(a.iso, 42)", "named=1"])
             self.assertEqual(run(0, b"content://a/\xff", "name"), [
@@ -4805,6 +4809,8 @@ class FakeEmulator:
         self.private: dict[str, bytes] = {}
         self.pushed: list[str] = []
         self.keys: list[str] = []
+        self.cases: list[str] = []
+        self.test_installed = self.export_staged = False
         self.log: list[tuple[str, str, str]] = []  # (buffer, tag, text)
         self.page = "library"
         self.focus = "cancel"
@@ -4942,6 +4948,8 @@ class FakeEmulator:
             return 0, "".join(f"12-24 03:20:00.000  4242  4260 I {tag}: {text}\n" for buffer, tag, text in self.log
                               if buffer in buffers and (tags is None or tag in tags))
         if args[0] == "install":
+            if "-t" in args:
+                self.test_installed = True
             if self.adb_hangs:
                 raise subprocess.TimeoutExpired(args, kwargs["timeout"])
             return 0, "Success\n"
@@ -4960,6 +4968,14 @@ class FakeEmulator:
             return 0, b"\x89PNG" if "-p" in args else self.picture(drawn=self.launcher != "flat")
         assert args[0] == "shell" and len(args) == 2, args
         words = args[1].split()
+        if words[:2] == ["run-as", runner.APP_ID + ".test"]:
+            assert self.test_installed
+            if words[2] == "mkdir":
+                return 0, ""
+            assert words[2] == "tar"
+            assert self.unpacked(kwargs["input"]) == {"game.nkandroid": b"one export"}
+            self.export_staged = True
+            return 0, ""
         if words[:3] == ["run-as", runner.APP_ID, "tar"]:
             if self.tar_fails:
                 return 1, "tar: write error: No space left on device"
@@ -4976,6 +4992,21 @@ class FakeEmulator:
                 self.private.update(self.late[1])
             data = self.private.get(words[3].removeprefix("files/"))
             return (1, "") if data is None else (0, f"{hashlib.sha256(data).hexdigest()}  {words[3]}\n")
+        if words[:2] == ["am", "instrument"]:
+            assert self.export_staged and not self.pushed
+            assert words[2:5] == ["-w", "-e", "scenario"]
+            assert words[-1] == f"{runner.APP_ID}.test/{runner.APP_ID}.PickerTest"
+            case = words[5]
+            self.cases.append(case)
+            if self.launcher == "instrument timeout":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if self.launcher == "instrument crash":
+                return 0, "INSTRUMENTATION_FAILED: process crashed"
+            if self.launcher == "no verdict":
+                return 0, "INSTRUMENTATION_CODE: -1"
+            if case == "add" and self.launcher != "no unpack":
+                self.pushed = ["packages", "title-input-identities"]
+            return 0, f"INSTRUMENTATION_RESULT: passed={case}\nINSTRUMENTATION_CODE: -1\n"
         if words[:2] == ["am", "force-stop"]:
             self.launcher_runs = self.launcher == "stays"
             return 0, ""
@@ -5095,12 +5126,13 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             (export / folder / FakeEmulator.DISC / name).write_text("{}", encoding="utf-8")
         (export / "packages" / FakeEmulator.DISC / "title-manifest.json").write_text(
             json.dumps({"filesystem": {"data_root": FakeEmulator.DATA_ROOT}}), encoding="utf-8")
+        (export / f"{FakeEmulator.DISC}.nkandroid").write_bytes(b"one export")
         (self.tmp / "pc.iso").write_bytes(b"a disc image")
         payload = self.tmp / "payload"
         runner.write_smoke_payload(payload, user, export, self.tmp / "pc.iso", FakeEmulator.DISC)
         return payload
 
-    def _smoke(self, device: FakeEmulator, payload: Path) -> tuple[int, str, str]:
+    def _smoke(self, device: FakeEmulator, payload: Path, *, picker: bool = False) -> tuple[int, str, str]:
         """app-smoke's exit status and output against the fake emulator, on its clock."""
         apk = self.tmp / "app-debug.apk"
         apk.write_bytes(b"an apk")
@@ -5110,7 +5142,12 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                 mock.patch.object(runner, "time", types.SimpleNamespace(
                     monotonic=lambda: device.now, sleep=device.pause)), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            status = runner.main(["app-smoke", "--apk", str(apk), "--payload", str(payload),
+            command = ["app-smoke"]
+            if picker:
+                test = self.tmp / "app-debug-androidTest.apk"
+                test.write_bytes(b"test APK")
+                command = ["picker-smoke", "--test-apk", str(test)]
+            status = runner.main([*command, "--apk", str(apk), "--payload", str(payload),
                                   "--artifacts", str(self.tmp / "artifacts")])
         return status, out.getvalue(), err.getvalue()
 
@@ -5120,7 +5157,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                          ["Nakagawa/config/settings.json", "Nakagawa/experimental/ULUS99998/profile.json",
                           "Nakagawa/game.iso", "Nakagawa/library.json",
                           "Nakagawa/tests/fixtures/display_smoke/README.txt",
-                          "package-import/packages/ULUS99998/package.json",
+                          "ULUS99998.nkandroid", "package-import/packages/ULUS99998/package.json",
                           "package-import/packages/ULUS99998/title-manifest.json",
                           "package-import/title-input-identities/ULUS99998/title-input-identity.json", "smoke.json"])
         library = json.loads((payload / "Nakagawa" / "library.json").read_text(encoding="utf-8"))
@@ -5226,6 +5263,22 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                     self.assertIn("TITLE_START library=", err)
                 if options.get("launcher") in ("setup", "nickname", "no game", "half a copy"):
                     self.assertEqual(device.keys, [], "no key before the library, the game and its build are there")
+
+    def test_picker_smoke_requires_every_answer_and_a_playable_import(self) -> None:
+        payload = self._payload()
+        device = FakeEmulator()
+        status, out, err = self._smoke(device, payload, picker=True)
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertEqual(device.cases, ["cancel", "unreadable", "revoked", "add"])
+        self.assertIn("the game drew its first frame", out)
+        self.assertEqual(device.starts, 1)
+        self.assertTrue((self.tmp / "artifacts" / "revoked.txt").is_file())
+        for failure, reason in (("instrument crash", "process crashed"), ("instrument timeout", "gave no answer"),
+                                ("no verdict", "picker cancel failed"), ("no unpack", "empty")):
+            with self.subTest(failure):
+                status, _, err = self._smoke(FakeEmulator(launcher=failure), payload, picker=True)
+                self.assertEqual(status, 2)
+                self.assertIn(reason, err)
 
     def test_the_smokes_waits_fit_the_limit_of_its_step(self) -> None:
         """Its step in ci.yml ends it at a limit, and would take the reason and the pictures with it."""
@@ -10284,6 +10337,18 @@ class AndroidPageAlignmentCheckTests(unittest.TestCase):
             self.assertEqual(len(result.failures), 1, result.errors)
             self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no zipalign", result.failures[0][1])
 
+    def test_release_check_rejects_the_picker_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in (("classes2.dex", b"PickerTest"), ("classes.dex", b"ExportProvider"),
+                               ("AndroidManifest.xml", "nakagawa.test.exports".encode("utf-16le")),
+                               ("lib/arm64-v8a/libmain.so", b"ANDROID_FOCUS"), ("assets/game.nkandroid", b"export")):
+                with self.subTest(name):
+                    apk = _fake_apk(Path(tmp) / "app.apk", {name: data})
+                    result, _ = _run_alignment_case(AndroidApkPageAlignmentTests,
+                                                    "test_no_picker_fixture_in_the_apk",
+                                                    {ANDROID_ALIGNMENT_APK: str(apk)})
+                    self.assertEqual(len(result.failures), 1)
+
     def test_the_release_guide_requires_the_apk_check(self) -> None:
         """The guide's release command runs the APK class in required mode, so a missing APK or tool,
         or an APK with no arm64 library, fails it instead of passing with skips."""
@@ -10358,6 +10423,20 @@ class AndroidApkPageAlignmentTests(unittest.TestCase):
     def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
         _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
+
+    def test_no_picker_fixture_in_the_apk(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        with zipfile.ZipFile(apk) as archive:
+            for entry in archive.infolist():
+                name = entry.filename
+                self.assertFalse(name.endswith(".nkandroid"), name)
+                if name == "AndroidManifest.xml" or name.endswith(".dex"):
+                    data = archive.read(entry)
+                    for marker in ("PickerTest", "ExportProvider", "nakagawa.test.exports"):
+                        for encoding in ("ascii", "utf-16le"):
+                            self.assertFalse(marker.encode(encoding) in data, f"{marker} in {name}")
+                if name.endswith("/libmain.so"):
+                    self.assertFalse(b"ANDROID_FOCUS" in archive.read(entry), name)
 
     def test_the_apk_passes_zipalign_with_16_kb_pages(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
