@@ -322,6 +322,13 @@ static char s_flight_timing[65];
  * process ends abnormally, so the stamp must be lock-free: a negative size fails the build. */
 typedef char s_flight_cheats_lock_free[ATOMIC_INT_LOCK_FREE == 2 ? 1 : -1];
 static atomic_int s_flight_cheats_applied;
+#ifdef NK_PORT_API
+static atomic_int s_flight_port_menu;
+
+void sr_flight_note_port_menu(void) {
+    atomic_store_explicit(&s_flight_port_menu, 1, memory_order_relaxed);
+}
+#endif
 /* The longest stamp gui.c writes must fit (C99 has no _Static_assert): a negative size fails the build. */
 typedef char s_flight_upscale_fits[sizeof "fsr1+movie-anime4k" <= sizeof(s_flight_upscale) ? 1 : -1];
 static int s_flight_exit_registered;
@@ -1490,7 +1497,11 @@ static int write_bundle(int reason) {
     /* Add only the stamps for features this run used. */
     const int cheats_applied = atomic_load_explicit(&s_flight_cheats_applied, memory_order_relaxed);
     ok = ok && fputs("  \"runtime\": {\"name\": \"nakagawa-recomp\", ", file) != EOF;
-    if (s_flight_ace[0] || s_flight_upscale[0] || s_flight_timing[0] || cheats_applied) {
+    if (s_flight_ace[0] || s_flight_upscale[0] || s_flight_timing[0] || cheats_applied
+#ifdef NK_PORT_API
+        || atomic_load_explicit(&s_flight_port_menu, memory_order_relaxed)
+#endif
+    ) {
         const char *separator = "";
         ok = ok && fputs("\"enhancements\": {", file) != EOF;
         if (s_flight_ace[0]) {
@@ -1505,6 +1516,12 @@ static int write_bundle(int reason) {
             ok = ok && fprintf(file, "%s\"timing\": \"%s\"", separator, s_flight_timing) >= 0;
             separator = ", ";
         }
+#ifdef NK_PORT_API
+        if (atomic_load_explicit(&s_flight_port_menu, memory_order_relaxed)) {
+            ok = ok && fprintf(file, "%s\"port_menu\": true", separator) >= 0;
+            separator = ", ";
+        }
+#endif
         if (cheats_applied)
             ok = ok && fprintf(file, "%s\"cheats_applied\": true", separator) >= 0;
         ok = ok && fputs("}, ", file) != EOF;
@@ -1634,6 +1651,9 @@ void sr_flight_test_reset(uint32_t enabled_classes, uint32_t limit) {
     memset(s_refusal_nid_counts, 0, sizeof(s_refusal_nid_counts));
     s_refusal_unlisted = 0u;
     atomic_store_explicit(&s_flight_cheats_applied, 0, memory_order_relaxed);
+#ifdef NK_PORT_API
+    atomic_store_explicit(&s_flight_port_menu, 0, memory_order_relaxed);
+#endif
     s_service_nid_count = 0u;
     s_service_calls = 0u;
     s_service_open = 0u;

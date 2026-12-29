@@ -284,7 +284,7 @@ make GAME_NAME=mygame GAME_ELF=... GAME_BASE=... GAME_ENTRY=... \
   game's executable. A pattern such as `../my-port/*.c` stands for the files it finds. Each file needs a name of its
   own (capital letters don't count as a difference), and a path can't hold a space.
 - `NK_PORT_API` is the version of [`src/rt/nk_port.h`](../src/rt/nk_port.h) the files were written for. The build stops
-  before it compiles anything when this Nakagawa offers another one, or when a file is missing.
+  before it compiles anything when that version is unavailable or a file is missing. Version 1 still builds with its original interface.
 
 One of the files defines `nk_port_start`. It runs once, right before the game's first thread, and never in a run that
 starts no game:
@@ -324,8 +324,48 @@ What a port should know:
 - Without the variables nothing of this is in the build: it is byte for byte the same.
 - A port's files are linked with GPL-3.0-or-later code. Never put anything taken from the game into them.
 
-Own menu pages, taking over an input and calling C code from inside the game's code are not offered; whether they will
-be is open ([#5999](https://github.com/Jstar269/nakagawa-recomp/issues/5999)).
+### Pause menu pages (API 2)
+
+Build with `NK_PORT_API=2`. Press Esc, F1 or Guide, choose **Port** followed by the port's name, then a page.
+Nakagawa keeps its own entries. A port supplies data only. It cannot set widget IDs or change the rest of the menu.
+
+```c
+#include "nk_port.h"
+
+static int stars;
+static void changed(unsigned page, unsigned row, int value) {
+    if (page == 1 && row == 1) stars = value;
+}
+
+int nk_port_start(const NkPort *port) {
+    NkPortPage p = {
+        .name = "sample", .id = 1, .title = "Pictures", .heading = NK_PORT_ACCENT,
+        .count = 1, .changed = changed,
+        .rows = {{.id = 1, .kind = NK_PORT_TOGGLE, .label = "Stars"}}
+    };
+    if (!port->page(&p)) stars = p.rows[0].value;
+    return 0;
+}
+```
+
+Register one page at a time during start. Success copies the whole page and returns NULL, with the loaded values
+in the caller's rows. Failure adds nothing and returns the name logged. Lite and headless acceptance refuse all
+pages. The menu is hidden when no page was accepted or the game is still running behind it.
+
+- Use one name of lower-case letters and digits. Keep page IDs and row IDs stable. The header gives the limits.
+  Use printable ASCII without leading or trailing spaces. Zero unused fields. A toggle takes 0 or 1, a choice
+  takes an index from zero, and a number takes whole steps from its minimum, including both ends. Left and right
+  stop at the ends. Confirm cycles or runs an action. Headings and plain text take paper, muted or accent.
+  Ink lacks contrast on the card.
+- Set `SR_DISC_ID` (four capital letters and five digits, with an optional dash between them). Each page saves
+  only overrides in `port-ABCD12345-sample-1.ini` in the user data folder, through an exclusive `.tmp` file.
+  Without a usable ID or folder, changes last for the run. A broken file loses its overrides. An out-of-range
+  row alone goes back to its default.
+- The game thread calls `changed` once after the pause frame takes a change or action, while the game is stopped.
+  Never read or write guest memory here. Registration has closed and nested changes are refused. Keep it short.
+  **Nakagawa cannot protect the game from a crash in native port code.**
+- A run with pages counts as enhanced from startup, even before the first change. The boot log, flight recorder
+  and problem marks say so. Controls and code hooks remain open in [#5999](https://github.com/Jstar269/nakagawa-recomp/issues/5999).
 
 ## Step 8: Extend translation only with evidence
 

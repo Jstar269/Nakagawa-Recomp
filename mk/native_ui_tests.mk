@@ -388,7 +388,7 @@ launcher-secret-selftest:
 .PHONY: nk-ui-overlay-screens-selftest
 nk-ui-overlay-screens-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
+	$(CC) -DNK_PORT_API=2 -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) $(NK_UI_OVERLAY_C9C_SRCS) $(NK_UI_OVERLAY_CORE_SRCS) \
 		tests/native/test_overlay_screens.c $(PLAYER_PLATFORM_LIBS) -lm \

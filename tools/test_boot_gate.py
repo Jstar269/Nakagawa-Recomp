@@ -198,6 +198,12 @@ class BootGateTests(unittest.TestCase):
                 self.assertTrue(result["ok"], result["disqualifyingReasons"])
                 self.assertFalse(result["timingPackage"])
 
+    def test_a_port_menu_is_never_boot_evidence(self) -> None:
+        boot = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+        result = self.parse([event("port_menu")] + boot)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["disqualifyingReasons"], ["port-menu-run"])
+
     def test_applied_cheats_are_never_boot_evidence(self) -> None:
         boot = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
         for prior in ([], ["CHEATS: cheats.ini: 0 on, 1 refused, 0 off, 0 for other discs\n"],

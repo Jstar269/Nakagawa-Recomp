@@ -1208,6 +1208,12 @@ have_image:;
             driver_run_teardown();
             return driver_run_end(2, "the port's own code refused to start");
         }
+#ifdef NK_PORT_MENU
+        if (nk_port_pages(NULL)) {
+            sr_flight_note_port_menu();
+            sr_driver_boot_event("BOOT_EVENT phase=port_menu");
+        }
+#endif
 #endif
         for (;;) {
             sr_driver_boot_event("BOOT_EVENT phase=guest_start mode=scheduler entry=0x%08x", entry);

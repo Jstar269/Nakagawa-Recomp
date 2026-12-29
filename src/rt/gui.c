@@ -561,7 +561,10 @@ static int pause_mark_write(FILE *log, int kind, uint32_t vblank) {
         { "input", SR_FLIGHT_MARK_INPUT }, { "other", SR_FLIGHT_MARK_OTHER }
     };
     static const char *const modes[] = { "authentic", "enhanced", "ace" };
-    const uint32_t mode = !g_ace_on ? 0u : ace_effective()->tier == ACE_TIER_ACE ? 2u : 1u;
+    uint32_t mode = !g_ace_on ? 0u : ace_effective()->tier == ACE_TIER_ACE ? 2u : 1u;
+#ifdef NK_PORT_MENU
+    if (!mode && nk_port_pages(NULL)) mode = 1u;
+#endif
     const uint64_t run_ms = SDL_GetTicksNS() / 1000000u;
     const time_t now = time(NULL);
     struct tm utc;
@@ -4982,6 +4985,16 @@ static void gui_pause_act(NkOverlayAction action) {
             s_pause_base_dirty = 1;
         s_pause_dirty = 1;
         break;
+#ifdef NK_PORT_MENU
+    case NK_OVERLAY_ACT_PORT:
+    case NK_OVERLAY_ACT_PORT_LEFT:
+    case NK_OVERLAY_ACT_PORT_RIGHT:
+        if (!s_running_menu)
+            nk_port_change((unsigned)action.value, action.kind == NK_OVERLAY_ACT_PORT_LEFT ? -1 :
+                                                  action.kind == NK_OVERLAY_ACT_PORT_RIGHT ? 1 : 0);
+        s_pause_dirty = 1;
+        break;
+#endif
     case NK_OVERLAY_ACT_TOGGLE_CHEAT:
         if (!s_running_menu && !sr_cheats_toggle((size_t)action.value))
             fprintf(stderr, "CHEATS: cannot change this cheat now\n");
@@ -5096,6 +5109,9 @@ static NkOverlayModel gui_pause_model(void) {
     } else invite_note = NULL;
 #endif
     if (!model.running) {
+#ifdef NK_PORT_MENU
+        model.page_count = nk_port_pages(&model.pages);
+#endif
         model.cheat_count = sr_cheats_count();
         model.cheat_info = sr_cheats_info;
     }

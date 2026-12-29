@@ -41,6 +41,9 @@ HARNESS = r"""
 #include "nk_port.h"
 uint8_t *g_mem;
 static unsigned s_moved;
+void flash0_user_data_root(char *out, size_t size) {
+    snprintf(out, size, "%s", getenv("SR_USER_DATA_ROOT"));
+}
 void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) { s_moved++; fn(arg); }
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "tool") == 0) return 0;   /* a run that starts no game */
@@ -50,6 +53,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "direct") == 0) { nk_port_refuse_direct_run(); return 2; }
     const int started = nk_port_run_start();
     if (started != 0) return 40 + started;
+#ifdef MENU_TEST
+    extern void exercise(const char *mode);
+    exercise(argc > 1 ? argv[1] : "");
+#endif
     nk_port_event(NK_PORT_MODULE_LOADED, 0x08900000u, 0x4000u, "libexample.prx");
     nk_port_event(NK_PORT_MOVIE_CREATED, 0x08a00000u, 0u, NULL);
     for (int i = 2; i < argc; i++) nk_port_event(NK_PORT_CODE_BOUND, 0x08804000u, 0u, argv[i]);
@@ -107,6 +114,94 @@ int nk_port_start(const NkPort *port) {
 """
 
 
+# Host menu contract (#5999, docs/PORTING.md). No PSP behaviour is modelled.
+MENU = r"""
+#include "nk_port.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+static NkPort kept;
+static void change(unsigned page, unsigned row, int value) {
+    printf("change %u %u %d\n", page, row, value);
+#ifdef NK_PORT_MENU
+    assert(!strcmp(kept.page(NULL), "PORT_MENU_CLOSED"));
+    assert(!strcmp(nk_port_change(1, 0), "PORT_MENU_BUSY"));
+#endif
+#ifdef WRITES
+    extern unsigned char *g_mem;
+    g_mem[4] = 1;
+#endif
+}
+static const NkPortPage sample = {
+    .name = "sample", .id = 1, .title = "Pictures", .count = 5, .changed = change,
+    .rows = {
+        {.id=1, .kind=NK_PORT_TEXT, .label="This port"},
+        {.id=2, .kind=NK_PORT_TOGGLE, .label="Stars"},
+        {.id=3, .kind=NK_PORT_CHOICE, .label="Sky", .count=2, .choices={"Day", "Night"}},
+        {.id=4, .kind=NK_PORT_NUMBER, .label="Clouds", .min=-2, .max=2, .step=2},
+        {.id=5, .kind=NK_PORT_ACTION, .label="Go"}
+    }
+};
+int nk_port_start(const NkPort *port) {
+    NkPortPage p = sample;
+    kept = *port;
+    const char *why = port->page(&p);
+    if (why) { puts(why); return 0; }
+    printf("start %d %d %d\n", p.rows[1].value, p.rows[2].value, p.rows[3].value);
+    memset(&p, 0, sizeof p);
+#ifdef NK_PORT_MENU
+    assert(!strcmp(nk_port_change(1, 0), "PORT_MENU_BUSY"));
+#define BAD(field, reason) do { p = sample; p.id++; strcpy(p.title, "Other"); field; \
+    assert(!strcmp(port->page(&p), "PORT_" #reason)); assert(nk_port_pages(NULL) == 1); } while (0)
+    BAD(p.changed = NULL, PAGE_INVALID);
+    BAD(strcpy(p.name, "../"), NAME_INVALID);
+    BAD(strcpy(p.name, "other"), NAME_INVALID);
+    BAD(p.id = 1, PAGE_DUPLICATE);
+    BAD(p.title[0] = 0, TITLE_INVALID);
+    BAD(p.text = NK_PORT_INK, LOW_CONTRAST);
+    BAD(p.heading = (NkPortColour)-1, COLOUR_INVALID);
+    BAD(p.count = NK_PORT_ROWS + 1, ROW_COUNT);
+    BAD(p.rows[4].id = 0, ROW_INVALID);
+    BAD(p.rows[4].kind = (NkPortKind)99, ROW_INVALID);
+    BAD(p.rows[4].id = 1, ROW_DUPLICATE);
+    BAD(memset(p.rows[4].label, 'x', NK_PORT_LABEL), LABEL_INVALID);
+    BAD(p.rows[2].count = NK_PORT_CHOICES + 1, CHOICE_COUNT);
+    BAD(p.rows[2].choices[1][0] = '\n', CHOICE_INVALID);
+    BAD(strcpy(p.rows[2].choices[1], "Day"), CHOICE_DUPLICATE);
+    BAD(p.rows[3].step = 0, RANGE_INVALID);
+    BAD(p.rows[3].max = 1, RANGE_INVALID);
+    BAD(p.rows[3].value = 1, DEFAULT_INVALID);
+    BAD(p.rows[2].value = 2, DEFAULT_INVALID);
+    BAD(p.rows[1].value = -1, DEFAULT_INVALID);
+    BAD(p.rows[4].value = 1, DEFAULT_INVALID);
+    for (unsigned i = 2; i <= NK_PORT_PAGES; ++i) {
+        p = sample; p.id = i;
+        snprintf(p.title, sizeof p.title, "Page %u", i);
+        assert(!port->page(&p));
+    }
+    assert(!strcmp(port->page(&p), "PORT_PAGES_FULL"));
+#endif
+    return 0;
+}
+void exercise(const char *mode) {
+    (void)mode;
+#ifdef NK_PORT_MENU
+    const NkPortPage *pages;
+    if (!nk_port_pages(&pages)) return;
+    assert(!strcmp(pages[0].rows[2].choices[1], "Night"));
+    assert(!strcmp(nk_port_change(0, 0), "PORT_INPUT_INVALID"));
+    assert(!strcmp(nk_port_change(~0u, 0), "PORT_INPUT_INVALID"));
+    if (!strcmp(mode, "edit")) {
+        for (unsigned i = 1; i < 5; ++i) assert(!nk_port_change(i, 0));
+        assert(!nk_port_change(3, 1));
+    }
+    if (!strcmp(mode, "reset"))
+        for (unsigned i = 1; i < 4; ++i) assert(!nk_port_change(i, -1));
+#endif
+}
+"""
+
+
 class PortFiles(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="nk-port-seam-")
@@ -155,6 +250,13 @@ class PortMakeTests(PortFiles):
                 self.assertNotEqual(status, 0)
                 self.assertIn(f"*** {named}: ", said)
                 self.assertNotIn(" -c ", said)
+
+    def test_menu_build(self) -> None:
+        source = self.write("menu.c", PORT)
+        for api in (1, 2):
+            status, said = self.make(f"NK_PORT_SOURCES={source.as_posix()}", f"NK_PORT_API={api}")
+            self.assertEqual(status, 0, said[-1000:])
+            self.assertIn(f"-DNK_PORT_API={api} ", said)
 
     def test_the_version_is_one_number(self) -> None:
         makefile = (ROOT / "mk" / "runtime_sources.mk").read_text(encoding="utf-8")
@@ -288,15 +390,95 @@ class PortRuntimeTests(PortFiles):
     def build(self, *defines: str, port: str = LISTENERS, api: int | None = None) -> subprocess.CompletedProcess[str]:
         harness = self.write("harness.c", HARNESS)
         mine = self.write("mine.c", port)
+        core = ROOT / "src" / "core"
+        host = "win32" if os.name == "nt" else "posix"
+        libs = ["-lshell32", "-lole32", "-luuid", "-ladvapi32"] if os.name == "nt" else []
         return subprocess.run(
-            [str(CC), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-cast-qual", f"-I{ROOT / 'src' / 'rt'}",
+            [str(CC), "-std=gnu11", f"-I{core}", "-Wall", "-Wextra", "-Werror", "-Wno-cast-qual", f"-I{ROOT / 'src' / 'rt'}",
              f"-DNK_PORT_API={package_version() if api is None else api}", *defines, str(harness), str(mine), str(ROOT / "src" / "rt" / "nk_port.c"),
+             str(core / f"nk_platform_{host}.c"), str(core / "nk_shared_helpers.c"), *libs,
              "-o", str(self.root / "port.exe")],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 
     def run_port(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(self.root / "port.exe"), *arguments], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=60)
+                              encoding="utf-8", errors="replace", timeout=60,
+                              env={**os.environ, "SR_USER_DATA_ROOT": str(self.root)})
+
+    def build_menu(self, *defines: str) -> None:
+        built = self.build("-DMENU_TEST", *defines, port=MENU)
+        self.assertEqual(built.returncode, 0, built.stderr)
+
+    def menu(self, mode: str = "", disc: str = "ABCD12345", accept: str = "") -> subprocess.CompletedProcess[str]:
+        with mock.patch.dict(os.environ, SR_DISC_ID=disc, SR_HEADLESS_ACCEPT_PRESENTED_FRAMES=accept):
+            run = self.run_port(mode)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run
+
+    def test_menu_changes(self) -> None:
+        self.build_menu()
+        run = self.menu("edit", "ABCD-12345")
+        self.assertEqual(re.findall(r"change .*", run.stdout),
+                         ["change 1 2 1", "change 1 3 1", "change 1 4 2", "change 1 5 0"])
+        for reason in re.findall(r"BAD\(.*?, ([A-Z_]+)\);", MENU):
+            self.assertIn("PORT_" + reason, run.stderr)
+        self.assertEqual(run.stderr.count("PORT_MENU_CLOSED"), 4)
+        self.assertEqual(run.stderr.count("PORT_MENU_BUSY"), 5)
+        self.assertNotIn("PORT_SAVE_FAILED", run.stderr)
+        self.assertIn("start 1 1 2", self.menu().stdout)
+        self.assertIn("start 0 0 0", self.menu(disc="ABCD12346").stdout)
+        self.assertIn("PORT_MENU_DISABLED", self.menu(accept="1").stdout)
+        self.menu("reset")
+        self.assertEqual((self.root / "port-ABCD12345-sample-1.ini").read_bytes(), b"NK1\nend\n")
+        self.build_menu("-DSR_LITE_PROFILE")
+        self.assertIn("PORT_MENU_DISABLED", self.menu().stdout)
+        self.build_menu("-DNK_PORT_CHECK", "-DWRITES")
+        with mock.patch.dict(os.environ, SR_DISC_ID="ABCD12345", SR_HEADLESS_ACCEPT_PRESENTED_FRAMES=""):
+            run = self.run_port("edit")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("during a menu change", run.stderr)
+
+    def test_menu_values(self) -> None:
+        self.build_menu()
+        path = self.root / "port-ABCD12345-sample-1.ini"
+        good = b"NK1\n2 1 1\nend\n"
+        for bad in (b"", b"NK0\nend\n", good[:-1], good + b"x", good + b"\0", b"X" * 1000000,
+                    b"NK1\n2 1 1\n2 1 0\nend\n", b"NK1\n2 2 1\nend\n", b"NK1\n99 1 1\nend\n",
+                    b"NK1\n1 0 0\nend\n", b"NK1\n4 3 99999999999999999999\nend\n"):
+            path.write_bytes(bad)
+            run = self.menu()
+            self.assertIn("start 0 0 0", run.stdout)
+            self.assertEqual(run.stderr.count("PORT_VALUES_INVALID"), 1)
+        path.write_bytes(b"NK1\n2 1 1\n3 2 -1\n4 3 1\nend\n")
+        run = self.menu()
+        self.assertIn("start 1 0 0", run.stdout)
+        self.assertEqual(run.stderr.count("PORT_VALUE_RANGE"), 2)
+        for disc in ("", "../", "CON", "D:/a", "ABCD12345/..", "ABCD123456"):
+            self.assertIn("PORT_NO_STORAGE", self.menu(disc=disc).stderr)
+        if os.name != "nt":
+            path.unlink()
+            target = self.root / "outside"
+            target.write_bytes(good)
+            for link in (path.symlink_to, path.hardlink_to, lambda _: os.mkfifo(path)):
+                link(target)
+                run = self.menu("edit")
+                self.assertIn("PORT_VALUES_INVALID", run.stderr)
+                self.assertIn("PORT_SAVE_FAILED", run.stderr)
+                self.assertEqual(target.read_bytes(), good)
+                path.unlink()
+            Path(str(path) + ".tmp").symlink_to(target)
+            self.assertIn("PORT_SAVE_FAILED", self.menu("edit").stderr)
+            self.assertFalse(path.exists())
+            self.assertEqual(target.read_bytes(), good)
+
+    def test_menu_version_and_old_port(self) -> None:
+        self.assertEqual(package_version(), 2)
+        built = self.build(api=1)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        run = self.run_port()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("start api 1", run.stdout)
+        self.assertIn("first a 1", run.stdout)
 
     def test_a_listener_hears_what_happened_and_can_change_nothing(self) -> None:
         """Each listener gets its own copy: the first one overwrites all of it, and the second still
@@ -330,7 +512,11 @@ class PortRuntimeTests(PortFiles):
         call = driver.index("nk_port_run_start(")
         self.assertLess(driver.index("(void)sr_audio_init();"), call)
         self.assertRegex(driver[call:], r"\A[^{]*\{\n            driver_run_teardown\(\);\n            return driver_run_end"
-                                        r"\(2, [^;]*;\n        \}\n#endif\n        for \(;;\) \{\n"
+                                        r"\(2, [^;]*;\n        \}\n"
+                                        r"#ifdef NK_PORT_MENU\n        if \(nk_port_pages\(NULL\)\) \{\n"
+                                        r"            sr_flight_note_port_menu\(\);\n"
+                                        r'            sr_driver_boot_event\("BOOT_EVENT phase=port_menu"\);\n'
+                                        r'        \}\n#endif\n#endif\n        for \(;;\) \{\n'
                                         r"            sr_driver_boot_event\(\"BOOT_EVENT phase=guest_start mode=scheduler")
 
     def test_a_direct_run_ends_by_name(self) -> None:

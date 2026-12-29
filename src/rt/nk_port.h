@@ -24,7 +24,11 @@
 
 /* Goes up when something here changes so that a port has to look at its code. New event kinds and new
  * fields at the end of a struct don't raise it. */
+#if !defined(NK_PORT_API) || NK_PORT_API != 1
+#define NK_PORT_API_VERSION 2
+#else
 #define NK_PORT_API_VERSION 1
+#endif
 #if defined(NK_PORT_API) && NK_PORT_API != NK_PORT_API_VERSION
 #error "NK_PORT_API_MISMATCH: this port was written for another version of nk_port.h"
 #endif
@@ -54,12 +58,50 @@ typedef struct {
  * `event` is a copy for this one call. */
 typedef void (*NkPortListener)(const NkPortEvent *event, void *user);
 
+#if NK_PORT_API_VERSION >= 2
+/* One short index, a scrolling card per page, and short lists to cycle with Confirm.
+ * Text includes its terminator. Names fit a menu button, labels can wrap, values fit a row. */
+#define NK_PORT_PAGES 8
+#define NK_PORT_ROWS 16
+#define NK_PORT_CHOICES 8
+#define NK_PORT_NAME 24
+#define NK_PORT_LABEL 64
+#define NK_PORT_OPTION 24
+
+typedef enum { NK_PORT_TEXT, NK_PORT_TOGGLE, NK_PORT_CHOICE, NK_PORT_NUMBER, NK_PORT_ACTION } NkPortKind;
+typedef enum { NK_PORT_PAPER, NK_PORT_MUTED, NK_PORT_ACCENT, NK_PORT_INK } NkPortColour;
+
+typedef struct {
+    unsigned id;                 /* stable, nonzero, unique on this page */
+    NkPortKind kind;
+    char label[NK_PORT_LABEL];
+    int value;                   /* default in, current value out */
+    int min, max, step;          /* number only */
+    unsigned count;              /* choice only, numbered from zero */
+    char choices[NK_PORT_CHOICES][NK_PORT_OPTION];
+} NkPortRow;
+
+typedef struct {
+    char name[NK_PORT_NAME];     /* one port per build, lower-case letters and digits */
+    unsigned id;                 /* stable, nonzero, unique in this port */
+    char title[NK_PORT_NAME];
+    NkPortColour heading, text;  /* ink on the dark card is refused */
+    unsigned count;
+    NkPortRow rows[NK_PORT_ROWS];
+    void (*changed)(unsigned page, unsigned row, int value); /* actions give zero */
+} NkPortPage;
+#endif
+
 typedef struct {
     uint32_t size;               /* of this struct */
     uint32_t api;                /* NK_PORT_API_VERSION */
     /* Adds a listener for every event from now on, in the order they are added. 0 when there is no
      * room (NK_PORT_LISTENERS_MAX) or outside nk_port_start. */
     int (*listen)(NkPortListener listener, void *user);
+#if NK_PORT_API_VERSION >= 2
+    /* Only during start. NULL on success, otherwise the name logged for the refusal. */
+    const char *(*page)(NkPortPage *page);
+#endif
 } NkPort;
 #define NK_PORT_LISTENERS_MAX 8
 
@@ -70,6 +112,12 @@ typedef struct {
 int nk_port_start(const NkPort *port);
 
 /* ---- the runtime's side; not for a port ------------------------------------------------------- */
+
+#if defined(NK_PORT_API) && NK_PORT_API >= 2 && !defined(SR_LITE_PROFILE)
+#define NK_PORT_MENU
+unsigned nk_port_pages(const NkPortPage **pages);
+const char *nk_port_change(unsigned index, int direction); /* flat row, -1/1 step or 0 Confirm */
+#endif
 
 #ifdef NK_PORT_API
 int nk_port_run_start(void);     /* driver.c: 0, or what nk_port_start gave */

@@ -13,6 +13,9 @@
    visual spec. */
 
 #include "nk_cheats.h"
+#ifdef NK_PORT_API
+#include "../nk_port.h"
+#endif
 #include "nk_input_profile.h"
 #include "nk_ui.h"
 #include "nk_ui_widgets.h"
@@ -51,6 +54,10 @@ typedef enum {
     NK_OVERLAY_SCREEN_PROFILE,   /* developer mode only (#314) */
     NK_OVERLAY_SCREEN_MARK,      /* mark a problem for the local problem report (#3404) */
     NK_OVERLAY_SCREEN_CHEATS,
+#ifdef NK_PORT_MENU
+    NK_OVERLAY_SCREEN_PORT_LIST,
+    NK_OVERLAY_SCREEN_PORT,
+#endif
     NK_OVERLAY_SCREEN_COUNT
 } NkOverlayScreen;
 
@@ -60,6 +67,11 @@ typedef enum {
     NK_OVERLAY_ACT_QUIT,         /* confirmed: end the run, back to the library */
     NK_OVERLAY_ACT_SET_SCALING,  /* value: the new game scaling (NK_OVERLAY_SCALING_*) */
     NK_OVERLAY_ACT_TOGGLE_CHEAT,
+#ifdef NK_PORT_MENU
+    NK_OVERLAY_ACT_PORT,
+    NK_OVERLAY_ACT_PORT_LEFT,
+    NK_OVERLAY_ACT_PORT_RIGHT,
+#endif
     NK_OVERLAY_ACT_SET_HUD,      /* value: 1 shows the performance HUD, 0 hides it */
     NK_OVERLAY_ACT_SET_READOUT,  /* value: 1 shows Ace Mode's speed readout, 0 hides it */
     NK_OVERLAY_ACT_SET_FULLSCREEN, /* value: 1 makes the game window fullscreen, 0 windowed */
@@ -243,6 +255,10 @@ typedef struct {
 typedef struct {
     float logical_width;
     float logical_height;
+#ifdef NK_PORT_MENU
+    const NkPortPage *pages;
+    unsigned page_count;
+#endif
     const char *title_name;      /* the game's name; NULL or "" shows no name */
     const char *disc_id;         /* NULL or "" shows none */
     int scaling;                 /* NK_OVERLAY_SCALING_* in use */
@@ -305,6 +321,9 @@ typedef struct {
     NkOverlayScreen screen;
     size_t cheat_index;
     NkUiId restore_focus;         /* focused on the next frame, then cleared */
+#ifdef NK_PORT_MENU
+    unsigned port_page;
+#endif
     bool turned;                  /* another page is up: the next frame shows it from its top */
     NkOverlayVramView vram;       /* the VRAM viewer's window */
     bool marked;                  /* the mark page asked for a mark and now says how it went */
@@ -332,6 +351,16 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_PROFILE NK_OVERLAY_ID(0x000106u)       /* developer mode only */
 #define NK_OVERLAY_ID_MARK NK_OVERLAY_ID(0x000107u)          /* where a mark can be reported */
 #define NK_OVERLAY_ID_CHEATS NK_OVERLAY_ID(0x000108u)        /* while the game's cheat file is loaded */
+#ifdef NK_PORT_MENU
+#define NK_OVERLAY_ID_PORT NK_OVERLAY_ID(0x000109u)
+#define NK_OVERLAY_ID_PORT_PAGE NK_OVERLAY_ID(0x000901u)
+#define NK_OVERLAY_ID_PORT_PAGE_SPAN 0x8u
+#define NK_OVERLAY_ID_PORT_ROW NK_OVERLAY_ID(0x000910u)
+#define NK_OVERLAY_ID_PORT_ROW_SPAN 0x10u
+#define NK_OVERLAY_ID_PORT_INDEX_BACK NK_OVERLAY_ID(0x000921u)
+#define NK_OVERLAY_ID_PORT_BACK NK_OVERLAY_ID(0x000920u)
+NkOverlayAction nk_overlay_page_port(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
+#endif
 #define NK_OVERLAY_ID_SCALING NK_OVERLAY_ID(0x000201u)      /* + 1 + NK_OVERLAY_SCALING_* per option */
 #define NK_OVERLAY_ID_SCALING_SPAN 0x8u
 #define NK_OVERLAY_ID_HUD NK_OVERLAY_ID(0x000210u)

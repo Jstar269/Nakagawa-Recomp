@@ -2175,6 +2175,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_OVERLAY_MENU_TITLE_UNNAMED "Paused"
 #define NK_UI_EN_OVERLAY_MENU_TITLE_UNNAMED_RUNNING "Menu"
 #define NK_UI_EN_OVERLAY_MENU_HINT_RUNNING "The game keeps running while you're in a room."
+#define NK_UI_EN_OVERLAY_MENU_PORT "Port: %s"
 #define NK_UI_EN_OVERLAY_MENU_SETTINGS "Settings"
 #define NK_UI_EN_OVERLAY_MENU_CONTROLS "Controls"
 #define NK_UI_EN_OVERLAY_MENU_MARK "Mark a problem here"

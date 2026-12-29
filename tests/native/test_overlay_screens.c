@@ -203,6 +203,68 @@ static bool held_cheat_row(size_t index, NkCheatInfo *row) {
     return true;
 }
 
+#ifdef NK_PORT_MENU
+static const NkPortPage port_page = {
+    .name = "sample", .title = "Pictures", .heading = NK_PORT_ACCENT, .count = 5,
+    .rows = {
+        {.kind = NK_PORT_TEXT, .label = "This port"},
+        {.kind = NK_PORT_TOGGLE, .label = "Stars"},
+        {.kind = NK_PORT_CHOICE, .label = "Sky", .count = 2, .choices = {"Day", "Night"}},
+        {.kind = NK_PORT_NUMBER, .label = "Clouds", .min = -2, .max = 2, .step = 2},
+        {.kind = NK_PORT_ACTION, .label = "Quit to library"}
+    }
+};
+
+static void test_port_menu(void) {
+    NkUi *ui = overlay_ui(1280, 800, 1.0f);
+    NkOverlayModel model = base_model(1280, 800);
+    NkOverlayState state;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_PORT), "no empty port entry");
+    model.pages = &port_page;
+    model.page_count = 1;
+    model.running = true;
+    CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_PORT), "no port over a running game");
+    model.running = false;
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_PORT);
+    (void)settle(ui, &state, &model);
+    CHECK(frame_has_text(ui, &state, &model, "NAKAGAWA RECOMP") &&
+          frame_has_text(ui, &state, &model, "PORT: SAMPLE"), "the menu names both");
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    (void)settle(ui, &state, &model);
+    CHECK(state.screen == NK_OVERLAY_SCREEN_PORT_LIST, "the port opens its index");
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    (void)settle(ui, &state, &model);
+    CHECK(state.screen == NK_OVERLAY_SCREEN_PORT && frame_has_text(ui, &state, &model, "Day"),
+          "the page shows its choice");
+    for (int finger = 0; finger <= 1; ++finger) {
+        NkUiRect box = {0};
+        CHECK(nk_ui_element_rect(ui, NK_OVERLAY_ID_PORT_ROW + 1, &box), "switch has a hit box");
+        NkUiEvent tap = {.type = NK_UI_EV_POINTER, .x = box.x + box.w / 2, .y = box.y + box.h / 2,
+                         .down = true, .finger = finger != 0};
+        nk_ui_push_event(ui, &tap);
+        (void)frame_with(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        tap.down = false;
+        nk_ui_push_event(ui, &tap);
+        NkOverlayAction a = frame_with(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        CHECK(a.kind == NK_OVERLAY_ACT_PORT && a.value == 1, "mouse and touch activate the switch");
+    }
+    for (int row = 1; row < 5; ++row) {
+        NkOverlayAction a = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+        CHECK(a.kind == NK_OVERLAY_ACT_PORT && a.value == row, "even the same words cannot press Quit");
+        a = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+        CHECK(a.kind == (row == 4 ? NK_OVERLAY_ACT_NONE : NK_OVERLAY_ACT_PORT_RIGHT), "step or action");
+        (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+    }
+    for (int i = 0; i < 2; ++i) {
+        (void)frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
+        (void)settle(ui, &state, &model);
+    }
+    CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_PORT, "Back restores focus");
+    nk_ui_destroy(ui);
+}
+#endif
+
 static void test_menu(void) {
     NkUi *ui = overlay_ui(1280, 800, 1.0f);
     NkOverlayModel model = base_model(1280.0f, 800.0f);
@@ -1542,6 +1604,12 @@ static void check_page_reachable(float scale, NkOverlayScreen screen, bool runni
         CHECK(false, "the pages' contexts open");
         return;
     }
+#ifdef NK_PORT_MENU
+    if (screen == NK_OVERLAY_SCREEN_PORT_LIST || screen == NK_OVERLAY_SCREEN_PORT) {
+        model.pages = &port_page;
+        model.page_count = 1;
+    }
+#endif
     model.title_name = title;
     model.developer = true;
     model.running = running;
@@ -2860,6 +2928,9 @@ int main(int argc, char **argv) {
         }
     }
     test_menu();
+#ifdef NK_PORT_MENU
+    test_port_menu();
+#endif
     test_settings();
     test_ace();
     test_display_rows();

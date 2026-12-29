@@ -231,7 +231,7 @@ endif
 # then the build is what it is without these lines. NK_PORT_CHECK=1 is for the port's author: the
 # build stops a listener that writes to guest memory. Checked here, before anything is compiled.
 # A pattern such as ../my-port/*.c stands for the files it finds.
-NK_PORT_API_VERSION := 1
+NK_PORT_API_VERSION := 2
 NK_PORT_SOURCES ?=
 NK_PORT_API ?=
 NK_PORT_CHECK ?= 0
@@ -242,8 +242,10 @@ ifneq ($(NK_PORT_NAMED)$(strip $(NK_PORT_API)),)
 ifeq ($(NK_PORT_NAMED),)
 $(error NK_PORT_SOURCES_MISSING: NK_PORT_API is set, but NK_PORT_SOURCES names no file)
 endif
+ifneq ($(strip $(NK_PORT_API)),1)
 ifneq ($(strip $(NK_PORT_API)),$(NK_PORT_API_VERSION))
-$(error NK_PORT_API_MISMATCH: the port asks for NK_PORT_API '$(strip $(NK_PORT_API))' and this Nakagawa offers $(NK_PORT_API_VERSION); see src/rt/nk_port.h)
+$(error NK_PORT_API_MISMATCH: the port asks for NK_PORT_API '$(strip $(NK_PORT_API))' and this Nakagawa offers 1 and $(NK_PORT_API_VERSION); see src/rt/nk_port.h)
+endif
 endif
 $(foreach file,$(NK_PORT_NAMED) $(NK_PORT_FILES),$(if $(filter %.c,$(file)),,$(error NK_PORT_SOURCE_NOT_C: '$(file)' in NK_PORT_SOURCES is no .c file)))
 $(foreach file,$(NK_PORT_NAMED),$(if $(wildcard $(file)),,$(error NK_PORT_SOURCE_NOT_FOUND: '$(file)' in NK_PORT_SOURCES does not exist. A path with a space can't be listed; use a relative path)))
@@ -253,7 +255,7 @@ nk_port_lower = $(strip $(eval nk_port_text := $(1))$(foreach pair,A.a B.b C.c D
 ifneq ($(words $(sort $(call nk_port_lower,$(NK_PORT_STEMS)))),$(words $(NK_PORT_STEMS)))
 $(error NK_PORT_SOURCES_SAME_NAME: two files in NK_PORT_SOURCES have the same name, or names that differ only in capital letters; each needs its own: $(NK_PORT_FILES))
 endif
-override CFLAGS += -DNK_PORT_API=$(NK_PORT_API_VERSION)
+override CFLAGS += -DNK_PORT_API=$(strip $(NK_PORT_API))
 ifeq ($(NK_PORT_CHECK),1)
 override CFLAGS += -DNK_PORT_CHECK
 endif

@@ -889,6 +889,9 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len);
  * the open handle, so the file cannot be swapped for a link between a check and the
  * open. NULL on refusal or failure. */
 FILE *nk_platform_open_regular_file(const char *path);
+#if defined(NK_PORT_API) && NK_PORT_API >= 2 && !defined(SR_LITE_PROFILE)
+bool nk_platform_file_has_one_name(FILE *file);
+#endif
 /* The same open for a file another program may be writing to. On Windows
  * nk_platform_open_regular_file refuses such a file, and keeps others from writing while it is
  * open; this one does neither (#5900). The caller checks that the bytes stayed as they were. */

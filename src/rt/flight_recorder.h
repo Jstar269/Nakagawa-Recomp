@@ -438,6 +438,9 @@ void sr_flight_set_timing_package(const char *package_id);
 void sr_flight_set_present_upscale(const char *mode);
 /* Stamps every later bundle once a cheat has applied during this run. */
 void sr_flight_note_cheats_applied(void);
+#ifdef NK_PORT_API
+void sr_flight_note_port_menu(void);
+#endif
 int sr_flight_class_enabled(uint32_t event_class);
 /* The armed classes, 0 while the recorder is disarmed. Only flight_recorder.c writes it. */
 extern uint32_t g_sr_flight_classes;

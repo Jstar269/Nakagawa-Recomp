@@ -272,6 +272,12 @@ NkOverlayAction nk_overlay_frame(NkUi *ui, NkOverlayState *state, const NkOverla
         state->screen = NK_OVERLAY_SCREEN_MENU;
     }
     switch (state->screen) {
+#ifdef NK_PORT_MENU
+    case NK_OVERLAY_SCREEN_PORT_LIST:
+    case NK_OVERLAY_SCREEN_PORT:
+        result = nk_overlay_page_port(ui, state, model);
+        break;
+#endif
     case NK_OVERLAY_SCREEN_SETTINGS:
         result = nk_overlay_page_settings(ui, state, model);
         break;

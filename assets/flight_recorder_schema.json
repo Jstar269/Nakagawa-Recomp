@@ -24,6 +24,7 @@
             "ace": {"type": "string", "pattern": "^v1(;[a-z][a-z0-9]*=[a-z0-9:]+)+$", "maxLength": 383},
             "present_upscale": {"type": "string", "enum": ["fsr1", "movie-fsr1", "movie-anime4k", "fsr1+movie-fsr1", "fsr1+movie-anime4k"]},
             "timing": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+            "port_menu": {"type": "boolean", "const": true, "description": "This run has a port's own menu pages."},
             "cheats_applied": {"type": "boolean", "const": true, "description": "At least one cheat applied during this run."}
           }
         }

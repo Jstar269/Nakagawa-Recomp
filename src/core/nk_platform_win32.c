@@ -2787,6 +2787,14 @@ static FILE *open_regular_file_sharing(const char *path, DWORD share) {
     return file;
 }
 
+#if defined(NK_PORT_API) && NK_PORT_API >= 2 && !defined(SR_LITE_PROFILE)
+bool nk_platform_file_has_one_name(FILE *file) {
+    BY_HANDLE_FILE_INFORMATION info;
+    return GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)), &info) &&
+           info.nNumberOfLinks == 1;
+}
+#endif
+
 FILE *nk_platform_open_regular_file(const char *path) {
     return open_regular_file_sharing(path, FILE_SHARE_READ);
 }

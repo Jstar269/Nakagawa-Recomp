@@ -46,6 +46,15 @@
 #define CONTROLS_ID_NOTE CONTROLS_ID(0x003004u)
 #define CONTROLS_ID_FOOT CONTROLS_ID(0x003005u)
 
+#ifdef NK_PORT_MENU
+#define MENU_ID_BRAND MENU_ID(0x001008u)
+#define MENU_ID_PORT_TITLE MENU_ID(0x00100Au)
+
+static bool has_port(const NkOverlayModel *model) {
+    return !model->running && model->pages && model->page_count && model->page_count <= NK_PORT_PAGES;
+}
+#endif
+
 #define OVERLAY_DASH "\xE2\x80\x94"
 
 static const char *nonempty(const char *text) {
@@ -87,6 +96,12 @@ static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner
         head += (model->invite_home + (model->invite_name != NULL) + (model->invite_note != NULL)) *
                 (NK_UI_SPACE_3 + nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper).line_height);
     }
+#ifdef NK_PORT_MENU
+    if (has_port(model)) {
+        entries++;
+        head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &eyebrow);
+    }
+#endif
     if (nonempty(model->disc_id) != NULL) head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &data);
     if (foot != NULL) head += card.gap + 2.0f * nk_ui_type(NK_UI_TYPE_FOOTNOTE, 0u).line_height;
     if (ace_lines > 0) {
@@ -143,6 +158,9 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
         NkUiLayout head = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                             nk_overlay_fit(), compact ? 0.0f : NK_UI_SPACE_1);
         if (nk_ui_begin_container(ui, MENU_ID_HEAD, &head, NULL)) {
+#ifdef NK_PORT_MENU
+            if (has_port(model)) nk_ui_eyebrow(ui, MENU_ID_BRAND, NK_UI_STR(SHARED_LAUNCHER_WORDMARK));
+#endif
             nk_ui_eyebrow(ui, MENU_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_MENU_EYEBROW));
             if (nonempty(model->title_name) != NULL) {
                 NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
@@ -237,6 +255,15 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
                                                  NK_UI_BUTTON_GROW | entry_size)) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_PROFILE, 0u);
             }
+#ifdef NK_PORT_MENU
+            if (has_port(model)) {
+                char name[NK_PORT_NAME + sizeof NK_UI_STR(OVERLAY_MENU_PORT)];
+                snprintf(name, sizeof name, NK_UI_STR(OVERLAY_MENU_PORT), model->pages[0].name);
+                if (nk_ui_button(ui, NK_OVERLAY_ID_PORT, nk_ui_frame_text(ui, name),
+                                 NK_UI_BUTTON_GROW | entry_size))
+                    nk_overlay_go(state, NK_OVERLAY_SCREEN_PORT_LIST, 0u);
+            }
+#endif
             if (nk_ui_button(ui, NK_OVERLAY_ID_QUIT, NK_UI_STR(OVERLAY_MENU_QUIT),
                              NK_UI_BUTTON_GROW | entry_size)) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_QUIT, 0u);
@@ -251,6 +278,95 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
     nk_overlay_page_end(ui, foot == NULL ? hint : "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     return result;
 }
+
+#ifdef NK_PORT_MENU
+static uint32_t port_colour(const NkUiTheme *theme, NkPortColour name) {
+    return name == NK_PORT_MUTED ? theme->muted : name == NK_PORT_ACCENT ? theme->accent_dark : theme->paper;
+}
+
+static void port_row(NkUi *ui, const NkPortRow *row, unsigned index, uint32_t colour,
+                     NkOverlayAction *result) {
+    NkUiId id = NK_OVERLAY_ID_PORT_ROW + index % NK_PORT_ROWS;
+    NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_BODY, colour);
+    label.wrap = true;
+    if (row->kind == NK_PORT_TEXT) {
+        nk_ui_text(ui, id, row->label, &label);
+        return;
+    }
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout layout = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(), nk_overlay_fit(),
+                                          NK_UI_SPACE_3);
+    layout.align_y = NK_UI_ALIGN_CENTER;
+    layout.padding_left = layout.padding_right = NK_UI_SPACE_3;
+    layout.padding_top = layout.padding_bottom = NK_UI_SPACE_1;
+    layout.height.min = NK_UI_CONTROL_HEIGHT;
+    bool focused = nk_ui_button_focused(ui, id);
+    if (nk_overlay_row_open(ui, id, &layout)) {
+        label.rgba = theme->paper;
+        nk_ui_text(ui, nk_ui_child_id(id, 1), row->label, &label);
+        if (row->kind == NK_PORT_TOGGLE) {
+            nk_ui_toggle_content(ui, id, NULL, row->value != 0, false);
+        } else if (row->kind != NK_PORT_ACTION) {
+            char number[sizeof "-2147483648"];
+            snprintf(number, sizeof number, "%d", row->value);
+            const char *value = row->kind == NK_PORT_CHOICE ? row->choices[row->value]
+                                                            : nk_ui_frame_text(ui, number);
+            nk_ui_text(ui, nk_ui_child_id(id, 2), value, &label);
+        }
+        nk_ui_end_container(ui);
+    }
+    NkUiNavDir dir = NK_UI_DIR_NONE;
+    NkOverlayRowInput input = nk_overlay_row_input(ui, id, focused, &dir);
+    if (input == NK_OVERLAY_ROW_ACTIVATE)
+        *result = nk_overlay_action(NK_OVERLAY_ACT_PORT, (int)index);
+    else if (input == NK_OVERLAY_ROW_STEP && row->kind != NK_PORT_ACTION &&
+             (dir == NK_UI_DIR_LEFT || dir == NK_UI_DIR_RIGHT))
+        *result = nk_overlay_action(dir == NK_UI_DIR_LEFT ? NK_OVERLAY_ACT_PORT_LEFT :
+                                                          NK_OVERLAY_ACT_PORT_RIGHT, (int)index);
+}
+
+NkOverlayAction nk_overlay_page_port(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model) {
+    const bool list = state->screen == NK_OVERLAY_SCREEN_PORT_LIST;
+    const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(OVERLAY_PROMPT_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, list ? NK_UI_STR(OVERLAY_PROMPT_SELECT) : NK_UI_STR(OVERLAY_PROMPT_CHANGE)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(OVERLAY_PROMPT_BACK)}
+    };
+    NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (!has_port(model) || state->port_page >= model->page_count) {
+        nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, 0u);
+        return nk_overlay_page_menu(ui, state, model);
+    }
+    if (nk_overlay_page_begin(ui, model, 640.0f) <= 0.0f) return result;
+    const NkPortPage *p = &model->pages[state->port_page];
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    if (list) {
+        nk_ui_eyebrow(ui, MENU_ID_BRAND, NK_UI_STR(SHARED_LAUNCHER_WORDMARK));
+        nk_ui_text_role(ui, MENU_ID_PORT_TITLE, p->name, NK_UI_TYPE_TITLE, theme->paper);
+        for (unsigned i = 0; i < model->page_count; ++i) {
+            if (nk_ui_button(ui, NK_OVERLAY_ID_PORT_PAGE + i, model->pages[i].title, NK_UI_BUTTON_GROW)) {
+                state->port_page = i;
+                nk_overlay_go(state, NK_OVERLAY_SCREEN_PORT, 0u);
+            }
+        }
+    } else {
+        nk_overlay_eyebrow(ui, MENU_ID_BRAND, NK_UI_STR(SHARED_LAUNCHER_WORDMARK), p->name, theme->muted);
+        NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, port_colour(theme, p->heading));
+        title.wrap = true;
+        nk_ui_text(ui, MENU_ID_PORT_TITLE, p->title, &title);
+        for (unsigned i = 0; i < p->count; ++i)
+            port_row(ui, &p->rows[i], state->port_page * NK_PORT_ROWS + i, port_colour(theme, p->text), &result);
+    }
+    if (nk_ui_button(ui, list ? NK_OVERLAY_ID_PORT_INDEX_BACK : NK_OVERLAY_ID_PORT_BACK,
+                     NK_UI_STR(OVERLAY_BUTTON_BACK), 0u) ||
+        nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+        if (list) nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_PORT);
+        else nk_overlay_go(state, NK_OVERLAY_SCREEN_PORT_LIST, NK_OVERLAY_ID_PORT_PAGE + state->port_page);
+    }
+    nk_overlay_page_end(ui, "", prompts, sizeof prompts / sizeof prompts[0]);
+    return result;
+}
+#endif
 
 /* The PSP column's width and the gap between a controls row's cells. */
 #define CONTROLS_PSP_WIDTH 96.0f

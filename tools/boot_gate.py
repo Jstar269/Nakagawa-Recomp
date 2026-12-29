@@ -250,6 +250,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         reasons.append("present-upscale-run")
     if timing_package:
         reasons.append("timing-package-run")
+    if "port_menu" in phases:
+        reasons.append("port-menu-run")
     if cheats_applied:
         reasons.append("cheats-applied-run")
     if mods:

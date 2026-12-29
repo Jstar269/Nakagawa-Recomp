@@ -458,6 +458,14 @@ class RecorderBundleTests(unittest.TestCase):
         self.assertEqual(odd["runtime"]["enhancements"], {"ace": "v1;wideshape=2?1?9?"})
         self.assertNotIn("\\", raw)
 
+    def test_port_pages_stamp_the_run(self):
+        source = HARNESS_MAIN.replace("sr_flight_init();", "sr_flight_init(); sr_flight_note_port_menu();")
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _, _ = self._build_and_dump(
+                Path(tmp), "menu", ["-DNK_PORT_API=2", f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source)
+        self.assertEqual(bundle["runtime"]["enhancements"], {"port_menu": True})
+        flight_diff.validate_bundle(bundle)
+
     def test_the_first_fatal_record_stays_the_reason(self):
         """#5913: a stop that is recorded again on its way out keeps its first record."""
         source = (

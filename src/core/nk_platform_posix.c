@@ -2134,6 +2134,13 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
     return true;
 }
 
+#if defined(NK_PORT_API) && NK_PORT_API >= 2 && !defined(SR_LITE_PROFILE)
+bool nk_platform_file_has_one_name(FILE *file) {
+    struct stat st;
+    return fstat(fileno(file), &st) == 0 && st.st_nlink == 1;
+}
+#endif
+
 FILE *nk_platform_open_regular_file(const char *path) {
     if (!path || !*path) return NULL;
 #if defined(__ANDROID__)

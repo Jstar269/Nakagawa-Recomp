@@ -99,7 +99,7 @@
     X("SR_DIRECT_STATE_INSIDE", "number", "unset", "state_direct.c", "Test-only (#2146): a hexadecimal NID; only points at which a thread waits inside that import count for a direct state.") \
     X("SR_DIRECT_STATE_SKIP", "number", "0", "state_direct.c", "Test-only (#2146): the first n points at which a direct state could be taken after the request are passed over, so a test reaches other places of the program.") \
     X("SR_DISC_DIGEST", "string", "unset (the run hashes the disc image itself)", "iso_public.c", "Set by the launcher for direct save states: the library's check of the disc image (a stamp of the file, its SHA-1 and CRC-32), 112 hex digits.") \
-    X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
+    X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,nk_port.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
     X("SR_DISPLOG", "flag-presence", "off", "guest_interp.c,recomp.c", "Logs each guest dispatch with target, source pc and return address to stderr.") \
     X("SR_DLGLOG", "flag-presence", "off", "debug.h,hle_utility.c,savedata.c", "Prints diagnostic lines to stderr for utility dialogs and savedata dialog calls.") \
     X("SR_EXEC_SHARE_JSON", "path", "unset (no JSON written)", "perf.c", "File to which the execution-share profile is written as JSON at exit.") \
@@ -194,7 +194,7 @@
     X("SR_GUEST_MEMORY_CHANNEL", "string", "unset", "gui.c", "Optional local shared guest-memory channel set by the player for a vblank-synchronized host read callback.") \
     X("SR_HDR", "string", "off", "gpu_sdl3vk/sdl3vk.c", "HDR10 output: white in cd/m2 (80 to 500), or off. Enhanced and Ace only, on a display that offers HDR10; the picture stays SDR below that white.") \
     X("SR_HEADLESS", "flag-nonzero", "off", "audio_sdl3.c,gui.c,sched.c", "Marks the run headless: silent audio, headless presenter and no pause UI (audio check wants exactly 1).") \
-    X("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "string", "unset (off)", "cheats.c,gui.c,sched.c", "Requests the headless presented-frames acceptance checkpoint; any non-empty value enables it. Cheats are refused for such a run.") \
+    X("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "string", "unset (off)", "cheats.c,gui.c,nk_port.c,sched.c", "Requests the headless presented-frames acceptance checkpoint; any non-empty value enables it. Cheats and port menu pages are refused for such a run.") \
     X("SR_HEAP_BASE", "number", "first page-aligned address after the loaded image", "hle.c", "Hexadecimal base address for the user heap partition.") \
     X("SR_HEAP_DIAG", "flag-presence", "off", "recomp.c", "When set, prints live heap blocks and rejected foreign frees to stderr.") \
     X("SR_HEAP_REUSE_OFF", "flag-presence", "off (heap free-list reuse enabled)", "recomp.c", "Disables guest heap block reuse so free is a no-op, restoring bump-only allocation.") \
