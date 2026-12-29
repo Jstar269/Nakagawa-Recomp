@@ -277,7 +277,7 @@ static void test_empty_entry_can_stop_confirmation(const char *root) {
     path_join(empty, sizeof(empty), folder, "empty");
     path_join(zip, sizeof(zip), root, "confirm-empty.zip");
     CHECK(nk_platform_mkdir_p(empty), "make an empty confirmation entry");
-    CHECK(nk_zip_write_watched(folder, NULL, 0u, zip, 0x5964u, 0x7a00u,
+    CHECK(nk_zip_write_watched(folder, NULL, 0u, zip, 0x5964u, 0x7a00u, NULL,
                                NULL, NULL, &watch, &err) == NK_ZIP_ERR_STOPPED && calls == 2u,
           "cancel is seen before confirming an empty folder");
     CHECK(!nk_platform_file_exists(zip), "stopped confirmation leaves no archive");
@@ -508,6 +508,59 @@ static void test_sync_reports_an_earlier_error(const char *root) {
     CHECK(f && fgetc(f) == EOF && ferror(f), "the stream has an error");
     CHECK(f && !nk_platform_sync_file(f), "a stream with an error does not sync");
     if (f) fclose(f);
+}
+
+/* An archive's comment comes back as it was written, and changes neither its entries nor the digest
+   of them. One that is too long is not written, and one that isn't text reads as none. */
+static void test_comment(const char *root) {
+    char tree[1024], zip[1024], path[1024], *longest;
+    const char *const units[] = {"SAVE/A.BIN"};
+    uint8_t before[32], after[32];
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    size_t entries = 0;
+    path_join(tree, sizeof(tree), root, "comment");
+    path_join(zip, sizeof(zip), root, "comment.zip");
+    path_join(path, sizeof(path), tree, "SAVE/A.BIN");
+    write_file(path, "a save", 6);
+    CHECK(nk_zip_write_paths(tree, units, 1u, zip, 0u, 0u, &entries, NULL, &err) == NK_ZIP_OK &&
+              nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK, "an archive without a comment");
+    CHECK(strcmp(nk_zip_reader_comment(reader), "") == 0, "no comment reads as \"\"");
+    CHECK(reader && nk_zip_reader_digest(reader, before, &err) == NK_ZIP_OK, "its digest");
+    nk_zip_reader_close(reader);
+    reader = NULL;
+    CHECK(nk_zip_write_watched(tree, units, 1u, zip, 0u, 0u, "what this is\n", &entries, NULL, NULL,
+                               &err) == NK_ZIP_OK && entries == 2u &&
+              nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK, "an archive with a comment");
+    CHECK(strcmp(nk_zip_reader_comment(reader), "what this is\n") == 0, "the comment comes back");
+    CHECK(reader && nk_zip_reader_verify(reader, &err) == NK_ZIP_OK &&
+              nk_zip_reader_digest(reader, after, &err) == NK_ZIP_OK &&
+              memcmp(before, after, sizeof(before)) == 0, "the digest is of the entries alone");
+    nk_zip_reader_close(reader);
+    reader = NULL;
+
+    longest = (char *)calloc(NK_ZIP_MAX_COMMENT + 2u, 1u);
+    if (!longest) exit(1);
+    memset(longest, 'c', NK_ZIP_MAX_COMMENT);
+    CHECK(nk_zip_write_watched(tree, units, 1u, zip, 0u, 0u, longest, NULL, NULL, NULL, &err) ==
+              NK_ZIP_OK && nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              strcmp(nk_zip_reader_comment(reader), longest) == 0, "the longest comment");
+    nk_zip_reader_close(reader);
+    reader = NULL;
+    longest[NK_ZIP_MAX_COMMENT] = 'c';
+    CHECK(remove(zip) == 0 &&
+              nk_zip_write_watched(tree, units, 1u, zip, 0u, 0u, longest, NULL, NULL, NULL, &err) ==
+                  NK_ZIP_ERR_ARGUMENT && nk_platform_path_missing(zip), "a longer one is refused");
+    free(longest);
+    {
+        TItem items[] = {{"A.BIN", 0u, "a save", 6u, NULL, 0u, NULL, 0u}};
+        static TZip z;
+        tzip_build_ex(&z, items, 1u, "ab", false);
+        z.buf[z.size - 2u] = 0u;
+        CHECK(nk_zip_reader_open_memory(&reader, z.buf, z.size, &err) == NK_ZIP_OK &&
+                  strcmp(nk_zip_reader_comment(reader), "") == 0, "a comment that isn't text");
+        nk_zip_reader_close(reader);
+    }
 }
 
 static void test_writer_refusals(const char *root) {
@@ -1254,6 +1307,7 @@ int main(void) {
 #endif
     test_sync_reports_an_earlier_error(root);
     test_empty_entry_can_stop_confirmation(root);
+    test_comment(root);
     test_writer_refusals(root);
     test_name_refusals();
     test_duplicate_refusals();

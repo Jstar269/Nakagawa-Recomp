@@ -1198,6 +1198,7 @@ typedef struct {
     const char *steam_art_key_note;  /* where the key is kept, or what went wrong with it */
     const char *shared_cache_size;
     const char *tools_size;
+    bool tools_packed;           /* this copy unpacks its tools again (#4266) */
     const char *cover_art_cache_size;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
@@ -1595,6 +1596,10 @@ typedef struct {
 typedef struct {
     bool in_progress;
     bool asking_cancel;
+    /* The ZIP's own packed tools are unpacked, not downloaded (#4266): one bar, no single items. */
+    bool unpacking;
+    /* Only the problem report page waits for it, so no build starts afterwards. */
+    bool report_only;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
     bool go_offline;            /* the card says so and Download is off (#4959) */
@@ -2573,6 +2578,7 @@ typedef struct {
     size_t total;               /* games waiting or building */
     bool paused;                /* a build could not start: Resume goes on */
     bool tools_cancelled;       /* the first game's build tools request was cancelled */
+    bool tools_packed;          /* that was the unpacking of this copy's own tools (#4266) */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
     NkHostKind host;            /* as PlayerUiLibraryModel.host */

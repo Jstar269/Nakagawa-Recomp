@@ -369,8 +369,10 @@ that is running when it can: close it, then start the other. While a game holds 
 change it either. A stopped game holds the stick until its program has really ended.
 
 **Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
-`nakagawa-saves.json` is missing beside it, no game starts and the Saves page changes nothing: both name the
-folder the file belongs in.
+`nakagawa-saves.json` or `Memory Stick` is missing from it, moved or renamed for example, no game starts and the
+Saves page changes nothing: both name the folder it belongs in. A game also needs permission to read and change
+your saves. After copying them from another account, check the permissions on the folder named on the
+error card. On desktop, **Open save folder** opens that folder.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
@@ -584,7 +586,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 
 | Folder | Holds | To remove it |
 | --- | --- | --- |
-| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside, or deletes them if you choose that ([below](#factory-reset)). |
+| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded or unpacked build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside, or deletes them if you choose that ([below](#factory-reset)). |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
 | `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
 | `config/` | `settings.json`, and `go-offline` while [Go offline](ONLINE_FEATURES.md#go-offline) is on | **Factory reset**, or delete the folder |
@@ -596,13 +598,26 @@ from a 3DS build is named `nakagawa-build-for-…`, and the next 3DS build of th
 
 Before play, Nakagawa backs up the game's saves if they changed since the last automatic backup.
 On the shared Memory Stick these are only this game's saves, so another game's saves never start or
-fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game can copy them from its
-disc again. A homebrew program's own folder there is in it, because it holds the program's saves;
-when it is too big for a backup, the library says that the automatic backup failed.
-A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's folders in
-`PSP/GAME` when they fit beside the saves; one that doesn't is left out and named. **Remove from library**
-never deletes a folder that is too big for a backup, also when you chose **Delete without a backup**: it stays on the
-shared stick, and the message names it.
+fill one. A game whose saves aren't there yet, and on Android every game, has them in a folder of its
+own, and the same rules hold for it. Files that a disc game installed in `PSP/GAME` are not in the
+backup: the game can copy them from its disc again. The same goes for installed data that you copied from
+a PSP, which keeps it beside the saves in `PSP/SAVEDATA`. Nakagawa checks for a folder with `PARAM.SFO`,
+game data besides the pictures and sound, and no subfolders. It treats it as installed data only if every
+file except `PARAM.SFO` matches a file in the disc's `PSP_GAME/INSDIR` by name, size and contents.
+If the comparison fails, Nakagawa treats the folder as a save.
+A homebrew program keeps its saves among its own files, in its folder in `PSP/GAME`. Nakagawa knows those
+files from the copy it made when you added the program, so this backup and **Back up saves** hold only what
+the program wrote or changed there; when that is too big for one, the library says that the automatic backup
+failed. A save that already was in the folder when you added the program stays one of its own files, in that
+copy, until the program changes it. **Restore** puts just these files back, each in its place, and leaves the rest of the folder as it
+is, also a file that the program first changed after the backup. If the program was changed or removed after the backup, they are not restored, and the message names
+the folder; add the program again as it was, start it once, and restore then. When Nakagawa can't tell the
+files apart, because its copy is gone or another version is in the folder, the backup holds the whole folder.
+A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
+when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
+never deletes a folder on the shared stick that is left out like this, also when you chose **Delete
+without a backup**: it stays there, and the message names it. In a game's own folder it asks first whether
+everything goes without a backup.
 **Settings > Game > Auto save backups** keeps five versions per game by
 default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
 automatic backups. Only **Before play**
@@ -1508,14 +1523,17 @@ settings, create an empty file named `portable.txt` in the same folder as `nakag
   `portable.txt` marker aside. Remove the explicit data-root option from the launch command if you used one.
   Neither action copies your data. Check **About** before saving; the profiles are separate.
 - **About** shows the data folder in use and says when it is the portable one.
+- You can move the whole program folder, also to another drive letter, while the player is closed. The library has
+  full paths, so at its next start the player looks for what is missing in `data` as it is now: the discs Nakagawa
+  keeps there (a compressed image it expanded, a converted package, a homebrew program) and the files it unpacked
+  from a disc. It takes only the same disc, at the same place in `data`, with the same size, disc ID and version, and
+  saves the new paths. It looks nowhere else: when a disc image of your own has another path now, add it again.
 - When updating without a data-root override, close both players and back up the entire portable data folder first.
   Unpack the new version separately, then copy `portable.txt` and the whole `data` folder beside the new executable
   before launching it. If you use an explicit data root, verify it in **About** and back up that root instead.
-  The copied library can still point into the old install. Re-add affected images from the paths you plan to
-  keep. If re-adding a supported disc preserves its old staging path, run
-  `nakagawa_player.exe --stage-only --iso="<retained image>" --user-data-root="<new data root>"` from the new
-  install and check that the printed `STAGED_ROOT` is under the new data folder. Keep the old install until you
-  verify that both disc images and staged inputs resolve outside it.
+  The copied library points into the old install as long as that is there. Once you have deleted or moved the old
+  install, the next start finds everything in the new `data` folder as above. Move a disc image of your own out of
+  the old install first, and add it again from its new place.
 
 ### Start a game from another launcher
 
@@ -1590,7 +1608,8 @@ with no options it opens the launcher window and your usual library.
   is written, and a `.cso`, `.zso` or `.chd` once it is expanded, after which the expansion is removed again
   (`DISC_IMAGE_WRONG_DISC`). A compressed image that holds no PSP game, or names no disc ID, is refused as well,
   and that also leaves the folder as it was. It then sets up the game's files, and builds the game for your PC with the build tools in
-  the ZIP's `prereqs\` folder, without a window and without asking anything. It prints `progress <0 to 1> <text>`
+  the ZIP (unpacked into `tools\` in the folder given with `--user-data-root` the first time), without a window and
+  without asking anything. It prints `progress <0 to 1> <text>`
   lines as it goes and ends with the reason when it stops. `--game` is the same as `--iso`. The authentic build is
   always made; when the settings choose Ace for the game, its Ace build follows. Run again with nothing to do, it
   says `Already built: the game` (and `Already built: its Ace build` with Ace) and exits 0; after an update of
@@ -2402,7 +2421,8 @@ it needs all of the following:
   entry is skipped, because it names a folder under the one the player started from.
 - On a Windows release install (the player in `bin/` with `source/` beside it, from the
   ZIP or the installer), BUILD GAME and **Report a problem** run only the release's
-  own Python in `prereqs/` or the one the player downloaded into its data folder. They
+  own Python, from `prereqs/` or from the folder the ZIP's tools are unpacked into (below),
+  or the one the player downloaded into its data folder. They
   never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
   Without one of their own, BUILD GAME offers the download and **Report a problem**
@@ -2421,10 +2441,33 @@ artifacts with their pinned version, size and SHA-256, and every file listed in
 its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
-does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
+does not hash the bundled files, about 730 files and 130 MB, so a build starts at once;
+packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components; **Open license texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
+
+The Windows ZIP holds the build tools and the source tree packed, so that unpacking the download
+takes seconds ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)): `prereqs/build-tools.zip`
+and `source.zip`, with `prereqs/unpack-list.txt` naming every file of the two folders with its size and
+SHA-256. The library and the demos work at once. The first BUILD GAME on a game's page, `--prepare` or
+**Report a problem** unpacks both archives to `tools\<name>\` in the data folder (`bin\data\tools\` in a
+portable copy), shows **Unpacking the build tools** with a progress bar and **Cancel**, and then goes on by
+itself. A build that the setup wizard or the build queue starts unpacks them behind the page you have open.
+`<name>` is the start of the list's own SHA-256.
+
+- The folder gets its name only when every file in it matches the list and is on the disk. A
+  **Cancel**, a full disk, a crash or a power cut leaves nothing a build would use, and the next try
+  starts over. With too little free space the player says so before it writes anything.
+- The ZIP's own folder is only read, so it can be read-only. A file there that differs from the list
+  is refused with `PREREQUISITE_BUNDLE_INVALID`.
+- A second window waits for the first one's unpacking and uses its result.
+- After an update the first build unpacks the new release's tools. The old folder is deleted once the
+  new one is checked, unless a build runs.
+- The tools take about 270 MB there. **Remove build tools** deletes them; the next build unpacks them
+  again.
+
+The installer, the Linux archive and a source checkout hold their folders unpacked and use them in
+place.
 
 When a pinned Windows prerequisite is missing, BUILD GAME opens one consent
 card showing each component's name, version, source host, download size, and
@@ -2463,8 +2506,8 @@ release, pinned by URL, size and SHA-256 ([#1285](https://github.com/Jstar269/na
 The CPython entry also names the exact Windows build inputs for the libraries in its runtime
 (`bundled_sources`), and `source_notices` copies licence files out of the pinned sources for the
 packages whose binaries carry none. The player never downloads them. A release publishes them as one archive next to its zip, and
-the zip's bundled build tools leave out the GFDL-licensed manuals in `share/doc`, `share/info`
-and `share/man` while keeping every licence file; the policy is in
+the zip's bundled build tools leave out what no game build uses, such as the C++ compiler and the
+GFDL-licensed manuals in `share/doc`, `share/info` and `share/man`, while keeping every licence file; the policy is in
 [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy).
 
 Archives are unpacked only after their hash matches, and every member must be a

@@ -359,6 +359,13 @@ static bool launch_parent_directory(const char *path, char *out_path, size_t out
     return true;
 }
 
+/* The folder this program is in. A release keeps the fonts there that its demos share (#5987). */
+static bool launch_program_folder(char *out_path, size_t out_size) {
+    char program[NK_MAX_PATH];
+    return nk_platform_get_executable_path(program, sizeof(program)) &&
+           launch_parent_directory(program, out_path, out_size);
+}
+
 /* Resolve validated roots relative to the parent of SR_DATAROOT and encode the
  * narrow process transport consumed by HLE. The bounded tab-delimited row is
  * host path, mount, precedence, primary-root skip flag, exclusion count, then
@@ -1962,7 +1969,8 @@ NkResult nk_launch_prepare_session_with_declarations(
 
     /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
        <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
-       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
+       launch's asset root, the per-user data folder, holds none), else for a bundled demo the
+       fonts beside the player: its asset root is the demos folder. The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
@@ -1971,7 +1979,8 @@ NkResult nk_launch_prepare_session_with_declarations(
         char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
         int fw = -1;
-        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root)) &&
+            !(session->showcase_package && launch_program_folder(bundled_root, sizeof(bundled_root)))) {
             bundled_root[0] = '\0';
         }
         if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
@@ -2091,6 +2100,14 @@ NkResult nk_launch_prepare_session_with_declarations(
             snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", paths.stick);
         } else {
             session->shared_stick_saves[0] = '\0';
+            /* Windows gives no real path of a folder that this account may not open, so a saves
+               folder of somebody else stops the start here and not at the stick's lock (#5988). */
+            if (nk_memstick_layout_resolve_paths(&paths) && nk_memstick_saves_denied(&paths)) {
+                snprintf(session->last_error, sizeof(session->last_error),
+                         "SAVES_FOLDER_NOT_WRITABLE");
+                nk_title_catalog_snapshot_release(&title_snapshot);
+                return NK_ERROR_IO;
+            }
         }
     } else if (session->memstick_root[0] == 0) {
         char saves_root[NK_MAX_PATH];
@@ -2661,6 +2678,13 @@ static bool launch_stick_writable(const NkMemstickPaths *paths) {
            (!nk_platform_dir_exists(savedata) || dir_takes_a_file(savedata));
 }
 
+/* The record can't be read, or the lock file not opened: the saves folder is where to look when
+   that is because it belongs to somebody else (#5988). */
+static void launch_stick_refuse_io(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    snprintf(session->last_error, sizeof(session->last_error), "%s",
+             nk_memstick_saves_denied(paths) ? "SAVES_FOLDER_NOT_WRITABLE" : "SAVES_LAYOUT_IO");
+}
+
 /* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
    move, plan it when it has not begun, copy it in bounded steps and promote it. */
 static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
@@ -2677,7 +2701,8 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
                              existing.state == NK_MEMSTICK_STATE_MOVING);
     nk_memstick_layout_free(&existing);
     if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) {
-        launch_stick_keep_codes(session->last_error);
+        if (read == NK_MEMSTICK_LAYOUT_IO) launch_stick_refuse_io(session, paths);
+        else launch_stick_keep_codes(session->last_error);
         return false;
     }
     session->last_error[0] = '\0';
@@ -2685,7 +2710,7 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
         /* Only another holder is "in use": a lock file that cannot be opened is the saves
            folder's own failure. */
         if (session->shared_stick_lock.failure != NK_FILE_LOCK_HELD) {
-            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            launch_stick_refuse_io(session, paths);
             return false;
         }
         char title[NK_MAX_TITLE_LEN];

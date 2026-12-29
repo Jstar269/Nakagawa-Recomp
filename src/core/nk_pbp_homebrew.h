@@ -272,6 +272,33 @@ typedef enum {
 NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const char *folder,
                                                    const char *memstick_root);
 
+/* What a program wrote or changed in its own PSP/GAME folder on a Memory Stick: where its saves are
+ * (#5625). Every other file there holds the bytes its import has for it, so it is no save and can be
+ * put back from the import. */
+typedef struct {
+    char **paths;     /* files, and whole folders that the import doesn't have: "/"-separated, relative
+                         to the folder, sorted within each folder */
+    size_t count;
+    char version[65]; /* the SHA-256 of the import's manifest: which state of the program it is */
+} NkPbpHomebrewWritten;
+
+/* Reads every file there that has the size of the one the import has. go_on (NULL for none) is asked
+ * before each; false stops. False, with nothing to free, also when this can't be told: there is no
+ * import, manifest or folder; the folder has an EBOOT.PBP that isn't the import's, or a file that the
+ * import of another version put there and the next launch replaces; one of the import's folders there
+ * has a link, an entry that can't be read or more entries than two imports may have; or memory ran
+ * out. */
+bool nk_pbp_homebrew_written(const char *iso_path, const char *folder, const char *memstick_root,
+                             bool (*go_on)(void *context), void *context,
+                             NkPbpHomebrewWritten *out);
+void nk_pbp_homebrew_written_free(NkPbpHomebrewWritten *written);
+
+/* Whether files that the program of this `version` wrote fit it as it is now: the import beside
+ * iso_path is that version, and the folder on the Memory Stick has its EBOOT.PBP, or none, and then
+ * the next launch puts the program's own files there. Reads only. */
+bool nk_pbp_homebrew_is_version(const char *iso_path, const char *folder, const char *memstick_root,
+                                const char *version);
+
 /* Name what has the PSP/GAME folder a program wants, for a refusal: "PSP/GAME/<folder>" as the
  * stick spells it, and " (<title>)" when its EBOOT.PBP gives a title. No host path. */
 void nk_pbp_homebrew_stick_occupant(const char *folder, const char *memstick_root, char *out,

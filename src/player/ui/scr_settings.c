@@ -5258,7 +5258,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
             }
             if (settings_storage_row(ui, SET_ID_TEXT + 0xCDu, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-                                     NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
+                                     model->tools_packed ? NK_UI_STR(SETTINGS_TOOLS_SIZE_UNPACKED_FORMAT)
+                                                         : NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
                                      model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), 0u,
                                      PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
                                      model->go_offline ? PLAYER_UI_ID_SETTINGS_BACK
@@ -5573,10 +5574,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS:
     default:
         scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), theme->warning);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_REMOVE_TOOLS_TITLE),
+        nk_ui_text_role(ui, FLOW_ID_TITLE,
+                        model->tools_packed ? NK_UI_STR(SETTINGS_REMOVE_TOOLS_UNPACKED_TITLE)
+                                            : NK_UI_STR(SETTINGS_REMOVE_TOOLS_TITLE),
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        NK_UI_STR(SETTINGS_REMOVE_TOOLS_LEAD),
+                        model->tools_packed ? NK_UI_STR(SETTINGS_REMOVE_TOOLS_UNPACKED_LEAD)
+                                            : NK_UI_STR(SETTINGS_REMOVE_TOOLS_LEAD),
                         NK_UI_TYPE_BODY, theme->muted);
         if (scr_flow_foot(ui)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),

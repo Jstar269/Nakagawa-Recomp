@@ -600,6 +600,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
 #: that a gate runs (``ci_paths._is_unexecuted_test``), and this table runs none.
 TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...]]] = {
     # A source tree, through a loop over pairs, a pattern of another module, or a parameter.
+    "bundle_build_inputs": {"self.prefix / folder": ()},  # the build tools' own headers
     "build_system_parity": {"ROOT / folder": (("src", "*", True), ("src", "*.[ch]", True))},
     "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
@@ -623,6 +624,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},
     "player_package_route": dict.fromkeys((
+        "stage", "stage / 'source'", "unpacked", "source_root",  # a staged release, and the tree's own fonts
         "package", "package_dir", "self.prebuilt", "self.program", "self.user_root"), ()),
     "prep_fail_closed": dict.fromkeys(("path", "root"), ()),
     "production_smoke": {"directory": ()},
@@ -636,6 +638,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "sched_invariants": {"build_root": ()},
     "showcase": dict.fromkeys(("build", "package_dir"), ()),
     "stage_install": dict.fromkeys((
+        "self.stage", "folder", "repository",  # a staged release, and the repository's own pages
         "dest", "self.repo / 'assets' / 'fonts' / 'ui'", "stage", "top"), ()),
     "title_qualification": {"tq.TITLE_DIR": ()},
     "validate_assets": {"tree": ()},

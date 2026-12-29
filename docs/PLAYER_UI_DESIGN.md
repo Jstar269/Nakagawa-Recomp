@@ -858,7 +858,9 @@ Restore and Add a save back the saves up first. A restore whose backup finds tha
 them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
-folder back. Add a save makes its copy beside the save folder too.
+folder back. A backup that left out installed data or a homebrew program's own files (#5625) is put back save by save
+instead: the rest of the folder stays, and what each save replaces goes to `<folder>-aside-<date>`. Add a save makes its
+copy beside the save folder too.
 
 Back up, Restore and Add a save run on a worker (#6086). Meanwhile the card shows "Copying your saves" in `BODY`
 `paper`, the backup's date or the save's name in `muted`, how far it is as a number and a bar (the bar only sweeps until
@@ -936,7 +938,9 @@ title uses, belong to no game or are not on the stick. Each one is the title's f
 on, by its whole name, unless its name makes it another library game's: that one stays the
 other game's, and the result names it. The ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
-another game uses them or they are shared. A homebrew program in the library whose import
+another game uses them or they are shared. What a homebrew program wrote in its `PSP/GAME`
+folder goes back file by file, and not at all when the program there is not the one the backup
+was made with, which the result says by the folder's name. A homebrew program in the library whose import
 can't be read still counts as a user of its `PSP/GAME` folder, so Remove and RESTORE leave that
 folder; when nothing says which folder is its own, Remove leaves every one. ADD A SAVE puts
 the save in the stick's `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not

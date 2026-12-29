@@ -952,6 +952,7 @@ typedef enum {
     PLAYER_PREREQ_CONSENT,
     PLAYER_PREREQ_BOOTSTRAP,
     PLAYER_PREREQ_DOWNLOAD,
+    PLAYER_PREREQ_UNPACK,      /* the ZIP's own packed tools (#4266): no consent, no download */
     PLAYER_PREREQ_INSTALLED,
     PLAYER_PREREQ_FAILED,
     PLAYER_PREREQ_CANCELLED
@@ -984,6 +985,11 @@ typedef struct {
     bool from_queue;
     bool pinned;
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* The problem report page waits for the unpacking, with a build or alone (#4266). */
+    bool open_report;
+    /* The unpacking just ended well, for the build that resumes: a file that is gone again by
+       then is taken by another program, and unpacking once more would not end. */
+    bool unpacked;
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -1139,8 +1145,10 @@ typedef enum {
                                          card names (leave_out_saves) out of the first move */
     PLAYER_ERROR_RETRY_PLAY,          /* "Play anyway" (#5919): launch subject_disc_id, whose save
                                          to bring in the card names */
-    PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER /* "Open data folder" (#5056): show the data folder in
+    PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER, /* "Open data folder" (#5056): show the data folder in
                                          use in a file manager; the card stays, and needs no game */
+    PLAYER_ERROR_RETRY_OPEN_SAVES     /* "Open save folder" (#5988): show the saves folder, in
+                                         which the card says what to look at; the card stays */
 } PlayerErrorRetry;
 
 /* The choices one start runs with ("Play without the pack", "Start without these saves", Add and
@@ -1859,6 +1867,7 @@ struct PlayerApp {
     /* Directory holding the player executable; the package builder finds
        tools/nk_cli.py relative to it. Empty when unknown. */
     char install_root[MAX_PATH_LEN];
+    bool tools_packed;      /* this ZIP holds its build tools packed (#4266); set with install_root */
     /* The folder this process was started with --user-data-root, absolute, or empty
        for the default (or portable) folder. A Steam shortcut passes it on (#2152). */
     char user_data_root[MAX_PATH_LEN];
@@ -2704,8 +2713,11 @@ typedef enum {
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
  * (nk_memstick_layout.h):
- * - OLD_FOLDER: there is no record and no shared stick. Every action works on <saves>/<slot>, as
- *   before.
+ * - OLD_FOLDER: there is no record and no shared stick, as always on Android. Every action works on
+ *   <saves>/<slot>, all of which is the game's. Its backups leave out what they do on the stick
+ *   (below), and the archive's comment then says so: Restore puts such a backup back unit by unit,
+ *   and one of the whole folder in the place of the folder. Remove with saves deletes the folder, so
+ *   it needs a backup of all of it, or asks.
  * - MOVING: the first move to the shared stick is under way, or stopped before its end (the
  *   refusal tells which by the stick lock: a game's start finishes it). Back up and Open save folder work
  *   on the old folder; Restore, Add a save and Remove with saves refuse with SAVES_NOT_MOVED,
@@ -2715,24 +2727,32 @@ typedef enum {
  *   no game's), and every write holds the stick lock (<saves>/.nakagawa-stick.lock) taken with
  *   no wait: a held lock refuses at once with STICK_IN_USE.
  *   - Back up zips the game's units, named relative to the stick, in the same folder and with
- *     the same names as before. A PSP/GAME folder (a data install, a homebrew program) that the
- *     backup can't hold beside the saves (NK_ZIP_MAX_*) is left out and named (#5625). The
- *     backup before play leaves out all of a disc game's PSP/GAME folders.
+ *     the same names as before. An install that the backup can't hold beside the saves
+ *     (NK_ZIP_MAX_*) is left out and named (#5625): a PSP/GAME folder (a disc game's data, a
+ *     homebrew program), or a PSP/SAVEDATA folder whose files are those of the disc's
+ *     PSP_GAME/INSDIR. The backup before play leaves out all installs of a disc game. Of a homebrew
+ *     program's own folder both hold what it wrote (nk_pbp_homebrew_written), and the archive's
+ *     comment says so with the version of the program; where that can't be told, and before a
+ *     removal, a restore or an added save, the folder is one unit.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
  *     too), one at a time through a staged copy outside the stick, and records them as the
  *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
  *     whole to Kept copies/<disc ID>-restore-<stamp>/; another game's unit and a shared one are
- *     not written, and are named.
+ *     not written, and are named. What a homebrew program wrote goes back file by file into its
+ *     folder, the rest of which stays as it is; when the program there is another version, or its
+ *     import is gone, none of it does, and the folder is named.
  *   - Add a save copies into the stick's PSP/SAVEDATA, asks first (ASK_NAME) for a name that
  *     begins with none of the game's names, refuses another game's or a shared save of that
  *     name, and moves the save it replaces to Kept copies/<disc ID>-add-<stamp>/.
  *   - Open save folder opens the stick's PSP/SAVEDATA.
- *   - Remove from library with saves backs up the game's units, then deletes only its own. A
- *     PSP/GAME folder left out of that backup stays, and the removal names it.
+ *   - Remove from library with saves backs up the game's units, then deletes only its own. An
+ *     install left out of that backup stays, and the removal names it.
  *   The old per-game folders are only read in this state: nothing here changes or deletes one.
- * - REFUSED: the record is newer, damaged or unreadable, or a stick is there without it. Every
+ * - REFUSED: the record is newer, damaged or unreadable, or the stick or its record is gone. Every
  *   action refuses with the record's code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED,
- *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING). */
+ *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING, SAVES_LAYOUT_STICK_MISSING).
+ * In every place an action that needs the stick lock refuses with SAVES_FOLDER_NOT_WRITABLE, and
+ * names the saves folder, when this account may not open or make the lock file there (#5988). */
 typedef enum {
     PLAYER_SAVES_OLD_FOLDER = 0,
     PLAYER_SAVES_MOVING,
@@ -2744,6 +2764,7 @@ typedef enum {
 typedef struct {
     char path[NK_MAX_PATH];  /* relative to the stick, with '/': "PSP/SAVEDATA/ULUS99999DATA00" */
     uint64_t bytes;
+    bool unread;
     bool shared;             /* another library game claims it too */
 } PlayerSaveUnit;
 
@@ -2772,8 +2793,9 @@ typedef struct {
     size_t left_out_count;
     bool left_out_own;
     char left_out[NK_MAX_PATH];
-    char problem[256];       /* why the units could not be read, "CODE: sentence", or "" */
-    bool record_missing;     /* place is REFUSED: a stick is there, but its record is not */
+    char problem[NK_MAX_PATH + 256]; /* why the units could not be read, "CODE: sentence", or "" */
+    bool record_missing;     /* place is REFUSED: a stick is or was there, but its record is not */
+    bool stick_missing;      /* place is REFUSED: the record says the stick is ready, but it is not there */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;
@@ -3089,8 +3111,9 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
 /* The current local time as a backup stamp, YYYYMMDD-HHMMSS. */
 void player_app_save_stamp_now(char *out, size_t out_size);
 /* Writes a backup of the title's save folder (on the shared stick, its units), named with
- * `stamp`, and reads it back whole before keeping it. NOTHING when the folder is missing or
- * empty, or the game has no units on the stick. out_path gets the new file's path. On DONE,
+ * `stamp`, and reads it back whole before keeping it. PlayerSavesPlace says what it leaves out.
+ * NOTHING when the folder is missing or empty, or the game has no units on the stick, or nothing that
+ * goes into a backup. out_path gets the new file's path. On DONE,
  * error names what was too big for the backup and left out, or is empty. */
 PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const char *stamp,
                                            PlayerSaveBackupKind kind, char *out_path,
@@ -3139,9 +3162,10 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
  * puts the old folder back. A swap that cannot be confirmed on the disk afterwards still returns
  * DONE (the saves are restored, and the old ones kept), with `error` saying so.
- * On the shared stick the archive's units are written one by one instead (PlayerSavesPlace),
- * `kept` gets the Kept copies folder of the units it replaced (empty when none), and on DONE
- * `error` names the units it did not write because they are another game's or shared. A unit
+ * On the shared stick, and for a backup that isn't the whole save folder, the archive's units are
+ * written one by one instead (PlayerSavesPlace), `kept` gets the folder of the units it replaced, in
+ * Kept copies or "<folder>-aside-<stamp>" (empty when none), and on DONE `error` names the units it
+ * did not write because they are another game's or shared, or a homebrew program's that changed. A unit
  * whose write fails part way is put back; the units written before it stay restored, and `error`
  * says where each one replaced is. */
 PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
@@ -4456,7 +4480,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
-    char save_backup_left_out[400]; /* PSP/GAME folders too big for that backup, by name */
+    char save_backup_left_out[400]; /* installs too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     bool timing_enabled;
     PlayerPlayMode play_mode;
@@ -5427,6 +5451,20 @@ void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);
+/* A ZIP that holds its tools packed (#4266): a build that needs them starts the unpacking (phase
+   PLAYER_PREREQ_UNPACK) and resumes by itself; the launcher's loop does the work
+   (package_builder_unpack_tools) and hands its result to player_app_unpack_finished. A build of the
+   queue unpacks behind whatever is open, and a card for it waits until the library is in front.
+   player_app_unpack_for_report: true when the report page has to wait for the tools, whose progress
+   card is then open; false when it can open now. */
+bool player_app_unpack_for_report(PlayerApp *app);
+void player_app_unpack_finished(PlayerApp *app, PackageUnpackResult result, const char *code,
+                                const char *message);
+/* Once, after an unpacking the report page waited for: open that page now. */
+bool player_app_unpack_take_report(PlayerApp *app);
+/* The install root for the report's Python and nk_cli.py (package_builder_report_root). False when a
+   packed ZIP's are not there: the report then looks for no other Python. */
+bool player_app_report_root(const PlayerApp *app, char *out, size_t out_size);
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python);
 void player_app_prereq_update_progress(PlayerApp *app, const char *item,
                                        uint64_t item_received,

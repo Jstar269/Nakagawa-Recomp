@@ -3373,6 +3373,10 @@ int nk_platform_last_os_error(void) {
     return (int)GetLastError();
 }
 
+void nk_platform_set_last_os_error(int os_error) {
+    SetLastError((DWORD)os_error);
+}
+
 void nk_platform_clear_stream_error(void) {
     errno = 0;
     (void)_set_doserrno(0);
@@ -3407,6 +3411,10 @@ bool nk_platform_os_error_is_open_elsewhere(int os_error) {
 
 void nk_platform_pause(unsigned int milliseconds) {
     Sleep(milliseconds);
+}
+
+bool nk_platform_os_error_is_denied(int os_error) {
+    return os_error == ERROR_ACCESS_DENIED || os_error == ERROR_WRITE_PROTECT;
 }
 
 static bool system_font_file_exists(const char *path) {

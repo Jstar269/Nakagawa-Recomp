@@ -281,7 +281,7 @@ def resolve_dll_closure(
 
 def stage_ui_font_assets(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     """Copy the pinned UI font bundle beside an opt-in player build."""
-    source_root = repo_root / "assets" / "fonts" / "ui"
+    source_root = player_asset_root(repo_root, target_dir) / "assets" / "fonts" / "ui"
     destination_root = target_dir / "assets" / "fonts" / "ui"
     if not source_root.is_dir():
         raise StageError(f"UI_FONT_ASSETS_MISSING: expected {source_root}")
@@ -316,9 +316,20 @@ def stage_ui_font_assets(target_dir: Path, *, repo_root: Path = ROOT) -> list[st
 LAUNCHER_MUSIC_TRACK = Path("assets") / "music" / "launcher" / "ChillLofi.ogg"
 
 
+def player_asset_root(repo_root: Path, target: Path | None = None) -> Path:
+    """The folder whose ``assets`` holds the player's fonts, music and disc list: the checkout, or for a
+    release package's ``source/``, which leaves them out, the package's ``bin/`` (#5987)."""
+    packaged = repo_root.parent / "bin"
+    # When building bin/ itself, copying the first asset must not switch the input mid-stage.
+    if (repo_root.name == "source" and (packaged / "assets").is_dir()
+            and (target is None or target.resolve() != packaged.resolve())):
+        return packaged
+    return repo_root
+
+
 def stage_launcher_music(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     """Copy the launcher music's track beside an opt-in player build, with its fonts."""
-    source = repo_root / LAUNCHER_MUSIC_TRACK
+    source = player_asset_root(repo_root, target_dir) / LAUNCHER_MUSIC_TRACK
     destination = target_dir / LAUNCHER_MUSIC_TRACK
     if not source.is_file():
         raise StageError(f"LAUNCHER_MUSIC_MISSING: expected {source}")
@@ -329,9 +340,11 @@ def stage_launcher_music(target_dir: Path, *, repo_root: Path = ROOT) -> list[st
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
+        notice = LAUNCHER_MUSIC_TRACK.with_name("PROVENANCE.md")
+        shutil.copyfile(source.with_name(notice.name), target_dir / notice)
     except OSError as exc:
         raise StageError(f"LAUNCHER_MUSIC_STAGE_FAILED: {exc}") from exc
-    return [LAUNCHER_MUSIC_TRACK.as_posix()]
+    return [LAUNCHER_MUSIC_TRACK.as_posix(), notice.as_posix()]
 
 
 def stage_redump_list(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
@@ -341,7 +354,7 @@ def stage_redump_list(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     the user has imported no list (``src/core/nk_disc_verify.h``). The folder's
     ``PROVENANCE.md`` goes with it, so the copy keeps its source and pin.
     """
-    source_root = repo_root / "assets" / "redump"
+    source_root = player_asset_root(repo_root, target_dir) / "assets" / "redump"
     destination_root = target_dir / "assets" / "redump"
     if not (source_root / "redump-psp.zip").is_file():
         raise StageError(f"REDUMP_LIST_MISSING: expected {source_root / 'redump-psp.zip'}")
@@ -1308,7 +1321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     font_assets = [name for name in staged if name.startswith("assets/fonts/ui/")]
     redump = [name for name in staged if name.startswith("assets/redump/")]
     dlls = [name for name in staged
-            if name not in font_assets and name != LAUNCHER_MUSIC_TRACK.as_posix()
+            if name not in font_assets and not name.startswith("assets/music/")
             and name not in redump]
     print(
         f"stage_runtime_dlls: staged {len(dlls)} runtime DLL(s) into "

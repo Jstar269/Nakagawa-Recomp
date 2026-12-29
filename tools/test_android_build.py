@@ -178,7 +178,7 @@ APK_STAGING_TASK = (
     '    dependsOn(generateProjectFonts)',
     '    dependsOn(generateProjectNotices)',
     '    into(bundledAssets)',
-    '    from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }',
+    '    from(File(playerRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }',
     '    from(projectFontDir) {',
     '        include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })',
     '        into("app/font")',
@@ -197,8 +197,9 @@ APK_STAGING_TASK = (
     '    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }',
     '    from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }',
     '    from(File(projectNotices, "THIRD_PARTY_NOTICES")) { into("app/assets/licenses/THIRD_PARTY_NOTICES") }',
-    '    from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
-    '    from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }',
+    '    from(File(playerRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
+    '    from(File(playerRoot, "assets/music/launcher/PROVENANCE.md")) { into("app/assets/music/launcher") }',
+    '    from(File(playerRoot, "assets/redump")) { into("app/assets/redump") }',
     '    from(vfpuTables) { into("app/assets/vfpu") }',
     '    for (title in titles) {',
     '        from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }',
@@ -1498,7 +1499,9 @@ class AndroidAppContractTests(unittest.TestCase):
         body = stage.group(1)
         # The checkout must exist before Gradle reads the licence files out of it.
         self.assertIn("dependsOn(fetchNativeDeps)", body)
-        self.assertIn('from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
+        self.assertIn('val playerBin = File(repoRoot.parentFile, "bin")', gradle)
+        self.assertIn('repoRoot.name == "source" && File(playerBin, "assets").isDirectory) playerBin else repoRoot', gradle)
+        self.assertIn('from(File(playerRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
         for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
                              ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
                              ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
@@ -6239,7 +6242,8 @@ class AndroidPackageExportTests(unittest.TestCase):
             ["cc", "-std=c11", "-D_GNU_SOURCE", f"-I{core}", f"-I{ROOT / 'src' / 'player'}",
              *shlex.split(build_profile.app_identity_make_flags(identity)),
              str(self.root / "harness.c"), str(ROOT / "src" / "player" / "package_builder.c"),
-             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c")),
+             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c", "nk_zip.c",
+                                             "nk_psp_inflate.c")),
              "-ldl", "-lm", "-pthread", "-o", str(program)], check=True)
         environment = dict(os.environ, NK_APP_NAME="Inherited", NK_APP_ID="Inherited.Id")
         for apk, expected in (("", "name=Example Port id=Example.Port"),

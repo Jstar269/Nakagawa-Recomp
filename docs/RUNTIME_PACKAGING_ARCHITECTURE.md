@@ -1125,6 +1125,7 @@ layout. Nothing in it is written at run time, so it can sit in a read-only folde
 | `bin/THIRD_PARTY_NOTICES/`, `SOURCE.txt`, `RELINK.md` | Licence texts for every bundled binary, the exact source commit, LGPL relinking. |
 | `source/` | The public-safe source export BUILD GAME runs from (`tools/nk_cli.py`, the Makefile, `assets/prereq_manifest.json`). |
 | `prereqs/` | The pinned build prerequisites (#1285), checked by the player against `installed.json` and `bundle-inventory.txt` before BUILD GAME uses them. |
+| `source.zip`, `prereqs/build-tools.zip`, `prereqs/unpack-list.txt` | In the Windows ZIP only (#4266): most of `source/` and `prereqs/`, packed, and the size and SHA-256 of every file of both whole folders. What the player reads itself, the licence texts and the documentation, with every file it links, stay outside the archives. |
 | `docs/`, `README.md`, `LICENSE`, `NOTICE.md`, `CREDITS.md`, `START HERE.txt` | User documentation. |
 | `SBOM.*`, `toolchain.json`, `SHA256SUMS.txt` | SPDX 2.3, SPDX 3 and CycloneDX SBOMs, which carry the SHA-256 `bin/runtime-manifest.json` records for each executable and DLL in `bin/` (`verify_sbom.py --package-dir` checks it), the attested toolchain record, and the SHA-256 of every other file. |
 
@@ -1206,6 +1207,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\cache\build-shared\` | the project fonts and SDL3 lookup package builds share, and the tools that decrypt and expand a disc for the Python commands (#5697) | `nk_cli` |
 | `<user data>\fonts\v2\` | fonts imported from the user's own PSP, with `manifest.json` | user |
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
+| `<user data>\tools\<name>\` | `source\` and `prereqs\` of a Windows ZIP, unpacked and checked by the first build (#4266); `<name>.part` while that runs, `<name>.old` while an older release's folder is deleted | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |
 | `Nakagawa\saves\Memory Stick\` | the shared Memory Stick (#2744), the root (`SR_MEMSTICK`) of every package launch that is not given an `SR_MEMSTICK`. Beside it are the layout record `nakagawa-saves.json`, `Kept copies\`, the move's and the lock's own files, and the per-game `<DISC_ID>\` folders of v0.0.1 to v0.0.4, left as they are for an older player (a launch other than a package launch still uses its `<DISC_ID>\` folder when it has no root of its own) | runtime, player |
 | `Nakagawa\logs\` | `game-<DISC_ID>-last.txt`, the last game session's output, at most 16 MiB ([its bound](#a-games-output-and-its-bound)); the player's build logs (`build_<DISC_ID>.log`, `build_<DISC_ID>_progress.jsonl`) and `prerequisite-fetch.log` | player |

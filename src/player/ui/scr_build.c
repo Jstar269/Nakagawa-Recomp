@@ -411,7 +411,8 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
     if (model->total == 0u) {
         lead = NK_UI_STR(BUILD_QUEUE_ADD_HELP);
     } else if (tools_cancelled) {
-        lead = NK_UI_STR(BUILD_QUEUE_TOOLS_CANCELLED);
+        lead = model->tools_packed ? NK_UI_STR(BUILD_QUEUE_UNPACK_CANCELLED)
+                                   : NK_UI_STR(BUILD_QUEUE_TOOLS_CANCELLED);
     } else if (model->paused) {
         lead = NK_UI_STR(BUILD_QUEUE_START_FAILED);
     } else if (model->held && model->building) {
