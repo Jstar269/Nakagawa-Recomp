@@ -6043,7 +6043,8 @@ const char *package_builder_path_problem(const char *root, const char *disc_id) 
     int n = snprintf(build, sizeof(build), "%s/cache/packages/%s/entries/0000000000000000/package",
                      root, disc_id);
     if (n < 0 || (size_t)n >= sizeof(build) || nk_platform_external_path_too_long(build, true))
-        return "Choose a shorter data folder so the build folder path fits in 247 characters.";
+        return "The path to your data folder is too long to build a game. "
+               "Use a shorter one, such as C:\\Nakagawa.";
     return NULL;
 }
 
@@ -6078,8 +6079,10 @@ NkResult package_builder_start(
         session->progress_file_path[0] = session->log_file_path[0] = '\0';
         session->is_failed = true;
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
-                      problem ? problem : "Choose a shorter log folder so the log paths fit in 511 bytes.");
+        if (!problem) problem = nk_platform_host_kind() == NK_HOST_WINDOWS
+            ? "The path to the log folder is too long. Use a shorter data folder, such as C:\\Nakagawa."
+            : "The path to the log folder is too long. Use a shorter data folder.";
+        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), problem);
         return NK_ERROR_PATH_TOO_LONG;
     }
     nk_platform_mkdir_p(ldir);
