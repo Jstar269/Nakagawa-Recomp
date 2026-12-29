@@ -3047,6 +3047,13 @@ static uint32_t started_module_export(uint32_t nid) {
     return t && started_image_holds(t) ? t : 0u;
 }
 
+uint32_t hle_cosim_export(uint32_t nid) {
+    if (main_func_export(nid)) return 0;
+    uint32_t target = started_module_export(nid);
+    HleEntry *e = hle_find_import(nid);
+    return target && sr_lookup(target) && e && !e->unsupported_error && e->fn != h_ok ? target : 0;
+}
+
 /* Whether calls of `nid` run a started module's own guest code, so its host handler sees none of them. */
 int hle_import_is_guest_code(uint32_t nid) {
     const uint32_t target = started_module_export(nid);
@@ -3752,7 +3759,7 @@ int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn,
 /* A deliberate no-op that always returns 0: the VBLANK interrupt dispatches no callbacks.
  * The scheduler still calls it once per delivered vblank after the sub-interrupt handler, and
  * callbacks run only where a thread waits callback-aware or calls sceKernelCheckCallback
- * (sr_thread_dispatch_callbacks; see h_CreateNotifyCallback in hle_kernel_thread.c).
+ * (sr_thread_dispatch_callbacks).
  * The SR_LATCH_BYPASS force-write of MEM[0x30ab8c]=1 was removed: 0x30ab8c is the engine's
  * "streaming I/O busy" flag (decomp 54073/26731), and pinning it =1 made the poweroff
  * watchdog never drain. */
@@ -5451,7 +5458,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     }
     sr_last_nid = nid;
     if (hle_nidlog_on()) hle_nidlog_note(nid);
-    if (link_started_export(s, nid)) {
+    if (!sr_import_host_only(nid) && link_started_export(s, nid)) {
         uint32_t ret = s->r[2];
         if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
         if (service.open) hle_service_close(&service, ret);

@@ -1379,6 +1379,7 @@ extern PrxImage s_prx_images[HLE_MAX_LOADED_MODULES];
 extern unsigned s_prx_image_count;
 extern atomic_int s_prx_started_count;
 void mark_module_started(uint32_t entry);
+uint32_t hle_cosim_export(uint32_t nid);
 extern SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
 extern unsigned s_var_export_count;
 extern SrVarLink s_var_links[SR_VAR_LINK_MAX];

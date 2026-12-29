@@ -1787,6 +1787,13 @@ static int sas_grain_valid(int32_t grain) {
     return grain >= SAS_GRAIN_MIN && grain <= SAS_GRAIN_MAX && (grain % 64) == 0;
 }
 
+/* sascore.expected tests 0x20 below the minimum, but no half step in range. */
+static uint32_t sas_grain_error(const char *name, int32_t grain) {
+    if (grain >= SAS_GRAIN_MIN && grain <= SAS_GRAIN_MAX && grain % 32 == 0)
+        return hle_unmodelled_stop(name, "unmeasured grain of %d samples", grain);
+    return SAS_ERROR_INVALID_GRAIN;
+}
+
 static int sas_output_bytes(uint32_t *bytes) {
     uint32_t channels = s_sas_core.output_mode ? 4u : 2u;
     return sr_size_mul_ok((uint32_t)s_sas_core.grain, channels * 2u, bytes);
@@ -2540,7 +2547,7 @@ static uint32_t h_SasInit(CpuState *s) {
     /* The codes are the ones pspautotests sascore.expected records (SAS_ERROR_INVALID_GRAIN
      * above); they were 0x80420014, 0x80420010 and 0x80420016.  Each cell there has one bad
      * argument, so the order of these checks when several are bad is not measured. */
-    if (!sas_grain_valid(grain)) return SAS_ERROR_INVALID_GRAIN;
+    if (!sas_grain_valid(grain)) return sas_grain_error("__sceSasInit", grain);
     if (max_voices < 1 || max_voices > SAS_VOICES) return SAS_ERROR_INVALID_MAX_VOICES;
     if (output_mode != 0 && output_mode != 1) return SAS_ERROR_INVALID_OUTPUT_MODE;
     if (sample_rate != SAS_SAMPLE_RATE) return SAS_ERROR_INVALID_SAMPLE_RATE;
@@ -2900,7 +2907,7 @@ static uint32_t h_SasSetGrain(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     int32_t grain = (int32_t)A1;
     if (e) return e;
-    if (!sas_grain_valid(grain)) return SAS_ERROR_INVALID_GRAIN;
+    if (!sas_grain_valid(grain)) return sas_grain_error("__sceSasSetGrain", grain);
     s_sas_core.grain = grain; return 0;
 }
 

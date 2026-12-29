@@ -608,6 +608,12 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 "LOAD_EXEC_PROGRAM_STARTED: uid=0x",
                 # A started module takes over a host-served NID (#286).
                 "PRX link: scePsmfPlayerGetAudioOutSize (0x3ea82a4b) -> guest 0x",
+                "first difference v1 guest 0x80000000 hle 0x00000000",
+                "first difference r4 guest 0x80000000 hle 0xdeadbeef",
+                "first difference r25 guest 0x80000000 hle 0xdeadbeef",
+                "first difference f0 guest 0x80000000 hle 0x00000000",
+                "first difference hi guest 0x80000000 hle 0xdeadbeef",
+                "first difference lo guest 0x80000000 hle 0xdeadbeef",
                 # An upper-case LIBFONT.PRX is libfont: its export runs, not the host handler.
                 "PRX link: sceFontGetCharGlyphImage (0x980f4895) -> guest 0x",
             ):

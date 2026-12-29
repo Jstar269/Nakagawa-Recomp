@@ -11672,6 +11672,13 @@ int main(int argc, char **argv) {
     test_mpeg_unregist_keeps_the_registered_atrac_demux();
     test_mpeg_get_avc_au_refusals();
     test_mpeg_es_buffers_and_size_queries();
+    /* #2807: basic.expected covers a valid header. An unmapped span must stop before any store. */
+    const uint32_t word = 0x08010000u;
+    MEM_W32(word, 0xccccccccu);
+    (void)atrac_fuzz_call(ES_NID_QUERY_STREAM_SIZE, 0xdeadbeefu, word, 0u, 0u, 0u);
+    CHECK(atrac_fuzz_end_run() && MEM_R32(word) == 0xccccccccu, "unmapped header stops without a size");
+    (void)atrac_fuzz_call(ES_NID_QUERY_STREAM_SIZE, word, 0xdeadbeefu, 0u, 0u, 0u);
+    CHECK(atrac_fuzz_end_run(), "unmapped size word stops");
     test_mpeg_avc_decode_detail();
     test_psmf_contract_fragmentation_and_malformed_rejection();
     if (fuzz_iterations) test_legacy_demux_mutations(fuzz_iterations);

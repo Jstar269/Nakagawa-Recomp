@@ -678,6 +678,42 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "Bad ids, unset data and the measured missing second buffer leave outputs alone. Empty (0x80630023) and past-end (0x80630024) calls write zero samples and flags 0 and 1 respectively, leaving remaining frames alone. Successful decodes can block. PCM hashes, bad pointers, interrupts and suspended dispatch are unverified.",
     },
+    "h_AtracGetLoopStatus": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-AT3-004)",
+            "PSPAutotests tests/audio/atrac/stream.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004",
+        ],
+        "limitation": "Status drops to zero past the loop end on the last pass. Bad output addresses and larger loop counts are unmeasured.",
+    },
+    "h_AtracGetNextDecodePosition": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-AT3-004)",
+            "PSPAutotests tests/audio/atrac/stream.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_atrac3plus_start_and_end_5685",
+            "tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004",
+        ],
+        "limitation": "Reports the next sample. ATRAC3 with no data gives 0x80630010 and past the end gives 0x80630024. Bad output pointers are unmeasured.",
+    },
+    "h_AtracResetPlayPosition": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/resetpos.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_atrac3plus_seek_5685",
+            "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
+        ],
+        "limitation": "Covers the ATRAC3+ refill and next sample. Damaged frames and a seek with two buffers are unverified.",
+    },
+    "h_AtracSetSecondBuffer": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/second/setbuffer.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_atrac_second_buffer_5686",
+        ],
+        "limitation": "A streamed middle loop takes a second buffer. An end loop gives 0x80630022. Bad spans and replacing a live buffer are unverified.",
+    },
     "h_AtracGetNextSample": {
         "status": "partial",
         "evidence": [
@@ -826,13 +862,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_DisplayWaitVblankStartMulti": {
         "status": "partial",
         "evidence": [
+            "PSPAutotests tests/display/waitcontext.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_alarm_handler_runs_under_interrupt_context_rules",
             "PSPAutotests tests/display/vblankmulti.expected (the Multi block: a count of 3 waits three VBLANK starts)",
             "PSPAutotests tests/display/multiphase.expected (recorded on a PSP: the count starts at the end of the thread's last VBLANK wait, and at least one VBLANK is waited for)",
             "tests/native/hle_thread_selftest.c:test_wc_display_multi_count_signed",
             "tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait",
             "tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait",
         ],
-        "limitation": "waits the requested positive count of scheduler VBLANK periods, counted from the end of the thread's last VBLANK wait, and at least one; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)",
+        "limitation": "waits the requested positive count of scheduler VBLANK periods, counted from the end of the thread's last VBLANK wait, and at least one; in an alarm 2 gives 0x80020064 and 0 gives 0x800001fe in either phase. Hardware timing is unmeasured.",
     },
     "h_DisplayWaitVblankStartMultiCB": {
         "status": "partial",
@@ -2042,11 +2080,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_DisplayWaitVblankStart": {
         "status": "partial",
         "evidence": [
+            "PSPAutotests tests/display/waitcontext.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_alarm_handler_runs_under_interrupt_context_rules",
             "Makefile:display-smoke-run",
             "tests/fixtures/display_smoke/generate.py:run",
             "tools/test_sched_invariants.py:test_the_two_display_nids_have_separate_handlers",
         ],
-        "limitation": "display-smoke covers ordinary guest-thread waits; interrupt-context behavior and callback wait variants remain outside this route (#341)",
+        "limitation": "An alarm gets 0x80020064 in both display phases. Interrupts or dispatch off give 0x800201a7. GE signal context is unmeasured.",
     },
     # sceGeListEnQueue is reached by the display-smoke route with one bounded,
     # unstalled list (PRIM, FINISH, END) that the host GE runs to completion at
@@ -2371,9 +2411,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_MpegGetAtracAu": {
         "status": "partial",
         "evidence": [
+            "tests/native/psmf_media_selftest.c:test_mpeg_audio_units_add_up",
             "tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode",
         ],
-        "limitation": "one ATRAC3+ frame per call from an audio-only demux of the ring bytes the game fed; NO_DATA when none is demultiplexed; the AU clock is the media-engine model (first timestamp + 4180 per decoded block), not the stream's PES time; the ES buffer is a handle, as in PPSSPP, and is not written; not measured on this project's PSP",
+        "limitation": "The wait is PPSSPP-derived and unmeasured. One ATRAC3+ frame per call from an audio-only demux of the ring bytes the game fed; NO_DATA when none is demultiplexed; the AU clock is the media-engine model (first timestamp + 4180 per decoded block), not the stream's PES time; the ES buffer is a handle, as in PPSSPP, and is not written; not measured on this project's PSP",
     },
     "h_MpegCreate": {
         "status": "partial",
@@ -2438,7 +2479,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with the header's stream size",
             "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
         ],
-        "limitation": "the header's size is reported; the refusals are PPSSPP-derived and a non-NULL unmapped address is not measured",
+        "limitation": "the header's size is reported; the refusals are PPSSPP-derived. Unmapped non-null spans stop by name pending a PSP record",
     },
     "h_MpegMallocAvcEsBuf": {
         "status": "partial",
@@ -2553,9 +2594,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_MpegAtracDecode": {
         "status": "partial",
         "evidence": [
+            "tests/native/psmf_media_selftest.c:test_mpeg_audio_units_add_up",
             "tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode",
         ],
-        "limitation": "decodes the frame the last sceMpegGetAtracAu held with the project's ATRAC3+ bridge into 2048 stereo s16 samples (a mono stream duplicated); refuses with no held frame or an undecodable frame, with unmeasured error values; not measured on this project's PSP",
+        "limitation": "The wait is PPSSPP-derived and unmeasured. Decodes the frame the last sceMpegGetAtracAu held with the project's ATRAC3+ bridge into 2048 stereo s16 samples (a mono stream duplicated); refuses with no held frame or an undecodable frame, with unmeasured error values; not measured on this project's PSP",
     },
     "h_MpegAvcQueryYCbCrSize": {
         "status": "partial",
@@ -2674,6 +2716,23 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
         ],
         "limitation": "Reads the last mix snapshot. Voice 0 clears bit 0 while playing and sets it at the end or on reinit. Simultaneous cores are unverified. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_SasGetAllEnvelopeHeights": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/getheight.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down",
+        ],
+        "limitation": "After four grains, words 0 and 31 read 0x1e0000 and zero. Word 32 stays untouched. Smaller cores and bad pointers are unmeasured.",
+    },
+    "h_SasSetVoicePCM": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-003)",
+            "PSPAutotests tests/audio/sascore/pcm.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_sas_voice_setter_limits",
+        ],
+        "limitation": "Bad sample counts take precedence over voice 32. A negative loop start disabling the loop is inferred. The PSP accepts a null source in pcm.expected. This runtime refuses it because playback there is unknown.",
     },
     "h_SasGetEnvelopeHeight": {
         "status": "partial",
@@ -2807,7 +2866,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
             "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
         ],
-        "limitation": "the recorded codes are reproduced, one bad argument at a time; the order when several are bad is not measured, and one core is kept, so initializing a second core replaces the first where the PSP keeps both",
+        "limitation": "One bad argument at a time. In-range grains divisible by 32 but not 64 stop pending measurement. Error order is unknown. A second core replaces the first here",
     },
     "h_SasSetNoise": {
         "status": "partial",
@@ -2871,7 +2930,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured",
             "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
         ],
-        "limitation": "no PSP cell measures the argument check: the grains and the code 0x80420001 are those recorded for `__sceSasInit`; the next `__sceSasCore` writes that many frames",
+        "limitation": "The size check follows the recorded Init cases. Both calls stop for in-range multiples of 32 between multiples of 64. SetGrain itself is unmeasured.",
     },
     "h_SasGetGrain": {
         "status": "partial",
@@ -3028,6 +3087,8 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/threads/create.expected (2ed7c9c5, recorded on a PSP): NULL name 0x80020001, a 64-character name cut to 31, attribute bits outside 0xf8f060ff 0x80020191, stack under 0x200 0x80020194, 0x01000001 rounded to 0x01000100, priority outside 8..0x77 0x80020193, NULL entry creates, 0xDEADBEEF entry 0x800200D3, two threads with one name",
+            "PSPAutotests tests/threads/threads/stackfree.expected (e821a1ba, recorded on a PSP): a thread without stack fill reports zero free bytes",
+            "tests/native/hle_thread_selftest.c:test_thread_stack_free_size_contract",
             "tests/native/hle_thread_selftest.c:test_create_thread_contract",
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: CreateThread with a NULL entry returned a UID)",
             "docs/research/PSP_THREADING_SEMANTICS.md (FIRMWARE_CREATE_THREAD_ARG5_T0: attribute arrives in $t0)",
@@ -3038,11 +3099,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/threads/start.expected (2ed7c9c5, recorded on a PSP): ids (0 -> 0x80020197, unknown or deleted -> 0x80020198, twice or current -> 0x800201a4), a negative argument length or a block that is not memory -> 0x800200d3 with the thread left dormant, a NULL block starts with no argument, the copied block at stack + size - 0x100 - round16(len); docs/HARDWARE_ORACLE.md PSP-NULLCODE-001: entry sp 0x40 below a four-byte block",
+            "tests/native/hle_thread_selftest.c:test_thread_stack_free_size_contract",
             "tests/native/hle_thread_selftest.c:test_start_thread_contract",
             "tests/native/hle_thread_selftest.c:test_start_thread_error_semantics",
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: StartThread of a NULL-entry thread returned 0)",
         ],
-        "limitation": "the 'Priorities' resched/deferred cells (marked reorderable in start.expected), the 'Stack' cells (a thread started with the Low-stack, no-fill or clear-stack attributes) and an argument block larger than the stack (a PSP crashes; the runtime drops the block and logs) are not reproduced; the entry $sp is argv - 0x40 for every length although only the four-byte record measures it, scratchpad and kernel-segment (0x88800000) argument blocks are unmeasured (the first is accepted; the second is accepted although a PSP may refuse it), the thread's initial $sp without an argument and the order of the not-dormant and argument errors are not measured (#341)",
+        "limitation": "StartThread leaves the test word on a no-fill stack intact. The host test runs a higher priority thread immediately and leaves a lower priority one ready. Low and clear stacks and the full priority matrix are unverified. The runtime logs and drops oversized argument blocks. Only the four-byte record measures entry $sp at argv - 0x40. Scratchpad and kernel arguments, $sp without arguments and error order are unmeasured (#341).",
     },
     "h_DisplaySetMode": {
         "status": "partial",
@@ -3614,6 +3676,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP-AUDIO-001 cells: audio-ch-output-blocking-0, audio-ch-output-blocking-1",
         ],
         "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341); while another thread waits in an output on the channel the call returns 0x80260002 at once and plays nothing, as PSPAutotests tests/audio/blocking/contend.expected (49ed32cd, corroboration only) records (#5649)",
+    },
+    "h_AudioOutputPanned": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/blocking/errors.expected (59f23c04, recorded on a PSP)",
+            "PSPAutotests tests/audio/sceaudio/output.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_audio_regular_output_refuses_bad_volumes",
+            "tests/native/hle_thread_selftest.c:test_audio_regular_output_refuses_bad_channels",
+        ],
+        "limitation": "The PPSSPP-derived volume check agrees with both records. Volume 0x10000 gives 0x8026000b and -1 is accepted. Mixer output and timing are unmeasured.",
     },
     "h_AudioOutput": {
         "status": "partial",
@@ -5049,7 +5121,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one",
             "tests/native/hle_thread_selftest.c:test_guest_log_framing",
         ],
-        "limitation": "the text goes to the host log; the answer for an unreadable format, 0x80000103 here, is not measured, nor is the call with a debug console attached",
+        "limitation": "the text goes to the host log; an unreadable format stops by name. Its PSP result and a debug console are unmeasured",
     },
     "h_LibcClock": {
         "status": "partial",
@@ -6201,10 +6273,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_DisplayWaitVblankStartCB": {
         "status": "partial",
         "evidence": [
+            "PSPAutotests tests/display/waitcontext.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_alarm_handler_runs_under_interrupt_context_rules",
+            "tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch",
             "PSPAutotests tests/display/vblankmulti.expected (the StartCB block: 0 after the next VBLANK start)",
             "tests/native/hle_thread_selftest.c:test_wc_display_getmode_and_start_cb",
         ],
-        "limitation": "returns 0 after one delivered VBLANK with callbacks serviced; the guest VCOUNT step is not asserted, and a call from interrupt context is not modelled (#341)",
+        "limitation": "A pending callback runs before blocking. One delivered edge wakes the waiter with 0. An alarm gets 0x80020064 in either phase. Guest VCOUNT is unverified.",
     },
     "h_CreateTlspl": {
         "status": "partial",
@@ -6688,11 +6763,6 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 UNREVIEWED_REASONS: dict[str, str] = {
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
     "h_AtracGetInternalErrorInfo": "answers 0 for every id in use; no recorded cell reads a stored decoder error, so that needs a PSP measurement",
-    "h_AtracGetLoopStatus": "to be reviewed against atractest.expected, now that #5844 has settled the loop points it reads",
-    "h_AtracGetNextDecodePosition": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
-    "h_AtracResetPlayPosition": "to be reviewed against resetpos.expected, now that #5844 has landed",
-    "h_AtracSetSecondBuffer": "to be reviewed against second/setbuffer.expected, now that #5844 has landed",
-    "h_AudioOutputPanned": "must be compared with blocking/errors.expected and sceaudio/output.expected as #5793 left it",
     "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
     "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",
     "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
@@ -6706,8 +6776,6 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_MpegFlushAllStream": "only its 0 is recorded; what happens to the ring and the open unit needs a PSP measurement",
     "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
-    "h_SasGetAllEnvelopeHeights": "must be compared with sascore/getheight.expected as #5747 left it",
-    "h_SasSetVoicePCM": "must be compared with sascore/pcm.expected as #5747 left it",
 }
 
 # Issue #341 acceptance: no handler the public profile-zero guest imports stays

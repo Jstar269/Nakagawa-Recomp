@@ -829,6 +829,7 @@ void mark_module_started(uint32_t entry) {
         if (entry >= s_prx_images[i].base && entry < s_prx_images[i].end && !s_prx_images[i].started) {
             s_prx_images[i].started = 1;
             atomic_fetch_add_explicit(&s_prx_started_count, 1, memory_order_release);
+            sr_import_module_started(hle_cosim_export);
         }
     }
 }

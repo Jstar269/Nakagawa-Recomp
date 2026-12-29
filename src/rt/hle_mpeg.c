@@ -1540,7 +1540,12 @@ static uint32_t h_MpegRingbufferPut(CpuState *s) { return mpeg_ringbuffer_put(s,
 static uint32_t h_MpegRegistStream(CpuState *s) { return mpeg_regist_stream(A0, A1, A2); }
 static uint32_t h_MpegUnRegistStream(CpuState *s) { return mpeg_unregist_stream(A0, A1); }
 static uint32_t h_MpegQueryStreamOffset(CpuState *s) { return mpeg_query_stream_offset(A0, A1, A2); }
-static uint32_t h_MpegQueryStreamSize(CpuState *s) { return mpeg_query_stream_size(A0, A1); }
+static uint32_t h_MpegQueryStreamSize(CpuState *s) {
+    /* analyze reads through the six-byte timestamp at 0x5a. */
+    if ((A0 && !sr_guest_span_readable(A0, 0x60u)) || (A1 && !sr_guest_span_writable_any_view(A1, 4u)))
+        return hle_unmodelled_stop("sceMpegQueryStreamSize", "unmapped header or size word");
+    return mpeg_query_stream_size(A0, A1);
+}
 /* PPSSPP returns these via hleDelayResult so the playback thread yields (it does not busy-poll the
  * ring). Mirror that: delay the calling thread a frame-ish, longer when there is no data yet, so the
  * feeder/display threads run and the movie paces instead of hanging the scheduler. */

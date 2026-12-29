@@ -1440,7 +1440,7 @@ class LiveManifestTests(unittest.TestCase):
             (0x99944089, "__sceSasSetVoice", "h_SasSetVoice", "partial"),
             (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch", "partial"),
             (0xA3589D81, "__sceSasCore", "h_SasCore", "partial"),
-            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM", "unreviewed"),
+            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM", "partial"),
         ):
             with self.subTest(handler=handler):
                 self.assertEqual(handler in meta.HANDLER_METADATA, status == "partial")
@@ -2241,16 +2241,34 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
                 self.assertNotIn(handler, meta.HANDLER_METADATA)
 
+    def test_reviewed_audio_and_wait_contracts(self) -> None:
+        for handler, record in {
+            "h_AtracGetLoopStatus": "stream.expected",
+            "h_AtracGetNextDecodePosition": "stream.expected",
+            "h_AtracResetPlayPosition": "resetpos.expected",
+            "h_AtracSetSecondBuffer": "second/setbuffer.expected",
+            "h_AudioOutputPanned": "blocking/errors.expected",
+            "h_SasGetAllEnvelopeHeights": "getheight.expected",
+            "h_SasSetVoicePCM": "pcm.expected",
+            "h_CreateThread": "stackfree.expected",
+            "h_StartThread": "test_thread_stack_free_size_contract",
+            "h_DisplayWaitVblankStart": "waitcontext.expected",
+            "h_DisplayWaitVblankStartCB": "waitcontext.expected",
+            "h_DisplayWaitVblankStartMulti": "waitcontext.expected",
+        }.items():
+            with self.subTest(handler=handler):
+                self.assertEqual(meta.HANDLER_STATUS.get(handler), "partial")
+                self.assertIn(record, " ".join(meta.HANDLER_EVIDENCE[handler]))
+                self.assertTrue(meta.HANDLER_LIMITATIONS[handler])
+
     def test_every_unreviewed_handler_names_what_its_review_needs(self) -> None:
         """#2807: a dedicated handler has a reviewed status, or a named reason it has none."""
-        handlers = {registration["handler"] for registration in self.regs.values()}
         unreviewed = {
             registration["handler"]
             for registration in self.regs.values()
             if registration["classification"] == "dedicated" and registration["status"] == "unreviewed"
         }
-        self.assertEqual(unreviewed - set(meta.UNREVIEWED_REASONS), set())
-        self.assertEqual(set(meta.UNREVIEWED_REASONS) - handlers, set())
+        self.assertEqual(set(meta.UNREVIEWED_REASONS), unreviewed)
         for handler, reason in meta.UNREVIEWED_REASONS.items():
             with self.subTest(handler=handler):
                 self.assertGreater(len(reason.split()), 5)

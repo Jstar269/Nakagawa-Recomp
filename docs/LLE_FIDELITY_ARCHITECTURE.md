@@ -355,8 +355,7 @@ Directly reading assets from the `data.xb` container without extracting 56,672 f
 
 Where a title ships a library as its own module and the runtime also has HLE handlers for it, the
 two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane of the import seam
-(`src/rt/domain_mode.c`, LLE Phase 1); the guest-export registry
-(`sr_import_register_export`) is its pair table, so only NIDs with a registered export are compared.
+(`src/rt/domain_mode.c`, LLE Phase 1). It accepts explicit C registrations and started module exports.
 
 - **Guest lane.** The export runs through the production linked-call boundary. An import it
   reaches, through its stub or a runtime-bound stub the late-import bridge resolves to a
@@ -377,10 +376,10 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   flag, not the guest-visible interrupt state, which the lane leaves untouched.
 - **HLE lane.** Guest memory and CPU state go back to the input state and the handler runs as in
   `SR_MODE_HLE`. Its result is what the guest keeps, so a difference never changes a run.
-- **Compared.** `v0`, the callee-saved registers (`s0`-`s7`, `gp`, `sp`, `fp`) and every byte of
-  scratchpad, eDRAM and RAM except the dead stack below the caller's `$sp` (64 KiB by default).
-  `v1`, caller-saved registers and FPU results are not compared, so a float-returning call is not
-  checked yet.
+- **Compared.** `v0`, `v1`, the raw bits of `f0` through `f31`, saved registers (`s0` through `s7`,
+  `gp`, `sp`, `fp`), scratch registers (`at`, `a0` through `a3`, `t0` through `t9`, `hi`, `lo`) and every
+  byte of scratchpad, eDRAM and RAM except the dead stack below the caller's `$sp` (64 KiB by default).
+  HLE writes 0xdeadbeef to scratch registers. A difference there alone need not mean a bug.
 - **Report.** `SR_COSIM_DIFF` names the call, `a0`-`a3`, both `v0` values, the first differing
   register or byte with both values, and the number of differing bytes. `SR_COSIM_NOT_COMPARED`
   names the reason: no guest export, the guest lane reached an import, dispatch refused the
@@ -397,12 +396,12 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   held yields instead of being compared. A handler
   that switches guest threads inside the call is not a clean comparison: other threads' stores
   count as the HLE lane's. Arena bytes outside the three windows are neither rolled back nor
-  compared. A started module's export is also what `sr_syscall` runs first
-  (`link_started_export`), so pairing started-module exports needs an HLE-only entry for the HLE
-  lane before it can compare anything.
-- **Scope.** COSIM is off by default and is selected only through the C API, so only the
-  synthetic selftest (`domain-mode-selftest`) runs it. Running it on a title needs a build
-  with `--lle-import-seam` and started-module exports in the registry, which is not done.
+  compared.
+- **Scope.** COSIM is off by default. Build the caller and module with `--lle-import-seam`.
+  Set `SR_COSIM_NID` to eight hex digits before module start. Choose a leaf whose host handler
+  keeps no private state. A successful start registers a lookup in the live export table.
+  Only a translated module export with a host handler can pair. Unload drops its address
+  and exposes any previous provider. The host lane skips the usual guest link for this call.
   Every selftest case that must match first runs with a wrong HLE return value and a wrong HLE
   store. Both must be reported as differences, and the output says so (`cosim control`);
   `tools/test_domain_mode.py` refuses a match accepted without them (#3911).
