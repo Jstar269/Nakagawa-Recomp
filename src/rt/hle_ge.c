@@ -575,9 +575,50 @@ enum {
                            * nothing more is done with it */
 };
 
-/* The signal function of the callback `cbid` names, or 0 when it names none: a negative id
- * (the SDK's -1), one past the table, a slot no sceGeSetCallback holds, or a callback
- * registered with a NULL signal function (PSP-GE-SIGNAL-001 registered such an id 2). */
+/* Both kinds of occupied slot take part in delivery. Only sceGeSetCallback reserves an ID. */
+enum { GE_CB_ALLOCATED = 1, GE_CB_DIRECT };
+
+/* pspautotests intr/registersub and releasesub record success on line 25, slot 0.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19
+ * Core/HLE/sceKernelInterrupt.cpp sceKernelRegisterSubIntrHandler and sceKernelReleaseSubIntrHandler,
+ * sceGe.cpp GeIntrHandler::run, sceGeSetCallback and sceGeUnsetCallback. The list selects
+ * the pair. The GE calls the handler directly, without the VBLANK enable check.
+ * uofw/uofw f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/ge/ge.c also pairs them,
+ * but marks only 0..15 for user access. Leave the disputed half and changes during
+ * delivery for a PSP measurement. */
+uint32_t ge_subintr(CpuState *s, int release) {
+    const char *api = release ? "sceKernelReleaseSubIntrHandler" : "sceKernelRegisterSubIntrHandler";
+    const uint32_t no = A1;
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: GE sub-interrupts share the "
+                        "signal and finish handlers. Order against other interrupts is unknown.\n");
+    }
+    if (no >= 32u) return SCE_KERNEL_ERROR_ILLEGAL_INTRCODE;
+    if (no >= 16u)
+        return hle_unmodelled_stop(api, "on GE sub-interrupt %u has no measured user access", no);
+    if (hle_in_interrupt_handler() || !hle_ge_finish_state_quiet() || s_ge_async.active || s_ge_timing_drawing)
+        return hle_unmodelled_stop(api, "on GE sub-interrupt %u during interrupt or GE work is unmeasured", no);
+
+    GeCallback *cb = &s_ge_cb[no / 2u];
+    uint32_t *fn = (no & 1u) ? &cb->finish_func : &cb->signal_func;
+    uint32_t *arg = (no & 1u) ? &cb->finish_arg : &cb->signal_arg;
+    if (release) {
+        if (!cb->used || !*fn) return SCE_KERNEL_ERROR_NOTFOUND_HANDLER;
+        *fn = *arg = 0;
+        if (cb->used == GE_CB_DIRECT && !cb->signal_func && !cb->finish_func) cb->used = 0;
+    } else {
+        if (cb->used && *fn) return SCE_KERNEL_ERROR_FOUND_HANDLER;
+        if (!A2) return 0;
+        if (!cb->used) *cb = (GeCallback){ .used = GE_CB_DIRECT };
+        *fn = A2;
+        *arg = A3;
+    }
+    return 0;
+}
+
+/* The signal function of the callback `cbid` names, or 0 when it names none. */
 static uint32_t ge_list_signal_func(uint32_t cbid) {
     if ((int32_t)cbid < 0 || cbid >= (uint32_t)(sizeof(s_ge_cb) / sizeof(s_ge_cb[0]))) return 0;
     return s_ge_cb[cbid].used ? s_ge_cb[cbid].signal_func : 0u;
@@ -1196,7 +1237,7 @@ static uint32_t h_GeUnsetCallback(CpuState *s) {
         }
         return GE_ERROR_INVALID_CALLBACK_ID;
     }
-    s_ge_cb[cbid].used = 0;
+    s_ge_cb[cbid] = (GeCallback){0};
     if (ge_log_on()) {
         fprintf(stderr, "sceGeUnsetCallback: cbid=%u\n", cbid);
     }
@@ -1508,12 +1549,17 @@ static uint32_t h_GeSetCallback(CpuState *s) {
     if (!info || !sr_guest_span_readable(info, 16u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     for (uint32_t i = 0; i < (uint32_t)(sizeof(s_ge_cb) / sizeof(s_ge_cb[0])); i++) {
-        if (!s_ge_cb[i].used) {
-            s_ge_cb[i].used = 1;
-            s_ge_cb[i].signal_func = MEM_R32(info + 0);
-            s_ge_cb[i].signal_arg  = MEM_R32(info + 4);
-            s_ge_cb[i].finish_func = MEM_R32(info + 8);
-            s_ge_cb[i].finish_arg  = MEM_R32(info + 12);
+        GeCallback *cb = &s_ge_cb[i];
+        if (cb->used != GE_CB_ALLOCATED) {
+            if (!cb->used || !cb->signal_func) {
+                cb->signal_func = MEM_R32(info + 0);
+                cb->signal_arg  = MEM_R32(info + 4);
+            }
+            if (!cb->used || !cb->finish_func) {
+                cb->finish_func = MEM_R32(info + 8);
+                cb->finish_arg  = MEM_R32(info + 12);
+            }
+            cb->used = GE_CB_ALLOCATED;
             if (ge_log_on())
                 fprintf(stderr, "GE_SET_CB: cbid=%u sig=0x%08x/0x%08x fin=0x%08x/0x%08x\n",
                         i, s_ge_cb[i].signal_func, s_ge_cb[i].signal_arg,

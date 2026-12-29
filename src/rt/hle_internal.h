@@ -1693,6 +1693,7 @@ void hle_state_sample_close(void);
 void hle_debug_commands_vblank(uint32_t vcount);
 void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
+uint32_t ge_subintr(CpuState *s, int release);
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
 int ge_signal_masked_pending(void);
 void ge_signal_deliver_masked(CpuState *s);
