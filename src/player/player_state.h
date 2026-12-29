@@ -377,6 +377,7 @@ typedef struct {
     bool validation_failed;
     bool explicit_retry_pending;
     bool runtime_available;
+    bool is_showcase_package;
     char disc_id[MAX_DISC_ID_LEN];
     char title_id[64];
     char selected_executable[MAX_PATH_LEN];
@@ -401,6 +402,7 @@ typedef struct {
  * title may legitimately switch between EBOOT.BIN and a fallback. */
 typedef struct {
     bool valid;
+    bool is_showcase_package;
     char disc_id[MAX_DISC_ID_LEN];
     char title_id[64];
     char selected_executable[MAX_PATH_LEN];
@@ -2323,6 +2325,7 @@ struct PlayerApp {
     size_t drop_new;         /* of those, the files of the drop that arrives or came last */
     size_t drop_not_taken;   /* of those, the files past the queue's limit */
     size_t drop_skipped;     /* of those, the files that are not disc images */
+    size_t drop_demos;       /* copies of demos already in the library */
     char drop_skipped_name[96]; /* the first of them, by its file name */
     size_t drop_too_long;    /* of those, the files whose path does not fit a queue slot (#4737) */
     char drop_long_name[96]; /* the first of them, by its file name */
@@ -3593,6 +3596,7 @@ bool player_app_finish_problem_report(PlayerApp *app, const PlayerReportState *r
                                       bool created, PlayerReportGame *start);
 bool player_app_next_problem_report(PlayerApp *app, PlayerReportGame *start);
 bool player_app_discover_showcase(PlayerApp *app, const char *executable_directory);
+bool player_app_open_showcase_image(PlayerApp *app, const GameRecord *game);
 
 /* True when a disc directory entry name is safe to write under the private
  * per-title folder (the tooling's FILENAME_RE and WINDOWS_RESERVED rules). */
@@ -3647,7 +3651,7 @@ bool player_app_data_root(const PlayerApp *app, char *out, size_t out_size);
  * disc, title, selected executable and package variant. */
 bool player_runtime_package_cache_entry_is_for(
     const PlayerRuntimePackageCacheEntry *entry, const GameRecord *game);
-/* Two records name the same package (disc, title, executable and variant). */
+/* Two records name the same package (root, disc, title, executable and variant). */
 bool player_game_same_package(const GameRecord *a, const GameRecord *b);
 NkRuntimePackageStatus player_app_cached_runtime_package_status(
     const PlayerApp *app, const GameRecord *game);

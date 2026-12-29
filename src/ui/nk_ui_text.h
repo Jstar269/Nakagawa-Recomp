@@ -426,6 +426,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LIBRARY_START_SETUP "Start setup wizard"
 #define NK_UI_EN_LIBRARY_CHOOSE_DISC "Choose a disc image"
 #define NK_UI_EN_LIBRARY_DROP_DISC_HINT "Or drop a disc image onto this window."
+#define NK_UI_EN_LIBRARY_DROP_DEMOS " %zu already in your library."
 #define NK_UI_EN_LIBRARY_DROP_LONG_PATH_TITLE "Disc not added"
 #define NK_UI_EN_LIBRARY_DROP_LONG_PATH_BODY "The file you dropped (%s) is in a folder too deep for Nakagawa to read, so it wasn't added. Move it to a shorter path and drop it again."
 #define NK_UI_EN_LIBRARY_DROP_LONG_PATH_ONE " Skipped %s: its folder path is too long for Nakagawa to read. Move it to a shorter path and drop it again."
