@@ -40,6 +40,9 @@ typedef enum {
 /* 64-bit file seek and tell portable across Win32, Linux, and macOS */
 int nk_fseek64(FILE *f, int64_t offset, int whence);
 int64_t nk_ftell64(FILE *f);
+/* Position a binary reader at the next data in [at, end), or end for a trailing hole.
+   Without a hole map every byte is data. A failed seek returns -1. */
+int64_t nk_platform_seek_data(FILE *f, int64_t at, int64_t end);
 
 /* UTF-8 file primitives. A per-user profile directory holding non-ASCII
  * characters (an accented given name, a Japanese user name) is a legal path
@@ -1628,10 +1631,12 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
 
+/* Android: whether a second built-in screen can show the game status (#4007). Everywhere else false. */
+bool nk_platform_android_status_display(void);
+
 /* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
 #define NK_DISC_DOCUMENT "/nk-disc/"
 #if defined(__ANDROID__)
-bool nk_platform_android_status_display(void);
 struct stat;
 static inline bool nk_disc_document(const char *path) {
     return path && strncmp(path, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1u) == 0;

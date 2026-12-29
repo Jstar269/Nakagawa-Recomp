@@ -1410,6 +1410,27 @@ typedef struct {
                                developer mode lasts */
 } PlayerDevLog;
 
+/* The first 48 nonempty chunks go to the developer log after the exit line. */
+#define PLAYER_RUN_LOG_PREVIEW 48u
+typedef struct {
+    char line[NK_LAUNCH_OUTPUT_LINE_MAX + 1u];
+    size_t used;
+    bool boot_seen;
+    bool finishing;
+    bool notified;
+    bool relayed;
+    bool deliver;
+    bool read_failed;
+    char boundary[96 + sizeof(((GameRecord *)0)->last_startup_stop)];
+    unsigned int issue;
+    uint64_t end;
+    uint64_t offset;
+    NkRunLogMarks marks;
+    char preview[PLAYER_RUN_LOG_PREVIEW][PLAYER_DEV_LOG_LINE_MAX];
+    size_t shown;
+    size_t partial;
+} PlayerRunLog;
+
 /* What a one-line outcome says, which picks its colour on screen (the UI's
    PlayerUiNoteKind, in the same order): nothing went wrong, it worked, there
    is something to do, or it failed. */
@@ -2030,6 +2051,7 @@ struct PlayerApp {
     bool exit_pending;
     uint64_t exit_time_ms;
     uint64_t boot_event_read_offset;
+    PlayerRunLog run_log;
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool startup_stop_open_page;

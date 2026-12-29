@@ -55,6 +55,11 @@ int64_t nk_ftell64(FILE *f) {
     return ftello(f);
 }
 
+int64_t nk_platform_seek_data(FILE *f, int64_t at, int64_t end) {
+    (void)end;
+    return nk_fseek64(f, at, SEEK_SET) == 0 ? at : -1;
+}
+
 char nk_platform_path_separator(void) { return '/'; }
 
 bool nk_platform_file_exists(const char *path) {

@@ -13868,7 +13868,7 @@ static int player_shutdown(PlayerRun *run) {
         player_app_stop_game(app);
         /* Bounded: a program that does not end never holds the launcher open. On the POSIX
            desktop it keeps the stick's lock itself, so a new launcher still finds it in use. */
-        if (player_app_game_stopping(app)) {
+        if (player_app_game_stopping(app) && !app->run_log.finishing) {
             /* Nobody reads its output from here on: the file is closed with what arrived, of a
                long run its first and latest parts (#3750). */
             nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
@@ -13964,6 +13964,10 @@ static int player_shutdown(PlayerRun *run) {
     player_app_free_older_saves(app);
     SDL_DestroyRenderer(run->renderer);
     SDL_DestroyWindow(run->window);
+    if (app->run_log.finishing) {
+        char kept[NK_MAX_PATH];
+        player_app_stop_game_with_log(app, kept, sizeof(kept));
+    }
     if (app->factory_reset_done) {
         bool start_copy = run->interactive_window;
         if (player_ui_test_skip_factory_restart(&run->ui_test)) {

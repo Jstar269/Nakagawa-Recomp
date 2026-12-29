@@ -728,6 +728,23 @@ bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_proce
  * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
 #define NK_LAUNCH_RUN_LOG_MARKS_MAX 64u
+/* Zero before the first block. The cut ends just after the first newline in the
+   tail. Keep the mark crossing that boundary with the other cut marks. */
+typedef struct {
+    uint64_t cut;
+    uint64_t count;
+    size_t length[NK_LAUNCH_RUN_LOG_MARKS_MAX];
+    char line[NK_LAUNCH_RUN_LOG_MARKS_MAX][160];
+    char pending[160];
+    size_t used;
+} NkRunLogMarks;
+
+/* Read one block, advancing *at past any hole to the start of that block. Count
+   cut marks in the same pass if requested. Returns -1 on error, 0 at end. */
+int nk_launch_read_log_block(FILE *in, uint64_t *at, uint64_t end, char *buffer,
+                             size_t capacity, NkRunLogMarks *marks, uint64_t max_bytes);
+bool nk_launch_keep_scanned_log(const char *path, const char *disc_id, uint64_t size,
+                                const NkRunLogMarks *marks, char *out_path, size_t out_size);
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
                                char *out_path, size_t out_size);

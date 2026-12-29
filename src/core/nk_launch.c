@@ -24,6 +24,7 @@
 #include "generated/nk_title_catalog.h"
 #include "../rt/recomp.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3835,15 +3836,14 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         else envp[env_count++] = session->config.low_latency ? "SR_LOW_LATENCY=on" : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
-#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
-    if (!session->config.headless_accept_presented_frames && !session->config.benchmark_mode) {
+    if (nk_platform_host_kind() == NK_HOST_ANDROID &&
+        !session->config.headless_accept_presented_frames && !session->config.benchmark_mode) {
         switch (session->config.second_screen_pct) {
             case 100: envp[env_count++] = "NK_ANDROID_STATUS=100"; break;
             case 125: envp[env_count++] = "NK_ANDROID_STATUS=125"; break;
             case 150: envp[env_count++] = "NK_ANDROID_STATUS=150"; break;
         }
     }
-#endif
     /* Always set, as the display settings are, so an inherited value never pauses a game. */
     envp[env_count++] = session->config.pause_in_background ? "SR_PAUSE_IN_BACKGROUND=1"
                                                             : "SR_PAUSE_IN_BACKGROUND=0";
@@ -4656,53 +4656,59 @@ static bool launch_run_log_recover(const char *last, const char *prev, const cha
     return ok;
 }
 
-/* The problem marks of a run's cut part (LAUNCH_RUN_LOG_MARK_PREFIX). */
-typedef struct {
-    uint64_t count;                                     /* all of them; the last ones are kept */
-    size_t length[NK_LAUNCH_RUN_LOG_MARKS_MAX];
-    char line[NK_LAUNCH_RUN_LOG_MARKS_MAX][160];        /* whole lines, their line end included */
-} LaunchRunLogMarks;
-
-/* Read the first `cut` bytes of a run, which end with a whole line, for its mark lines. A line
-   too long to be a mark is passed over. False when the run cannot be read. */
-static bool launch_run_log_read_marks(FILE *in, uint64_t cut, LaunchRunLogMarks *marks) {
+/* Collect the marks while the player reads events. Stop at the first newline
+   past the tail limit, even when the limit falls exactly between lines. */
+static void launch_run_log_read_marks(NkRunLogMarks *marks, uint64_t at, uint64_t limit,
+                                      const char *buffer, size_t got) {
     const size_t prefix = sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u;
-    const size_t line_max = sizeof(marks->line[0]);
-    char buffer[16384];
-    char line[sizeof(marks->line[0])];
-    size_t used = 0; /* of the line read so far; line_max + 1 once it is too long */
-    marks->count = 0;
-    if (nk_fseek64(in, 0, SEEK_SET) != 0) return false;
-    while (cut > 0) {
-        size_t want = cut < sizeof(buffer) ? (size_t)cut : sizeof(buffer);
-        size_t got = fread(buffer, 1, want, in);
-        if (got == 0) return false;
-        cut -= got;
-        for (size_t at = 0; at < got;) {
-            const char *end = (const char *)memchr(buffer + at, '\n', got - at);
-            size_t length = end ? (size_t)(end - (buffer + at)) + 1u : got - at;
-            if (used <= line_max && length <= line_max - used) {
-                memcpy(line + used, buffer + at, length);
-                used += length;
-            } else {
-                used = line_max + 1u;
-            }
-            at += length;
-            if (!end) break;
-            if (used <= line_max && used > prefix &&
-                memcmp(line, LAUNCH_RUN_LOG_MARK_PREFIX, prefix) == 0) {
-                size_t slot = (size_t)(marks->count++ % NK_LAUNCH_RUN_LOG_MARKS_MAX);
-                memcpy(marks->line[slot], line, used);
-                marks->length[slot] = used;
-            }
-            used = 0;
+    const size_t line_max = sizeof(marks->pending);
+    while (got) {
+        const char *end = memchr(buffer, '\n', got);
+        size_t length = end ? (size_t)(end - buffer) + 1u : got;
+        if (marks->used <= line_max && length <= line_max - marks->used) {
+            memcpy(marks->pending + marks->used, buffer, length);
+            marks->used += length;
+        } else {
+            marks->used = line_max + 1u;
         }
+        if (!end) return;
+        if (marks->used <= line_max && marks->used > prefix &&
+            memcmp(marks->pending, LAUNCH_RUN_LOG_MARK_PREFIX, prefix) == 0) {
+            size_t slot = (size_t)(marks->count++ % NK_LAUNCH_RUN_LOG_MARKS_MAX);
+            memcpy(marks->line[slot], marks->pending, marks->used);
+            marks->length[slot] = marks->used;
+        }
+        marks->used = 0;
+        at += length;
+        if (at > limit) {
+            marks->cut = at;
+            return;
+        }
+        buffer += length;
+        got -= length;
     }
-    return true;
+}
+
+int nk_launch_read_log_block(FILE *in, uint64_t *at, uint64_t end, char *buffer,
+                             size_t capacity, NkRunLogMarks *marks, uint64_t max_bytes) {
+    if (!in || !at || *at > end || end > INT64_MAX || !buffer || !capacity || capacity > INT_MAX)
+        return -1;
+    int64_t next = nk_platform_seek_data(in, (int64_t)*at, (int64_t)end);
+    if (next < 0 || (uint64_t)next < *at || (uint64_t)next > end) return -1;
+    bool gap = (uint64_t)next != *at;
+    *at = (uint64_t)next;
+    size_t want = end - *at < capacity ? (size_t)(end - *at) : capacity;
+    if (fread(buffer, 1, want, in) != want) return -1;
+    if (marks && !marks->cut && end > max_bytes) {
+        if (gap) marks->used = sizeof(marks->pending) + 1u;
+        launch_run_log_read_marks(marks, *at, end - max_bytes, buffer, want);
+        if (!marks->cut && *at + want == end) marks->cut = end;
+    }
+    return (int)want;
 }
 
 /* Write the marks launch_run_log_read_marks found, oldest first, after a line that counts them. */
-static bool launch_run_log_write_marks(FILE *out, const LaunchRunLogMarks *marks) {
+static bool launch_run_log_write_marks(FILE *out, const NkRunLogMarks *marks) {
     uint64_t kept = marks->count < NK_LAUNCH_RUN_LOG_MARKS_MAX ? marks->count
                                                                : NK_LAUNCH_RUN_LOG_MARKS_MAX;
     if (kept == 0) return true;
@@ -4718,33 +4724,32 @@ static bool launch_run_log_write_marks(FILE *out, const LaunchRunLogMarks *marks
 /* The keep itself, with the game's log lock held. */
 static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_bytes,
                                        const char *last, const char *prev, const char *part,
-                                       const char *held) {
+                                       const char *held, const NkRunLogMarks *scanned,
+                                       uint64_t scanned_size) {
     if (!launch_run_log_recover(last, prev, held)) return false;
 
     FILE *in = nk_fopen_utf8(events_path, "rb");
     if (!in) return false;
     int64_t size = -1;
     if (nk_fseek64(in, 0, SEEK_END) == 0) size = nk_ftell64(in);
-    uint64_t cut = size > 0 && (uint64_t)size > max_bytes ? (uint64_t)size - max_bytes : 0;
-    if (size < 0 || nk_fseek64(in, (int64_t)cut, SEEK_SET) != 0) {
-        fclose(in);
-        return false;
-    }
-    /* A cut run starts at its first whole line, so the kept lines read as the
-       runtime wrote them. */
-    if (cut > 0) {
-        int ch;
-        while ((ch = fgetc(in)) != EOF) {
-            ++cut;
-            if (ch == '\n') break;
+    char buffer[16384];
+    NkRunLogMarks marks = {0};
+    bool ready = size >= 0;
+    if (scanned) {
+        ready = ready && scanned_size == (uint64_t)size;
+    } else {
+        scanned = &marks;
+        uint64_t at = 0;
+        while (ready && (uint64_t)size > max_bytes && at < (uint64_t)size && !marks.cut) {
+            int got = nk_launch_read_log_block(in, &at, (uint64_t)size, buffer, sizeof(buffer),
+                                                &marks, max_bytes);
+            if (got < 0) ready = false;
+            else at += (size_t)got;
         }
     }
-    /* The pause menu told the player that the problem report lists each mark, so the marks of the
-       cut part are kept. */
-    LaunchRunLogMarks marks;
-    marks.count = 0;
-    if (cut > 0 && (!launch_run_log_read_marks(in, cut, &marks) ||
-                    nk_fseek64(in, (int64_t)cut, SEEK_SET) != 0)) {
+    uint64_t cut = scanned->cut;
+    if (!ready || cut > (uint64_t)size || (uint64_t)size - cut > max_bytes ||
+        nk_fseek64(in, (int64_t)cut, SEEK_SET) != 0) {
         fclose(in);
         return false;
     }
@@ -4756,12 +4761,13 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
         ok = fprintf(out, "[nakagawa] the first %llu bytes of this run were cut; "
                           "the last %llu bytes are kept\n",
                      (unsigned long long)cut, (unsigned long long)((uint64_t)size - cut)) > 0 &&
-             launch_run_log_write_marks(out, &marks);
+             launch_run_log_write_marks(out, scanned);
     }
-    char buffer[16384];
-    size_t got;
-    while (ok && (got = fread(buffer, 1, sizeof(buffer), in)) > 0) {
-        if (fwrite(buffer, 1, got, out) != got) ok = false;
+    uint64_t left = (uint64_t)size - cut;
+    while (ok && left) {
+        size_t want = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
+        ok = fread(buffer, 1, want, in) == want && fwrite(buffer, 1, want, out) == want;
+        left -= want;
     }
     if (ferror(in)) ok = false;
     fclose(in);
@@ -4836,9 +4842,10 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
     return true;
 }
 
-bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
-                               const char *disc_id, uint64_t max_bytes,
-                               char *out_path, size_t out_size) {
+static bool launch_keep_run_log(const char *events_path, const char *log_dir,
+                                const char *disc_id, uint64_t max_bytes,
+                                char *out_path, size_t out_size,
+                                const NkRunLogMarks *marks, uint64_t size) {
     if (out_path && out_size) out_path[0] = '\0';
     if (!events_path || !events_path[0] || !log_dir || !log_dir[0] ||
         !launch_run_log_disc_id_ok(disc_id) || max_bytes == 0 ||
@@ -4881,20 +4888,31 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                     : "its lock file could not be used");
         return false;
     }
-    bool kept = launch_run_log_keep_locked(events_path, max_bytes, last, prev, part, held);
+    bool kept = launch_run_log_keep_locked(events_path, max_bytes, last, prev, part, held, marks, size);
     nk_platform_file_lock_release(&lock);
     if (!kept) return false;
     snprintf(out_path, out_size, "%s", last);
     return true;
 }
 
+bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
+                               const char *disc_id, uint64_t max_bytes,
+                               char *out_path, size_t out_size) {
+    return launch_keep_run_log(events_path, log_dir, disc_id, max_bytes, out_path, out_size, NULL, 0);
+}
+
 bool nk_launch_keep_run_log(const char *events_path, const char *disc_id,
                             char *out_path, size_t out_size) {
+    return nk_launch_keep_scanned_log(events_path, disc_id, 0, NULL, out_path, out_size);
+}
+
+bool nk_launch_keep_scanned_log(const char *events_path, const char *disc_id, uint64_t size,
+                                const NkRunLogMarks *marks, char *out_path, size_t out_size) {
     char log_dir[NK_MAX_PATH];
     if (out_path && out_size) out_path[0] = '\0';
     if (!nk_platform_get_path(NK_PATH_LOGS, log_dir, sizeof(log_dir))) return false;
-    return nk_launch_keep_run_log_in(events_path, log_dir, disc_id,
-                                     NK_LAUNCH_RUN_LOG_MAX_BYTES, out_path, out_size);
+    return launch_keep_run_log(events_path, log_dir, disc_id, NK_LAUNCH_RUN_LOG_MAX_BYTES,
+                               out_path, out_size, marks, size);
 }
 
 bool nk_launch_describe_spawn_block(int os_error, const char *program,

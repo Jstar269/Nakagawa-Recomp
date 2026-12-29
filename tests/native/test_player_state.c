@@ -76,6 +76,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#if defined(__linux__)
+#include <linux/fs.h> /* SEEK_DATA even under _POSIX_C_SOURCE */
+#endif
 
 /* Scratch root for the files this test writes: the checkout's build/ by default, or
  * the BUILD_ROOT the Makefile passes as -DSR_SELFTEST_BUILD_ROOT, so a scratch run never
@@ -32254,6 +32257,160 @@ static bool write_sparse_event_file(const char *path, uint64_t at, const char *e
     return true;
 }
 
+/* #6210. Synthetic output in the format of android_run_log_trim and the #4442 stop
+   cases below. Linux counts all bytes read by the process, including the log copy. */
+#if defined(__linux__)
+static uint64_t run_log_reads(void) {
+    FILE *io = fopen("/proc/self/io", "r");
+    unsigned long long bytes = 0;
+    assert(io && fscanf(io, "rchar: %llu", &bytes) == 1);
+    fclose(io);
+    return bytes;
+}
+#endif
+
+static void test_run_log_scan(void) {
+    static const char stop[] = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=first issue=6210\r\n";
+    static const char later[] = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=later\n";
+    static const char mark[] = "SR_MARK: problem=other n=1\n";
+    const uint64_t hole = UINT64_C(8) << 30;
+    enum { SMALL, DENSE, SPARSE, ZEROS, SPLIT, TIMEOUT, CLOSE };
+    for (int kind = SMALL; kind <= CLOSE; ++kind) {
+        PlayerApp *app = calloc(1, sizeof(*app));
+        assert(app);
+        char *path = app->boot_event_file_path;
+        removal_test_path(path, sizeof(app->boot_event_file_path), native_test_get_root(),
+                          "scan.events", NULL, NULL);
+        snprintf(app->launch_session.boot_event_file_path,
+                 sizeof(app->launch_session.boot_event_file_path), "%s", path);
+        strcpy(app->launch_session.disc_id, "TEST06210");
+        app->is_game_running = true;
+        app->launch_time_ms = 1;
+        if (kind == SPARSE) {
+#if defined(__linux__)
+            if (!write_sparse_event_file(path, hole, "\n")) {
+                note_case_not_run("this folder cannot hold the sparse run log");
+                free(app);
+                continue;
+            }
+            FILE *probe = nk_fopen_utf8(path, "rb");
+            assert(probe);
+            off_t data = lseek(fileno(probe), 0, SEEK_DATA);
+            fclose(probe);
+            if (data <= 0) {
+                printf("[PLAYER_STATE_TEST] SKIP sparse read count: no hole map\n");
+                assert(nk_remove_utf8(path) == 0);
+                free(app);
+                continue;
+            }
+            assert((uint64_t)data <= hole);
+#else
+            free(app);
+            continue;
+#endif
+        }
+        FILE *file = nk_fopen_utf8(path, kind == SPARSE ? "r+b" : "wb");
+        assert(file);
+        if (kind < SPLIT) {
+            for (int i = 0; i < 48; ++i) assert(fputs("output\n", file) >= 0);
+        }
+        assert(fputs("BOOT_EVENT phase=first_frame source=gpu presented=1 t_ns=100\n", file) >= 0);
+        assert(fputs(mark, file) >= 0);
+        if (kind == SPARSE) {
+            assert(nk_fseek64(file, (int64_t)hole, SEEK_SET) == 0);
+            assert(fputc('\n', file) != EOF);
+        } else if (kind == DENSE) {
+            char block[NK_LAUNCH_OUTPUT_READ_BYTES];
+            memset(block, 'x', sizeof(block));
+            block[sizeof(block) - 1u] = '\n';
+            for (size_t i = 0; i < 2u * NK_LAUNCH_RUN_LOG_MAX_BYTES; i += sizeof(block))
+                assert(fwrite(block, 1, sizeof(block), file) == sizeof(block));
+        } else if (kind == ZEROS) {
+            assert(fwrite("\0\0\n", 1, 3, file) == 3);
+        } else if (kind >= SPLIT) {
+            /* A fake stop inside a long line, a zero in a name, then a real
+               stop across two polls with no final LF. */
+            char block[NK_LAUNCH_OUTPUT_READ_BYTES];
+            memset(block, 'x', sizeof(block));
+            assert(fwrite(block, 1, sizeof(block), file) == sizeof(block));
+            assert(fputs(later, file) >= 0);
+            assert(fputs("BOOT_EVENT phase=stop reason=semantic-boundary boundary=fake", file) >= 0);
+            assert(fwrite("\0x\n", 1, 3, file) == 3);
+            int64_t at = nk_ftell64(file);
+            assert(at > 0);
+            /* Leave four bytes of the event prefix in the first poll. */
+            size_t pad = NK_LAUNCH_RUN_LOG_HEAD_BYTES - 5u - (size_t)at;
+            while (pad) {
+                size_t n = pad < sizeof(block) ? pad : sizeof(block);
+                assert(fwrite(block, 1, n, file) == n);
+                pad -= n;
+            }
+            assert(fputc('\n', file) != EOF);
+        }
+        if (kind >= SPLIT) assert(fwrite(stop, 1, sizeof(stop) - 3u, file) == sizeof(stop) - 3u);
+        else assert(fputs(stop, file) >= 0 && fputs(later, file) >= 0);
+        int64_t size = nk_ftell64(file);
+        assert(size > 0 && fclose(file) == 0);
+        char original[1024];
+        if (kind == SMALL) {
+            /* The old reader took the first whole stop and the first 48 chunks. */
+            file = nk_fopen_utf8(path, "rb");
+            assert(file && (size_t)size < sizeof(original));
+            assert(fread(original, 1, (size_t)size, file) == (size_t)size);
+            original[size] = '\0';
+            rewind(file);
+            char line[512];
+            while (fgets(line, sizeof(line), file) && !strstr(line, "BOOT_EVENT phase=stop ")) {}
+            assert(strcmp(line, stop) == 0);
+            assert(fclose(file) == 0);
+        }
+        if (kind == CLOSE) {
+            char kept[NK_MAX_PATH];
+            player_app_stop_game(app);
+            assert(player_app_game_stopping(app));
+            player_app_stop_game_with_log(app, kept, sizeof(kept));
+            assert(!app->is_game_running && run_log_contains(kept, mark));
+            free(app);
+            continue;
+        }
+        if (kind == TIMEOUT) app->game_stop = PLAYER_GAME_STOP_START_TIMEOUT;
+#if defined(__linux__)
+        uint64_t before = run_log_reads();
+#endif
+        clock_t start = clock();
+        unsigned polls = 1;
+        while (!player_app_poll_game_session(app, 1000 + polls)) {
+            assert(app->is_game_running);
+            ++polls;
+        }
+        printf("run log %d: %lld bytes, %u polls, %.3f ms CPU", kind, (long long)size, polls,
+               1000.0 * (clock() - start) / CLOCKS_PER_SEC);
+#if defined(__linux__)
+        uint64_t bytes = run_log_reads() - before;
+        printf(", %llu bytes read", (unsigned long long)bytes);
+#endif
+        printf(", stop %s\n", app->last_error.stop_boundary);
+        fflush(stdout);
+#if defined(__linux__)
+        /* Allow the live poll and stdio read-ahead on top of one scan and one tail copy. */
+        if (kind == SPARSE) assert(bytes < NK_LAUNCH_RUN_LOG_HEAD_BYTES);
+        if (kind == DENSE) assert(bytes < (uint64_t)size + NK_LAUNCH_RUN_LOG_MAX_BYTES +
+                                         2u * NK_LAUNCH_RUN_LOG_HEAD_BYTES);
+#endif
+        if (kind == DENSE || kind >= SPLIT)
+            assert(polls == (uint64_t)size / NK_LAUNCH_RUN_LOG_HEAD_BYTES + 1u);
+        assert(!app->is_game_running);
+        assert(strcmp(app->last_error.stop_boundary, "first") == 0);
+        assert(strstr(app->last_error.boundary_text, "6210"));
+        assert(run_log_contains(app->last_error.log_file_path, mark));
+        if (kind == SMALL) {
+            assert(run_log_contains(app->last_error.log_file_path, original));
+            assert(dev_log_count(app, "runtime] output") == 48u);
+        }
+        free(app);
+    }
+}
+
 /* Audit 2026-11-17: Restart game, Try again and the report found the card by its
  * disc ID alone, the first card with it, though two images can share one (a retail
  * disc beside its fan translation).
@@ -58843,6 +59000,12 @@ static int run_player_state_test(int argc, char **argv) {
     package_builder_msys_default_prefix = NULL;
 #endif
     nk_ps_set_env("MSYS_PATH", NULL);
+    if (argc == 2 && strcmp(argv[1], "--run-log") == 0) {
+        native_test_create_root("run-log");
+        native_test_isolate_user_data_roots();
+        test_run_log_scan();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--showcase") == 0) {
         native_test_create_root("showcase");
         native_test_isolate_user_data_roots();
@@ -59417,6 +59580,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_removal_of_many_files_stops_and_resumes();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
+    test_run_log_scan();
     test_retry_keeps_to_the_named_image();
     test_only_the_played_image_runs();
     test_boot_event_file_is_deleted_under_non_ascii_folder();

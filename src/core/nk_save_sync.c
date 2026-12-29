@@ -5,9 +5,6 @@
 #include "nk_psp_npumdimg.h"
 #include "nk_zip.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -262,38 +259,14 @@ static bool on_stick(const char *real) {
     }
 }
 
-/* Wine can report ERROR_MORE_DATA for a long final path even with a
-   full-size buffer. Resolve the parent, accepting only literal, checked
-   components after it. Never expand a short-name alias by guessing. */
-static bool resolve(const char *folder, Path real) {
-    if (nk_platform_real_path(folder, real, PATH_CAP)) return true;
-#ifdef _WIN32
-    Path parent;
-    if (strlen(folder) >= sizeof(parent)) return false;
-    strcpy(parent, folder);
-    while (nk_platform_last_os_error() == ERROR_MORE_DATA) {
-        char *end = strrchr(parent, '\\');
-        if (!end || !leaf(end+1)) return false;
-        *end = 0;
-        if (nk_platform_real_path(parent, real, PATH_CAP)) {
-            const char *rest = folder + strlen(parent);
-            if (strlen(real) + strlen(rest) >= PATH_CAP) return false;
-            strcat(real, rest);
-            return plain(real);
-        }
-    }
-#endif
-    return false;
-}
-
 static const char *root(const NkSync *s, Path game, bool create) {
     Path real, path, dir, file;
     uint64_t space;
-    if (!plain(s->folder) || !resolve(s->folder, real) || !join(dir, real, "Nakagawa"))
+    if (!plain(s->folder) || !nk_platform_real_path(s->folder, real, PATH_CAP) || !join(dir, real, "Nakagawa"))
         return absent;
     for (int i = NK_PATH_CONFIG; i <= NK_PATH_SAVES; ++i) {
         if (!nk_platform_resolve_path((NkPathType)i, path, sizeof(path))) return absent;
-        if (resolve(path, file) ? inside(real, file) : inside(real, path))
+        if (nk_platform_real_path(path, file, PATH_CAP) ? inside(real, file) : inside(real, path))
             return "Choose a folder outside Nakagawa and the Memory Stick.";
     }
     if (on_stick(real) || nk_platform_env_utf8("SR_MEMSTICK", path, sizeof(path)) < 0 ||

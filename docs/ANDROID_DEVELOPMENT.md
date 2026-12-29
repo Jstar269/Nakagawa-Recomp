@@ -971,6 +971,9 @@ launcher names in the same `logs` folder. In a long run, most of the middle read
 The first 1 MiB, last 16 MiB and up to 1,024 event blocks take about 21 MiB with 4 KiB blocks
 or 33 MiB with 16 KiB blocks. Up to 256 problem marks can add at most two blocks each (#6197).
 The Android pause menu does not offer marks yet.
+When play ends, the launcher looks for events, stops and marks together. It skips holes where
+the file system reports them. Each poll of this final scan reads up to 1 MiB, then the next poll carries
+on from there. The launcher copies the kept tail once the scan ends (#6210).
 
 `adb install --abi arm64-v8a` installs the arm64 libraries instead, which an x86_64 Google APIs
 image runs through its ARM translation layer: a functional check of the arm64 build, not a

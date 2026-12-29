@@ -2150,6 +2150,9 @@ class AndroidAppContractTests(unittest.TestCase):
 #ifdef SR_SDL3VK
 """ + queue + "\n#endif\n" + toast + "\nstatic int s_present_again;\n" + flip + r"""
 }
+enum { NK_HOST_OTHER, NK_HOST_ANDROID };
+static int s_host = NK_HOST_ANDROID;
+static int nk_platform_host_kind(void) { return s_host; }
 static void check_launch(int pct, int acceptance, const char *expected) {
     struct { struct { int second_screen_pct, headless_accept_presented_frames, benchmark_mode; } config; }
         run = {{pct, acceptance, 0}}, *session = &run;
@@ -2165,6 +2168,8 @@ int main(void) {
     check_launch(151, 0, NULL);
     check_launch(125, 1, NULL);
     check_launch(125, 0, "NK_ANDROID_STATUS=125");
+    s_host = NK_HOST_OTHER;
+    check_launch(125, 0, NULL);
     gui_present_flip(1);
     assert(!atomic_load(&s_status_frames));
     char text[STATUS_CAP], head[GUI_TOAST_HEAD_MAX], body[GUI_TOAST_TEXT_MAX];

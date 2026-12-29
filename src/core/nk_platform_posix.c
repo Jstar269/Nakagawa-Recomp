@@ -13,6 +13,9 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* SEEK_DATA */
+#endif
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 /* flock() is BSD, not POSIX: glibc declares it only with _DEFAULT_SOURCE; musl
@@ -93,6 +96,24 @@ int nk_fseek64(FILE *f, int64_t offset, int whence) {
 
 int64_t nk_ftell64(FILE *f) {
     return (int64_t)ftello(f);
+}
+
+int64_t nk_platform_seek_data(FILE *f, int64_t at, int64_t end) {
+#if defined(__linux__) && defined(SEEK_DATA)
+    /* Put the descriptor back: the stream still counts on its place there. */
+    const int fd = fileno(f);
+    const off_t held = lseek(fd, 0, SEEK_CUR);
+    if (held < 0) return -1;
+    errno = 0;
+    const off_t next = lseek(fd, (off_t)at, SEEK_DATA);
+    const int why = errno;
+    if (lseek(fd, held, SEEK_SET) != held) return -1;
+    if (next >= 0) at = next < end ? next : end;
+    else if (why == ENXIO) at = end;
+#else
+    (void)end;
+#endif
+    return nk_fseek64(f, at, SEEK_SET) == 0 ? at : -1;
 }
 
 char nk_platform_path_separator(void) {
@@ -4543,6 +4564,8 @@ void nk_platform_host_shutdown(void) {
     pthread_mutex_unlock(&s_android_log_lock);
 }
 #else
+bool nk_platform_android_status_display(void) { return false; }
+
 bool nk_platform_android_import_environment(void *jni_env) {
     (void)jni_env;
     return true;

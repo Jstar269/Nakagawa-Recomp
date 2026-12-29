@@ -39,6 +39,11 @@ int64_t nk_ftell64(FILE *f) {
     return _ftelli64(f);
 }
 
+int64_t nk_platform_seek_data(FILE *f, int64_t at, int64_t end) {
+    (void)end;
+    return nk_fseek64(f, at, SEEK_SET) == 0 ? at : -1;
+}
+
 char nk_platform_path_separator(void) {
     return '\\';
 }
@@ -3633,6 +3638,8 @@ size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx
     for (size_t i = 0; i < started_count; i++) CloseHandle(started[i]);
     return started_count;
 }
+
+bool nk_platform_android_status_display(void) { return false; }
 
 /* Android only: a Windows process gets its environment from the process that started it. */
 bool nk_platform_android_import_environment(void *jni_env) {
