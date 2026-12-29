@@ -33,8 +33,11 @@ caller:
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   launcher message box after SDL loads. Before that, `src/core/nk_sdl_startup_win32.c`
-  reports a DLL that Windows cannot load. Both paths respect `SR_WINDOW_HIDDEN`
-  (`tools/test_platform_seam.py`).
+  reports a DLL that Windows cannot load. Both paths respect `SR_WINDOW_HIDDEN`:
+  a hidden launcher writes to standard error.
+- `src/rt/gui.c` can ask a game's dialog in a system box when the window cannot draw it.
+  It refuses unattended runs before calling SDL on the thread stack. `tools/test_platform_seam.py`
+  checks both places.
 - `src/player/ui/player_ui_access.c` gives the launcher to the host's screen reader
   ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)): Windows' UI Automation. On every other host
   `player_ui_access_create` returns NULL and the launcher runs without it.

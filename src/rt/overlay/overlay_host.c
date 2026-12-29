@@ -9,6 +9,9 @@
 #include "overlay_host.h"
 
 #include "nk_platform.h"
+#ifdef SR_SDL3VK
+#include "sr_coro.h"
+#endif
 #include "nk_ui_input.h"
 #include "nk_ui_theme.h"
 #include "backend/nk_ui_sdlr.h"
@@ -525,6 +528,25 @@ bool nk_overlay_system_choice(const char *choice, bool system) {
     return system;
 }
 
+static void read_system_motion(void *arg) {
+    *(bool *)arg = nk_platform_prefers_reduced_motion();
+}
+
+/* The Android launcher sends on or off. A direct launch can still ask for Automatic,
+   which calls Java from a frame drawn by a guest thread (#360). */
+bool nk_overlay_reduced_motion(void) {
+    const char *motion = getenv("SR_REDUCE_MOTION");
+    if (nk_overlay_system_choice(motion, false)) return true;
+    if (!nk_overlay_system_choice(motion, true)) return false;
+    bool reduce;
+#ifdef SR_SDL3VK
+    sr_coro_call_on_thread_stack(read_system_motion, &reduce);
+#else
+    read_system_motion(&reduce);
+#endif
+    return reduce;
+}
+
 bool nk_overlay_confirm_east(void) {
     const char *choice = getenv("SR_CONFIRM_BUTTON");
     return choice != NULL && strcmp(choice, "east") == 0;
@@ -556,11 +578,7 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
     prefs.confirm_east = nk_ui_sdl_input_confirm_east(&host->input);
     prefs.touch = nk_ui_input_touch_active(&host->input.input);
-    /* Ask the system about motion only when Automatic is selected; on Android this is a Java call. */
-    const char *motion = getenv("SR_REDUCE_MOTION");
-    prefs.reduce_motion = nk_overlay_system_choice(motion, false) ||
-                          (nk_overlay_system_choice(motion, true) &&
-                           nk_platform_prefers_reduced_motion());
+    prefs.reduce_motion = nk_overlay_reduced_motion();
     prefs.high_contrast_focus = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                          nk_platform_high_contrast());
     nk_ui_set_prefs(host->ui, &prefs);

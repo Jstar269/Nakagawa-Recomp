@@ -152,7 +152,7 @@ native-core-tests: profiler-selftest
 gui-present-selftest:
 	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_VIDEOREC_SELFTEST -ffunction-sections -fdata-sections \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(BUILD_DIR)/gui_present_selftest.exe \
-		src/rt/gui.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
+		src/rt/gui.c src/rt/sr_coro.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
 	$(BUILD_DIR)/gui_present_selftest.exe
 
 # vfpu-tables-selftest — fail-closed VFPU table loader regression suite (issue #187):

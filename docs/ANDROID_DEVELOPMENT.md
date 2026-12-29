@@ -1256,6 +1256,80 @@ These are raw logs, not the launcher’s redacted report. They can include app p
 local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
+### Calls from a game into Java (#360)
+
+Android checks a native call against the stack it registered for the thread. A guest coroutine
+has a separate stack. `sr_coro_call_on_thread_stack` runs a call on the same thread, on its
+registered stack, then returns to the guest. A nested call stays there. The launcher has no guest.
+
+| Call in a title | Where it runs |
+| --- | --- |
+| Window title and fullscreen | `gui_init` sets both before the guest. Android refuses later fullscreen changes before SDL. No later `SDL_SetWindowTitle` call. |
+| `SDL_PollEvent`, `SDL_WaitEventTimeout`, gamepad open and close, relative mouse mode, restart and shutdown | The presenter switches stacks. The poll also reads the cutout through JNI and checks the screen keyboard. No direct rumble, sensor or clipboard calls. |
+| `SDL_StartTextInput`, `SDL_StopTextInput` and `SDL_SetTextInputArea` | The presenter switches for start and stop. It sets the area inside that call. |
+| Surface, play state and keep-awake | The presenter switches for the Java surface lookup, `ANativeWindow_fromSurface`, the activity call and `SDL_EnableScreenSaver` or `SDL_DisableScreenSaver`. Frame rate and performance hints use native APIs. |
+| System dialog | After refusing unattended runs, `gui_dialog_box_show` switches for `SDL_GetWindows` and `SDL_ShowMessageBox`. One held event pump covers the box. |
+| Sound | The driver calls `SDL_InitSubSystem` and `SDL_OpenAudioDevice` before the guest. A lazy open without the scheduler has no guest stack. The title shim switches for exit handlers, including `SDL_CloseAudioDevice` and `SDL_QuitSubSystem`. SDL 3.4.22 pauses and resumes a logical device with a native flag. Stream, queue, name and format calls use native state. |
+| Folders, discs and fonts | The title imports paths and opens a picked disc before the guest. `SDL_GetBasePath` returns `./`. No preference folder lookup. Font reads, including deferred reads, switch because `SDL_LoadFile` can ask Java for storage or APK assets. |
+| Drawing, window size, key and pad state, clocks and locks | Software rendering, cached SDL state and native operations. Worker threads run on their own stacks. |
+| Reduce motion | The launcher sends on or off. Both overlays switch for a system lookup if a direct launch asks for Automatic. High contrast returns false on Android. |
+
+The SDL checks above use the sources pinned in `android/app/deps.cmake`, in particular
+`src/audio/SDL_audio.c`, `src/io/SDL_iostream.c` and `src/filesystem/android/SDL_sysfilesystem.c`.
+The host tests check call sites and stack addresses. They cannot show that a phone accepts the calls.
+
+### Remaining ARM64 phone checks (#360)
+
+Use [route B](#route-b-install-from-the-pc-with-adb) on a physical arm64 device. Start with
+`adb shell getprop ro.product.cpu.abi` (`arm64-v8a`) and `adb shell getprop ro.build.version.sdk`.
+Record the model, API, commit and APK. Use the [log capture](#what-to-report) for each run.
+Keep crash logs local. Check `adb logcat -b crash -d` for the title process too. A
+`StackOverflowError`, `JNI DETECTED ERROR IN APPLICATION` or
+`THREAD_STACK_CALL_FLAG_STALE` fails the run. Angle brackets below mark values to record.
+
+1. **Stack and numbers.** After [native test setup](#native-tests-on-a-device), run
+   `ctest --test-dir build/android-arm64-ctest -V -R '^(sr_coro|fp_convert)_test$'`.
+   Look for `coro selftest: ring OK` ending in `thread-stack calls)` and
+   `fp_convert_selftest: all <n> fixed-vector checks passed`. Record NaN payloads and default-NaN
+   mode separately against the same vectors on x86-64. The conversion checks alone cannot settle NaN propagation.
+2. **Picture, controls and saves.** Play both showcase demos. Record `sdl3vk: using <GPU>`
+   and `audio: initialized SDL3 audio output (driver: <driver>, <rate>Hz stereo 16-bit)`.
+   Check the moving scene and the ball, bricks and paddle in Breakout. Move the paddle with
+   touch and then a controller. Press Cross for a tone. Beat the green score, press Start to
+   save and exit, then reopen Breakout. The centre score must match. These are visual checks.
+3. **Keyboard and sound.** Follow Name entry above. Show Japanese or Korean text for the first
+   time. Switch from speakers to headphones and back during sound. Listen on each output.
+   If SDL reports new names, expect `audio: the system's default output changed: now playing on "<name>" (was "<old>")`.
+   Leave play idle past the display timeout. The screen should stay on. Pause and check that
+   it can sleep. Quit and start again.
+4. **System box.** Use a test title with a Yes/No question, a notice and a visible timer.
+   Build its [title library](#a-title-library-from-the-package-route) in a fresh build folder
+   with `ANDROID_SDL3_TTF_INCLUDE` pointing to an empty folder. Keep the launcher unchanged.
+   Play with sound, without automation. Require this line once:
+
+   ```text
+   DIALOG_UI: the in-game UI is unavailable (this runtime was built without the SDL3_ttf headers); dialogs are asked in a system message box
+   ```
+
+   Leave the question up for ten seconds. Sound must stop. Choose No, repeat with Yes and
+   try closing without a button where available. Closing means No. Close a notice for OK.
+   Check one answer per box, no jump on the timer, sound back and one line per hold:
+
+   ```text
+   SR_PAUSE: the window system held the event pump for <ms> ms; the guest was paused for it (vcount=<n> vtime_us=<us> holds=<n> audio=stopped)
+   ```
+
+   The first duration includes the ten seconds. A normal drawn dialog does not test this path.
+5. **Decode and memory.** With an arm64 build of the [media selftest](PLATFORM_PORTABILITY.md#ffmpeg-h264-selftest)
+   and its SDL library in `/data/local/tmp/nk-media`, run
+   `adb shell 'cd /data/local/tmp/nk-media && LD_LIBRARY_PATH=. ./psmf_media_selftest.exe'`,
+   then repeat with `--hold-groups`. Require `psmf_media_selftest: <n> checks, 0 failures, 0 skipped`
+   for both runs. This binary is separate from CTest. During each demo and movie playback,
+   sample `adb shell dumpsys meminfo io.github.jstar269.nakagawa:title`. Record peak observed
+   `TOTAL PSS`, `Native Heap` and `Graphics` in KiB. Mark missing GPU figures unavailable.
+   Repeat on the lowest proposed API and RAM sizes, keeping the exact refusal on a device
+   that cannot run. One device cannot set the floor.
+
 ### What the game asks Android for (#4815, #4578)
 
 On Android the presenter makes two requests, neither of which needs a permission, and logs what the

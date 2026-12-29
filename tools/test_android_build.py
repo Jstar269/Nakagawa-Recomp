@@ -1332,19 +1332,29 @@ class AndroidAppContractTests(unittest.TestCase):
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
     # manager, the text input shows the system keyboard, and window
     # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
-    # would too, but the presenter refuses a fullscreen change on Android before SDL
-    # (sdl3vk_fullscreen), and the window is made full screen by the activity.
-    JAVA_REACHING_SDL_CALLS = (
+    # runs at startup. The presenter refuses later changes on Android before SDL.
+    JAVA_REACHING_CALLS = (
         "SDL_PollEvent", "SDL_PumpEvents", "SDL_WaitEvent", "SDL_WaitEventTimeout",
         "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
         "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
         "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
         "SDL_OpenGamepad", "SDL_CloseGamepad",
+        "SDL_SetWindowFullscreen", "SDL_SetWindowResizable",
         "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
         "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
         "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
         "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
-        "ANativeWindow_fromSurface",
+        "nk_platform_prefers_reduced_motion",
+        "SDL_GetWindows", "SDL_GetAndroidJNIEnv", "SDL_GetAndroidActivity", "ANativeWindow_fromSurface",
+        "SDL_SetTextInputArea", "SDL_ScreenKeyboardShown", "SDL_HasClipboardText",
+        "SDL_OpenAudioDevice", "SDL_CloseAudioDevice", "SDL_OpenAudioDeviceStream",
+        "SDL_GetAndroidInternalStoragePath", "SDL_GetAndroidExternalStoragePath",
+        "SDL_GetAndroidCachePath", "SDL_GetUserFolder", "SDL_LoadFile", "SDL_IOFromFile",
+        "SDL_GetClipboardData", "SDL_SetClipboardData", "SDL_HasClipboardData", "SDL_ClearClipboardData",
+        "SDL_OpenJoystick", "SDL_CloseJoystick", "SDL_RumbleJoystick", "SDL_UpdateJoysticks",
+        "SDL_UpdateGamepads", "SDL_OpenHaptic", "SDL_CloseHaptic", "SDL_PlayHapticRumble",
+        "SDL_GetSensors", "SDL_OpenSensor", "SDL_CloseSensor", "SDL_UpdateSensors",
+        "SDL_SetGamepadSensorEnabled", "SDL_GetGamepadSensorData", "SDL_GetSensorData",
     )
 
     def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
@@ -1352,28 +1362,49 @@ class AndroidAppContractTests(unittest.TestCase):
         stack it registered for the thread, for a stack overflow. SDL leaves that
         StackOverflowError pending, and the thread's next JNI call aborts the process under
         CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
-        So each such call in the presenter sits in a function that only
-        sr_coro_call_on_thread_stack runs, or in sdl3vk_init's window setup, which runs before the
-        scheduler starts a guest thread."""
-        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
-        source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
-        source = re.sub(r"//[^\n]*", "", source)
-        lines = source.splitlines()
-        on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
-        before_the_guest = {"sdl3vk_init", "sdl3vk_create_window"}
-        definition = re.compile(r"^[A-Za-z_][\w \*]*?\b(\w+)\([^;{}]*\)\s*\{\s*$")
-        calls = re.compile(r"\b(" + "|".join(self.JAVA_REACHING_SDL_CALLS) + r")\s*\(")
-        found = 0
-        for number, line in enumerate(lines):
-            for call in calls.findall(line):
+        Check the runtime and its shared UI, including calls split across lines."""
+        from test_platform_seam import tree_sources
+
+        presenter = "src/rt/gpu_sdl3vk/sdl3vk.c"
+        # The poll reads the cutout and checks the keyboard. Setting text input places it.
+        # The driver opens audio before the guest. The title shim moves all exit handlers
+        # to the thread stack, including the matching close (also used on a failed open).
+        helpers = {
+            presenter: {"sdl3vk_init", "sdl3vk_create_window", "sdl3vk_set_fullscreen", "sdl3vk_android_cutout",
+                        "screen_keyboard_shown", "set_text_input_area"},
+            "src/rt/audio_sdl3.c": {"sr_audio_init", "sr_audio_release_device",
+                                    "test_cleanup_closes_active_device"},
+        }
+        definition = re.compile(r"^[A-Za-z_][\w *]*?\b(\w+)\([^;{}]*\)\s*\{", re.M)
+        calls = re.compile(r"(\b(?:" + "|".join(self.JAVA_REACHING_CALLS) +
+                           r")|\(\*\w+\)->\w+)\s*\((?!void\))")
+        seen = set()
+        for name, source in tree_sources(scopes=("src/rt", "src/ui")).items():
+            if not name.endswith(".c"):
+                continue
+            if not any(word in source for word in ("SDL_", "JNI", "nk_platform_prefers_reduced_motion")):
+                continue
+            source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
+            source = re.sub(r"//[^\n]*", "", source)
+            on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
+            owners = list(definition.finditer(source))
+            found = 0
+            for call in calls.finditer(source):
                 found += 1
-                owner = next((m.group(1) for m in (definition.match(text) for text in
-                              reversed(lines[:number])) if m), None)
-                with self.subTest(call=call, line=number + 1, function=owner):
-                    self.assertIn(owner, on_thread_stack | before_the_guest)
-        self.assertGreaterEqual(found, 6)
-        self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
-                         "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+                owner = next((m[1] for m in reversed(owners) if m.start() < call.start()), None)
+                with self.subTest(file=name, call=call[1], line=source.count("\n", 0, call.start()) + 1,
+                                  function=owner):
+                    self.assertIn(owner, on_thread_stack | helpers.get(name, set()))
+            if found:
+                seen.add(name)
+            if name == presenter:
+                self.assertRegex(source, r"if \(sdl3vk_fullscreen\(\) < 0\) return 0;\s*"
+                                 r"if \(!SDL_SetWindowFullscreen\(")
+                self.assertGreaterEqual(found, 6)
+                self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
+                                 "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+        self.assertTrue({presenter, "src/rt/gui.c", "src/rt/audio_sdl3.c", "src/rt/overlay/overlay_host.c",
+                         "src/ui/nk_ui_ttf.c"} <= seen)
 
     def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
         """The default APK (no -Pnk.demos) must carry assets/vfpu: the launcher sets
@@ -2899,16 +2930,17 @@ int main(int argc, char **argv) {
         self.assertIsNotNone(min_sdk, "minSdk")
         assert min_sdk is not None
         self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
-        # A game draws on a guest's stack, where that Java call may not run (#5951): the launcher
-        # sends on or off, and the game asks the system only when it was sent neither.
-        for name in ("gui.c", "overlay/overlay_host.c"):
-            game = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
-            with self.subTest(source=name):
-                self.assertEqual(len(re.findall(
-                    r"(?<!bool )nk_platform_prefers_reduced_motion\(\)", game)), 1)
-                self.assertRegex(game, r"nk_overlay_system_choice\(motion, false\) \|\|\s*"
-                                 r"\(nk_overlay_system_choice\(motion, true\) &&\s*"
-                                 r"nk_platform_prefers_reduced_motion\(\)\)")
+        # Both overlays take the launcher's on/off choice before asking Java on Automatic.
+        gui = (ROOT / "src/rt/gui.c").read_text(encoding="utf-8")
+        overlay = (ROOT / "src/rt/overlay/overlay_host.c").read_text(encoding="utf-8")
+        self.assertEqual(gui.count("= nk_overlay_reduced_motion();"), 2)
+        self.assertIn("prefs.reduce_motion = nk_overlay_reduced_motion();", overlay)
+        self.assertNotIn("nk_platform_prefers_reduced_motion()", gui)
+        self.assertEqual(overlay.count("nk_platform_prefers_reduced_motion()"), 1)
+        self.assertRegex(overlay, r'if \(nk_overlay_system_choice\(motion, false\)\) return true;\s*'
+                         r'if \(!nk_overlay_system_choice\(motion, true\)\) return false;\s*'
+                         r'bool reduce;\s*#ifdef SR_SDL3VK\s*'
+                         r'sr_coro_call_on_thread_stack\(read_system_motion, &reduce\);')
         # The launcher decides that from the host it runs on; test_player_state tests each host.
         player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         self.assertIn("void player_app_read_system_preferences(PlayerApp *app) {\n"

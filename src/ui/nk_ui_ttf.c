@@ -85,6 +85,9 @@ NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 #include <SDL3_ttf/SDL_textengine.h>
+#ifdef SR_SDL3VK
+#include "sr_coro.h"
+#endif
 
 #define NK_UI_TTF_MAX_FONTS 9
 #define NK_UI_TTF_MAX_FALLBACKS 3
@@ -260,11 +263,34 @@ static void nk_ui_ttf_drop_deferred(NkUiTtfFile *file) {
 
 static TTF_Font *nk_ui_ttf_open_face(NkUiTtf *ttf, const NkUiTtfFile *file, int px);
 
+/* SDL may ask Java for the storage folder or the APK assets, even on a failed open.
+   A title can first need a font while drawing on a guest coroutine (#360). */
+#ifdef SR_SDL3VK
+typedef struct {
+    const char *path;
+    size_t *size;
+    void *data;
+} NkUiFontRead;
+
+static void nk_ui_ttf_read_on_thread(void *arg) {
+    NkUiFontRead *read = arg;
+    read->data = SDL_LoadFile(read->path, read->size);
+}
+
+static void *nk_ui_ttf_load_file(const char *path, size_t *size) {
+    NkUiFontRead read = { path, size, NULL };
+    sr_coro_call_on_thread_stack(nk_ui_ttf_read_on_thread, &read);
+    return read.data;
+}
+#else
+#define nk_ui_ttf_load_file SDL_LoadFile
+#endif
+
 /* Reads one copy of a deferred font into `file`. False, with nothing kept, when it cannot be
    read or SDL3_ttf cannot open what was read. */
 static bool nk_ui_ttf_read_copy(NkUiTtf *ttf, NkUiTtfFile *file, const char *path) {
     TTF_Font *face = NULL;
-    file->data = (unsigned char *)SDL_LoadFile(path, &file->size);
+    file->data = (unsigned char *)nk_ui_ttf_load_file(path, &file->size);
     if (file->data != NULL && file->size > 0 && file->size <= NK_UI_TTF_MAX_FONT_FILE) {
         face = nk_ui_ttf_open_face(ttf, file, 16);
     }
@@ -972,7 +998,7 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path) {
         ttf->files[font].used) {
         return false;
     }
-    data = SDL_LoadFile(path, &size);
+    data = nk_ui_ttf_load_file(path, &size);
     if (data == NULL || size == 0 || size > NK_UI_TTF_MAX_FONT_FILE) {
         char reason[200];
         snprintf(reason, sizeof(reason), "cannot read font %s", path);
