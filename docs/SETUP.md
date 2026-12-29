@@ -3117,11 +3117,12 @@ newest log lines, and **Copy details** puts them on the clipboard with the versi
 
 ### Windows host pitfalls
 
-The player and games built with the Windows resource generator can use paths of 260 characters
-or more when Windows has **Enable Win32 long paths** turned on. With it off, the usual Windows
-limits still apply. Leave room for save names and temporary files. Many paths in the player
-must fit in 511 UTF-8 bytes, and build tools may have shorter limits. If a path is too long,
-choose a folder closer to the drive root.
+The player and game use long Windows paths for saves even when **Enable Win32 long paths** is off.
+Leave room for save names and backups within the player's 511-byte UTF-8 path limit.
+For example, a backup can add 71 characters to the data folder path.
+The build tools need a build folder path of at most 247 characters.
+With long paths off, keep the game program path within 259 characters too.
+Choose a data folder near the top of a drive to leave more room.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |

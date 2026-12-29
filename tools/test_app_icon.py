@@ -624,10 +624,10 @@ int main(int argc, char **argv) {
     CHECK(strlen(dir) + sizeof("\\slot.sav") <= sizeof(save));
     snprintf(temp, sizeof(temp), "%s\\slot.tmp", dir);
     snprintf(save, sizeof(save), "%s\\slot.sav", dir);
-    CHECK(nk_platform_path_exceeds_limit(dir, true) == !allowed);
-    CHECK(nk_platform_path_exceeds_limit(save, false) == !allowed);
-    CHECK(nk_platform_mkdir_p(dir) == allowed);
-    if (!allowed) return 0;
+    CHECK(nk_platform_external_path_too_long(save, false) == !allowed);
+    CHECK(!nk_platform_path_exceeds_limit(dir, true));
+    CHECK(!nk_platform_path_exceeds_limit(save, false));
+    CHECK(nk_platform_mkdir_p(dir));
     FILE *file = nk_fopen_utf8(temp, "wb");
     CHECK(file && fputc('x', file) == 'x' && fclose(file) == 0);
     CHECK(nk_rename_utf8(temp, save) == 0 && nk_platform_path_missing(temp));

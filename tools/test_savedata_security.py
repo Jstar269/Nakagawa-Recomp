@@ -2196,6 +2196,12 @@ int main(int argc, char **argv) {
 # ERASE the host refuses part way, and mkdirs given a path shorter than the root. The scratch
 # folder is the current directory.
 WINDOWS_HARNESS = r"""
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000007
+#endif
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2321,6 +2327,35 @@ static int read_wide(const wchar_t *path, char *out, size_t cap) {
     out[n] = 0;
     fclose(f);
     return 1;
+}
+
+/* Windows host paths (#6050), using the same synthetic save as the Unicode case. */
+static void check_long_root(void) {
+    wchar_t root[800];
+    _snwprintf(root, 800, L"\\\\?\\%ls", g_base);
+    while (wcslen(root) < 560u) {
+        wcscat(root, L"\\abcdefghijklmnopqrstuvwxyz");
+        CHECK(CreateDirectoryW(root, NULL), "create the long parent");
+    }
+    _wputenv_s(L"SR_MEMSTICK", root + 4);
+    wchar_t *wide = sr_vfs_utf8_to_wide_slashes(ms_root(), NULL);
+    CHECK(wide && !wcscmp(root, wide), "keep the whole root");
+    free(wide);
+    CHECK(run_mode(SD_SAVE, "DATA.BIN", "LONG") == 0, "save under a long root");
+    CHECK(run_mode(SD_LOAD, "DATA.BIN", NULL) == 0 && MEM_R32(PARAM + SDP_dataSize) == 4u &&
+          MEM_R8(DATA) == 'L', "load from a long root");
+    char **names = NULL;
+    size_t count = 0;
+    CHECK(savedata_sorted_names(ms_root(), &names, &count) && count == 1 && !strcmp(names[0], "PSP"),
+          "list the save root itself");
+    free_names(names, count);
+    CHECK(run_mode(SD_DELETE, "DATA.BIN", NULL) == 0, "delete under a long root");
+
+    wchar_t invalid[SR_MS0_ROOT_WIDE_MAX + 1];
+    wmemset(invalid, L'x', SR_MS0_ROOT_WIDE_MAX);
+    invalid[SR_MS0_ROOT_WIDE_MAX] = 0;
+    CHECK(!_wputenv_s(L"SR_MEMSTICK", invalid), "set an overlong root");
+    CHECK(!strcmp(ms_root(), "<SR_MEMSTICK unusable>"), "refuse the whole root");
 }
 
 static void check_unicode_root(void) {
@@ -2717,6 +2752,7 @@ int main(int argc, char **argv) {
     g_mem = arena + 0x08000000u;
     if (!GetCurrentDirectoryW(MAX_PATH, g_base)) return 2;
     if (!strcmp(argv[1], "unicode")) check_unicode_root();
+    else if (!strcmp(argv[1], "long")) check_long_root();
     else if (!strcmp(argv[1], "trailing")) check_trailing_separator_root();
     else if (!strcmp(argv[1], "list-root")) check_list_root_windows();
     else if (!strcmp(argv[1], "load-lookup")) check_load_lookup_windows();
@@ -3147,6 +3183,11 @@ class TestSavedataSecurityProduction(unittest.TestCase):
         """SR_MEMSTICK is read from the wide environment and every listing and status call
         takes the UTF-8 root through the wide API."""
         self._run_windows_case("unicode")
+
+    @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
+    def test_windows_long_root(self):
+        run = self._run_windows_case("long")
+        self.assertIn("SR_MEMSTICK: the Memory Stick folder cannot be used", run.stderr)
 
     @unittest.skipUnless(os.name == "nt", "the Windows host cases run on Windows")
     def test_windows_root_with_trailing_separator(self):

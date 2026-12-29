@@ -1236,7 +1236,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
         /* Canonical containment root is the unified Memory Stick root (issue
          * #334), not the legacy flat SR_FSDIR. SR_FSDIR remains only as the
          * legacy hierarchical-dir migration source checked below. */
-        wchar_t canonical_ms[MAX_PATH * 2];
+        wchar_t canonical_ms[SR_VFS_WIDE_CAP];
         const char *ms_root = sr_ms0_root();
         int ms_ok = sr_vfs_canonical_root(ms_root, canonical_ms,
                                           sizeof(canonical_ms) / sizeof(wchar_t));
@@ -3042,7 +3042,7 @@ static uint32_t h_IoRename(CpuState *s) {
         free(new_hp);
         return 0x80010016u;
     }
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t))) {
         free(old_hp);
@@ -3112,7 +3112,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
     if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     char *hp = host_path_alloc(path);
     if (!hp) return 0x80010016u;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t))) {
         free(hp);
@@ -3212,7 +3212,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     char *hp = host_path_alloc(path);
     if (!hp) return 0x80010016u;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     if (!sr_vfs_canonical_root(sr_ms0_root(), canonical,
                                sizeof(canonical) / sizeof(wchar_t))) {
         free(hp);
@@ -3467,7 +3467,7 @@ static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *
     const char *tail = NULL;
     if (sr_ms0_classify(path, &tail) != SR_MS0_OWNED || !tail) return 0;
     while (*tail == '/' || *tail == '\\') tail++;
-    wchar_t canonical[MAX_PATH * 2];
+    wchar_t canonical[SR_VFS_WIDE_CAP];
     char *hp = host_path_alloc(path);
     wchar_t *wh = NULL;
     int found = 0;

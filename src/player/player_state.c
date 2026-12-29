@@ -15471,6 +15471,11 @@ static bool player_build_places(PlayerApp *app, const GameRecord *game,
                              unavailable, "Back to library", VIEW_LIBRARY);
         return false;
     }
+    const char *problem = package_builder_path_problem(user_data_root, game->disc_id);
+    if (problem) {
+        player_app_set_build_refusal(app, game, false, problem);
+        return false;
+    }
     return true;
 }
 
