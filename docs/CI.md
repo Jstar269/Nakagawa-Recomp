@@ -1599,6 +1599,13 @@ manual run of `ci.yml` only. Start that run on `main` or on a branch with a comm
 On 28 December 2026 the compilation database contained 201 project sources and the planted file.
 No hosted run has measured the job yet.
 
+For the first baseline, run `gh workflow run ci.yml --ref main` once. Record the run URL, commit SHA, job time and
+counts by check. Verify that both tools ran and found their planted defects before counting real findings. Save both
+reports from `static-analysis-attempt-<n>` before they expire. Sort the findings into bugs to fix and false alarms.
+For each proposed waiver, record the check, file, source context and reason. Test that a change to that context
+invalidates the waiver. Get the maintainer's approval for the workflow change before adding waivers or nightly runs.
+Keep analysis informational until the baseline has been reviewed.
+
 ## Local readiness before opening a pull request
 
 Discover the available build and verification surfaces first:

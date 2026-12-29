@@ -105,8 +105,8 @@ first and each OS is a thin wrapper around them):
 
 Roadmap items decided with the table:
 
-* **C toolchain on Linux:** use the distribution's gcc, make and SDL3/Vulkan development packages,
-  with guided install commands in the player. The project ships and downloads nothing for them.
+* **C toolchain on Linux:** the [archive](SETUP.md#linux-x64-archive-experimental) supplies SDL3.
+  The host supplies gcc, Make and the Vulkan development files.
   Where the system's own files are read-only (SteamOS, Fedora Silverblue), the player names an Ubuntu 24.04 container
   that the user makes with distrobox ([steps](SETUP.md#build-games-on-a-read-only-system), Experimental, #4057).
 * **Python on Linux:** the builder and `pyproject.toml` accept CPython 3.14 and 3.15
@@ -123,6 +123,25 @@ Roadmap items decided with the table:
   explain the SmartScreen prompt. The signing procedure is prepared
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-the-windows-binaries-authenticode)) and waits for the
   maintainer's certificate, which stays a maintainer decision.
+
+### Packaging lessons from Yakumo
+
+* **Linux** ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). Yakumo's
+  [Flatpak manifest][flatpak] packs the same ready-built files as its tarball. It requests GPU, controller,
+  display and sound access. Its file picker needs read access to home and removable drives when the desktop
+  picker is missing in Game Mode. Its [AppStream entry][appstream] lists the controls and tells players to
+  bring their own game. Nakagawa builds each game locally, so a Flatpak would still need a way to run the compiler.
+* **macOS** ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)). Yakumo's [Info.plist][plist]
+  sets the minimum OS and build version, opts into Game Mode and explains why the app reads files in user
+  folders and on removable drives. Keep games, builds and saves outside the planned Nakagawa app bundle.
+* **Windows**. Yakumo's [portable ZIP guide][portable] explains where the marker puts saves and how to copy
+  existing data without losing the original. Nakagawa's [portable mode](SETUP.md#portable-mode-portabletxt)
+  needs a writable folder too.
+
+[flatpak]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/linux/io.github.teamgdb.Yakumo.yml
+[appstream]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/linux/io.github.teamgdb.Yakumo.metainfo.xml
+[plist]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/macos/Info.plist.in
+[portable]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/windows/README-portable.txt.in
 
 ## 5. Local AOT package contract (v3)
 

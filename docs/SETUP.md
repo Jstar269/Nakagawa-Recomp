@@ -699,7 +699,7 @@ archive, on Ubuntu 24.04 under WSL 2, without a display or a graphics card
 ([the run](https://github.com/Jstar269/nakagawa-recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a
 window, a graphics card, sound or a controller on a real Linux desktop, and the Steam Deck is untested. If you try
 it, the checklist at the end of this section is what we would like to hear about
-([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). The archive that `make linux-portable` writes is a
+([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)). The archive that `make linux-portable` writes is a
 separate one for developers ([Linux portable archive](#linux-portable-archive-experimental)).
 
 **What you need.** An x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04 is the tested system) and a Vulkan
@@ -773,10 +773,27 @@ keyboard can be drawn, the game is told the entry was cancelled and goes on
 ([#3737](https://github.com/Jstar269/nakagawa-recomp/issues/3737)). **Add to Steam** and the **Open folder** buttons
 exist and are untested on a real desktop.
 
-**If you try it, please tell us** in [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306): your
+**If you try it, please tell us** in [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166): your
 distribution, desktop and GPU, and which of these worked: the launcher window opens; a disc image imports and BUILD GAME
 finishes; a game shows its picture and plays its sound; a controller works in the launcher and in the game;
 fullscreen; an **Open folder** button; **Add to Steam**; the desktop entry starts the player.
+
+### Steam Deck and Steam Input
+
+Nobody has tried the Linux archive on a Steam Deck in Desktop Mode or Game Mode.
+To try it, [build the game in a container](#build-games-on-a-read-only-system) in Desktop Mode.
+Leave the container, quit Steam and choose **Add to Steam** on the game's page in Nakagawa.
+Restart Steam and open the shortcut in Game Mode with a gamepad layout.
+
+[Yakumo's Deck notes](https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/README.md#steam-deck)
+describe a Steam Input virtual gamepad that lacks the back buttons.
+To try a back button, set L4, L5, R4 or R5 to a keyboard key in Steam's layout.
+For example, `X` on the keyboard sends Cross with Nakagawa's default controls.
+Nobody has tested this mapping in Nakagawa.
+
+In [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166), give your SteamOS version and report the build
+and launch separately. In both modes, check controller focus, entering and leaving fullscreen, suspend and resume,
+and loading a save after you quit and restart.
 
 ### Build games on a read-only system
 
@@ -820,7 +837,7 @@ an update that asks you to build a game again, repeat steps 4 and 5. `distrobox 
 its tools, and keeps your games and saves. A game that was built this way needs only the Vulkan loader and driver
 to run.
 
-If you try it, please tell us in [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057): the device, the
+If you try it, please tell us in [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166): the device, the
 system and its version, and whether the build finished in the container and the game then started outside it.
 
 ## Wine and Proton

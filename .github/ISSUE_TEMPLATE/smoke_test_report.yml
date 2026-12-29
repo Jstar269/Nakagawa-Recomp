@@ -25,7 +25,10 @@ body:
     id: commit
     attributes:
       label: Version
-      description: The release you tested (for example v0.1.0), or the commit SHA of a source build (`git rev-parse HEAD`).
+      description: |
+        Give the release version or the commit SHA (`git rev-parse HEAD`).
+        For a source build, test a clean commit on `main` unless someone asked you to test a specific pull request.
+        In that case, test its head and give the pull request number with the SHA.
       placeholder: e.g. v0.1.0 or abc1234
     validations:
       required: true
