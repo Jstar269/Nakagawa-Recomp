@@ -6209,9 +6209,10 @@ def _executable_view(path: Path) -> tuple[dict[int, int], dict[int, int], list[i
 
 
 VBLANK_HZ = 60000.0 / 1001.0
-RATE_EVENT_KINDS = ("count", "change", "lcg")
+RATE_EVENT_KINDS = ("count", "change", "lcg", "reseed")
 RATE_MIN_EVENTS = 20
 RATE_Z = 2.576  # two-sided 99 %
+RATE_BLOCK_SECONDS = 10.0  # game time per block, to measure how unevenly an event comes (section 9.7, item 3)
 RATE_SLOWED_BELOW = 57.0  # the runtime's ENHANCEMENT_LOGIC_SLOWED threshold (section 9.5, item 4)
 RATE_MIN_COVERAGE = 0.9   # the shorter run must cover this share of the longer run's game time
 
@@ -6221,8 +6222,9 @@ def parse_rate_event(spec: str) -> dict[str, Any]:
 
     ``count`` sums the increases of a counter column, ``change`` counts the samples whose value
     differs from the previous one, and ``lcg`` counts the steps a linear congruential generator
-    ``x' = (A*x + C) mod 2**BITS`` (BITS 32 unless given) took between two samples. ``RATIO`` is
-    the expected enhanced/stock rate per game second (1 unless given).
+    ``x' = (A*x + C) mod 2**BITS`` (BITS 32 unless given) took between two samples. ``reseed``
+    takes the same generator and counts the samples no steps of it join: the game set a new seed.
+    ``RATIO`` is the expected enhanced/stock rate per game second (1 unless given).
     """
     body, _, ratio_text = spec.partition("=")
     parts = body.split(":")
@@ -6232,7 +6234,7 @@ def parse_rate_event(spec: str) -> dict[str, Any]:
     event: dict[str, Any] = {"kind": parts[0], "column": parts[1], "spec": spec}
     try:
         event["ratio"] = float(ratio_text) if ratio_text else 1.0
-        if parts[0] == "lcg":
+        if parts[0] in ("lcg", "reseed"):
             if len(parts) not in (4, 5):
                 raise ValueError
             event["a"], event["c"] = int(parts[2], 0), int(parts[3], 0)
@@ -6243,7 +6245,7 @@ def parse_rate_event(spec: str) -> dict[str, Any]:
             raise ValueError
     except ValueError:
         raise EnhancementPackageError(
-            f"--event {spec!r}: lcg takes lcg:COLUMN:A:C[:BITS]; count and change take KIND:COLUMN; "
+            f"--event {spec!r}: lcg and reseed take KIND:COLUMN:A:C[:BITS]; count and change take KIND:COLUMN; "
             "RATIO is a number") from None
     if not math.isfinite(event["ratio"]) or event["ratio"] <= 0:
         raise EnhancementPackageError(f"--event {spec!r}: the expected ratio must be a positive number")
@@ -6307,7 +6309,8 @@ def measure_rates(rows: Sequence[Mapping[str, str]], *, updates: str, nominal_hz
     def bucket(name: str) -> dict[str, Any]:
         if name not in phases:
             phases[name] = {"vblanks": 0, "updates": 0, "events": dict.fromkeys(specs, 0),
-                            "event_updates": dict.fromkeys(specs, 0), "unresolved": dict.fromkeys(specs, 0)}
+                            "event_updates": dict.fromkeys(specs, 0), "unresolved": dict.fromkeys(specs, 0),
+                            "blocks": {spec: {} for spec in specs}}
         return phases[name]
 
     def number(index: int, column: str) -> int:
@@ -6336,6 +6339,7 @@ def measure_rates(rows: Sequence[Mapping[str, str]], *, updates: str, nominal_hz
 
     empty = dict.fromkeys(specs, 0)
     per_second: dict[int, int] = {}
+    done = 0  # updates of the run so far
     for i, j in zip(kept, kept[1:], strict=False):
         prev, cur = rows[i], rows[j]
         b = bucket(prev[phase] if phase else "all")
@@ -6344,24 +6348,33 @@ def measure_rates(rows: Sequence[Mapping[str, str]], *, updates: str, nominal_hz
         b["updates"] += du
         second = int(number(j, "vblank") / VBLANK_HZ)
         per_second[second] = per_second.get(second, 0) + du
+        block = int(done / (RATE_BLOCK_SECONDS * nominal_hz))
+        done += du
         for e in events:
             spec, column = e["spec"], e["column"]
             if not prev[column] or not cur[column]:
                 empty[spec] += 1
                 continue
-            b["event_updates"][spec] += du
+            n = 0
             if e["kind"] == "change":
-                b["events"][spec] += prev[column] != cur[column]
-                continue
-            x, y = number(i, column), number(j, column)
-            if e["kind"] == "count":
-                b["events"][spec] += max(0, y - x)
+                n = int(prev[column] != cur[column])
             else:
-                steps = _lcg_steps(e["a"], e["c"], e["bits"], x, y, lcg_limit)
-                if steps is None:
-                    b["unresolved"][spec] += 1
+                x, y = number(i, column), number(j, column)
+                if e["kind"] == "count":
+                    n = max(0, y - x)
                 else:
-                    b["events"][spec] += steps
+                    steps = _lcg_steps(e["a"], e["c"], e["bits"], x, y, lcg_limit)
+                    if e["kind"] == "reseed":
+                        n = int(steps is None)
+                    elif steps is None:
+                        b["unresolved"][spec] += 1
+                    else:
+                        n = steps
+            b["events"][spec] += n
+            b["event_updates"][spec] += du
+            count = b["blocks"][spec].setdefault(block, [0, 0])
+            count[0] += n
+            count[1] += du
     for b in phases.values():
         _derive_rates(b, nominal_hz)
     return {"nominal_hz": nominal_hz, "phases": phases, "duplicate_rows": duplicates, "empty_steps": empty,
@@ -6375,20 +6388,43 @@ def _derive_rates(b: dict[str, Any], nominal_hz: float) -> None:
     b["updates_per_second"] = b["updates"] / b["seconds"] if b["seconds"] else 0.0
 
 
-def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, ratio: float) -> dict[str, Any]:
+def rate_spread(blocks: Mapping[int, Sequence[int]]) -> float:
+    """How much more a count varies from block to block of game time than independent events would.
+
+    ``blocks`` holds [events, updates] pairs. The result is the chi-square of the counts against one
+    even rate, per degree of freedom, and at least 1: events that come at regular times vary less,
+    which narrows nothing.
+    """
+    used = [(n, updates) for n, updates in blocks.values() if updates]
+    events = sum(n for n, _ in used)
+    if len(used) < 2 or not events:
+        return 1.0
+    rate = events / sum(updates for _, updates in used)
+    return max(1.0, sum((n - rate * u) ** 2 / (rate * u) for n, u in used) / (len(used) - 1))
+
+
+def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, ratio: float,
+                       spread_stock: float = 1.0, spread_enh: float = 1.0) -> dict[str, Any]:
     """Compare two event counts over game time against an expected rate ratio.
 
     Given both counts, the enhanced share of the events is binomial with p = R*t2 / (t1 + R*t2) for
     the true ratio R; the 99 % Wilson interval of that share gives an interval for R. The verdict is
     PASS when the expected ratio lies inside it, FAIL when it does not, and NOT_JUDGED with fewer
     than RATE_MIN_EVENTS events or no game time on one side: a rare event is not a pass.
+
+    Events that come in bursts say less than as many independent ones. ``spread_stock`` and
+    ``spread_enh`` (rate_spread) give the variance of each count in units of the count; the interval
+    and the minimum take the two counts as that many times fewer events.
     """
-    total = n_stock + n_enh
-    result: dict[str, Any] = {"stock": n_stock, "enhanced": n_enh, "expected_ratio": ratio}
+    total: float = n_stock + n_enh
+    spread = ((spread_stock * n_enh + spread_enh * n_stock) / total if n_stock and n_enh
+              else max(spread_stock, spread_enh))
+    result: dict[str, Any] = {"stock": n_stock, "enhanced": n_enh, "expected_ratio": ratio, "spread": spread}
+    total /= spread
     if total < RATE_MIN_EVENTS or t_stock <= 0 or t_enh <= 0:
         result.update(verdict="NOT_JUDGED", ratio=None, low=None, high=None)
         return result
-    p = n_enh / total
+    p = n_enh / (n_stock + n_enh)
     z2 = RATE_Z * RATE_Z
     centre = (p + z2 / (2 * total)) / (1 + z2 / total)
     half = RATE_Z * math.sqrt(p * (1 - p) / total + z2 / (4 * total * total)) / (1 + z2 / total)
@@ -6414,16 +6450,24 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
     def total(run: Mapping[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {"vblanks": 0, "updates": 0, "events": {e["spec"]: 0 for e in events},
                                "event_updates": {e["spec"]: 0 for e in events},
-                               "unresolved": {e["spec"]: 0 for e in events}}
+                               "unresolved": {e["spec"]: 0 for e in events},
+                               "blocks": {e["spec"]: {} for e in events}}
         for b in run["phases"].values():
             for k in ("vblanks", "updates"):
                 out[k] += b[k]
             for key in ("events", "event_updates", "unresolved"):
                 for spec in out[key]:
                     out[key][spec] += b[key][spec]
+            for spec, blocks in out["blocks"].items():
+                for block, (n, updates) in b["blocks"][spec].items():
+                    merged = blocks.setdefault(block, [0, 0])
+                    merged[0] += n
+                    merged[1] += updates
         _derive_rates(out, run["nominal_hz"])
         return out
 
+    # The steps a generator can't join are judged as reseeds when the caller names them as such.
+    reseeded = {(e["column"], e["a"], e["c"], e["bits"]) for e in events if e["kind"] == "reseed"}
     names = sorted(set(stock["phases"]) | set(enhanced["phases"]), key=lambda n: (len(n), n))
     whole_stock, whole_enh = total(stock), total(enhanced)
     rows = [("all", whole_stock, whole_enh)]
@@ -6449,7 +6493,8 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
             spec = ev["spec"]
             cmp = compare_event_rate(s["events"][spec] if s else 0, s["event_game_seconds"][spec] if s else 0.0,
                                      e["events"][spec] if e else 0, e["event_game_seconds"][spec] if e else 0.0,
-                                     ev["ratio"])
+                                     ev["ratio"], rate_spread(s["blocks"][spec]) if s else 1.0,
+                                     rate_spread(e["blocks"][spec]) if e else 1.0)
             cmp["event"] = spec
             cmp["unresolved"] = (s["unresolved"][spec] if s else 0) + (e["unresolved"][spec] if e else 0)
             entry["events"].append(cmp)
@@ -6457,7 +6502,8 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
                 report["failures"] += 1
                 report["failed_phases"].append(f"{name} {spec}")
             if name == "all":
-                report["unresolved"] += cmp["unresolved"]
+                if ev["kind"] != "lcg" or (ev["column"], ev["a"], ev["c"], ev["bits"]) not in reseeded:
+                    report["unresolved"] += cmp["unresolved"]
             elif cmp["verdict"] == "NOT_JUDGED" and ((s and s["updates"]) or (e and e["updates"])):
                 report["unjudged_phases"].append(f"{name} {spec}")
         report["phases"].append(entry)
@@ -6490,7 +6536,8 @@ def _rates_main(args: argparse.Namespace) -> int:
         for c in p["events"]:
             print(f"  {c['event']}: {c['stock']} stock, {c['enhanced']} enhanced; enhanced/stock per game second "
                   f"{_fmt(c['ratio'])} (99 % {_fmt(c['low'])}..{_fmt(c['high'])}, expected {c['expected_ratio']:g})"
-                  f" {c['verdict']}" + (f", {c['unresolved']} lcg step(s) unresolved" if c["unresolved"] else ""))
+                  f" {c['verdict']}" + (f", spread {c['spread']:.1f}" if c["spread"] > 1 else "")
+                  + (f", {c['unresolved']} lcg step(s) unresolved" if c["unresolved"] else ""))
     for label, run in (("stock", stock), ("enhanced", enhanced)):
         print(f"{label} updates per second: " + " ".join(str(v) for v in run["per_second"]))
         empty = ", ".join(f"{spec} {n}" for spec, n in run["empty_steps"].items() if n)

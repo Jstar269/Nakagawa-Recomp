@@ -5096,6 +5096,76 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertEqual(rc, 1, text)
         self.assertGreater(data["report"]["unresolved"], 0)
 
+    def test_rolls_that_come_in_stretches_are_not_independent_events(self) -> None:
+        # One roll per update, and a second one in every update of a wait. The package keeps both; only the waits of
+        # this run are longer, because the scripted player pressed later. As independent events, the counts would put
+        # the expected ratio of 2 outside the 99 % interval.
+        a, c = 214013, 2531011
+
+        def rolls(hz: int, waits: tuple[tuple[int, float], ...], per_update: int = 1) -> Any:
+            seeds = [7]
+            for n in range(240 * hz + hz):
+                x = seeds[-1]
+                for _ in range(per_update + any(s <= n / hz < s + length for s, length in waits)):
+                    x = (a * x + c) & 0xFFFFFFFF
+                seeds.append(x)
+            return {"seed": lambda n, v: str(seeds[n])}
+
+        starts = (10, 35, 60, 85, 110, 135, 160, 185)
+        stock = rolls(30, tuple(zip(starts, (2.0, 0.5, 3.0, 1.0, 0.6, 2.4, 0.7, 0.3), strict=True)))
+        waits = tuple(zip(starts, (3.0, 0.6, 5.5, 2.0, 1.8, 2.9, 1.2, 4.0), strict=True))
+        event = ("--event", f"lcg:seed:{a}:{c}=2")
+        rc, text, data = self._run(stock, rolls(60, waits), *event, seconds=240)
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
+        self.assertGreater(ev["spread"], 2.0)
+        plain = enhancement_package.compare_event_rate(ev["stock"], 240.0, ev["enhanced"], 240.0, 2.0)
+        self.assertEqual(plain["verdict"], "FAIL")
+        # A generator that really rolls once too often in every update is still found.
+        rc, text, data = self._run(stock, rolls(60, waits, per_update=2), *event, seconds=240)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (1, "FAIL"), text)
+
+    def test_events_at_regular_times_keep_the_plain_interval(self) -> None:
+        _, text, data = self._run({"serves": lambda n, v: str(n // 45)}, {"serves": lambda n, v: str(n // 90)},
+                                  "--event", "count:serves")
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual(ev["spread"], 1.0, text)
+        seconds = [data[side]["phases"]["all"]["event_game_seconds"]["count:serves"] for side in ("stock", "enhanced")]
+        plain = enhancement_package.compare_event_rate(ev["stock"], seconds[0], ev["enhanced"], seconds[1], 1.0)
+        self.assertEqual((ev["low"], ev["high"]), (plain["low"], plain["high"]))
+
+    def test_a_burst_counts_as_one_event_toward_the_minimum(self) -> None:
+        # 40 hits, all in one second of a minute: no more than a single burst was seen.
+        burst = {"hits": lambda n, v: str(min(max(n - 900, 0), 40))}
+        rc, text, data = self._run(burst, burst, "--event", "count:hits")
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (2, "NOT_JUDGED"), text)
+
+    def test_new_seeds_are_judged_as_an_event_when_named(self) -> None:
+        a, c = 214013, 2531011
+
+        def rolls(hz: int, reseed_s: float) -> dict[str, Any]:
+            seeds = [7]
+            for n in range(1, 120 * hz + hz):
+                new = int(n / hz / reseed_s) != int((n - 1) / hz / reseed_s)
+                seeds.append((n * 0x9E3779B1) & 0xFFFFFFFF if new else (a * seeds[-1] + c) & 0xFFFFFFFF)
+            return {"seed": lambda n, v: str(seeds[n])}
+
+        lcg, reseed = f"lcg:seed:{a}:{c}=2", f"reseed:seed:{a}:{c}"
+        limit = ("--lcg-limit", "64")
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["unresolved"]), (1, 48), text)
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, "--event", reseed, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["unresolved"]), (0, 0), text)
+        ev = data["report"]["phases"][0]["events"][1]
+        self.assertEqual((ev["stock"], ev["enhanced"], ev["verdict"]), (24, 24, "PASS"))
+        # Another generator's reseeds don't cover it, and a package that sets seeds more often fails.
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 5), "--event", lcg, "--event", f"reseed:seed:{a}:{c + 2}",
+                                   *limit, seconds=120)
+        self.assertEqual(rc, 1, text)
+        self.assertGreater(data["report"]["unresolved"], 0)
+        rc, text, data = self._run(rolls(30, 5), rolls(60, 1), "--event", lcg, "--event", reseed, *limit, seconds=120)
+        self.assertEqual((rc, data["report"]["phases"][0]["events"][1]["verdict"]), (1, "FAIL"), text)
+
     def test_slowed_logic_and_rare_events_are_incomplete_not_pass(self) -> None:
         rc, text, data = self._run({"serves": lambda n, v: str(n // 45)}, {"serves": lambda n, v: str(n // 90)},
                                    "--event", "count:serves", enhanced_hz=45)
@@ -5254,7 +5324,7 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertIn("no column serves", err.getvalue())
 
     def test_bad_event_specs_and_missing_columns_refuse(self) -> None:
-        for spec in ("count", "sum:x", "lcg:x:1", "count:x=0", "change:x:y", "lcg:x:1:1:65"):
+        for spec in ("count", "sum:x", "lcg:x:1", "reseed:x", "count:x=0", "change:x:y", "lcg:x:1:1:65"):
             with self.subTest(spec=spec), self.assertRaises(EnhancementPackageError):
                 enhancement_package.parse_rate_event(spec)
         _sample_csv(self.tmp / "s.csv", hz=30, seconds=1, columns={})
