@@ -17063,6 +17063,29 @@ static void test_queue_case_built_when_added(const char *root) {
     puts("[PLAYER_STATE_TEST] a game just added joins the build queue by itself PASS");
 }
 
+/* #4009: the wait for a package check follows the image before it joins the queue. */
+static void test_queue_case_moved_while_waiting(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 1);
+    GameRecord moved = app->games[0];
+    app->settings.build_when_added = true;
+    assert(player_app_add_game(app, &moved));
+    assert(app->added_game_count == 1 && player_app_added_game_waits(app, 0));
+    assert(nk_shared_path_join(moved.iso_path, sizeof(moved.iso_path), root, "moved.iso",
+                               nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
+                               NK_SHARED_PATH_REQUIRE_FIT));
+    assert(nk_rename_utf8(app->games[0].iso_path, moved.iso_path) == 0);
+    assert(player_app_add_game(app, &moved));
+    /* The second add also starts a wait. Check the first one. */
+    assert(app->game_count == 1 && strcmp(app->added_games[0].iso_path, moved.iso_path) == 0);
+    queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && strcmp(app->build_session.iso_path, moved.iso_path) == 0);
+    queue_case_finish_build(app, true);
+    assert(!app->rebuild_queue.active && app->added_game_count == 0);
+    assert(nk_remove_utf8(moved.iso_path) == 0);
+    queue_case_end(app);
+}
+
 /* The whole queue waited while its next game was played. It goes on with the one behind it,
    comes back when the game ends, and starts and writes nothing while only that game is left. */
 static void test_queue_case_next_game_is_played(const char *root) {
@@ -18132,6 +18155,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_background_cards_newest_per_game(root);
     test_queue_case_paused_line(root);
     test_queue_case_built_when_added(root);
+    test_queue_case_moved_while_waiting(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
         test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);

@@ -6810,6 +6810,7 @@ _HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 
 public final class HttpsGetProbe {
@@ -6849,6 +6850,7 @@ public final class HttpsGetProbe {
         @Override public boolean usingProxy() { return false; }
         @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
         @Override public int getResponseCode() throws IOException {
+            log.add("getResponseCode");
             log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
                     + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
                     + " method=" + getRequestMethod());
@@ -6876,18 +6878,22 @@ public final class HttpsGetProbe {
     }
 
     public static void main(String[] args) throws Exception {
-        // args: url status location length body failConnect failRead readSize
+        // args: url status location length body failConnect failRead readSize closeEarly
         int[] opened = {0};
         boolean interrupt = args[7].equals("-1");   // the waiting thread is interrupted meanwhile
         boolean cancel = interrupt || args[7].equals("0");   // given up while the server is silent
+        boolean closeEarly = args[8].equals("1");
+        CompletableFuture<HttpsGet> request = new CompletableFuture<>();
         HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
             opened[0]++;
+            if (closeEarly) request.join().close();
             Fake fake = new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
                                  Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
                                  args[5].equals("1"), args[6].equals("1"));
             if (cancel) fake.stopped = new CountDownLatch(1);
             return fake;
         });
+        request.complete(get);
         if (cancel) {
             asked.await();
             if (interrupt) {
@@ -6919,7 +6925,7 @@ public final class HttpsGetProbe {
             for (int n; (n = get.read(buffer, size, 10000)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
             System.out.println("read=" + text + " last=" + get.read(buffer, size, 10000));
         }
-        if (get != null) get.close();
+        if (get != null && !closeEarly) get.close();
         ended();
         for (String line : log) System.out.println(line);
     }
@@ -7505,9 +7511,10 @@ class AndroidHttpsGetTests(unittest.TestCase):
 
     def _get(self, url: str, status: int = 200, location: str = "", length: int = -1,
              body: str = "", fail_connect: bool = False, fail_read: bool = False,
-             read_size: int = 8) -> list[str]:
+             read_size: int = 8, close_early: bool = False) -> list[str]:
         run = subprocess.run([*self.java, url, str(status), location, str(length), body,
-                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size)],
+                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size),
+                              "1" if close_early else "0"],
                              check=True, capture_output=True, text=True, timeout=120)
         return run.stdout.splitlines()
 
@@ -7522,6 +7529,13 @@ class AndroidHttpsGetTests(unittest.TestCase):
         self.assertEqual([line for line in out if line.startswith("header ")],
                          ["header User-Agent=NakagawaRecomp/Test", "header Accept-Encoding=identity"])
         self.assertEqual(out[-1], "disconnect")
+
+    def test_closed_before_send(self) -> None:
+        out = self._get("https://api.github.com/r", close_early=True)
+        self.assertIn("opened=1", out)
+        self.assertNotIn("getResponseCode", out)
+        self.assertIn("answer=none", out)
+        self.assertIn("disconnect", out)
 
     def test_a_redirect_comes_back_with_its_location(self) -> None:
         out = self._get("https://github.com/x/y/releases/download/v1/a.apk", status=302,

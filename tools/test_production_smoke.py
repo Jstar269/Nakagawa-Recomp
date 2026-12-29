@@ -7486,6 +7486,48 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
 
+    def test_offscreen_smoke_compares_a_second_recording(self):
+        """#6109: the raw run changes one sample without changing the length of the sound."""
+        g = display_generator
+        pixels = [g._expected_present_pixels(i) for i in range(2)]
+        video = b"".join(map(self._bgrx, pixels))
+        audio = bytes(44 + 4 * (2 * 44144100 // 60000))
+        bundle = flight_bundle_fixture([
+            flight_event_fixture(i, "present", g.FLIGHT_KIND_PRESENT_SET_FRAMEBUF,
+                                 arg0=buffer, arg3=i, version=4)
+            for i, buffer in enumerate((g.FRAMEBUFFER, g.BACK_BUFFER), 1)
+        ], version=4)
+
+        def run(build, *, flight_output, extra_env, **kwargs):
+            flight_output.write_text(json.dumps(bundle), encoding="utf-8")
+            (flight_output.parent / "frame_first.ppm").write_bytes(b"P6\n480 272\n255\n" + pixels[0])
+            if "SR_VIDEOREC_DIR" not in extra_env:
+                return
+            out = Path(extra_env["SR_VIDEOREC_DIR"])
+            out.mkdir()
+            (out / "frames.csv").write_bytes(b"frame,vblank,time,kind,flips\n0,1,0,new,1\n1,2,1,new,1\n")
+            if extra_env["SR_VIDEOREC_CODEC"] == "raw":
+                (out / "video.bgr0").write_bytes(video)
+                (out / "audio.wav").write_bytes(audio[:-1] + b"\1")
+                return
+            (out / "audio.wav").write_bytes(audio)
+            (out / "video.mkv").write_bytes(video)
+            (out / "recording.mkv").write_bytes(video)
+            (out / "record.json").write_text(json.dumps({
+                "status": "PASS", "encoder": "ffv1", "muxed": True, "clock": "deterministic",
+                "run_end": "the run returned to the driver", "exit_status": 0, "width": 480,
+                "height": 272, "frames": 2, "encoder_write_ms": 80, "new_frames": 2, "guest_flips": 2,
+            }), encoding="utf-8")
+            (build / f"{g.ARTIFACT_STEM}.gui-offscreen.stderr.log").write_text("VIDEOREC: PASS", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(g, "run", run), \
+                mock.patch.object(g, "_videorec_stalls", return_value=(2, 2, 80)):
+            build = Path(temporary)
+            (build / "fixture").mkdir()
+            (build / "fixture/manifest.json").write_text('{"frames":2,"back_buffer":1}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, r"two recordings of one run differ .* \(audio.wav\)"):
+                g.videorec_smoke(build, Path(__file__))
+
     def test_two_recordings_of_one_run_must_hold_the_same_bytes(self):
         """#6109: a picture written one VBLANK late in one of two recordings is named by its frame."""
         g = display_generator

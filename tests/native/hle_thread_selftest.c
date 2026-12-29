@@ -17903,7 +17903,21 @@ static void adh_switch_off_fn(CpuState *cpu) {
     s_adh_done = 4;
 }
 
-static void test_adhocctl_switch_off(void) {
+/* Online play and Local play share this transport path. The switch applies only offline
+ * (#4084, launcher policy). Loopnet keeps the scan on this host. */
+static void adh_switch_off_online_fn(CpuState *cpu) {
+    expect(profile_call(0xd7763699u, 0u) == 0u && adh_startup() && sr_hle_net_online_session(),
+           "adhocctl: the switch is off and the transport is active");
+    expect(adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "adhocctl, switch off: online Scan starts");
+    adh_delay_until(cpu, sched_vtime_us() + ADH_SCAN_US + ADH_SLACK_US);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 3 && ADH_AT(0).error == 0u && adh_state() == 0u,
+           "adhocctl, switch off: online Scan gets SCAN_COMPLETE");
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && adh(ADH_NID_NET_TERM, 0u, 0u, 0u) == 0u,
+           "adhocctl, switch off: online Term and sceNetTerm answer 0");
+    s_adh_done = 1;
+}
+
+static uint32_t adh_switch_off_begin(void) {
     static const char switch_off[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
         "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
@@ -17912,9 +17926,26 @@ static void test_adhocctl_switch_off(void) {
     expect(sysreg_write_file(SYSREG_SCRATCH_FILE, switch_off, sizeof(switch_off) - 1u),
            "adhocctl, switch off: the overlay is written");
     sysreg_restart();
+    return loaded_end;
+}
+
+static void test_adhocctl_switch_off(void) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
+    uint32_t loaded_end = adh_switch_off_begin();
     adh_run(ADH_MAIN_ENTRY, adh_switch_off_fn);
     expect(s_adh_done == 4, "adhocctl, switch off: the fixture ran to its end");
     adh_fixture_end(loaded_end);   /* takes the overlay away again */
+
+    NkAdhocLoopNet *net = nk_loopnet_create();
+    expect(net != NULL, "adhocctl, switch off: create loopnet");
+    if (!net) return;
+    loaded_end = adh_switch_off_begin();
+    sr_hle_test_set_adhoc_transport(nk_loopnet_console(net, 1));
+    adh_run(ADH_MAIN_ENTRY, adh_switch_off_online_fn);
+    expect(s_adh_done, "adhocctl, switch off: the online fixture ran to its end");
+    adh_fixture_end(loaded_end);
+    sr_hle_test_set_adhoc_transport(NULL);
+    nk_loopnet_destroy(net);
 }
 
 /* Teardown under a handler, and sceNetTerm with the library live. */
@@ -59894,6 +59925,15 @@ static void test_ge_rtt_cells_match_psp(void) {
                windows[WARM_565][0] == 0x000000ffu &&
                windows[WARM_565][1] == 0x000800ffu,
            "ge-rtt: the 5650 warm fetch shows the pattern first and then the drawn colour");
+    /* PSP-GE-RTT-001: the PSP saw the first four rows again on the second fetch.
+     * Put them there after checking the actual second fetch, then check the whole window. */
+    static const uint8_t warm[] = {WARM_NOFLUSH, WARM_TEXSYNC, WARM_565};
+    for (size_t i = 0; i < sizeof warm / sizeof warm[0]; i++) {
+        const unsigned k = warm[i];
+        memcpy(windows[k] + 8u * GRT_WW, windows[k], 4u * GRT_WW * sizeof windows[k][0]);
+        snprintf(what, sizeof what, "ge-rtt %s: repeating the first fetch gives the PSP window", grt_cells[k].name);
+        expect(grt_digest(windows[k]) == s_grt_psp[k].psp, what);
+    }
 }
 
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
