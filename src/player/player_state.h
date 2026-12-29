@@ -2552,6 +2552,9 @@ void player_app_init(PlayerApp *app);
 /* Android draws the start mark between these two parts of player_app_init. */
 void player_app_init_profile(PlayerApp *app);
 void player_app_init_data(PlayerApp *app);
+/* A start from a link reads the library first and recovers imports after the answer. */
+void player_app_read_data(PlayerApp *app);
+void player_app_recover_data(PlayerApp *app);
 /* Sets library_notice and library_not_loaded from what nk_library_load returned into
  * app->library: a newer player's library.json is named and kept, and one that could not
  * be read is said, never read as empty. */

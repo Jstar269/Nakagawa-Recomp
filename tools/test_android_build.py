@@ -1960,6 +1960,9 @@ class AndroidAppContractTests(unittest.TestCase):
         found = 0
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             for activity in ET.parse(manifest).getroot().iter("activity"):
+                if activity.get(ANDROID_NS + "name") == ".LauncherActivity$Invite":
+                    self.assertEqual(activity.get(ANDROID_NS + "theme"), "@android:style/Theme.NoDisplay")
+                    continue  # No SDL surface. It finishes in onCreate.
                 handled = activity.get(ANDROID_NS + "configChanges")
                 if handled is None and manifest.parent.name != "main":
                     continue   # merged with the main manifest's entry, which names them
@@ -2090,6 +2093,9 @@ class AndroidAppContractTests(unittest.TestCase):
             text = manifest.read_text(encoding="utf-8")
             # Only the launcher has a window background. Its theme must keep the same parent.
             for activity in re.findall(r'<activity[^>]*android:theme=[^>]*>', text):
+                if 'android:name=".LauncherActivity$Invite"' in activity:
+                    self.assertIn('android:theme="@android:style/Theme.NoDisplay"', activity)
+                    continue
                 self.assertIn('android:name=".LauncherActivity"', activity)
                 self.assertIn('android:theme="@style/LauncherStart"', activity)
         res = ANDROID / "app/src/main/res"
@@ -2491,6 +2497,35 @@ int main(int argc, char **argv) {
         # A disc, fonts, program files, an exported file, a texture pack and a cheat file: no other caller.
         self.assertEqual(source.count("player_host_import_content_uri("), 6)
 
+    def test_invite_activity(self) -> None:
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml")
+        activities = {a.get(ANDROID_NS + "name"): a for a in manifest.iter("activity")}
+        # The launcher and all three game entries keep their pre-invite attributes.
+        common = dict(configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|"
+                      "uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|"
+                      "touchscreen|colorMode", preferMinimalPostProcessing="true")
+        expected = {".LauncherActivity": dict(theme="@style/LauncherStart", label="@string/launcher_label",
+                                               exported="true", launchMode="singleTop")}
+        for suffix, orientation in (("", "fullUser"), ("$Landscape", "landscape"),
+                                    ("$ReverseLandscape", "reverseLandscape")):
+            expected[".TitleActivity" + suffix] = dict(process=":title", exported="false", launchMode="singleTask",
+                                                       screenOrientation=orientation)
+        for name, attrs in expected.items():
+            values = dict(common, name=name, **attrs)
+            self.assertEqual(activities[name].attrib, {ANDROID_NS + k: v for k, v in values.items()})
+        self.assertEqual(len(activities[".LauncherActivity"].findall("intent-filter")), 1)
+        handlers = [(name, f) for name, a in activities.items() for f in a.findall("intent-filter")
+                    if any(d.get(ANDROID_NS + "scheme") == "nakagawa" for d in f.findall("data"))]
+        self.assertEqual([name for name, _ in handlers], [".LauncherActivity$Invite"])
+        name, entry = handlers[0]
+        for key in ("exported", "noHistory", "excludeFromRecents"):
+            self.assertEqual(activities[name].get(ANDROID_NS + key), "true")
+        self.assertEqual(activities[name].get(ANDROID_NS + "theme"), "@android:style/Theme.NoDisplay")
+        self.assertEqual([a.get(ANDROID_NS + "name") for a in entry.findall("action")],
+                         ["android.intent.action.VIEW"])
+        self.assertEqual({c.get(ANDROID_NS + "name") for c in entry.findall("category")},
+                         {"android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"})
+
     def test_invite_handoff_takes_only_one_text(self) -> None:
         """#5830: run the activity's handoff with synthetic intents, without SDL or a device."""
         if not shutil.which("javac") or not shutil.which("java"):
@@ -2498,8 +2533,12 @@ int main(int argc, char **argv) {
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
                 ).read_text(encoding="utf-8")
         slot = java[java.index("private static final int INVITE_CAP"):java.index("protected void onNewIntent")]
+        self.assertIn("Intent.makeMainActivity(", java)
+        self.assertIn("Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED", java)
         probe = r"""
-class InviteProbe {
+class LauncherActivity {
+    static class Log { static void w(String tag, String message) {} }
+    static class NakagawaHost { static final String TAG = "test"; }
     static class Intent {
         static final String ACTION_VIEW = "view";
         String text;
@@ -2510,13 +2549,14 @@ class InviteProbe {
     }
     """ + slot.split("@Override")[0] + r"""
     public static void main(String[] args) {
-        InviteProbe launcher = new InviteProbe();
-        for (String input : new String[]{"--help", "a b", "\"", "\n", "x".repeat(1024 * 1024)}) {
-            launcher.receiveInvite(new Intent(input));
-            for (int i = 0; i < 100; i++) launcher.receiveInvite(new Intent("later"));
-            String value = launcher.takeInvite(false);
-            assert (input.length() >= INVITE_CAP || input.contains("\n") ? "" : input).equals(value);
-            launcher.receiveInvite(new Intent("again"));
+        LauncherActivity launcher = new LauncherActivity();
+        String link = "nakagawa://invite/v1?disc=TEST12345&build=0123456789abcdef&server=socom.cc&room=&from=A%20B";
+        for (String input : new String[]{link, "--help", "a b", "\"", "\n", "x".repeat(1024 * 1024)}) {
+            assert receiveInvite(new Intent(input));
+            for (int i = 0; i < 100; i++) assert !receiveInvite(new Intent("later"));
+            String value = new LauncherActivity().takeInvite(false);
+            assert (input.equals(link) || input.equals("--help") ? input : "").equals(value);
+            assert !receiveInvite(new Intent("again"));
             assert launcher.takeInvite(true) == null;
             assert launcher.takeInvite(false) == null;
         }
@@ -2527,7 +2567,7 @@ class InviteProbe {
             source = Path(folder) / "InviteProbe.java"
             source.write_text(probe, encoding="utf-8")
             subprocess.run(["javac", str(source)], check=True, timeout=90)
-            subprocess.run(["java", "-ea", "-cp", folder, "InviteProbe"], check=True, timeout=90)
+            subprocess.run(["java", "-ea", "-cp", folder, "LauncherActivity"], check=True, timeout=90)
 
     def test_the_launcher_opens_no_file_from_its_start(self) -> None:
         """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to
@@ -2538,10 +2578,11 @@ class InviteProbe {
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
                 ).read_text(encoding="utf-8")
         create = java.split("protected void onCreate(Bundle savedInstanceState) {", 1)[1].split("\n    }\n", 1)[0]
-        clear = ("        Intent start = getIntent();\n        receiveInvite(start);\n"
-                 "        if (start != null) start.setData(null);\n")
+        clear = "        Intent start = getIntent();\n        if (start != null) start.setData(null);\n"
+        self.assertIn("ToolchainArchive.Install install = NakagawaHost.startToolchain(this);", create)
+        self.assertNotIn("receiveInvite", create)
         warm = java.split("protected void onNewIntent(Intent intent) {", 1)[1].split("\n    }", 1)[0]
-        self.assertLess(warm.index("receiveInvite(intent)"), warm.index("intent.setData(null)"))
+        self.assertNotIn("receiveInvite", warm)
         self.assertLess(warm.index("intent.setData(null)"), warm.index("super.onNewIntent(intent)"))
         self.assertIn(clear, create)
         self.assertLess(create.index(clear), create.index("super.onCreate(savedInstanceState);"))
@@ -3066,7 +3107,8 @@ class InviteProbe {
         manifest = ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
         processes = {node.get(ANDROID_NS + "name"): node.get(ANDROID_NS + "process")
                      for node in manifest.iter("activity")}
-        self.assertEqual(processes, {".LauncherActivity": None, ".TitleActivity": ":title",
+        self.assertEqual(processes, {".LauncherActivity": None, ".LauncherActivity$Invite": None,
+                                     ".TitleActivity": ":title",
                                      ".TitleActivity$Landscape": ":title",
                                      ".TitleActivity$ReverseLandscape": ":title"})
         posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")

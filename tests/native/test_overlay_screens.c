@@ -230,6 +230,12 @@ static void test_menu(void) {
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_QUIT, "QUIT TO LIBRARY is the last menu entry");
     model.title_name = NULL;
     CHECK(frame_has_text(ui, &state, &model, "\"Paused\""), "an unnamed game's menu says Paused");
+    model.running = model.invite = true;
+    CHECK(!frame_has_text(ui, &state, &model, "Your name in the link"), "no name for the default");
+    model.invite_name = "Kai";
+    CHECK(frame_has_text(ui, &state, &model, "Your name in the link: Kai"), "room menu names the sender");
+    model.invite_name = NULL;
+    model.running = model.invite = false;
     model.cheat_count = 2;
     model.cheat_info = cheat_row;
     model.can_mark = true;

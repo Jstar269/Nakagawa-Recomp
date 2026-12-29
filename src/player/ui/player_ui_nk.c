@@ -2072,8 +2072,10 @@ static PlayerUiAction invite_card(PlayerUiNk *player, PlayerApp *app, float w, f
     } else if (app->invite.problem && (app->invite.copying || !v->disc[0])) {
         m.invite_info = app->invite.problem;
     } else if (app->invite.copying) {
-        snprintf(info, sizeof(info), "%s\n%s\n%s", app->invite.title, v->server,
-                 v->home ? NK_UI_STR(INVITE_HOME) : NK_UI_STR(INVITE_COPY));
+        char name[NK_NICKNAME_MAX_BYTES + sizeof(NK_UI_STR(INVITE_NAME))] = "";
+        if (*v->sender) snprintf(name, sizeof(name), NK_UI_STR(INVITE_NAME), v->sender);
+        snprintf(info, sizeof(info), "%s\n%s%s%s\n%s", app->invite.title, v->server,
+                 *name ? "\n" : "", name, v->home ? NK_UI_STR(INVITE_HOME) : NK_UI_STR(INVITE_COPY));
         m.invite_info = nk_ui_frame_text(player->ui, info);
         m.invite_yes = NK_UI_STR(INVITE_COPY);
     } else {

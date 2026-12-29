@@ -8403,6 +8403,54 @@ class NativePlayerUiTests(unittest.TestCase):
                          "a second press of the player's own opens the card")
         self.assert_nothing_on(second)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux data folder")
+    def test_invite_cold_start_resumes(self) -> None:
+        """The same interrupted import, opt-in check and window save after Not now as on a plain start."""
+        link = "nakagawa://invite/v1?disc=NONE12345&build=0123456789abcdef&server=socom.cc&room=&from="
+        saved = []
+        for args in ([], ["--invite", link]):
+            with tempfile.TemporaryDirectory() as folder:
+                (Path(folder) / "assets").symlink_to(ROOT / "assets", target_is_directory=True)
+                root = Path(folder) / "data/Nakagawa"
+                copy = root / "data/imports/program-files/.interrupted.tmp"
+                copy.parent.mkdir(parents=True)
+                copy.touch()
+                settings = root / "config/settings.json"
+                settings.parent.mkdir()
+                seed = b'{"schema_version":2,"check_updates_at_start":true,"welcome_done":true}'
+                settings.write_bytes(seed)
+                events = "WAIT_LAID_OUT=5000;KEY_RETURN;WAIT_LAID_OUT=5000;" if args else ""
+                env = dict(os.environ, HOME=folder, XDG_DATA_HOME=folder + "/data",
+                           XDG_CONFIG_HOME=folder + "/config", XDG_CACHE_HOME=folder + "/cache",
+                           NK_UI_TEST_UPDATE_DIR=folder, NK_UI_TEST_PAGE_TEXT="1",
+                           NK_UI_TEST_INTERACTIVE_EVENTS=events + "WAIT_UPDATE=idle,5000;QUIT")
+                run = subprocess.run([str(PLAYER_EXE), *args], cwd=folder, env=env, capture_output=True,
+                                     text=True, timeout=20)
+                self.assertEqual(run.returncode, 0, run.stderr[-500:] + run.stdout[-500:])
+                self.assertEqual(run.stdout.count("update_request="), 1)
+                if args:
+                    self.assertLess(run.stdout.index("This game is missing"), run.stdout.index("update_request="))
+                self.assertFalse(copy.exists())
+                self.assertNotEqual(settings.read_bytes(), seed)
+                saved.append(settings.read_bytes())
+        self.assertEqual(*saved)
+
+    def test_invite_copy_name(self) -> None:
+        for name in ("Kai", "Player"):
+            run = self.next_ui_run(
+                "online-play-settings",
+                ("WAIT_LAID_OUT=5000", f"MOUSE_ON={0x4730}", "MOUSE_DOWN", "MOUSE_UP", "WAIT_LAID_OUT=5000"),
+                library_titles=1, library_first_disc_id="TEST00006", library_first_title_name="My game",
+                post_build_ready=True, package_built_by="current", ad_hoc_play=3,
+                settings={"nickname": name, "online_play": True, "online_play_server": "socom.cc",
+                          "online_play_consent": "socom.cc", "online_play_consent_card": self.CARD_VERSION},
+                env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+            page = str(run["stdout"]).rsplit("[PLAYER_UI_TEST] page_text ", 1)[1].splitlines()[0]
+            self.assertIn("My game", page)
+            self.assertEqual("Your name in the link:" in page, name != "Player")
+            if name != "Player":
+                self.assertIn("Your name in the link: Kai", page)
+
     def test_invite_argument_is_never_an_option(self) -> None:
         for args in (["--help"], ["--version"], ['" --launch-now'], ["a b"], ["x\ny"],
                      ["nakagawa://invite/v1", "--help"]):
@@ -8428,16 +8476,19 @@ class NativePlayerUiTests(unittest.TestCase):
                 page = " ".join(str(run["stdout"]).rsplit("[PLAYER_UI_TEST] page_text ", 1)[1].splitlines()[0].split())
                 for text in ("My game", "Kai", "BLUE", target.split("=")[1], "is off", "Play once"):
                     self.assertIn(text, page)
-                self.assertEqual("outside the usual list" in page, target.startswith("server="))
+                self.assertEqual("This server isn't in Nakagawa's list. Play only if you trust the person "
+                                 "who sent the link." in page, target.startswith("server="))
                 self.assertEqual(self.focus_trail(run)[-1], self.ONLINE_PLAY_NOT_NOW)
                 self.assertEqual(self.ONLINE_REQUEST.findall(str(run["stdout"])), [])
                 self.assert_nothing_on(run)
 
     def test_invite_paste(self) -> None:
         """#5830: the real paste button opens one question. No service gets a request."""
+        link = "nakagawa://invite/v1?disc=NONE12345&build=0123456789abcdef&server=socom.cc&room=&from="
         for text, reason in (
-            ("nakagawa://invite/v1?disc=NONE12345&build=0123456789abcdef"
-             "&server=socom.cc&room=&from=", "This game is missing"),
+            (link, "This game is missing"),
+            (link + "%", "The invite has a broken escape."),
+            (link + "%41", "The invite has a nonstandard spelling."),
             ('--launch "game file"\n', "Expected a version 1"),
             ("", "The invite is too long."),
         ):
@@ -8448,7 +8499,12 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"MOUSE_ON={0x4731}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                      "WAIT_MS=400", "WAIT_LAID_OUT=5000"),
                     env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
-                self.assertIn(reason, str(run["stdout"]))
+                if reason == "This game is missing":
+                    self.assertIn(reason, str(run["stdout"]))
+                else:
+                    self.assertIn("This isn't an invite link Nakagawa can read.", str(run["stdout"]))
+                    self.assertNotIn(reason, str(run["stdout"]))
+                    self.assertIn(reason, str(run["stderr"]))
                 self.assertEqual(self.focus_trail(run)[-1], str(0x4733))
                 self.assertEqual(self.ONLINE_REQUEST.findall(str(run["stdout"])), [])
                 self.assert_nothing_on(run)

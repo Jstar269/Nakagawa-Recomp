@@ -2631,6 +2631,13 @@ void player_ui_test_destroy_target(PlayerUiTest *t, SDL_Renderer *renderer) {
 }
 
 void player_ui_test_begin_first_frame(PlayerUiTest *t) {
+    /* Start the script after opening a real window. --invite takes no test arguments. */
+    const char *events = getenv("NK_UI_TEST_INTERACTIVE_EVENTS");
+    if (!t->mode && events) {
+        t->mode = true;
+        t->events = events;
+        t->screenshot_path = "shot.bmp";
+    }
     t->first_frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->first_frame_validation_count = t->mode
         ? player_app_ui_test_validation_calls() : 0;

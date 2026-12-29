@@ -5007,6 +5007,9 @@ static NkOverlayModel gui_pause_model(void) {
         model.invite_home = here && *here;
         if (!model.invite_home && host && nk_relay_parse_ipv4(host, &ip) && nk_relay_lan_join_ok(ip))
             model.invite = false; /* Only the host may share its address. */
+        const char *name = getenv("SR_NICKNAME");
+        if (name && strcmp(name, NK_NICKNAME_DEFAULT) && nk_nickname_valid(name))
+            model.invite_name = name;
         model.invite_note = invite_note;
     } else invite_note = NULL;
 #endif

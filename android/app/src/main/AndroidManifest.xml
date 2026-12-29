@@ -88,13 +88,21 @@
             android:theme="@style/LauncherStart"
             android:label="@string/launcher_label"
             android:exported="true"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".LauncherActivity$Invite"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -115,7 +123,6 @@
         <activity
             android:name=".TitleActivity"
             android:process=":title"
-            android:taskAffinity="${applicationId}.title"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="fullUser"
@@ -128,7 +135,6 @@
         <activity
             android:name=".TitleActivity$Landscape"
             android:process=":title"
-            android:taskAffinity="${applicationId}.title"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
@@ -137,7 +143,6 @@
         <activity
             android:name=".TitleActivity$ReverseLandscape"
             android:process=":title"
-            android:taskAffinity="${applicationId}.title"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="reverseLandscape"

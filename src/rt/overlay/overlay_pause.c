@@ -17,6 +17,7 @@
    a list taller than the card. */
 
 #include "nk_overlay.h"
+#include "nk_nickname.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 
@@ -81,7 +82,11 @@ static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner
     float entries = (model->developer ? 5.0f : 3.0f) + (model->can_mark ? 1.0f : 0.0f);
     const NkUiDialogSpace card = nk_ui_dialog_space(nk_overlay_card_room(model));
     if (model->cheat_count) entries++;
-    if (model->invite) entries++;
+    if (model->invite) {
+        entries++;
+        head += (model->invite_home + (model->invite_name != NULL) + (model->invite_note != NULL)) *
+                (NK_UI_SPACE_3 + nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper).line_height);
+    }
     if (nonempty(model->disc_id) != NULL) head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &data);
     if (foot != NULL) head += card.gap + 2.0f * nk_ui_type(NK_UI_TYPE_FOOTNOTE, 0u).line_height;
     if (ace_lines > 0) {
@@ -201,6 +206,12 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_CHEATS, 0u);
             }
             if (model->invite) {
+                if (model->invite_name) {
+                    char name[NK_NICKNAME_MAX_BYTES + sizeof(NK_UI_STR(INVITE_NAME))];
+                    snprintf(name, sizeof(name), NK_UI_STR(INVITE_NAME), model->invite_name);
+                    NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+                    nk_ui_text(ui, NK_OVERLAY_ID(0x00010Cu), nk_ui_text_break(ui, name, &style, inner), &style);
+                }
                 if (model->invite_home)
                     nk_ui_text_role(ui, NK_OVERLAY_ID(0x000109u), NK_UI_STR(INVITE_HOME),
                                     NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->warning);

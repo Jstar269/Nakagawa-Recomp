@@ -1113,26 +1113,34 @@ public class LauncherActivity extends SDLActivity {
 
     // One ASCII URL, never a file drop. NK_INVITE_CAP includes the final zero.
     private static final int INVITE_CAP = 512;
-    private String invite;
-    private boolean askingInvite;
+    private static String invite;
+    private static boolean askingInvite;
 
-    private synchronized void receiveInvite(Intent intent) {
+    private static synchronized boolean receiveInvite(Intent intent) {
         if (intent == null || askingInvite || invite != null ||
-                !Intent.ACTION_VIEW.equals(intent.getAction()) || !"nakagawa".equals(intent.getScheme())) return;
+                !Intent.ACTION_VIEW.equals(intent.getAction()) || !"nakagawa".equals(intent.getScheme())) return false;
         String text = intent.getDataString();
-        invite = text != null && text.length() < INVITE_CAP && text.matches("[ -~]+") ? text : "";
+        if (text == null || text.length() >= INVITE_CAP || !text.matches("[-A-Za-z0-9._~:/?&=,%]+")) {
+            Log.w(NakagawaHost.TAG, text == null ? "There is no invite." :
+                    text.length() >= INVITE_CAP ? "The invite is too long." : "Invalid invite character.");
+            invite = "";
+        } else {
+            invite = text;
+        }
+        return true;
     }
 
-    public synchronized String takeInvite(boolean busy) {
-        String value = busy ? null : invite;
-        invite = null;
-        askingInvite = busy || value != null;
-        return value;
+    public String takeInvite(boolean busy) {
+        synchronized (LauncherActivity.class) {
+            String value = busy ? null : invite;
+            invite = null;
+            askingInvite = busy || value != null;
+            return value;
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
-        receiveInvite(intent);
         intent.setData(null);
         super.onNewIntent(intent);
     }
@@ -1171,14 +1179,13 @@ public class LauncherActivity extends SDLActivity {
         // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
         // data is dropped first. SDL reads it nowhere else.
         Intent start = getIntent();
-        receiveInvite(start);
         if (start != null) start.setData(null);
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);
         if (!mBrokenLibraries) NakagawaHost.sendBackToSdl(this);
         // Before onResume, where SDL starts its thread and so main().
-        ToolchainArchive.Install install = invite == null ? NakagawaHost.startToolchain(this) : null;
+        ToolchainArchive.Install install = NakagawaHost.startToolchain(this);
         sToolchain = install;
         if (mBrokenLibraries || unpackFailure != null || install != null) {
             finishSplash();
@@ -1210,7 +1217,12 @@ public class LauncherActivity extends SDLActivity {
     @Override
     protected void onDestroy() {
         finishSplash();
-        if (sCurrent == this) sCurrent = null;
+        if (sCurrent == this) {
+            sCurrent = null;
+            synchronized (LauncherActivity.class) {
+                askingInvite = false;
+            }
+        }
         synchronized (mSaveLock) {
             // An unpublished copy cannot be in use by the native save writer.
             if (mSave != null && mSave.copy.poll() == null) {
@@ -1518,6 +1530,24 @@ public class LauncherActivity extends SDLActivity {
 
         private int dp(int value) {
             return Math.round(value * activity.getResources().getDisplayMetrics().density);
+        }
+    }
+
+    /** Only the text crosses into the launcher. Start it as the home screen does. */
+    public static final class Invite extends android.app.Activity {
+        @Override
+        protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            try {
+                if (receiveInvite(getIntent())) {
+                    Intent home = Intent.makeMainActivity(
+                            new android.content.ComponentName(this, LauncherActivity.class));
+                    home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                    startActivity(home);
+                }
+            } finally {
+                finish();
+            }
         }
     }
 }

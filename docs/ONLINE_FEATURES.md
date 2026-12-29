@@ -777,7 +777,8 @@ holds no ID and says only that the program is Nakagawa.
 
 Select your game. In **Settings > Online and developer**, choose **Copy invite link** beside Local play
 when you host, or open **Online play** and choose **Copy invite link**. You can also copy from the
-menu while in a room. A home link shares the host's address. Send it only to someone on that network.
+menu while in a room. Before you copy, you can see the nickname the link will share. The default
+name stays out of the link. A home link shares the host's address. Send it only to someone on that network.
 
 Open the link or choose **Paste invite link** on the Online play page. Check the game from your library,
 the exact server or home address and the name the link gives. Anyone can write that name. A warning marks
@@ -788,7 +789,8 @@ own menu. If the game has given a room name, the card shows it. A link cannot jo
 A version 1 link carries the disc ID, the same build ID described below, one server or home address,
 room text and the sender's nickname. It carries no game files or console ID. A missing game, different
 build, running game or **Go offline** blocks the start. Opening a link never gets a game or turns on a service.
-Only one question can be open. Other links are dropped.
+Only one question can be open. Other links are dropped. If the link opened Nakagawa, normal startup
+resumes after either answer, including any update check you turned on.
 
 The Windows installer registers `nakagawa://` and removes the entry on uninstall. With the Windows ZIP,
 use **Open invite links with this copy** or **Stop opening invite links** on the Online play page.

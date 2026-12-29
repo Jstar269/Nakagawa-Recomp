@@ -2461,7 +2461,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     /* SDL reports touch and pen presses as mouse presses too. Take only the mouse event. */
     if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
-        player_ui_skip_start(player_ui_opening(next_ui))) return true;
+        !app->invite.open && player_ui_skip_start(player_ui_opening(next_ui))) return true;
     event = player_back_as_escape(app, next_ui, event, &escape);
     /* The build queue opened over a setup page hears keys and buttons before that page does. */
     if (use_next_ui && player_ui_nk_queue_open(next_ui) &&
@@ -9022,6 +9022,7 @@ struct PlayerRun {
     const char *manifest_overlay_path;
     const char *initial_iso_path;
     const char *invite;
+    bool settle_imports;
     const char *runtime_root_path;
     bool launch_now;
     bool stage_initial_iso;
@@ -10837,16 +10838,8 @@ static void player_note_data_layout(PlayerApp *app) {
 }
 
 static void player_run_init(PlayerRun *run) {
-    if (run->invite) {
-        /* A link may read the library, but must not recover or finish an import. */
-        PlayerApp *app = &run->app;
-        nk_library_init(&app->library);
-        NkResult result = nk_library_load(&app->library, NULL);
-        if (result == NK_OK && app->library.count) player_app_sync_library(app);
-        player_app_note_library_load(app, result);
-        input_settings_init(&app->input_settings);
-        input_settings_load(&app->input_settings, NULL);
-    } else player_app_init_data(&run->app);
+    if (run->invite) player_app_read_data(&run->app);
+    else player_app_init_data(&run->app);
     /* Here, because a shortcut starts its game without opening the window. */
     SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
     if (locales && locales[0])
@@ -11072,6 +11065,15 @@ static void player_launch_title_log_not_kept(const PlayerRun *run) {
                                         NULL);
 }
 
+static void player_settle_imports(const char *data_root) {
+    /* No other launcher uses this folder and this one has started nothing yet, so a staging
+       folder in it is an interrupted import's (#5414), and one in the inbox an interrupted
+       unpack's (#5085). The same holds for the private ZIP of a copy of saves. */
+    nk_title_manifest_settle_android_imports(data_root);
+    player_app_clear_save_copy();
+    nk_title_manifest_clear_android_unpack(nk_platform_android_package_inbox());
+}
+
 static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     char data_root[NK_MAX_PATH];
     if (run->screenshot_path || run->test_view || run->stage_only || run->app.launch_headless ||
@@ -11082,13 +11084,8 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     if (!run->invite) (void)player_host_invite_forward(data_root, NULL);
     switch (nk_platform_single_instance_acquire(&run->instance, data_root)) {
     case NK_INSTANCE_ACQUIRED:
-        if (run->invite) return PLAYER_RUN_CONTINUE;
-        /* No other launcher uses this folder and this one has started nothing yet, so a staging
-           folder in it is an interrupted import's (#5414), and one in the inbox an interrupted
-           unpack's (#5085). The same holds for the private ZIP of a copy of saves. */
-        nk_title_manifest_settle_android_imports(data_root);
-        player_app_clear_save_copy();
-        nk_title_manifest_clear_android_unpack(nk_platform_android_package_inbox());
+        if (run->invite) run->settle_imports = true;
+        else player_settle_imports(data_root);
         return PLAYER_RUN_CONTINUE;
     case NK_INSTANCE_UNAVAILABLE:
         fprintf(stderr, "[PLAYER] Could not check for another open Nakagawa Recomp; "
@@ -11140,6 +11137,14 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     return 0;
 }
 
+static void player_adopt_executables(PlayerApp *app) {
+    /* An experimental entry saved with no selected executable recovers the
+       one its profile binds, without a hand edit of library.json (#1276). */
+    for (int i = 0; i < app->game_count; i++) {
+        (void)player_app_adopt_profile_executable(app, i);
+    }
+}
+
 /* Loads the title manifests, the initial disc image and the demo entries. */
 static int player_load_library(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -11189,11 +11194,7 @@ static int player_load_library(PlayerRun *run) {
             if (report[0]) fprintf(stderr, "[PLAYER] Title manifests not loaded:\n%s", report);
         }
     }
-    /* An experimental entry saved with no selected executable recovers the
-       one its profile binds, without a hand edit of library.json (#1276). */
-    for (int i = 0; !run->invite && i < app->game_count; i++) {
-        (void)player_app_adopt_profile_executable(app, i);
-    }
+    if (!run->invite) player_adopt_executables(app);
 
     /* Load external manifest overlay if requested */
     if (run->manifest_overlay_path) {
@@ -12568,6 +12569,41 @@ static void player_pad_close_all(PlayerRun *run) {
     run->gamepad = NULL;
 }
 
+static void player_start_services(PlayerRun *run) {
+    /* Named views and UI regressions stay offline. */
+    if (!run->interactive_window || run->test_view || player_ui_test_active(&run->ui_test)) return;
+    player_update_clean_up(&run->app);
+    player_achievements_start(run);
+    if (run->app.settings.steam_artwork) player_steam_art_load_key(run);
+}
+
+static void player_start_background_jobs(PlayerRun *run) {
+    PlayerApp *app = &run->app;
+    /* A Rebuild all queue the last session left resumes, and a scan says which
+       games an older Nakagawa built (the prompt follows it once per update). */
+    (void)player_app_rebuild_queue_load(app);
+    app->outdated.scan_requested = true;
+    app->enable_focus_handoff = run->interactive_window;
+    player_ui_test_apply_update_settings(app);
+    /* The one check at start, only when the user turned it on (off by default). */
+    if (app->update_check_available && app->settings.check_updates_at_start && !nk_offline()) {
+        app->update.from_start = true;
+        player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+    }
+}
+
+static void player_resume_startup(PlayerRun *run) {
+    run->invite = NULL;
+    player_app_recover_data(&run->app);
+    char root[NK_MAX_PATH];
+    if (run->settle_imports && nk_platform_get_app_data_dir(root, sizeof(root)))
+        player_settle_imports(root);
+    player_adopt_executables(&run->app);
+    player_start_services(run);
+    player_start_background_jobs(run);
+    player_ui_nk_request_present(run->next_ui);
+}
+
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -12588,17 +12624,7 @@ static void player_loop_start(PlayerRun *run) {
         run->build_check_session_generation, run->build_check_cache_generation,
         &run->build_check_pending);
 
-    /* A Rebuild all queue the last session left resumes, and a scan says which
-       games an older Nakagawa built (the prompt follows it once per update). */
-    if (!run->invite) (void)player_app_rebuild_queue_load(app);
-    app->outdated.scan_requested = true;
-    app->enable_focus_handoff = run->interactive_window;
-    player_ui_test_apply_update_settings(app);
-    /* The one check at start, only when the user turned it on (off by default). */
-    if (!run->invite && app->update_check_available && app->settings.check_updates_at_start && !nk_offline()) {
-        app->update.from_start = true;
-        player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
-    }
+    if (!run->invite) player_start_background_jobs(run);
     run->running = true;
     run->last_tick = SDL_GetTicks();
     /* The first frame is rendered before the event wait. A bounded wait keeps
@@ -13579,6 +13605,8 @@ static void player_frame_render(PlayerRun *run) {
         run->removal_result_undrawn = false;
         s_press_from_ns = SDL_GetTicksNS();
     }
+    /* Either answer ends the cold start, before this frame can launch the game. */
+    if (run->invite && !app->invite.open) player_resume_startup(run);
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
@@ -14004,17 +14032,7 @@ int main(int argc, char *argv[]) {
     }
 
     run.offline_seen = nk_offline();
-    /* Native UI regressions and named screenshot views stay offline. In an ordinary interactive
-       run, only the persisted, user-approved switch may start the RA client. */
-    if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
-        !player_ui_test_active(&run.ui_test)) {
-        if (!run.invite) {
-            player_update_clean_up(&run.app);
-            player_achievements_start(&run);
-        }
-        if (!run.invite && run.app.settings.steam_artwork) player_steam_art_load_key(&run);
-    }
-
+    if (!run.invite) player_start_services(&run);
     player_loop_start(&run);
     /* Removed in player_shutdown, before the window and its UI are destroyed. */
     SDL_AddEventWatch(player_window_expose_watch, &run);
@@ -14035,7 +14053,7 @@ int main(int argc, char *argv[]) {
         }
         player_frame_begin(&run);
         player_frame_events(&run);
-        if (!run.invite || !run.app.invite.open) player_frame_requests(&run);
+        if (!run.invite) player_frame_requests(&run);
         player_frame_game_session(&run);
         player_frame_render(&run);
     }

@@ -243,6 +243,11 @@ void player_app_init_profile(PlayerApp *app) {
 }
 
 void player_app_init_data(PlayerApp *app) {
+    player_app_read_data(app);
+    player_app_recover_data(app);
+}
+
+void player_app_read_data(PlayerApp *app) {
     app->achievements_store_available = nk_platform_credential_store_available();
     snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
              app->achievements_store_available
@@ -255,7 +260,12 @@ void player_app_init_data(PlayerApp *app) {
         player_app_sync_library(app);
     }
     player_app_note_library_load(app, lib_res);
-    if (lib_res == NK_OK && !player_stage_recover_imports(app->library.library_path)) {
+    input_settings_init(&app->input_settings);
+    input_settings_load(&app->input_settings, NULL);
+}
+
+void player_app_recover_data(PlayerApp *app) {
+    if (!app->library_not_loaded && !player_stage_recover_imports(app->library.library_path)) {
         snprintf(app->library_notice, sizeof(app->library_notice),
                  "An interrupted disc import could not be recovered.");
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
@@ -276,10 +286,6 @@ void player_app_init_data(PlayerApp *app) {
     player_factory_reset_note_left(app);
     /* Old folders an older Nakagawa saved to after the move are looked for once the window
        shows (player_ui_nk_update_older_saves, #5919). */
-
-    /* Initialize controller input settings (#357) */
-    input_settings_init(&app->input_settings);
-    input_settings_load(&app->input_settings, NULL);
 }
 
 void player_app_set_runtime_root(PlayerApp *app, const char *root) {
@@ -14303,9 +14309,14 @@ void player_app_invite(PlayerApp *app, const char *text) {
     if (app->invite.open || app->launch_headless || app->headless_accept_presented_frames) return;
     memset(&app->invite, 0, sizeof(app->invite));
     app->invite.open = app->invite.first = true;
-    app->invite.problem = nk_invite_parse(text, &app->invite.link);
+    const char *why = nk_invite_parse(text, &app->invite.link);
+    if (why) {
+        if (text) fprintf(stderr, "[PLAYER] %s\n", why);
+        app->invite.problem = NK_UI_STR(INVITE_INVALID);
+        return;
+    }
     int index;
-    if (!app->invite.problem) app->invite.problem = invite_game(app, false, &index);
+    app->invite.problem = invite_game(app, false, &index);
 }
 
 void player_app_copy_invite(PlayerApp *app, bool home) {

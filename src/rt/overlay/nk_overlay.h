@@ -292,7 +292,7 @@ typedef struct {
        game (the VRAM viewer) is off, with the reason. False: the game is paused. */
     bool running;
     bool invite, invite_home;
-    const char *invite_note;
+    const char *invite_name, *invite_note;
     /* "Mark a problem here" (#3404): the menu has the entry only where a problem report can list
        the mark. After an NK_OVERLAY_ACT_MARK_PROBLEM, whether the host wrote that mark. */
     bool can_mark;

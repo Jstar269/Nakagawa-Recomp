@@ -4483,7 +4483,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(INVITE_TITLE), NK_UI_TYPE_TITLE, theme->paper);
             if (model->invite_warning)
-                nk_ui_text_role(ui, FLOW_ID_LEAD, model->invite_warning, NK_UI_TYPE_BODY_S, theme->warning);
+                nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_text_break(ui, model->invite_warning, &style, inner),
+                                NK_UI_TYPE_BODY_S, theme->warning);
             if (!model->invite_title) {
                 nk_ui_text(ui, SET_ID_TEXT + 0x7B0u,
                            nk_ui_text_break(ui, model->invite_info, &style, inner), &style);
