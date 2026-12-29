@@ -362,6 +362,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "at3-starts": 120,                  # 434 records
     "at3-refusals": 120,                # 386 records
     "ge-signal-handlers": 120,          # 38 cells of up to half a second
+    "sas-effect": 240,                  # starts no cell after 170 s
 }
 
 

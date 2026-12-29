@@ -636,6 +636,9 @@ CASE_ID = 225
 # 226: #1296, #5653, one SAS voice sample by sample (probe.c, run_sas_rev).
 else ifeq ($(CASE),sas-voice)
 CASE_ID = 226
+# 302: #3413, the SAS effect after each of its calls (probe.c, run_sas_rev).
+else ifeq ($(CASE),sas-effect)
+CASE_ID = 302
 # 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
 else ifeq ($(CASE),sas-end)
 CASE_ID = 235
@@ -1384,6 +1387,9 @@ ifeq ($(CASE),sas-rev-set)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-voice)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-effect)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-end)

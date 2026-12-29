@@ -4085,6 +4085,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {227}
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
                          | {235}
+                         | {302}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4124,7 +4125,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual((routes.get("at3-starts"), routes.get("at3-refusals")), ("295", "297"))
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
-        self.assertEqual(routes.get("sas-voice"), "226")
+        self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sysclock-more"), "214")
         self.assertEqual(routes.get("sysclock-risk"), "237")
         self.assertEqual(routes.get("ms-free"), "238")
@@ -4134,13 +4135,14 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         probe = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
         for records, case in ((parse_golden.SAS_REV_STREAM_RECORDS, "sas-rev"),
                               (parse_golden.SAS_REV_SET_STREAM_RECORDS, "sas-rev-set"),
-                              (parse_golden.SAS_VOICE_STREAM_RECORDS, "sas-voice")):
+                              (parse_golden.SAS_VOICE_STREAM_RECORDS, "sas-voice"),
+                              (parse_golden.SAS_EFFECT_STREAM_RECORDS, "sas-effect")):
             self.assertIn(f"#define SAS_REV_STREAM_RECORDS {records}u", probe)
             counts = CAMPAIGN_PROBE_CASES[case][1]
             self.assertEqual((counts[f"{case}-s0000"], counts[f"{case}-s{records - 1:04d}"]), (64, 64))
             self.assertNotIn(f"{case}-s{records:04d}", counts)
         self.assertEqual((len(parse_golden.SAS_REV_CELLS), len(parse_golden.SAS_REV_SET_CELLS)), (19, 129))
-        for name in parse_golden.SAS_VOICE_CELLS:
+        for name in (*parse_golden.SAS_VOICE_CELLS, *parse_golden.SAS_EFFECT_CELLS):
             self.assertIn(f'"{name}", ', probe)
         for name in ("t6-d127-f127", "evol-half", "switch-off-both", "later-t6", "loud-t0"):
             self.assertIn(name, parse_golden.SAS_REV_SET_CELLS)
@@ -25892,6 +25894,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),
             ("sas-voice", "PSP-SAS-012", "MEASURED"),
             ("sas-end", "PSP-SAS-011", "NOT_RUN"),
+            ("sas-effect", "PSP-SAS-013", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
