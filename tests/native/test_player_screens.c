@@ -87,6 +87,7 @@ static const char k_render_effects_all[] =
 
 /* Each part's words, as player_state.c's k_enhanced_parts gives them. */
 static const char *const k_enhanced_af_labels[] = {"16x", "8x", "4x", "2x", "Off"};
+static const char *const k_enhanced_smooth_labels[] = {"On", "Match display", "Off"};
 static const char *const k_enhanced_switch_labels[] = {"On", "Off"};
 static const char *const k_enhanced_upscale_labels[] = {"FSR 1", "Off"};
 static const char *const k_enhanced_movie_labels[] = {"Anime4K", "FSR 1", "Off"};
@@ -115,7 +116,7 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_READOUT] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_NOTICE] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_WIDE] = ENHANCED_WORDS(k_enhanced_switch_labels),
-    [PLAYER_PART_SMOOTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_SMOOTH] = ENHANCED_WORDS(k_enhanced_smooth_labels),
     [PLAYER_PART_SAS] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_TESS] = ENHANCED_WORDS(k_enhanced_tess_labels),
     [PLAYER_PART_CULL] = ENHANCED_WORDS(k_enhanced_switch_labels),
@@ -1916,7 +1917,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                     "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system "
                     "text, speed readout, game badge, widescreen, clean pitched sound, 2x finer "
                     "patches, wider culling, sharper enlarging. Smooth motion is off while it "
-                    "runs at 60 FPS: this build smooths only 30 FPS games."
+                    "runs at 60 FPS."
                   : "The same game, looking, sounding and running better. "
                     "Enhanced for this game: 16x texture filtering, crisp system text, speed "
                     "readout, game badge, widescreen, smooth motion, clean pitched sound, 2x "
@@ -16032,7 +16033,7 @@ static void test_game_page_text_is_never_cut(void) {
     static const int text_sizes[] = {100, 125, 150};
     static const char *const authentic_ends[] = {"possible.", "Hz."};
     static const char *const enhanced_ends[] = {"enlarging.", "Hz."};
-    static const char *const ace_ends[] = {"enlarging.", "games.", "Hz."};
+    static const char *const ace_ends[] = {"enlarging.", "FPS.", "Hz."};
     static const struct {
         FlowCase which;
         const char *const *ends;

@@ -1309,7 +1309,7 @@ title's pack folder or ZIP. For any other line it exports an empty value so an i
 a run. `pad` (`late` or `off`, section 11.3.9) may be left out too: a missing `pad` or `pad=off` is off, `pad=late`
 needs `tier=ace`, and the launcher writes `;pad=late` only for an Ace launch with that part on, after `texpack` and
 before `shadow` and `cull`. Every
-other key is required, in any order, each once; a value for a feature this build does not carry (`smooth=match`)
+other key is required, in any order, each once; a value for a feature this build does not carry
 refuses the line. So does anything else: the run is Authentic and one `ACE_MODE: refused (<reason>)` line says why.
 Unset is off. With Enhanced or Ace on, the launcher also exports `SR_ACE_REPORT`, the per-run report under
 `<user data>/ace/`. Ace's 60 FPS game logic is not on this line: it selects the title's enhanced package variant
@@ -1481,24 +1481,23 @@ with resolves in this order:
 A shipped package in `assets/enhancements/` (section 5.1) needs no installation. It leaves the library's
 default alone. The build checks the disc's revision and executable and refuses a mismatch before launch.
 
-A launch with a timing package has smooth motion off (#4292). Whenever a title runs its 60 FPS game logic, through
-Ace or the session flag below, the player runs it as Ace and its launch line carries `smooth=off`, whatever the library
-and title settings say (`player_play_apply_logic_60` in `src/player/player_state.c`). Its page shows smooth motion as
-off, says that this version smooths only 30 FPS games, and names the choice the settings keep for when its 60 FPS game
-logic is off. The two stay separate switches: smooth motion keeps its own key (`smooth`) and its own library and title
-settings, and is off by default. The 60 FPS package's own switch never changes that setting, only what its launch
-carries. Smooth motion acts only on a title the detector holds at 30 (section 10.6); a title running 60 FPS game logic
-is presented frame by frame as it comes, as without the feature.
+**Smooth motion (#4292, #5196).** Settings > Enhanced offers Off (the default), On
+(`smooth=x2`, section 10.6) and Match display (`smooth=match`). The library and each title keep
+their choices. With a 60 FPS timing package, including one selected by the session flag, the player
+launches Ace with `smooth=off` and says why. The combination still needs section 11.2 item 4 evidence.
+An unpatched game that already runs at 60 FPS can use Match display.
 
-Interpolating a 60 Hz source, presenting in-between frames above 60 Hz up to the display's rate, is #5196. It is its
-own item, with its own key, entry and evidence: a host-only feature under section 10.6 unless it changes something
-section 11.1 lists, in which case it is a section 11 item. Until that item lands, with the "nothing worse" evidence of
-section 11.2, item 4 for the 60 FPS package together with its interpolator, a timing package and smooth motion are
-never on in one launch. This replaces the earlier text that let the pair be on together (#1272).
+Match display reads the current SDL window's display period on new pictures and targets up to 360 Hz.
+It needs Vulkan, the paced clock, a steady 30 or 60 FPS source and a faster display. Until the detector
+settles it shows real frames. A slower or variable source, an unknown refresh rate or a display too slow
+for interpolation gets a short notice. A gap outside the detected cadence breaks the pair. Fast forward
+and painted keys also interrupt interpolation.
 
-**In-betweens at the display's own rate: what exists (#5196).** Nothing of it is offered or runs: `smooth=match` is still
-refused (`ACE_HAS_SMOOTH_MATCH` is 0). The first stage is two pure rules in `src/rt/ace.c`, checked by `ace-selftest`
-with a fake clock.
+The flip and later host refreshes use the same two private frames, motion field, HUD masks and depth.
+The shader samples both ends of each vector at the requested fraction. The scheduler checks for a
+refresh during play and splits idle waits at refresh deadlines. No extra guest VBLANK, input sample
+or simulation step runs. If a new frame arrives while the previous real picture is still due, the flip
+shows that picture and keeps the new one. Remaining intermediate positions are skipped.
 
 - *Which picture each refresh shows* (`AceMatch`). For any refresh rate it names a real frame, or a pair of real frames
   that have both arrived and a position between them. Each real frame has one refresh of its own, in the game's order,
@@ -1510,9 +1509,11 @@ with a fake clock.
 - *Fewer in-betweens on a slow device.* The rule that steps aside (section 10.6) halves the number between two real
   frames at each step, 11, 5, 2, 1, then none, and goes back up the same way.
 
-The delay it adds to a real frame is the time between two of the game's frames less one refresh, because an in-between
-needs the frame after it. A late frame or uneven arrivals add up to a refresh or so for a time. With fewer
-in-betweens the refresh here is the time each picture stays, so the delay falls with them.
+The planned delay averages about one game frame less one refresh. At 30 FPS on a 360 Hz display
+the last of eleven refreshes after the flip falls at 30.56 ms. Match display schedules the real
+frame no later than 31 ms after the flip, including at fractional ratios. A missed refresh or a
+change of display rate gives the next slot to the real frame. A busy display or a late host wake
+can delay delivery further. The report measures actual holds.
 
 | Display | 30 FPS game | 60 FPS game |
 | --- | --- | --- |
@@ -1524,13 +1525,10 @@ in-betweens the refresh here is the time each picture stays, so the delay falls 
 | 240 Hz | 29.2 ms | 12.5 ms |
 | 360 Hz | 30.6 ms | 13.9 ms |
 
-Not done: an in-between anywhere but in the middle (the compose pass takes no position yet), several in-betweens from
-one motion search, a third kept frame for a pair that is not the newest, presents at the display's refreshes instead of
-the guest's VBLANKs, reading the display's real refresh rate, the detector's 60 FPS class, the launch line and the
-player's setting, and a run on a real display.
-
-What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
-are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
+These delays are estimates. `gui-present-selftest` counts pictures and checks the hold limit at
+90, 120, 144, 240, 345, 360 and 480 Hz. `sched-selftest` compares guest events with and without
+extra refreshes. `ace-smooth-selftest` checks three positions on a synthetic pan with one search.
+A real high-refresh display still needs a visual check (#5196).
 
 The session flag `--experimental-60hz` makes every title with a usable timing package that resolves to Enhanced or Ace run as
 Ace for that session, with its 60 FPS game logic and `tier=ace`; a title that resolves to Authentic stays Authentic.
@@ -1542,7 +1540,8 @@ off by default.
 
 ### 10.6. Smooth Motion
 
-With `smooth=x2`, a title the 30 Hz detector holds steady at 30 is presented at the VBLANK rate: every second
+The timing and recording rules below describe `smooth=x2`. A title the detector holds steady at 30
+is presented at the VBLANK rate. Every second
 picture is an in-between made from the two frames around it. That doubles the pictures, not always the motion.
 Content the search cannot follow is shown as in the old frame and still moves 30 times a second ("What it follows"
 below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure pacing rule in `src/rt/ace.c`.
@@ -1658,8 +1657,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   before it has its in-between again. The cost: the first frame of a move to a flip on every VBLANK cannot be told
   from an early hitch until the next flip comes, so it is held and then replaced, and such a move gives up two
   frames where not holding it would give up one.
-- **Never off without saying so, and never more than it moved.** The setting's description says it smooths
-  steady 30 FPS scenes only where it can follow the motion. With the speed readout on, its text ends with
+- **What moved.** With the speed readout on, its text ends with
   `SMOOTH n`, or with `SMOOTH OFF` for a second in which no in-between was shown: another frame rate, a device that
   cannot keep up, or no Vulkan device for it. `n` counts what moved, not what was presented: the real pictures
   that reached the screen in that second (the held frames and any new frame shown as it is; a present the

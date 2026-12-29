@@ -28,8 +28,7 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Game badge", "On", "Names the mode for a few seconds when a game starts."},
     {"Widescreen", "Off", "Shows more 3D space; the HUD keeps its shape. Some objects pop in. "
                             "Smooth motion disables it."},
-    {"Smooth motion", "Off", "Smooths steady 30 FPS scenes only where it can follow the motion. "
-                              "Adds about 17 ms of delay."},
+    {"Smooth motion", "Off", "On doubles steady 30 FPS. Match display smooths 30 or 60 FPS up to 360 Hz. Adds up to 31 ms of delay."},
     {"Clean pitched sound", "Off",
      "Sounds played at a changed pitch come out cleaner. The game reads the changed sound too."},
     {"Finer patches", "Off",
