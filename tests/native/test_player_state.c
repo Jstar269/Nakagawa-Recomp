@@ -47807,6 +47807,42 @@ static void test_pending_play_follows_its_image(void) {
     free(app);
 }
 
+/* #5102: Android ends the whole app to install an update, a running game with it. There a game
+   doesn't start while an install waits, and Install waits while a game starts or runs. Elsewhere
+   an install only unpacks a folder, and neither waits. */
+static void test_an_update_and_a_game_never_run_at_once_on_android(void) {
+    const NkHostKind here = nk_platform_host_kind();
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
+    for (size_t h = 0; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        const bool android = hosts[h] == NK_HOST_ANDROID;
+        PlayerApp *app = steam_test_app();
+        nk_platform_test_set_host_kind(hosts[h]);
+        app->update.phase = PLAYER_UPDATE_INSTALLING;
+        app->active_view = VIEW_LIBRARY;
+        player_app_request_launch(app, 1);
+        assert(player_app_take_launch_request(app, false) == (android ? -1 : 1));
+        assert(!app->request_launch);
+        /* The page that says what the install waits for. */
+        assert((app->active_view == VIEW_UPDATES) == android);
+        /* It ended without an install: the game starts. */
+        app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+        player_app_request_launch(app, 1);
+        assert(player_app_take_launch_request(app, false) == 1);
+
+        assert(player_update_install_blocker(app) == NULL);
+        app->launch_pending = true;
+        assert((player_update_install_blocker(app) != NULL) == android);
+        app->launch_pending = false;
+        app->is_game_running = true;
+        assert((player_update_install_blocker(app) != NULL) == android);
+        app->is_game_running = false;
+        assert(player_update_install_blocker(app) == NULL);
+        nk_platform_test_set_host_kind(here);
+        free(app);
+    }
+    printf("[PLAYER_STATE_TEST] an update and a game never run at once on Android PASS\n");
+}
+
 /* #5913: a sync of the library kept nothing of why a game's last start stopped, so its page looked
    ready again as soon as a disc check ended. The reason stays with its own image: a translation
    that shares the disc ID never takes it, and another image in the same file's place starts clean. */
@@ -57793,6 +57829,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
+    test_an_update_and_a_game_never_run_at_once_on_android();
     test_last_stop_survives_a_library_sync();
     test_problem_report_page_belongs_to_its_game();
     test_launch_title_names_one_game();

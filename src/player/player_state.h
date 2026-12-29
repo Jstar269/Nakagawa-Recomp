@@ -4664,6 +4664,11 @@ void player_launch_work_release(PlayerLaunchWork *work);
 void player_app_request_launch(PlayerApp *app, int game_index);
 /* Take a queued launch index, or discard the request and its choices if it cannot start. */
 int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding);
+
+/* Why Install has to wait, or NULL. To install a new version Android ends the whole app, a running
+   game with it, so an install and a game never run at once there; player_app_take_launch_request
+   refuses a start the other way round. Elsewhere an install only unpacks a new folder. */
+const char *player_update_install_blocker(const PlayerApp *app);
 /* What the event loop does with request_launch now (#5839), before it takes the request. */
 typedef enum {
     PLAYER_ONLINE_START_GO = 0,      /* take the request */

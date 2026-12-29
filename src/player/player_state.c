@@ -9887,6 +9887,11 @@ bool player_update_can_install(const PlayerUpdateState *update) {
             update->failed_step == PLAYER_UPDATE_INSTALLING && update->zip_path[0] != '\0');
 }
 
+const char *player_update_install_blocker(const PlayerApp *app) {
+    return nk_platform_host_kind() == NK_HOST_ANDROID && player_game_has_settings(app)
+        ? "Stop the game first." : NULL;
+}
+
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason) {
     char message[512];
     PlayerView back;
@@ -13477,6 +13482,13 @@ int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) 
     int index = app->request_launch_index;
     app->request_launch = false;
     app->online_start.phase = PLAYER_ONLINE_START_NONE;
+    if (nk_platform_host_kind() == NK_HOST_ANDROID && app->update.phase == PLAYER_UPDATE_INSTALLING) {
+        /* Android ends the game too when it installs (player_update_install_blocker): the page
+           that says what it waits for. */
+        player_app_discard_launch_request(app);
+        player_app_set_view(app, VIEW_UPDATES);
+        return -1;
+    }
     if (launch_job_outstanding || app->launch_pending || app->is_game_running ||
         app->removal.running || app->saves_job.running ||
         app->save_copy.state == PLAYER_SAVE_COPY_PREPARING ||

@@ -28340,6 +28340,57 @@ static void test_android_update_retry_card(void) {
     }
 }
 
+/* #5102: Install waits while a game runs on Android, after a download and after an install that
+   failed: the page says why, its button takes no press, and the next frame without the game has
+   Install back. */
+static void test_android_install_waits_for_the_game(void) {
+    static const PlayerUiUpdateStep steps[] = {PLAYER_UI_UPDATE_DOWNLOADED, PLAYER_UI_UPDATE_FAILED};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < 4u; ++i) {
+        const bool waits = i < 2u;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "a waiting Install creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_folder = "downloads";
+        model.update_step = steps[i % 2u];
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = "Couldn't install";
+        model.update_error_message = "Android didn't install the update.";
+        model.update_install_wait = waits ? "Stop the game first." : NULL;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              (strstr(dump, "Stop the game first.") != NULL) == waits,
+              "the Updates page says that Install waits for the game");
+        NkUiEvent activate = {0};
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_INSTALL);
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        CHECK(settings_op_is(player_ui_screen_settings(ui, &model),
+                             PLAYER_UI_SETTINGS_INSTALL_UPDATE) == !waits,
+              "Install takes a press only without a running game");
+        (void)nk_ui_end(ui);
+        nk_ui_destroy(ui);
+    }
+}
+
 /* #5103: before a download that may cost money the page asks, in the owner's words, and offers
    Download and Cancel alone; without the question it offers Download as before. */
 static void test_update_charge_question(void) {
@@ -29566,6 +29617,7 @@ int main(int argc, char **argv) {
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_android_update_retry_card();
+    test_android_install_waits_for_the_game();
     test_android_refused_install_offers_release_page();
     test_update_charge_question();
     test_update_page_names_the_data_that_stays();

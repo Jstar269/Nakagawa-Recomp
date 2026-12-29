@@ -4904,7 +4904,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_INSTALL_UPDATE:
-            if (player_update_can_install(&app->update)) {
+            if (player_update_can_install(&app->update) && !player_update_install_blocker(app)) {
                 player_update_start(app, PLAYER_UPDATE_JOB_INSTALL);
             }
             break;
