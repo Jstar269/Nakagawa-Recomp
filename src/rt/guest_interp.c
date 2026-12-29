@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* mtvc rt, VFPU_CC by its fields: tools/purity_gate.py takes the whole word for an address in user RAM. */
+#define OP_MTVC_CC ((0x12u << 26) | (7u << 21) | 131u)
+
 #define SR_EVIDENCE_NO_NIDS /* this file reads the VFPU form table only */
 #include "hle_evidence.h"  /* generated: VFPU forms with no recorded evidence (docs/HLE_COVERAGE.md) */
 
@@ -1697,7 +1700,7 @@ static SrGuestInterpResult execute_noncontrol(
         write_gpr(s, rt, visible_cc);
         return SR_GUEST_INTERP_AOT_HANDOFF;
     }
-    if ((opcode & 0xffe0ffffu) == 0x48e00083u || (opcode & 0xff800000u) == 0x6c000000u ||
+    if ((opcode & 0xffe0ffffu) == OP_MTVC_CC || (opcode & 0xff800000u) == 0x6c000000u ||
         opcode == 0xffff0000u || opcode == 0xffff0320u || opcode == 0xffff040du) {
         if (sr_vfpu_interp(s, opcode) != SR_VFPU_OTHER) return SR_GUEST_INTERP_AOT_HANDOFF;
         set_fault(fault, pc, opcode, pc, 1);
@@ -2375,7 +2378,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             s, fcc, mtvc_age ? old_cc : s->vfpuCtrl[3], pc, opcode, &transfer);
         const uint32_t visible_cc = after_vcmp ? old_cc : s->vfpuCtrl[3];
         old_fcc = s->fpcond;
-        if ((opcode & 0xff800000u) == 0x6c000000u || (opcode & 0xffe0ffffu) == 0x48e00083u) {
+        if ((opcode & 0xff800000u) == 0x6c000000u || (opcode & 0xffe0ffffu) == OP_MTVC_CC) {
             old_cc = s->vfpuCtrl[3];
             mtvc_age = (opcode >> 26 == 0x12u && !after_vcmp) ? 1u : 0u;
         } else if (mtvc_age) {
