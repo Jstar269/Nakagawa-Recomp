@@ -286,8 +286,8 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
-/* NK_UI_TEST_BUILD_DISC_HOLD=1: the disc check before a build stays in its first read, as on a
-   drive that does not answer, until RELEASE_BUILD_DISC. Cancel does not end it. */
+/* NK_UI_TEST_BUILD_DISC_HOLD=<ms>: the disc check before a build stays in its first read, as on a
+   drive that does not answer, until RELEASE_BUILD_DISC and that much longer. Cancel does not end it. */
 void player_ui_test_hold_build_disc_check(void);
 /* Before each removal's thread starts: a release belongs to one removal. */
 void player_ui_test_begin_removal(void);

@@ -4300,6 +4300,7 @@ void player_ui_test_hold_build_disc_check(void) {
     const uint64_t expired = SDL_GetTicks() + 60000u;
     while (!SDL_GetAtomicInt(&s_ui_test_build_disc_released) && SDL_GetTicks() < expired)
         SDL_Delay(1u);
+    SDL_Delay((Uint32)strtoul(hold, NULL, 10));
     printf("[PLAYER_UI_TEST] build_disc_check released\n");
     fflush(stdout);
 }
