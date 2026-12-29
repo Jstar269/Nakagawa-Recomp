@@ -9948,6 +9948,10 @@ static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *s
 
 static int txc_run(const char *name, const TxcCell *cells, unsigned n, const char *what) {
     const uint32_t bytes = FB_W * FB_H * 4u;
+    if (s_scale > 1) {   /* the sample that is read back lies elsewhere in its pixel, texels away on these textures */
+        printf("gpu coherence selftest: SKIP %s: it compares with ge.c's picture, which is drawn at 1x only\n", name);
+        return 1;
+    }
     uint8_t *gpu = (uint8_t *)malloc(bytes), *sw = (uint8_t *)malloc(bytes);
     GeState saved = *s_ge;
     int ok = gpu && sw;
@@ -15497,7 +15501,8 @@ static int pipe_state_differs(uint32_t a[PSS_ROWS][FB_W], uint32_t b[PSS_ROWS][F
  * draws with a pipeline gegpu_init made: one for ordinary draws, two for the interlock's. No state has a
  * pipeline of its own to wait for: not 256 keys of culling, write mask and depth test, not the about 970
  * draws of every blend state, and not draws that each change one state. The blend states give the same
- * frames with a pipeline each, and the single changes give ge.c's (pipe_state_scene). A software driver
+ * frames with a pipeline each, and the single changes give ge.c's (pipe_state_scene); above 1x, where a sample lies
+ * elsewhere in its pixel than ge.c's, those too give what a pipeline each draws. A software driver
  * compiles the shader again for every state it draws, so it gets one or two states of each kind. Failing
  * before: each state made its own. */
 static int coherence_pipe_shared(void) {
@@ -15520,7 +15525,7 @@ static int coherence_pipe_shared(void) {
         return 1;
     }
     const PipeKey clear = pipe_clear_key(0x701u, 7u, 1);
-    const unsigned long creates0 = s_pcache_creates;
+    unsigned long creates0 = s_pcache_creates;
     const int modes = s_dst_interlock ? (s_depth32 ? 1 : 2) : 0;   /* shader-depth runs need the 16-bit depth */
     const VkPipeline one = pipe_get(&clear), lock[2] = { modes > 0 ? pipe_get_rmw(&clear, 0) : VK_NULL_HANDLE,
                                                          modes > 1 ? pipe_get_rmw(&clear, 1) : VK_NULL_HANDLE };
@@ -15547,10 +15552,17 @@ static int coherence_pipe_shared(void) {
         static uint32_t ref[PSS_ROWS][FB_W], got[PSS_ROWS][FB_W];
         changes += pipe_state_scene(NULL, m ? 0x010000u : 0u, few, ref) - 1;
         drew = pipe_state_scene(&k_hooks, m ? 0x010000u : 0u, few, got) && drew;
+        if (s_scale > 1) {
+            const unsigned long before = s_pcache_creates;
+            s_dyn_state = 0;
+            drew = pipe_state_scene(&k_hooks, m ? 0x010000u : 0u, few, ref) && drew;
+            s_dyn_state = level;
+            creates0 += s_pcache_creates - before;   /* not the shared ones, which are counted below */
+        }
         const int c = pipe_state_differs(got, ref);
         if (c < 0) continue;
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL after change %d of the state, %s draws are not ge.c's\n",
-                name, c, m ? "interlock" : "ordinary");
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL after change %d of the state, %s draws are not %s\n",
+                name, c, m ? "interlock" : "ordinary", s_scale > 1 ? "those of a pipeline for each state" : "ge.c's");
         return 0;
     }
     drew = pcache_scene(8u, step, &together) && drew;
@@ -22603,8 +22615,9 @@ static int coherence_run_kill_variants(void) {
             held += ref[p] == (c->psm == 3u ? gr_dst(c, p) : (uint32_t)(uint16_t)gr_dst(c, p));
         }
         const int same = strcmp(c->name, "at-ge-0") != 0 || !memcmp(untested, on, sizeof untested);
+        /* Above 1x a sample lies elsewhere in its pixel than ge.c's, so the picture with the switch off is the measure. */
         if (!done || sync != GEGPU_SYNC_OK || sync_on != GEGPU_SYNC_OK || fell || fell_on || differ ||
-            off_differ || !kind_ok || !same || (kind == KV_DROPS && !held)) {
+            (off_differ && s_scale == 1) || !kind_ok || !same || (kind == KV_DROPS && !held)) {
             fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL drawn=%d sync=%d,%d fallback=%llu,%llu; %u of %u "
                     "pixels differ from the switch off, %u from ge.c; %u kept the background; batches without a "
                     "discard %llu, with one %llu (want %s)%s\n", name, c->name, done, sync, sync_on, fell, fell_on,
@@ -23675,7 +23688,8 @@ static int coherence_run_special_exit(void) {
     }
     special_open();   /* its exit handler comes after the one above, so it has to run first */
     atomic_store(&s_selftest_special_hold, 1);
-    if (s_special_thread && blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &hash) && special_wait(2)) {
+    /* One new state: where a general pipeline is dear, the waits of several add up until special_first lets the worker go. */
+    if (s_special_thread && blend_frames(SPT_FIRST, SPT_FIRST + 1u, 1u, &hash) && special_wait(2)) {
         s_special_exit_armed = 1;
         exit(0);   /* a failure in special_exit_check still fails the run */
     }

@@ -1226,7 +1226,8 @@ allocation did not free. The legs over a pipeline cache or a list of keys draw w
 (`--dynamic-state 0`, #4076), except for `pipeline-clear-prewarm-cold`, `-warm` and `special-cache`; the others take the pipelines that all states share where the driver has them on, and
 `pipe-shared` draws every blend state both ways and compares the frames, then draws that each change one state and must
 be `ge.c`'s. A software driver compiles the shader again for every state it draws, so there the case takes one or two
-states of each kind. Without `--special` the legs draw with the general pipelines. With `--special 2`, every state gets a pipeline
+states of each kind. It and `kill-variants` run at 2x as well. `ge.c` draws at 1x, so there the measure is the device's own picture, with a
+pipeline for each state or with the switch off. Without `--special` the legs draw with the general pipelines. With `--special 2`, every state gets a pipeline
 made for it at its first draw: one whole suite runs so, and single cases above 1x, with `depth=32`, with the host twin and with the
 discard-free pipelines. `special-mixed`
 draws batches that mix kinds of primitives, checks what their keys name, and plants fifteen faults: fourteen must show in a

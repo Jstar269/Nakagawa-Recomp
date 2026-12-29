@@ -1579,7 +1579,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # Every leg over a pipeline cache or a list, but for pipeline-clear-prewarm-cold and -warm and special-cache, draws with a pipeline for each
 # PSP state (`--dynamic-state 0`), as a device
 # without the extensions of #4076 does; the others take the shared pipelines on the drivers that have them on, and
-# pipe-shared compares the two ways, once more with them asked for.
+# pipe-shared compares the two ways, once more with them asked for. It and kill-variants run above 1x as well, where the measure is
+# the device's own picture with a pipeline for each state, or with the switch off, because ge.c draws at 1x.
 # Without `--special` every leg draws with the general pipelines. With `--special 2` each state gets a pipeline of psp.frag made for it
 # (README.md, Special pipelines): one whole suite runs so, and the cases whose pictures hang on what such a pipeline leaves out, above 1x, with
 # depth=32, with the host twin and with the discard-free pipelines.
@@ -1985,6 +1986,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
 	$(GPU_COHERENCE_RUN) --dynamic-state 1 --case pipe-shared
 	$(GPU_COHERENCE_RUN) --dynamic-state depth --case pipe-shared
+	$(GPU_COHERENCE_RUN) --scale 2 --case pipe-shared
 	$(GPU_COHERENCE_RUN) --special 2
 	$(GPU_COHERENCE_RUN) --special 2 --case special-mixed
 	$(GPU_COHERENCE_RUN) --special 2 --dst-read snapshot --case special-mixed
@@ -1999,6 +2001,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --case special-exit
 	$(GPU_COHERENCE_RUN) --validation --special 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
+	$(GPU_COHERENCE_RUN) --scale 2 --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
 	$(GPU_COHERENCE_RUN) --startup-check 1 --depth 32 --kill-variants 1 --case startup-check
