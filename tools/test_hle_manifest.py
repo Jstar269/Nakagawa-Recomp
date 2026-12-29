@@ -3560,7 +3560,7 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001",
+                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AT3-006", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001",
                 "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
@@ -3572,7 +3572,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
-                "PSP-GE-SAMPLE-001",
+                "PSP-GE-SAMPLE-001", "PSP-GE-SIGNAL-002",
                 "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-ASYNC-POOLS-001", "PSP-HLE-AUDIO-CHAN-001",
