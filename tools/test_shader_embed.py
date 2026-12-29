@@ -945,8 +945,9 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash; the last one is the nearest filter's edge at large coordinates (PSP-GE-EXACT-006 edge-3),
-    # before it bilinear filtering in the PSP's two steps, each cut to a whole number,
+    # updates this hash; the last one is the coordinate picked by mix() (#6291), before it the nearest filter's edge at
+    # large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to a
+    # whole number,
     # and a smooth vertex colour cut to whole steps (#6099, both finer in Enhanced above 1x, pc.bl.x bit 30), before them the partial write mask merged from the destination
     # (#3294, pc.bl.x bit 29, the mask in pc.bl.y bits 8-31), with the texture function in
     # integers under it, before it a triangle's mip level taken once per 4-pixel span
@@ -956,7 +957,7 @@ class DstReadVariantTests(unittest.TestCase):
     # bits 24-28), and first the palette lookup of an 8888 render target read as CLUT32
     # (#3216, u_pal in set 3); the module is the same with and without the variant's #ifdef
     # blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "c8b9549f9241855124aa1d5e7142661ae8f3f9236b84b0c2b1f6dbcd06b36e2d"
+    DEFAULT_FRAG_SPIRV_SHA256 = "5f55fed8607fa14bc2532f7a0d7cc0fdce8fbfe6cc0bb7643248dce2002ec338"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
@@ -964,6 +965,12 @@ class DstReadVariantTests(unittest.TestCase):
         self.assertEqual(len(entries), 1, embedded)
         entry: dict = entries[0]
         return entry
+
+    def test_texel_coordinate_is_picked_without_a_branch(self) -> None:
+        """A `?:` between the two roundings makes NVIDIA's compiler read a null pointer (#6291)."""
+        source = (shader_embed.GPU_DIR / "shaders" / "psp.frag").read_text(encoding="utf-8")
+        self.assertIn("uv = mix(uv_step, uv_edge, bvec2((flags & (64 | 7 << 17)) == 64));", source)
+        self.assertNotRegex(source, r"\?\s*snap_within\(")
 
     def test_default_module_is_unchanged(self) -> None:
         entry = self.manifest_entry("psp_frag.inc")
