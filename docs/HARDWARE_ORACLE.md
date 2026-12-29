@@ -2045,6 +2045,108 @@ One console is one data point; see §11. Nothing here closes issue #70
     is the last one of grain 1, the PCM sound after grain 1.
   - *Interpretation:* the flag is set by the grain number `ceil((samples + k) / 256)`. These lengths allow k from 33
     to 36 for a VAG and from 2 to 32 for PCM, and no value for both.
+- **PSP-3000 run of `hle-mpeg-csc16` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 503, case 305 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `d26834493747`. Complete and acceptance-eligible: 49 records and
+  the done record, all PASS. The movie is the probe's own; most cells convert a pattern whose every place has a value of
+  its own. The raw log and the pictures stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-MPEG-CSC16-001` | `csc16-*`, `hle-mpeg-csc16-done` (boot 503) | a movie of another size than 480x272 converted whole; a mode 2 buffer; another console | MEASURED: 49 records and the done record, all PASS |
+
+  What it establishes (#302, #6217): where `sceMpegAvcCsc` puts the pixels of a 480x272 picture in the modes 0, 1 and 2
+  (5650, 5551 and 4444), checked for every pixel of the picture. S is the frame width.
+
+  | Range `{x, y, w, h}` | Pixel (px, py) of the range |
+  | --- | --- |
+  | h = 272, any w | plain rows: `py * S + px`. One starting at x 16, inside a column of 32 pixels, has a gap: its first 16 pixels are at 0, the rest of the row from pixel 32 on |
+  | h < 272 | the picture is cut into columns 32 pixels wide, and a column that starts d pixels right of the range is written from pixel 2 d of the row on |
+
+  - With h < 272 the columns are written one after the other, each over all its rows. A column that lies past the frame
+    width runs into the next rows, and where two meet the one further right in the picture stays.
+  - `{0, 16, 480, 256}` reads the picture from its first row: y selects no rows, as in 8888.
+  - The colours are those of the 8888 conversion, cut off and not rounded. The alpha bits are 0. Pixels that no column
+    covers keep what they held.
+  - A direct `sceMpegAvcDecode` into the three formats gives plain rows of 480 pixels.
+
+  `mr-x16` in `hle-mpeg-rest` shows the same for a range that starts inside a column and is lower than the picture.
+- **PSP-3000 run of `hle-mpeg-rest` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 486, case 301
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `84033a47936f`. Complete and acceptance-eligible: 85 records
+  and the done record, all PASS. The movie is the probe's own, the one of `hle-mpeg-ycbcr`. The raw log and the
+  pictures stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-MPEG-REST-001` | `mr-load`, `mr-init`, `mr-memory`, `mr-open`, `mr-pcm-size`, `mr-pcm-regist`, `mr-data-regist`, `mr-pcm-empty`, `mr-data-empty`, `mr-au-empty`, `mr-fill`, `mr-pcm-none`, `mr-data-none`, `mr-au-1`, `mr-au-2`, `mr-pcm-unregist`, `mr-data-unregist`, `mr-skip-on`, `mr-skip-1`, `mr-skip-2`, `mr-skip-3`, `mr-skip-off`, `mr-shown-1`, `mr-shown-2`, `mr-mode-2`, `mr-mode-2-au`, `mr-mode-neg`, `mr-mode-neg-au`, `mr-mode-0`, `mr-mode-0-au`, `mr-flush-one`, `mr-one-1`, `mr-one-fill`, `mr-one-2`, `mr-one-3`, `mr-flush-all`, `mr-all-1`, `mr-all-fill`, `mr-all-2`, `mr-all-3`, `mr-close`, `mr-open-2`, `mr-init-1`, `mr-decode-1`, `mr-decode-2`, `mr-decode-3`, `mr-init-2`, `mr-copy`, `mr-copied`, `mr-copy-swapped`, `mr-swapped`, `mr-copy-same`, `mr-format-5650`, `mr-5650-whole`, `mr-w16`, `mr-w32`, `mr-w48`, `mr-w96`, `mr-w128`, `mr-w256`, `mr-x16`, `mr-x32`, `mr-y16`, `mr-fw480`, `mr-fw1024`, `mr-format-5551`, `mr-5551-whole`, `mr-format-4444`, `mr-4444-whole`, `mr-stop`, `mr-direct-first`, `mr-decode-5650`, `mr-direct-5650`, `mr-direct-5650-to`, `mr-decode-5551`, `mr-direct-5551`, `mr-direct-5551-to`, `mr-decode-4444`, `mr-direct-4444`, `mr-direct-4444-to`, `mr-decoder-flush`, `mr-direct-stop`, `mr-close-2`, `mr-finish`, `mr-unload`, `hle-mpeg-rest-done` (boot 486) | a movie that has PCM or data streams; a mode 2 buffer in a copy; which pixel of the picture each written one is; widths between 256 and 480; another console | MEASURED: 85 records and the done record, all PASS |
+
+  What it establishes (#302):
+
+  - **PCM and data streams.** `sceMpegQueryPcmEsSize` answers 0 and gives 320 for both sizes. Streams of the types 2
+    (PCM) and 3 (data) can be registered and taken back on a movie that has none. `sceMpegGetPcmAu` and
+    `sceMpegGetUserdataAu` then answer `0x80618001`, with an empty ring and with a full one, and leave the access unit
+    and the attribute alone.
+  - **`sceMpegChangeGetAuMode`** answers 0 for the modes 1 and 0, and `0x806101FE` for 2 and -1. No mode changed what
+    `sceMpegGetAvcAu` gave: in mode 1 it handed out the pictures 2, 3 and 4 one after the other, each with attribute 1
+    and its own size, as before and after. So mode 1 skips no picture in this call.
+  - **`sceMpegFlushStream`** (one stream) and **`sceMpegFlushAllStream`** answer 0 and free the whole ring: 8 free
+    packets became 32, and 19 became 32. Neither changes the words 1 to 3 of the ring's structure. `sceMpegGetAvcAu`
+    answers `0x80618001` until the ring is filled again.
+  - **After a flush the video goes on at a picture with a time stamp.** Picture 9 was the last one before the flush.
+    The ring was filled from the next pack on, in the middle of a group of 15 pictures, and the next access unit was
+    picture 45, the first of a group, with the time 225135. The pictures 10 to 44 were not given. After a jump to the
+    start of a group it was that group's first picture, 30, with the time 180090. The later ones have the time -1.
+  - **`sceMpegAvcCopyYCbCr(mpeg, to, from)`**: the first buffer is written, the second read. The copy has the
+    picture's bytes from 128 on, and the size in the words 0 and 1 (17 and 30 macroblocks), and `sceMpegAvcCsc` shows
+    the same picture from it (the checksum of `yc-csc-full`). With a source that `sceMpegAvcInitYCbCr` has just set
+    up, whose two words are 0, it answers 0, sets the words of the target to 0 and copies no picture byte. A copy of a
+    buffer onto itself answers 0 and changes nothing. `sceMpegAvcCsc` of a buffer whose two words are 0 answers
+    `0x800001FE` and writes nothing.
+  - **`sceMpegAvcDecodeFlush`** answers 0 and drops the picture that the decoder still holds: the
+    `sceMpegAvcDecodeStop` after it reports 0 pictures, where a stop without the flush reports 1.
+  - **`sceMpegAvcDecode` into 5650, 5551 and 4444** answers 0 and writes 480 x 272 pixels of two bytes in plain rows
+    of 512.
+
+  Where `sceMpegAvcCsc` puts the pixels of a 16-bit picture. Every call below answered 0.
+
+  | Range `{x, y, w, h}` | Frame width | What is written in each row |
+  | --- | --- | --- |
+  | `{0, 0, 480, 272}` in 5650 | 512, 480, 1024 | 480 pixels in one piece |
+  | `{0, 0, 480, 272}` in 5551 and 4444 | 512 | 480 pixels in one piece |
+  | `{0, 0, 16, 64}`, `{0, 0, 32, 64}` | 512 | 16 and 32 pixels in one piece |
+  | `{0, 0, 48, 64}` | 512 | 32 pixels at 0, 16 at 64 |
+  | `{0, 0, 96, 64}` | 512 | 32 pixels at 0, 64 and 128 |
+  | `{0, 0, 128, 64}`, `{0, 0, 256, 64}` | 512 | 4 and 8 pieces of 32 pixels, 64 apart; the last pixel is at 223 and 479 |
+  | `{16, 0, 64, 64}` | 512 | 16 pixels at 0, 32 at 32, 16 at 96 |
+  | `{32, 0, 64, 64}`, `{0, 16, 64, 64}` | 512 | 32 pixels at 0 and 64 |
+
+  - The narrow ranges follow one rule: the range is cut where x is a multiple of 32, and a piece that starts d pixels
+    right of the range's origin is put at 2 d. The rows are the frame width apart. The whole pictures do not follow
+    it.
+  - A y of 16 gives the same words as a y of 0 at the three places read that lie in the range: as in 8888, y selects
+    no rows there.
+
+  The records name the places that were written and the words at four of them. The run of `hle-mpeg-csc16` compared
+  every pixel: a range as high as the picture lies in plain rows, a lower one in columns of 32 pixels.
+- **PSP-3000 run of `hle-mpeg-lifecycle` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 470, case 260
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `c935766ddc4f`. Complete and acceptance-eligible: 26 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MPEG-LIFECYCLE-001` | `ml-*`, `hle-mpeg-lifecycle-done` (boot 470) | a handle used between a refused Finish and its Delete; the other modes' sizes; the XMB context; another console | MEASURED: 26 records and the done record, all PASS |
+
+  What it establishes (#6094) for the game's movie library:
+
+  | Call | Library never initialised, or finished | Initialised |
+  | --- | --- | --- |
+  | `sceMpegInit` | 0 | `0x80618005`, also with a handle there |
+  | `sceMpegFinish` | `0x80618009` | 0; **with a handle that was not deleted `0x80618009`, and the library stays initialised** |
+  | `sceMpegCreate` | `0x80618009`, the handle's word stays as it was | 0 |
+  | `sceMpegRingbufferQueryMemSize(32)`, `sceMpegQueryMemSize(0)` | 0x10D00 and 0x10000 | the same |
+  | `sceMpegRingbufferConstruct`, `sceMpegRingbufferDestruct` | 0 | 0 |
+
+  Init and Finish can follow each other as often as the program likes. Unloading the module ends the state too: loaded
+  again, the library is not initialised.
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -6063,10 +6165,10 @@ not expected PSP values.
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-io-names` | `PSP-HLE-IO-NAMES-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 357, `1ee181287`; 68 records) | #5619 to #5622: Memory Stick renames, asynchronous opens, paths with `..`, dates, folder lists and `sceIoChstat`, in a folder of the probe's own. The `io-chdir` rows are not cited. |
-| `hle-mpeg-lifecycle` | `PSP-HLE-MPEG-LIFECYCLE-001` | `NOT_RUN` | #6094: `sceMpegInit` and `sceMpegFinish` twice, out of order, with a live handle and before the first Init. |
+| `hle-mpeg-lifecycle` | `PSP-HLE-MPEG-LIFECYCLE-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 470, game context, `c935766ddc4f`; 26 records and the done record, all PASS, acceptance-eligible) | #6094: `sceMpegInit` and `sceMpegFinish` twice, out of order, with a live handle and before the first Init. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 416, game context, `e6af07f28`; 72 records and the done record, all PASS, acceptance-eligible) | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie. See [PSP-MPEG-YCBCR-001 capture 2026-12-26](#psp-mpeg-ycbcr-001-capture-2026-12-26). |
-| `hle-mpeg-csc16` | `PSP-MPEG-CSC16-001` | `NOT_RUN` | #302: where `sceMpegAvcCsc` puts the pixels of a whole 480x272 picture in 5650, 5551 and 4444. Case 262 has {0, 0, 64, 64} only, whose blocks of 32 pixels lie 128 bytes apart; the player refuses every wider range. Three conversions in a game's order, then a pattern of known bytes in place of the picture: whole pictures, eleven other sizes and origins, four frame widths and video memory. Last, `sceMpegAvcDecode` itself in the three formats. Case 305, game context; the destinations are written to host0 and stay private |
-| `hle-mpeg-rest` | `PSP-MPEG-REST-001` | `NOT_RUN` | #302: the movie calls that no PSP had answered, on the movie of `hle-mpeg-ycbcr`: `sceMpegQueryPcmEsSize`, `sceMpegGetPcmAu` and `sceMpegGetUserdataAu` on streams the movie does not have, `sceMpegGetAvcAu` while its stream is set to skip and after it, `sceMpegFlushStream`, `sceMpegFlushAllStream`, `sceMpegAvcCopyYCbCr` in both orders of its arguments, `sceMpegAvcCsc` into 16 bits for wider ranges, other origins and frame widths, `sceMpegAvcDecode` into 16 bits, and `sceMpegAvcDecodeFlush`. Case 300, 85 records and the done record. Game context. |
+| `hle-mpeg-csc16` | `PSP-MPEG-CSC16-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 503, game context, `d26834493747`; 49 records and the done record, all PASS, acceptance-eligible) | #302: where `sceMpegAvcCsc` puts the pixels of a whole 480x272 picture in 5650, 5551 and 4444. Case 262 has {0, 0, 64, 64} only, whose blocks of 32 pixels lie 128 bytes apart. Three conversions in a game's order, then a pattern of known bytes in place of the picture: whole pictures, eleven other sizes and origins, four frame widths and video memory. Last, `sceMpegAvcDecode` itself in the three formats. Case 305, game context; the destinations are written to host0 and stay private. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-mpeg-rest` | `PSP-MPEG-REST-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 486, game context, `84033a47936f`; 85 records and the done record, all PASS, acceptance-eligible) | #302: the movie calls that no PSP had answered, on the movie of `hle-mpeg-ycbcr`: `sceMpegQueryPcmEsSize`, `sceMpegGetPcmAu` and `sceMpegGetUserdataAu` on streams the movie does not have, `sceMpegGetAvcAu` while its stream is set to skip and after it, `sceMpegFlushStream`, `sceMpegFlushAllStream`, `sceMpegAvcCopyYCbCr` in both orders of its arguments, `sceMpegAvcCsc` into 16 bits for wider ranges, other origins and frame widths, `sceMpegAvcDecode` into 16 bits, and `sceMpegAvcDecodeFlush`. Case 301, 85 records and the done record. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-psmf-player` | `PSP-HLE-PSMF-PLAYER-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 410, game context, `e6af07f28`; 85 records, all PASS; not acceptance-eligible, as four threads of the library were left after the unload) | #6094: `scePsmfPlayer` from Create to Delete with the status after each call, on the project's own movie. See [PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26](#psp-hle-psmf-player-001-capture-2026-12-26). |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
 | `ge-corner-grid` | `PSP-GE-FAMILY-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 368, `a666efccc`; 290 records; boot 367 agrees) | #2808: how the corners of triangles and sprites are rounded to sixteenths of a pixel. |

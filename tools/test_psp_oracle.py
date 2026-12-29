@@ -5480,6 +5480,12 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-28 (UTC) hle-mpeg-lifecycle run of c935766ddc4f (#6094, boot 470, game context).
+                "PSP-HLE-MPEG-LIFECYCLE-001",
+                # The 2026-12-28 (UTC) hle-mpeg-rest run of 84033a47936f (#302, boot 486, game context).
+                "PSP-MPEG-REST-001",
+                # The 2026-12-29 (UTC) hle-mpeg-csc16 run of d26834493747 (#302, #6217, boot 503, game context).
+                "PSP-MPEG-CSC16-001",
                 # The 2026-12-28 (UTC) sas-end run of c935766ddc4f (#6094, boot 468, game context).
                 "PSP-SAS-011",
                 # The 2026-12-29 (UTC) sas-effect run of 0b1f13fec51a (#3413, boot 497, game context).
@@ -26112,7 +26118,7 @@ class Record20261015Tests(unittest.TestCase):
                 self.assertEqual(row["diagnostic_case_ids"], [case])
                 self.assertEqual(row["prx"], case.replace("-", "_") + ".prx")
                 self.assertEqual(_manifest_pattern_problems(case, row["case_ids"], spec.ordered_cases), [])
-                status = "CAPTURED" if case == "hle-psmf-player" else "NOT_RUN"
+                status = {"hle-psmf-player": "CAPTURED", "hle-mpeg-lifecycle": "MEASURED"}.get(case, "NOT_RUN")
                 self.assertEqual(row["hardware_evidence"], status)
                 self.assertIn(f"| `{case}` | `{spec.test_id}` | `{status}`", self.doc)
 
@@ -26199,8 +26205,8 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
             ("hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "MEASURED"),
-            ("hle-mpeg-csc16", "PSP-MPEG-CSC16-001", "NOT_RUN"),
-            ("hle-mpeg-rest", "PSP-MPEG-REST-001", "NOT_RUN"),
+            ("hle-mpeg-csc16", "PSP-MPEG-CSC16-001", "MEASURED"),
+            ("hle-mpeg-rest", "PSP-MPEG-REST-001", "MEASURED"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
