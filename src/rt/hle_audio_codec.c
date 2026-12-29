@@ -1526,6 +1526,9 @@ static uint32_t h_AtracReleaseAtracID(CpuState *s) {
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     atrac_release_decoder(a);
     atrac_stream_window_free(a);
+#if !defined(__3DS__) && !defined(SR_LITE_PROFILE)
+    sr_music_release(A0);
+#endif
     /* The context goes with the ID: cleared, and the next owner of the slot asks again. */
     if (a->ctxAddr) atrac_ctx_clear(a->ctxAddr);
     a->ctxAddr = 0u;
@@ -2528,6 +2531,12 @@ int sr_hle_test_atrac_priming_held(int primed) {
 #endif
 
 void hle_atrac_state_walk(SrStateIo *io) {
+#if !defined(__3DS__) && !defined(SR_LITE_PROFILE)
+    /* A restored ID may belong to another track. Its coded prefix may have
+     * left the ring, so wait for the game's next SetData to identify it. */
+    if (io->loading)
+        for (unsigned i = 0; i < 8; i++) sr_music_release(i);
+#endif
     uint32_t record = sizeof(Atrac);
     SR_STATE_FIELD(io, record);
     if (!io->failed && record != sizeof(Atrac)) {

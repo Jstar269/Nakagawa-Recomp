@@ -1144,14 +1144,6 @@ $(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
 	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).link-record,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_SIGNATURE))
 	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).recorded,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_SIGNATURE))
 
-# Original test tones only. FFmpeg is a fixture writer for this target.
-MUSIC_TEST_DIR := $(BUILD_ROOT)/hle_selftest_cwd/music/TEST90001
-music-pack-selftest: hle-thread-selftest-build
-	"$(PYTHON)" -c "import os; os.makedirs('$(MUSIC_TEST_DIR)', exist_ok=True)"
-	ffmpeg -loglevel error -y -f lavfi -i sine=duration=0.1 -metadata LOOPSTART=17 -metadata LOOPLENGTH=53 -c:a libvorbis $(MUSIC_TEST_DIR)/tone.ogg
-	ffmpeg -loglevel error -y -f lavfi -i sine=sample_rate=22050:duration=0.1 -ac 2 -c:a libvorbis $(MUSIC_TEST_DIR)/stereo.ogg
-	$(HLE_THREAD_SELFTEST_BIN) --music-pack
-
 hle-thread-selftest: hle-thread-selftest-build
 	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe)
 

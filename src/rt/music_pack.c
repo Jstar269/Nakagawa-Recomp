@@ -26,12 +26,13 @@
 #include <unistd.h>
 #endif
 
-/* One request per sceAtrac ID. Limit each track to a quarter of the texture pack's default
+/* One request per sceAtrac ID. Share a quarter of the texture pack's default
  * budget for stereo PCM, and compressed input to half that space. */
-enum { IDS = 8, FRAME = 2048, PCM_BYTES = 64 << 20, FILE_BYTES = PCM_BYTES / 2,
+enum { IDS = 8, FRAME = 2048, PCM_BUDGET = 64 << 20, FILE_BYTES = PCM_BUDGET / 2,
        /* One album collection. A line fits a digest, leaf and two sample numbers. */
        LINES = 256, LINE = 256, NAME = 128, HEX = 64,
-       /* Keep Vorbis metadata to one page and bound even empty tag lists. */
+       /* Let cover art use at most one eighth of the Vorbis arena. */
+       COMMENT_BYTES = PLAYER_UI_VORBIS_ARENA_BYTES / 8,
        TAGS = 256, CHUNK = 4096 };
 
 typedef struct {
@@ -46,6 +47,7 @@ typedef struct {
 
 typedef struct {
     char key[HEX + 1];
+    uint64_t revision;
     int pending;
     Song song;
 } Slot;
@@ -58,7 +60,22 @@ static int stopping;
 static unsigned late;
 #ifdef SR_HLE_THREAD_SELFTEST
 static int hold;
+static size_t test_budget = PCM_BUDGET;
 #endif
+
+typedef struct {
+    Slot *slot;
+    uint64_t revision;
+} Request;
+
+static bool cancelled(void *user) {
+    if (!user) return false;
+    Request *r = user;
+    SDL_LockMutex(lock);
+    bool stop = stopping || r->slot->revision != r->revision;
+    SDL_UnlockMutex(lock);
+    return stop;
+}
 
 /* One simple leaf. Keep Windows device names out on every host. */
 static int safe_name(const char *s, int ogg) {
@@ -234,7 +251,9 @@ static int comments(const uint8_t *p, size_t n, Entry *e) {
         p += 4;
         n -= 4;
         if (size > n || memchr(p, 0, size)) return 0;
-        if (!e->end && size >= 4 && !memcmp(p, "LOOP", 4)) {
+        if (!e->end && ((size >= 10 && !memcmp(p, "LOOPSTART=", 10)) ||
+                        (size >= 8 && !memcmp(p, "LOOPEND=", 8)) ||
+                        (size >= 11 && !memcmp(p, "LOOPLENGTH=", 11)))) {
             char tag[LINE + 1];
             if (size > LINE) return 0;
             memcpy(tag, p, size);
@@ -260,7 +279,10 @@ static int comments(const uint8_t *p, size_t n, Entry *e) {
 
 /* RFC 3533. One complete logical stream. Reject broken lacing, including a
  * truncated final page, before giving the buffer to the pull decoder. */
-static int pages(const uint8_t *p, size_t n, Entry *e) {
+static int pages(const uint8_t *p, size_t n, Entry *e, uint8_t *packet,
+                 uint32_t *frames, Request *request) {
+    size_t used = 0;
+    int have_comments = 0;
     uint32_t serial = 0, seq = 0, table[256];
     int continued = 0;
     for (unsigned i = 0; i < 256; i++) {
@@ -269,7 +291,7 @@ static int pages(const uint8_t *p, size_t n, Entry *e) {
         table[i] = r;
     }
     while (n) {
-        if (n < 27 || memcmp(p, "OggS\0", 5) || !p[26] || le32(p + 18) != seq) return 0;
+        if (cancelled(request) || n < 27 || memcmp(p, "OggS\0", 5) || !p[26] || le32(p + 18) != seq) return 0;
         size_t head = 27u + p[26], size = head, first = 0;
         if (head > n) return 0;
         for (size_t i = 27; i < head; i++) {
@@ -284,7 +306,20 @@ static int pages(const uint8_t *p, size_t n, Entry *e) {
                 p[head + 11] < 1 || p[head + 11] > 2) return 0;
         }
         if (le32(p + 14) != serial) return 0;
-        if (seq == 1 && (!first || !comments(p + head, first - head, e))) return 0;
+        if (seq && !have_comments) {
+            size_t part = (first ? first : size) - head;
+            if (part > COMMENT_BYTES - used) return 0;
+            memcpy(packet + used, p + head, part);
+            used += part;
+            if (first) {
+                if (!comments(packet, used, e)) return 0;
+                have_comments = 1;
+            }
+        }
+        if (size == n) {
+            if (le32(p + 10)) return 0;  /* Over 32 bits exceeds the decoder's duration limit. */
+            *frames = le32(p + 6);
+        }
         uint32_t crc = 0;
         for (size_t i = 0; i < size; i++) {
             uint8_t b = i >= 22 && i < 26 ? 0 : p[i];
@@ -296,20 +331,43 @@ static int pages(const uint8_t *p, size_t n, Entry *e) {
         n -= size;
         seq++;
     }
-    return seq >= 3 && !continued;
+    return seq >= 3 && have_comments && !continued;
 }
 
 static uint32_t output_frame(uint64_t frame, int rate) {
     return (uint32_t)(frame * SR_AUDIO_RESAMPLER_OUTPUT_RATE / rate);
 }
 
-static const char *convert(PlayerUiPcm *in, Entry *e, Song *out) {
+/* The single worker owns the only in-flight decode. Count both buffers
+ * during conversion. Native stereo hands its allocation straight through. */
+static const char *inspect(const uint8_t *data, size_t size, Entry *e, Request *request,
+                           size_t available, size_t *decoded) {
+    uint8_t *packet = malloc(size < COMMENT_BYTES ? size : COMMENT_BYTES);
+    if (!packet) return "out of memory";
+    uint32_t frames = 0;
+    int ok = pages(data, size, e, packet, &frames, request);
+    free(packet);
+    if (!ok) return "bad OGG pages or tags";
+    /* The identification packet starts after the first page's one lace. */
+    uint32_t rate = le32(data + 28 + 12);
+    unsigned channels = data[28 + 11];
+    if (rate < 8000 || rate > 192000 || !frames || frames > rate * PLAYER_UI_VORBIS_MAX_SECONDS)
+        return "bad sample rate or duration";
+    uint64_t source = (uint64_t)frames * channels * sizeof(int16_t);
+    uint64_t extra = rate == SR_AUDIO_RESAMPLER_OUTPUT_RATE && channels == 2 ? 0 :
+                     (uint64_t)output_frame(frames, rate) * 4;
+    if (source + extra > available) return "shared music memory limit";
+    *decoded = (size_t)source;
+    return NULL;
+}
+
+static const char *convert(PlayerUiPcm *in, Entry *e, Song *out, Request *request) {
     int rate = in->sample_rate;
     out->frames = output_frame(in->frames, rate);
     out->start = output_frame(e->start, rate);
     out->end = output_frame(e->end, rate);
     if (e->end > in->frames || (e->end && out->start >= out->end)) return "loop outside track";
-    if (!out->frames || out->frames > PCM_BYTES / 4) return "bad converted length";
+    if (!out->frames) return "bad converted length";
     if (rate == SR_AUDIO_RESAMPLER_OUTPUT_RATE && in->channels == 2) {
         out->pcm = in->samples;
         in->samples = NULL;
@@ -327,6 +385,7 @@ static const char *convert(PlayerUiPcm *in, Entry *e, Song *out) {
     uint32_t total = (uint32_t)in->frames + (resample ? half : 0);
     uint32_t written = 0;
     for (uint32_t i = 0; i < total; i += CHUNK) {
+        if (cancelled(request)) break;
         int16_t stereo[2 * CHUNK];
         uint32_t n = total - i > CHUNK ? CHUNK : total - i;
         memset(stereo, 0, n * 4u);
@@ -348,7 +407,7 @@ static const char *convert(PlayerUiPcm *in, Entry *e, Song *out) {
     return written == out->frames ? NULL : "resampling failed";
 }
 
-static const char *load(const char *key, Song *song) {
+static const char *load(const char *key, Song *song, Request *request, size_t available, int cached) {
     uint8_t *data = NULL;
     size_t size = 0;
     const char *why;
@@ -366,14 +425,17 @@ static const char *load(const char *key, Song *song) {
     for (unsigned i = 0; i < count; i++)
         if (!strcmp(entries[i].key, key)) entry = &entries[i];
     if (!entry) return NULL;
+    if (cached)
+        return unchanged("music.ini", manifest) && unchanged(entry->name, entry->stamp) ? NULL : "file changed";
     why = read_leaf(entry->name, FILE_BYTES, entry->stamp, &data, &size);
     Entry track = *entry;
     PlayerUiPcm in = {0};
-    if (!why && !pages(data, size, &track)) why = "bad OGG pages or tags";
-    if (!why && player_ui_vorbis_decode(data, size, PCM_BYTES, NULL, NULL, &in, NULL, 0) != PLAYER_UI_VORBIS_OK)
+    size_t decoded = 0;
+    if (!why) why = inspect(data, size, &track, request, available, &decoded);
+    if (!why && player_ui_vorbis_decode(data, size, decoded, cancelled, request, &in, NULL, 0) != PLAYER_UI_VORBIS_OK)
         why = "broken or unsupported Vorbis track";
     free(data);
-    if (!why) why = convert(&in, &track, song);
+    if (!why) why = convert(&in, &track, song, request);
     player_ui_pcm_free(&in);
     if (!why && (!unchanged("music.ini", manifest) || !unchanged(entry->name, entry->stamp)))
         why = "file changed";
@@ -404,27 +466,33 @@ static int SDLCALL run(void *unused) {
         Slot *s = &slots[id];
         char key[HEX + 1];
         strcpy(key, s->key);
-        Song old = s->song;
-        s->song = (Song){0};
+        Request request = {s, s->revision};
+        int cached = s->song.pcm != NULL;
+        size_t available = PCM_BUDGET;
+#ifdef SR_HLE_THREAD_SELFTEST
+        available = test_budget;
+#endif
+        for (unsigned j = 0; j < IDS; j++) available -= slots[j].song.frames * 4u;
         SDL_UnlockMutex(lock);
-        free(old.pcm);
         Song song = {0};
-        const char *why = *key ? load(key, &song) : NULL;
-        if (why) {
-            fprintf(stderr, "MUSIC_PACK: %s skipped (%s)\n", key, why);
-            free(song.pcm);
-            song = (Song){0};
-        }
+        const char *why = load(key, &song, &request, available, cached);
         SDL_LockMutex(lock);
-        if (!strcmp(key, s->key)) {
-            s->song = song;
+        int current = !stopping && s->revision == request.revision;
+        if (current) {
+            if (cached && why) {
+                song = s->song;
+                s->song = (Song){0};
+            } else if (!cached && !why) {
+                s->song = song;
+                song.pcm = NULL;
+            }
             s->pending = 0;
             SDL_BroadcastCondition(change);
-        } else {
-            SDL_UnlockMutex(lock);
-            free(song.pcm);
-            SDL_LockMutex(lock);
         }
+        SDL_UnlockMutex(lock);
+        if (current && why) fprintf(stderr, "MUSIC_PACK: %s skipped (%s)\n", key, why);
+        free(song.pcm);
+        SDL_LockMutex(lock);
     }
     SDL_UnlockMutex(lock);
     return 0;
@@ -454,6 +522,20 @@ int sr_music_enabled(void) {
            !set(getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES"));
 }
 
+/* Invalidate even a request already decoding outside the lock. */
+void sr_music_release(unsigned id) {
+    if (!worker) return;
+    SDL_LockMutex(lock);
+    Slot *s = &slots[id];
+    int16_t *pcm = s->song.pcm;
+    s->song = (Song){0};
+    s->pending = 0;
+    s->key[0] = 0;
+    s->revision++;
+    SDL_UnlockMutex(lock);
+    free(pcm);
+}
+
 void sr_music_track(unsigned id, uint32_t codec, int length, int start, int end,
                     uint32_t address, uint32_t bytes) {
     char key[HEX + 1] = "";
@@ -480,6 +562,10 @@ void sr_music_track(unsigned id, uint32_t codec, int length, int start, int end,
                 bytes ? key : "short prefix", codec == 0x1001 ? "ATRAC3" : "ATRAC3+", length, start, end);
         return;
     }
+    if (!bytes) {
+        sr_music_release(id);
+        return;
+    }
     if (!worker) {
         lock = SDL_CreateMutex();
         change = SDL_CreateCondition();
@@ -491,10 +577,19 @@ void sr_music_track(unsigned id, uint32_t codec, int length, int start, int end,
         atexit(finish);
     }
     SDL_LockMutex(lock);
-    strcpy(slots[id].key, key);
-    slots[id].pending = 1;
+    Slot *s = &slots[id];
+    /* Reuse the PCM immediately on a restart. The worker rechecks both stamps. */
+    int16_t *old = NULL;
+    if (strcmp(s->key, key)) {
+        old = s->song.pcm;
+        s->song = (Song){0};
+        strcpy(s->key, key);
+        s->revision++;
+    }
+    s->pending = 1;
     SDL_SignalCondition(change);
     SDL_UnlockMutex(lock);
+    free(old);
 }
 
 const int16_t *sr_music_samples(unsigned id, int position, int frames, int channels) {
@@ -503,7 +598,7 @@ const int16_t *sr_music_samples(unsigned id, int position, int frames, int chann
         frames <= 0 || frames > FRAME || (channels != 1 && channels != 2)) return NULL;
     SDL_LockMutex(lock);
     Slot *s = &slots[id];
-    if (s->pending || !s->song.pcm) {
+    if (!s->song.pcm) {
         if (s->pending) late++;
         SDL_UnlockMutex(lock);
         return NULL;
@@ -528,12 +623,18 @@ const int16_t *sr_music_samples(unsigned id, int position, int frames, int chann
 #ifdef SR_HLE_THREAD_SELFTEST
 int sr_music_test_load(const char *key) {
     Song song = {0};
-    int ok = !load(key, &song) && song.pcm ? (int)song.end + 1 : 0;
+    int ok = !load(key, &song, NULL, PCM_BUDGET, 0) && song.pcm ? (int)song.end + 1 : 0;
     free(song.pcm);
     manifest[0] = 0;
     count = 0;
     memset(entries, 0, sizeof(entries));
     return ok;
+}
+
+void sr_music_test_budget(size_t bytes) {
+    SDL_LockMutex(lock);
+    test_budget = bytes ? bytes : PCM_BUDGET;
+    SDL_UnlockMutex(lock);
 }
 
 unsigned sr_music_test_wait(int pause) {

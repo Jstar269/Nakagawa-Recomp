@@ -2645,21 +2645,26 @@ Use letters A to Z, digits, hyphens and underscores for the stem. Use one line p
 A line starting with `#` is a comment. Limits are 256 lines, 256 bytes a line, 64 KiB total
 and 127 bytes per file name. The player sets `SR_MUSIC_PACK=1` only for enabled sessions.
 
-Use one Ogg Vorbis stream, mono or stereo at 8 to 192 kHz, up to 32 MiB and 600 seconds.
-Keep comments on the second page, at most 256 tags. Loop points count source frames from
+Use one Ogg Vorbis stream, mono or stereo at 8 to 192 kHz, up to 32 MiB. Comments may
+span pages, up to 1 MiB for the packet and 256 tags. Loop points count source frames from
 zero. The end is exclusive. Without points in the file list, use `LOOPSTART` with either
 `LOOPEND` or `LOOPLENGTH`. Other rates go through the runtime resampler. Points round down
 to 44,100 Hz frames. A short song without a loop ends in silence. Each game seek or rewind
 cuts playback to the game's new position, applying the song's loop there. The game decides
-when to stop. No cursor is saved.
+when to stop. Loading a state drops all replacements. The game plays its own sound until
+it sets a track again. No cursor is saved.
 
-The worker reads each match on track setup. It uses the launcher's decoder with its own
-8 MiB arena and at most 64 MiB each for decoded and converted PCM. Each of the eight IDs
-holds at most one converted song. Files must stay unchanged during loading and between
-uses. Restart after editing. The runtime keeps decoding the original and changes only the
-samples written to the game. Bad files leave the original playing. So does a late worker
-for each missed block, counted at exit. Run `make music-pack-selftest` with FFmpeg and
-libvorbis to test synthetic tracks.
+All tracks share 64 MiB of PCM. At 44,100 Hz, one stereo song can fill that space with
+16,777,216 frames (about 380 seconds). Other formats need room for both the decoded song
+and its stereo copy during conversion. The worker checks the declared length before decoding.
+The decoder also rejects tracks over 600 seconds and uses a separate 8 MiB arena.
+
+Restarting a track on the same ID reuses its samples while the worker checks the files.
+Restart the game after editing files. Releasing the ID frees the song. Changing tracks or
+leaving the game cancels a pending decode. The runtime keeps decoding the original and
+changes only the samples written to the game. A bad file or a full budget leaves the original
+playing. A late worker does the same for each missed block, counted at exit.
+`make hle-thread-selftest` tests this with two built-in synthetic tones.
 
 ### 10.13. Sharp Game Text
 
