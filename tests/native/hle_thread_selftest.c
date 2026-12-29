@@ -26747,6 +26747,10 @@ static void test_game_sharing_dialog_refused(void) {
                    MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x4cu) == 0x80110703u &&
                    MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x50u) == UTILITY_RESULT_UNTOUCHED,
                what);
+        SrStateIo save = {0};
+        hle_dialog_state_walk(&save);
+        expect(!save.failed, "direct state: a finished Game Sharing dialog can be saved");
+        free(save.out);
         expect(utility_call(&cpu, NID_SHARING_DIALOG_SHUTDOWN, 0u) == 0u &&
                    utility_status(&cpu, NID_SHARING_DIALOG_STATUS) == 4u &&
                    utility_status(&cpu, NID_SHARING_DIALOG_STATUS) == 0u,

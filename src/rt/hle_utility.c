@@ -2071,7 +2071,12 @@ static int dialog_progress_ok(const UtilityDialog *d) {
     if (d->kind == UTILITY_MSG) {
         if (d->result || d->default_answer > 2 ||
             (d->default_answer && (!d->work_done || d->param_size < 0x244u))) return 0;
-    } else if (d->aborted || d->default_answer || d->result != d->work_done) return 0;
+    } else {
+        /* What the finished work leaves: no receiver for Game Sharing, cancelled for the others. */
+        const uint32_t result = d->kind == UTILITY_GAMESHARING ? GAMESHARING_RESULT_NO_RECEIVER
+                                                               : UTILITY_DIALOG_RESULT_CANCEL;
+        if (d->aborted || d->default_answer || d->result != (d->work_done ? result : 0u)) return 0;
+    }
     if (d->status == 1) return !d->work_started && !d->aborted && !d->updates;
     if (d->aborted) {
         if (d->work_started && !d->updates) return 0;
