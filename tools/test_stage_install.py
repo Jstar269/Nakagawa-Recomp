@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import configparser
 import contextlib
@@ -35,6 +36,7 @@ import package_notices  # noqa: E402
 import stage_install  # noqa: E402
 from nk_core import package_cache  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
+import verify_offline_rebuild as rebuild  # noqa: E402
 from ci_test_shards import nightly_tier  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from nk_core.prereq_fetcher import stage_bundle, stage_sources  # noqa: E402
@@ -2815,7 +2817,8 @@ class OfflineRebuildTests(unittest.TestCase):
         self.original = self.root / "original"
         self.original.write_bytes(random.Random(6170).randbytes(256))
 
-    def _stage(self, *, full=False, recipe="cpu-lle-selftest:\n", omit=None, change=None, prerequisite=None):
+    def _stage(self, *, full=False, recipe="cpu-lle-selftest:\n", omit=None, change=None,
+               prerequisite=None, notice_source=None, epoch=_EPOCH):
         if full:
             commit = stage_install.export_source(stage_install.ROOT, self.source)
         else:
@@ -2854,11 +2857,11 @@ class OfflineRebuildTests(unittest.TestCase):
         (self.stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": commit}}), encoding="utf-8")
         binary = self.stage / "bin"
         (binary / "THIRD_PARTY_NOTICES").mkdir(parents=True)
-        index = {"source": {"commit": commit}, "components": []}
+        index = {"source": notice_source or {"commit": commit}, "components": []}
         (binary / "THIRD_PARTY_NOTICES/index.json").write_text(json.dumps(index), encoding="utf-8")
         (binary / "nakagawa_player").write_bytes(synthetic_elf())
         stage_runtime_dlls.write_runtime_manifest(binary)
-        (binary / "SOURCE.txt").write_text(package_notices.render_source_notice({"commit": commit}), encoding="utf-8")
+        (binary / "SOURCE.txt").write_text(package_notices.render_source_notice(index["source"]), encoding="utf-8")
         (binary / "RELINK.md").write_text(package_notices.render_relink_guide(), encoding="utf-8")
         for name in ("LICENSE", "NOTICE.md"):
             shutil.copyfile(stage_install.ROOT / name, self.stage / name)
@@ -2867,11 +2870,95 @@ class OfflineRebuildTests(unittest.TestCase):
         if change:
             name, data = change
             (self.stage / name).write_bytes(data)
-        pins = _reference_pins(self.stage, self.root / "pins.json")
-        summary = stage_install.write_portable_zip(self.stage, self.root / "portable.zip", source_date_epoch=_EPOCH,
-                                                   expected_commit=commit, artifact_reference=pins)
-        (self.root / "record.json").write_bytes(stage_install.portable_zip_record(summary))
+        self._pack(commit, epoch)
         return commit
+
+    def _pack(self, commit, epoch, verify_runtime=None):
+        pins = _reference_pins(self.stage, self.root / "pins.json")
+        summary = stage_install.write_portable_zip(self.stage, self.root / "portable.zip", source_date_epoch=epoch,
+                                                   expected_commit=commit, artifact_reference=pins,
+                                                   verify_runtime=verify_runtime)
+        (self.root / "record.json").write_bytes(stage_install.portable_zip_record(summary))
+
+    def _verify(self):
+        args = argparse.Namespace(
+            revision=_STAGE_COMMIT, package=self.root / "portable.zip", artifact_reference=self.root / "pins.json",
+            record=self.root / "record.json", source_archive=self.root / "sources.zip",
+            source_record=self.root / "sources.json", original_bytes=[self.original])
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(rebuild, "_build") as build, \
+                mock.patch.object(stage_install, "scan_original_bytes", wraps=stage_install.scan_original_bytes) as scan:
+            work = Path(folder)
+            rebuild._verify(args, work)
+            self.assertCountEqual([call.args[0] for call in scan.call_args_list],
+                                  [work / "sources.zip", work / "portable.zip"])
+            build.assert_called_once_with(work / "layout/source", work, _STAGE_COMMIT)
+
+    def test_both_source_receipts_reach_the_build(self):
+        # ZIP stores an odd second rounded down. The record keeps the original epoch.
+        self._stage(epoch=_EPOCH + 1)
+        path = self.root / "sources.json"
+        receipt = json.loads(path.read_bytes())
+        receipt.pop("event", None)
+        for saved in (receipt, {"event": "sources-staged", **receipt}):
+            with self.subTest(event=saved.get("event")):
+                path.write_text(json.dumps(saved), encoding="utf-8")
+                self._verify()
+
+    def test_runtime_manifest_must_match_even_a_pinned_player(self):
+        # Bypass only the writer's check so the verifier gets a stale manifest.
+        commit = self._stage()
+        (self.stage / "bin/nakagawa_player").write_bytes(synthetic_elf() + b"changed")
+        (self.root / "portable.zip").unlink()
+        self._pack(commit, _EPOCH, _no_runtime_check)
+        with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, "RUNTIME_FILE_CHANGED: nakagawa_player"):
+            self._verify()
+
+    def test_matching_source_notice_with_local_changes(self):
+        self._stage(notice_source={"commit": _STAGE_COMMIT, "local_changes": True})
+        with self.assertRaisesRegex(RuntimeError, "REBUILD_SOURCE_MISMATCH: check bin/SOURCE.txt"):
+            self._verify()
+
+    def test_matching_source_notice_with_another_commit(self):
+        self._stage(notice_source={"commit": "a" * 40})
+        with self.assertRaisesRegex(RuntimeError, "REBUILD_SOURCE_MISMATCH: check bin/SOURCE.txt"):
+            self._verify()
+
+    def test_one_wrong_zip_date_with_the_right_digest(self):
+        zip_info = stage_install._zip_info
+
+        def dated(name, date_time, **kwargs):
+            if name == "source/Makefile":
+                date_time = stage_install._zip_date_time(_EPOCH + 2)
+            return zip_info(name, date_time, **kwargs)
+
+        with mock.patch.object(stage_install, "_zip_info", dated):
+            self._stage()
+        with self.assertRaisesRegex(RuntimeError, "REBUILD_RECORD_MISMATCH: wrong ZIP date"):
+            self._verify()
+
+    def test_bad_zip_epoch(self):
+        self._stage()
+        path = self.root / "record.json"
+        record = json.loads(path.read_bytes())
+        for bad in ([], {}, {**record, "source_date_epoch": True}):
+            with self.subTest(bad), self.assertRaisesRegex(RuntimeError, "REBUILD_RECORD_MISMATCH: missing ZIP date"):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                self._verify()
+
+    def test_empty_required_file_is_not_enough(self):
+        commit = self._stage()
+        for name in ("LICENSE", "NOTICE.md", "bin/SOURCE.txt", "bin/RELINK.md", "bin/THIRD_PARTY_NOTICES/index.json",
+                     "bin/runtime-manifest.json", "source/Makefile", "source/docs/LINUX_DEVELOPMENT.md",
+                     "source/assets/prereq_manifest.json"):
+            with self.subTest(name=name):
+                path = self.stage / name
+                saved = path.read_bytes()
+                path.write_bytes(b"")
+                (self.root / "portable.zip").unlink()
+                self._pack(commit, _EPOCH, _no_runtime_check)
+                path.write_bytes(saved)
+                with self.assertRaisesRegex(RuntimeError, "REBUILD_MISSING: " + re.escape(name)):
+                    self._verify()
 
     def _check(self, commit, problem=None):
         result = subprocess.run(
@@ -2958,8 +3045,110 @@ class OfflineRebuildTests(unittest.TestCase):
     def test_wrong_build_instructions(self):
         self._check(self._stage(change=("source/docs/LINUX_DEVELOPMENT.md", b"make player\n")), "REBUILD_INSTRUCTIONS")
 
+    def test_build_needs_the_documented_command_and_tools(self):
+        guide = self.source / "docs/LINUX_DEVELOPMENT.md"
+        guide.parent.mkdir(parents=True)
+        command = "make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check"
+        for line, reason in (("make cpu-lle-selftest", "REBUILD_INSTRUCTIONS"),
+                             (command + " cpu-lle-selftest-extra", "REBUILD_INSTRUCTIONS"),
+                             (command + " cpu-lle-selftest", "REBUILD_TOOL_MISSING: make")):
+            guide.write_text(line, encoding="ascii")
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(shutil, "which", return_value=None), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError("make ran without tools")), \
+                    self.assertRaisesRegex(RuntimeError, reason):
+                rebuild._build(self.source, Path(folder), _STAGE_COMMIT)
+
+    def test_build_needs_every_result_from_make(self):
+        command = "make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check"
+        target = "cpu-lle-selftest"
+        success = "cpu-lle selftest: OK"
+        guest, program = "cpu_lle_aot_flow_fixture.c", "cpu_lle_selftest.exe"
+        profile = f"{_STAGE_COMMIT}-none"
+
+        def make(argv, *, cwd, env, **kwargs):
+            self.assertEqual(argv, [*command.split(), target])
+            self.assertEqual(cwd, source)
+            self.assertEqual({p.name for p in (work / "tools").iterdir()},
+                             {"make", "gcc", "as", "ld", "uname", "mkdir", "pkg-config", "python"})
+            self.assertEqual(env, {"PATH": str(work / "tools"), "HOME": str(work), "TMPDIR": str(work),
+                                   "SR_SOURCE_COMMIT": _STAGE_COMMIT, "LC_ALL": "C"})
+            python = work / "tools/python"
+            self.assertEqual(python.stat().st_mode & 0o777, 0o700)
+            self.assertIn(' -S -B "$@"', python.read_text(encoding="utf-8"))
+            build = cwd / "build/slt-check"
+            build.mkdir(parents=True)
+            for name in (guest, program):
+                if name != missing:
+                    (build / name).touch()
+            stamp = build / f".flight-identity-{profile}"
+            stamp.write_text(f"# build profile {identity}\n", encoding="ascii")
+            return subprocess.CompletedProcess(argv, status, output + "\n", "")
+
+        for missing, status, output, identity, error in (
+                ("", 0, success, profile, None),
+                ("", 1, success, profile, "REBUILD_FAILED"),
+                ("", 0, success + "?", profile, "REBUILD_FAILED"),
+                (guest, 0, success, profile, "REBUILD_FAILED"),
+                (program, 0, success, profile, "REBUILD_FAILED"),
+                ("", 0, success, "other-none", "REBUILD_IDENTITY")):
+            with self.subTest(missing=missing, status=status, output=output, identity=identity), \
+                    tempfile.TemporaryDirectory() as folder:
+                work = Path(folder)
+                source = work / "source"
+                (source / "docs").mkdir(parents=True)
+                (source / "docs/LINUX_DEVELOPMENT.md").write_text(f"{command} \\\n  {target}\n", encoding="ascii")
+                with mock.patch.object(shutil, "which", return_value=sys.executable), \
+                        mock.patch.object(subprocess, "run", make), contextlib.redirect_stdout(io.StringIO()) as log:
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            rebuild._build(source, work, _STAGE_COMMIT)
+                    else:
+                        rebuild._build(source, work, _STAGE_COMMIT)
+                        self.assertEqual(log.getvalue(), success + "\n")
+
     def test_make_success_without_launch_is_not_a_pass(self):
         self._check(self._stage(), "REBUILD_FAILED")
+
+    def test_offline_filter_is_required_before_verification(self):
+        # Keep even the simulated filter in a child. No socket or real filter is needed.
+        probe = "from test_stage_install import OfflineRebuildTests; OfflineRebuildTests()._check_filter()"
+        result = subprocess.run([sys.executable, "-E", "-S", "-B", "-c", probe], cwd=TOOLS,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _check_filter(self):
+        argv = ["rebuild", "package", "--revision", _STAGE_COMMIT, "--artifact-reference", "pins",
+                "--record", "record", "--source-archive", "sources", "--source-record", "receipt",
+                "--original-bytes", "original"]
+        numbers = {b"socket": 1, b"connect": 2, b"io_uring_setup": 3}
+        for failure in ("platform", "library", "init", "resolve", "rule", "load", None):
+            lib = mock.Mock()
+            lib.seccomp_init.return_value = 0 if failure == "init" else 1
+            lib.seccomp_syscall_resolve_name.side_effect = (lambda name: -1) if failure == "resolve" else numbers.get
+            lib.seccomp_rule_add.return_value = int(failure == "rule")
+            lib.seccomp_load.return_value = int(failure == "load")
+            error = OSError if failure == "library" else None
+            platform = "other" if failure == "platform" else "linux"
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", platform), \
+                    mock.patch.object(rebuild.ctypes, "CDLL", return_value=lib, side_effect=error), \
+                    mock.patch.object(rebuild, "_verify") as verify, contextlib.redirect_stderr(io.StringIO()) as log:
+                lib.attach_mock(verify, "verify")
+                status = rebuild.main()
+                if lib.seccomp_init.called and failure != "init":
+                    lib.seccomp_release.assert_called_once()
+                if failure:
+                    verify.assert_not_called()
+                    self.assertEqual(status, 1, failure)
+                    self.assertIn("REBUILD_OFFLINE_UNAVAILABLE", log.getvalue())
+                else:
+                    self.assertEqual(status, 0, log.getvalue())
+                    verify.assert_called_once()
+                    calls = [call[0] for call in lib.mock_calls]
+                    lib.seccomp_init.assert_called_once_with(0x7FFF0000)  # SCMP_ACT_ALLOW
+                    self.assertLess(calls.index("seccomp_load"), calls.index("verify"))
+                    self.assertCountEqual([call.args[1:] for call in lib.seccomp_rule_add.call_args_list],
+                                          [(0x00050000 | rebuild.errno.EPERM, n, 0) for n in numbers.values()])
 
     def test_network_attempt_in_a_make_child_fails(self):
         recipe = 'cpu-lle-selftest:\n\tpython -c "import socket; socket.create_connection((\'127.0.0.1\', 1))"\n'

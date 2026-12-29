@@ -146,17 +146,52 @@ class GlibcNeededTests(unittest.TestCase):
 
             output = io.StringIO()
             with contextlib.redirect_stdout(output), self.assertRaisesRegex(
-                    linux_portable.PortableError, "GLIBC_2.35"):
+                    linux_portable.PortableError, "GLIBC_2.35") as error:
                 linux_portable.check_bundle(root, run)
+            for need in ("demos/packages/TEST00007/scene needs GLIBC_2.100", "libSDL3.so.0 needs GLIBC_2.38"):
+                self.assertIn(need, str(error.exception))
             for line in ("demos/packages/TEST00007/scene: GLIBC_2.100", "nakagawa_player: GLIBC_2.35",
                          "libSDL3.so.0: GLIBC_2.38"):
                 self.assertIn(line, output.getvalue())
+
+    def test_release_check_requires_an_elf_player_and_libraries(self) -> None:
+        for name, reason in (("nakagawa_player", "PLAYER_NOT_ELF"), ("libbad.so", "LIBRARY_NOT_ELF"),
+                             ("libbad.so.1", "LIBRARY_NOT_ELF"), (".git", "STAGE_INVALID")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "nakagawa_player").write_bytes(_elf())
+                (root / "libgood.so.1").write_bytes(_elf())
+                (root / name).write_bytes(b"text")
+                with self.assertRaisesRegex(linux_portable.PortableError, "LINUX_PORTABLE_" + reason) as error:
+                    linux_portable.check_bundle(root, _objdump("2.35"))
+                self.assertIn(name, str(error.exception))
+
+    def test_check_bin_names_an_unreadable_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(linux_portable.main(["--check-bin", str(Path(folder) / "missing")]), 1)
+            self.assertIn("LINUX_PORTABLE_STAGE_INVALID", error.getvalue())
+
+    def test_check_bin_accepts_the_limits_and_uses_english_objdump_output(self) -> None:
+        # docs/LINUX_DEVELOPMENT.md, Building for glibc 2.35.
+        needs = "2.35 GLIBCXX_3.4.30 CXXABI_1.3.13 GCC_12.0.0"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, LC_ALL="other"), \
+                mock.patch.object(subprocess, "run", return_value=_objdump(needs)([])) as run, \
+                mock.patch.object(linux_portable, "build_portable", side_effect=AssertionError("unexpected build")), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            player = Path(folder) / "nakagawa_player"
+            player.write_bytes(_elf())
+            self.assertEqual(linux_portable.main(["--check-bin", folder]), 0)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["objdump", "-p", str(player)])
+            self.assertEqual(run.call_args.kwargs.get("env", os.environ)["LC_ALL"], "C")
+            self.assertIn("nakagawa_player: GLIBC_" + needs, output.getvalue())
 
     def test_release_check_rejects_new_compiler_libraries_and_unknown_versions(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "nakagawa_player").write_bytes(_elf())
-            for need in ("GLIBCXX_3.4.31", "CXXABI_1.3.14", "GCC_13.0.0", "GLIBC_ABI_DT_RELR", "GLIBC_PRIVATE"):
+            for need in ("GLIBC_2.36", "GLIBCXX_3.4.31", "CXXABI_1.3.14", "GCC_12.0.1", "GCC_13.0.0",
+                         "GLIBC_ABI_DT_RELR", "GLIBC_PRIVATE"):
                 with self.subTest(need=need), self.assertRaisesRegex(linux_portable.PortableError, need):
                     linux_portable.check_bundle(root, _objdump("2.35\n    0x1234 0x00 05 " + need))
 
@@ -248,6 +283,7 @@ class BuildPortableTests(unittest.TestCase):
         with tarfile.open(archive, "r:gz") as tar:
             members = {member.name: member for member in tar.getmembers()}
             launcher = tar.extractfile(f"{root}/nakagawa-recomp").read().decode("utf-8")  # type: ignore[union-attr]
+            readme = tar.extractfile(f"{root}/README.txt").read().decode("utf-8")  # type: ignore[union-attr]
             sums = tar.extractfile(f"{root}/SHA256SUMS.txt").read().decode("utf-8")  # type: ignore[union-attr]
             licence = tar.extractfile(f"{root}/LICENSE").read()  # type: ignore[union-attr]
             hashes = {name.removeprefix(f"{root}/"): hashlib.sha256(tar.extractfile(member).read()).hexdigest()  # type: ignore[union-attr]
@@ -266,8 +302,11 @@ class BuildPortableTests(unittest.TestCase):
         self.assertTrue(all(member.uid == 0 and member.gid == 0 and member.mtime == 1700000000
                             for member in members.values()))
         self.assertEqual(licence, (ROOT / "LICENSE").read_bytes())
+        self.assertEqual(hashes.get("bin/include/SDL3/SDL_version.h"), hashlib.sha256(b"/* fixture */").hexdigest())
         self.assertIn("NK_GLIBC_NEEDED='2.35'", launcher)
         self.assertIn("NK_INTERPRETER='/lib64/ld-linux-x86-64.so.2'", launcher)
+        for tool in ("GCC 4.9 or newer", "GNU Make 4.0 or newer", "CPython 3.14 or 3.15"):
+            self.assertIn(tool, " ".join(readme.split()))
         listed = {name: digest for digest, name in (line.split("  ", 1) for line in sums.splitlines())}
         self.assertEqual(set(listed), set(hashes) - {"SHA256SUMS.txt"})
         self.assertTrue(all(listed[name] == hashes[name] for name in listed))
@@ -279,6 +318,33 @@ class BuildPortableTests(unittest.TestCase):
             return _objdump("2.38" if command[-1].endswith("libSDL3_ttf.so.0") else "2.34")(command)
 
         self.assertEqual(self._build(self.folder / "out", run=run)["glibc_needed"], "2.38")
+
+    def test_headers_must_be_present_and_regular(self) -> None:
+        with mock.patch.dict(os.environ, SDL3_DIR=str(self.folder / "absent")):
+            with self.assertRaisesRegex(linux_portable.PortableError, "LINUX_PORTABLE_HEADERS"):
+                self._build(self.folder / "out")
+        provider = linux_portable.nk_doctor_checks.discover_sdl3_provider()
+        headers = provider.include_dir / "SDL3"
+        with mock.patch.object(linux_portable.nk_doctor_checks, "discover_sdl3_provider", return_value=provider):
+            for name in ("SDL.h", "SDL_vulkan.h"):
+                with self.subTest(name=name):
+                    header = headers / name
+                    header.unlink()
+                    with self.assertRaisesRegex(linux_portable.PortableError, "LINUX_PORTABLE_HEADERS: missing"):
+                        self._build(self.folder / "out")
+                    header.touch()
+            link = headers / "link.h"
+            link.symlink_to(headers / "SDL.h")
+            with self.assertRaisesRegex(linux_portable.PortableError, "expected a regular file.*link.h"):
+                self._build(self.folder / "out")
+            link.unlink()
+            (headers / "folder.h").mkdir()
+            with self.assertRaisesRegex(linux_portable.PortableError, "expected a regular file.*folder.h"):
+                self._build(self.folder / "out")
+            (headers / "folder.h").rmdir()
+            provider.import_lib.unlink()
+            with self.assertRaisesRegex(linux_portable.PortableError, "LINUX_PORTABLE_HEADERS"):
+                self._build(self.folder / "out")
 
     def test_headers_must_match_the_staged_library(self) -> None:
         (self.sdk / "lib" / "libSDL3.so").write_bytes(b"different build")

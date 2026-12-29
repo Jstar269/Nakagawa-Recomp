@@ -2437,21 +2437,31 @@ class WorkFolderTests(unittest.TestCase):
         self.assertEqual(self.notes(data), [])
 
     def test_linux_package_refuses_old_tools_before_codegen(self) -> None:
-        # The compiler and Make floors in docs/SETUP.md, with Ubuntu 22.04 as the control.
+        # docs/SETUP.md. Reaching the cache lookup means both tools passed preflight.
+        reached_cache = title_codegen_plan.PackageRouteError("CACHE_PROBE", "reached cache")
         manifest = ROOT / "assets" / "titles" / "synthetic.json"
         elf = self.root / "game.elf"
         elf.write_bytes(b"fixture")
-        for make, gcc, need in (("3.82", "11.2.0", "GNU Make 4.0"), ("4.3", "4.8.5", "GCC 4.9")):
-            with mock.patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+        for linux, target, make, gcc, need in (
+                (True, "host", "3.82", "11.2.0", "GNU Make 4.0"),
+                (True, "host", "4.3", "4.8.5", "GCC 4.9"),
+                (True, "host", "3.99", "4.9.0", "GNU Make 4.0"),
+                (True, "host", "4.0", "4.9.0", None),
+                (False, "host", "3.82", "4.8.5", None),
+                (True, "android", "3.82", "4.8.5", None)):
+            with self.subTest(linux=linux, target=target, make=make, gcc=gcc), mock.patch.dict(os.environ, CC="gcc"), \
+                    mock.patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
+                    mock.patch.object(package_cache, "android_sdl3_library_sha256", return_value="a" * 64), \
                     mock.patch.object(title_codegen_plan, "_make_input_images", return_value=([], {}, [], [])), \
                     mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"), \
                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       side_effect=[("make", f"GNU Make {make}"), ("gcc", f"gcc (GNU) {gcc}")]), \
-                    mock.patch.object(title_codegen_plan, "_cache_key_for_build", side_effect=AssertionError), \
-                    self.assertRaisesRegex(title_codegen_plan.PackageRouteError, need):
-                title_codegen_plan.build_package(
-                    title_manifest.load_manifest(manifest), manifest_path=manifest, game_elf=elf,
-                    output_dir=self.root / "package", game_name="synthetic")
+                    mock.patch.object(title_codegen_plan, "_cache_key_for_build", side_effect=reached_cache):
+                with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, need or "reached cache") as error:
+                    title_codegen_plan.build_package(
+                        title_manifest.load_manifest(manifest), manifest_path=manifest, game_elf=elf,
+                        output_dir=self.root / "package", game_name="synthetic", target=target)
+                self.assertEqual(error.exception.code, "PACKAGE_TOOLCHAIN_MISSING" if need else "CACHE_PROBE")
 
     def test_the_linux_library_check_gets_a_build_folder_make_can_read(self) -> None:
         import nk_doctor_checks

@@ -1058,6 +1058,25 @@ class EnvironmentContractTests(unittest.TestCase):
                 self.assertIn(named, failures[0].summary + " " + (failures[0].detail or ""))
                 self.assertTrue(failures[0].remediation)
 
+    def test_linux_build_tool_limits(self) -> None:
+        # docs/SETUP.md. Check the tools on PATH independently of the Python running Doctor.
+        versions = {"gcc": (0, "gcc (GNU) 4.9.0"), "make": (0, "GNU Make 4.0"), "python": (0, "Python 3.14.0")}
+        report = self.linux_build_report(self.LINUX_TOOLS, versions)
+        passed = {item.code for item in report.results if item.status == "PASS"}
+        self.assertLessEqual({"TOOL_GCC", "TOOL_MAKE", "TOOL_PYTHON"}, passed)
+        self.assertIsNone(_CHECKS_MODULE.linux_tool_version_gap("TOOL_GCC", "clang version 3.8.0"))
+        for tool, banner in (("gcc", "gcc (GNU) 4.8.5"), ("make", "GNU Make 3.82"), ("make", "GNU Make 3.99"),
+                             ("python", "Python 3.13.9"), ("python", "Python 3.16.0"),
+                             ("gcc", "x86_64-linux-gnu-gcc-4.8 (GNU) 4.8.5"), ("gcc", "cc 4.8.5")):
+            with self.subTest(banner=banner):
+                report = self.linux_build_report(self.LINUX_TOOLS, {**versions, tool: (0, banner)})
+                item = next(item for item in report.results if item.code == "TOOL_" + tool.upper())
+                self.assertEqual(item.status, "FAIL", item)
+                if tool != "python":
+                    summary = item.summary
+                    self.assertIn("GNU Make 4.0" if tool == "make" else "GCC 4.9", summary)
+                    self.assertIn(".".join(banner.split()[-1].split(".")[:2]), summary)
+
     def test_linux_distribution_tools(self) -> None:
         # Ubuntu 22.04 and Debian 12 amd64 package versions. See docs/SETUP.md.
         for gcc, python in (("11.2.0", "3.10.4"), ("12.2.0", "3.11.2")):
