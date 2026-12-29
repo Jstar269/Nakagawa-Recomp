@@ -3020,7 +3020,8 @@ class CalledPointerArrays(unittest.TestCase):
     def translate(self, elf, analysis=codegen.analyze):
         """({address of each function a build of this executable writes a body for}, its log)."""
         with tempfile.TemporaryDirectory(prefix="called_arrays_") as folder:
-            image, out = Path(folder) / "main.elf", Path(folder) / "out" / "g_recomp.c"
+            image = Path(folder) / "main.elf"
+            out = Path(folder) / "out" / "g_recomp.c"
             image.write_bytes(elf.data)
             out.parent.mkdir()
             stderr = io.StringIO()
