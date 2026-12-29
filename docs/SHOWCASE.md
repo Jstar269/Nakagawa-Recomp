@@ -10,10 +10,9 @@ them.
 Each demo's source lives in `tests/fixtures/showcase/<demo>/`; the shared PSPDEV makefile and the host-side ISO and art
 builder live in `tests/fixtures/showcase/`. The builder writes its working files under `build/showcase/` (each demo's
 `ICON0.PNG`, PSPDEV PRX ELF, build stage, smoke logs and PNG screenshots) and the finished, copyable set under
-`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`, `font/` with the one
-set of fonts both demos use, `THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/`. When the player's own
-`font/`, beside `demos/`, has the same files, as in the Windows release, the launcher uses those and `demos/` has
-none. Running `showcase-smoke` also writes `frame_v*.ppm` captures inside `build/demos/packages/<DISC_ID>/`.
+`build/demos/`: `images/<DISC_ID>.iso`, trimmed native packages under `packages/<DISC_ID>/`,
+`THIRD_PARTY_NOTICES/PSPSDK-LICENSE.txt` and `data/<title_id>/` (running `showcase-smoke` also writes `frame_v*.ppm`
+captures inside `build/demos/packages/<DISC_ID>/`).
 No binary icon or game image is committed. Each icon is a 144×80 PNG drawn the same way every time from a small pixel
 pattern in the source, using only the Python standard library.
 
