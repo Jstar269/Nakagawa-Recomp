@@ -1940,6 +1940,8 @@ static bool find_installed_apk(const char *name, void *context) {
     char expected[sizeof(search->name)];
     NkSemver parsed;
     const size_t length = strlen(name);
+    const char *suffix = strrchr(name, '.');
+    const size_t apk_length = suffix && strcmp(suffix, ".part") == 0 ? (size_t)(suffix - name) : length;
     /* What the version "0" leaves of the name are the asset name's two ends: the version is what
        stands between them. */
     if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, "0", expected, sizeof(expected))) {
@@ -1947,14 +1949,15 @@ static bool find_installed_apk(const char *name, void *context) {
     }
     const size_t before = strcspn(expected, "0");
     const size_t ends = strlen(expected) - 1u;
-    if (length <= ends || length - ends >= sizeof(version) || length >= sizeof(search->name)) {
+    if (apk_length <= ends || apk_length - ends >= sizeof(version) || length >= sizeof(search->name)) {
         return true;
     }
-    memcpy(version, name + before, length - ends);
-    version[length - ends] = '\0';
-    if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, version, expected,
-                              sizeof(expected)) ||
-        strcmp(name, expected) != 0 || !nk_semver_parse(version, &parsed) ||
+    memcpy(version, name + before, apk_length - ends);
+    version[apk_length - ends] = '\0';
+    /* The release reader strips the tag's leading v before naming the asset. */
+    if (version[0] == 'v' || !nk_semver_parse(version, &parsed) ||
+        !nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, version, expected, sizeof(expected)) ||
+        strlen(expected) != apk_length || memcmp(name, expected, apk_length) != 0 ||
         nk_semver_compare(&parsed, &search->running) > 0) {
         return true;
     }

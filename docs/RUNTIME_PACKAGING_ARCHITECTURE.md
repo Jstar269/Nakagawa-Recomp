@@ -789,9 +789,15 @@ that still runs holds open, and never through a link.
 Android has no relay: its game writes the run log itself, and gives the blocks
 between the first 1 MiB and the last 16 MiB back to the file system while it
 runs. Those parts read as zeros and the file's length and offsets stay as they
-were. Blocks with a `BOOT_EVENT`, `SEMANTIC_BOUNDARY` or `SR_MARK` line stay
-too, up to 4 MiB of them, so the file takes about 21 MiB at most. The kept log
-is the last 16 MiB, as before. Where the file system refuses, the file ends with an
+were. Up to 1,024 blocks with `BOOT_EVENT` or `SEMANTIC_BOUNDARY` lines stay.
+With 4 KiB blocks that is 1 + 16 + 4 = 21 MiB. With 16 KiB blocks it is
+1 + 16 + 16 = 33 MiB. Both figures are approximate since trimming runs in
+64 KiB steps. Blocks with problem marks do not count against the event limit.
+A mark starts with `SR_MARK:` and a space and fits in 160 bytes with its newline.
+The first 256 marks in the middle can add up to two blocks each, including
+the preceding newline, or another 2 or 8 MiB respectively. This bounds even
+a game that prints marks. The launcher saves the last 16 MiB and up to 64
+earlier marks. Where the file system refuses, the file ends with an
 `OUTPUT_STOPPED` line and the rest is only in the system log
 ([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 

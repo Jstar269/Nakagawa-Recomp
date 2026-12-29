@@ -176,8 +176,9 @@ already are.
   APK for another **Install**. A file that changed since it was checked, or isn't this app, is refused; a changed one
   is deleted, and the page offers **Download** again.
   Android 11 closes an app that gets this permission, so the card says what to do then. Android ends the whole app to
-  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs. The
-  new version removes the APK it was installed from when it starts.
+  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs.
+  At startup the app removes complete and partial APK downloads for its own version and older ones. Newer files stay.
+  Downloading the same update again starts from the beginning and overwrites its partial file.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
   without both can check for updates but cannot download or install them. Both keys are in the tree since v0.1.0.

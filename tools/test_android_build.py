@@ -1328,6 +1328,15 @@ int main(int argc, char **argv) {
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    def test_android_start_picture_before_recovery(self):
+        source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        main = source[source.index("int main(int argc, char *argv[])"):]
+        early = main[:main.index("player_run_init(&run)")]
+        self.assertIn("player_ui_nk_host() == NK_HOST_ANDROID", early)
+        draw = early.index("player_render_active_ui(")
+        self.assertIn("run.app.nickname_prompt_held = true", early[:draw])
+        self.assertIn("opening->start = opening->loading = true", early[:draw])
+
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
     # manager, the text input shows the system keyboard, and window
@@ -2142,8 +2151,15 @@ class AndroidAppContractTests(unittest.TestCase):
         "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             text = manifest.read_text(encoding="utf-8")
-            # No activity, in any source set, brings a theme of its own back.
-            self.assertNotRegex(text, r'<activity[^>]*android:theme=', f"{manifest} themes an activity")
+            # Only the launcher has a window background. Its theme must keep the same parent.
+            for activity in re.findall(r'<activity[^>]*android:theme=[^>]*>', text):
+                self.assertIn('android:name=".LauncherActivity"', activity)
+                self.assertIn('android:theme="@style/LauncherStart"', activity)
+        res = ANDROID / "app/src/main/res"
+        style = ET.parse(res / "values/styles.xml").find("style[@name='LauncherStart']")
+        assert style is not None
+        self.assertEqual(style.get("parent"), "@android:style/Theme.DeviceDefault.NoActionBar")
+        self.assertEqual(style.findtext("item[@name='android:windowBackground']"), "@drawable/launcher_start")
         text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         application = re.search(r"<application\b([^>]*)>", text, re.S)
         self.assertIsNotNone(application)
@@ -2466,11 +2482,12 @@ int nk_android_open_disc(const char *key, const char *uri, int64_t size) {
         code += r"""
 int main(int argc, char **argv) {
     source = argv[1];
-    char path[256];
+    char path[256], name[256];
     failure = -1;
-    assert(!player_host_disc_document("content://test/id", path, sizeof(path)));
+    assert(!player_host_disc_document("content://test/id", path, sizeof(path), name, sizeof(name)));
     failure = 0;
-    assert(player_host_disc_document("content://test/id", path, sizeof(path)));
+    assert(player_host_disc_document("content://test/id", path, sizeof(path), name, sizeof(name)));
+    assert(!strcmp(name, "Disc.ISO"));
     assert(nk_disc_document(path) && !strstr(path, "content:"));
     assert(!nk_fopen_utf8(path, "wb"));
     setenv("PSP_ISO", path, 1);
@@ -7482,6 +7499,10 @@ int main(int argc, char **argv) {
     if (!g_refuse && !gives_blocks_back()) return 77;
     const long lines = atol(argv[2]), every = atol(argv[3]);
     if (!nk_platform_host_startup("nakagawa-title")) return 2;
+    if (!lines) {
+        char line[1024];
+        while (fgets(line, sizeof(line), stdin)) fputs(line, stdout);
+    }
     for (long i = 0; i < lines; ++i) {
         if (i % every == 0) printf("BOOT_EVENT phase=probe n=%ld\n", i);
         else if (i % every == every / 2) printf("[hle] %0600d SEMANTIC_BOUNDARY: n=%ld\n", 0, i);
@@ -7530,14 +7551,14 @@ class AndroidRunLogBoundTests(unittest.TestCase):
                         str(core / "nk_shared_helpers.c"), "-Wl,--gc-sections", "-pthread", "-ldl", "-lm",
                         "-o", str(cls.probe)], check=True, timeout=300)
 
-    def _run(self, *arguments: int) -> tuple[bytes, int, str]:
+    def _run(self, *arguments: int, stream: bytes = b"") -> tuple[bytes, int, str]:
         """The run log's bytes, what it takes on the disk, and the system log's warnings."""
         with tempfile.TemporaryDirectory(prefix="nk-run-log-", dir=self.probe.parent) as folder:
             log, system = Path(folder) / "player-boot-1-1.events", Path(folder) / "system.log"
             environment = {**os.environ, "NK_ANDROID_LOG_FILE": str(log), "NK_ANDROID_APP_DIR": folder,
                            "PROBE_SYSTEM_LOG": str(system)}
             ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
-                                 capture_output=True, timeout=120)
+                                 input=stream, capture_output=True, timeout=120)
             if ran.returncode == 77:
                 self.skipTest("this file system gives no blocks back")
             self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -7590,6 +7611,29 @@ class AndroidRunLogBoundTests(unittest.TestCase):
         self.assertEqual(len(data), len(self._whole(1000000, 20)))
         self.assertLess(on_disk, 23 << 20)
         self.assertEqual(said.count("NK_RUN_LOG_EVENTS_DROPPED"), 1)
+
+    def test_marks_have_their_own_limit_after_an_event_flood(self) -> None:
+        # #6197: launch_run_log_read_marks takes whole lines of at most 160 bytes.
+        def block(text: bytes = b".\n") -> bytes:
+            return text.ljust(511, b".") + b"\n" + (b"." * 511 + b"\n") * 7
+
+        mixed = block(b".\nBOOT_EVENT mixed\nSR_MARK: first\n")
+        event = block(b".\nBOOT_EVENT ordinary\n")
+        # Split even the prefix at a 64 KiB trim step. Both blocks must stay.
+        split = block()[:-5] + b"\nSR_M" + block(b"ARK: across\n")
+        fake = block(b"prefix SR_MARK: inside\nSR_MARK: " + b"x" * 151 + b"\n")
+        mark = block(b".\nSR_MARK: late\n")
+        stream = (block() * 256 + mixed + event * 1038 + split + fake +
+                  mark * 255 + block() * (17 * 256))
+        data, on_disk, said = self._run(0, 0, 1, stream=stream)
+        taken = self._taken(data)
+        self.assertIn(b"SR_MARK: across", taken)
+        self.assertEqual(taken.count(b"BOOT_EVENT ordinary"), 1024)
+        self.assertIn(b"SR_MARK: first", taken)
+        self.assertNotIn(b"prefix SR_MARK: inside", data)
+        self.assertEqual(taken.count(b"SR_MARK: late"), 254)
+        self.assertEqual(said.count("NK_RUN_LOG_MARKS_DROPPED"), 1)
+        self.assertLess(on_disk, 23 << 20)
 
     def test_a_file_system_that_refuses_stops_the_file(self) -> None:
         data, _, said = self._run(1, 1000000, 4001)
@@ -8414,13 +8458,14 @@ class AndroidTitleLibraryTests(unittest.TestCase):
     def test_the_variable_list_is_the_launchers(self) -> None:
         """TitleLibrary's list is every name the launch code puts in a title's environment, and
         nothing more, so a variable the launcher adds reaches the title and one it drops is no
-        longer taken. The names that record a session (#4969) are the exception: the launcher offers
-        that on a PC only, and SR_RECORD names a file the runtime writes over, so they are refused."""
+        longer taken. The names that record a session (#4969) and Learn from play's list (#4008) are
+        the exception: the launcher offers both on a PC only, and SR_RECORD and SR_MISS_SEEDS name a
+        file the runtime writes over, so they are refused."""
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         sent = set(re.findall(r'"([A-Z][A-Z0-9_]*)=', launch))
         self.assertIn("SR_MEMSTICK", sent)   # the pattern still reads the launch code
         recording = {"SR_RECORD", "SR_RECORD_PLAYED", "SR_DETERMINISTIC_CLOCK",
-                     "SR_REPLAY_CHECKPOINT_EVERY"}
+                     "SR_REPLAY_CHECKPOINT_EVERY", "SR_MISS_SEEDS"}
         self.assertLessEqual(recording, sent)
         self.assertEqual(set(self._probe("--launch-variables")), sent - recording)
         refused = [f"{name}=1" for name in sorted(recording)]
@@ -9556,6 +9601,8 @@ static bool posix_child_priority(const NkProcessHandle *process, NkProcessPriori
     (void)process; (void)out; abort();
 }
 static void launch_stick_give_back(NkLaunchSession *session) { (void)session; }
+/* Learn from play (#4008) is on a PC only. */
+static bool launch_publish_run(const char *part) { (void)part; abort(); }
 static void android_stick_withdraw(unsigned launch) { (void)launch; }
 static void pause_ms(long ms) {
     struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
@@ -11169,6 +11216,7 @@ public class PermissionAskProbe extends Base {
     static final int ASK_LOCAL_NETWORK = 0x5104;
     static final String ASKED = "permissions-asked";
     static PermissionAskProbe sCurrent;
+    void finishSplash() {}
 // FIELDS
 // METHODS
     static void check(boolean ok, String what) {
@@ -11815,6 +11863,54 @@ class AndroidPermissionTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(passed, result.stdout)
+
+    def test_start_cover(self) -> None:
+        """#6185: the Android exit callback may arrive on either side of the first frame."""
+        launcher = self._java("LauncherActivity.java")
+        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text()
+        self.assertRegex(manifest, r'<activity\s+android:name="\.LauncherActivity"[^>]*android:theme="@style/LauncherStart"')
+        self.assertIn("getSplashScreen().setOnExitAnimationListener", launcher)
+        self.assertIn("Build.VERSION.SDK_INT >= 31", launcher)
+        self.assertIn("mBrokenLibraries || unpackFailure != null || install != null", launcher)
+        for signature in ("private void ask(String permission)", "protected void messageboxCreateAndShow(",
+                          "private void firstPicture()", "protected void onDestroy()"):
+            self.assertIn("finishSplash()", _java_method(launcher, signature))
+        main = (ROOT / "src/player/main.c").read_text()
+        self.assertIn('player_ui_nk_presented_count(next_ui) == 1', main)
+        for stage in ("nativeMainStarted", "windowCreated", "firstPicture", "libraryLoaded"):
+            self.assertIn(f'player_host_startup("{stage}")', main)
+            self.assertIn(f"void {stage}()", launcher)
+        cover = _java_method(launcher, "private static final class StartCover")
+        log = _java_method(launcher, "private void logStart()")
+        self._run_probe("StartProbe", "public class StartProbe {\n" + cover + log + """
+    static class Process { static long getStartElapsedRealtime() { return 100; } }
+    static class NakagawaHost { static String TAG = "test"; }
+    static class Log { static void i(String tag, String msg) { output += msg; } }
+    static String output = "";
+    long mJavaReady = 110, mNativeMain = 120, mWindow = 150, mPicture = 160, mLibrary;
+    static int removed;
+    public static void main(String[] args) {
+        StartProbe probe = new StartProbe();
+        probe.logStart();
+        if (!output.isEmpty()) throw new AssertionError();
+        probe.mLibrary = 180;
+        probe.logStart();
+        if (!output.equals("ANDROID_START_MS process=0 java_ready=10 native_main=20 window=50"
+                + " first_picture=60 library_loaded=80")) throw new AssertionError(output);
+        for (boolean late : new boolean[]{false, true}) {
+            removed = 0;
+            StartCover cover = new StartCover();
+            if (late) cover.finish();
+            cover.hold(() -> removed++);
+            if (removed != (late ? 1 : 0)) throw new AssertionError();
+            cover.finish();
+            cover.finish();
+            if (removed != 1) throw new AssertionError();
+        }
+        System.out.println("OK");
+    }
+}
+""", "OK")
 
     def test_a_question_closed_without_an_answer_comes_back(self) -> None:
         """#5903: the launcher's own ask and onRequestPermissionsResult, run against stand-ins for
