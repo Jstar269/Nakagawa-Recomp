@@ -2090,20 +2090,38 @@ NkZipStatus nk_zip_reader_digest(NkZipReader *reader, uint8_t out[32], NkZipErro
     return zip_ok(err);
 }
 
-/* One listed name and its kind, for nk_zip_write_paths' check that a chosen path is an ordinary
-   entry of its folder: a link or another entry the listing leaves out is never archived. */
+/* The listing of the folder that held the last chosen path. The chosen paths of one folder follow
+   each other, and listing it once for each took seconds with thousands of files in it. It belongs to
+   one walk: the second look after writing lists every folder again. A listing has no link, junction
+   or cloud file kept off this computer in it, so a chosen path that is one fails the archive like one
+   inside a folder, and it has each name's own spelling and kind. */
 typedef struct {
-    const char *name;
-    bool found;
-    bool is_dir;
-} ZipPathLookup;
+    char folder[NK_ZIP_MAX_NAME_BYTES + 4096];
+    ZipListing list;          /* in zip_listed_compare's order */
+    size_t skipped;           /* entries the listing left out */
+    bool held;
+} ZipParent;
 
-static bool zip_path_lookup(const char *name, bool is_dir, void *ctx) {
-    ZipPathLookup *lookup = (ZipPathLookup *)ctx;
-    if (strcmp(name, lookup->name) != 0) return true;
-    lookup->found = true;
-    lookup->is_dir = is_dir;
-    return false;
+static void zip_parent_drop(ZipParent *parent) {
+    zip_listing_free(&parent->list);
+    memset(&parent->list, 0, sizeof(parent->list));
+    parent->held = false;
+}
+
+/* `folder` as the listing in `parent`: the one held when it is of that very folder. */
+static NkZipStatus zip_parent_list(ZipParent *parent, const char *folder, const char *name,
+                                   NkZipError *err) {
+    if (parent->held && strcmp(parent->folder, folder) == 0) return NK_ZIP_OK;
+    zip_parent_drop(parent);
+    if (!zip_list_folder(folder, zip_list_add, &parent->list, &parent->skipped)) {
+        return zip_fail(err, NK_ZIP_ERR_IO, name, strlen(name));
+    }
+    if (parent->list.failed) return zip_fail(err, NK_ZIP_ERR_NO_MEMORY, name, strlen(name));
+    nk_zip_sort(parent->list.items, parent->list.count, sizeof(parent->list.items[0]),
+                zip_listed_compare);
+    snprintf(parent->folder, sizeof(parent->folder), "%s", folder);
+    parent->held = true;
+    return NK_ZIP_OK;
 }
 
 /* The folder entries above `name` ("PSP/", "PSP/SAVEDATA/"), each once per archive. */
@@ -2131,8 +2149,9 @@ static NkZipStatus zip_visit_parents(const char *name, ZipListing *added, ZipTre
 
 /* One chosen path of `folder` and, for a folder, everything in it, in the order the archive
    holds them: what nk_zip_write_paths writes and nk_zip_paths_digest hashes. */
-static NkZipStatus zip_visit_one_path(const char *folder, const char *name, ZipListing *added,
-                                      ZipTreeEntryFn entry, void *ctx, NkZipError *err) {
+static NkZipStatus zip_visit_one_path(const char *folder, const char *name, ZipParent *held,
+                                      ZipListing *added, ZipTreeEntryFn entry, void *ctx,
+                                      NkZipError *err) {
     char host[NK_ZIP_MAX_NAME_BYTES + 4096];
     char sep = nk_platform_path_separator();
     bool is_folder = false;
@@ -2151,26 +2170,28 @@ static NkZipStatus zip_visit_one_path(const char *folder, const char *name, ZipL
             ++depth;
         }
     }
-    /* The entry itself, as its folder lists it: a link, a junction or a cloud file kept off this
-       computer is left out by the listing, and so fails the archive like one inside a folder. */
+    /* The entry itself, as its folder lists it. */
     {
         char parent[NK_ZIP_MAX_NAME_BYTES + 4096];
         const char *leaf = strrchr(name, '/');
         size_t parent_length = (size_t)n - length + (leaf ? (size_t)(leaf - name) : 0u);
-        size_t skipped = 0u;
-        ZipPathLookup lookup = {leaf ? leaf + 1 : name, false, false};
         memcpy(parent, host, parent_length);
         parent[parent_length > 0u && !leaf ? parent_length - 1u : parent_length] = '\0';
-        if (!zip_list_folder(parent, zip_path_lookup, &lookup, &skipped)) {
-            return zip_fail(err, NK_ZIP_ERR_IO, name, length);
-        }
-        if (!lookup.found) {
-            return zip_fail(err, skipped > 0u ? NK_ZIP_ERR_LEFT_OUT : NK_ZIP_ERR_ARGUMENT, name,
-                            length);
+        status = zip_parent_list(held, parent, name, err);
+        if (status != NK_ZIP_OK) return status;
+        const ZipListed key = {(char *)(leaf ? leaf + 1 : name), false};
+        const ZipListed *listed =
+            held->list.count == 0u
+                ? NULL
+                : (const ZipListed *)bsearch(&key, held->list.items, held->list.count,
+                                             sizeof(held->list.items[0]), zip_listed_compare);
+        if (!listed) {
+            return zip_fail(err, held->skipped > 0u ? NK_ZIP_ERR_LEFT_OUT : NK_ZIP_ERR_ARGUMENT,
+                            name, length);
         }
         status = zip_visit_parents(name, added, entry, ctx, err);
         if (status != NK_ZIP_OK) return status;
-        if (!lookup.is_dir) return entry(ctx, name, host, false, err);
+        if (!listed->folder) return entry(ctx, name, host, false, err);
     }
     status = entry(ctx, name, host, true, err);
     if (status != NK_ZIP_OK) return status;
@@ -2180,11 +2201,14 @@ static NkZipStatus zip_visit_one_path(const char *folder, const char *name, ZipL
 static NkZipStatus zip_visit_paths(const char *folder, const char *const *paths, size_t count,
                                    ZipTreeEntryFn entry, void *ctx, NkZipError *err) {
     ZipListing added;
+    ZipParent parent;
     NkZipStatus status = NK_ZIP_OK;
     memset(&added, 0, sizeof(added));
+    memset(&parent, 0, sizeof(parent));
     for (size_t i = 0; i < count && status == NK_ZIP_OK; ++i) {
-        status = zip_visit_one_path(folder, paths[i], &added, entry, ctx, err);
+        status = zip_visit_one_path(folder, paths[i], &parent, &added, entry, ctx, err);
     }
+    zip_parent_drop(&parent);
     zip_listing_free(&added);
     return status;
 }
