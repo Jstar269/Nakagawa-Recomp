@@ -4797,7 +4797,7 @@ class PendingBinaryTests(_LocalHookFixture):
                 (self.repo / path).write_bytes(raw)
 
         def git(*args: str) -> str:
-            return run_git(args, cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+            return str(run_git(args, cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip())
 
         def refused(reason: str, *extra: str) -> None:
             code, codes = self._audit_index(*extra)

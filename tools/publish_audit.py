@@ -3101,7 +3101,7 @@ def admission_base_commit(ref: str, repo_root: Path) -> str:
     """The local hooks' admission base. Raise if it cannot be read."""
     from policy_sync import admission_base  # noqa: PLC0415
 
-    base = admission_base(repo_root, ref, env=isolated_git_env(root=repo_root))
+    base: str | None = admission_base(repo_root, ref, env=isolated_git_env(root=repo_root))
     if base is None:
         raise RuntimeError(f"cannot read the admission base for {ref!r}")
     return base
@@ -5250,8 +5250,8 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         trusted_waiver_base=trusted_waiver_base,
         ledger_accepted=ledger_accepted,
     )
-    for note in ledger_accepted:
-        print(f"{note.code}: {note.path}: {note.detail}", file=sys.stderr)
+    for finding in ledger_accepted:
+        print(f"{finding.code}: {finding.path}: {finding.detail}", file=sys.stderr)
     pending: list[Finding] = []
     if args.admission_pending_base is not None:
         from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)

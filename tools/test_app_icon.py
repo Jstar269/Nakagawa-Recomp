@@ -429,7 +429,7 @@ int main(void) {
             clean = {key: value for key, value in os.environ.items() if not key.startswith(("SR_", "TEST_"))}
             # Without the flag the program takes over whether this process asked Windows for no boxes.
             return subprocess.run([program], env={**clean, **variables}, capture_output=True, text=True,
-                                  timeout=60, creationflags=subprocess.CREATE_DEFAULT_ERROR_MODE)
+                                  timeout=60, creationflags=getattr(subprocess, "CREATE_DEFAULT_ERROR_MODE", 0))
 
     def test_each_function_reaches_its_own_name(self) -> None:
         for name in ("game.exe", "player.exe"):
