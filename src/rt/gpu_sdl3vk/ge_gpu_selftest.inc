@@ -2402,7 +2402,16 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
  * PSP-GE-FAMILY-003 (docs/HARDWARE_ORACLE.md) supplies the 1x sprite rule.
  * Above 1x these are tests of the host rasteriser's top-left rule. */
 enum { SEAM_WALL_3D, SEAM_WALL, SEAM_FAN, SEAM_GRID, SEAM_GRID_3, SEAM_GRID_45,
-       SEAM_GRID_3D, SEAM_RING, SEAM_RECT, SEAM_PAIR, SEAM_THIN, SEAM_COUNT };
+       SEAM_GRID_3D, SEAM_RING, SEAM_RING_LOW, SEAM_RING_HIGH, SEAM_RECT, SEAM_PAIR, SEAM_THIN, SEAM_COUNT };
+
+/* The rings' sprite: its corners, and where its pixels start and end above 1x. All four sides of the first
+ * have a gap. The low corner of the second and the high corner of the third lie inside a pixel that the
+ * sprite owns: it overlaps the triangles there, and the gaps on the other two sides close all the same. */
+static const struct {
+    float lo, hi, from, to;
+} k_seam_rings[] = {
+    { 16.625f, 24.5f, 16.625f, 24.5f }, { 16.4375f, 24.4375f, 16, 24.4375f }, { 16.625f, 24.5625f, 16.625f, 25 },
+};
 
 static GeVtx seam_vertex(float x, float y, float rw) {
     return (GeVtx){ .x = x, .y = y, .rw = rw, .r = 1, .a = 255 };
@@ -2460,9 +2469,10 @@ static int seam_mesh(int shape, GeVtx *rim, int *n) {
 }
 
 static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
-    GeVtx s[4] = { seam_vertex(16.625f, 16.625f, 1), seam_vertex(24.5f, 16.625f, 1),
-                   seam_vertex(24.5f, 24.5f, 1), seam_vertex(16.625f, 24.5f, 1) };
-    if (shape != SEAM_RING) {
+    const int ring = shape <= SEAM_RING_HIGH;
+    const float lo = k_seam_rings[ring ? shape - SEAM_RING : 0].lo, hi = k_seam_rings[ring ? shape - SEAM_RING : 0].hi;
+    GeVtx s[4] = { seam_vertex(lo, lo, 1), seam_vertex(hi, lo, 1), seam_vertex(hi, hi, 1), seam_vertex(lo, hi, 1) };
+    if (!ring) {
         s[0].x = s[3].x = 17;
         s[0].y = s[1].y = 17; s[2].y = s[3].y = 24;
     }
@@ -2472,7 +2482,7 @@ static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
     a.g = b.g = 1;
     if (!order && !hook_sprite(&a, &b, 0)) return 0;
     *n = 4;
-    if (shape != SEAM_RING) {
+    if (!ring) {
         rim[0] = s[0]; rim[1] = seam_vertex(32, a.y, 1);
         rim[2] = seam_vertex(32, b.y, 1); rim[3] = s[3];
         /* A second sprite owns pixel 24 (#5937), even with a strip from
@@ -2485,21 +2495,23 @@ static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
         }
         if (shape >= SEAM_PAIR && !order && !hook_sprite(&right, &rim[2], 0)) return 0;
     } else {
-        /* Tile the ring. The four sides meet along diagonals at the corners. */
+        /* Tile the ring. The four sides meet along diagonals at the corners.
+         * Order 2 draws two sides, the sprite, then the other two. */
         rim[0] = seam_vertex(8, 8, 1); rim[1] = seam_vertex(32, 8, 1);
         rim[2] = seam_vertex(32, 32, 1); rim[3] = seam_vertex(8, 32, 1);
         for (int i = 0; i < 4; i++) {
             const int j = (i + 1) % 4;
+            if (order == 2 && i == 2 && !hook_sprite(&a, &b, 0)) return 0;
             if (!hook_tri(&s[i], &s[j], &rim[i], 0) || !hook_tri(&rim[i], &s[j], &rim[j], 0)) return 0;
         }
     }
-    return !order || hook_sprite(&b, &a, 0);
+    return order != 1 || hook_sprite(&b, &a, 0);
 }
 
 static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, int order, float scale) {
     static const char *const names[SEAM_COUNT] = {
         "wall-projected", "wall-through", "fan", "grid-0", "grid-3", "grid-45", "grid-projected",
-        "sprite-triangle", "sprite-rect", "sprite-pair", "sprite-thin"
+        "sprite-triangle", "sprite-low", "sprite-high", "sprite-rect", "sprite-pair", "sprite-thin"
     };
     coherence_reset_targets();
     memset(SR_HOST(base), 0, bytes);
@@ -2525,12 +2537,17 @@ static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, i
         !coherence_read_device(s_cur->img, VK_IMAGE_ASPECT_COLOR_BIT, &s_cur->layout,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev)) return 0;
     int bad = 0, holes = 0, overlaps = 0;
+    const int ring = shape >= SEAM_RING && shape <= SEAM_RING_HIGH ? shape - SEAM_RING : -1;
     for (int y = 0; y < 64 * scale; y++) for (int x = 0; x < 64 * scale; x++) {
         const double px = (x + 0.5) / scale, py = (y + 0.5) / scale;
-        const int sprite = shape == SEAM_RING ? px >= 16.625 && px < 24.5 && py >= 16.625 && py < 24.5
-                         : shape >= SEAM_RECT && px >= 17 && px < (shape >= SEAM_PAIR ? 24 : 24.5) &&
-                           py >= 17 && py < 24;
-        const int hit = seam_inside(rim, n, x + 0.5, y + 0.5);
+        int sprite = shape >= SEAM_RECT && px >= 17 && px < (shape >= SEAM_PAIR ? 24 : 24.5) && py >= 17 && py < 24;
+        int hit = seam_inside(rim, n, x + 0.5, y + 0.5);
+        if (ring >= 0) {
+            const float lo = k_seam_rings[ring].lo, hi = k_seam_rings[ring].hi;
+            const float from = k_seam_rings[ring].from, to = k_seam_rings[ring].to;
+            sprite = px >= from && px < to && py >= from && py < to;
+            hit += sprite && (px < lo || px >= hi || py < lo || py >= hi);
+        }
         const uint32_t got = dev[(size_t)y * SCL_W + x];
         holes += hit && !(got & 255u);
         overlaps += (got & 255u) > 1u;
@@ -2547,7 +2564,7 @@ static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, i
  * Across the middle of each sprite, count 1.5 texels per pixel, even after a join.
  * PSP-GE-FAMILY-003 gives the 1x coverage. The joins above 1x are host behaviour. */
 static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
-    enum { FLUSH, GAP, OTHER, CULL, SWAP, TURN, DOWN, SIDE, BEFORE, CULL_QUAD };
+    enum { FLUSH, GAP, AGAIN, OTHER, CULL, SWAP, TURN, DOWN, SIDE, BEFORE, CULL_QUAD };
     static const struct {
         const char *name;
         int kind;
@@ -2556,6 +2573,7 @@ static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
     } cases[] = {
         { "flush",     FLUSH, 24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "gap",       GAP,   24.5, 28, 16, 24, 16, 24, 16, 24 },
+        { "again",     AGAIN, 24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "new image", OTHER, 24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "cull",      CULL,  24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "right",     SIDE,  24.5, 28, 16, 24, 16, 24, 16, 24.5 },
@@ -2565,8 +2583,8 @@ static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
         { "left",      SIDE,  16.625, 12, 16, 24, 16, 24, 16.625, 24 },
         { "short lo",  SIDE,  24.5, 28, 16, 24, 15.75, 24, 16, 24 },
         { "short hi",  SIDE,  24.5, 28, 16, 24, 16, 24.25, 16, 24 },
-        { "quad lo",   SIDE,  24.5, 28, 16.25, 24, 16.25, 24, 16, 24 },
-        { "quad hi",   SIDE,  24.5, 28, 16, 23.75, 16, 23.75, 16, 24 },
+        { "quad lo",   SIDE,  24.5, 28, 16.25, 24, 16.25, 24, 16, 24.5 },
+        { "quad hi",   SIDE,  24.5, 28, 16, 23.75, 16, 23.75, 16, 24.5 },
         { "keep hi",   BEFORE,  24.625, 28, 16, 24, 16, 24, 16, 25 },
         { "keep lo",   BEFORE,  16.375, 12, 16, 24, 16, 24, 16, 24 },
         { "tip x",     SIDE,  24.5, 24.5625, 16, 24, 16, 24, 16, 24 },
@@ -2624,8 +2642,14 @@ static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
             if (!hook_tri(&a, &b, &c, 0)) return 0;
             continue;
         }
-        const int before = kind == SWAP || kind == BEFORE;
+        const int before = kind == SWAP || kind == BEFORE || kind == AGAIN;
         if (before && !hook_tri(&a, &b, &c, 0)) return 0;
+        /* A sprite between the two, 16 rows lower. It ends the run of triangles. */
+        if (kind == AGAIN) {
+            GeVtx r = p, t = q;
+            r.y += 16; t.y += 16;
+            if (!hook_sprite(&r, &t, 0)) return 0;
+        }
         if (!(kind == SWAP ? hook_sprite(&q, &p, 0) : hook_sprite(&p, &q, 0))) return 0;
         if (kind == GAP) {
             GeVtx r = p, t = q;
@@ -2674,11 +2698,13 @@ static int seam_pictures(uint32_t base, size_t bytes) {
     s_ge->zwrite_disable = 1;
     ge_state_note_external_write();
     int bad = 0;
-    for (int shape = 0; shape < SEAM_COUNT; shape++)
-        for (int order = 0; order <= (shape >= SEAM_RING); order++) {
+    for (int shape = 0; shape < SEAM_COUNT; shape++) {
+        const int ring = shape >= SEAM_RING && shape <= SEAM_RING_HIGH;
+        for (int order = 0; order < (ring ? 3 : shape > SEAM_RING ? 2 : 1); order++) {
             if (!seam_picture(dev, base, bytes, shape, order, (float)s_scale)) bad++;
-            if (s_scale == 2 && shape == SEAM_RING && !seam_picture(dev, base, bytes, shape, order, 2.5f)) bad++;
+            if (s_scale == 2 && ring && !seam_picture(dev, base, bytes, shape, order, 2.5f)) bad++;
         }
+    }
     if (!seam_textures(dev, base, bytes)) bad++;
     *s_ge = saved;
     ge_state_note_external_write();

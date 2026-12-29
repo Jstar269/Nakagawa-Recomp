@@ -12910,7 +12910,9 @@ static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c
 
 /* #6175. Only the sprite can move: another triangle can share any vertex.
  * Reach out to a matching edge on the far side of a gap. Never cut into the
- * sprite's 1x pixels (#5937), and require the edge to span the whole side. */
+ * sprite's 1x pixels (#5937), and require the edge to span the whole side,
+ * from corner to corner. The 1x pixels can reach up to half a pixel past a
+ * corner, and the added strip then does so with them. */
 typedef struct {
     uint32_t first;
     float x[2], y[2];
@@ -12920,7 +12922,6 @@ static void sprite_join_axis(GpuVert *v, int x, float edge, float tip, float lo,
                              const float side[2], const float span[2]) {
     const int high = tip > edge;
     if (edge != side[high] || tip == edge || lo > span[0] || hi < span[1]) return;
-    if (lo > (x ? v[0].y : v[0].x) || hi < (x ? v[4].y : v[4].x)) return;
     const float from = x ? v[0].x : v[0].y, to = x ? v[4].x : v[4].y;
     const float old = high ? to : from;
     if (high ? edge <= old : edge >= old) return;
