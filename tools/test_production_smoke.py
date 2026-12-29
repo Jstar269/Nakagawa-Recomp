@@ -7222,6 +7222,64 @@ class TestBringupReportOpcodeNames(unittest.TestCase):
         self.assertEqual(payload["failure_class"], "CODEGEN_FAILED")
         self.assertEqual(payload["issue_numbers"], [308])
 
+    def test_each_stage_has_its_own_fallback(self):
+        expected = {
+            "inspect": "INVALID_ISO",
+            "prepare_import": "EXPERIMENTAL_IMPORT_FAILED",
+            "analyze": "ANALYZER_INTERNAL_ERROR",
+            "codegen": "CODEGEN_FAILED",
+            "compile": "COMPILE_FAILED",
+            "build_package": "BUILD_PACKAGE_FAILED",
+            "launch": "LAUNCH_FAILED",
+        }
+        self.assertEqual(set(expected), set(nk_cli.BRINGUP_STAGES))
+        self.assertEqual(nk_cli._STAGE_FAILURE_CLASS, expected)
+        for stage, failure in expected.items():
+            with self.subTest(stage=stage):
+                report = nk_cli.new_bringup_report()
+                nk_cli._fail_bringup(report, stage, "SYNTHETIC_UNREPRESENTABLE_CLASS")
+                minimal = nk_cli._minimal_valid_bringup_report(report)
+                nk_cli.validate_bringup_report(minimal)
+                self.assertEqual(minimal["failure_class"], failure)
+
+    def test_every_report_failure_has_an_explanation(self):
+        schema = json.loads(nk_cli.BRINGUP_SCHEMA_PATH.read_text(encoding="utf-8"))
+        codes = json.loads((ROOT / "assets/failure_codes.json").read_text(encoding="utf-8"))
+        for failure in schema["properties"]["failure_class"]["enum"]:
+            if failure == "NONE":
+                continue
+            with self.subTest(failure=failure):
+                stage = codes["report_stages"][codes["codes"][failure]["stage"]]
+                report = nk_cli.new_bringup_report()
+                nk_cli._fail_bringup(report, stage, failure)
+                if stage == "launch":
+                    report["process_exit_code"] = 1
+                if failure == "RUNTIME_SEMANTIC_BOUNDARY":
+                    report["runtime_boundary"] = "LIBFONT_STARTUP_UNAVAILABLE"
+                summary = nk_cli._bringup_human_summary(report)
+                prefix = f"Bring-up stopped at {stage}: "
+                self.assertTrue(summary.startswith(prefix), summary)
+                words = summary.removeprefix(prefix).removeprefix(failure)
+                self.assertRegex(words, r"[a-z]+ [a-z]+ [a-z]+.*\.$", summary)
+
+    def test_specific_stop_keeps_its_own_explanation(self):
+        for failure, fields, detail in (
+            ("UNSUPPORTED_IMPORT", {"runtime_boundary": "sceExample"}, "sceExample was called"),
+            ("UNSUPPORTED_IMPORT", {"runtime_imports": [
+                {"library": "sceExample", "nid": "0x12345678", "nid_name": None}
+            ]}, "sceExample, NID 0x12345678"),
+            ("LAUNCH_FAILED", {"runtime_output_kind": "EMPTY"}, "runtime emitted no diagnostic"),
+            ("LAUNCH_FAILED", {"runtime_output_kind": "OTHER"}, "runtime output did not match"),
+        ):
+            with self.subTest(detail=detail):
+                report = nk_cli.new_bringup_report()
+                nk_cli._fail_bringup(report, "launch", failure)
+                report["process_exit_code"] = 3
+                report.update(fields)
+                summary = nk_cli._bringup_human_summary(report)
+                self.assertIn(detail, summary)
+                self.assertTrue(summary.endswith(")."), summary)
+
     def test_unknown_failure_class_is_named_and_replaced_by_a_stage_class(self):
         report = nk_cli._new_bringup_report()
         nk_cli._fail_bringup(report, "launch", "SYNTHETIC_UNREPRESENTABLE_CLASS", [297], 5)

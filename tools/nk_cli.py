@@ -6465,11 +6465,28 @@ _STAGE_FAILURE_CLASS = {
 
 _BRINGUP_FAILURE_MESSAGES = {
     "INVALID_ISO": "Nakagawa couldn't read this PSP disc image.",
+    "LIBRARY_RECORD_INVALID": "Nakagawa couldn't read a library entry. Check the field named above.",
     "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa couldn't import this game.",
+    "GUEST_MODULE_DISCOVERY_FAILED": "Nakagawa couldn't list the game's program files on the disc.",
+    "GUEST_MODULE_STAGE_FAILED": (
+        "Nakagawa couldn't set up the game's program files. Check the free space on your drive."
+    ),
+    "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED": (
+        "Nakagawa needs to know where to load this game in memory."
+    ),
     "CODEGEN_FAILED": "Nakagawa couldn't translate the game into C.",
     "COMPILE_FAILED": "The game's code didn't compile.",
+    "PRODUCTION_RUNTIME_BACKEND_UNAVAILABLE": (
+        "This build needs private files that are missing. Use the public build."
+    ),
     "BUILD_PACKAGE_FAILED": "Nakagawa couldn't put the game package together.",
+    "UNSUPPORTED_IMPORT": "The game called a PSP function that Nakagawa doesn't support yet.",
     "UNSUPPORTED_INSTRUCTION": "The game used an instruction Nakagawa can't run.",
+    "LOOSE_CONTENT_ROOTS_UNAVAILABLE": (
+        "Nakagawa couldn't set up the game's data folders. Check the folder paths in the title file."
+    ),
+    "LAUNCH_FAILED": "The game couldn't start, or it stopped with an error.",
+    "HEADLESS_UNAVAILABLE": "There is no video output here. Try starting the game in the player.",
 }
 
 _ANALYZER_BOUNDARY_MESSAGES = {
@@ -6858,6 +6875,8 @@ def _bringup_stage_summary(report: dict, no_decrypt: bool) -> str:
         f"{cfw_prefix}Bring-up stopped at {report['reached_stage']}: "
         f"{report['failure_class']}{detail}{suffix}."
     )
+    if detail:
+        return summary
     message = _BRINGUP_FAILURE_MESSAGES.get(report["failure_class"])
     return f"{summary} {message}" if message else summary
 
