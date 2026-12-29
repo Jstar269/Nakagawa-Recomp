@@ -37,7 +37,7 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Sharper enlarging", "Off", "AMD FSR 1 sharpens what you see and record. Screenshots "
                                   "and save pictures don't change."},
     {"Stick dead zone", "Off", "Ace only, in games that ignore part of the stick. Changes gameplay. Small pushes count."},
-    {NK_UI_STR(ADAPTER_LOADING_SPEED), NK_UI_STR(SETTINGS_OFF), NK_UI_STR(ADAPTER_LOADING_DESCRIPTION)},
+    {NK_UI_STR(ADAPTER_LOADING_SPEED), NK_UI_STR(ADAPTER_LOADING_AUTOMATIC), NK_UI_STR(ADAPTER_LOADING_DESCRIPTION)},
     {"Full 32-bit color", "Off", "Shows 16-bit games in full color, without dither. Uses more memory."},
     {"Supersampling", "Off", "Smooths jagged edges. 2x takes 4 times the GPU work, 4x 16 times."},
     {"Smooth far textures", "Off", "Slightly less shimmer on far textures. Uses CPU; may stutter "

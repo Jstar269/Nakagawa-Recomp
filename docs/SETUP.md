@@ -107,11 +107,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
   pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
-- **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
-  detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
-  and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
+- **Loading speed.** Enhanced and Ace default to **Automatic** for silent disc loads. Authentic keeps the PSP's
+  loading times. Choose **Off** under **Settings > Enhanced > Advanced** or on a game's page to keep normal speed.
+  Saved choices stay in effect. Rebuild older game packages to enable Automatic. They keep
   their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
-  **Off** is the default. **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
+  **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
 - **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
   turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
   works in Enhanced and Ace. A PC that cannot keep up runs as fast as it can. Game packages built before this setting stay at

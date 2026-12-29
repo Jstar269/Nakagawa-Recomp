@@ -1167,8 +1167,8 @@ The player offers three play modes per game (#2055):
 - **Enhanced:** "The same game, looking, sounding and running better." It turns on the project-authored improvements
   that work for any game: texture filtering, crisp system text, the speed readout, the game badge, widescreen, smooth
   motion, clean pitched sound, finer patches, smooth far textures, sharper enlarging and full 32-bit colour (section
-  10.11). A new library starts with texture filtering, crisp system text and the game badge on and the rest off, and a
-  graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
+  10.11). A new library starts with texture filtering, crisp system text, the game badge and Automatic loading on.
+  A graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
   patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
   a single game.
 - **Ace:** "Improvements made for this one game." It adds the game's own parts to Enhanced.
@@ -1441,7 +1441,8 @@ with resolves in this order:
 1. **The mode.** The title's own choice, else the library's default. Authentic turns everything off, its 60 FPS game
    logic included, and the line is `off`.
 2. **Each Enhanced part, for Enhanced and Ace alike.** The title's own value where it has one, else the library's. So
-   Ace includes Enhanced, with the title's own choices first.
+   Ace includes Enhanced, with the title's own choices first. Loading speed defaults to Automatic in both modes,
+   including with 60 FPS game logic. Authentic keeps the PSP's loading times.
 3. **Ace's parts.** Choosing Ace with only a culling package saves `"logic_60": "off"`.
    Wider culling starts off and needs Widescreen. With a timing package, 60 FPS game logic is on
    unless turned off. A saved request for missing timing still blocks Play until the package is
@@ -1794,7 +1795,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
   "enhanced": {
     "default": "enhanced", "af": "16", "text": "on", "readout": "off", "notice": "on",
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
-    "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
+    "upscale": "off", "stick": "off", "load": "auto", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
     "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off",
     "hdr": "off", "lines": "off", "wideshape": "adaptive",
@@ -1831,10 +1832,10 @@ A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does 
 Ace sessions draw at in place of the library's (section 10.25; any other value follows the library). After the first successful play with an available Ace package,
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
-Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
-does not know is off, and a default other than `enhanced` is Authentic; a title's unknown mode follows the library,
-and an unknown part value is off. A file with no `"enhanced"` block starts from the fresh defaults: Authentic, with
-16x filtering, crisp text and the game badge set for when the player turns Enhanced on. Its `"title_play"` map is
+In an `"enhanced"` block, a missing `"load"` means `"auto"`, even in older files. Other missing parts and unknown
+values are off. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
+A title's unknown mode follows the library. A file with no `"enhanced"` block starts in Authentic, with
+16x filtering, crisp text, the game badge and Automatic loading ready for Enhanced. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
 default Enhanced parts.
 
@@ -2888,9 +2889,9 @@ window's keys turn it on, and it never runs in an Authentic run.
 
 #### 10.15.1. Automatic fast-forward during disc loads
 
-In Enhanced and Ace modes, Automatic lets the scheduler advance the paced clock faster while a game reads
-from disc during a quiet stretch. It works across games without a title-specific Ace package and defaults to
-off. The launcher always exports `SR_ACE_LOAD_AUTO`: `1` for Automatic, `0` for every other selection, including
+Automatic is the library default for Enhanced and Ace (owner decision, 28 December 2026). It speeds up the paced
+clock during silent disc reads without a title-specific Ace package. Choose Off to keep normal loading speed.
+The launcher always exports `SR_ACE_LOAD_AUTO`: `1` for Automatic, `0` for every other selection, including
 Authentic and the acceptance checkpoint. It sends the rest of the v1 `SR_ACE` line independently. An older game
 package ignores the additional variable and keeps the other requested enhancements. Rebuild that game package
 with a runtime that supports Automatic to use the setting.
@@ -2907,8 +2908,8 @@ follow the same guest clock throughout. Actual wall time depends on the storage,
 
 Input, audible output and pause end automatic acceleration. Zero-valued samples can continue during a load.
 The first audible block goes through the normal audio path, and its output starts an eight-VBLANK cooldown.
-The detector stays inactive in Authentic mode, under the deterministic and turbo clocks, and whenever the
-player has enabled online ad hoc play. Manual fast-forward still uses the controls in section 10.15. The separate `load=fast`
+The detector stays inactive in Authentic, on the turbo clock, in ad hoc play and on the deterministic clock
+used for input recordings and replays. Manual fast-forward still uses the controls in section 10.15. The separate `load=fast`
 choice applies the package-declared waits in section 11.3.10.
 
 The runtime logs `AUTO_LOAD: on` and `AUTO_LOAD: off` at clock transitions. If no eligible load occurs,

@@ -152,6 +152,7 @@ static const char k_enhanced_smooth_at_60[] = NK_UI_STR(ADAPTER_SMOOTH_AT_60);
 /* What the Settings > Enhanced case shows instead of the fixture: a part's value (NULL
    keeps the fixture's) and the play mode's position in the stepper (-1 keeps the case's). */
 static const char *g_enhanced_value[PLAYER_PART_COUNT];
+static const char *g_library_load;
 static int g_enhanced_mode_index = -1;
 /* A game's page: its name and how many play modes its row steps (NULL and 0 keep the case's
    "Test Game" and four; three is a game with no package of its own). */
@@ -908,11 +909,11 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.texpack_zip_sentence = NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHOOSE);
         for (int i = 0; i < PLAYER_PART_COUNT; i++) {
             const int part = k_enhanced_layout_fixture[i].part;
-            const char *value = g_enhanced_value[part] != NULL ? g_enhanced_value[part]
-                                                               : k_enhanced_parts[part].value;
+            const char *library = part == PLAYER_PART_LOAD && g_library_load != NULL
+                                      ? g_library_load : k_enhanced_parts[part].value;
+            const char *value = g_enhanced_value[part] != NULL ? g_enhanced_value[part] : library;
             if (title) {
-                snprintf(followed[i], sizeof(followed[i]), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE),
-                         k_enhanced_parts[part].value);
+                snprintf(followed[i], sizeof(followed[i]), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), library);
             }
             settings.enhanced_rows[i].part = part;
             settings.enhanced_rows[i].group = k_enhanced_layout_fixture[i].group;
@@ -7045,6 +7046,9 @@ static void test_settings_pages(void) {
                   part.title_index == (size_t)i &&
                   part.choice_index == (marked + words - 1) % words,
               "Left on a part's row sets the value before the marked one");
+        /* Library (Automatic) needs the stepper. With Library (Off) each value
+           has its own button, so we can check every click on the game's page. */
+        if (i == PLAYER_PART_LOAD) g_library_load = k_enhanced_load_labels[LOAD_OFF_CHOICE];
         for (int word = 0; word < words; ++word) {
             if (k_enhanced_words[i].labels != k_enhanced_switch_labels) {
                 part = enhanced_send(FLOW_SETTINGS_ACE, ENHANCED_TEST_CHOICE_ID(i, word),
@@ -7126,6 +7130,7 @@ static void test_settings_pages(void) {
         CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
                   part.title_index == (size_t)i && part.choice_index == 0,
               "in Ace, Right on a row that follows the library sets the part's first own value");
+        g_library_load = NULL;
         g_enhanced_mode_index = -1;
         CHECK(activate_flow_button(row, FLOW_SETTINGS_ACE_OFF).kind == PLAYER_UI_ACTION_NONE &&
                   enhanced_send(FLOW_SETTINGS_ACE_OFF, row, NK_UI_EV_NAV, NK_UI_DIR_RIGHT).kind ==

@@ -1912,7 +1912,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* The legacy fast value still selects the declared waits of an Ace package. Auto
        has no package dependency. Both values change guest timing and stay out of presets. */
     {"load", NK_UI_STR(ADAPTER_LOADING_SPEED), NK_UI_STR(ADAPTER_LOADING_DESCRIPTION),
-     3, k_part_load_values, k_part_load_labels, k_part_load_words, ACE_LOAD_OFF, false},
+     3, k_part_load_values, k_part_load_labels, k_part_load_words, ACE_LOAD_AUTO, false},
     {"twin", "Full 32-bit color",
      "Shows 16-bit games in full color, without dither. Uses more memory.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
@@ -2316,10 +2316,8 @@ static const char *play_mode_word(PlayerPlayMode mode) {
     }
 }
 
-/* Reads "enhanced" and "title_play" (#2055). A part's word this build does not know reads as
-   off, as does a part missing from a library block that exists, so a part a later build adds
-   stays off for an existing file until the player turns it on; a library default other than
-   "enhanced" is Authentic; a title mode this build does not know follows the library. */
+/* Unknown values read as off. Only Loading speed keeps its fresh default when
+   missing from an existing library block (enhancement contract 10.9). */
 static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles);
 
 static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhanced,
@@ -2328,8 +2326,9 @@ static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhan
     settings->enhanced.library = library && strcmp(library, "enhanced") == 0
         ? PLAYER_PLAY_ENHANCED : PLAYER_PLAY_AUTHENTIC;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
-        int value = enhanced_part_value_from_word(
-            p, nk_json_get_string(nk_json_obj_get(enhanced, k_enhanced_parts[p].key)));
+        const NkJsonNode *node = nk_json_obj_get(enhanced, k_enhanced_parts[p].key);
+        if (!node && p == PLAYER_PART_LOAD) continue;
+        int value = enhanced_part_value_from_word(p, nk_json_get_string(node));
         settings->enhanced.part[p] = value >= 0 ? value : 0;
     }
     play_settings_read_titles(settings, titles);
