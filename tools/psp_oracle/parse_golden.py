@@ -2336,6 +2336,24 @@ _register_campaign_probe(
     "hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", HLE_MPEG_YCBCR_ROWS,
 )
 
+# hle-mpeg-csc16 (305, probe_hle_measure.c): #302's conversion of a whole picture into 5650, 5551 and 4444.
+# A 15-word row says what changed in the destination; the pixels themselves are in the run's private files.
+HLE_MPEG_CSC16_ROWS = (
+    ("csc16-load", 4), ("csc16-init", 0), ("csc16-memory", 2), ("csc16-open", 7), ("csc16-ycbcr", 2),
+    ("csc16-decode-1", 6), ("csc16-decode-2", 6), ("csc16-game-5650", 15), ("csc16-decode-3", 6),
+    ("csc16-game-5551", 15), ("csc16-decode-4", 6), ("csc16-game-4444", 15), ("csc16-pattern", 2),
+    *((f"csc16-{name}", 15) for name in (
+        "full-4444", "key", "full-5650", "full-5551", "w64-h64", "w64", "h64", "h16", "w32", "w96", "w128", "w240",
+        "w256", "w464", "x16", "y16", "fw480", "fw768", "fw1024", "fw256", "video")),
+    ("csc16-decode-5", 6), ("csc16-pattern-again", 2), ("csc16-late-5650", 15), ("csc16-stop", 1), ("csc16-direct-1", 6),
+    *(row for number, name in ((2, "5650"), (3, "5551"), (4, "4444"))
+      for row in ((f"csc16-direct-{number}", 6), (f"csc16-direct-{name}", 15))),
+    ("csc16-direct-stop", 1), ("csc16-close", 4), ("csc16-finish", 0), ("csc16-unload", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-csc16", "PSP-MPEG-CSC16-001", HLE_MPEG_CSC16_ROWS,
+)
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck
@@ -5181,7 +5199,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
     "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
-    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
+    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr", "hle-mpeg-csc16",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

@@ -345,6 +345,10 @@ CASE_ID = 261
 # fixed list of rows and one decode in mode 3 (probe_hle_measure.c, PSP-MPEG-YCBCR-001).
 else ifeq ($(CASE),hle-mpeg-ycbcr)
 CASE_ID = 262
+# 305: #302's colour conversion of a whole picture into the three 16-bit pixel formats, on the set-up of 262
+# (probe_hle_measure.c, PSP-MPEG-CSC16-001). Writes each destination to host0.
+else ifeq ($(CASE),hle-mpeg-csc16)
+CASE_ID = 305
 # 230-232: #6094's user calls (probe_hle_measure.c): sceNet's address text and the ad hoc control
 # library's Init, handlers and Term with no connection; small user calls; and the dialogs' refusals.
 # 233: the HOME menu's language and button, set and put back.
@@ -962,6 +966,9 @@ TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-ycbcr)
 TARGET = $(BUILD_DIR)/hle_mpeg_ycbcr
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-csc16)
+TARGET = $(BUILD_DIR)/hle_mpeg_csc16
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-psmf-player)
 TARGET = $(BUILD_DIR)/hle_psmf_player
@@ -1612,14 +1619,14 @@ endif
 ifeq ($(CASE),hle-savedata-nodata)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
 endif
-# hle-mpeg-lifecycle, hle-psmf-player: each media library pinned to the calls its case makes (its own
+# hle-mpeg-lifecycle, hle-psmf-player, hle-mpeg-ycbcr, hle-mpeg-csc16: each media library pinned to the calls its case makes (its own
 # weak import blocks); no registry and no UMD call.
 ifeq ($(CASE),hle-mpeg-lifecycle)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
 endif
-ifeq ($(CASE),hle-mpeg-ycbcr)
+ifneq ($(filter hle-mpeg-ycbcr hle-mpeg-csc16,$(CASE)),)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser

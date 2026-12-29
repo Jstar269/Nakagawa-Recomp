@@ -8140,6 +8140,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #302: case 151's cells with a fixed list of rows.
         ("hle-mpeg-ycbcr", 262, "hle_mpeg_ycbcr", None,
          "HLE_CASE_MPEG_YCBCR", "PSP-MPEG-YCBCR-001"),
+        ("hle-mpeg-csc16", 305, "hle_mpeg_csc16", None,
+         "HLE_CASE_MPEG_CSC16", "PSP-MPEG-CSC16-001"),
         # #6094: rows written through hle_arg_row; HleArgProbeTests checks them.
         ("hle-net-args", 230, "hle_net_args", "hle_utility_imports.S",
          "HLE_CASE_NET_ARGS", "PSP-HLE-NET-ARGS-001"),
@@ -19518,13 +19520,14 @@ class HleHprmKeysProbeTests(unittest.TestCase):
 
 
 class HleMovieProbeTests(unittest.TestCase):
-    """CASE=hle-mpeg-lifecycle (260), hle-psmf-player (261) and hle-mpeg-ycbcr (262) in
+    """CASE=hle-mpeg-lifecycle (260), hle-psmf-player (261), hle-mpeg-ycbcr (262) and hle-mpeg-csc16 (305) in
     probe_hle_measure.c (#6094, #302)."""
 
     shared: ClassVar[str]
     mpeg: ClassVar[str]
     player: ClassVar[str]
     ycbcr: ClassVar[str]
+    csc16: ClassVar[str]
     probe: ClassVar[str]
     makefile: ClassVar[str]
 
@@ -19535,9 +19538,11 @@ class HleMovieProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         shared = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || ")
         mpeg = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE\n", shared)
-        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n", mpeg)
+        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16\n\n", mpeg)
+        csc16 = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16\n\n", ycbcr)
         player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n\n", ycbcr)
         cls.ycbcr = _c_code(cls.probe[ycbcr:cls.probe.index("#endif /* HLE_CASE_MPEG_YCBCR */", ycbcr)])
+        cls.csc16 = _c_code(cls.probe[csc16:cls.probe.index("#endif /* HLE_CASE_MPEG_CSC16 */", csc16)])
         cls.shared = _c_code(cls.probe[shared:mpeg])
         cls.mpeg = _c_code(cls.probe[mpeg:cls.probe.index("#endif /* HLE_CASE_MPEG_LIFECYCLE */", mpeg)])
         cls.player = _c_code(cls.probe[player:cls.probe.index("#endif /* HLE_CASE_PSMF_PLAYER */", player)])
@@ -19565,7 +19570,7 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertEqual(call.count("timeout = MV_CALL_LIMIT_US;"), 2)
         self.assertLess(call.index("if (s_mv_blocked)"), call.index("sceKernelCreateThread("))
         self.assertLess(call.index("hle_step(step)"), call.index("sceKernelStartThread("))
-        for section in (self.mpeg, self.player, self.ycbcr):
+        for section in (self.mpeg, self.player, self.ycbcr, self.csc16):
             for name, body in _c_function_bodies(section).items():
                 if re.search(r"\bnk(?:Mpeg|Player)[A-Za-z]+\(", body):
                     self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
@@ -19584,6 +19589,43 @@ class HleMovieProbeTests(unittest.TestCase):
                 more = {"SIZES": sizes, "RANGES": ranges, "FORMATS": formats}.get(name, [name])
                 rows += [row for row in more if row not in rows]
         self.assertEqual((*rows, "hle-mpeg-ycbcr-done"), CAMPAIGN_PROBE_CASES["hle-mpeg-ycbcr"][0].ordered_cases)
+
+    def test_the_csc16_rows_are_the_runs_in_order(self) -> None:
+        run = _c_function_bodies(self.csc16)["hle_run"]
+        game = re.findall(r'\{"(csc16-game-[0-9]+)", (\d), 0, 0, YC_W, YC_H, YC_STRIDE, 0\}', self.csc16)
+        self.assertEqual(game, [("csc16-game-5650", "0"), ("csc16-game-5551", "1"), ("csc16-game-4444", "2")])
+        ranges = re.findall(r'\{"(csc16-(?!game|late)[a-z0-9-]+)", \d, ', self.csc16)
+        self.assertEqual(ranges[0], "csc16-full-4444")   # in the format of the last decode
+        run = run.replace("cv_convert(&k_cv_late", '"csc16-late-5650"')
+        for number, (name, _format) in enumerate(game):
+            run = run.replace(f"cv_convert(&k_cv_game[{number}]", f'"{name}"')
+        run = run.replace("cv_convert(r, ", '"RANGES"')
+        rows: list[str] = []
+        for name in re.findall(r'"(csc16-[a-z0-9-]+|RANGES)"', run):
+            rows += [row for row in (ranges if name == "RANGES" else [name]) if row not in rows]
+        self.assertEqual((*rows, "hle-mpeg-csc16-done"), CAMPAIGN_PROBE_CASES["hle-mpeg-csc16"][0].ordered_cases)
+
+    def test_no_csc16_destination_can_end_outside_its_memory(self) -> None:
+        """Rows of four bytes a pixel, and 16 rows more than asked for, end inside the area; the call is not
+        made otherwise. The area stands between two guards."""
+        def number(name: str) -> int:
+            found = re.search(rf"#define {name} (0x[0-9A-F]+|\d+)u?\b", self.probe)
+            assert found is not None, name
+            return int(found[1], 0)
+
+        sizes = {"YC_W": number("YC_W"), "YC_H": number("YC_H"), "YC_STRIDE": number("YC_STRIDE")}
+        cells = re.findall(r'\{"csc16-[a-z0-9-]+", (\d), (\w+), (\w+), (\w+), (\w+), (\w+), ([01])\}', self.csc16)
+        self.assertEqual(len(cells), 25)
+        for cell in cells:
+            _format, x, y, w, h, frame_width, _video = (sizes[v] if v in sizes else int(v) for v in cell)
+            with self.subTest(cell=cell):
+                self.assertLessEqual(frame_width * 4 * (h + 16), number("CV_AREA"))
+                self.assertTrue(x + w <= sizes["YC_W"] and y + h <= sizes["YC_H"] and w <= frame_width)
+        convert = _c_function_bodies(self.csc16)["cv_convert"]
+        self.assertIn("(uint32_t)r->frame_width * 4u * (uint32_t)(r->h + 16) <= CV_AREA", convert)
+        self.assertIn("s_cv_memory[(CV_AREA + 2u * CV_GUARD) / 4u]", self.csc16)
+        self.assertLessEqual(number("CV_VIDEO") + number("CV_AREA"), 0x04200000)
+        self.assertNotRegex(self.csc16, r"yc_prepare\([^)]*, [23]\)")
 
     def test_mode_three_decodes_once_and_reads_no_file(self) -> None:
         """Its second decode never returned on three boots, and the run then could not count."""
@@ -26042,6 +26084,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
             ("hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "MEASURED"),
+            ("hle-mpeg-csc16", "PSP-MPEG-CSC16-001", "NOT_RUN"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),

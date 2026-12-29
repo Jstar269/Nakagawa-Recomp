@@ -118,6 +118,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_MPEG_LIFECYCLE 260
 #define HLE_CASE_PSMF_PLAYER 261
 #define HLE_CASE_MPEG_YCBCR 262
+#define HLE_CASE_MPEG_CSC16 305
 #define HLE_CASE_NET_ARGS 230
 #define HLE_CASE_USER_MISC 231
 #define HLE_CASE_UTILITY_ARGS 232
@@ -291,6 +292,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-mpeg-ycbcr"
 #define HLE_TEST_ID "PSP-MPEG-YCBCR-001"
 #define HLE_LOG "host0:/hle_mpeg_ycbcr_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+#define HLE_CAMPAIGN_ID "hle-mpeg-csc16"
+#define HLE_TEST_ID "PSP-MPEG-CSC16-001"
+#define HLE_LOG "host0:/hle_mpeg_csc16_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NET_ARGS
 #define HLE_CAMPAIGN_ID "hle-net-args"
 #define HLE_TEST_ID "PSP-HLE-NET-ARGS-001"
@@ -9737,12 +9742,13 @@ static int hle_run(void)
 #endif /* HLE_CASE_IO_TRUNC */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
    hle-psmf-player (261) walks one scePsmfPlayer from Create to Delete and reads its status after
-   every call. hle-mpeg-ycbcr (262) is described at its own section.
+   every call. hle-mpeg-ycbcr (262) and hle-mpeg-csc16 (305) are described at their own sections.
 
    scePsmfPlayer is an SDK library that games carry on their own disc; no PSPSDK header names a
    console module that exports it. The case therefore first asks which utility module, if any, brings
@@ -9780,6 +9786,13 @@ static int hle_run(void)
 #define MV_WAIT_TIMEOUT 0x800201a8u
 #define MV_NOT_CALLED 0xffffffffu
 #define MV_CALL_LIMIT_US 5000000u
+/* The helper thread of a call. From case 305 on it is weaker than the main thread (0x20), so that a call that
+   loops without waiting can't keep the main thread's timeout from running; the cases before it have run as they are. */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+#define MV_CALL_PRIORITY 0x28
+#else
+#define MV_CALL_PRIORITY 0x20
+#endif
 
 typedef struct MvCall {
     uint32_t (*fn)(const uint32_t *a);
@@ -9821,7 +9834,7 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
     s_mv_call.a[6] = a6;
     s_mv_call.rc = MV_NOT_CALLED;
     s_mv_call.done = 0;
-    const SceUID thid = sceKernelCreateThread("nk-movie-call", mv_thread, 0x20, 0x8000, 0, NULL);
+    const SceUID thid = sceKernelCreateThread("nk-movie-call", mv_thread, MV_CALL_PRIORITY, 0x8000, 0, NULL);
     if (thid < 0) {
         return (uint32_t)thid;
     }
@@ -9869,8 +9882,8 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-/* sceMpeg: every case loads it; 260 and 262 call it, 262 with the calls below the first eight. */
-#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR
+/* sceMpeg: every case loads it; 260, 262 and 305 call it, 262 and 305 with the calls below the first eight. */
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16
 #define MV_MORE_STUBS
 #else
 #define MV_MORE_STUBS \
@@ -10384,16 +10397,10 @@ static int hle_run(void)
 #endif /* HLE_CASE_MPEG_LIFECYCLE */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
 
-/* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
-   project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
-   that counts: it read a private movie, wrote status RC, had no fixed list of rows, and the second
-   YCbCr decode of mode 3 never returned, so its modules stayed loaded. Here the list is fixed, every
-   row is PASS once its call ran, and mode 3 decodes once.
-
-   Each picture is one grey except for three macroblocks of plain samples with a luma ramp and a colour
-   each (mv_plain_block), so what a row shows of the picture can be worked out from the source. */
+/* What hle-mpeg-ycbcr (262) and hle-mpeg-csc16 (305) share: the ring, the handle, the stream, the YCbCr
+   buffer and the decode of the project's own movie. */
 uint32_t nkMpegFinish(void);
 uint32_t nkMpegRingbufferQueryMemSize(int packets);
 uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
@@ -10434,16 +10441,14 @@ uint32_t nkMpegAvcCsc(void **mpeg, void *buffer, const int *range, int frame_wid
 static uint8_t s_yc_ring_data[YC_RING_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
-static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
-/* Allow every row of yc-csc-tall. Keep the recorded window at 272 rows. */
-static uint32_t s_yc_to[YC_STRIDE * 288] __attribute__((aligned(64)));
 static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
 static uint32_t s_yc_au[16] __attribute__((aligned(64)));
-static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
 static void *s_yc_mpeg, *s_yc_stream, *s_yc_es, *s_yc_pointer;
 static int s_yc_range[4] __attribute__((aligned(16)));
 static int s_yc_value, s_yc_pictures;
 static uint32_t s_yc_cursor, s_yc_ring_size, s_yc_mpeg_size, s_yc_put;
+/* The pixel format a set-up ends with: 0 5650, 1 5551, 2 4444, 3 8888. */
+static uint32_t s_yc_format = 3u;
 /* How far a set-up got: 1 ring, 2 handle, 3 stream, 4 elementary stream buffer, 5 ready. */
 static int s_yc_ready;
 
@@ -10520,9 +10525,6 @@ static uint32_t yc_decode_direct(const uint32_t *a)
 }
 static uint32_t yc_stop_ycbcr(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStopYCbCr(&s_yc_mpeg, &s_yc_pointer, &s_yc_value); }
 static uint32_t yc_stop_direct(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStop(&s_yc_mpeg, YC_STRIDE, &s_yc_pointer, &s_yc_value); }
-static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
-static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
-
 static uint32_t yc_do(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1, uint32_t a2)
 {
     return mv_call(step, fn, a0, a1, a2, 0, 0, 0, 0);
@@ -10575,7 +10577,7 @@ static void yc_open(const char *case_id)
             s_yc_ready = 4;
             rc = yc_do(NULL, yc_init_au, 0, 0, 0);
             if (rc == 0u) {
-                rc = yc_do(NULL, yc_decode_mode, 3u, 0, 0);
+                rc = yc_do(NULL, yc_decode_mode, s_yc_format, 0, 0);
             }
             if (rc == 0u) {
                 s_yc_ready = 5;
@@ -10644,6 +10646,82 @@ static int yc_decode(const char *case_id, uint32_t (*fn)(const uint32_t *a))
     mv_row(case_id, made, rc, out, 6);
     return made && rc == 0u && !s_mv_blocked;
 }
+
+/* The size of a mode's buffer for 480x272 and its set-up. out0: the size query's result, out1: the size.
+   Returns the size when the buffer can be used. */
+static uint32_t yc_prepare(const char *case_id, int mode)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        out[0] = yc_do(case_id, yc_query_ycbcr, (uint32_t)mode, YC_W, YC_H);
+        out[1] = (uint32_t)s_yc_value;
+        memset(s_yc_buffer, 0xA5, sizeof(s_yc_buffer));
+        s_yc_pointer = s_yc_buffer;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = out[0] == 0u && out[1] > 0u && out[1] <= YC_BUFFER_CAP ? yc_do(NULL, yc_init_ycbcr, (uint32_t)mode, 0, 0)
+                                                                 : MV_NOT_CALLED;
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    mv_row(case_id, made, rc, out, 2);
+    return made && rc == 0u && !s_mv_blocked ? out[1] : 0u;
+}
+
+/* A stop. out0: the pictures it reported. */
+static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[1] = {0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        rc = yc_do(case_id, fn, 0, 0, 0);
+        out[0] = (uint32_t)s_yc_value;
+    }
+    mv_row(case_id, made, rc, out, 1);
+}
+
+/* The movie, the modules, sceMpegInit and the memory the ring and the handle want (out0, out1 of the last
+   row). Returns whether the library is ready. */
+static int yc_begin(const char *load, const char *init, const char *memory)
+{
+    mv_build_movie();
+    const int linked = mv_load_mpeg(load);
+    const uint32_t started = linked ? yc_do(init, yc_init, 0, 0, 0) : 0u;
+    mv_row(init, linked, started, NULL, 0);
+    uint32_t out[2] = {0, 0};
+    const int ready = linked && started == 0u && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do(memory, yc_ring_query, YC_PACKETS, 0, 0);
+        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = out[0];
+            s_yc_mpeg_size = out[1];
+        }
+    }
+    mv_row(memory, ready, 0u, out, 2);
+    return ready;
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+
+/* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
+   project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
+   that counts: it read a private movie, wrote status RC, had no fixed list of rows, and the second
+   YCbCr decode of mode 3 never returned, so its modules stayed loaded. Here the list is fixed, every
+   row is PASS once its call ran, and mode 3 decodes once.
+
+   Each picture is one grey except for three macroblocks of plain samples with a luma ramp and a colour
+   each (mv_plain_block), so what a row shows of the picture can be worked out from the source. */
+static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+/* Allow every row of yc-csc-tall. Keep the recorded window at 272 rows. */
+static uint32_t s_yc_to[YC_STRIDE * 288] __attribute__((aligned(64)));
+static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
+
+static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
+static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
 
 /* The buffer's own bytes. out0: how many of the first `count` differ from the 0xA5 fill, out1: the last
    such offset, out2: the hash of the bytes from 128 on, out3..out18: its first sixteen words, each
@@ -10746,40 +10824,6 @@ static void yc_sizes(void)
     }
 }
 
-/* The size of a mode's buffer for 480x272 and its set-up. out0: the size query's result, out1: the size.
-   Returns the size when the buffer can be used. */
-static uint32_t yc_prepare(const char *case_id, int mode)
-{
-    uint32_t out[2] = {0, 0}, rc = 0;
-    const int made = !s_mv_blocked && s_yc_ready == 5;
-    if (made) {
-        s_yc_value = -1;
-        out[0] = yc_do(case_id, yc_query_ycbcr, (uint32_t)mode, YC_W, YC_H);
-        out[1] = (uint32_t)s_yc_value;
-        memset(s_yc_buffer, 0xA5, sizeof(s_yc_buffer));
-        s_yc_pointer = s_yc_buffer;
-        sceKernelDcacheWritebackInvalidateAll();
-        rc = out[0] == 0u && out[1] > 0u && out[1] <= YC_BUFFER_CAP ? yc_do(NULL, yc_init_ycbcr, (uint32_t)mode, 0, 0)
-                                                                 : MV_NOT_CALLED;
-        sceKernelDcacheWritebackInvalidateAll();
-    }
-    mv_row(case_id, made, rc, out, 2);
-    return made && rc == 0u && !s_mv_blocked ? out[1] : 0u;
-}
-
-/* A stop. out0: the pictures it reported. */
-static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t *a))
-{
-    uint32_t out[1] = {0}, rc = 0;
-    made = made && !s_mv_blocked && s_yc_ready == 5;
-    if (made) {
-        s_yc_value = -1;
-        rc = yc_do(case_id, fn, 0, 0, 0);
-        out[0] = (uint32_t)s_yc_value;
-    }
-    mv_row(case_id, made, rc, out, 1);
-}
-
 static void yc_mode_one(void)
 {
     yc_open("yc-m1-open");
@@ -10868,21 +10912,7 @@ static void yc_mode_one(void)
 
 static int hle_run(void)
 {
-    mv_build_movie();
-    const int linked = mv_load_mpeg("yc-load");
-    const uint32_t started = linked ? yc_do("yc-init", yc_init, 0, 0, 0) : 0u;
-    mv_row("yc-init", linked, started, NULL, 0);
-    uint32_t out[2] = {0, 0};
-    const int ready = linked && started == 0u && !s_mv_blocked;
-    if (ready) {
-        out[0] = yc_do("yc-memory", yc_ring_query, YC_PACKETS, 0, 0);
-        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
-        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
-            s_yc_ring_size = out[0];
-            s_yc_mpeg_size = out[1];
-        }
-    }
-    mv_row("yc-memory", ready, 0u, out, 2);
+    const int ready = yc_begin("yc-load", "yc-init", "yc-memory");
     yc_mode_one();
 
     /* Mode 2, two decodes as before. */
@@ -10912,6 +10942,291 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_MPEG_YCBCR */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+
+/* #302, PSP-MPEG-CSC16-001: where sceMpegAvcCsc puts a whole movie picture in the three 16-bit pixel
+   formats. Cases 151 and 262 converted {0, 0, 64, 64} only: blocks of 32 pixels, each 128 bytes after the one
+   before, as if a pixel had four bytes. 480 pixels can't lie like that in rows of 1024 bytes, so the
+   player refuses every wider range, and a game that converts whole pictures to 16 bits shows none.
+
+   No layout is taken for granted. The destination has room for rows of four bytes a pixel and 64 KiB behind
+   and before it, all of it holds CV_FILL first, and a row says what changed. The area up to its last changed
+   byte is written to host0:/<row>.bin: the comparison pixel by pixel is made on the computer, and
+   the file stays private.
+
+   Rows:
+   - csc16-game-<format>: the format is set, a picture is decoded and the whole of it converted, in the order
+     of a game. The first format is the one the handle was set up with.
+   - csc16-pattern: from here on the planes hold a fixed series of bytes in place of the picture, which the
+     conversion reads from memory (yc-csc-planes80 of case 262). out0: the buffer's size, out1: their hash.
+   - csc16-full-4444: the pattern in the format of the last decode, with no switch between.
+   - csc16-key: the pattern in 32 bits. It says which source pixel each 16-bit one is.
+   - csc16-full-<format>, then other sizes, origins and frame widths in 5650, and video memory.
+   - csc16-late-5650: a decode in 32 bits, the pattern again, a switch and the whole picture.
+   - csc16-direct-<format>: sceMpegAvcDecode into the area, one picture for each format.
+   Movie mode 3 is never used: its second decode did not return (case 262). */
+#define CV_GUARD 0x10000u
+#define CV_AREA 0xA0000u                /* 272 rows of 2048 bytes, and 48 more */
+#define CV_FILL 0xA5A5A5A5u             /* no 5551 or 4444 pixel has it: their alpha is 0 */
+#define CV_WORDS 15u
+#define CV_VIDEO 0x04040000u            /* in the game context nothing shows this memory */
+#define CV_VIDEO_UNCACHED 0x40000000u
+
+static uint32_t s_cv_memory[(CV_AREA + 2u * CV_GUARD) / 4u] __attribute__((aligned(64)));
+static uint32_t *const s_cv_area = s_cv_memory + CV_GUARD / 4u;
+static uint32_t s_cv_set;               /* what the last switch of the format answered */
+
+typedef struct CvRange {
+    const char *case_id;
+    uint32_t format;                    /* as s_yc_format */
+    int x, y, w, h, frame_width;
+    int video;                          /* into CV_VIDEO instead of the area */
+} CvRange;
+
+static uint32_t cv_csc(const uint32_t *a)
+{
+    return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], (void *)(uintptr_t)a[1]);
+}
+
+/* The bytes at the area's start, whole blocks of 512, as host0:/<row>.bin. Returns how many were written. */
+static uint32_t cv_file(const char *case_id, uint32_t count)
+{
+    char path[64];
+    count = (count + 511u) & ~511u;
+    if (count == 0u || count > CV_AREA) {
+        return 0u;
+    }
+    snprintf(path, sizeof(path), "host0:/%s.bin", case_id);
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) {
+        return (uint32_t)fd;
+    }
+    const int wrote = sceIoWrite(fd, s_cv_area, count);
+    (void)sceIoClose(fd);
+    return (uint32_t)wrote;
+}
+
+static void cv_fill(void)
+{
+    for (uint32_t i = 0u; i < sizeof(s_cv_memory) / sizeof(s_cv_memory[0]); i++) {
+        s_cv_memory[i] = CV_FILL;
+    }
+}
+
+/* What a call left in the area, in units of two bytes. out0: how many changed, out1, out2: the byte
+   offsets of the first and the last of them, out3: the area's hash, out4, out5: how many changed in the 64 KiB
+   before and behind it, out6: how many unbroken stretches they form, out7..out12: offset and length in
+   bytes of the first three, out13: the bytes written to the file, out14: what the switch of the format answered. */
+static void cv_look(const char *case_id, uint32_t *out)
+{
+    const uint16_t *half = (const uint16_t *)s_cv_memory;
+    const uint32_t first = CV_GUARD / 2u, end = first + CV_AREA / 2u;
+    uint32_t last = 0u;
+    memset(out, 0, CV_WORDS * sizeof(out[0]));
+    for (uint32_t i = 0u; i < sizeof(s_cv_memory) / sizeof(half[0]); i++) {
+        if (half[i] == (uint16_t)CV_FILL) {
+            continue;
+        }
+        if (i < first || i >= end) {
+            out[i < first ? 4 : 5]++;
+            continue;
+        }
+        const uint32_t at = 2u * (i - first);
+        if (out[0]++ == 0u) {
+            out[1] = at;
+        }
+        if (out[6] == 0u || at != last + 2u) {
+            if (out[6]++ < 3u) {
+                out[5u + 2u * out[6]] = at;
+            }
+        }
+        if (out[6] <= 3u) {
+            out[6u + 2u * out[6]] += 2u;
+        }
+        last = at;
+    }
+    out[2] = last;
+    out[3] = yc_hash(s_cv_area, CV_AREA);
+    out[13] = out[0] != 0u ? cv_file(case_id, last + 2u) : 0u;
+    out[14] = s_cv_set;
+}
+
+/* Sets the pixel format. The answer stands in the row of the next look. */
+static int cv_format(const char *step, uint32_t format)
+{
+    s_cv_set = yc_do(step, yc_decode_mode, format, 0, 0);
+    return s_cv_set == 0u && !s_mv_blocked;
+}
+
+/* One conversion in the format that is set. */
+static void cv_convert(const CvRange *r, int made)
+{
+    uint32_t out[CV_WORDS], rc = 0;
+    uint32_t *const seen = (uint32_t *)(uintptr_t)(CV_VIDEO | CV_VIDEO_UNCACHED);
+    memset(out, 0, sizeof(out));
+    out[14] = s_cv_set;
+    /* Four bytes a pixel and 16 rows more would still end inside the area. */
+    made = made && !s_mv_blocked && s_yc_ready == 5 && (uint32_t)r->frame_width * 4u * (uint32_t)(r->h + 16) <= CV_AREA;
+    if (made) {
+        cv_fill();
+        if (r->video) {
+            for (uint32_t i = 0u; i < CV_AREA / 4u; i++) {
+                seen[i] = CV_FILL;
+            }
+        }
+        s_yc_range[0] = r->x;
+        s_yc_range[1] = r->y;
+        s_yc_range[2] = r->w;
+        s_yc_range[3] = r->h;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do(r->case_id, cv_csc, (uint32_t)r->frame_width, r->video ? CV_VIDEO : (uint32_t)(uintptr_t)s_cv_area, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        if (r->video) {
+            for (uint32_t i = 0u; i < CV_AREA / 4u; i++) {
+                s_cv_area[i] = seen[i];
+            }
+        }
+        if (!s_mv_blocked) {
+            cv_look(r->case_id, out);
+        }
+    }
+    mv_row(r->case_id, made, rc, out, CV_WORDS);
+}
+
+/* The planes: a fixed series of bytes from 64 to 191, whose colours seldom reach an end of their range. */
+static void cv_pattern(const char *case_id, int made, uint32_t size)
+{
+    uint32_t out[2] = {0, 0}, value = 0x13579BDFu;
+    if (made) {
+        for (uint32_t i = 128u; i < size; i++) {
+            value = value * 1664525u + 1013904223u;
+            s_yc_buffer[i] = (uint8_t)(64u + (value >> 25));
+        }
+        out[0] = size;
+        out[1] = yc_hash(s_yc_buffer + 128, size - 128u);
+    }
+    hle_record(case_id, made ? "PASS" : "SKIP", 0u, out, 2);
+}
+
+/* A picture from sceMpegAvcDecode itself, in `format`, into the area. */
+static int cv_direct(const char *decode, const char *look, uint32_t format, int made)
+{
+    uint32_t out[CV_WORDS];
+    memset(out, 0, sizeof(out));
+    made = made && !s_mv_blocked && s_yc_ready == 5 && cv_format(decode, format);
+    out[14] = s_cv_set;
+    if (made) {
+        cv_fill();
+        s_yc_pointer = s_cv_area;
+        made = yc_decode(decode, yc_decode_direct);
+    } else {
+        mv_row(decode, 0, 0u, out, 6);
+    }
+    if (made) {
+        cv_look(look, out);
+    }
+    hle_record(look, made ? "PASS" : "SKIP", 0u, out, CV_WORDS);
+    return made;
+}
+
+static const CvRange k_cv_game[3] = {
+    {"csc16-game-5650", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-game-5551", 1, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-game-4444", 2, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+};
+
+/* The first one keeps the format of the last decode, as a game does. */
+static const CvRange k_cv_ranges[] = {
+    {"csc16-full-4444", 2, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-key", 3, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-full-5650", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-full-5551", 1, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-w64-h64", 0, 0, 0, 64, 64, YC_STRIDE, 0},       /* what case 262 measured */
+    {"csc16-w64", 0, 0, 0, 64, YC_H, YC_STRIDE, 0},
+    {"csc16-h64", 0, 0, 0, YC_W, 64, YC_STRIDE, 0},
+    {"csc16-h16", 0, 0, 0, YC_W, 16, YC_STRIDE, 0},
+    {"csc16-w32", 0, 0, 0, 32, YC_H, YC_STRIDE, 0},
+    {"csc16-w96", 0, 0, 0, 96, YC_H, YC_STRIDE, 0},
+    {"csc16-w128", 0, 0, 0, 128, YC_H, YC_STRIDE, 0},
+    {"csc16-w240", 0, 0, 0, 240, YC_H, YC_STRIDE, 0},
+    {"csc16-w256", 0, 0, 0, 256, YC_H, YC_STRIDE, 0},
+    {"csc16-w464", 0, 0, 0, 464, YC_H, YC_STRIDE, 0},
+    {"csc16-x16", 0, 16, 0, 464, YC_H, YC_STRIDE, 0},
+    {"csc16-y16", 0, 0, 16, YC_W, 256, YC_STRIDE, 0},
+    {"csc16-fw480", 0, 0, 0, YC_W, YC_H, 480, 0},
+    {"csc16-fw768", 0, 0, 0, YC_W, 192, 768, 0},
+    {"csc16-fw1024", 0, 0, 0, YC_W, 128, 1024, 0},
+    {"csc16-fw256", 0, 0, 0, 240, 160, 256, 0},
+    {"csc16-video", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 1},
+};
+
+static const CvRange k_cv_late = {"csc16-late-5650", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 0};
+
+/* No decode after a set-up or a decode that failed: the rows left are SKIP, and yc_close frees everything. */
+static void cv_stop_unless(int ok)
+{
+    if (!ok && s_yc_ready == 5) {
+        s_yc_ready = 4;
+    }
+}
+
+static int hle_run(void)
+{
+    const int ready = yc_begin("csc16-load", "csc16-init", "csc16-memory");
+
+    /* As a game does it: the format before the first decode, then a switch before a decode. */
+    s_yc_format = k_cv_game[0].format;
+    yc_open("csc16-open");
+    const uint32_t size = yc_prepare("csc16-ycbcr", 1);
+    int ok = size > 128u;
+    cv_stop_unless(ok);
+    ok = yc_decode("csc16-decode-1", yc_decode_ycbcr) && ok;
+    ok = yc_decode("csc16-decode-2", yc_decode_ycbcr) && ok && s_yc_pictures > 0;
+    cv_convert(&k_cv_game[0], ok);
+    ok = ok && cv_format("csc16-decode-3", k_cv_game[1].format);
+    ok = yc_decode("csc16-decode-3", yc_decode_ycbcr) && ok;
+    cv_convert(&k_cv_game[1], ok);
+    ok = ok && cv_format("csc16-decode-4", k_cv_game[2].format);
+    ok = yc_decode("csc16-decode-4", yc_decode_ycbcr) && ok;
+    cv_convert(&k_cv_game[2], ok);
+
+    /* The pattern: first in the format of the last decode, then with a switch before every conversion. */
+    ok = ok && !s_mv_blocked;
+    cv_pattern("csc16-pattern", ok, size);
+    for (uint32_t i = 0u; i < sizeof(k_cv_ranges) / sizeof(k_cv_ranges[0]); i++) {
+        const CvRange *r = &k_cv_ranges[i];
+        cv_convert(r, ok && !s_mv_blocked && (i == 0u || cv_format(r->case_id, r->format)));
+    }
+    ok = ok && !s_mv_blocked && cv_format("csc16-decode-5", 3u);
+    ok = yc_decode("csc16-decode-5", yc_decode_ycbcr) && ok;
+    cv_pattern("csc16-pattern-again", ok, size);
+    cv_convert(&k_cv_late, ok && cv_format(k_cv_late.case_id, k_cv_late.format));
+    yc_stop("csc16-stop", ok, yc_stop_ycbcr);
+    cv_stop_unless(ok);
+
+    /* The first direct decode gives no picture, each one after it gives one (case 262). */
+    int direct = ok && !s_mv_blocked && cv_format("csc16-direct-1", 0u);
+    s_yc_pointer = s_cv_area;
+    direct = yc_decode("csc16-direct-1", yc_decode_direct) && direct;
+    direct = cv_direct("csc16-direct-2", "csc16-direct-5650", 0u, direct);
+    direct = cv_direct("csc16-direct-3", "csc16-direct-5551", 1u, direct);
+    direct = cv_direct("csc16-direct-4", "csc16-direct-4444", 2u, direct);
+    s_yc_pointer = s_cv_area;
+    yc_stop("csc16-direct-stop", direct, yc_stop_direct);
+    yc_close("csc16-close");
+
+    const int able = ready && !s_mv_blocked;
+    mv_row("csc16-finish", able, able ? yc_do("csc16-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
+    mv_unload_mpeg("csc16-unload");
+    if (s_mv_blocked) {
+        s_hle_main_thread = -1;     /* module_stop refuses: the helper thread is still inside the library */
+    }
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_CSC16 */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER

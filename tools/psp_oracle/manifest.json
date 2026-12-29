@@ -12439,6 +12439,22 @@
       "issues": [302],
       "risk": "medium; reads the probe's supplied PSMF input and writes only its private host0 output",
       "reset": "one PRX launch per probe; PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-MPEG-CSC16-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 305: sceMpegAvcCsc of a whole 480x272 picture into 5650, 5551 and 4444, and of other sizes, origins and frame widths. No hardware run is cited.",
+      "group": "media",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_mpeg_csc16.prx",
+      "apis": ["sceMpegAvcDecodeMode", "sceMpegAvcCsc", "sceMpegAvcDecodeYCbCr", "sceMpegAvcDecodeStopYCbCr", "sceMpegAvcDecode", "sceMpegAvcDecodeStop"],
+      "diagnostic_case_ids": ["hle-mpeg-csc16"],
+      "case_ids": ["csc16-*", "hle-mpeg-csc16-done"],
+      "invariant": "#302: which bytes of the destination each conversion changes. It holds one value before the call, with room for four bytes a pixel and 64 KiB before and behind; a row counts and hashes what changed. The planes hold the project's own series of bytes, and its conversion into 32 bits says which source pixel a 16-bit one is.",
+      "issues": [302],
+      "risk": "medium; a library call can hang, and later calls are skipped after a timeout. One conversion goes into video memory, which nothing shows in the game context. Writes only its private host0 output",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
     }
   ]
 }
