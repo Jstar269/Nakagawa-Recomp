@@ -1499,6 +1499,12 @@
         "player"
       ]
     },
+    "SAVES_FOLDER_NOT_WRITABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "SAVES_LAYOUT_ABSENT": {
       "stage": "run",
       "in": [
@@ -1530,6 +1536,12 @@
       ]
     },
     "SAVES_LAYOUT_RECORD_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_STICK_MISSING": {
       "stage": "run",
       "in": [
         "player"
@@ -2363,6 +2375,30 @@
       ]
     },
     "UPDATE_INSTALL_PATH": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_PERMISSION": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_CANCELLED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_NOT_THIS_APP": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_REFUSED": {
       "stage": "host",
       "in": [
         "player"

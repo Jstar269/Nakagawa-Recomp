@@ -327,13 +327,17 @@ add_executable(test_disc_verify
 )
 target_link_libraries(test_disc_verify PRIVATE nakagawa_core)
 add_test(NAME disc_verify_test COMMAND test_disc_verify)
-# It reads the bundled Redump list at assets/redump/redump-psp.zip, relative to the checkout.
+# The test locates the Redump list from the checkout or the installed source folder.
 set_tests_properties(disc_verify_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_nk_zip
     tests/native/test_nk_zip.c
     tests/native/native_test_isolation.c
+    # Its own copy, with the seam that counts the folder listings: the static nakagawa_core's
+    # seam-free one is then never pulled in.
+    src/core/nk_zip.c
 )
+target_compile_definitions(test_nk_zip PRIVATE NK_SAVES_TEST_SEAMS)
 target_link_libraries(test_nk_zip PRIVATE nakagawa_core)
 # The nested-header case counts reads by wrapping fread; MSVC's and Apple's linkers have no
 # --wrap, so there the test prints a SKIP for that count and runs the rest.
@@ -1250,23 +1254,30 @@ if(BUILD_PLAYER)
     if(NK_UPDATE_KEY_DEFINITIONS)
         target_compile_definitions(nakagawa_player PRIVATE ${NK_UPDATE_KEY_DEFINITIONS})
     endif()
+    # A release package holds the fonts, the music and the disc list once, in bin/assets beside its source/ (#5987).
+    set(NK_PLAYER_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+    if(CMAKE_CURRENT_SOURCE_DIR MATCHES "/source$" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../bin/assets")
+        set(NK_PLAYER_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/../bin/assets")
+    endif()
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/ui"
+            "${NK_PLAYER_ASSETS}/fonts/ui"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/fonts/ui"
         COMMENT "Staging the bundled UI font assets beside nakagawa_player"
         VERBATIM
     )
     add_custom_command(TARGET nakagawa_player POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/music/launcher/ChillLofi.ogg"
-            "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher/ChillLofi.ogg"
+            "${NK_PLAYER_ASSETS}/music/launcher/ChillLofi.ogg"
+            "${NK_PLAYER_ASSETS}/music/launcher/PROVENANCE.md"
+            "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher"
         COMMENT "Staging the launcher music's track beside nakagawa_player"
         VERBATIM
     )
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/redump"
+            "${NK_PLAYER_ASSETS}/redump"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/redump"
         COMMENT "Staging the bundled Redump PSP list beside nakagawa_player"
         VERBATIM
@@ -1437,6 +1448,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/videorec.c
     src/rt/replay_checkpoint.c
     src/rt/nkstate.c
+    src/rt/state_direct.c
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
@@ -1473,6 +1485,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/audio_resample.c
     src/rt/flash0_font.c
     src/rt/mp3_bridge.c
+    src/rt/nk_jpeg.c
     src/core/nk_xb.c
     src/core/nk_adhoc_relay.c
     src/core/nk_adhoc_net.c

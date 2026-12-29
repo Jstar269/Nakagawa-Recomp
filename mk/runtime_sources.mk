@@ -136,13 +136,14 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/videorec.c \
               src/rt/replay_checkpoint.c \
               src/rt/nkstate.c \
+              src/rt/state_direct.c \
               src/rt/cheats.c \
               src/core/nk_cheats.c \
               src/rt/ge_capture.c \
               src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
               $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
-              src/rt/mp3_bridge.c \
+              src/rt/mp3_bridge.c src/rt/nk_jpeg.c \
               src/core/nk_xb.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \
@@ -302,7 +303,7 @@ SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/hdr_pass.c src/rt/gp
                src/core/nk_shared_helpers.c src/core/nk_input_profile.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC)
 
 $(BUILD_DIR)/atrac3p_%.o: src/rt/atrac3p/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Imported FFmpeg n4.4 H.264 subset TUs. -w: upstream code, kept byte-identical, is not held to the
 # project warning set. HAVE_AV_CONFIG_H and the feature-test macros are what FFmpeg's own build
@@ -320,7 +321,7 @@ $(BUILD_DIR)/h264sub_nk_h264_api.o: src/rt/h264_ffmpeg_sub/nk_h264_api.c src/rt/
 	$(CC) -I$(H264_SUB_DIR) $(CFLAGS) $(H264_SUB_BUILD_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/atrac3p_bridge.o: src/rt/atrac3p_bridge.c src/rt/atrac3p_bridge.h src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Host-neutral translation units that can be compiled on Linux without SDL3, Vulkan, game
 # inputs, or generated code. This is deliberately an object-only portability gate, not a

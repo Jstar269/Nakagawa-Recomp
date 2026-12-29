@@ -606,7 +606,7 @@ def _vendored_directories() -> list[Path]:
 #: (``val vfpuTables = File(repoRoot, "assets/vfpu")``), so every asset path it builds from the checkout counts.
 _ASSET_COPIES = {
     "CMakeLists.txt": re.compile(r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/(assets(?:/[^"]+)?)"\s+"\$<TARGET_FILE_DIR:'),
-    "android/app/build.gradle.kts": re.compile(r'\brepoRoot(?:, "|\.resolve\("|\}?/)(assets(?:/[^"]+)?)"'),
+    "android/app/build.gradle.kts": re.compile(r'\b(?:repoRoot|playerRoot)(?:, "|\.resolve\("|\}?/)(assets(?:/[^"]+)?)"'),
 }
 _CMAKE_SET = re.compile(r'\bset\((\w+)\s+"([^"]*)"\)')
 #: Copied files the project wrote itself.

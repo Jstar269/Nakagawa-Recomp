@@ -12,6 +12,8 @@ import struct
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+if ROOT.name == "source" and (ROOT.parent / "bin/assets").is_dir():
+    ROOT = ROOT.parent / "bin"
 MANIFEST_PATH = ROOT / "assets/fonts/ui/manifest.json"
 UPSTREAM_COMMIT = "45e3d5269e4a17d823f6d84470bc084dc5ae46f6"
 

@@ -1175,6 +1175,11 @@ public class LauncherActivity extends SDLActivity {
         return new String[0];
     }
 
+    /** The launcher window that is open now, or null: AppUpdate asks Android from it. */
+    static LauncherActivity current() {
+        return sCurrent;
+    }
+
     /**
      * Starts one title's runtime in the ":title" process (TitleActivity). Called from native code
      * (nk_platform_spawn_process) with what a desktop launch passes to its child: the runtime's
@@ -1186,7 +1191,8 @@ public class LauncherActivity extends SDLActivity {
                                      String logPath, int launch) {
         LauncherActivity launcher = sCurrent;
         if (launcher == null) return false;
-        Intent intent = new Intent(launcher, TitleActivity.class);
+        Intent intent = new Intent(launcher,
+                TitleActivity.entry(NakagawaHost.deviceLandscape(launcher)));
         intent.putExtra(TitleActivity.EXTRA_LIBRARY, library);
         intent.putExtra(TitleActivity.EXTRA_ARGS, args);
         intent.putExtra(TitleActivity.EXTRA_ENV, env);

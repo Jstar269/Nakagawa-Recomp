@@ -21,6 +21,7 @@
 #ifndef REPLAY_CHECKPOINT_H
 #define REPLAY_CHECKPOINT_H
 
+#include "nkstate.h" /* NkStateIdentity: what a direct state binds itself to */
 #include "recomp.h"
 
 #include <stddef.h>
@@ -195,8 +196,8 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  *   SAVESTATE_SAVED frame=<f> bytes=<n> path=<file>
  *   SAVESTATE_REFUSED reason=<name> frame=<f> detail=<why>   the run goes on; nothing is written
  *
- * Refusals: not-quiet (a state still loading, or the on-screen keyboard or a dialog in the
- * game window open), user-file-write (the run wrote the Memory Stick or another user file,
+ * Refusals: not-quiet (a state still loading, or the on-screen keyboard, a dialog in the game
+ * window or sceJpeg open), user-file-write (the run wrote the Memory Stick or another user file,
  * sr_savestate_user_write), too-many-threads (the checkpoint does not fit), out-of-memory,
  * io-error, and the nkstate capture's own names.
  *
@@ -236,6 +237,9 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
 #define NKSTATE_RPLY_TAG "RPLY"
 #define NKSTATE_RPLY_VERSION 1u
 
+/* Replay cannot verify the open library's frame limits or slot. */
+int sr_jpeg_initialized(void);
+
 /* Every guest-driven write to the Memory Stick or another user file passes here first, before
  * the host file changes (sceIoOpen with write access, sceIoRemove, sceIoRename, sceIoMkdir,
  * sceIoRmdir, sceIoChstat, a savedata save, delete, recovery or directory creation, a registry
@@ -264,6 +268,23 @@ void sr_replay_test_serve_pad(const uint8_t stick[2]);
 void sr_savestate_request(void);
 /* 1 when this run is in save-state mode (SR_SAVESTATE_DIR or SR_LOADSTATE). */
 int sr_savestate_mode(void);
+
+/* SR_DIRECT_STATE=1 (state_direct.h): this module reads and checks the variables above, and
+ * neither records nor replays. */
+typedef struct SrDirectStateConfig {
+    const char *save_path; /* <SR_SAVESTATE_DIR>/<disc>-direct.nkstate; NULL: this run saves nothing */
+    const char *load_path; /* SR_LOADSTATE; NULL: this run starts from boot */
+    NkStateIdentity self;
+} SrDirectStateConfig;
+/* 1 and the configuration when the switch is on; a setting it cannot run with stops the run. */
+int sr_direct_state_config(SrDirectStateConfig *out);
+/* 1, once per request, when F2 or SR_SAVESTATE_AT has asked for a state by this VBLANK. */
+int sr_direct_state_asked(uint32_t vcount);
+/* SR_DIRECT_STATE_IMAGE, for a test: called when a direct state is taken or loaded, and
+ * written the first time only. */
+void sr_direct_state_image(void);
+/* The first VBLANK of SR_SAVESTATE_AT that sr_direct_state_asked has not been given yet, or 0. */
+uint32_t sr_direct_state_unreached(void);
 /* Implemented in sched.c: from now on, nonzero makes each delivered VBLANK wait for the host (live
  * play in save-state mode on the deterministic clock); 0 is the default. replay_checkpoint.c sets
  * it once the run is live, so sched.c needs nothing from this module. */

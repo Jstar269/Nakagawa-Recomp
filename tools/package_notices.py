@@ -14,10 +14,11 @@ closed if any bundled binary lacks a license record.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 import re
 import shutil
@@ -25,7 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any, Collection, NamedTuple
+from typing import Any, Callable, Collection, Concatenate, Iterator, NamedTuple, ParamSpec, TypeVar
 
 # Python's embeddable distribution, which the release ZIP bundles for BUILD PACKAGE, never puts the
 # script's own folder on sys.path (its ._pth file wins). tools/copy_build_assets.ps1 runs this script at
@@ -524,8 +525,10 @@ def parse_pe_imports(binary_path: Path) -> list[str]:
             if import_size != 0:
                 raise _pe_import_failure(binary_path, "empty import RVA has a nonzero size")
             return []
-        if import_size < 20 or import_size % 20:
-            raise _pe_import_failure(binary_path, "import table size is not a descriptor span")
+        # GNU ld records the size of the whole import section here, names and lookup tables included, so the
+        # table ends at its empty descriptor, not at a multiple of 20 (#5997).
+        if import_size < 20:
+            raise _pe_import_failure(binary_path, "import table size holds no descriptor")
 
         section_offset = optional_end
         sections: list[tuple[int, int, int, int]] = []
@@ -1095,8 +1098,94 @@ def _validate_spdx_id(spdx_id: Any, comp_type: str, comp_name: str) -> None:
 PROJECT_NOTICE_FILES = ("NOTICE.md", "CREDITS.md")
 
 
+def _wait_for_sole_writer(package_dir: Path) -> Callable[[], None]:
+    """Wait until no other process writes notices into ``package_dir``; return what lets the next one in."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        wait_object, wait_abandoned, wait_timeout = 0x0, 0x80, 0x102
+
+        folder = os.path.normcase(package_dir).encode("utf-8", "surrogatepass")
+        mutex = kernel32.CreateMutexW(None, False, f"Global\\nakagawa-notices-{hashlib.sha256(folder).hexdigest()}")
+        if not mutex:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            # Short waits, so that Ctrl+C still ends a build that waits.
+            while (state := kernel32.WaitForSingleObject(mutex, 200)) == wait_timeout:
+                pass
+            if state not in (wait_object, wait_abandoned):  # abandoned: its owner was killed, and it is ours now
+                raise ctypes.WinError(ctypes.get_last_error())
+        except BaseException:
+            kernel32.CloseHandle(mutex)
+            raise
+
+        def release() -> None:
+            kernel32.ReleaseMutex(mutex)
+            kernel32.CloseHandle(mutex)
+    else:
+        import fcntl
+
+        directory = os.open(package_dir, os.O_RDONLY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(directory)
+            raise
+
+        def release() -> None:
+            os.close(directory)
+    return release
+
+
+@contextlib.contextmanager
+def _sole_writer(package_dir: Path) -> Iterator[None]:
+    """Let one process at a time read ``package_dir`` and replace its notices; the next one waits (#6229).
+
+    Two launchers are staged into one build folder, by one make call or from two windows, and
+    :func:`_promote_notice_bundle` expects to be alone there. The lock is the system's own (a named
+    mutex on Windows, ``flock`` on the folder elsewhere): it ends with the process that holds it, so a
+    killed build leaves nothing that blocks the next one, and it puts no file into a package.
+    """
+    try:
+        release = _wait_for_sole_writer(package_dir)
+    except OSError as exc:
+        raise PackageRouteError(
+            "PACKAGE_BUILD_FAILED",
+            f"cannot replace the generated notice bundle ({type(exc).__name__})",
+        ) from exc
+    try:
+        yield
+    finally:
+        release()
+
+
+_Options = ParamSpec("_Options")
+_Result = TypeVar("_Result")
+
+
+def _one_at_a_time(
+    generate: Callable[Concatenate[Path, _Options], _Result],
+) -> Callable[Concatenate[Path, _Options], _Result]:
+    """Run ``generate`` for a package folder while no other process does."""
+    @wraps(generate)
+    def alone(package_dir: Path, /, *args: _Options.args, **kwargs: _Options.kwargs) -> _Result:
+        with _sole_writer(package_dir.resolve()):
+            return generate(package_dir, *args, **kwargs)
+    return alone
+
+
 def _promote_notice_bundle(package_dir: Path, staged_root: Path) -> None:
-    """Replace all generated notice outputs as a rollback-capable transaction."""
+    """Replace all generated notice outputs as a rollback-capable transaction.
+
+    The caller is the only one that writes notices into ``package_dir`` (:func:`_sole_writer`)."""
     outputs = ("THIRD_PARTY_NOTICES", "SOURCE.txt", "RELINK.md", "THIRD_PARTY_NOTICES.txt", *PROJECT_NOTICE_FILES)
     backup_root = staged_root / ".previous-notices"
     backup_root.mkdir()
@@ -1167,6 +1256,7 @@ def _is_package_executable(path: Path) -> bool:
     return parse_elf_dynamic(path).soname is None
 
 
+@_one_at_a_time
 def generate_package_notices(
     package_dir: Path,
     *,

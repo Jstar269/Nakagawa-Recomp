@@ -36,6 +36,9 @@ void iso_set_overlay(IsoOverlay overlay);
 /* Return the first physical LBA for stat. It does not imply that later
  * sections are contiguous. Pass the original lookup token to iso_read. */
 uint32_t iso_physical_lba(uint32_t lba_or_token);
+/* 1 ready (zeros for no disc), 0 pending, -1 read error. Only a fresh load may finish synchronously. */
+enum IsoDigestMode { ISO_CACHED, ISO_STEP, ISO_FINISH };
+int iso_digest(enum IsoDigestMode mode, uint8_t out[32]);
 /* Number of whole 2048-byte sectors in the open disc image. Returns 0 on success, -1 when no
  * image is open. */
 int iso_sector_count(uint32_t *out_sectors);

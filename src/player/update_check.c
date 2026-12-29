@@ -35,6 +35,9 @@
 #include <unistd.h>   /* access: the system's tar and the new player are programs */
 /* Install unpacks the Linux archive with the system's tar (#5102). */
 #define UPDATE_INSTALL_LINUX 1
+#elif defined(__ANDROID__)
+/* Install hands the verified APK to the system installer (#5102). */
+#define UPDATE_INSTALL_ANDROID 1
 #endif
 
 /* An install message in this host's words, chosen at run time (nk_platform.h): the Linux one
@@ -1744,6 +1747,9 @@ bool nk_update_install_supported(void) {
 #elif defined(UPDATE_INSTALL_LINUX)
     /* The one Linux release file is the x86-64 archive. */
     return UPDATE_BUILD_X64;
+#elif defined(UPDATE_INSTALL_ANDROID)
+    /* The system installer takes the APK (nk_platform_android_install_update). */
+    return true;
 #else
     return false;
 #endif
@@ -1751,7 +1757,7 @@ bool nk_update_install_supported(void) {
 
 bool nk_update_download_supported(void) {
     const NkHostKind host = nk_platform_host_kind();
-    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX;
+    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX || host == NK_HOST_ANDROID;
 }
 
 bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
@@ -1784,7 +1790,6 @@ bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char
     return written >= 0 && written < (int)archive_arg_size;
 }
 
-#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 /* Why the downloaded file was not unpacked. */
 typedef enum {
     ARCHIVE_UNREADABLE,   /* it could not be read, or there is nothing to compare it with */
@@ -1792,6 +1797,7 @@ typedef enum {
     ARCHIVE_CHANGED       /* not the file the download was verified as */
 } ArchiveProblem;
 
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateError *error) {
     if (problem == ARCHIVE_CHANGED) {
         set_error(error, "UPDATE_HASH_MISMATCH", NK_UI_STR(UPDATE_HASH_MISMATCH_TITLE),
@@ -1809,9 +1815,10 @@ static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateErr
 }
 #endif
 
-#if defined(UPDATE_INSTALL_WINDOWS)
-/* The downloaded ZIP, opened so that no other program can change or replace it while it is
-   open, when it is still the file the download was verified as; else NULL and why. */
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_ANDROID)
+/* The downloaded file when it is still the one the download was verified as; else NULL and why.
+   On Windows no other program can change or replace it while it is open. Android's is in the
+   app's own folder, and its installer compares the copy it installs again (AppUpdate.java). */
 static FILE *open_verified_archive(const char *path, const NkUpdateArchiveIdentity *identity,
                                    ArchiveProblem *problem) {
     NkSha256 hash;
@@ -1924,8 +1931,96 @@ done:
 }
 #endif
 
+typedef struct {
+    NkSemver running;
+    char name[sizeof(((NkUpdateRelease *)0)->zip_name)];   /* one APK to remove, or empty */
+} InstalledApkSearch;
+
+static bool find_installed_apk(const char *name, void *context) {
+    InstalledApkSearch *search = (InstalledApkSearch *)context;
+    char version[sizeof(((NkUpdateRelease *)0)->version)];
+    char expected[sizeof(search->name)];
+    NkSemver parsed;
+    const size_t length = strlen(name);
+    /* What the version "0" leaves of the name are the asset name's two ends: the version is what
+       stands between them. */
+    if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, "0", expected, sizeof(expected))) {
+        return true;
+    }
+    const size_t before = strcspn(expected, "0");
+    const size_t ends = strlen(expected) - 1u;
+    if (length <= ends || length - ends >= sizeof(version) || length >= sizeof(search->name)) {
+        return true;
+    }
+    memcpy(version, name + before, length - ends);
+    version[length - ends] = '\0';
+    if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, version, expected,
+                              sizeof(expected)) ||
+        strcmp(name, expected) != 0 || !nk_semver_parse(version, &parsed) ||
+        nk_semver_compare(&parsed, &search->running) > 0) {
+        return true;
+    }
+    memcpy(search->name, name, length + 1u);
+    return false;
+}
+
+size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *running_version) {
+    InstalledApkSearch search;
+    char path[NK_MAX_PATH];
+    size_t removed = 0u;
+    if (!downloads_dir || !nk_semver_parse(running_version, &search.running)) return 0u;
+    /* One look per file: a folder is not changed while it is being listed. */
+    for (;;) {
+        search.name[0] = '\0';
+        (void)nk_platform_list_files(downloads_dir, find_installed_apk, &search);
+        if (!search.name[0] ||
+            snprintf(path, sizeof(path), "%s%c%s", downloads_dir, nk_platform_path_separator(),
+                     search.name) >= (int)sizeof(path) ||
+            nk_remove_utf8(path) != 0) {
+            return removed;
+        }
+        removed++;
+    }
+}
+
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
+    clear_error(error);
+    if (error) {
+        /* Each of these messages tells the player to choose Install again, so the checked
+           download stays and Install stays on the page. */
+        error->retry_install = outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
+                               outcome == NK_ANDROID_UPDATE_CANCELLED ||
+                               outcome == NK_ANDROID_UPDATE_NO_WINDOW;
+    }
+    switch (outcome) {
+        case NK_ANDROID_UPDATE_INSTALLED:
+            return true;
+        case NK_ANDROID_UPDATE_NEEDS_PERMISSION:
+            set_error(error, "UPDATE_INSTALL_PERMISSION", NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_CANCELLED:
+            set_error(error, "UPDATE_INSTALL_CANCELLED", NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NOT_THIS_APP:
+            set_error(error, "UPDATE_INSTALL_NOT_THIS_APP", NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NO_WINDOW:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_FAILED:
+        default:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_REFUSED_BODY));
+            return false;
+    }
+}
+
 bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity) {
-#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX) || defined(UPDATE_INSTALL_ANDROID)
     ArchiveProblem problem;
     FILE *verified = open_verified_archive(zip_path, identity, &problem);
     if (!verified) return false;
@@ -2144,6 +2239,18 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     }
     return true;
 #endif
+#elif defined(UPDATE_INSTALL_ANDROID)
+    (void)target_dir;
+    (void)log_path;
+    if (!zip_path || !zip_path[0] || !nk_platform_file_exists(zip_path)) {
+        set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
+                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY));
+        return false;
+    }
+    /* The digest Download authenticated: the system installer gets the APK only if the staged
+       copy still matches it. */
+    return nk_update_android_install_outcome(
+        nk_platform_android_install_update(zip_path, identity ? identity->sha256 : NULL), error);
 #else
     (void)zip_path;
     (void)target_dir;

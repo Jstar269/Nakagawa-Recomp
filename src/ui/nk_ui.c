@@ -244,6 +244,12 @@ struct NkUi {
     } backdrop;
     double now_s;
     double input_read_s;        /* nk_ui_input_read's last */
+    /* The waves' rest (NK_UI_WAVES_REST_S): the frame time of the last input, the seconds they
+       have rested in all, and an input pushed since the last frame. */
+    double waves_input_s;
+    double waves_rested_s;
+    bool waves_input_pending;
+    bool waves_clock_started;
     double final_wait_s;        /* how long a NK_UI_BUTTON_FINAL button takes no press */
     double frame_delta_s;       /* seconds since the previous frame; 0 on the first */
     double frame_period_s;      /* the display's own frame (nk_ui_set_frame_period); 0 unset */
@@ -307,6 +313,8 @@ bool nk_ui_clay_set_dimensions(void *clay, float width, float height, float dens
 int nk_ui_clay_device_px(int logical_px, float density, float text_scale);
 float nk_ui_clay_device_spacing(float spacing, float density, float text_scale);
 float nk_ui_clay_layout_spacing(float letter_spacing);
+float nk_ui_clay_word_px(void *clay, int font, int device_px, const char *text,
+                         const char *word, size_t length, float alone);
 float nk_ui_clay_line_height(float line_height, int size_px, float text_scale);
 bool nk_ui_clay_begin(void *clay);
 bool nk_ui_clay_open_floating(void *clay, NkUiId id, const NkUiLayout *layout,
@@ -800,6 +808,10 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     if (ui == NULL || event == NULL) {
         return;
     }
+    if (event->type != NK_UI_EV_DEVICE &&
+        (event->type != NK_UI_EV_SCROLL || (isfinite(event->y) && event->y != 0.0f))) {
+        ui->waves_input_pending = true;   /* a press, a move or a push of the stick (#4027) */
+    }
     if (event->type == NK_UI_EV_SCROLL) {
         /* A state, not a press: only the newest counts, so none waits in the queue. */
         ui->stick_push = isfinite(event->y) ? fmaxf(-1.0f, fminf(1.0f, event->y)) : 0.0f;
@@ -971,6 +983,18 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_delta_s = ui->frame_clock_started && now_s > ui->now_s ? now_s - ui->now_s : 0.0;
     ui->frame_clock_started = true;
     ui->now_s = now_s;
+    /* The waves count their rest from the first frame and from each frame after an input; the
+       time they rested is left out of their clock, so they move on from where they stopped. */
+    if (!ui->waves_clock_started) {
+        ui->waves_clock_started = true;
+        ui->waves_input_s = now_s;
+    } else if (ui->waves_input_pending && now_s >= ui->waves_input_s) {
+        if (now_s - ui->waves_input_s > NK_UI_WAVES_REST_S) {
+            ui->waves_rested_s += now_s - ui->waves_input_s - NK_UI_WAVES_REST_S;
+        }
+        ui->waves_input_s = now_s;
+    }
+    ui->waves_input_pending = false;
     nk_ui_final_frame(ui, now_s);
     /* Once a frame, as Clay's lifecycle asks: the layout under a still pointer
        may have moved. A frame whose events told Clay already keeps that state,
@@ -1473,9 +1497,11 @@ bool nk_ui_text_covers(const NkUi *ui, int font, uint32_t codepoint) {
     return true;
 }
 
-/* A run's width in layout units as Clay lays it out: measured at its text size. */
-static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
-                                   const char *text, size_t length) {
+/* A run's width in layout units as Clay lays it out: measured at its text size. `whole` is the
+   text it is a part of, or NULL: after a space there, it counts as it adds to its line, which can
+   be a pixel more than alone (nk_ui_clay_word_width). */
+static float nk_ui_measure_part(const NkUi *ui, const NkUiTextStyle *style, const char *whole,
+                                const char *text, size_t length) {
     int device_px = nk_ui_clay_device_px(style->size_px, ui->scale.density, ui->text_scale);
     NkUiTextSize size;
     float spacing;
@@ -1491,8 +1517,16 @@ static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
     spacing = nk_ui_clay_device_spacing(nk_ui_clay_layout_spacing(style->letter_spacing),
                                         ui->scale.density, ui->text_scale);
     if (!isfinite(size.width) || size.width < 0.0f) size.width = 0.0f;
+    /* Never less than alone: the first piece can go to a line of its own. */
+    size.width = fmaxf(size.width, nk_ui_clay_word_px(ui->clay, style->font, device_px, whole, text,
+                                                      length, size.width));
     return (size.width + (spacing > 0.0f ? spacing * (float)count : 0.0f)) /
            ui->scale.density;
+}
+
+static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
+                                   const char *text, size_t length) {
+    return nk_ui_measure_part(ui, style, NULL, text, length);
 }
 
 float nk_ui_text_scale(const NkUi *ui) {
@@ -1608,13 +1642,13 @@ static bool nk_ui_cut_ok(const char *text, size_t start, size_t at, size_t end) 
     return !nk_ui_joins_before(nk_ui_utf8_next(&next, text + end));
 }
 
-/* The end of the longest piece of text[start, end) that fits max_width, at a place it may be
-   cut; `start` when not even the first letter fits. */
+/* The end of the longest piece of text[start, end) that fits max_width where it stands, at a
+   place it may be cut; `start` when not even the first letter fits. */
 static size_t nk_ui_fit_end(const NkUi *ui, const NkUiTextStyle *style, const char *text,
                             size_t start, size_t end, float max_width) {
     size_t fits = start;
     size_t over = end;
-    if (nk_ui_measure_logical(ui, style, text + start, end - start) <= max_width) return end;
+    if (nk_ui_measure_part(ui, style, text, text + start, end - start) <= max_width) return end;
     for (;;) {
         size_t mid = fits + (over - fits) / 2u;
         while (mid > fits && !nk_ui_cut_ok(text, start, mid, end)) --mid;
@@ -1623,7 +1657,7 @@ static size_t nk_ui_fit_end(const NkUi *ui, const NkUiTextStyle *style, const ch
             while (mid < over && !nk_ui_cut_ok(text, start, mid, end)) ++mid;
             if (mid >= over) return fits;
         }
-        if (nk_ui_measure_logical(ui, style, text + start, mid - start) <= max_width) {
+        if (nk_ui_measure_part(ui, style, text, text + start, mid - start) <= max_width) {
             fits = mid;
         } else {
             over = mid;
@@ -1791,14 +1825,20 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
     out = NULL;
     while (cursor < length) {
         size_t word_end = cursor;
-        size_t piece = cursor;
         while (word_end < length && shown[word_end] != ' ' && shown[word_end] != '\n') {
             ++word_end;
         }
-        while (word_end > piece &&
-               nk_ui_measure_logical(ui, style, shown + piece, word_end - piece) > max_width) {
-            size_t cut = nk_ui_break_point(ui, style, shown, piece, word_end, max_width);
-            if (cut >= word_end) break;
+        while (word_end > cursor) {
+            /* The word is measured where the layout will read it, in the text broken so far. */
+            const char *text_so_far = out != NULL ? out : shown;
+            const size_t start = out != NULL ? used : cursor;
+            const size_t end = start + (word_end - cursor);
+            size_t cut;
+            if (out != NULL) memcpy(out + used, shown + cursor, word_end - cursor);
+            if (nk_ui_measure_part(ui, style, text_so_far, text_so_far + start, end - start) <=
+                max_width) break;
+            cut = nk_ui_break_point(ui, style, text_so_far, start, end, max_width);
+            if (cut >= end) break;
             if (out == NULL) {
                 /* The first break: copy what came before it into the frame's storage. */
                 out = nk_ui_frame_bytes(ui, cap);
@@ -1807,18 +1847,16 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
                                "No memory was left for the frame's text.");
                     return "";
                 }
-                memcpy(out, shown, piece);
-                used = piece;
+                memcpy(out, shown, cut);
             }
-            memcpy(out + used, shown + piece, cut - piece);
-            used += cut - piece;
+            cursor += cut - start;
+            used = cut;
             out[used++] = '\n';
-            piece = cut;
         }
         if (word_end < length) ++word_end; /* the space or line break after it */
         if (out != NULL) {
-            memcpy(out + used, shown + piece, word_end - piece);
-            used += word_end - piece;
+            memcpy(out + used, shown + cursor, word_end - cursor);
+            used += word_end - cursor;
         }
         cursor = word_end;
     }
@@ -2794,6 +2832,19 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
     return true;
 }
 
+/* The waves' own clock: the frame time less the time they rested, held while they rest. */
+static double nk_ui_waves_clock(const NkUi *ui) {
+    double at = ui->now_s;
+    if (ui->waves_clock_started && at - ui->waves_input_s > NK_UI_WAVES_REST_S) {
+        at = ui->waves_input_s + NK_UI_WAVES_REST_S;
+    }
+    return at - ui->waves_rested_s;
+}
+
+static bool nk_ui_waves_resting(const NkUi *ui) {
+    return ui->waves_clock_started && ui->now_s - ui->waves_input_s >= NK_UI_WAVES_REST_S;
+}
+
 void nk_ui_pages(NkUi *ui, bool change, NkUiPage out, NkUiPage in, NkUiRect mark_from,
                  float glide, float level) {
     if (change) {
@@ -2841,7 +2892,8 @@ bool nk_ui_waves_element(NkUi *ui, NkUiId id, NkUiRect rect, unsigned tint_index
     /* The waves step at 30 Hz (NK_UI_MOTION_WAVE_FRAME), so a backend can keep
        the last frame for every UI redraw in between. */
     nk_ui_waves_command(ui->prefs.reduce_motion ? NK_UI_STILL_TIME_S :
-                            floor(ui->now_s / NK_UI_MOTION_WAVE_FRAME) * NK_UI_MOTION_WAVE_FRAME,
+                            floor(nk_ui_waves_clock(ui) / NK_UI_MOTION_WAVE_FRAME) *
+                                NK_UI_MOTION_WAVE_FRAME,
                         (float)(bounds.x1 - bounds.x0), (float)(bounds.y1 - bounds.y0),
                         &ui->wave_palette, &ui->waves.command);
     ui->waves.command.level = ui->wave_level;
@@ -3110,19 +3162,24 @@ bool nk_ui_laid_out(const NkUi *ui) {
 bool nk_ui_next_wake(const NkUi *ui, double *at_s) {
     /* The waves' step rate (NK_UI_MOTION_WAVE_FRAME); 1 / (1 / 30.0) is 30.0 exactly. */
     const double rate = 1.0 / NK_UI_MOTION_WAVE_FRAME;
-    double frame;
-    if (ui == NULL || !ui->waves.active || ui->prefs.reduce_motion) {
+    double frame, at, rest_at;
+    if (ui == NULL || !ui->waves.active || ui->prefs.reduce_motion || nk_ui_waves_resting(ui)) {
         return false;
     }
-    if (!isfinite(ui->now_s * rate)) {
+    if (!isfinite(nk_ui_waves_clock(ui) * rate)) {
         return false;
     }
-    frame = floor(ui->now_s * rate) + 1.0;
+    frame = floor(nk_ui_waves_clock(ui) * rate) + 1.0;
     if (!isfinite(frame)) {
         return false;
     }
+    /* The next step on the waves' clock, but no later than their rest begins, so that the
+       picture they hold is drawn. */
+    at = frame / rate + ui->waves_rested_s;
+    rest_at = ui->waves_input_s + NK_UI_WAVES_REST_S;
+    if (at > rest_at) at = rest_at;
     if (at_s != NULL) {
-        *at_s = frame / rate;
+        *at_s = at;
     }
     return true;
 }

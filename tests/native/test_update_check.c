@@ -4090,6 +4090,58 @@ static bool make_dir_link(const char *link, const char *target) {
 #endif
 }
 
+/* Android (#5381 review): the APK a finished install came from goes when the new version
+   starts, and nothing else in the folder does. */
+static void test_installed_apks_go(void) {
+    static const struct {
+        const char *name;
+        bool goes;   /* while 0.1.1 runs */
+    } files[] = {
+        {"nakagawa-recomp-0.1.0-android-arm64.apk", true},
+        {"nakagawa-recomp-0.1.1-android-arm64.apk", true},
+        {"nakagawa-recomp-0.1.1-rc.1-android-arm64.apk", true},
+        /* Downloaded and not installed yet. */
+        {"nakagawa-recomp-0.1.2-android-arm64.apk", false},
+        /* Not a file Download names: another build, another name, no version. */
+        {"nakagawa-recomp-0.1.0-windows-x64.zip", false},
+        {"nakagawa-recomp-0.1.0-android-arm64.apk.part", false},
+        {"my-nakagawa-recomp-0.1.0-android-arm64.apk", false},
+        {"xxxxxxxx-xxxxxx-0.1.0-android-arm64.apk", false},
+        {"nakagawa-recomp-android-arm64.apk", false},
+        {"nakagawa-recomp-old-android-arm64.apk", false},
+        {"notes.txt", false},
+    };
+    const char sep = nk_platform_path_separator();
+    char downloads[NATIVE_TEST_PATH_MAX + 24];
+    char path[NATIVE_TEST_PATH_MAX + 96];
+    char folder[NATIVE_TEST_PATH_MAX + 96];
+    uint64_t size = 0;
+    snprintf(downloads, sizeof(downloads), "%s%cinstalled-apks", native_test_get_root(), sep);
+    /* No folder yet: nothing was ever downloaded. */
+    assert(nk_update_remove_installed_apks(downloads, "0.1.1") == 0u);
+    snprintf(folder, sizeof(folder), "%s%cnakagawa-recomp-0.0.9-android-arm64.apk", downloads, sep);
+    assert(nk_platform_mkdir_p(folder));   /* a folder of such a name stays */
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s%c%s", downloads, sep, files[i].name);
+        write_file(path);
+    }
+    /* A version that can't be compared removes nothing. */
+    assert(nk_update_remove_installed_apks(downloads, "unknown") == 0u);
+    assert(nk_update_remove_installed_apks(downloads, NULL) == 0u);
+    assert(nk_update_remove_installed_apks(NULL, "0.1.1") == 0u);
+    /* A development build of 0.1.1 is older than 0.1.1. */
+    assert(nk_update_remove_installed_apks(downloads, "0.1.0-dev") == 0u);
+    assert(nk_update_remove_installed_apks(downloads, "0.1.1") == 3u);
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s%c%s", downloads, sep, files[i].name);
+        assert(nk_platform_file_exists(path) == !files[i].goes);
+    }
+    assert(nk_platform_inspect_entry(folder, &size) == NK_ENTRY_DIRECTORY);
+    assert(nk_update_remove_installed_apks(downloads, "0.1.1") == 0u);
+    assert(nk_platform_remove_tree(downloads, NULL));
+    printf("[UPDATE_CHECK_TEST] an installed APK goes and nothing else: PASS\n");
+}
+
 static void test_install_folder(void) {
     char sep = nk_platform_path_separator();
     char games[NATIVE_TEST_PATH_MAX + 8];
@@ -4256,6 +4308,44 @@ static void test_install_folder(void) {
 #endif
     }
     printf("[UPDATE_CHECK_TEST] install folder: PASS\n");
+}
+
+/* Install on Android (part 5 of #5102): what the system installer answered becomes the page's
+   result. Only an install Android finished succeeds; the player's own Cancel on Android's prompt,
+   the permission still to give, another certificate and a refusal each name what happened, and
+   an answer the app does not know is a refusal, never a success. */
+static void test_android_install_outcomes(void) {
+    static const struct {
+        int outcome;
+        bool ok;
+        const char *code;
+    } cases[] = {
+        {NK_ANDROID_UPDATE_INSTALLED, true, ""},
+        {NK_ANDROID_UPDATE_NEEDS_PERMISSION, false, "UPDATE_INSTALL_PERMISSION"},
+        {NK_ANDROID_UPDATE_CANCELLED, false, "UPDATE_INSTALL_CANCELLED"},
+        {NK_ANDROID_UPDATE_NOT_THIS_APP, false, "UPDATE_INSTALL_NOT_THIS_APP"},
+        {NK_ANDROID_UPDATE_FAILED, false, "UPDATE_INSTALL_REFUSED"},
+        {NK_ANDROID_UPDATE_NO_WINDOW, false, "UPDATE_INSTALL_REFUSED"},
+        {42, false, "UPDATE_INSTALL_REFUSED"},
+        {-1, false, "UPDATE_INSTALL_REFUSED"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        NkUpdateError error;
+        snprintf(error.code, sizeof(error.code), "STALE");
+        assert(nk_update_android_install_outcome(cases[i].outcome, &error) == cases[i].ok);
+        assert(strcmp(error.code, cases[i].code) == 0);
+        assert(error.retry_install == (cases[i].outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
+                                       cases[i].outcome == NK_ANDROID_UPDATE_CANCELLED ||
+                                       cases[i].outcome == NK_ANDROID_UPDATE_NO_WINDOW));
+        assert(cases[i].ok ? error.message[0] == '\0' : error.message[0] != '\0');
+        assert(cases[i].ok ? error.title[0] == '\0' : error.title[0] != '\0');
+    }
+    {
+        NkUpdateError error;
+        assert(!nk_update_android_install_outcome(NK_ANDROID_UPDATE_CANCELLED, &error));
+        assert(strstr(error.message, "Nothing was changed") != NULL);
+    }
+    printf("[UPDATE_CHECK_TEST] android install outcomes: PASS\n");
 }
 
 /* An install interrupted mid-unpack leaves "<target>.partial" behind; the next try must
@@ -5785,6 +5875,7 @@ int main(int argc, char **argv) {
     test_recorded_release_list();
     test_synthetic_release_lists();
     test_release_targets();
+    test_installed_apks_go();
     test_nightly_versions();
     test_short_notes();
     test_checksums();
@@ -5797,6 +5888,7 @@ int main(int argc, char **argv) {
     test_linux_transport();
     test_install_folder();
     test_interrupted_install_staging();
+    test_android_install_outcomes();
     test_move_staging_waits();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();

@@ -2483,7 +2483,8 @@ jobs:
           done
 
       # #4975: the UI-test player adds a disc, builds its package, opens it and presses Play, and
-      # the test checks the frames the guest presented. A skip is not a pass: a bare OK is needed.
+      # the test checks the frames the guest presented. #4266: on a packed copy, as the Windows ZIP
+      # is, it unpacks the build tools first. A skip is not a pass: a bare OK is needed.
       - name: Run the Linux player package route
         if: matrix.part == 'routes'
         timeout-minutes: 20
@@ -2497,6 +2498,7 @@ jobs:
           PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
             python -m unittest -v \
             test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player \
+            test_player_package_route.TestPlayerPackageRoute.test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself \
             2>&1 | tee "$log"
           tail -n 1 "$log" | grep -qx 'OK'
 
@@ -4141,7 +4143,8 @@ jobs:
     # 13 to 22 minutes there) and the slowest passes of player and cosim (13.6 and 16.0)
     # were closer to their limits than to half of them: each limit is now about
     # twice its group's slowest successful run, routes 50, cosim 35, player 30. The launcher's
-    # 699 window tests then took 22 minutes and player ran into its 30 (#6159), so it has 60.
+    # 699 window tests then took 22 minutes and player ran into its 30 (#6159), so it has 60;
+    # routes has 85, since its passes took up to 44.2 minutes then (#6195).
     strategy:
       fail-fast: false
       matrix:
@@ -4157,7 +4160,7 @@ jobs:
             timeout: 85
           - group: routes
             parts: [routes]
-            timeout: 50
+            timeout: 85
           - group: cosim
             parts: [cosim]
             timeout: 35

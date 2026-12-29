@@ -3906,6 +3906,11 @@ class GateCodeTests(unittest.TestCase):
         # history_audit.py do), and it loads the analyzer and code generator, about 30 modules that
         # would all need the approval for every change.
         ("tools/build_public_export.py", "tools/verify_sbom.py"),
+        # Inside --artifact on a Windows ZIP that holds its source tree packed (#4266), which the maintainer runs on a
+        # finished ZIP and no workflow does. It decides about no file: each one is compared with the reference before.
+        # It computes the four digests at the head of the ZIP's unpack list, and loads the same analyzer and code
+        # generator modules.
+        ("tools/publish_audit.py", "tools/nk_core/package_cache.py"),
     }
     @classmethod
     def setUpClass(cls) -> None:

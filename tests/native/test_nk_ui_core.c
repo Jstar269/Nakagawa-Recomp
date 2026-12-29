@@ -245,12 +245,12 @@ static int text_size_runs(const NkUiDrawList *list, uint32_t id) {
 
 /* A text backend that measures as a font engine does: each character advances the pen by a
    fraction of a pixel (a space and a narrow letter about a quarter of the size, any other
-   character about half), and a run's width is the whole pixels of the sum. */
+   character about half), and a run's width is the whole pixels of the sum, or the next whole
+   pixel with `user` set. */
 static NkUiTextSize whole_pixel_measure(void *user, int font, int px, const char *text,
                                         size_t length) {
     NkUiTextSize measured = {0.0f, 0.0f, 0.0f};
     float pen = 0.0f;
-    (void)user;
     (void)font;
     if (text == NULL || px <= 0) return measured;
     for (size_t i = 0u; i < length; ++i) {
@@ -259,7 +259,7 @@ static NkUiTextSize whole_pixel_measure(void *user, int font, int px, const char
         pen += (c == ' ' ? 0.25f : c != 0u && strchr("iljtf.,;'", (int)c) != NULL ? 0.24f : 0.52f) *
                (float)px;
     }
-    measured.width = floorf(pen);
+    measured.width = user != NULL ? ceilf(pen) : floorf(pen);
     measured.height = (float)px;
     measured.baseline = (float)px * 0.8f;
     return measured;
@@ -451,7 +451,12 @@ static const NkUiDrawList *broken_lines_frame(NkUi *ui, const char *text, float 
         shown = nk_ui_text_break(ui, text, &body, width);
         (void)snprintf(broken, cap, "%s", shown);
         if (nk_ui_begin_container(ui, 6u, &layout, NULL)) {
-            nk_ui_text(ui, 7u, shown, &body);
+            /* A box that fits its text is as wide as the layout counts the text's widest word. */
+            layout.width = (NkUiSizing){NK_UI_SIZE_FIT, 0.0f, 0.0f, 0.0f};
+            if (nk_ui_begin_container(ui, 8u, &layout, NULL)) {
+                nk_ui_text(ui, 7u, shown, &body);
+                nk_ui_end_container(ui);
+            }
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
@@ -573,7 +578,9 @@ static int test_text_clamp_cuts_a_long_word(void) {
    at least half the line, a word with a multi-byte letter never inside that letter, words
    that fit are left whole for the layout to wrap, and text with no word too wide is given
    back as it is. In columns from 4 px (narrower than any letter: one letter a line) to
-   420 px. Failing before: the layout put the long word on one line wider than the box. */
+   420 px. Failing before: the layout put the long word on one line wider than the box; and
+   after a space ("Folder: C:/...") it counted the word's first piece a pixel wider than the
+   break did, so a page that grows with its text grew past the window. */
 static int test_text_break_keeps_every_line_in_its_box(void) {
     static const char *const texts[] = {
         "ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD",
@@ -602,7 +609,13 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
             size_t used = 0u;
             size_t wanted = 0u;
             char message[300];
-            CHECK(list != NULL, "lay out the broken text");
+            NkUiRect box;
+            CHECK(list != NULL && nk_ui_element_rect(ui, 8u, &box), "lay out the broken text");
+            (void)snprintf(message, sizeof(message),
+                           "in a %d px column the text takes %.0f px: \"%.200s\"", width,
+                           (double)box.w, broken);
+            /* One letter is the least a column shows. */
+            CHECK(box.w <= (float)width || width < 12, message);
             for (uint32_t i = 0u; i < list->ncmd; ++i) {
                 const NkUiDrawCmd *cmd = &list->cmd[i];
                 const NkUiTextRun *run = cmd->kind == NK_UI_DRAW_TEXT
@@ -670,6 +683,15 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
         CHECK(nk_ui_text_break(ui, texts[0], &body, 100.0f)[0] == '\0',
               "nk_ui_text_break outside a frame gives \"\"");
     }
+    nk_ui_destroy(ui);
+    /* With widths rounded up, eleven letters add 68 px beside the "A" and are 69 px alone, on
+       the next line. Failing before: they were one piece. */
+    whole.user = &whole;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL && broken_lines_frame(ui, "A abcdefghijklmnopqrstuvwxyz", 68.0f, broken,
+                                           sizeof(broken)) != NULL, "measure with widths rounded up");
+    CHECK(strncmp(broken, "A abcdefghij", 12u) == 0 && strstr(broken, "abcdefghijk") == NULL,
+          "a broken word's first piece also fits a line of its own");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -1000,6 +1022,86 @@ static int test_overlay_rejects_waves(void) {
           "overlay host returns false for waves instead of aborting");
     CHECK(nk_ui_end(ui) != NULL, "overlay frame still completes");
     CHECK(!nk_ui_next_wake(ui, &wake), "overlay frame schedules no wave wake");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* One launcher frame with the waves at `now_s`, after `input` was pushed (NULL: none). Gives the
+   phase of their first ribbon, or -1 when no waves were drawn, and whether a wave wake is set. */
+static double waves_rest_frame(NkUi *ui, double now_s, const NkUiEvent *input, bool *wakes,
+                               double *wake_at) {
+    const NkUiDrawList *list;
+    double phase = -1.0;
+    size_t i;
+    if (input != NULL) nk_ui_push_event(ui, input);
+    nk_ui_begin(ui, now_s);
+    (void)nk_ui_waves_element(ui, 9u, (NkUiRect){0.0f, 0.0f, 64.0f, 64.0f}, 0u);
+    list = nk_ui_end(ui);
+    for (i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_CUSTOM && cmd->custom_kind == NK_UI_CUSTOM_WAVES) {
+            phase = ((const NkUiWavesCommand *)cmd->custom)->phase[0][0];
+        }
+    }
+    *wakes = nk_ui_next_wake(ui, wake_at);
+    return phase;
+}
+
+static double waves_phase_at(double clock_s) {
+    NkUiWavePalette palette;
+    NkUiWavesCommand command;
+    memset(&command, 0, sizeof(command));
+    if (!nk_ui_waves_palette(0u, &palette)) return -2.0;
+    nk_ui_waves_command(floor(clock_s / NK_UI_MOTION_WAVE_FRAME) * NK_UI_MOTION_WAVE_FRAME,
+                        64.0f, 64.0f, &palette, &command);
+    return command.phase[0][0];
+}
+
+/* #4027 (the owner's decision of 2026-12-28): the waves behind the launcher stop after 30
+   seconds without input, schedule no wake while they rest, and move on from where they stopped
+   at the next press. A gamepad that is plugged in is no press. */
+static int test_waves_rest_without_input(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiEvent press, device;
+    NkUi *ui;
+    bool wakes = false;
+    double wake = 0.0, phase;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    memset(&press, 0, sizeof(press));
+    press.type = NK_UI_EV_NAV;
+    press.dir = NK_UI_DIR_DOWN;
+    press.down = true;
+    memset(&device, 0, sizeof(device));
+    device.type = NK_UI_EV_DEVICE;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create launcher context for the waves' rest");
+    phase = waves_rest_frame(ui, 100.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(100.0) && wakes, "#4027: the waves move from the first frame");
+    phase = waves_rest_frame(ui, 129.5, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(129.5) && wakes && wake <= 130.0 + 1e-9,
+          "#4027: 29.5 s without input, the waves still move and wake for their last step");
+    phase = waves_rest_frame(ui, 130.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && !wakes,
+          "#4027: at 30 s without input the waves stop and set no wake");
+    phase = waves_rest_frame(ui, 500.0, &device, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && !wakes,
+          "#4027: resting, they hold where they stopped, and a device plugged in is no press");
+    phase = waves_rest_frame(ui, 900.0, &press, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && wakes,
+          "#4027: the next press moves them on from where they stopped, with no jump");
+    phase = waves_rest_frame(ui, 910.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(140.0) && wakes,
+          "#4027: after the press they move again on their own clock");
+    (void)waves_rest_frame(ui, 925.0, &press, &wakes, &wake);
+    phase = waves_rest_frame(ui, 950.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(180.0) && wakes,
+          "#4027: each press starts the 30 s anew");
+    phase = waves_rest_frame(ui, 990.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(185.0) && !wakes,
+          "#4027: 30 s after the last press they rest again");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -5226,6 +5328,7 @@ int main(int argc, char **argv) {
         !test_word_measure_reads_a_bounded_context() ||
         !test_explicit_ui_scale_values() || !test_typed_prefs_and_events() ||
         !test_theme_access() || !test_overlay_rejects_waves() ||
+        !test_waves_rest_without_input() ||
         !test_container_return_contract() || !test_backend_declarations() ||
         !test_rounding_edges() || !test_progress_sweep() || !test_focused_button_activation() ||
         !test_input_waits_for_a_new_screen_layout() ||

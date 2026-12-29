@@ -17,6 +17,9 @@ extern "C" {
 /* The time a still picture is drawn at: Reduce motion holds the waves here, and a
    --screenshot capture draws the whole launcher at it (#2124). */
 #define NK_UI_STILL_TIME_S 37.0
+/* The waves rest after this long without input and move on, from where they stopped, at the next
+   input (#4027, the owner's decision of 2026-12-28). A resting launcher schedules no wave wake. */
+#define NK_UI_WAVES_REST_S 30.0
 
 typedef struct NkUi NkUi;
 typedef struct NkUiTheme NkUiTheme;

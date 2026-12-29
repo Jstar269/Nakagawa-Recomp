@@ -1252,27 +1252,12 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             float d[4] = {0, 0, 0, 0};
             if (sl == cl) { for (int i = 0; i < n; i++) d[i] = sine; }
             else d[sl] = sine;
-            if (((vd >> 2) & 7) == ((vs >> 2) & 7)) {
-                /* dest overlaps the source matrix: if the angle register is one of the dest
-                 * registers, hardware reads it back after the sine and zero lanes are written (reg
-                 * numbers, not physical indices, per PPSSPP GetVectorRegs comparison) */
-                uint8_t dn[4]={0};
-                int mtx = (vd >> 2) & 7, col = vd & 3, row;
-                if (n == 2) row = (vd >> 5) & 2;
-                else if (n == 3) row = (vd >> 6) & 1;
-                else row = (vd >> 5) & 2;
-                int transpose = (vd >> 5) & 1;
-                for (int i = 0; i < n; i++) {
-                    int r = (mtx << 2);
-                    if (transpose) r += ((row+i)&3) | (col<<5);
-                    else r += col | (((row + i) & 3) << 5);
-                    dn[i] = (uint8_t)r;
-                }
-                for (int i = 0; i < n; i++)
-                    if (vs == dn[i]) { cosine = sr_vfpu_cos(d[i]); break; }
-            }
-            d[cl] = cosine;
+            /* If the angle register is one of the destination's, the hardware reads it back after
+             * the sine and zero lanes are written (.s inferred from the wider forms). */
             vreg_idx(vd, n, di);
+            for (int i = 0; i < n; i++)
+                if (di[i] == ai[0]) { cosine = sr_vfpu_cos(d[i]); break; }
+            d[cl] = cosine;
             /* The D prefix keeps lane i's saturation in bits 2i..2i+1 and its write mask in
              * bit 8+i; both are dropped for the cosine lane (PPSSPP Int_Vrot at
              * 154d52379a3f205002aca1f729e6761b7e06dde7: PPSSPP-derived, not PSP-measured). */

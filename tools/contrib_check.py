@@ -215,6 +215,11 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("package-builder-test-bin",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST", "NK_PLATFORM_STOP_TEST_SEAM"),
     ),
+    # The listing count that nk_zip.h declares under this define (#4266).
+    "tests/native/test_nk_zip.c": StrictUnit(
+        recipes=("native-core-tests",),
+        defines=("NK_SAVES_TEST_SEAMS",),
+    ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
     "src/core/nk_achievements.c": StrictUnit(
@@ -371,8 +376,8 @@ VENDORED_BUILDS: dict[str, VendoredBuild] = {
         recipes=("$(BUILD_DIR)/atrac3p_%.o",),
         flags=("-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                "-DSR_FLIGHT_RECORDER_LINKED", "-DPERF_AOT_INSTRUCTIONS=0", "-DSR_PUBLIC_SAFE",
-               "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
-               "-Isrc/rt/atrac3p/libavcodec", "-Isrc/rt/atrac3p/libavutil"),
+               "-Isrc/rt/atrac3p", "-Isrc/rt/atrac3p/libavcodec",
+               "-Isrc/rt/atrac3p/libavutil", "-Isrc/rt", "-Isrc/core"),
     ),
     "src/rt/h264_ffmpeg_sub/": VendoredBuild(
         recipes=("$(BUILD_DIR)/h264sub_%.o",),
@@ -585,7 +590,8 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
     "src/core/": ("tools.test_dispatch_fatal_policy", "tools.test_title_manifest"),
     "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy",
                 "tools.test_title_manifest"),
-    "src/rt/*.c": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
+    "src/rt/*.c": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp",
+                   "tools.test_nkstate"),
     "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
     "tests/native/": ("tools.test_debug",),
@@ -600,6 +606,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
 #: that a gate runs (``ci_paths._is_unexecuted_test``), and this table runs none.
 TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...]]] = {
     # A source tree, through a loop over pairs, a pattern of another module, or a parameter.
+    "bundle_build_inputs": {"self.prefix / folder": ()},  # the build tools' own headers
     "build_system_parity": {"ROOT / folder": (("src", "*", True), ("src", "*.[ch]", True))},
     "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
@@ -623,6 +630,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},
     "player_package_route": dict.fromkeys((
+        "stage", "stage / 'source'", "unpacked", "source_root",  # a staged release, and the tree's own fonts
         "package", "package_dir", "self.prebuilt", "self.program", "self.user_root"), ()),
     "prep_fail_closed": dict.fromkeys(("path", "root"), ()),
     "production_smoke": {"directory": ()},
@@ -636,6 +644,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "sched_invariants": {"build_root": ()},
     "showcase": dict.fromkeys(("build", "package_dir"), ()),
     "stage_install": dict.fromkeys((
+        "self.stage", "folder", "repository",  # a staged release, and the repository's own pages
         "dest", "self.repo / 'assets' / 'fonts' / 'ui'", "stage", "top"), ()),
     "title_qualification": {"tq.TITLE_DIR": ()},
     "validate_assets": {"tree": ()},

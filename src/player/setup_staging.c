@@ -1206,6 +1206,18 @@ bool player_stage_image_changed(const char *prepared_root, const char *iso_path)
     return now[0] && strncmp(line + 1, now, strlen(now)) != 0;
 }
 
+bool player_stage_tree_is_of(const char *prepared_root, const char *disc_id,
+                             const char *disc_version, uint64_t iso_size) {
+    char contents[PLAYER_STAGE_RECORD_MAX_BYTES + 1u];
+    char identity[256];
+    const int length = snprintf(identity, sizeof(identity),
+                                PLAYER_STAGE_RECORD_MAGIC "disc_id=%s\ndisc_version=%s\niso_size=%llu\n",
+                                disc_id, disc_version, (unsigned long long)iso_size);
+    return length > 0 && (size_t)length < sizeof(identity) &&
+           stage_record_read(prepared_root, contents) &&
+           strncmp(contents, identity, (size_t)length) == 0;
+}
+
 /* A tree is reused only when its record names this exact disc, revision,
  * image size and write time, data root and loose-content roots. A tree staged
  * by an older build (no record) or for a different revision is replaced. A

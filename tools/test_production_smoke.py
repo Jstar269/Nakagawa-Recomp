@@ -327,6 +327,72 @@ class TestProductionSmoke(unittest.TestCase):
              generator.STUB_GET: (generator.LIBRARY, generator.NID_GET)},
         )
 
+    def test_the_display_generator_defines_no_dataclass(self):
+        # This module, test_player_package_route and picture_gate load the generator by path and do not
+        # register it in sys.modules. A dataclass there ends the import before Python 3.15.
+        self.assertNotIn(display_generator.__name__, sys.modules)
+        self.assertNotRegex(DISPLAY_GENERATOR_PATH.read_text(encoding="utf-8"), r"(?m)^\s*@(dataclasses\.)?dataclass")
+
+    def test_direct_damage_always_changes_bytes_and_requires_an_outcome(self):
+        for seed in range(240):
+            _, changed, _ = display_generator.direct_changed_segments([("TEST", bytes(4))], seed)
+            self.assertNotEqual(changed, bytes(4), seed)
+        check = display_generator._direct_changed_load
+        with self.assertRaisesRegex(RuntimeError, "seed 17"):
+            check("seed 17", mock.Mock(side_effect=subprocess.TimeoutExpired("load", 30)))
+        for code, out in ((0, ""), (7, "DIRECTSTATE_LOADED frame=1"), (1, "unrelated")):
+            with self.assertRaises(RuntimeError):
+                check("seed", lambda code=code, out=out: (code, out))
+        self.assertTrue(check("seed", lambda: (0, "DIRECTSTATE_LOADED frame=1")))
+        self.assertFalse(check("seed", lambda: (1, "DIRECTSTATE_LOAD_REFUSED reason=segment-payload")))
+
+    def test_the_shells_own_settings_do_not_reach_a_save_state_run(self):
+        ask = "import os; print(*sorted(name for name in os.environ if name.startswith('SR_')))"
+        with mock.patch.dict(os.environ, {"SR_STALE_DETECT": "1", "SR_NOT_KNOWN_HERE": "1"}):
+            code, output = display_generator._offscreen_run([sys.executable, "-c", ask], {"SR_DISC_ID": "NKTEST"})
+        self.assertEqual((code, output.split()), (0, ["SR_DISC_ID", "SR_VIDEO"]))
+
+    def test_the_direct_state_guest_declares_the_imports_it_has(self):
+        prx, psp_header, settings = display_generator.build_direct_prx()
+        with tempfile.TemporaryDirectory(prefix="display-smoke-direct-fixture-") as temp_dir:
+            path = Path(temp_dir) / "guest.prx"
+            path.write_bytes(prx)
+            found = {nid for _, nid in imports_tool.parse_imports(
+                analyze.Elf(path, base=display_generator.BASE)).values()}
+        # The runtime's functions, and those of the modules it loads while it runs.
+        declared = display_generator.DIRECT_IMPORTS + display_generator.DIRECT_MODULE_IMPORTS
+        self.assertEqual(found, {nid for _, functions in declared for _, nid in functions})
+        self.assertEqual(psp_header[:4], b"~PSP")
+        self.assertEqual(sorted(settings), ["frames", "mode"])
+
+    def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
+        """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32
+        bytes whose last 8 are the host's, that number, a counter and an address."""
+        symbols = [(0, 128 * 32, "sched.c:s_tcb"), (4096, 4, "sched_state_thread_host_bytes"),
+                   (4104, 8, "hle.c:counter"), (4112, 8, "hle.c:pointer")]
+
+        def image(counter=7, pointer=0x7F0000001000, thread=(1, 5, 9)):
+            uid, register, host = thread
+            data = bytearray(4120)
+            struct.pack_into("<I4xQ8xQ", data, 32, uid, register, host)
+            struct.pack_into("<I", data, 4096, 8)
+            struct.pack_into("<2Q", data, 4104, counter, pointer)
+            return bytes(data)
+
+        def found(loaded, same=None, gone=()):
+            same = image(pointer=0x7F0000002000) if same is None else same
+            return display_generator.direct_image_differences(symbols, image(), same, loaded, lambda uid: uid in gone)
+
+        self.assertEqual(found(image(pointer=0x7F0000003000, thread=(1, 5, 0))), [])
+        self.assertEqual(found(image(counter=8, pointer=0x7F0000003000)), ["hle.c:counter+0"])
+        self.assertEqual(found(image(counter=8), same=image(counter=6)), [])    # a clock
+        self.assertEqual(found(image(pointer=0)), ["hle.c:pointer+0"])          # an address that is not there
+        self.assertEqual(found(image(thread=(1, 6, 9))), ["sched.c:s_tcb+40"])
+        self.assertEqual(found(image(thread=(1, 6, 9)), gone=(1,)), [])
+        for reason, names in display_generator.DIRECT_HOST_ONLY.items():
+            with self.subTest(reason=reason):
+                self.assertTrue(reason and names.split())
+
     def test_plain_elf_without_section_names_keeps_imports_as_hle_stubs(self):
         image = bytearray(build_synthetic_original_elf())
         entry = 0x08804000
@@ -3203,7 +3269,7 @@ class TestPresenterContract(unittest.TestCase):
     def test_glyph_scene_route_links_the_display_smoke_runtime_and_runs_both_clocks(self):
         """#2110: the scene title is the display-smoke title's runtime, driver.o (its main) included, and
         the route runs it on the turbo and the deterministic clock, Authentic, with no glyphs key,
-        with glyphs=off and with glyphs=on."""
+        with glyphs=off and, where it does something, with glyphs=on."""
         makefile = read_makefile(ROOT)
         run = makefile.split("\ndisplay-smoke-glyphs-run: display-smoke-scene-title\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(DISPLAY_SMOKE_GENERATOR) glyph-scene --build-dir $(DISPLAY_SMOKE_DIR)", run)
@@ -3231,10 +3297,59 @@ class TestPresenterContract(unittest.TestCase):
         self.assertEqual(out.getvalue(),
                          "DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason=no_vulkan_device_or_window\n")
         line = display_generator.GE_SCENE_ACE_LINE
-        self.assertEqual(groups, {"turbo": {
-            name: {"SR_ACE": ace, "SR_NOVBPACE": "1"} for name, ace in (
-                ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"),
-                ("key-on", f"{line};glyphs=on"))}})
+        self.assertEqual(groups, {"turbo-1x": {
+            name: {"SR_ACE": ace, "SR_NOVBPACE": "1", "SR_RESOLUTION_SCALE": "1"} for name, ace in (
+                ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"))}})
+
+    @staticmethod
+    def _ge_scene_run(**changes):
+        """What one run of the scene title leaves, with these parts of it changed."""
+        digests = {"frame": "8", "n": "4", "cpu.00000110": "a", "sched": "b", "ram.08800000": "c",
+                   "vram.04000000": "d", **changes.get("digests", {})}
+        events = [{"sequence": 1, "class": "hle", "kind": 1, "arg0": 7, "arg1": 0, "arg2": 0, "arg3": 0},
+                  {"sequence": 2, "class": "present", "kind": 28, "arg0": 1, "arg1": 3, "arg2": 512,
+                   "arg3": changes.get("vcount", 5)}]
+        return display_generator._GeSceneRun(
+            guest=changes.get("guest", "scene=glyphs calls=144 clock_us=5 cpu=0"),
+            picture=changes.get("picture", "11"), readbacks=changes.get("readbacks", 24),
+            checkpoints=[digests] * changes.get("vblanks", 1),
+            flight={"events": events, "recorder": {"recorded": 2, "dropped": 0}, "terminal": {"sequence": 2}},
+            log=changes.get("log", ""))
+
+    def test_glyph_scene_lets_authentic_differ_in_vram_alone_and_above_1x_alone(self):
+        """Enhanced filters finer than Authentic above 1x (#6099), which a game can read back. One pixel at 1x is a
+        fault, and one between the two Enhanced lines at any scale; so is a register, main memory or the clock."""
+        finer = {"picture": "22", "digests": {"vram.04000000": "x"}}
+        drawn = {"picture": "33", "digests": {"vram.04000000": "y"},
+                 "log": "GLYPHS: draws (bound=576, tiles_built=4, scale=4)\n"}
+        usual = {("4x", "authentic"): finer, ("4x", "key-on"): drawn}
+
+        def judged(planted):
+            def runs(_build_dir, _scene, _temp, group, env_sets):
+                scale = group.rsplit("-", 1)[1]
+                return {name: self._ge_scene_run(**{**usual, **planted}.get((scale, name), {})) for name in env_sets}
+
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(display_generator, "_ge_scene_runs", runs):
+                self.assertEqual(display_generator.glyph_scene(Path(temp)), 0)
+            return out.getvalue()
+
+        self.assertIn("DISPLAY_SMOKE_GLYPHS status=PASS turbo-1x[", judged({}))
+        self.assertIn("status=PASS", judged({("4x", "authentic"): {}}))   # it may differ, and need not
+        pixel = {"digests": {"vram.04000000": "x"}}
+        for where, planted, failure in (
+            (("1x", "authentic"), pixel, r"Authentic on the turbo clock at 1x .*vram\.04000000"),
+            (("1x", "authentic"), {"picture": "22"}, "at 1x changed the picture"),
+            (("1x", "key-off"), pixel, r"at 1x .*vram\.04000000"),
+            (("4x", "key-off"), pixel, r"glyphs=off on the turbo clock at 4x .*vram\.04000000"),
+            (("4x", "authentic"), {**finer, "digests": {"cpu.00000110": "x"}}, r"at 4x .*cpu\.00000110"),
+            (("4x", "authentic"), {**finer, "digests": {"ram.08800000": "x"}}, r"at 4x .*ram\.08800000"),
+            (("4x", "authentic"), {**finer, "guest": "scene=glyphs calls=144 clock_us=6 cpu=0"}, "what the guest saw"),
+            (("4x", "key-on"), {**drawn, "picture": "11"}, "did not change the picture"),
+            (("4x", "key-on"), {**drawn, "log": ""}, "drew no glyph"),
+        ):
+            with self.subTest(where=where, planted=planted), self.assertRaisesRegex(RuntimeError, failure):
+                judged({where: planted})
 
     def test_movie_scene_route_builds_the_guest_and_a_renderer_without_the_match(self):
         """#2111: the movie route runs the scene title, then the same objects with ge_gpu.c built without the
@@ -3299,19 +3414,7 @@ class TestPresenterContract(unittest.TestCase):
     def test_ge_scene_judgement_names_each_thing_a_feature_may_not_change(self):
         """What the guest saw, the readbacks, a register or RAM digest, the VBLANK count, a flight event:
         each difference fails by name. VRAM may differ only where the picture may, and there it must."""
-        def scene_run(**changes):
-            digests = {"frame": "8", "n": "4", "cpu.00000110": "a", "sched": "b", "ram.08800000": "c",
-                       "vram.04000000": "d", **changes.get("digests", {})}
-            events = [{"sequence": 1, "class": "hle", "kind": 1, "arg0": 7, "arg1": 0, "arg2": 0, "arg3": 0},
-                      {"sequence": 2, "class": "present", "kind": 28, "arg0": 1, "arg1": 3, "arg2": 512,
-                       "arg3": changes.get("vcount", 5)}]
-            return display_generator._GeSceneRun(
-                guest=changes.get("guest", "scene=glyphs calls=144 clock_us=5 cpu=0"),
-                picture=changes.get("picture", "11"), readbacks=changes.get("readbacks", 24),
-                checkpoints=[digests] * changes.get("vblanks", 1),
-                flight={"events": events, "recorder": {"recorded": 2, "dropped": 0}, "terminal": {"sequence": 2}},
-                log="")
-
+        scene_run = self._ge_scene_run
         judge = display_generator._ge_scene_same_guest
         base = scene_run()
         judge("same", base, scene_run(), True)
@@ -3484,6 +3587,27 @@ class TestPresenterContract(unittest.TestCase):
         recomp_h = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
         self.assertIn("#define SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE "
                       f"{gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE}\n", recomp_h)
+
+    def test_display_smoke_run_includes_the_direct_state_route(self):
+        # #2146: hosted CI runs display-smoke-run, so the direct save state route is part of it, on a
+        # guest with resume points and against the display-smoke build, which has none.
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"DISPLAY_SMOKE_DIRECT_NAME    := {display_generator.DIRECT_BUILD_STEM}\n", makefile)
+        run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\t$(MAKE) display-smoke-direct-state-run\n", run_recipe)
+        recipe = makefile.split("\ndisplay-smoke-direct-state-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in (
+            "generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)",
+            "GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx",
+            "BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR)",
+            "CODEGEN_USER_ARGS=--state-resume",
+            "direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR)",
+            "--plain-build-dir $(DISPLAY_SMOKE_DIR)",
+        ):
+            self.assertIn(part, recipe)
+        self.assertIn("\tdisplay-smoke-direct-state \\\n", makefile)
+        clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean", clean)
 
     def test_timing_package_fixture_is_a_valid_timing_package_for_the_guest(self):
         gen = display_generator
@@ -7358,6 +7482,34 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+
+    def test_two_recordings_of_one_run_must_hold_the_same_bytes(self):
+        """#6109: a picture written one VBLANK late in one of two recordings is named by its frame."""
+        g = display_generator
+        size = 480 * 272 * 4
+        with tempfile.TemporaryDirectory() as temporary:
+            stalled, unstalled = Path(temporary) / "stalled", Path(temporary) / "unstalled"
+            pictures = bytes(size) + b"\1" * size + b"\2" * size
+
+            def write(folder, video, content, rows=b"frame\n0,1\n", sound=b"RIFF"):
+                folder.mkdir(exist_ok=True)
+                (folder / video).write_bytes(content)
+                (folder / "frames.csv").write_bytes(rows)
+                (folder / "audio.wav").write_bytes(sound)
+
+            write(stalled, "video.mkv", pictures)
+            write(unstalled, "video.bgr0", pictures)
+            g._require_same_recording(stalled, unstalled)
+            late = bytes(size) * 2 + b"\2" * size
+            for changed, message in (
+                    ({"content": late}, "recorded frame 1 (video.bgr0)"),
+                    ({"content": pictures[:-size]}, "recorded frame 2 (video.bgr0)"),
+                    ({"content": pictures, "rows": b"frame\n0,2\n"}, "their content (frames.csv)"),
+                    ({"content": pictures, "sound": b"RIFX"}, "their content (audio.wav)")):
+                with self.subTest(message=message):
+                    write(unstalled, "video.bgr0", **changed)
+                    with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                        g._require_same_recording(stalled, unstalled)
 
     def test_the_stall_is_the_encoders_own_count_not_the_recorders_write_time(self):
         """#3481: the videorec step proves its encoder stalled from the encoder's report.

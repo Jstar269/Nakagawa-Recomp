@@ -14,16 +14,21 @@ from typing import Literal
 import hashlib
 import os
 import random
+import struct
 import tarfile
 import unittest
 from unittest import mock
+import warnings
 import zipfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import publication_policy
 import public_export
 import publish_audit
+import stage_install
+from nk_core import package_cache
 from nk_core.git_isolation import isolated_git_env, run_git
 
 LF = bytes([10])
@@ -61,12 +66,18 @@ class ReleaseArtifactTests(unittest.TestCase):
         sums = "".join(f"{self._digest(files[name])}  {name}\n" for name in sorted(files))
         return {**files, "SHA256SUMS.txt": sums.encode()}
 
+    @staticmethod
+    def _entry(name: str) -> zipfile.ZipInfo:
+        """An entry in the form the release packer gives it."""
+        entry: zipfile.ZipInfo = stage_install._zip_info(name, (2026, 1, 2, 3, 4, 6), directory=name.endswith("/"))
+        return entry
+
     def _zip(self, files: dict[str, bytes]) -> Path:
         out = self.root / "package.zip"
         with zipfile.ZipFile(out, "w") as archive:
-            archive.writestr("bin/empty/", b"")
+            archive.writestr(self._entry("bin/empty/"), b"")
             for name, data in files.items():
-                archive.writestr(name, data)
+                archive.writestr(self._entry(name), data)
         return out
 
     def _audit(self, artifact: Path) -> tuple[int, str]:
@@ -274,6 +285,305 @@ class ReleaseArtifactTests(unittest.TestCase):
         status, problem = self._audit(renamed)
         self.assertEqual(status, 1)
         self.assertIn("ARTIFACT_TAR_NAME", problem)
+
+    # ---- The Windows ZIP, whose source tree and build tools are packed (#4266) ----
+
+    def _packed_reference(self) -> dict[str, bytes]:
+        """The files of a small whole layout, pinned; two of them stay outside the archives."""
+        self.members.update({f"source/{name}": name.encode() for name in
+                             (*package_cache.ANALYZER_SOURCES, "tools/codegen.py", "tools/title_codegen_plan.py")})
+        self.members.update({"source/Makefile": b"all:\n", "source/src/rt/a.c": b"int a;\n", "bin/assets/m.ogg": b"music",
+                             "prereqs/python/python.exe": b"python", "prereqs/installed.json": b"{}"})
+        self._reference(self.members)
+        return dict(self.members)
+
+    def _packed_zip(self, files: dict[str, bytes], *, change: dict[str, bytes | None] | None = None,
+                    inner: dict[str, dict[str, bytes]] | None = None, folder: bool = False) -> Path:
+        """``files`` as the packer writes them. ``inner`` adds members to an archive; ``change`` replaces a file of
+        the ZIP, or leaves it out (None). SHA256SUMS.txt always covers what the ZIP then holds."""
+        held = {name: data for name, data in files.items() if name.startswith(("bin/", "docs/")) or "/" not in name
+                or name in ("source/README.md", "prereqs/installed.json")}
+        for pack, prefix in publish_audit.ARTIFACT_PACKS.items():
+            packed = io.BytesIO()
+            with zipfile.ZipFile(packed, "w") as archive:
+                for name, data in files.items():
+                    if name.startswith(prefix) and name not in held:
+                        archive.writestr(self._entry(name), data)
+                for name, data in (inner or {}).get(pack, {}).items():
+                    archive.writestr(self._entry(name), data)
+            held[pack] = packed.getvalue()
+        source = self.root / "identity"
+        for name, data in self.members.items():
+            if name.startswith("source/"):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_bytes(data)
+        listed = {**{name: data for name, data in self.members.items() if name.startswith(("source/", "prereqs/"))},
+                  "source/assets/m.ogg": self.members["bin/assets/m.ogg"]}
+        identity = package_cache.source_build_identity(source / "source")
+        held["prereqs/unpack-list.txt"] = (f"nakagawa-unpack-list 1 {' '.join(identity)}\n" + "".join(
+            f"{self._digest(listed[name])} {len(listed[name])} {name}\n" for name in sorted(listed))).encode()
+        held.update({name: data for name, data in (change or {}).items() if data is not None})
+        for name in [name for name, data in (change or {}).items() if data is None]:
+            del held[name]
+        sums = "".join(f"{self._digest(held[name])}  {name}\n" for name in sorted(held) if name != "SHA256SUMS.txt")
+        held.setdefault("SHA256SUMS.txt", sums.encode())
+        if not folder:
+            return self._zip(held)
+        root = self.root / "unpacked"
+        (root / "bin/empty").mkdir(parents=True)
+        for name, data in held.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(data)
+        return root
+
+    def test_a_packed_zip_matches_the_reference_of_the_whole_layout(self):
+        files = self._packed_reference()
+        report = self._audit(self._zip(self._reference(self.members)))
+        self.assertEqual(self._audit(self._packed_zip(files)), report)
+        self.assertEqual(self._audit(self._packed_zip(files, folder=True)), report)
+        self.assertEqual(report[0], 0)
+
+    def test_every_file_inside_the_archives_is_checked_like_one_outside(self):
+        files = self._packed_reference()
+        code = "source/src/rt/a.c"
+        tool = "prereqs/python/python.exe"
+        for change, problem in (({code: b"int b;\n"}, f"ARTIFACT_MEMBER_DIGEST: {code}"),
+                                ({code: b"int abc;\n"}, f"ARTIFACT_MEMBER_SIZE: {code}"),
+                                ({tool: b"Python"}, f"ARTIFACT_MEMBER_DIGEST: {tool}")):
+            with self.subTest(problem):
+                self.assertIn(problem, self._refused(self._packed_zip({**files, **change})))
+        without = {name: data for name, data in files.items() if name != tool}
+        self.assertIn(f"ARTIFACT_MEMBER_MISSING: {tool}", self._refused(self._packed_zip(without)))
+        for pack, name, problem in (
+                ("source.zip", "source/extra.txt", "ARTIFACT_MEMBER_UNEXPECTED: source/extra.txt"),
+                ("source.zip", "source/README.md", "ARTIFACT_MEMBER_DUPLICATE: source/README.md"),
+                ("source.zip", "source/SRC/rt/b.c", "ARTIFACT_MEMBER_COLLISION: source/"),
+                ("source.zip", "source/../bin/evil.dll", "ARTIFACT_MEMBER_PATH"),
+                ("source.zip", "source/folder/", "ARTIFACT_PACK_MEMBER: source.zip holds source/folder/"),
+                ("source.zip", tool, f"ARTIFACT_PACK_MEMBER: source.zip holds {tool}"),
+                ("prereqs/build-tools.zip", "bin/evil.dll", "ARTIFACT_PACK_MEMBER: prereqs/build-tools.zip holds bin/")):
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)  # zipfile warns of a name it writes twice
+                self.assertIn(problem, self._refused(self._packed_zip(files, inner={pack: {name: b""}})))
+
+    def test_game_content_inside_an_archive_is_refused_even_with_a_pin(self):
+        self.members["source/assets/a.bin"] = b"\0PSF synthetic"
+        self.members["source/a.dll"] = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0"
+        files = self._packed_reference()
+        self.assertIn("ARTIFACT_GUEST_CONTENT: source/assets/a.bin contains PSP PSF",
+                      self._refused(self._packed_zip(files)))
+        del self.members["source/assets/a.bin"]
+        files = self._packed_reference()
+        self.assertIn("ARTIFACT_BINARY_ROLE: unexpected PE location source/a.dll", self._refused(self._packed_zip(files)))
+
+    def test_the_unpack_list_and_the_checksums_are_derived_never_trusted(self):
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            listed, sums = archive.read("prereqs/unpack-list.txt"), archive.read("SHA256SUMS.txt")
+        head, _, rows = listed.partition(b"\n")
+        identity = head[:-1] + (b"0" if head[-1:] != b"0" else b"1")
+        for changed in (identity + b"\n" + rows, head + b"\n" + rows.partition(b"\n")[2], listed + b"\n",
+                        listed.replace(b" 5 source/assets/m.ogg\n", b" 6 source/assets/m.ogg\n")):
+            with self.subTest(changed=changed[:60]):
+                self.assertNotEqual(changed, listed)
+                self.assertIn("ARTIFACT_MEMBER_DIGEST: prereqs/unpack-list.txt",
+                              self._refused(self._packed_zip(files, change={"prereqs/unpack-list.txt": changed})))
+        self.assertIn("ARTIFACT_MEMBER_DIGEST: SHA256SUMS.txt",
+                      self._refused(self._packed_zip(files, change={"SHA256SUMS.txt": sums.replace(b" ", b"-", 1)})))
+        for name in ("source.zip", "prereqs/build-tools.zip", "prereqs/unpack-list.txt"):
+            with self.subTest(name):
+                self.assertIn(f"ARTIFACT_MEMBER_MISSING: {name}", self._refused(self._packed_zip(files, change={name: None})))
+        self.assertIn("ARTIFACT_UNREADABLE", self._refused(self._packed_zip(files, change={"source.zip": b"no ZIP"})))
+        twice = self._packed_zip(files)
+        with zipfile.ZipFile(twice) as archive:
+            again = archive.read("source.zip")
+        with zipfile.ZipFile(twice, "a") as archive, warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            archive.writestr("source.zip", again)
+        self.assertIn("ARTIFACT_MEMBER_UNEXPECTED: source.zip", self._refused(twice))
+
+    @staticmethod
+    def _hide(archive: bytes, where: str, hidden: bytes) -> bytes:
+        """``archive`` with ``hidden`` in it where no reader of its files looks; every offset still fits."""
+        if where == "before the first entry":
+            return hidden + archive
+        if where in ("an extra field", "an entry comment", "the archive comment"):
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(archive)) as old, zipfile.ZipFile(out, "w") as new:
+                for number, info in enumerate(old.infolist()):
+                    data = old.read(info)
+                    if number == 0 and where == "an extra field":
+                        info.extra = struct.pack("<HH", 0x9999, len(hidden)) + hidden
+                    elif number == 0 and where == "an entry comment":
+                        info.comment = hidden
+                    new.writestr(info, data)
+                if where == "the archive comment":
+                    new.comment = hidden
+            return out.getvalue()
+        # The last entry ends where the directory starts, so the rest goes there.
+        with zipfile.ZipFile(io.BytesIO(archive)) as old:
+            last = old.infolist()[-1]
+            data = old.read(last)
+        changed = bytearray(archive)
+        directory, = struct.unpack_from("<I", changed, len(changed) - 6)
+        record = changed.rindex(b"PK\x01\x02")
+        at = directory
+        if where == "the end of the last file":
+            # Its packed data gives `hidden` after the file, while both headers still give the file's own size and CRC.
+            packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+            longer = packer.compress(data + hidden) + packer.flush()
+            struct.pack_into("<I", changed, last.header_offset + 18, len(longer))
+            struct.pack_into("<I", changed, record + 20, len(longer))
+            struct.pack_into("<I", changed, len(changed) - 6, directory - last.compress_size + len(longer))
+            changed[directory - last.compress_size:directory] = longer
+            return bytes(changed)
+        if where == "the last local header":
+            at = last.header_offset + 30 + len(last.filename.encode())
+            struct.pack_into("<H", changed, last.header_offset + 28, len(hidden))
+        elif where == "the last packed data":
+            struct.pack_into("<I", changed, last.header_offset + 18, last.compress_size + len(hidden))
+            struct.pack_into("<I", changed, record + 20, last.compress_size + len(hidden))
+        struct.pack_into("<I", changed, len(changed) - 6, directory + len(hidden))
+        changed[at:at] = hidden
+        return bytes(changed)
+
+    def _changed(self, files: dict[str, bytes], pack: str, changed: bytes) -> Path:
+        """The release ZIP with ``changed`` as its inner archive ``pack``, or as itself."""
+        if pack != "the ZIP":
+            return self._packed_zip(files, change={pack: changed})
+        whole = self.root / "changed.zip"
+        whole.write_bytes(changed)
+        return whole
+
+    def test_a_zip_holds_nothing_but_its_entries(self):
+        files = self._packed_reference()
+        whole = self._packed_zip(files)
+        with zipfile.ZipFile(whole) as archive:
+            packs = {name: archive.read(name) for name in publish_audit.ARTIFACT_PACKS}
+        packs["the ZIP"] = whole.read_bytes()
+        hidden = bytes(14000)
+        for pack, data in packs.items():
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                first, last = archive.namelist()[0], archive.namelist()[-1]
+            for where, problem in (
+                    ("before the first entry", f"holds other bytes before {first}"),
+                    ("between the last entry and the directory", "holds other bytes after its entries"),
+                    ("an extra field", f"gives {first} an extra field"),
+                    ("an entry comment", f"gives {first} a comment"),
+                    ("the archive comment", "has an archive comment"),
+                    ("the last local header", f"gives {last} an extra field"),
+                    ("the last packed data", f"holds other bytes in the packed data of {last}")):
+                with self.subTest(pack=pack, where=where):
+                    changed = self._hide(data, where, hidden)
+                    # Its files still read whole, so only the archive's own bytes can tell.
+                    with zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        self.assertIsNone(archive.testzip())
+                    self.assertEqual(self._refused(self._changed(files, pack, changed)),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+            # Failing-before: one byte more than the entry's size was unpacked and never looked at.
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.infolist()[-1].compress_type, zipfile.ZIP_DEFLATED)
+            for more in (1, 2, 300):
+                with self.subTest(pack=pack, where="the end of the last file", more=more):
+                    changed = self._hide(data, "the end of the last file", b"\x5a" * more)
+                    with zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        self.assertIsNone(archive.testzip())
+                    self.assertEqual(self._refused(self._changed(files, pack, changed)),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} holds other bytes in the packed "
+                                     f"data of {last}\n")
+
+    def test_every_header_byte_of_a_zip_is_the_packers(self):
+        """Failing-before: both readers of the files skip most of these fields, so foreign bytes passed there. And
+        where only an entry's first header was changed, the audit passed an archive that the launcher refuses."""
+        files = self._packed_reference()
+        whole = self._packed_zip(files)
+        with zipfile.ZipFile(whole) as archive:
+            source = archive.read("source.zip")
+        for pack, data in (("source.zip", source), ("the ZIP", whole.read_bytes())):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                publish_audit._artifact_check_zip_bytes(pack, data, archive)
+                entries = archive.infolist()
+            first, second, last = entries[0], entries[1], entries[-1]
+            directory, = struct.unpack_from("<I", data, len(data) - 6)
+            for where, start, size in (
+                    ("the first header", first.header_offset, 30), ("the last header", last.header_offset, 30),
+                    ("the first record", directory, 46), ("the last record", data.rindex(b"PK\x01\x02"), 46),
+                    ("the end record", len(data) - 22, 22)):
+                for at in range(start, start + size):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    # What audit_artifact turns into a refusal.
+                    with self.subTest(pack=pack, where=where, byte=at - start), \
+                            self.assertRaises((publish_audit.ArtifactAuditError, zipfile.BadZipFile, RuntimeError)), \
+                            zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        publish_audit._artifact_check_zip_bytes(pack, bytes(changed), archive)
+            for where, at, problem in (
+                    ("a date", first.header_offset + 10, f"gives {second.filename} a header the packer does not write"),
+                    ("a CRC-32 in the first header only", last.header_offset + 14,
+                     f"gives {last.filename} a directory record that does not fit it"),
+                    ("the end record's count", len(data) - 14, "has an end record that does not fit it")):
+                with self.subTest(pack=pack, where=where):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    self.assertEqual(self._refused(self._changed(files, pack, bytes(changed))),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+
+    def test_a_name_in_a_zip_has_the_packers_form(self):
+        """Failing-before: the audit believed an entry's own flag for a UTF-8 name. A name in the old DOS letters,
+        without the flag, passed, and the launcher opens no archive that has one."""
+        accent = "source/src/rt/\u00e9t\u00e9.c"
+        self.members[accent] = b"int accent;\n"
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            source = archive.read("source.zip")
+
+        class DosName(zipfile.ZipInfo):
+            __slots__ = ()
+
+            def _encodeFilenameFlags(self) -> tuple[bytes, int]:  # noqa: N802 - zipfile's own name
+                return self.filename.encode("cp437"), 0
+
+        class FlaggedName(zipfile.ZipInfo):
+            __slots__ = ()
+
+            def _encodeFilenameFlags(self) -> tuple[bytes, int]:  # noqa: N802 - zipfile's own name
+                return self.filename.encode("utf-8"), 0x800
+
+        for name, form in ((accent, DosName), ("source/src/rt/a.c", FlaggedName)):
+            changed = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(source)) as archive, zipfile.ZipFile(changed, "w") as out:
+                for old in archive.infolist():
+                    entry = self._entry(old.filename)
+                    if old.filename == name:
+                        entry.__class__ = form
+                    out.writestr(entry, archive.read(old))
+            with self.subTest(name=name), zipfile.ZipFile(changed) as archive:
+                self.assertIn(name, archive.namelist())
+                self.assertEqual(self._refused(self._packed_zip(files, change={"source.zip": changed.getvalue()})),
+                                 f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: source.zip gives {name} a header the "
+                                 "packer does not write\n")
+
+    def test_the_archives_of_the_release_packer_pass(self):
+        self.members.update({"source/src/rt/\u00e9t\u00e9.c": b"int accent;\n", "source/src/rt/empty.h": b"",
+                             "source/src/rt/big.c": b"int big;\n" * 20000})
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            held = {name: zipfile.ZipFile(io.BytesIO(archive.read(name))).namelist()
+                    for name in publish_audit.ARTIFACT_PACKS}
+        packs = {}
+        for pack, names in held.items():
+            staged = []
+            for name in names:
+                (self.root / "stage" / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / "stage" / name).write_bytes(files[name])
+                staged.append((name, self.root / "stage" / name))
+            packs[pack] = stage_install._packed_zip(staged, (2026, 1, 2, 3, 4, 6))
+        self.assertEqual(self._audit(self._packed_zip(files, change=packs))[0], 0)
+
+    def _refused(self, artifact: Path) -> str:
+        status, problem = self._audit(artifact)
+        self.assertEqual(status, 1)
+        return problem
 
     def test_toolchain_file_must_identify_the_reference_commit(self):
         files = self._reference({**self.members, "toolchain.json": b'{"candidate":{"commit":"other"}}'})

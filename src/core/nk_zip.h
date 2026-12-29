@@ -188,6 +188,10 @@ NkZipStatus nk_zip_reader_open_memory_with(NkZipReader **out, const void *data, 
                                            const NkZipReadOptions *options, NkZipError *err);
 size_t nk_zip_reader_count(const NkZipReader *reader);
 bool nk_zip_reader_entry(const NkZipReader *reader, size_t index, NkZipEntryInfo *out);
+/* The archive's own comment (nk_zip_write_watched), owned by the reader: "" without one, and for one
+   longer than NK_ZIP_MAX_COMMENT or with a NUL in it. Nothing checks it, and other readers ignore it. */
+#define NK_ZIP_MAX_COMMENT 4096u
+const char *nk_zip_reader_comment(const NkZipReader *reader);
 /* Reads every entry's data and checks its CRC-32. */
 NkZipStatus nk_zip_reader_verify(NkZipReader *reader, NkZipError *err);
 /* Copies one entry's data into buf (cap bytes at least its size) and checks
@@ -287,10 +291,12 @@ NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, siz
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
 
-/* nk_zip_write_paths, or nk_zip_write_folder with NULL `paths`, that asks `watch` (NULL for none). */
+/* nk_zip_write_paths, or nk_zip_write_folder with NULL `paths`, that asks `watch` (NULL for none) and
+   gives the archive `comment` (NULL for none; longer than NK_ZIP_MAX_COMMENT is ERR_ARGUMENT). No
+   digest below covers the comment. */
 NkZipStatus nk_zip_write_watched(const char *folder, const char *const *paths, size_t count,
                                  const char *zip_path, uint16_t dos_date, uint16_t dos_time,
-                                 size_t *out_entries, uint64_t *out_bytes,
+                                 const char *comment, size_t *out_entries, uint64_t *out_bytes,
                                  const NkZipWatch *watch, NkZipError *err);
 
 /* What nk_zip_write_paths would archive, from the listings and file sizes alone: no file is read

@@ -281,8 +281,10 @@ These tools run on the development host before the native compiler.
   straight line that runs on past the last word of the section. The first word reached there is an
   entry (`trace_function` in `tools/analyze.py`). Padding (`is_padding_word`: `nop`, `break` or
   erased bytes) that ends a section is no such line unless something reaches it, and padding alone
-  after a section is no code (`runs_on_into_code`). The build of a guest module owns no code outside
-  its named sections but its import stubs, so any other transfer out of them stops by name.
+  after a section is no code (`runs_on_into_code`). The analysis also reports which ends of the code
+  something runs off (`_run_off_ends`), since that decides how a body of such padding ends
+  ([below](#current-execution-contract)). The build of a guest module owns no code outside its named
+  sections but its import stubs, so any other transfer out of them stops by name.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -320,7 +322,8 @@ These tools run on the development host before the native compiler.
   stays executable, as before the withdrawal; a withdrawn address there has no translated body
   and, if called, runs on the interpreter floor, which refuses at the reserved word if it gets
   there. Discovery runs again until a pass withdraws nothing.
-  Every entry that is not withdrawn stays an entry in the next pass, so a pass only adds
+  Every entry that is not withdrawn stays an entry in the next pass, and the data-section code a
+  called pointer array proved stays code there (#6294), so a pass only adds
   boundaries and no body that stays runs on into words it did not own; each pass that continues
   withdraws at least one more address, so the loop ends without a limit. One walk answers for every
   seed of a pass, so a word is stepped once however many bodies own it. A withdrawn address ends
@@ -775,8 +778,9 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 `-O0/-O0`, and an explicit `RUNTIME_OPT` or `RECOMP_OPT` wins. The level was measured for #1730
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
-build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+build CPU time. Clang and other option sets, on public code, are in
+[`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) (#317). A body too large for its unit compiles
+alone at `-O0` ([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
 (`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
 each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
 `RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
@@ -800,6 +804,10 @@ the areas it names. Re-check live source before changing these; PR numbers are n
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
+- **Issue #3974:** a runtime-placed module's bodies name their image through one variable, `*code->base`. Once a module
+  has had two images, that variable belongs to the running guest thread. Whatever calls such a body by address, or
+  through a pointer it looked up, enters the image first (`sr_module_enter`, then `sr_module_leave`), and the thread
+  switch swaps the variable (`sr_aot_return_boundary_stack_swap`).
 - **Issue #2172:** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
   byte-identical; [contract](#resume-at-a-pc-direct-save-states)): a parked thread is a frame
   list (body entry, resume point and kind, entry `$sp`) read from its return-boundary records, never from live
@@ -882,7 +890,8 @@ each imported library a stub section of its own (`.sceStub.text.<library>`, #607
 module's file holds gets its import body, whether the module is runtime-placed or at a fixed address
 (`import_stub_placement` in `tools/analyze.py`). The interpreter may run a stub's words only where the module's
 sections and segment flags make them executable. Codegen names each stub that gets no body
-(`IMPORT_STUB_WITHOUT_BODY`), the executable's included.
+(`IMPORT_STUB_WITHOUT_BODY`), the executable's included. It also names every other function of the
+executable that the analysis found but owns no code for (`ENTRY_WITHOUT_BODY`): that is a translator bug.
 
 A `jr` or `jalr` latches its target register at the transfer, before its link write and delay
 slot (PR #126), with bits 1:0 cleared: the PSP runs a jump to an aligned address + 1, + 2 or + 3
@@ -893,7 +902,7 @@ still unowned or null once cleared stops by that name. A dispatch entered at a m
 by any other route stays the named `misaligned-control-target` stop.
 
 A guest TAIL transfer (`j`, `jr` on a register other than `$ra`, `jalr $zero`, a non-calling
-branch out of the body, or a fall-through into another entry or off the named code) does not nest
+branch out of the body, or a fall-through into another entry or off the build's code) does not nest
 (#855). The body records the transfer in one runtime slot (`sr_tail_record`) and returns, and
 whoever invoked that body drains it:
 
@@ -923,7 +932,21 @@ rules to its own call before it fetches the next instruction. It compares the ta
 PC the call site named, never with the live `$ra`. When it reached that same call site and made the
 call inline, a `jr $ra` on another `$sp` ends the inner call first (#3730). A linked call the interpreter makes from a
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
-can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
+can unwind through it. A `jr $ra` into the middle of a live frame (a longjmp, or a C++ throw that
+lands in a landing pad) runs the rest of that frame as the continuation of the call the frame is
+in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the boundary stack
+meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
+frame further out (#4301). When the continuation ends, the call's end check looks at the record
+again; a second landing in the same frame is another turn of that loop, so a guest that throws
+and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
+a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
+throw or a longjmp out of the handler stops the run by name. This check finds the interrupted code by its
+call records. The interpreter keeps none for a function the host enters or for a call it makes inline, so
+a longjmp into such a frame, further out than the outermost record, is not stopped there: the rest of
+that frame runs inside the handler. The exception to the loop is an
+`_Unwind_Resume` that runs in the
+interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
+for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
 in its destination register before the delay slot can read it. Where only some ways to such a move
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
@@ -1029,13 +1052,24 @@ body's lowest address (#3163): a body entered at the delay slot of a branch or c
 to runs that word once as its entry and then only as the slot (`eslot`, `eslot_likely`,
 `eslot_call`).
 
-A straight line may also run off the end of the named code: past a plain word, a call that
-returns, or a branch not taken. Where code goes on there, the body ends with a TAIL to the next
-word, as a `j` to it does, so it runs on or stops by name, translated and interpreted alike. The
-words after the section are no part of the body, unless a branch of the body goes there: whatever
-they hold, they cannot make it untranslatable. Where no code follows (a data section, or the end of
-the segment), the interpreter stops with `incomplete-executable-span`, but generated code still
-goes on without a message: it returns to its caller, or runs into the body's next block.
+A straight line may also run off the end of the code the build owns: past a plain word, a call that
+returns, or a branch not taken. The body then ends with a TAIL to the next word, as a `j` to it
+does, never with a return to its caller or in its own next block. So the line runs on where the
+build owns code there. Where it owns none (a data section, the end of the segment, or the padding
+before either), the line stops by name: with `incomplete-executable-span`, or with
+`target-not-executable` inside the image of a runtime-placed module and where the next word does
+not touch the build's code, as after a likely branch not taken that ends the section. Translated
+and interpreted code stop alike, but for two shapes. A delay slot in the data behind the section
+runs in translated code, and the interpreter stops at it. Padding of `break` or erased words that
+ends the section is stepped over in translated code, and the interpreter stops at its first word
+with `unsupported-interpreter-form`. The words after the section are no part of the body, unless a
+branch of the body goes there: whatever they hold, they cannot make it untranslatable.
+
+The padding that ends a section can be an entry of its own: the word after the last return, or one
+that a pointer names. As a rule nothing runs it, and then its body has no such exit, so the output
+of a program that runs off nowhere holds none. Where the analysis finds a call, a jump or a line
+that comes to it, it leaves as any other code does. Only a computed jump to padding that nothing
+else reaches still returns to its caller.
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not
@@ -1111,18 +1145,39 @@ continuation.
 | Field | Meaning |
 | --- | --- |
 | `body` | The entry address of the generated body the frame runs in. One guest PC can sit in several bodies, so the PC alone does not name it. |
-| `pc`, `kind` | The resume point. `SR_RESUME_POINT_CALL`: the frame is inside a direct call and continues at the call's return PC once the frame above returns. `SR_RESUME_POINT_YIELD`: the body is parked at a loop edge's yield and continues at the edge's target. `SR_RESUME_POINT_ENTRY`: it is parked at its entry yield and runs from its first instruction. One PC can be two points with two continuations (a loop head that is also a call's return PC), so the kind is part of the key. |
+| `pc`, `kind` | The resume point. `SR_RESUME_POINT_CALL`: the frame is inside a direct call and continues at the call's return PC once the frame above returns. `SR_RESUME_POINT_YIELD`: the body is parked at a loop edge's yield and continues at the edge's target. `SR_RESUME_POINT_ENTRY`: it is parked at its entry yield and runs from its first instruction. `SR_RESUME_POINT_IMPORT`: the frame is an import's stub, the thread waits inside the import, and `pc` is the import's NID. One PC can be two points with two continuations (a loop head that is also a call's return PC), so the kind is part of the key. |
 | `sp` | The body's entry `$sp`, its `_sp_entry`: the one C local a callable body keeps across statements. |
 
-Every frame but the innermost is a call point; the innermost is a parked point. The live `$ra` is
-not part of it, as at a `dispatch_call`.
+Every frame but the innermost is a call point; the innermost is a parked point or an import point.
+The live `$ra` is not part of it, as at a `dispatch_call`.
+
+**A thread inside an import.** Most threads of a real program are switched out in a blocking import,
+under `sr_syscall` and a handler. Those frames are not rebuilt; what is left of them is data, in one of
+three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
+
+- the scheduler has the answer: the handler's last act is a wait whose result it keeps for the thread
+  (the two display waits, `sceKernelDelayThread`, `sceKernelSleepThread`);
+- the handler has the answer: its last act is to let a stronger thread run (`sched_preempt_answer`);
+- the handler still has work: it wrote what its locals hold beside the thread's registers with
+  `sched_park_next_block`, and its code from after the block on is a function that a restored thread
+  enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
+  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`, `hle_fpl_wait_restored`,
+  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`, `hle_io_read_restored`, `hle_umd_wait_restored`,
+  `hle_atrac_decode_restored`, `hle_mbx_wait_restored`, `hle_mutex_wait_restored`, `hle_lwmutex_wait_restored`).
+
+`k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
+open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
+stub, which is checked by its first guest word, `jr $ra`: finishing the import then finishes the
+body. No generated code is entered or changed for this point. After the resumed call point, the
+runtime finishes the import as `sr_syscall` would have (`sr_hle_import_finish_restored`) and the
+call's own tail runs. A wait added to that list needs its handler read to the end: every local it uses
+after the block has to be in the thread's registers, in guest memory or in the parked words.
 
 A frame list means something only to the generated code that wrote it: it names bodies and
 points in them, and another build has other bodies. `sr_resume_validate` checks structure, not
-origin, so the binding is the state file's. An `nkstate` file has a field for the SHA-256 of the
-generated code and refuses another build as `executable-identity` before any loader runs. No
-capture fills that field for a state yet; the one that does has to hash the generated code that
-is running. The frame lists
+origin, so the binding is the state file's. An `nkstate` file names the executable it was written by
+and refuses another build as `executable-identity` before any loader runs. A direct state fills that
+field with the digest of the running executable, which contains the generated code. The frame lists
 travel only in that file, in its `FRMS` segment (`nkstate_frames_save`, `nkstate_frames_load`),
 whose version (`NKSTATE_FRAMES_VERSION`) changes with what a frame holds. `nkstate-selftest` loads
 a state with that segment under its own identity and requires `executable-identity` under another,
@@ -1137,11 +1192,27 @@ interrupt entry opens a scope and is refused. Whoever resumes the thread therefo
 `coro_body` does after `dispatch_from_host` returns.
 
 **Resume points exist only where codegen writes them.** `codegen.py --state-resume` is opt-in and
-the default output is byte-identical. It is not a default build: its cost (a test of
-`sr_resume_request` per body entry, four more stores per direct call, a `switch` per body, and a
-second entry into every loop that contains a direct call) has not been measured on a title, and
+the default output is byte-identical. It is not a default build: it costs a test of
+`sr_resume_request` per body entry, four more stores per call, a `switch` per body, and a
+second entry into every loop that contains a call, and
 builds with promoted registers, the LLVM backend or the LLE CPU have no direct states at all.
-With it, `state_resume_pass` rewrites three statement shapes of a callable body and nothing else:
+What only such a build needs at run time waits behind `sr_resume_build`, so any other pays one untaken branch.
+
+Measured on 2026-12-26 with a package's levels (generated code `-O1`, runtime `-O2`; GCC, Linux x86-64, a
+shared machine, medians of 5 runs of synthetic loops), against the same program without the switch:
+
+| Guest code | Without | With |
+| --- | --- | --- |
+| A loop of 16 arithmetic instructions, no call | 6.5 ns a pass | the same |
+| A function of about 30 instructions that calls two small ones | 46 ns | 51 ns (+11%) |
+| A direct call of a 4-instruction function | 10.5 ns | 12.7 ns (+21%) |
+| The same through a function pointer | 33 ns | 37 ns (+14%) |
+| The same through a tail call | 19 ns | 23 ns (+22%) |
+
+The direct-state gate's guest (1571 points in 50 bodies, much of it calls) grows from 1.25 to 1.59 MB of C (+27%) and from
+302 to 498 KB of machine code (+65%, about 125 bytes a point); its largest unit compiles in 5.0 instead of 2.8
+seconds. Not measured on a title.
+With it, `state_resume_pass` rewrites four statement shapes of a callable body and nothing else:
 
 - the body's first statement becomes `SR_STATE_RESUME_TEST`, which sends a resume to the body's
   `switch` before the host-stack check and the entry yield, so entering a body to resume it counts
@@ -1151,7 +1222,12 @@ With it, `state_resume_pass` rewrites three statement shapes of a callable body 
   body's entry `$sp` on the call record the body runs under;
 - a direct call's boundary is begun with `sr_aot_return_boundary_begin_at`, which also records the
   callee, the calling body and its entry `$sp`, and the call gets a label between the callee and
-  the call's own tail drain and end check.
+  the call's own tail drain and end check;
+- a call through the dispatcher (`jalr`, or a target with no body in this image) becomes
+  `dispatch_call_checked_at`, which records the calling body and its entry `$sp`. The dispatcher
+  adds the callee when it enters a translated body as the call's first code, and takes it back when
+  that body has returned. The call's point runs `dispatch_call_resumed`: the callee from its point,
+  then the rest of that dispatch and the end check.
 
 A point's label is entered with only the entry `$sp` restored, so no other C local may be
 live there and what follows has to be straight-line code. The pass reads the body's block
@@ -1166,8 +1242,11 @@ The body ends with one `switch` over `SR_RESUME_KEY(kind, pc)`: a call point run
 `sr_resume_inner` (the frame above) and jumps to the call's label, so the drain and the end check
 run after a resumed callee exactly as after a called one; a parked point jumps to its label. That
 switch is the only list of a body's points. A body with guest-owned `$sp` exits, a live-frame
-resume entry (`r_<addr>`), a runtime-placed module's body, and any statement of another shape have
-no point. `--state-resume` refuses `--stack-census`, `--promote-registers` and `--backend=llvm`,
+resume entry (`r_<addr>`), and any statement of another shape have
+no point. A runtime-placed module's addresses are its base plus a link address, so its cases name
+link addresses and its `switch` takes the base off first; a generated `SrModuleResume` record lists
+which of its functions have points, and they answer only while the module is bound
+(`sr_module_code_resumable`, `src/rt/guest_interp.c`). `--state-resume` refuses `--stack-census`, `--promote-registers` and `--backend=llvm`,
 each of which keeps state a point does not restore, and `--lle-cpu` and `--lle-import-seam`,
 under which every direct call is followed by a flow check and would get no point.
 
@@ -1176,7 +1255,8 @@ form this contract was proved in, not the form it keeps. The pass has to read ba
 write, and there are things it cannot do at all: flush a promoted register at a point, reach an
 LLVM body, or give a call a point when the emitter put a flow check after it. The emitters know
 each of these by construction. The points therefore move into the emitters, for the entry, the
-loop edge and the direct call and in both backends, before any new park shape is added (#2172).
+loop edge and the direct call and in both backends, before any new park shape is added to generated
+code (#2172). An import point is no such shape: codegen writes nothing for it.
 The frame list, the refusals and the test below do not change with that move.
 
 **Describing a thread** (`sched_resume_describe`, then `sr_resume_describe`) reads the
@@ -1185,13 +1265,13 @@ frame list is exact. No refusal is a guess in either direction:
 
 | Refusal | The thread is not described because |
 | --- | --- |
-| `no-frames` | it is not inside a host entry |
+| `no-frames` | it is not inside a host entry, or the interpreter runs the thread's first code, which has no call record yet |
 | `callback-or-interrupt-live` | a callback or interrupt scope is open on its fiber: a nested host-to-guest entry is on its stack, above its call records or, when its own code has begun none yet, in their place |
-| `tail-chain-live` | a tail drain is running a body: the chain's owed restore and release are on the host stack |
+| `tail-chain-live` | a tail drain is running a body no call record describes: a chain below a call of the interpreter or the runtime. The line names the body. A body a tail transfer reached, direct or computed (`jr` to a register that holds no return address), under a call of a state-resumable body or the host entry's own, is described: the call's record then names that body, its entry `$sp` and what the chain owes, and a resumed thread enters the drain in the middle of it (`sr_tail_drain_resumed`). A computed one runs in a dispatch of its own that drains the direct transfers behind it, so the record names two chains |
 | `foreign-cpu-state` | a call record belongs to another `CpuState`. Under the scheduler every thread's records name the one shared `CpuState`, so this separates threads only where each has its own, as in the cosimulation harness |
 | `root-not-host-entry` | its outermost call is not a host entry's first dispatch of a body: it does not return to `SR_HOST_RETURN_PC`, or the interpreter ran first and handed the frame on, or the call was dispatched again for exception or ERET flow its code raised. In the last two the host frames below still hold what the call owes |
 | `return-in-flight` | a call record holds a captured return target or an unwind |
-| `frame-not-described` | a live call above the outermost was not begun by a direct call site of a state-resumable body: a dispatched call (`jalr`), a call from the interpreter, a runtime call, or a body with no points |
+| `frame-not-described` | a live call above the outermost was not begun by a call site of a state-resumable body, or the dispatcher has entered no translated body for it: it is still choosing, or the callee is interpreted, and then the line names it. A thread can be switched out there at an import and, since #5640, at a loop's edge: the interpreter's own frame is on the host stack, and nothing describes it. Also a call from the interpreter, a runtime call (an export of another module), or a body with no points |
 | `frame-chain` | a call's calling body is not the body the call below entered: a tail transfer changed the body |
 | `frame-sp` | a body's entry `$sp` is not the `$sp` of the call that entered it |
 | `not-parked` | the thread is running (the fiber that asks, or one inside its own `sr_yield`), or was switched out inside a call and not by `sr_yield`'s own switch, or is inside an import, or its innermost body named no resume point |
@@ -1231,18 +1311,170 @@ every thread to be refused. The cells, the mutants and the limits of the evidenc
 **What is not claimed, and is refused today.** This is the generated-code half of a direct state.
 Not built yet, each a separate change under #2172:
 
-- a thread parked anywhere else: in a blocking import (its continuation is "return this value
-  from the import", data the wait must latch), at the dispatcher's own yield point, under a
-  dispatched call, under a tail drain (the chain's state has to become data on the call record),
-  or in a body with a checked `$sp` load;
-- the scheduler's side of a restore: making a thread from its saved registers and frame list,
-  starting its fiber in `dispatch_resume_from_host`, and the state the scheduler holds for it
-  outside both (the slice counter, the wait and wake fields);
-- every subsystem's own segment, and the quiet point at which a capture is allowed. Nothing
-  writes a state with a `FRMS` segment yet; the segment and its binding exist.
+- a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
+  dispatcher's own yield point, in a body the interpreter runs, or in a body with a checked `$sp` load;
+- the segment of every subsystem marked **refused** in the table below;
+- a load into a running process. A state is loaded once, before the first guest thread exists, in a
+  fresh run that has done what the saved run had done by then.
 
-A capture that meets any of them refuses and names it. A resumed thread that parks again is
+A capture that meets any of them refuses and names it. A fault of the descent itself, a frame reached twice or a host
+stack without room for the next one, stops the program by name (`RESUME_FAULT`, `resume-descent-stuck` or
+`resume-host-stack`) and never by an overflow. A resumed thread that parks again is
 described from its rebuilt records like any other.
+
+#### What a direct state has to hold
+
+Every piece of state below decides something a guest can observe later, and none of it is in guest memory except the
+first row. File and line name the state as it stood at commit `350b94389`; the symbol is what to search for later. The
+last column is what a direct state (`SR_DIRECT_STATE=1`, `src/rt/state_direct.h`) does with it: **held** (a segment
+carries it), **refused** (a capture names it and writes nothing) or **host only** (rebuilt, never part of a state).
+
+| State | Where | Direct state |
+| --- | --- | --- |
+| Guest memory: RAM, VRAM, scratchpad, one arena | `g_mem`, `src/rt/recomp.c:45`; `SR_GUEST_ARENA_SIZE`, `src/rt/recomp.h:1242` | held (`PAGE`) |
+| Registers of each thread, and the live register file | `TCB.saved`, `src/rt/sched.c:211`; `s_cpu`, `src/rt/sched.c:453` | held (`CPU`) |
+| Host frames of each thread, as resume frames | `TCB.coro` and `TCB.aot_return_boundary_stack`, `src/rt/sched.c:198` and `:215`; `sr_resume_describe`, `src/rt/recomp.c:3572` | held (`FRMS`); a thread parked anywhere else is refused |
+| Threads: states, waits, deadlines, wake results, joins, stacks and their extensions, places in the ready queue and in the order of waits, the VCOUNT at which the last display wait ended | `s_tcb`, `src/rt/sched.c:278` | held (`SCHD`) |
+| Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
+| Interrupt and dispatch masks, the thread that turned dispatch off, the ends of the ready queue, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463`; `s_dispatch_suspender` and `s_ready_back` | held (`SCHD`) |
+| Wait records of thread end, message pipe, variable pool, volatile region and mutex waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
+| Alarms | `s_alarms`, `src/rt/sched.c` | held (`SCHD`) |
+| DMA channel | `s_xfer_obj`, `src/rt/sched.c` | a state waits until the copy has ended |
+| Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
+| Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |
+| Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
+| Mutexes, lightweight mutexes, mailboxes, with their waiters and queued messages | `s_mutexes` and `s_mbx_table`, `src/rt/hle.c`; `s_lwwait`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
+| Fixed, variable and thread-local pools, memory blocks, the volatile region's lock, with their waiters | `s_fpl_table` and `s_vpl_table`, `src/rt/hle.c`; `s_memory_blocks`, `s_tlspls` and `s_volatile_locked`, `src/rt/hle_kernel_memory.c` | held (`POOL`) |
+| Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
+| VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
+| System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |
+| Loaded modules, their images, where their code is bound, export and variable links, the imports whose module is gone | `s_loaded_modules`, `s_prx_images`, `s_late_imports`, `s_var_exports`, `s_var_links` and `s_unlinked_imports`, `src/rt/hle.c`; `s_module_bindings`, `src/rt/guest_interp.c` | held (`MODL`); refused by the module's name once one has had two images at the same time (#3974) |
+| Open files of the disc and `flash0:` font files with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc or among the installed fonts, and an open font's bytes have to be the same (SHA-256) |
+| An open Memory Stick, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
+| Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
+| GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, the vertices a PRIM of type 7 goes on with, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end`, `s_region_end` and `s_prim_tail`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
+| GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
+| Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest, short presses the next samples still carry | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn` and `s_ctrl_taps`, `src/rt/hle_input.c` | held (`CTRL`) |
+| Sound channels with the queue the guest sees; the mixer's voices (SAS), each with its noise, the voices a new sound fades out, and the reverb | `s_audio_len`, `s_vq_frames`, `s_sasv`, `s_sas_old` and `s_sas_reverb`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate, and while a voice plays an ATRAC track |
+| ATRAC tracks: stream window, position, loops, and the decoder's whole history | `s_atrac`, `src/rt/hle_audio_codec.c`; `atrac3p_bridge_state` and `atrac3_bridge_state`, `src/rt/atrac3p_bridge.c` | held (`ATRC`) |
+| MP3 decoders, with their history | `s_mp3`, `src/rt/hle_audio_codec.c`; `Mp3Bridge`, `src/rt/mp3_bridge.c` | refused |
+| Video decoders and players, motion JPEG | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`, and `jpeg` there; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
+| Dialogs: save data, message, network, game data, Game Sharing | `s_utility_slot` and `s_dlg_status`, `src/rt/hle.c`; `s_msg_dialog` and the three like it, `src/rt/hle_utility.c` | held (`DLOG`); a state waits while one is a question in the window (`s_list_open`, `src/rt/savedata.c`) or a save is being written |
+| On-screen keyboard, the web browser | `s_session`, `src/rt/osk_overlay.c`; `s_html_viewer`, `src/rt/hle_utility.c` | refused |
+| Calendar (RTC); the clocks asked for, and what their changes left in the CPU's cycle count (COP0 `Count`), power callbacks and locks | `s_rtc_epoch_tick`, `src/rt/hle.c`; `s_pll_freq`, `s_cpu_cycle_offset` and `s_power_cb_slots`, `src/rt/hle_power.c` | held (`RTC`, `POWR`); a load in another time zone is refused |
+| Font libraries and open fonts, the game's own with their bytes | `s_fontlibs` and `s_fonts`, `src/rt/hle_font.c` | held (`FONT`); a load with other system fonts installed is refused |
+| The system registry: the program's handles, and a SHA-256 of its entries' order and names; language and button of `sceImpose` | `s_sreg_reg` and `s_sreg_cat`, `src/rt/hle_system.c`; `s_impose_language`, `src/rt/hle_utility.c` | held (`SREG`, `UTIL`); the settings' values are the host's and not in a state; refused while the program has changed the registry and not written it |
+| Network, DRM | `s_adhocctl`, `src/rt/hle_network.c:784`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
+| Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
+| Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
+| Settings that decide what a held import does: the clock slice, the GE time model, the fitted waits, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_WAIT_TIMING`, `src/rt/hle_kernel_thread.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
+| Memory Stick contents (a load does not take them back) and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
+| A pad script's place (`SR_PADSCRIPT`), and a SHA-256 of the script | `s_route_pc` and what is beside it, `src/rt/hle_route.c` | held (`CTRL`); a load needs the same script, and none where there was none; refused while a route is recorded (`SR_ROUTE_LEARN`) |
+| The thread display lists run on (`SR_GE_THREAD=1`) and the sound kept in reserve for the host's device (`AUDIO_RESERVE`) | `s_ge_async`, `src/rt/hle_ge.c`; `s_audio_hitch` and what is beside it, `src/rt/hle_audio.c` | off under the deterministic clock, which a state needs |
+| A port's own code and what it keeps (`NK_PORT_API`) | `src/rt/nk_port.c` | refused at the start |
+| Mods and cheats | `src/rt/iso_mods.c`, `src/rt/cheats.c` | off in a run that saves or loads a state |
+| Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
+
+**What a match of a real game needs.** The rows above, in the order such a game uses them. *Quiet* says when a state
+can be taken once the row is held: a request waits for that moment, however long.
+
+| Subsystem | Host state behind it | Direct state | Quiet |
+| --- | --- | --- | --- |
+| Thread calls: sleep, wake, suspend, delay, priority, exit | the thread's own record | held | always |
+| Semaphores | the object table and the waiters' order | held | always |
+| Thread end waits, with callbacks | `WaitInvocation` records, on the host heap | held | always |
+| Callbacks | `s_callbacks`; a callback that runs is a nested host-to-guest call | held | when none is running |
+| Message pipes | the ring of each pipe and its waiters | held | always |
+| Event flags | the object table and the waiters' records | held | always |
+| Mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | held | always |
+| Memory blocks and pools | block records; the pools' maps and waiters | held | always |
+| Open files, seeks, polls | descriptor kind, path, position | held for files of the disc and `flash0:` fonts | when no Memory Stick, archive or encrypted file and no folder is open |
+| Asynchronous reads | the request: operation, order, result, callback | held | the same, and no disc read on the host worker |
+| UMD state | drive state, callback, change permission | held | always |
+| Modules loaded while running | module records, export links, the code bound to an address | held but for a module with two images | when no module start or stop is running, and no thread is inside a function it called in another module |
+| Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
+| The guest's mixer (SAS) | voices with a sound set for the next key-on, envelopes, sample history, noise, the voices that fade out, the reverb's delay lines | held but for a voice on an ATRAC track | always: a mixer call never waits. A field added to a voice or to the core is held with it; a new variable belongs in a walk, here as in every file that has one, and `tools/test_nkstate.py` fails until it is there or has its reason |
+| ATRAC | the stream window, and the decoder's history inside its library | held | always: a decode is one step, and its time afterwards is a wait like others |
+| Clock (RTC) | the epoch the guest clock counts from | held | always |
+| Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |
+| Player movies (PSMF) | demuxer, video and sound decoders | refused | - |
+| Fonts | libraries, open fonts | held | always |
+| Utility dialogs: save data, message, network | the dialog's step and its block | held but for the keyboard | when none waits for the player in the window and no save is being written |
+| Ad hoc play | sockets, and the other players | refused | - |
+
+Player movies, the on-screen keyboard and ad hoc play stay refused by name in the first usable version.
+
+**How a refused row is noticed.** Host state behind the HLE changes only when the guest calls an import (or, for the
+pad, the display and the clock, at a VBLANK, and those are held). So a run with the switch on notes every import from
+the first instruction, and one outside `k_held_imports` in `src/rt/state_direct.c` refuses every state by that import's
+name. The list claims, for each import on it, that its handler changes nothing outside the held rows; an import that is
+not on it needs an exporter first. Rows that no import guards (the Vulkan renderer, Ace Mode, stale-code records, a
+route that is being recorded) are asked directly.
+
+**Which disc.** `FILE` compares the byte length, SHA-1 and CRC-32 of the entire mounted image, including
+any partial last sector. All zeros mean no disc. An open file must still have the same location and size.
+The package's executable identity cannot identify all the disc data. The player passes the library's
+whole-image hashes with a stamp of the file ID, size, write and change times checked before and after
+verification. The reader reuses them only if the open file has the same stamp. Without a match, including
+older library records, direct saves hash at most 128 KiB per VBLANK and cache the result until unmount.
+Earlier requests and read errors are refused as `disc-image`. A fresh load finishes the check before
+running guest code. The image must stay unchanged during play.
+
+**A decoder's history.** The sound of an ATRAC frame depends on the frames before it: overlapping windows, filter
+delays, gain points and tones. The decoders therefore move their whole context, and a load puts it into a new decoder of
+the same configuration. `atrac3p-bridge-selftest` does that after each of eleven frames, for ATRAC3+, plain and
+joint-stereo ATRAC3: the new decoder gives the same samples from there on, and one without the history gives others each
+time. In `display-smoke-direct-state` a state whose ATRAC3 decoder is as after a reset has to fail the comparison.
+
+**When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs: every thread is described, or
+the request waits for a later pass, however long, says so on stderr with the last reason, and is refused as `not-quiet` only when the run ends. Nothing
+is switched, charged or delivered for the save, so the saving run stays the run it was. The depth surface the software
+GE holds is written back to VRAM first, as before any CPU read.
+
+**One list of fields.** Each subsystem states its fields once, in a walk that both saves and loads (`SrStateIo`), and
+`nkstate_restore` checks that every loaded segment saves back to the same bytes. A walk also refuses a value the
+runtime would use as an index and could not have saved, because the hashes find damage and not a file somebody made.
+Neither notices a field the walk leaves out. Three comparisons with an uninterrupted run are for that, all in
+`display-smoke-direct-state`. Its guest calls every import on the list (a test compares the two) and logs in RAM what
+each answers and writes, and the checkpoint near the end has to be the same. On Linux the gate also compares the two processes' own
+`.data` and `.bss`, variable by variable, at the moment of the save and right after the load, before the guest runs and
+sets anything again (`SR_DIRECT_STATE_IMAGE`): only addresses, host clocks and the variables that `DIRECT_HOST_ONLY` in
+the generator lists with a reason may differ. State on the host's heap, such as a message pipe's
+bytes, is in no image: each loaded run therefore saves again at frame 50, and that state has to be the uninterrupted
+run's of the same frame in every segment. A field that no walk names shows there only by what the guest does with it, so
+a new row's walk needs guest code that makes its state matter. Where no
+guest can, a native test enters the restored half of the handler itself
+(`test_direct_state_goes_on_with_a_moved_pipe_call`, `..._a_queued_vpl_call` and
+`..._an_atrac_decode`).
+
+The gate saves at three points in every run and at about ninety in the full tier: `NK_TEST_TIER=full`, or without that
+variable a nightly or manual hosted run. The full tier takes a state inside each call a thread can be interrupted in
+(`SR_DIRECT_STATE_INSIDE`). The gate also changes 240 files in the full tier and reports accepted and
+refused loads separately. A timeout fails the gate. The reported renderer and GE worker are the ones
+the load used. The deterministic clock runs lists inline even when the worker is requested.
+
+**What a state on the player's clock still needs.** A plan; nothing of it is built. A direct state needs
+`SR_DETERMINISTIC_CLOCK=1` today, and players run paced by the host clock. Everything the guest waits for is a deadline in
+guest microseconds (`s_vtime_us`), which `SCHD` holds, so the waits themselves need nothing new. What ties a run to the
+host is this:
+
+| What | On a load | Exists already | Risk |
+| --- | --- | --- | --- |
+| Guest clock: `s_clock_epoch_ns`, `s_vbl_next_ns` | set so that the first reading gives the saved `s_vtime_us`; the time between save and load never happened | `sched_pause_exclude` does this for a pause | low; a mistake shows as a burst of owed VBLANKs |
+| Host stamps: `s_vbl_latch_ns`, `s_last_vblank_ns`, `s_away_floor_ns`, `s_preempt_timer_at_ns`, the fast-forward anchors | begin anew at the load; none is saved | the program start does it | low |
+| Sound still queued in the host's mixer, and the reserve for late wakes, which begins anew | the guest's view of its depth is saved per channel; a load queues silence of that length, so a blocking output waits as long as it would have. Up to two blocks of sound (about 50 ms) are not heard again | `audio_vq_on` and `sr_audio_replace_silent_queue`, for fast forward | medium: the only change a player can hear |
+| Waits on that queue (`SR_PARK_SOUND`) | their deadline is guest time; after the wait the handler reads the queue again | the restored half of the handler | medium, with the row above |
+| Disc reads on the host's worker | a state waits until none is under way | `hle_io_state_quiet` | low; a game that reads without a pause makes a request wait |
+| Calendar (RTC) | `s_rtc_epoch_tick` and `s_rtc_last_tick` are held, or taken from the host again: the owner's choice, because a game then sees the day of the save or today | `rtc_now_tick` | low; a held date can lie behind a save file's |
+| The other clock | a state of one clock is refused by a run of the other | the clock's setting is in `SCHD` | none |
+| Free space of the Memory Stick folder, performance figures, window and pause | host only | - | none |
+
+The hard part is the proof. Two paced runs never agree bit by bit, so the comparison above cannot judge one. Three
+checks can: the gate stays as it is on the deterministic clock, which runs the same code but for the rows above; a paced
+run is loaded and compared right after the load, where memory, registers and every held value have to be equal
+(`SR_DIRECT_STATE_IMAGE` shows that already); and a paced load has to show no jump: the first clock reading within a
+millisecond of the saved one, one VBLANK per period, no owed VBLANK, and the first blocking output waiting for the saved
+depth. The order would be the clock, the sound queue, the calendar, then these checks.
 
 ### HLE boundary
 

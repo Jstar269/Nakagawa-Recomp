@@ -1499,7 +1499,7 @@ class ReproducibleFlagsMakefileTests(unittest.TestCase):
     def test_makefile_wires_reproducible_flags_for_windows_and_clang_only(self):
         makefile = read_makefile(ROOT)
         clang_detect = (
-            'RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell "$(CC)" --version 2>&1))'
+            "RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell $(CC) --version 2>&1))"
         )
         self.assertEqual(makefile.count(clang_detect), 1)
         win_start = makefile.index("ifeq ($(NK_TARGET_OS),windows)\nVULKAN_LIB_NAME")

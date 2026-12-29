@@ -217,6 +217,20 @@ static int gst_cell_sharp(void) {
         return gst_fail("sharp", "vacuous: the draw without the feature is already the tile at scale %d", s_scale);
     if (moved)
         return gst_fail("sharp", "%d device pixels of a glyph changed when the cell beside it did", moved);
+    /* A second level in constant mode still lets Sharp game text rebuild level 0. */
+    s_ge->tex_filter = 0x105u; s_ge->tex_max_level = 1u; s_ge->tex_level_mode = 1u; s_ge->tex_lod_bias = 0.0f;
+    s_ge->tex_mip_addr[0] = GST_PAGE; s_ge->tex_mip_bufw[0] = GST_W;
+    s_ge->tex_mip_wlog2[0] = 4u; s_ge->tex_mip_hlog2[0] = 3u;
+    ge_state_note_external_write();
+    const uint64_t before = s_cnt_gl_bound;
+    uint32_t *level = gst_cell(0, 180.0f, 20.0f) ? gst_device() : NULL;
+    const int matches = level && !gst_off_tile(level, 180, 20, GST_CW, GST_CH, tile);
+    free(level);
+    if (!matches || s_cnt_gl_bound != before + 1u) return gst_fail("constant", "missing rebuilt tile at level 0");
+    s_ge->tex_lod_bias = 1.0f;
+    ge_state_note_external_write();
+    if (!gst_cell(0, 220.0f, 20.0f) || s_cnt_gl_bound != before + 1u)
+        return gst_fail("constant", "level 1 must draw from the chain");
     printf("gpu glyph selftest: PASS %-12s scale %d: the draw is the rebuilt tile (%d device pixels differ without it); "
            "the cell beside it changes nothing\n", "sharp", s_scale, plain_off);
     return 1;

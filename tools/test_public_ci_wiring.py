@@ -1499,13 +1499,13 @@ _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 60,
     "homebrew": 85,
-    "routes": 50,
+    "routes": 85,
     "cosim": 35,
     "selftests": 45,
 }
 #: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
 #: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
-_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 25, "cosim": 10}
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 60, "cosim": 10}
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -2363,11 +2363,12 @@ class NativeToolsPartitionTests(unittest.TestCase):
                     self.assertEqual(log in result.stdout, expected != 0, "a failure, and only one, must show the logs")
 
     def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
-        """#4975: the route test skips without a display or a tool, so the step needs a bare OK."""
+        """#4975, #4266: both route tests skip without a display or a tool, so the step needs a bare OK."""
         name = "Run the Linux player package route"
         self.assertEqual(self.part_of(name), "routes")
         step = "\n".join(line.strip() for line in _required(self.steps[name], f"missing {name!r}"))
-        for required in ("SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
+        for required in ("test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself \\",
+                         "SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
                          'export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', "xvfb-run -a",
                          '2>&1 | tee "$log"', "tail -n 1 \"$log\" | grep -qx 'OK'"):
             self.assertIn(required, step)

@@ -774,7 +774,10 @@ class BundledListTests(unittest.TestCase):
 
     def test_the_bundled_list_matches_its_pin(self) -> None:
         path = disc_verify.bundled_dat_path()
-        self.assertEqual(path, disc_verify.PROJECT_ROOT / "assets" / "redump" / "redump-psp.zip")
+        root = disc_verify.PROJECT_ROOT
+        if root.name == "source" and (root.parent / "bin/assets").is_dir():
+            root = root.parent / "bin"
+        self.assertEqual(path, root / "assets/redump/redump-psp.zip")
         data = path.read_bytes()
         self.assertEqual((len(data), hashlib.sha256(data).hexdigest()),
                          (BUNDLED_SIZE, BUNDLED_SHA256))
@@ -789,6 +792,21 @@ class BundledListTests(unittest.TestCase):
         self.assertIn(f"`{BUNDLED_SHA256}`", row)
         self.assertIn(pin["fetched_utc"], row)
         self.assertIn("`https://redump.info/datfile/PSP`", row)
+
+    def test_a_release_package_holds_the_list_once_beside_its_player(self) -> None:
+        # Without this the check would say "no list" for a tool run from a package's source/ (#5987).
+        with tempfile.TemporaryDirectory() as temporary:
+            source, player = Path(temporary) / "source", Path(temporary) / "bin"
+            (source / "assets" / "redump").mkdir(parents=True)
+            self.assertEqual(disc_verify.bundled_dat_path(source), source / disc_verify.BUNDLED_DAT_RELATIVE_PATH)
+            packaged = player / disc_verify.BUNDLED_DAT_RELATIVE_PATH
+            packaged.parent.mkdir(parents=True)
+            packaged.write_bytes(b"list")
+            self.assertEqual(disc_verify.bundled_dat_path(source), packaged)
+            (source / disc_verify.BUNDLED_DAT_RELATIVE_PATH).write_bytes(b"edited")
+            self.assertEqual(disc_verify.bundled_dat_path(source), packaged)
+            checkout = source.rename(source.with_name("checkout"))
+            self.assertEqual(disc_verify.bundled_dat_path(checkout), checkout / disc_verify.BUNDLED_DAT_RELATIVE_PATH)
 
     def test_the_bundled_list_loads_with_its_counts_and_a_known_entry_verifies(self) -> None:
         dat = disc_verify.load_dat(disc_verify.bundled_dat_path())
@@ -1062,7 +1080,8 @@ def build_pieces(pieces: Iterable[Piece]) -> bytes:
         elif kind == "seq":
             target += _seq(piece[1], piece[2])
         elif kind == "file":
-            target += (disc_verify.PROJECT_ROOT / piece[1]).read_bytes()
+            assert Path(piece[1]) == disc_verify.BUNDLED_DAT_RELATIVE_PATH
+            target += disc_verify.bundled_dat_path().read_bytes()
         elif kind == "reg":
             target = registers[piece[1]] = bytearray()
         elif kind == "out":

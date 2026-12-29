@@ -208,8 +208,10 @@ $(PORTABLE_CORE_PROFILE_STAMP): $(BUILD_PROFILE_TOOL) FORCE
 $(PORTABLE_CORE_DIR)/title_config.o: src/rt/title_config.c src/rt/title_config.h $(TITLE_CONFIG_HEADER) $(PORTABLE_CORE_PROFILE_STAMP)
 	$(CC) $(PORTABLE_CORE_CFLAGS) -I$(TITLE_CONFIG_DIR) $(DEPFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/nk_jpeg.o $(BUILD_DIR)/hle_mpeg.o: src/rt/nk_jpeg.h
+
 $(HLE_OBJS): $(BUILD_DIR)/%.o: src/rt/%.c $(HLE_HDRS) src/rt/audio_resample.h src/rt/osk_overlay.h src/rt/osk_text_entry.h src/rt/msgdialog_overlay.h src/rt/dialog_ui.h src/rt/flash0_font.h src/rt/asset_index.h src/rt/archive_vfs.h src/rt/pgf_api.h src/rt/atrac3p_bridge.h src/rt/mp3_bridge.h src/rt/gpu_sdl3vk/ge_gpu.h src/rt/scripted_input.h src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 $(BUILD_DIR)/pgf_public.o: src/rt/pgf_public.c src/rt/pgf_api.h src/rt/recomp.h src/rt/ge_shared.h
 
 runtime-objects: shader-verify $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
@@ -557,6 +559,9 @@ $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DE
 # target does (#5295). Elsewhere the system loader finds them without PATH.
 ifeq ($(OS),Windows_NT)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh
+# One call that also makes the player makes it first, order-only (#6229). Each stages the same files into
+# the same folder and reads every program and DLL there, and one that is still being written can't be read.
+$(PLAYER_UI_TEST_EXE): | $(if $(filter player display-smoke-player showcase-smoke $(PLAYER_EXE),$(MAKECMDGOALS)),player)
 endif
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py

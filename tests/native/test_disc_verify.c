@@ -42,6 +42,13 @@ static int g_checks = 0;
         }                                                                              \
     } while (0)
 
+static const char *bundled_root(void) {
+    char cwd[NATIVE_TEST_PATH_MAX];
+    CHECK(nk_platform_absolute_path(".", cwd, sizeof(cwd)));
+    const char *last = strrchr(cwd, nk_platform_path_separator());
+    return last && !strcmp(last + 1, "source") && nk_platform_dir_exists("../bin/assets") ? "../bin" : ".";
+}
+
 static void path_in(char *out, size_t size, const char *name) {
     int n = snprintf(out, size, "%s%c%s", native_test_get_root(), nk_platform_path_separator(),
                      name);
@@ -388,7 +395,10 @@ static void build_piece(const char *line, Buf *output, Buf **target, Register *r
         }
         buf_free(&unit);
     } else if (strncmp(line, "file ", 5) == 0) {
-        FILE *f = nk_fopen_utf8(line + 5, "rb");
+        char path[NATIVE_TEST_PATH_MAX];
+        CHECK(!strcmp(line + 5, "assets/redump/redump-psp.zip"));
+        CHECK(nk_disc_bundled_dat_path(bundled_root(), path, sizeof(path)));
+        FILE *f = nk_fopen_utf8(path, "rb");
         CHECK(f != NULL);
         uint8_t chunk[65536];
         size_t got;
@@ -532,7 +542,7 @@ static size_t find_bytes(const uint8_t *hay, size_t size, const char *needle, si
 static void mutation_bases(MutationBases *bases) {
     memset(bases, 0, sizeof(*bases));
     char path[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", path, sizeof(path)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), path, sizeof(path)));
     FILE *f = nk_fopen_utf8(path, "rb");
     CHECK(f != NULL);
     uint8_t chunk[65536];
@@ -814,6 +824,9 @@ static void test_hash_file(void) {
     CHECK(strcmp(digest.sha1, hex) == 0);
     CHECK(strcmp(digest.crc32, crc) == 0);
     CHECK(digest.size_bytes == size);
+#if defined(_WIN32) || defined(__linux__)
+    CHECK(strlen(digest.stamp) == 64);
+#endif
     CHECK(progress.last_done == size && progress.total == size && progress.calls == 4);
     CHECK(status.code[0] == '\0');
 
@@ -1143,6 +1156,7 @@ static void test_verify_image_for_an_add_worker(void) {
     memset(&entry, 0, sizeof(entry));
     CHECK(nk_disc_verify_image(retail, root, NULL, "TEST70001", false, NULL, &check));
     nk_disc_verification_to_entry(&check, &entry);
+    CHECK(strcmp(entry.disc_stamp, check.digest.stamp) == 0);
     CHECK(strcmp(entry.content_sha1, g_retail_digest.sha1) == 0 &&
           strcmp(entry.content_crc32, g_retail_digest.crc32) == 0 &&
           entry.disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
@@ -1329,7 +1343,7 @@ static void test_bundled_list(void) {
     CHECK(!nk_disc_bundled_dat_path("base", joined, 8u));
     CHECK(!nk_disc_bundled_dat_path("", joined, sizeof(joined)));
 
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     CHECK(nk_platform_file_exists(bundled));
     CHECK(nk_disc_dat_load(bundled, &dat, &status));
     CHECK(strcmp(dat.name, "Sony - PlayStation Portable") == 0);
@@ -1337,7 +1351,7 @@ static void test_bundled_list(void) {
     CHECK(dat.games == BUNDLED_DISCS && dat.rom_count == BUNDLED_DISCS && dat.rejected_roms == 0);
     CHECK(dat.serial_count == BUNDLED_SERIALS);
     /* A known entry: its SHA-1, CRC-32 and size verify; anything else does not. */
-    NkDiscDigest known = {"3ba8af1354c8ae1e5119dbff19730793c21ad56e", "b71764f4", 1207468032u};
+    NkDiscDigest known = {"3ba8af1354c8ae1e5119dbff19730793c21ad56e", "b71764f4", 1207468032u, ""};
     CHECK(nk_disc_classify(&dat, "ULJM06340", &known, false) == NK_DISC_TIER_VERIFIED_RETAIL);
     NkDiscDigest changed = known;
     snprintf(changed.crc32, sizeof(changed.crc32), "%s", "b71764f5");
@@ -1623,7 +1637,7 @@ static void test_reader_cost_is_linear(void) {
     CHECK(!ok && strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
     /* The bundled list costs the same bound: its .dat, kept by an import. */
     char bundled[NATIVE_TEST_PATH_MAX], root[NATIVE_TEST_PATH_MAX], kept[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     path_in(root, sizeof(root), "cost-data");
     CHECK(nk_disc_dat_import(bundled, root, NULL, &status));
     CHECK(nk_disc_dat_path(root, kept, sizeof(kept)));
@@ -1846,7 +1860,8 @@ static void test_library_keys_by_disc_id_and_hash(void) {
               nk_library_find_by_key(&fresh, "TEST70001", g_retail_digest.sha1) == NULL);
     }
 
-    /* Saved and read back: both records, their hashes and tiers. */
+    /* Saved and read back: both records, their hashes, stamps and tiers. */
+    memset(g_lib.entries[0].disc_stamp, 'a', 64);
     char path[NATIVE_TEST_PATH_MAX];
     path_in(path, sizeof(path), "keyed_library.json");
     CHECK(nk_library_save(&g_lib, path) == NK_OK);
@@ -2164,7 +2179,7 @@ static void test_redump_game_name_lookup(void) {
     nk_disc_dat_free(&dat);
 
     char bundled[NATIVE_TEST_PATH_MAX];
-    CHECK(nk_disc_bundled_dat_path(".", bundled, sizeof(bundled)));
+    CHECK(nk_disc_bundled_dat_path(bundled_root(), bundled, sizeof(bundled)));
     CHECK(nk_disc_dat_load(bundled, &dat, &status));
     for (size_t i = 0; i < dat.rom_count; i++) {
         CHECK(dat.roms[i].name_offset > 0u && dat.roms[i].name_offset < dat.names_size);

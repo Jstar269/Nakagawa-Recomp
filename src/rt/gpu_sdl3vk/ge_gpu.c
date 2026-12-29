@@ -13,7 +13,7 @@
  * Architecture: ge.c keeps doing vertex decode + T&L + clipping + primitive acceptance
  * (the parts validated against PPSSPP), then hands SCREEN-SPACE primitives to this
  * backend through the GeGpuHooks seam. Primitives render on the GPU, except the states it
- * cannot draw exactly (gpu_state_unsupported_reason, clear-mode lines and points, textured ones
+ * cannot draw exactly (gpu_state_unsupported_reason, lines and points textured
  * with mip levels, lines textured from the framebuffer they draw): those go to
  * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); blend modes fixed function
  * cannot express run in the fragment shader (see build_state). GE framebuffers are PERSISTENT GPU
@@ -99,8 +99,7 @@
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines textured from
- *    the framebuffer they draw, textures with mip levels on a line or a point, and clear-mode lines
- *    and points fall back to ge.c.
+ *    the framebuffer they draw and mip-textured lines and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
@@ -258,7 +257,7 @@ static const uint32_t k_tnl_vert_spv[] =
 ;
 /* psp_tnl.vert reads GeTnlParams as P_WORDS 32-bit words and GeTnlVtx as the vertex layout
  * pipe_create gives it. */
-_Static_assert(sizeof(GeTnlParams) == 272u * 4u, "psp_tnl.vert P_WORDS");
+_Static_assert(sizeof(GeTnlParams) == 273u * 4u, "psp_tnl.vert P_WORDS");
 _Static_assert(sizeof(GeTnlVtx) == 72u, "psp_tnl.vert vertex layout");
 _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
                GEGPU_PRESENT_SHOWN == 1 && GEGPU_PRESENT_WINDOW_CLOSED == 0,
@@ -269,7 +268,7 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
  * edge clamp above 1x (uv_edge_box); an axis whose low end exceeds its high end is free. A triangle
  * under F_LODFRAG carries its level of detail there instead (tri_lod_box), so the shaders take the
  * 16 bytes as raw bits. */
-typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; } GpuVert;
+typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; uint32_t plane[4]; } GpuVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
  * VK minimum maxPushConstantsSize) */
@@ -311,6 +310,7 @@ typedef struct {
 typedef struct {
     PipeKey key;
     int32_t sx, sy, sw, sh;                /* scissor rect */
+    uint32_t region_start;
     float   bconst[4];                     /* blend constants (FIX factors) */
     PushPC  pc;
     VkDescriptorSet dset;
@@ -1354,7 +1354,8 @@ static GeGpuCpuProfileStats s_cpu_profile_stats;
 static int s_cpu_profile;
 static int s_cpu_profile_hook_depth;
 
-static uint32_t s_texscratch[512 * 512];
+/* A halving chain fits in 1 + 1/4 + 1/16 + ... times the largest level. */
+static uint32_t s_texscratch[512 * 512 * 4 / 3];
 static uint32_t s_pxscratch[FB_W * FB_H];
 /* One guest row at device width (each pixel repeated s_scale times), in cached memory. The
  * s_scale device rows of an upload are each copied from here. The upload ring is TRANSFER_SRC
@@ -2429,6 +2430,7 @@ static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32
 static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     const uint32_t rows = target_rows(fba, stride, fmt);
     if (rows >= FB_H) return 1;
+    if (ge_region_start(s_ge)) return rows >= 32;   /* the wrapped columns can reach past the scissor */
     const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
     return last < (int)rows;
 }
@@ -2856,7 +2858,7 @@ static void pcache_close(int save) {
 /* ---- pipelines ------------------------------------------------------------------------ */
 
 static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_alpha) {
-    /* Bit 10 enables unconditional depth fill for both clear sprites and triangles. */
+    /* CLEAR bit 10 alone decides depth writes for every primitive (#3249). */
     const uint8_t depth = (clear_mode & 0x400u) != 0;
     return (PipeKey) {
         .ztest = depth, .zwrite = depth, .zfunc = VK_COMPARE_OP_ALWAYS,
@@ -2885,7 +2887,7 @@ static void pipe_note_create(const PipeKey *k, int rmw, uint64_t ns) {
 
 /* ---- discard-free pipelines (SR_GPU_KILL_VARIANTS=1, #2578) ----------------------------------
  *
- * Every pipeline's fragment module holds psp.frag's four discards, and a module that may discard
+ * Every pipeline's fragment module holds psp.frag's five discards, and a module that may discard
  * keeps many GPUs from finishing the depth test and write before the shader, also for the draws
  * whose state can never take one. With the switch on, such a draw (frag_may_kill says which) uses a
  * second module with no discard in it. Any other value of the switch, and none, keeps every
@@ -2985,6 +2987,15 @@ static int alpha_test_may_fail(uint32_t atest) {
     }
 }
 
+/* The GpuVert at `at` of `buf`, for a pipe_make pipeline without T&L. One texture plane per vertex (tri_uvq): the first
+ * vertex reads all three as flat attributes. The other two fetch unused words up to two vertices past the draw, so
+ * every such buffer has two to spare. */
+static void bind_vertices(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize at) {
+    const VkDeviceSize offsets[3] = { at, at + sizeof(GpuVert), at + 2 * sizeof(GpuVert) };
+    const VkBuffer buffers[3] = { buf, buf, buf };
+    vkCmdBindVertexBuffers(cmd, 0, 3, buffers, offsets);
+}
+
 /* Can the fragment shader discard a fragment of a draw with these constants, whatever its vertices
  * and texels are? Decided from the PSP state alone, test by test in ge.c's order; anything not
  * proven harmless answers 1.
@@ -2996,6 +3007,7 @@ static int alpha_test_may_fail(uint32_t atest) {
  *    stencil-fail op keeps the stencil (op 0); any other op stores.
  *  - Logic operations never drop a fragment, but such a batch reads its destination in a way of its
  *    own and keeps the ordinary module.
+ *  - A level of detail per fragment, transform mode: lod_span_q drops what clipping adds to a triangle.
  * The depth test is the pipeline's in both modules. */
 static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
     const uint32_t flags = (uint32_t)pc->cfg[0] >> 8;
@@ -3006,6 +3018,7 @@ static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
     }
     if ((flags & F_STENCIL) && ((uint32_t)pc->bl[2] & 7u) != 1u && ((uint32_t)pc->bl[3] & 7u) == 0u) return 1;
     if (((uint32_t)pc->bl[0] >> 28) & 1u) return 1;   /* BL_LOGIC */
+    if ((flags & (F_PERSP | F_LODFRAG)) == (F_PERSP | F_LODFRAG)) return 1;
     return 0;
 }
 
@@ -3053,14 +3066,19 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     VkSpecializationInfo rmw_spec = { 3, rmw_entries, sizeof(rmw_consts), &rmw_consts };
     if (rmw) st[1].pSpecializationInfo = &rmw_spec;
 
-    VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription at[6] = {
+    VkVertexInputBindingDescription bind[3];
+    for (uint32_t i = 0; i < 3; i++)
+        bind[i] = (VkVertexInputBindingDescription){ i, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputAttributeDescription at[9] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
         { 3, 0, VK_FORMAT_R8G8B8A8_UNORM,      28 },
         { 4, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, box) },
         { 5, 0, VK_FORMAT_R8G8B8A8_UNORM,      (uint32_t)offsetof(GpuVert, highlight) },
+        { 6, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
+        { 7, 1, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
+        { 8, 2, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -3074,9 +3092,9 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
         { 6, 0, VK_FORMAT_R32_UINT,            (uint32_t)offsetof(GeTnlVtx, param) },
     };
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    vi.vertexBindingDescriptionCount = 1;
-    vi.pVertexBindingDescriptions = k->tnl ? &tbind : &bind;
-    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 6u;
+    vi.vertexBindingDescriptionCount = k->tnl ? 1u : 3u;
+    vi.pVertexBindingDescriptions = k->tnl ? &tbind : bind;
+    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 9u;
     vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -3669,6 +3687,31 @@ static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1)
     *g1 = x1;
 }
 
+/* A translated viewport keeps the original pixel centres and texture coordinates.
+ * Odd starts need one strip per column. Even starts split only at the wrap. Use the
+ * same strips for the draw, destination hazards and guest write-back (#5717). */
+static SnapRect region_strip(uint32_t start, SnapRect src, int *dy) {
+    const int x = ge_region_column(start, src.x0, dy);
+    int w = src.x1 - src.x0;
+    if (start & 1u) w = 1;
+    if (w > 64 - x) w = 64 - x;
+    SnapRect r = { x, src.y0 + *dy, x + w, src.y1 + *dy };
+    if (r.y1 > 32) r.y1 = 32;
+    return r;
+}
+
+static SnapRect region_rect(uint32_t start, SnapRect src) {
+    if (!start) return src;
+    SnapRect out = k_snap_rect_empty;
+    while (!snap_rect_empty(&src)) {
+        int dy;
+        SnapRect strip = region_strip(start, src, &dy);
+        snap_rect_union(&out, &strip);
+        src.x0 += strip.x1 - strip.x0;
+    }
+    return out;
+}
+
 /* A batch's projected extent clipped to its scissor and the framebuffer. Write-backs use
  * the pixels the extent can cover. Hazards between batches keep the extra overlap margin. */
 static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float y1, int exact) {
@@ -3683,7 +3726,7 @@ static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float 
         if (sy1 < sy0) sy1 = sy0;
         verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
         verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
-        return r;
+        return region_rect(b->region_start, r);
     }
     /* Clamp in float before converting: a guard-band vertex may lie far outside int range. */
     float fx0 = floorf(x0) - 1.0f, fy0 = floorf(y0) - 1.0f;
@@ -3692,7 +3735,7 @@ static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float 
     r.y0 = fy0 <= (float)sy0 ? sy0 : (fy0 >= (float)sy1 ? sy1 : (int)fy0);
     r.x1 = fx1 >= (float)sx1 ? sx1 : (fx1 <= (float)sx0 ? sx0 : (int)fx1);
     r.y1 = fy1 >= (float)sy1 ? sy1 : (fy1 <= (float)sy0 ? sy0 : (int)fy1);
-    return r;
+    return region_rect(b->region_start, r);
 }
 
 static SnapRect verts_rect_box(const Batch *b, uint32_t first, uint32_t count, int exact) {
@@ -3788,6 +3831,23 @@ static SnapRect pending_box(void) {
  * BL_LOGIC (psp.frag reads pc.bl.x >> 24). */
 #define BL_LOGIC (1u << 28)
 #define BL_LOGIC_SHIFT 24
+#define BL_FINER (1u << 30)   /* psp.frag may be finer than a PSP: not psp_exact (bit 29 is BL_WMASK) */
+
+/* Are a picture's texels to be a PSP's own, step for step, at render scale `scale`? The one place that decides it. Authentic is as
+ * close to a PSP as it can be, at every scale. Enhanced is the same game looking better: exact at 1x, where the pixels are
+ * a PSP's, and above it as fine as the card filters. */
+static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
+/* psp.frag's own texel reads (exact_level, ct_place) wrap at a power of two, as every side of a texture is. An image a
+ * texture pack draws over part of a texture (s_tex_bound_cover) can have any side: such a draw keeps the sampler. */
+static int pc_tex_wraps(const PushPC *pc) {
+    const int w = (int)pc->texsize[0], h = (int)pc->texsize[1];
+    return !(w & (w - 1)) && !(h & (h - 1));
+}
+static void pc_set_scale(PushPC *pc, int scale) {
+    /* The low byte: guest-pixel dither keying at higher scales. The rest is the write mask (BL_WMASK_RGB_SHIFT). */
+    pc->bl[1] = (int32_t)(((uint32_t)pc->bl[1] & ~0xFFu) | (uint32_t)scale);
+    pc->bl[0] = (int32_t)(((uint32_t)pc->bl[0] & ~BL_FINER) | (psp_exact(scale) ? 0u : BL_FINER));
+}
 static int ge_logic_active(const GeState *g) {
 #if SR_GPU_LOGIC_MUTANT == 4
     return g->logic_op_enable && (g->logic_op & 15u) != 3u;    /* clear mode too */
@@ -3871,6 +3931,8 @@ static int rmw_shader_depth(const Batch *b) {
     const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
     if (!b->key.zwrite) return 0;
     if (((uint32_t)b->pc.cfg[1] & 7u) != 1u) return 1;
+    /* lod_span_q rejects fragments outside the original triangle after clipping. */
+    if ((flags & (F_PERSP | F_LODFRAG)) == (F_PERSP | F_LODFRAG)) return 1;
 #if SR_GPU_DSTREAD_MUTANT != 6
     if ((flags & F_CTEST) && !ctest_passes_all(b)) return 1;
 #endif
@@ -4209,6 +4271,12 @@ static GegpuSelftestRecordCommands s_selftest_record_commands;
  * batch_source_readable recorded, and the draws recorded while the image they sample was tracked in
  * another layout than the one their set names (the coherence selftest wants none, in every case). */
 static unsigned long long s_selftest_src_transitions, s_selftest_src_unreadable_draws;
+/* The draws recorded so far in the render pass of an interlock run (RangeRec.rmw) that is being
+ * recorded, -1 outside one and on any other thread. Inside such a pass every draw loads and stores
+ * the pass's target in the interlock, so from its second draw on, the layer's WRITE_AFTER_WRITE on
+ * that image is between two draws the interlock orders (#6076, tests/native/gpu_coherence_selftest.c). */
+static _Thread_local int s_selftest_rmw_pass_draws = -1;
+int gegpu_selftest_interlock_pass_draws(void) { return s_selftest_rmw_pass_draws; }
 #endif
 
 static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkDescriptorSet descriptor,
@@ -4305,6 +4373,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     vkCmdBeginRenderPass(s_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_record_commands.render_pass_begins++;
+    s_selftest_rmw_pass_draws = rmw ? 0 : -1;
 #endif
 
     /* the vertex NDC transform is resolution-independent: scaling the viewport IS the
@@ -4396,17 +4465,35 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             else s_cpu_profile_stats.descriptor_bind_redundant++;
         }
         if (bound_tnl != (int)b->key.tnl) {
-            vkCmdBindVertexBuffers(s_cmd, 0, 1, b->key.tnl ? &s_cmd_slot->tbuf : &s_cmd_slot->vbuf,
-                                   b->key.tnl ? &r->tvertex_offset
-                                              : twin ? &r->twin_vertex_offset : &r->vertex_offset);
+            if (b->key.tnl) vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_cmd_slot->tbuf, &r->tvertex_offset);
+            else bind_vertices(s_cmd, s_cmd_slot->vbuf, twin ? r->twin_vertex_offset : r->vertex_offset);
             bound_tnl = (int)b->key.tnl;
         }
-        if (b->key.tnl)
-            vkCmdDraw(s_cmd, b->count, 1, b->first - tv0, param_base - p0);
-        else
-            vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
+        const uint32_t first = b->first - (b->key.tnl ? tv0 : v0);
+        const uint32_t instance = b->key.tnl ? param_base - p0 : 0;
+        if (!b->region_start) {
+            vkCmdDraw(s_cmd, b->count, 1, first, instance);
+        } else {
+            SnapRect src = { b->sx, b->sy, b->sx + b->sw, b->sy + b->sh };
+            while (!snap_rect_empty(&src)) {
+                int dy;
+                SnapRect dst = region_strip(b->region_start, src, &dy);
+                VkViewport vp = { (float)((dst.x0 - src.x0) * scale), (float)(dy * scale),
+                                  (float)cw, (float)ch, 0.0f, 1.0f };
+                src.x0 += dst.x1 - dst.x0;
+                if (snap_rect_empty(&dst)) continue;
+                VkRect2D clip = { { dst.x0 * scale, dst.y0 * scale },
+                                  { (uint32_t)((dst.x1 - dst.x0) * scale), (uint32_t)((dst.y1 - dst.y0) * scale) } };
+                vkCmdSetViewport(s_cmd, 0, 1, &vp);
+                vkCmdSetScissor(s_cmd, 0, 1, &clip);
+                vkCmdDraw(s_cmd, b->count, 1, first, instance);
+            }
+            depth_lean(lean, scale, (float)cw, (float)ch);
+            batch_state.have_scissor = 0;
+        }
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
+        if (rmw) s_selftest_rmw_pass_draws++;
         {
             VkImageLayout *src_layout = NULL;
             if (batch_source_image(t, b, twin, &src_layout) && *src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -4415,6 +4502,9 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
 #endif
     }
     vkCmdEndRenderPass(s_cmd);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_rmw_pass_draws = -1;
+#endif
     if (twin && !rmw) t->tlayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
@@ -5823,8 +5913,7 @@ static VkDescriptorSet twin_dset(const Batch *b) {
 /* The twin pass's push constants for batch `b`: the authentic ones with the picture options. */
 static void twin_pc(const Batch *b, PushPC *out) {
     *out = b->pc;
-    /* guest-pixel dither keying at the twin's scale; the bits above it are the write mask */
-    out->bl[1] = (int32_t)(((uint32_t)b->pc.bl[1] & ~0xFFu) | (uint32_t)s_tscale);
+    pc_set_scale(out, s_tscale);           /* the bits above the scale are the write mask */
     if (s_twin_color) {
         uint32_t cfg = (uint32_t)out->cfg[0];
         cfg &= ~((uint32_t)F_DITHER << 8);
@@ -7207,8 +7296,8 @@ static int tex_xs_factor(const TexEnt *e) {
 /* Bytes entry `e`'s copy takes: a replacement's own size, else the texture's at its factor. */
 static uint64_t tex_xs_need(const TexEnt *e) {
     if (e->xs.repl_factor) return nk_tex_scale_image_bytes(e->xs.repl.w, e->xs.repl.h, e->xs.repl.levels);
-    const uint64_t f = (uint64_t)tex_xs_factor(e);
-    return (uint64_t)e->w * (uint64_t)e->h * f * f * 4u;
+    const int f = tex_xs_factor(e);
+    return 4u * nk_tex_scale_texels(e->w * f, e->h * f, e->mip.max_level + 1u);
 }
 
 /* The copy did not fit: draw unscaled, and try again on a hit in a later present. */
@@ -7752,6 +7841,7 @@ static int tex_decode_upload(VkImage img, int w, int h, uint32_t levels, TexEnt 
     VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
     const int chain = hm && hm->hm_levels > 1u && levels == 1u;
     if (!tex_mip_chain_supported()) return tex_sheet_upload(img, levels);
+    uint32_t *px = s_texscratch;
     if (sr_perf_enabled) sr_perf_texture_cache(0);
     for (uint32_t level = 0; level < levels; level++) {
         int lw = w >> level, lh = h >> level;
@@ -7759,14 +7849,15 @@ static int tex_decode_upload(VkImage img, int w, int h, uint32_t levels, TexEnt 
         if (lh < 1) lh = 1;
         uint64_t decode_started = cpu_profile_now();
         uint64_t perf_decode_started = sr_perf_now_ns();
-        if (level == 0u) ge_decode_tex_rgba(s_texscratch);
-        else ge_decode_tex_level_rgba(level, s_texscratch);
+        if (level == 0u) ge_decode_tex_rgba(px);
+        else ge_decode_tex_level_rgba(level, px);
         if (perf_decode_started)
             sr_perf_texture_decode(perf_decode_started,
                                    level ? tex_level_source_size(level) : tex_source_size());
         cpu_profile_add(GEGPU_CPU_TEXTURE_DECODE, decode_started);
-        if (!tex_upload_level(img, &lay, level, level + 1u == levels, s_texscratch, lw, lh))
+        if (!tex_upload_level(img, &lay, level, level + 1u == levels, px, lw, lh))
             return 0;
+        px += lw * lh;
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (level == s_selftest_upload_fail_after) {
             s_selftest_upload_fail_after = UINT32_MAX;
@@ -7862,14 +7953,17 @@ static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_
     return 0;
 }
 
+/* Whether Texture filtering (ace.h) applies to a draw of the current state: tex_entry_set. */
+static int tex_af_applies(void) {
+    return s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23));
+}
 /* The set a draw binds for cache entry `e`. Ace Mode's texture filtering (ace.h) applies to a
  * draw that minifies linearly and is transformed: through-mode draws (HUDs, menus, text) and
  * nearest-filtered textures keep the guest's sampling exactly, and render targets and the
  * snapshot never come here. The anisotropic pair is made the first time it is needed; if it
  * cannot be, the draw keeps the plain set. */
 static VkDescriptorSet tex_entry_set(TexEnt *e) {
-    if (!s_ace_af || e->sheet) return e->set;   /* a sheet is read texel by texel, past any sampler */
-    if (!(tex_filter_variant(s_ge->tex_filter) & 2u) || (s_ge->vtype & (1u << 23))) return e->set;
+    if (e->sheet || !tex_af_applies()) return e->set;   /* a sheet is read texel by texel, past any sampler */
     if (!e->set_af) {
         VkSamplerCreateInfo sci;
         tex_sampler_info(1, (tex_filter_variant(s_ge->tex_filter) & 1u) != 0,
@@ -7958,15 +8052,14 @@ static void tex_mip_targets_readback(const TexMipKey *mip, const uint32_t *level
 }
 
 /* Whether entry `e` (with `levels` mip levels) may be drawn from a scaled copy: texture
- * scaling is on, it has one level or its copy is a pack's image (which has the levels the game
- * samples), it is not a render target read back through the cache (s_tex_noscale), and no byte of
- * it lies inside a render target, whose contents stay exactly as the GE drew them. An entry whose
+ * scaling is on, it is not a render target read back through the cache (s_tex_noscale), and no byte of
+ * any level lies inside a render target, whose contents stay exactly as the GE drew them. An entry whose
  * levels do not halve is a sheet (tex_sheet_upload), which psp.frag reads by its own table: no copy
- * has one. Checked when a copy is offered and again whenever one would be bound. */
+ * has one. A softened copy has one level. Checked when a copy is offered and again whenever one would be bound. */
 static int tex_vram_meets_target(uint32_t addr, uint32_t bytes);
 
 static int tex_xs_eligible(const TexEnt *e, uint32_t levels) {
-    if (!xs_enabled() || s_tex_noscale || (levels != 1u && (!e->xs.repl_factor || e->xs.soft))) return 0;
+    if (!xs_enabled() || s_tex_noscale || (levels != 1u && e->xs.soft)) return 0;
     if (e->sheet || !tex_xs_factor(e)) return 0;
     if (tex_vram_meets_target(e->addr, e->bytes)) return 0;
     for (uint32_t l = 1; l < levels; l++)
@@ -8938,7 +9031,7 @@ static int tex_soft_match(TexEnt *e, uint64_t hash, uint32_t levels) {
     return e->xs.soft_edge;
 }
 
-/* Offer the content just decoded into s_texscratch (level 0 of entry `e`, hash `hash`) for
+/* Offer the packed levels just decoded into s_texscratch (entry `e`, hash `hash`) for
  * scaling. A full queue leaves the entry unscaled and marks it to be offered again on a later
  * hit. A copy that would not fit the budget first frees idle copies (tex_xs_reclaim); if it still
  * does not fit, the entry is drawn unscaled and offered again in a later present. */
@@ -9013,8 +9106,8 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
             s_cnt_soft_queued++;
         }
     } else {
-        queued = nk_tex_scale_submit(e->xs.serial, hash, s_texscratch, e->w, e->h, f,
-                                     e->xs.clamp_u, e->xs.clamp_v);
+        queued = nk_tex_scale_submit_chain(e->xs.serial, hash, s_texscratch, e->w, e->h, f,
+                                           e->xs.clamp_u, e->xs.clamp_v, levels);
     }
     if (!queued) {
         e->xs.retry = XS_RETRY_QUEUE;
@@ -9143,17 +9236,20 @@ static void tex_xs_collect(void) {
         s_xs_upload_bytes = 0;
     }
     NkTexScaleResult r;
-    for (int n = 0; n < 4; n++) {
-        if (s_xs_upload_bytes >= XS_UPLOAD_BYTES_PER_PRESENT) {
-            if (s_xs_upload_bytes != UINT64_MAX) s_cnt_xs_upload_capped++;
-            s_xs_upload_bytes = UINT64_MAX;   /* counted once per present */
-            break;
+    for (int n = 0; n < 4 && s_xs_upload_bytes != UINT64_MAX; n++) {
+        const uint64_t room = !s_xs_upload_bytes ? UINT64_MAX   /* a present's first copy, whatever its size */
+            : s_xs_upload_bytes < XS_UPLOAD_BYTES_PER_PRESENT ? XS_UPLOAD_BYTES_PER_PRESENT - s_xs_upload_bytes : 0u;
+        const int took = nk_tex_scale_take_fit(&r, room);
+        if (took < 0) {   /* the next one waits: counted once per present */
+            s_cnt_xs_upload_capped++;
+            s_xs_upload_bytes = UINT64_MAX;
         }
-        if (!nk_tex_scale_take(&r)) break;
+        if (took <= 0) break;
         TexEnt *e = NULL;
         for (int i = 0; i < s_tex_n && !e; i++)
             if (s_tex[i].xs.state == XS_QUEUED && s_tex[i].xs.serial == r.serial) e = &s_tex[i];
-        if (e && e->w == r.w && e->h == r.h && e->hash == r.hash) {
+        if (e && e->w == r.w && e->h == r.h && e->hash == r.hash &&
+            (e->xs.repl_factor || e->mip.max_level + 1u == (uint32_t)r.levels)) {   /* a pack's image has levels of its own */
             if (tex_xs_store(e, &r))
                 s_xs_upload_bytes += nk_tex_scale_image_bytes(r.image_w, r.image_h, r.levels);
             else
@@ -9388,7 +9484,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
         return tex_hm_or_entry_set(e);
     VkDescriptorSet set = e->xs.set;
-    if (s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23))) {
+    if (tex_af_applies()) {
         /* Ace Mode's texture filtering applies to the copy as tex_entry_set applies it. */
         if (!e->xs.set_af) {
             VkSamplerCreateInfo sci;
@@ -9438,7 +9534,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
 static void tex_xs_retry(TexEnt *e, uint32_t levels) {
     if (e->xs.retry == XS_RETRY_NONE ||
         !(e->xs.repl_factor ? nk_tex_scale_can_submit_image(tex_xs_need(e))
-                            : nk_tex_scale_can_submit(e->w, e->h, tex_xs_factor(e))))
+                            : nk_tex_scale_can_submit_chain(e->w, e->h, tex_xs_factor(e), levels)))
         return;
     if (e->xs.retry == XS_RETRY_BUDGET) {
         const uint64_t now = xs_now();
@@ -9447,6 +9543,8 @@ static void tex_xs_retry(TexEnt *e, uint32_t levels) {
         if (!e->xs.factor && !tex_xs_fits(tex_xs_need(e), tex_xs_idle_bytes(now))) return;
     }
     ge_decode_tex_rgba(s_texscratch);
+    for (uint32_t l = 1; l < levels; l++)
+        ge_decode_tex_level_rgba(l, s_texscratch + nk_tex_scale_texels(e->w, e->h, l));
     tex_xs_offer(e, e->hash, levels);
 }
 
@@ -9788,7 +9886,7 @@ static VkDescriptorSet tex_get(void) {
         tex_shadow_store(e);
         e->pending = 1;
         s_cnt_texup++;
-        tex_xs_note_upload(e, levels);   /* s_texscratch still holds level 0 when levels == 1 */
+        tex_xs_note_upload(e, levels);   /* s_texscratch still holds its levels, one after another */
         tex_dump_note(e, levels);
         return tex_bind_set(e, levels);
     }
@@ -9843,7 +9941,7 @@ static VkDescriptorSet tex_get(void) {
     s_cnt_texup++;
     tex_index_put(s_tex_n);
     s_tex_n++;
-    tex_xs_note_upload(e, levels);   /* s_texscratch still holds level 0 when levels == 1 */
+    tex_xs_note_upload(e, levels);   /* s_texscratch still holds its levels, one after another */
     tex_dump_note(e, levels);
     return tex_bind_set(e, levels);
 }
@@ -9978,6 +10076,7 @@ static void put_vert(float x, float y, float z, float rw, float u, float v, floa
     o->x = ge_corner_snap(x, rw); o->y = ge_corner_snap(y, rw); o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
     memcpy(o->box, s_uv_box, sizeof o->box);
+    o->plane[3] = 0;
     uint32_t cr = (uint32_t)(r < 0 ? 0 : r > 255 ? 255 : r);
     uint32_t cg = (uint32_t)(g < 0 ? 0 : g > 255 ? 255 : g);
     uint32_t cb = (uint32_t)(b < 0 ? 0 : b > 255 ? 255 : b);
@@ -10642,10 +10741,12 @@ typedef struct {
     int n, persp;
 } TexPrim;
 
-/* psp.frag's rounding of a texel coordinate: to 1/4096 and, for linear, down to a 1/16 step. */
+/* psp.frag's rounding of a texel coordinate: for linear to 1/4096 and down to a 1/16 step, for nearest onto a
+ * step it almost reaches (snap_within). */
 static double tex_coord_snap(double c, int linear) {
-    c = floor(c * 4096.0 + 0.5) / 4096.0;
-    return linear ? floor((c - 0.5) * 16.0) / 16.0 + 0.5 : c;
+    const double step = floor(c * 16.0 + 0.5) / 16.0;
+    if (!linear) return fabs(c - step) <= fmax(fabs(c) / 8388608.0, 1.0 / 16384.0) ? step : c;
+    return floor((floor(c * 4096.0 + 0.5) / 4096.0 - 0.5) * 16.0) / 16.0 + 0.5;
 }
 
 /* The texels a primitive can read from a target bound directly, as a box inside the texture. A
@@ -10869,6 +10970,8 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
     int sx1 = g->scis_x1 > 0 ? g->scis_x1 : 0, sy1 = g->scis_y1 > 0 ? g->scis_y1 : 0;
     int sx2 = (int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col;
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
+    b->region_start = ge_region_start(g);
+    ge_region_clip(b->region_start, &sx1, &sy1);
     if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return 1; }   /* nothing drawable */
     b->sx = sx1; b->sy = sy1; b->sw = sx2 - sx1 + 1; b->sh = sy2 - sy1 + 1;
 
@@ -11005,15 +11108,18 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (filter_variant == 0u) flags |= F_NEAREST;
         b->pc.texsize[0] = (float)ge_tex_fetch_size(g->tex_w);
         b->pc.texsize[1] = (float)ge_tex_fetch_size(g->tex_h);
-        /* Automatic or slope level of detail, per fragment in psp.frag (#1373). Such a state
-         * always samples a cached chain: a render target bound directly has no levels. */
-        const int sheet = !tex_mip_chain_supported();   /* always picked in psp.frag, the constant mode too */
-        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode))) {
+        /* The level of detail, in psp.frag for every mode (#1373), which filters the levels itself. Such a state
+         * always samples a cached chain: a render target bound directly has no levels. With Texture filtering the
+         * constant mode stays on the sampler, which holds its level: an explicit level takes no anisotropy. So it does where
+         * the picture may be finer than a PSP's (psp_exact), and there the smart 2D filter and sharp game text take it. A sheet
+         * has no sampler that could. */
+        const int sheet = !tex_mip_chain_supported();
+        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode) || (psp_exact(s_scale) && !tex_af_applies()))) {
             flags |= F_LODFRAG;
-            lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (((g->tex_filter >> 1) & 1u) << 1) |
+            lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : LODCFG_CONSTANT) | (((g->tex_filter >> 1) & 1u) << 1) |
                      ((g->tex_max_level & 7u) << 2);
             if (sheet) {
-                lodcfg |= LODCFG_SHEET | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : LODCFG_CONSTANT);
+                lodcfg |= LODCFG_SHEET;
                 cfgx_mid = (g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
                            ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3);
             }
@@ -11041,7 +11147,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
 #endif
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_LOGIC | (op << BL_LOGIC_SHIFT));
     }
-    b->pc.bl[1] = (int32_t)s_scale;   /* guest-pixel dither keying at higher scales */
+    pc_set_scale(&b->pc, s_scale);
     if (wmask) {
         const uint32_t rgb = nm.c[0] | (nm.c[1] << 8) | (nm.c[2] << 16);
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_WMASK);
@@ -11323,7 +11429,15 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (cfgx_mid << 3) | ((uint32_t)flags << 8));
+    /* A texture from the cache: psp.frag's exact filter wraps or clamps and picks the filter itself (exact_level).
+     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. Texture filtering (tex_entry_set) is the
+     * sampler's work, so such a draw keeps the sampler. A sheet has the same bits (cfgx_mid) and a filter of its own. */
+    uint32_t exact = 0u;
+    if (textured && !(lodcfg & LODCFG_SHEET) && !tex_af_applies() && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f) &&
+        pc_tex_wraps(&b->pc))
+        exact = 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 | (g->tex_filter & 1u) << 5 |
+                ((g->tex_filter >> 8) & 1u) << 6;
+    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (cfgx_mid << 3) | exact | ((uint32_t)flags << 8));
     /* PSP-GE-FAMILY-001 sp-two: truncate MODULATE before adding the highlight. Use the
      * integer path for nearest base-level textures without changing a direct bind. */
     if (textured && g->lighting_enable && g->light_mode && !(g->tex_func & 7u) &&
@@ -11339,6 +11453,7 @@ typedef struct {
     int blend_enable; uint32_t blend_mode, fixa, fixb;
     uint32_t mask_rgb; int mask_alpha;
     int scis[4];
+    uint32_t region_start;
     int ztest_enable, zwrite_disable; uint32_t ztest, minz, maxz;
     int cull_enable; uint32_t cull;
     int tex_enable; uint32_t tex_addr, tex_bufw, tex_fmt, tex_wrap, tex_func, tex_env, tex_filter;
@@ -11373,6 +11488,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->blend_enable = g->blend_enable; o->blend_mode = g->blend_mode;
     o->fixa = g->blend_fixa; o->fixb = g->blend_fixb;
     o->mask_rgb = g->mask_rgb; o->mask_alpha = g->mask_alpha;
+    o->region_start = ge_region_start(g);
     o->scis[0] = g->scis_x1; o->scis[1] = g->scis_y1; o->scis[2] = g->scis_x2; o->scis[3] = g->scis_y2;
     o->ztest_enable = g->ztest_enable; o->zwrite_disable = g->zwrite_disable;
     o->ztest = g->ztest; o->minz = g->minz; o->maxz = g->maxz;
@@ -11550,6 +11666,7 @@ static int stencil_depth_blind(const Batch *b) {
 
 static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
     return last->first + last->count == first && !memcmp(&last->key, &b->key, sizeof(b->key)) &&
+           last->region_start == b->region_start &&
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
            !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
@@ -11800,14 +11917,15 @@ static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, ui
  * framebuffer (an off-screen part of the buffer used as a texture)? Then no batch of the draw, and
  * no primitive before it in the same state, changes a texel. Answered only where the texture's
  * texels are the framebuffer's pixels: the same format and stride, a whole pixel offset from the base, no
- * swizzle, no mip level and no reordering view of VRAM. The texture unit clamps or wraps each texel
- * index inside the texture's size (ge.c tex_coord), so it reads nothing outside the rectangle. */
+ * swizzle, no mip level, no reordering view of VRAM and no region start, which moves the pixels out of the
+ * scissor. The texture unit clamps or wraps each texel index inside the texture's size (ge.c tex_coord), so
+ * it reads nothing outside the rectangle. */
 static int tex_outside_scissor(void) {
     const GeState *g = s_ge;
     const uint32_t stride = g->fbw ? g->fbw : 512u, bpp = (g->fbfmt & 3u) == 3u ? 4u : 2u;
     if (g->tex_fmt != (g->fbfmt & 3u) || g->tex_bufw != stride || g->tex_swizzle || ge_tex_mip_active(g) ||
         (is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u)) || (is_vram(g->fbp) && (g->fbp & 0x00200000u)) ||
-        g->tex_w <= 0 || g->tex_h <= 0)
+        g->tex_w <= 0 || g->tex_h <= 0 || ge_region_start(g))
         return 0;
     const uint32_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
     if (t0 < fb0 || (t0 - fb0) % bpp != 0u) return 0;
@@ -11824,15 +11942,17 @@ static int tex_reads_own_fb_tested(void) {
     return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, 0u, FB_H) && !tex_outside_scissor();
 }
 
-/* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the scissor
- * lets the draw write (a texture may stand right after a small framebuffer's last row). ge.c samples
+/* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the draw can
+ * write: the scissor's, or under a region start all 32 its pixels may move to (a texture may stand right
+ * after a small framebuffer's last row). ge.c samples
  * each pixel the draw has already stored; the GPU samples a copy from before the batch, the limit a
  * framebuffer in VRAM has. One in main RAM stays on ge.c for such a draw (#3286). */
 static int ram_fb_feedback(void) {
     const GeState *g = s_ge;
     if (is_vram(g->fbp) || g->clear || !g->tex_enable || !g->tex_addr) return 0;
-    const uint32_t row0 = (uint32_t)g->scis_y1;
-    const uint32_t row1 = (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
+    const int moved = ge_region_start(g) != 0u;
+    const uint32_t row0 = moved ? 0u : (uint32_t)g->scis_y1;
+    const uint32_t row1 = moved ? 32u : (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
     if (tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, row0, row1)) return 1;
     for (uint32_t i = 0; ge_tex_mip_active(g) && i < g->tex_max_level; i++)
         if (tex_level_meets_own_fb(g->tex_mip_addr[i], g->tex_mip_bufw[i], 1 << g->tex_mip_wlog2[i],
@@ -11871,10 +11991,10 @@ static int gpu_state_unsupported_reason(void) {
  * TEXFILTER field linear and the other nearest, ge.c picks between them by the texel footprint: where
  * every pixel of a primitive has one footprint, the hook takes ge.c's pick and gives psp.frag that
  * filter (ctest_filter_pick). Inputs it cannot reproduce exactly stay on ge.c: a Gouraud-interpolated
- * triangle colour (ge.c interpolates it in its own float arithmetic and truncates), a fog factor that
- * changes across the primitive (interpolated the same way), mip levels, and a mixed filter on a
- * primitive whose footprint changes from pixel to pixel. The colour key turns a colour 1 away into a
- * pixel kept or dropped, so those draws stay on ge.c.
+ * triangle colour (ge.c steps it in whole numbers as a PSP does, ge_shared.h GePlane), a fog factor
+ * that changes across the primitive (ge.c interpolates it in its own float arithmetic and truncates),
+ * mip levels, and a mixed filter on a primitive whose footprint changes from pixel to pixel. The colour
+ * key turns a colour 1 away into a pixel kept or dropped, so those draws stay on ge.c.
  * `interp`: the primitive's vertex colours differ, so Gouraud shading interpolates them (a
  * triangle: tri_colours_vary; T&L, whose colours the vertex shader computes: always);
  * `fog_varies`: transform mode, and the vertices' fog factors differ (a sprite, a line pixel and a
@@ -11968,7 +12088,7 @@ static unsigned long long s_fallback_sw_prims[GEGPU_FALLBACK_REASONS];
 static unsigned long long s_ctest_sw_prims[GEGPU_CTEST_CAUSES];
 
 /* `forced` is the reason a primitive falls back whatever its fragment state (a textured line, a
- * clear-mode or mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
+ * mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
  * back only under an unsupported state. `counted` 0 leaves the primitive out of the
  * per-reason count: a T&L primitive declined here reaches hook_tri as triangles, and hook_tri counts
  * those it hands to ge.c (it may draw some on the GPU instead). The readback, if any, is counted
@@ -12237,6 +12357,9 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
                ((int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col) + 1, &px.x0, &px.x1);
     verts_span(y0, y1, g->scis_y1 > 0 ? (int)g->scis_y1 : 0,
                ((int)g->scis_y2 < FB_H - 1 ? (int)g->scis_y2 : FB_H - 1) + 1, &px.y0, &px.y1);
+    const uint32_t start = ge_region_start(g);
+    ge_region_clip(start, &px.x0, &px.y0);
+    px = region_rect(start, px);
     if (snap_rect_empty(&px)) return -1;
     s_tri_state.valid = 0;                 /* each of these primitives asks state_get */
     if (s_own_fba != fba || !state_is_current(persp, sprite)) {
@@ -12256,6 +12379,13 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
     }
     snap_rect_union(&s_own_drawn, &px);
     return -1;
+}
+
+/* psp.frag takes a transform-mode triangle's level of detail, and its cover at 1x, from the triangle's
+ * edges in drawing coordinates (lod_span_q). Under a region start the pixels are drawn elsewhere: ge.c
+ * draws such a triangle. */
+static int tri_lod_moved(int persp) {
+    return persp && ge_region_start(s_ge) && s_ge->tex_enable && !s_ge->clear && ge_tex_mip_active(s_ge);
 }
 
 /* tex_own_forced for a triangle. u / rw and v / rw are monotone along every line where rw > 0, so over the
@@ -12696,11 +12826,36 @@ static int highlight_mask_partial(void) {
     return write_mask_partial(s_ge, &m);
 }
 
+/* Flat attributes come from the first vertex. Inside the triangle the signed 15-bit values
+ * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
+static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
+    if (!persp || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
+    const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
+    const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
+    const long long cx = (long long)(out[2].x * 16), cy = (long long)(out[2].y * 16);
+    const long long area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (!area) return;
+    const GeTriGrid grid = area > 0 ? ge_tri_grid(ax, ay, bx, by, cx, cy, area)
+                                    : ge_tri_grid(ax, ay, cx, cy, bx, by, -area);
+    const GeUvq p = area > 0 ? ge_uvq(&grid, a, b, c) : ge_uvq(&grid, a, c, b);
+    const GePlane planes[] = { p.u, p.v, p.q };
+    for (int i = 0; i < 3; i++) {
+        out[i].plane[0] = (uint32_t)planes[i].at;
+        out[i].plane[1] = (uint32_t)planes[i].dx;
+        out[i].plane[2] = (uint32_t)planes[i].dy;
+    }
+    out[0].plane[3] = (uint32_t)-ilogb(p.su);
+    out[1].plane[3] = (uint32_t)-ilogb(p.sv);
+    out[2].plane[3] = 2u;
+}
+
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
+    const int projected = persp && C->proj;
     int proj_reason = -1;
     GeVtx proj[3];
     if (__builtin_expect(C->proj, 0) && persp && s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr) {
@@ -12724,7 +12879,8 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     int own = -1;
     if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
         const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
-        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
+        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK
+            : tri_lod_moved(persp) ? GEGPU_FALLBACK_TEXTURE : tri_own_forced(A, B, C, persp);
     }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &prim, &b)) return cpu_profile_hook_leave(1);
@@ -12773,9 +12929,8 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     ensure_room(3);
     uint64_t vertex_started = cpu_profile_now();
     uint32_t first = s_nverts;
-    /* flat shading: provoking vertex is the LAST one on the PSP; clear triangles always
-     * use C's color (raster_tri clear branch) */
-    int flat = !s_ge->shade_gouraud || s_ge->clear;
+    /* Flat shading takes the last vertex, including in clear mode (#3249). */
+    int flat = !s_ge->shade_gouraud;
     const GeVtx *ca = flat ? C : A;
     const GeVtx *cb = flat ? C : B;
     const int lod_box = (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) != 0;
@@ -12790,6 +12945,13 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         if (lod_box) tri_lod_box(A, B, C, persp, b.sx);
         for (uint32_t i = first; i < first + 3u; i++) memcpy(s_tvcpu[i].box, s_uv_box, sizeof s_uv_box);
         memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+    }
+    if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
+        /* The planes count from the pixel's place in the target, which a region start moves. */
+        tri_uvq(&s_vcpu[first], A, B, C, persp && !b.region_start);
+        if (s_tvcpu)
+            for (uint32_t i = first; i < first + 3u; i++)
+                memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
     }
     cpu_profile_vertex_done(vertex_started, 3);
     append(&b, first, 3);
@@ -12862,6 +13024,9 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     }
     /* Let hook_tri see which triangles interpolate different highlights. */
     if (p->params->separate && highlight_mask_partial()) return 0;
+    /* At 1x a textured triangle takes ge.c's whole-number planes, made from its three corners (tri_uvq). A vertex stage
+     * sees one corner at a time. */
+    if (s_scale == 1 && s_ge->tex_enable) return 0;
     const uint32_t nv = p->ntri * 3u;
     if (!nv || nv > MAX_TNL_VERTS) return 0;
     if (!s_tnl_ready && !tnl_alloc()) {
@@ -12885,8 +13050,10 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
     /* A level of detail picked per fragment needs its triangle's three positions (tri_lod_box),
-     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. */
-    if (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) return cpu_profile_hook_leave(0);
+     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. The
+     * constant mode needs none. */
+    if ((((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) && !((uint32_t)b.pc.cfg[1] >> 24 & LODCFG_CONSTANT))
+        return cpu_profile_hook_leave(0);
     /* A render target bound directly whose texture has rows below it: ge.c's T&L sends each triangle
      * to hook_tri, which knows the rows it reads (tex_reads_below). */
     if ((b.tsrc || b.tsnap) && ge_tex_fetch_size(s_ge->tex_h) > (int)FB_H - (int)b.pc.texsize[3])
@@ -13071,6 +13238,13 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[by], &s_uv_box[by + 2]);
     }
     if (corners) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    /* Off a texel border, as the PSP steps (#6088). An image with more texels than the guest's texture (a pack's, a
+     * scaled copy) has finer borders of its own, which this would cross. */
+    if (s_scale == 1 && !glyph_bound && !(((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u)) {
+        const float du = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 1).bias;
+        const float dv = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 0).bias;
+        ua += du; ub += du; va += dv; vb += dv;
+    }
     put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
@@ -13134,14 +13308,14 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * pixel's alpha with its coverage and samples the texel point ge.c gives it (ge_line_aa_alpha,
  * ge_line_aa_texel), magnified, whatever the vertices' coordinates.
  *
- * Three kinds stay on ge.c (line_forced, GEGPU_FALLBACK_LINE): a texture with mip levels, whose level
- * comes from ge.c's level of detail; a texture that overlaps the framebuffer the line draws
+ * Two kinds stay on ge.c (line_forced, GEGPU_FALLBACK_LINE): a texture with mip levels, whose level
+ * comes from ge.c's level of detail and a texture that overlaps the framebuffer the line draws
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
- * snapshot of the target image; and a line in clear mode. The color test keeps none: the colour it
+ * snapshot of the target image. The color test keeps none: the colour it
  * sees, fog included, is ge.c's integer one.
  *
- * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
+ * A line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
  * parity with ge.c, not PSP measurements: the PSP's texture coordinate along a line is unmeasured. */
 
@@ -13434,7 +13608,7 @@ static int strip_pixels(const LineSeg *s, uint32_t *at) {
 /* Does the state use the line for something other than its picture? Then it keeps the PSP's pixels: a
  * line that masks colour (into the depth buffer or some channels only, or a blend that keeps the
  * destination), one that marks or tests a stencil or passes a colour key, and one that copies texels
- * out of VRAM. A clear-mode or antialiased line is ge.c's (line_forced). */
+ * out of VRAM. A clear-mode or antialiased line keeps them too. */
 static int line_state_exact(int textured) {
     const GeState *g = s_ge;
     if (g->clear || g->line_aa || (g->mask_rgb & 0x00FFFFFFu) || g->stencil_enable || color_test_active(g)) return 1;
@@ -13638,16 +13812,10 @@ static int line_tex_reads_own_fb(void) {
 #endif
 }
 
-/* Why a line stays on ge.c, or -1 when the GPU draws it as ge.c does: clear mode, mip levels, or a
- * texture that overlaps the line's own framebuffer. Each depends on the GE state alone, so the lines of
- * one primitive all take the same side. A line in clear mode stays on ge.c (#3249): ge.c draws it
- * with its depth, stencil, alpha and colour tests and its ordinary writes (draw_line_vtx has no clear
- * branch), where the GPU path's clear state is a sprite's (no tests, the CLEAR bits choosing what it
- * writes). Which of the two a PSP does is unmeasured, so the line keeps ge.c's picture until a PSP
- * cell decides. */
+/* Only mip levels and framebuffer feedback force a line onto ge.c. Clear samples no texture. */
 static int line_forced(void) {
     const GeState *g = s_ge;
-#if SR_GPU_LINE_MUTANT != 15
+#if SR_GPU_LINE_MUTANT == 15
     if (g->clear) return GEGPU_FALLBACK_LINE;
 #endif
     if (!g->tex_enable || g->clear || !g->tex_addr) return -1;
@@ -13665,6 +13833,7 @@ static void batch_exact_texel(Batch *b) {
 #if SR_GPU_LINE_MUTANT != 11
     uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
     if (!(flags & F_TEX) || (flags & (F_CTEST | F_LODFRAG))) return;
+    if (b->pc.texenv[3] == 0.0f && !pc_tex_wraps(&b->pc)) return;   /* a direct bind has its size in texenv.a */
     flags |= F_CTEST | (2u << F_CTEST_FUNC_SHIFT);
     b->pc.cfg[0] = (int32_t)(((uint32_t)b->pc.cfg[0] & 0xFFu) | (flags << 8));
     b->pc.cfg[1] |= (int32_t)(((s_ge->tex_wrap & 1u) | (((s_ge->tex_wrap >> 8) & 1u) << 1)) << 24);
@@ -13727,8 +13896,9 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
         t = line_clamp01(t);
         px->x = d.xmajor ? p : q; px->y = d.xmajor ? q : p;
-        px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
-        px->b = (int)(A->b + (B->b - A->b) * t); px->a = (int)(A->a + (B->a - A->a) * t);
+        const long long along = d.dir * (p * 16ll + 8 - g_amaj);
+        px->r = ge_line_colour(A->r, B->r, along, llabs(g_dmaj)); px->g = ge_line_colour(A->g, B->g, along, llabs(g_dmaj));
+        px->b = ge_line_colour(A->b, B->b, along, llabs(g_dmaj)); px->a = ge_line_colour(A->a, B->a, along, llabs(g_dmaj));
         if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
         const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
 #if SR_GPU_LINE_MUTANT != 13
@@ -13776,7 +13946,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         n++;
     }
 #if SR_GPU_LINE_MUTANT != 7
-    if (!s_ge->clear) dst_batch_place(&b, s_at, nat);
+    dst_batch_place(&b, s_at, nat);
 #endif
     LineSeg seg, *chain;
     const int chain_closed = line_cells_join(&seg, &b, A, B, s_px, n, &chain);
@@ -13795,7 +13965,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         verts += 6u;
         i += len;
     }
-    if (!s_ge->clear) point_batch_note(&b);
+    point_batch_note(&b);
     seg.first = s_nverts - 6u;
     if (seg.kind != LINE_CHAIN_NONE) line_chain_note(&b, &seg, chain, chain_closed);
     cpu_profile_vertex_done(vertex_started, verts);
@@ -13808,8 +13978,8 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 /* A point's or a line pixel's texel coordinate on one axis, moved to where psp.frag's own rounding and filter
  * rule return ge.c sample_level_f's sample unchanged: the centre of texel floor(u) for nearest,
  * and for linear the tap pair and 1/16 weight ge.c truncates from u - 0.5. Both are multiples of
- * 1/32, which psp.frag's 1/4096 rounding keeps, so a coordinate within 1/8192 below a texel edge
- * samples ge.c's texel instead of the next one. */
+ * 1/32, which psp.frag's rounding keeps, so a coordinate just below a texel edge samples ge.c's texel
+ * instead of the next one. */
 static float point_texel_axis(float u, int linear) {
     if (!linear) return floorf(u) + 0.5f;
     const float su = u - 0.5f, u0 = floorf(su);
@@ -13830,7 +14000,7 @@ static float point_texel_axis(float u, int linear) {
  * marks the pixels of the open batch; s_point_open says which batch that is, and any other batch
  * last in the list (another primitive, a flush) opens a new one. Points and lines draw only on the
  * main canvas (the wing hooks record triangles and sprites), so the open batch is always in s_batch.
- * Lines outside clear mode follow the same rule by the pixels they draw (dst_batch_place): a line
+ * Lines follow the same rule by the pixels they draw (dst_batch_place): a line
  * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
  * opens the next batch. */
 static uint32_t s_point_stamp[FB_W * FB_H], s_point_stamp_now = 1u;
@@ -13891,12 +14061,8 @@ static void point_batch_note(const Batch *b) {
  * magnification filter at level 0, which psp.frag gets from a constant coordinate: the CPU divides
  * it by rw as ge.c does and places it with point_texel_axis, and batch_exact_texel has psp.frag
  * filter it and run the texture function in integers, as for a line. The color test keeps no point:
- * its colour, fog included, is ge.c's. Two kinds stay on ge.c
- * (GEGPU_FALLBACK_POINT): a point in clear mode, which ge.c draws with its tests and without
- * touching alpha (draw_point_vtx has no clear branch) where the GPU path's clear state is a
- * sprite's; and a textured point with mip levels, whose level comes from ge.c's level of detail,
- * which for a slope level reads the point's q. Everything else is the fragment stage of any
- * primitive, so a state the GPU path cannot draw falls back as for a sprite. */
+ * its colour, fog included, is ge.c's. A mip-textured point stays on ge.c for its level of
+ * detail, which for a slope level reads the point's q. Other unsupported states fall back as for a sprite. */
 static int hook_point(const GeVtx *A, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -13905,7 +14071,7 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
+    const int forced = textured && ge_tex_mip_active(s_ge) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
     const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
@@ -13913,7 +14079,7 @@ static int hook_point(const GeVtx *A, int persp) {
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     const float x0 = truncf(A->x), y0 = truncf(A->y);   /* ge.c: (int)A->x, (int)A->y */
     const float z = A->z < 0.0f ? 0.0f : A->z > 65535.0f ? 65535.0f : (float)(uint16_t)A->z;
-    const int use_fog = persp && s_ge->fog_enable;
+    const int use_fog = persp && s_ge->fog_enable && !s_ge->clear;
     const float fog = ((float)(use_fog ? (int)(line_clamp01(A->fog) * 256.0f) : 256) + 0.5f) / 256.0f;
     float u = 0.0f, v = 0.0f;
     if (textured) {
@@ -15435,11 +15601,10 @@ static void start_pass(const StartObjs *o, int rmw) {
     vkCmdBeginRenderPass(o->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     const VkViewport vp = { 0, 0, (float)FB_W, (float)FB_H, 0.0f, 1.0f };
     const float zero[4] = { 0 };
-    const VkDeviceSize at = 0;
     vkCmdSetViewport(o->cmd, 0, 1, &vp);
     vkCmdSetScissor(o->cmd, 0, 1, &rbi.renderArea);
     vkCmdSetBlendConstants(o->cmd, zero);
-    vkCmdBindVertexBuffers(o->cmd, 0, 1, &o->vb, &at);
+    bind_vertices(o->cmd, o->vb, 0);
     vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &o->tex_set, 0, NULL);
     vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
                             rmw ? &o->rmw_set : &o->snap_set, 0, NULL);
@@ -15462,7 +15627,7 @@ static int start_render(StartObjs *o) {
         !make_view(o->col, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->col_v) ||
         !make_view(o->dep, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &o->dep_v) ||
         !make_buffer((START_W * START_H + START_PX) * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &o->up, &o->up_m, &o->up_p) ||
-        !make_buffer(6u * START_CELLS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &o->vb, &o->vb_m, &o->vb_p) ||
+        !make_buffer((6u * START_CELLS + 2u) * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &o->vb, &o->vb_m, &o->vb_p) ||
         !make_buffer(START_PX * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &o->back, &o->back_m, &o->back_p))
         return 0;
     /* These sets go back to their pools before a target or a palette asks for one. */
@@ -15806,6 +15971,7 @@ static int gegpu_init_parts(void) {
         }
     }
     ace_hud_set_depth_float(s_depth32);
+    g_ge_whole_depth = s_depth32;
     /* The host twin (#2050): the launch line's twin=on asks for full colour. SR_GPU_TWIN_COLOR is
      * the developer override and wins when it is set: =1 full colour, =native the twin with
      * native colour (the identity selftests), =off or =0 no twin. It is an Ace Mode feature: in
@@ -15902,7 +16068,8 @@ static int gegpu_init_parts(void) {
         SubmitSlot *slot = &s_submit[i];
         VKC(vkAllocateCommandBuffers(s_dev, &cbi, &slot->cmd));
         VKC(vkCreateFence(s_dev, &fci, NULL, &slot->fence));
-        if (!make_buffer((VkDeviceSize)VERT_ARENA_VERTS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        /* Two spare vertices at the end of the ring (bind_vertices). */
+        if (!make_buffer((VkDeviceSize)(VERT_ARENA_VERTS + 2u) * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                          &slot->vbuf, &slot->vbuf_mem, (void **)&slot->vmap)) return 0;
         if (s_xfer_ring_bytes &&
             !make_buffer(s_xfer_ring_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -16341,6 +16508,7 @@ void gegpu_shutdown(void) {
 /* Releases every object gegpu_init's steps make, once the device has retired its work: at
  * shutdown, and after an init that failed part way (a handle never made is skipped). */
 static void gegpu_release(void) {
+    g_ge_whole_depth = 0;   /* ge.c draws alone from here: the PSP's depth */
     for (int i = 0; i < MAX_WING; i++) wing_release(&s_wings[i]);
     if (s_cnt_wide_present)
         fprintf(stderr, "gegpu: Fill presented %lu pictures, %lu of them with black wings\n",

@@ -232,9 +232,10 @@ The jobs:
   `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
-  that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
-  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
-  `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
+  that `prereqs/` side by side, checked first by `release_layout_problems` and then packed as the ZIP
+  packs them (#4266), and the player's BUILD
+  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which unpacks a packed ZIP's
+  tools and takes a valid `prereqs/` as the player does) with only the bundle's UCRT64 bin and Python
   and the Windows system folders on `PATH`. Every DLL in the package that the bundle's UCRT64 bin
   also carries, `SDL3.dll` and `libiconv-2.dll` always among them, must be the bundle's bytes
   (`bundle_dll_mismatches`), and libiconv's notice must carry the bundle record's version.
@@ -269,6 +270,7 @@ limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `ro
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
 yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
+Windows `routes` has 85 since #6195: it passed in 42.8 and 44.2 minutes with #6159, close to its 50.
 A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
 
@@ -718,7 +720,9 @@ so a run that could not start and a sample recorded as `KNOWN_FAIL` both fail it
 every log. It uses no network and took 3.5 minutes on four local cores.
 It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
 the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
-checks the frames the guest presented (#4975). A skip fails the step.
+checks the frames the guest presented (#4975). With it runs
+`test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself`: the same player on a packed copy, as in the
+Windows ZIP, unpacks the build tools before the report page and before a build (#4266). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). All four build their own player and guest under a scratch build root,
 so none reads what a `player` step built.
@@ -787,8 +791,9 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. A 40-pixel line that runs exactly between two pixels must be drawn,
-1000 strips with their corners on halves of a pixel must have no gap, and the pixel of a line shorter
+segments both leave is drawn twice. It also holds the 80 lines and strips of PSP-GE-EXACT-008 (#6057). A
+40-pixel line that runs exactly between two pixels must be drawn, 1000 strips with their corners on halves
+of a pixel must draw the pixels whose diamonds their segments leave, worked out a second way, and the pixel of a line shorter
 than a tenth of a pixel must lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds
 the Vulkan renderer to the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
@@ -1144,6 +1149,10 @@ device that refuses the twin it prints a SKIP line and checks nothing, so it nev
 That SKIP line fails the hosted step, as a dst-read mutant's does, and so does a log without the leg's own
 `PASS submit-batch twin=on twin_ops=<n> scale=4` line, which the selftest prints only after the twin recorded ops:
 lavapipe provides the twin ([#3993](https://github.com/Jstar269/nakagawa-recomp/issues/3993)).
+Two more legs run the dst-read cells under the layer on the interlock path, plain and with the native twin (#6076).
+The Vulkan SDK's layer reports `WRITE_AFTER_WRITE` there between two draws of one render pass, which the fragment
+shader interlock orders; the selftest knows that one message, and any other fails the leg
+([how](DEBUGGING.md#quick-recipes)). Layer 1.3.275, which hosted CI installs, does not report it.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -1242,7 +1251,7 @@ line, depth along the line, the major-axis choice, the footprint's filter pick, 
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
-its texel point, and a clear-mode line drawn on the GPU with a sprite's clear state).
+its texel point, and clear-mode lines sent back to `ge.c`).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1499,8 +1508,8 @@ what `windows_runtime` tests. Its packages come as that job's do: current MSYS2 
 `setup-msys2`'s own cache. It has no compiler cache.
 
 Not required: `ci_required` neither needs nor reads it. It runs on the nightly schedule and on a manual
-run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. No hosted
-run has measured the job yet.
+run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. The first
+nightly run, on 28 December 2026, was green and took 17 minutes.
 
 It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
 part) and shows nothing about a real graphics card's driver.
@@ -1894,6 +1903,10 @@ one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
 A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
 compiler, says `NOT_RUN:` instead. Hosted CI runs it only where a step installs the tool, such as
 `native_tools`' `translation` part.
+
+The display smoke's save-state gate (`display-smoke-direct-state-run`) has the same two tiers. It saves at three points and loads twelve changed files
+in every run; a nightly or manual run, which it knows by `GITHUB_EVENT_NAME`, and `NK_TEST_TIER=full` save at about
+ninety. A merge-queue group runs the short form.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -3358,7 +3371,7 @@ developer runs locally, without private inputs:
   validates the guest ProgramImage, generates a public AOT package, launches it
   through the headless production runtime, and checks all seven named
   guest-service cases for each manifest. It runs in the `routes` part, in the
-  `routes` group (50 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
+  `routes` group (85 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
   builds and runtime launches. The guest bytes are built from the fixture's own
   `main.c` and `Makefile` by the profile-zero steps of the `guest_fixtures` job (pinned PSPDEV, checked
   against the committed `tests/fixtures/profile_zero/prebuilt/SHA256SUMS`) and downloaded

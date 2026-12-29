@@ -313,6 +313,36 @@ int main(void) {
         assert(sdl3vk_resize_rebuild_due(1, 0, 0, 0) == 0);
         assert(sdl3vk_resize_rebuild_due(1, 1, 1, 0) == 0);
         assert(sdl3vk_resize_rebuild_due(1, 1, 0, 1) == 0);
+        /* Whether a surface has the window's size (#6222): not while it still has the size of the
+         * screen the window came from. */
+        assert(sdl3vk_surface_has_window_size(all, 0x2, 1920, 1080, 1280, 960, 1, 1, 4096, 4096) == 0);
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 1280, 960, 1280, 960, 1, 1, 4096, 4096) == 1);
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 1280, 960, 1920, 1080, 1, 1, 4096, 4096) == 0);
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 1280, 961, 1280, 960, 1, 1, 4096, 4096) == 0);
+        /* A turned display may report its size with width and height swapped, or not. */
+        assert(sdl3vk_surface_has_window_size(all, 0x2, 1080, 1920, 1920, 1080, 1, 1, 4096, 4096) == 1);
+        assert(sdl3vk_surface_has_window_size(all, 0x8, 1920, 1080, 1920, 1080, 1, 1, 4096, 4096) == 1);
+        /* So may one whose turn the swapchain must take, for want of the identity transform. */
+        assert(sdl3vk_surface_has_window_size(0x2, 0x2, 1080, 1920, 1920, 1080, 1, 1, 4096, 4096) == 1);
+        assert(sdl3vk_surface_has_window_size(0x2, 0x2, 1080, 1920, 1280, 960, 1, 1, 4096, 4096) == 0);
+        /* An upright surface with the two swapped is a window about to turn, not one of its size. */
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 1080, 1920, 1920, 1080, 1, 1, 4096, 4096) == 0);
+        /* Both sizes are clamped to the surface's limits, and a surface with no size of its own
+         * takes the window's. */
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 5000, 1080, 5000, 1080, 1, 1, 4096, 4096) == 1);
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 4096, 1080, 5000, 1080, 1, 1, 4096, 4096) == 1);
+        assert(sdl3vk_surface_has_window_size(all, 0x1, 0xFFFFFFFFu, 0xFFFFFFFFu, 1280, 720, 1, 1,
+                                              4096, 4096) == 1);
+        /* A look after the rebuild for a size change: it rebuilds only for a changed extent, and
+         * the looks end when the swapchain is right or the time is over. */
+        assert(sdl3vk_resize_look(0, 1, 0) == 0);
+        assert(sdl3vk_resize_look(0, 0, 0) == SDL3VK_RESIZE_LOOK_AGAIN);
+        assert(sdl3vk_resize_look(1, 0, 0) == (SDL3VK_RESIZE_REBUILD | SDL3VK_RESIZE_LOOK_AGAIN));
+        assert(sdl3vk_resize_look(1, 1, 0) == (SDL3VK_RESIZE_REBUILD | SDL3VK_RESIZE_LOOK_AGAIN));
+        assert(sdl3vk_resize_look(0, 0, SDL3VK_RESIZE_LOOK_NS - 1u) == SDL3VK_RESIZE_LOOK_AGAIN);
+        assert(sdl3vk_resize_look(0, 0, SDL3VK_RESIZE_LOOK_NS) == 0);
+        assert(sdl3vk_resize_look(1, 0, SDL3VK_RESIZE_LOOK_NS) == SDL3VK_RESIZE_REBUILD);
+        assert(sdl3vk_resize_look(1, 1, UINT64_MAX) == SDL3VK_RESIZE_REBUILD);
     }
     {
         static const int fifo_only[] = { 2 };

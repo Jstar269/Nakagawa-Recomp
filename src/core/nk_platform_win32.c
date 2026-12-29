@@ -3168,6 +3168,10 @@ bool nk_platform_high_contrast(void) {
     return (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
 }
 
+bool nk_platform_connection_may_charge(void) {
+    return false;
+}
+
 /* ---- Host seam (nk_platform.h) ----------------------------------------------------------- */
 
 bool nk_platform_can_front_process_windows(void) {
@@ -3180,9 +3184,14 @@ const char *nk_platform_android_package_inbox(void) {
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
 static int s_test_host_kind = -1;
+static int s_test_device_form = -1;
 
 void nk_platform_test_set_host_kind(NkHostKind host) {
     s_test_host_kind = (int)host;
+}
+
+void nk_platform_test_set_device_form(int form) {
+    s_test_device_form = form;
 }
 #endif
 
@@ -3199,6 +3208,9 @@ bool nk_platform_folder_is_read_only(const char *path) {
 }
 
 NkDeviceForm nk_platform_device_form(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    if (s_test_device_form >= 0) return (NkDeviceForm)s_test_device_form;
+#endif
     /* Windows handhelds report themselves only through SMBIOS strings this backend does not
        read yet (#5109); the rule then calls the machine a desktop, today's behaviour. */
     NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};
@@ -3373,6 +3385,10 @@ int nk_platform_last_os_error(void) {
     return (int)GetLastError();
 }
 
+void nk_platform_set_last_os_error(int os_error) {
+    SetLastError((DWORD)os_error);
+}
+
 void nk_platform_clear_stream_error(void) {
     errno = 0;
     (void)_set_doserrno(0);
@@ -3407,6 +3423,10 @@ bool nk_platform_os_error_is_open_elsewhere(int os_error) {
 
 void nk_platform_pause(unsigned int milliseconds) {
     Sleep(milliseconds);
+}
+
+bool nk_platform_os_error_is_denied(int os_error) {
+    return os_error == ERROR_ACCESS_DENIED || os_error == ERROR_WRITE_PROTECT;
 }
 
 static bool system_font_file_exists(const char *path) {

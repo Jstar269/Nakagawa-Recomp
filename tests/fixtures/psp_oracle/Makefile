@@ -639,6 +639,9 @@ CASE_ID = 226
 # 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
 else ifeq ($(CASE),sas-end)
 CASE_ID = 235
+# 227: #322's ATRAC3 voices in SAS over synthetic frames (probe.c, run_sas_atrac3).
+else ifeq ($(CASE),sas-atrac3)
+CASE_ID = 227
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -1400,6 +1403,12 @@ endif
 ifeq ($(CASE),at3-refusals)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x0FAE370E,0x36FAABFB,0x3F6E26B5,0x5D268707,0x61EB33F5,0x644E5607,0x6A8C3CD5,0x780F88D1,0x7A20E7AF,0x7DB31251,0x83BF7AFD,0x83E85EA0,0x868120B5,0x9AE849A7,0xA2BBA8BE,0xE23E3A35,0xE88F759B,0xECA32A99,0xFAA4F89B
+endif
+# #322: the SAS ATRAC3 probe links the same stubs and carries its own sceAtrac3plus import block
+# (probe.c: PSPSDK's libpspatrac3.a has no _sceAtracGetContextAddress stub).
+ifeq ($(CASE),sas-atrac3)
+LIBS += -lpspsascore -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x780F88D1,0x0E2A73AB,0x6A8C3CD5,0x9AE849A7,0x36FAABFB,0x61EB33F5,0x231FC6B7
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.
 ifeq ($(CASE),fake-success)

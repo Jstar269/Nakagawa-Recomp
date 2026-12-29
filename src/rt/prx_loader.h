@@ -24,11 +24,17 @@ typedef struct SrPrxSegment {
     uint32_t mem_size;
 } SrPrxSegment;
 
+/* Attribute bits of an exported library (uOFW include/loadcore.h): the module manager registers
+ * it when the module starts; a weak one stays with the module that registered it first. */
+#define SR_PRX_LIB_AUTO_EXPORT 0x0001u
+#define SR_PRX_LIB_WEAK_EXPORT 0x0002u
+
 typedef struct SrPrxExport {
     char lib[SR_PRX_LIBNAME_LEN];
     uint32_t nid;
     uint32_t addr;
     int is_func;
+    uint16_t lib_attr;
 } SrPrxExport;
 
 typedef struct SrPrxImportStub {
