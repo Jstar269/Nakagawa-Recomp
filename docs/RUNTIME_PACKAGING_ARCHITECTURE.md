@@ -675,8 +675,11 @@ What the player does (it suggests a rebuild and never forces one):
   queue beside BUILD GAME on its page, and Remove from queue while it
   waits. A game just added joins the queue by itself, once its setup has ended and its package
   check has found no package (Settings > Build tools and cache > **Build games when added**, on by
-  default, #4009; `build_when_added` in `settings.json`). It is not queued when its own files stop the
-  build, which its page explains. The build tools download still asks first, and a
+  default, #4009; `build_when_added` in `settings.json`). While the check is pending, the game stays
+  in `added-games.json` beside the queue, even after a restart or a failed check. The next
+  regular check supplies the answer. Turning the switch off clears this list. Removing a game
+  drops it from the list once the library can be read. A missing disc or other missing build
+  input keeps the game out of the queue, as its page explains. The build tools download still asks first, and a
   queue that paused because it was refused, or that the user paused, stays paused.
   The library line's Queue opens the queue: the game building first,
   then the ones that wait, each with Up, Down and Remove, and one Pause button

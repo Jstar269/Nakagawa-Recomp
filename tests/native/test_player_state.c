@@ -5714,7 +5714,12 @@ static void test_image_labels(void) {
     player_app_image_labels(app, labels, 8);
     for (int i = 0; i < 8; i++) assert(labels[i] == player_app_image_label(app, i));
     assert(labels[3] == NULL && strcmp(labels[4], "Game v1.iso") == 0);
-    /* #6184: the library and removal card use names, even for two copies of a disc. */
+    /* #6184: a file picked on Android has a name. As the disc's only copy its card keeps the disc ID. */
+    set_label_game(app, 3, "ULUS99997", NK_DISC_DOCUMENT "alone.iso", "");
+    strcpy(app->games[3].document_name, "Alone on the disc.iso");
+    player_app_image_labels(app, labels, 8);
+    assert(labels[3] == NULL && player_app_image_label(app, 3) == NULL);
+    /* Beside another copy it shows the name. */
     set_label_game(app, 0, "ULUS99998", NK_DISC_DOCUMENT "first.iso", "");
     strcpy(app->games[0].document_name, "First disc.iso");
     player_app_image_labels(app, labels, 8);
@@ -15313,15 +15318,17 @@ static int queued_disc_choice(PlayerApp *app, PlayerBuildDiscResult *result) {
     char request_disc[MAX_DISC_ID_LEN];
     memcpy(request_disc, request.disc_id, sizeof(request_disc));
     player_build_disc_read(&request, NULL, NULL, &answer);
-    /* A match rests on that one file: with the others in it, the answer would never stand. */
-    for (int i = 0; answer.result == PLAYER_BUILD_DISC_MATCHES && i < request.image_count; i++) {
+    /* A chosen image's answer rests on that one file: with the others in it, it would never stand. */
+    const bool chosen = answer.result == PLAYER_BUILD_DISC_MATCHES ||
+                        answer.result == PLAYER_BUILD_DISC_UNRECORDED;
+    for (int i = 0; chosen && i < request.image_count; i++) {
         PlayerBuildDiscRequest alone = request;
         PlayerBuildDiscAnswer one;
         alone.images = &request.images[i];
         alone.image_count = 1;
         if (strcmp(request.images[i].iso_path, answer.iso_path) != 0) continue;
         player_build_disc_read(&alone, NULL, NULL, &one);
-        assert(one.result == PLAYER_BUILD_DISC_MATCHES && one.files == answer.files);
+        assert(one.result == answer.result && one.files == answer.files);
     }
     player_build_disc_request_free(&request);
     if (result) *result = answer.result;
@@ -15483,6 +15490,22 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
         write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);
         player_app_runtime_package_cache_invalidate(app);
     }
+    /* A showcase can share the disc ID. Its file was not read with the others, so the answer about
+       those stands: with it counted in, the queue would look again and again. */
+    write_player_package_preflight_iso(third, disc, "Rebuild fixture", true);
+    app->games[2] = app->games[second];
+    memcpy(app->games[2].iso_path, third, (size_t)length + 1u);
+    app->games[2].is_showcase_package = true;
+    app->game_count = 3;
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_rebuild_packages(app, NULL, NULL) && queue->count == 1);
+    player_app_rebuild_queue_step(app);
+    printf("[PLAYER_STATE_TEST] a showcase beside two images the package rejects: state=%d, "
+           "expected %d\n", (int)queue->entries[0].state, (int)PLAYER_REBUILD_NO_DISC);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    app->games[2] = saved_third;
+    app->game_count = second + 1;
+    assert(nk_remove_utf8(third) == 0);
     for (int all = 0; all < 2; all++) {
         memset(queue, 0, sizeof(*queue));
         assert(all ? player_app_rebuild_all(app) : player_app_rebuild_packages(app, NULL, NULL));
@@ -16017,6 +16040,24 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
         user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
         FIXTURE_SHA256, NULL, NULL);
     write_text_file(note, "incomplete");
+    /* What it needs was read from one file all the same: replaced while the answer waits, the new
+       one is read. Failing before: a card about the file that was there. */
+    PlayerBuildDiscRequest request;
+    app->active_view = VIEW_LIBRARY;
+    assert((player_app_start_package_build)(app, 0));
+    assert(player_app_build_disc_check_take(app, &request) && !request.choose);
+    player_build_disc_read(&request, NULL, NULL, &answer);
+    player_build_disc_request_free(&request);
+    assert(answer.result == PLAYER_BUILD_DISC_UNRECORDED && file_time_is_past(iso));
+    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", true);
+    assert(player_app_build_disc_check_finish(app, &answer));
+    printf("[PLAYER_STATE_TEST] a disc of a package without a record, replaced after its check: "
+           "checked again=%d, expected 1\n", app->build_session.checking_disc);
+    assert(app->build_session.checking_disc && !app->build_session.process.is_active &&
+           app->active_view != VIEW_ERROR);
+    player_app_cancel_package_build(app);
+    (void)player_app_apply_build_outcome(app);
+    app->active_view = VIEW_LIBRARY;
     assert((player_app_start_package_build)(app, 1) && app->build_session.checking_disc);
     player_app_build_disc_check_run(app);
     assert(!app->build_session.is_building && app->active_view == VIEW_ERROR &&
@@ -17433,6 +17474,119 @@ static void queue_case_checked(PlayerApp *app, int which, NkRuntimePackageStatus
                                            status == NK_RUNTIME_PACKAGE_OK, 0);
 }
 
+/* #6198: the launcher's worker fails to start, or the launcher closes before it answers. */
+static void test_queue_case_added_game_check(const char *root) {
+    for (int restart = 1; restart >= 0; --restart) {
+        PlayerApp *app = queue_case_begin(root, 1);
+        GameRecord disc = app->games[0];
+        app->settings.build_when_added = true;
+        assert(player_app_add_game(app, &disc));
+        player_app_runtime_package_cache_mark_pending(app, 0);
+        if (restart) {
+            char library[MAX_PATH_LEN], settings[MAX_PATH_LEN];
+            snprintf(library, sizeof(library), "%s", app->library.library_path);
+            snprintf(settings, sizeof(settings), "%s", app->settings_path);
+            free(app);
+            app = calloc(1, sizeof(*app));
+            assert(app);
+            snprintf(app->settings_path, sizeof(app->settings_path), "%s", settings);
+            snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", root);
+            snprintf(app->install_root, sizeof(app->install_root), "%s", root);
+            player_app_settings_init_default(&app->settings);
+            nk_library_init(&app->library);
+            assert(nk_library_load(&app->library, library) == NK_OK);
+            player_app_sync_library(app);
+            (void)player_app_rebuild_queue_load(app);
+        } else {
+            player_app_runtime_package_cache_mark_failed(app, 0, 100);
+            player_app_rebuild_queue_step(app);
+            app->selected_game_index = -1;
+            bool requested[MAX_LIBRARY_GAMES], forced[MAX_LIBRARY_GAMES];
+            player_app_package_status_requests_rebuild(app, true, 0, 101, requested, forced);
+            assert(!requested[0]);
+            player_app_package_status_requests_rebuild(app, true, 0, 60100, requested, forced);
+            assert(player_app_package_status_pick(app, true, NULL, 0, requested, forced) == 0);
+            player_app_runtime_package_worker_start_failed_clear(app, &disc);
+        }
+        player_app_rebuild_queue_step(app);
+        assert(!app->rebuild_queue.active && player_app_added_game_waits(app, 0));
+        queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
+        player_app_rebuild_queue_step(app);
+        assert(queue_case_builds(app, 0) && app->added_game_count == 0);
+        assert(player_app_add_game(app, &disc));
+        player_app_rebuild_queue_step(app);
+        assert(!app->added_game_count && app->rebuild_queue.count == 1);
+        queue_case_finish_build(app, true);
+        queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
+        player_app_rebuild_queue_step(app);
+        assert(!app->rebuild_queue.active);
+        queue_case_end(app);
+    }
+}
+
+static void test_queue_case_added_games_file(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 1);
+    GameRecord disc = app->games[0];
+    char path[NATIVE_TEST_PATH_MAX], bad[NATIVE_TEST_PATH_MAX];
+    const char sep = nk_platform_path_separator();
+    snprintf(path, sizeof(path), "%s%cadded-games.json", root, sep);
+    snprintf(bad, sizeof(bad), "%s%cadded-games.json.bad", root, sep);
+    app->settings.build_when_added = true;
+    assert(player_app_add_game(app, &disc) && player_app_add_game(app, &disc));
+    assert(app->added_game_count == 1 && nk_platform_file_exists(path));
+    player_app_toggle_build_when_added(app);
+    player_app_toggle_build_when_added(app);
+    assert(!app->added_game_count && !nk_platform_file_exists(path));
+    assert(player_app_add_game(app, &disc) && player_app_remove_game(app, 0));
+    assert(!nk_platform_file_exists(path));
+    assert(player_app_add_game(app, &disc) && player_app_build_queue_add(app, 0));
+    assert(!nk_platform_file_exists(path));
+    /* A restart can find both files if the queue was saved just before the list changed. */
+    assert(player_app_build_queue_pause(app) && player_app_add_game(app, &disc));
+    (void)player_app_rebuild_queue_load(app);
+    player_app_rebuild_queue_step(app);
+    assert(!app->added_game_count && app->rebuild_queue.count == 1);
+    assert(player_app_build_queue_remove(app, disc.disc_id));
+    assert(!nk_platform_file_exists(path));
+
+    /* Many adds before the first answer. A restart must not need their cards on Android. */
+    for (int i = 0; i < 200; ++i) {
+        snprintf(disc.disc_id, sizeof(disc.disc_id), "WAIT%05d", i);
+        snprintf(disc.iso_path, sizeof(disc.iso_path), "wait-%d.iso", i);
+        assert(player_app_add_game(app, &disc));
+    }
+    assert(app->added_game_count == 200);
+    queue_case_end(app);
+    app = queue_case_begin(root, 0);
+    app->settings.build_when_added = true;
+    const NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    (void)player_app_rebuild_queue_load(app);
+    assert(player_app_add_game(app, &disc) && !app->added_game_count);
+    nk_platform_test_set_host_kind(host);
+    player_app_note_library_load(app, NK_ERROR_IO);
+    (void)player_app_rebuild_queue_load(app);
+    player_app_rebuild_queue_step(app);
+    assert(app->added_game_count == 200 && !app->rebuild_queue.active);
+    player_app_note_library_load(app, NK_OK);
+    player_app_rebuild_queue_step(app);
+    assert(app->added_game_count == 1 && player_app_added_game_waits(app, 0));
+    assert(player_app_remove_game(app, 0) && !nk_platform_file_exists(path));
+
+    write_text_file(path, "{\"format\":\"nakagawa-added-games\",\"schema_version\":1,\"titles\":[{}]}");
+    (void)player_app_rebuild_queue_load(app);
+    assert(!app->added_game_count && !nk_platform_file_exists(path) && nk_platform_file_exists(bad));
+    assert(dev_log_count(app, "added-games.json.bad") == 1);
+    write_text_file(path, "{");
+    (void)player_app_rebuild_queue_load(app);
+    assert(dev_log_count(app, "added-games.json.bad.1") == 1 && nk_platform_file_exists(bad));
+    write_text_file(path, "{\"format\":\"nakagawa-added-games\",\"schema_version\":2}");
+    (void)player_app_rebuild_queue_load(app);
+    assert(player_app_add_game(app, &disc) && player_app_remove_game(app, 0));
+    assert(nk_platform_file_exists(path) && nk_remove_utf8(path) == 0);
+    queue_case_end(app);
+}
+
 /* Settings > Build games when added (#4009): a game just added joins the build queue once its
    package check says it has no build, seen on its page or not. */
 static void test_queue_case_built_when_added(const char *root) {
@@ -18666,7 +18820,9 @@ static void test_queue_removed_during_check(const char *self) {
         write_tree_file(root, "a-file", "");
         char written[NK_MAX_PATH];
         snprintf(written, sizeof(written), "%s", app->library.library_path);
-        snprintf(app->library.library_path, sizeof(app->library.library_path), "%s/a-file/library.json", root);
+        const int wrong = snprintf(app->library.library_path, sizeof(app->library.library_path),
+                                   "%s/a-file/library.json", root);
+        assert(wrong > 0 && (size_t)wrong < sizeof(app->library.library_path));
         assert(!player_app_set_learning(app, 0, true) && !game->learn_from_play);
         assert(app->active_view == VIEW_ERROR && !strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") &&
                !strcmp(app->last_error.title, NK_UI_STR(TITLE_LEARN)));
@@ -18694,6 +18850,8 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_download_fails_behind_card(root, false, false, true);
     test_background_cards_newest_per_game(root);
     test_queue_case_paused_line(root);
+    test_queue_case_added_game_check(root);
+    test_queue_case_added_games_file(root);
     test_queue_case_built_when_added(root);
     test_queue_case_moved_while_waiting(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
@@ -43795,7 +43953,7 @@ static void test_play_mode_load_settings(void) {
     assert(strcmp(player_enhanced_part(PLAYER_PART_LOAD)->key, "load") == 0);
     assert(strcmp(player_enhanced_part(PLAYER_PART_LOAD)->name, "Loading speed") == 0);
     assert(strcmp(player_enhanced_part(PLAYER_PART_LOAD)->sentence, NK_UI_STR(ADAPTER_LOADING_DESCRIPTION)) == 0);
-    assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "changes the game's timing") != NULL);
+    assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "changes its timing and gameplay") != NULL);
     app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
         player_app_apply_graphics_preset(app, preset);
@@ -43939,15 +44097,15 @@ static void test_title_package_switches_and_notices(void) {
     player_app_close_enhanced_page(app);
     assert(strstr(player_enhanced_part(PLAYER_PART_CULL)->sentence, "Changes gameplay."));
     assert(strstr(player_enhanced_part(PLAYER_PART_STICK)->sentence, "Changes gameplay."));
-    assert(strstr(player_enhanced_part(PLAYER_PART_PAD)->sentence, "Changes gameplay."));
-    assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "changes gameplay"));
+    assert(strstr(player_enhanced_part(PLAYER_PART_PAD)->sentence, "Changes the game's timing and gameplay."));
+    assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "changes its timing and gameplay"));
     snprintf(game->disc_version, sizeof(game->disc_version), "1.01");
     player_app_refresh_title_enhancements(app);
     assert(!app->title_enhancements[2].cull_available && app->title_enhancements[2].cull_problem[0]);
     write_title_package(folder, "test96003-cull.json", "three-files",
         ", \"category\":\"guest_memory_code_hook\",\"sites\":[],\"data_files\":[{}]");
     player_app_refresh_title_enhancements(app);
-    assert(!player_app_title_has_ace(app, 2) && strstr(app->title_enhancements[2].cull_problem, "file patch"));
+    assert(!player_app_title_has_ace(app, 2) && strstr(app->title_enhancements[2].cull_problem, "can't turn on Wider culling"));
     remove_title_package(folder, "test96003-cull.json");
     player_app_cycle_title_play_mode(app, 2);
     /* Outside Ace the page already says "Available only in Ace". */
@@ -45530,7 +45688,7 @@ static void test_play_mode_pad_settings(void) {
     assert(strcmp(player_enhanced_part(PLAYER_PART_PAD)->key, "pad") == 0);
     assert(strcmp(player_enhanced_part(PLAYER_PART_PAD)->name, "Late pad sampling") == 0);
     assert(strstr(player_enhanced_part(PLAYER_PART_PAD)->sentence, "Ace only") != NULL);
-    assert(strstr(player_enhanced_part(PLAYER_PART_PAD)->sentence, "timing changes") != NULL);
+    assert(strstr(player_enhanced_part(PLAYER_PART_PAD)->sentence, "timing and gameplay") != NULL);
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
         assert(player_graphics_preset_row(preset)->part[PLAYER_PART_PAD] == -1);
 
@@ -50528,6 +50686,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_INPUT_PROFILE", "the player's buttons"}, {"SR_*PROFILE*", "numbers"}, {"SR_*DIAG*", "a log"},
     {"SR_PERF*", "numbers"}, {"SR_FLIGHT*", "a record"}, {"SR_VIDEOREC*", "a recording"},
     {"SR_SAMPLE*", "a record"}, {"SR_VERIFY*", "checks beside the game"},
+    {"SR_COSIM_NID", "a check beside the game: one system function's two versions are compared"},
     {"SR_STORE_CONTEXT*", "a record"}, {"SR_NAN_TRAP*", "a log"}, {"SR_CALLCOUNT*", "numbers"},
     {"SR_GE_CAPTURE*", "a capture"}, {"SR_GESCENE*", "a capture"}, {"SR_GE_PRIM*", "numbers"},
     {"SR_GEMAT*", "a log"}, {"SR_GEUNK", "a log"}, {"SR_GE_ARM_RECT", "a record"},
