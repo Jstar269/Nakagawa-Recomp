@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path, PurePath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import provenance_ledger
 import publication_policy
 import public_export
 import publish_audit
@@ -4372,15 +4374,8 @@ def _png_chunk(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
 
-class PendingBinaryTests(unittest.TestCase):
-    """#5111: before admission, the local hooks accepted any binary the branch pinned itself.
-
-    Failing before: the local hook (``--admission-pending-base``, no ``--trusted-base``) held a waiver
-    only to the audited manifest's own pin, so a re-pinned replacement of an approved PNG, a pinned
-    ``.zip`` and a PNG with data after its end all passed it. Now the hook holds waivers to the merge
-    base, and a binary new to the base passes only as a clean PNG under ``docs/media/`` or
-    ``docs/images/``. ``MAGIC`` stays out of the admission-pending codes.
-    """
+class _LocalHookFixture(unittest.TestCase):
+    """A repository with one approved binary, and the local hook's audit of it."""
 
     SHOT = BinaryWaiverPinTests.SHOT
     PNG = BinaryWaiverPinTests.PNG
@@ -4404,6 +4399,7 @@ class PendingBinaryTests(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         os.environ.pop("GITHUB_ACTIONS", None)
+        os.environ.pop(publish_audit.TRUSTED_LEDGER_ENV, None)
         run_git(["init", "-q"], cwd=self.repo, check=True, capture_output=True)
         self.base_files = {self.SHOT: self.PNG}
         self.base_components = [self._component(self.SHOT, self.PNG)]
@@ -4432,6 +4428,17 @@ class PendingBinaryTests(unittest.TestCase):
     def _with(self, path: str, data: bytes) -> tuple[int, dict[str, set[str]]]:
         return self._local({**self.base_files, path: data},
                            [*self.base_components, self._component(path, data)])
+
+
+class PendingBinaryTests(_LocalHookFixture):
+    """#5111: before admission, the local hooks accepted any binary the branch pinned itself.
+
+    Failing before: the local hook (``--admission-pending-base``, no ``--trusted-base``) held a waiver
+    only to the audited manifest's own pin, so a re-pinned replacement of an approved PNG, a pinned
+    ``.zip`` and a PNG with data after its end all passed it. Now the hook holds waivers to the merge
+    base, and a binary new to the base passes only as a clean PNG under ``docs/media/`` or
+    ``docs/images/``. ``MAGIC`` stays out of the admission-pending codes.
+    """
 
     def test_open_merge_trusts_only_the_binary_main_supplied(self) -> None:
         font, data = "assets/incoming.otf", BinaryWaiverPinTests.OPAQUE
@@ -4677,6 +4684,208 @@ class PendingBinaryTests(unittest.TestCase):
             code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
         self.assertNotIn("BINARY_NOT_ADMITTED", codes.get(self.SHOT, set()), codes)
         self.assertNotIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
+
+
+class AdmittedBinaryTests(_LocalHookFixture):
+    """#6157: the local hook refused a new binary that the maintainer had already admitted.
+
+    The ledger, its record and its admission here are made up, and so are the bytes.
+    """
+
+    ICON = "android/res/banner.png"
+    DATA = _png(8, 4)
+    RECORD = {"id": "made-up-banner", "paths": [ICON], "classification": "project-authored-independent",
+              "upstream": None, "upstream_revision": None, "upstream_license": None}
+
+    def setUp(self) -> None:
+        super().setUp()
+        # With the required files the fixture audits clean, so an exit code speaks for the binary alone.
+        self.base_files |= dict.fromkeys(("LICENSE", "NOTICE.md", "README.md", "AGENTS.md"), b"fixture\n")
+        self.base = self._commit(self.base_files, self.base_components)
+        self.authority = self.outside / "authority"
+        self.deltas = self.authority / "policy-deltas-v4"
+        self.deltas.mkdir(parents=True)
+        self.ledger = self.authority / "ledger.json"
+        self._write_ledger({"records": [self.RECORD]})
+        os.environ[publish_audit.TRUSTED_LEDGER_ENV] = str(self.ledger)
+
+    def _write_ledger(self, document: object) -> None:
+        self.ledger.write_text(json.dumps(document), encoding="utf-8")
+
+    def _admit(self, path: str, data: bytes, record: dict | None = None, binding: str = "bytes") -> Path:
+        """Write the admission of ``path`` as the authority stores it, and return its file."""
+        entry = {"path": path, "binding": binding,
+                 "claim": provenance_ledger.admission_claim(path, record or self.RECORD)}
+        if binding == "bytes":
+            entry["sha256"] = hashlib.sha256(data).hexdigest()
+        document = {
+            "exclude_added": [], "exclude_removed": [], "include_added": [path], "include_removed": [],
+            "kind": "policy-delta-authority", "rule_changes": [], "schema_version": 4,
+        }
+        name = hashlib.sha256(provenance_ledger.policy_delta_v3_bytes(document)).hexdigest()
+        target = self.deltas / f"{name}.json"
+        target.write_bytes(provenance_ledger.policy_delta_v3_bytes({**document, "include_added": [entry]}))
+        return target
+
+    def _assert_not_admitted(self, path: str, result: tuple[int, dict[str, set[str]]]) -> None:
+        code, codes = result
+        self.assertEqual(code, 1, codes)
+        self.assertLessEqual({"BINARY_NOT_ADMITTED", "MAGIC"}, codes.get(path, set()), codes)
+        self.assertNotIn("BINARY_ADMITTED", codes.get(path, set()), codes)
+
+    def test_exactly_the_admitted_bytes_pass_and_the_file_is_named(self) -> None:
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+        self._admit(self.ICON, self.DATA)
+        code, codes = self._with(self.ICON, self.DATA)
+        self.assertEqual(codes.get(self.ICON), {"BINARY_ADMITTED"}, codes)
+        self.assertEqual(code, 0, codes)
+
+    def test_opaque_bytes_pass_when_admitted(self) -> None:
+        path = "android/res/table.raw"
+        record = {**self.RECORD, "paths": [path]}
+        self._write_ledger({"records": [record]})
+        self._admit(path, BinaryWaiverPinTests.OPAQUE, record)
+        self.assertEqual(self._with(path, BinaryWaiverPinTests.OPAQUE), (0, {path: {"BINARY_ADMITTED"}}))
+
+    def test_one_changed_byte_is_refused(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA[:-1] + b"x"))
+
+    def test_the_admitted_bytes_at_another_path_are_refused(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        for other in ("android/res/other.png", "android/res/Banner.png"):
+            with self.subTest(path=other):
+                self._assert_not_admitted(other, self._with(other, self.DATA))
+
+    def test_without_the_ledger_nothing_changes(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        for value in (None, "", "  "):
+            with self.subTest(value=value), mock.patch.dict(os.environ):
+                os.environ.pop(publish_audit.TRUSTED_LEDGER_ENV)
+                if value is not None:
+                    os.environ[publish_audit.TRUSTED_LEDGER_ENV] = value
+                self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+
+    def test_a_high_risk_name_is_refused_although_admitted(self) -> None:
+        path = "assets/fonts/new.otf"
+        record = {**self.RECORD, "paths": [path]}
+        self._write_ledger({"records": [record]})
+        self._admit(path, self.DATA, record)
+        self._assert_not_admitted(path, self._with(path, self.DATA))
+
+    def test_a_path_the_base_has_is_held_to_the_base(self) -> None:
+        record = {**self.RECORD, "paths": [self.SHOT]}
+        self._write_ledger({"records": [record]})
+        self._admit(self.SHOT, self.OTHER_PNG, record)
+        code, codes = self._local({self.SHOT: self.OTHER_PNG}, [self._component(self.SHOT, self.OTHER_PNG)])
+        self.assertEqual(code, 1, codes)
+        self.assertIn("APPROVED_BINARY_CHANGED", codes.get(self.SHOT, set()), codes)
+
+    def test_with_no_base_the_ledger_admits_nothing(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self.base = "refs/heads/no-such-branch"
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+
+    def test_the_release_manifest_must_still_waive_the_file(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        code, codes = self._local({**self.base_files, self.ICON: self.DATA}, self.base_components)
+        self.assertEqual(code, 1, codes)
+        self.assertIn("MAGIC", codes.get(self.ICON, set()), codes)
+
+    def test_only_a_byte_binding_whose_claim_the_ledger_still_makes_counts(self) -> None:
+        self._admit(self.ICON, self.DATA, binding="claim")
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+        self._admit(self.ICON, self.DATA)
+        for name, records in {
+            "record gone": [],
+            "record of another path": [{**self.RECORD, "paths": ["android/res/other.png"]}],
+            "wildcard record": [{**self.RECORD, "paths": ["android/res/*"]}],
+            "other claim": [{**self.RECORD, "id": "made-up-other"}],
+        }.items():
+            with self.subTest(name):
+                self._write_ledger({"records": records})
+                self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+
+    def test_the_staged_bytes_decide_not_the_working_file(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        changed = self.DATA[:-1] + b"x"
+        components = [*self.base_components, self._component(self.ICON, self.DATA)]
+        self._commit({**self.base_files, self.ICON: self.DATA}, components)
+        (self.repo / self.ICON).write_bytes(changed)
+        self.assertEqual(self._audit_index()[0], 0)
+        # Admitted bytes on disk vouch for nothing: other bytes are staged.
+        self._commit({**self.base_files, self.ICON: changed}, components)
+        (self.repo / self.ICON).write_bytes(self.DATA)
+        self.assertEqual(self._audit_index()[0], 1)
+        self._assert_not_admitted(self.ICON, self._audit_index("--worktree"))
+
+    def test_a_ledger_that_cannot_be_used_stops_the_check(self) -> None:
+        good = self._admit(self.ICON, self.DATA)
+        self._commit(self.base_files, self.base_components)  # no new binary: the error does not wait for one
+        self.assertEqual(self._audit_index(), (0, {}))
+        variable = publish_audit.TRUSTED_LEDGER_ENV
+        elsewhere = self.outside / "alone.json"
+        elsewhere.write_bytes(self.ledger.read_bytes())
+        inside = self.repo / "authority" / self.ledger.name
+        shutil.copytree(self.authority, inside.parent)
+        for name, target in {
+            "missing": self.outside / "absent.json",
+            "a folder": self.authority,
+            "no admissions beside it": elsewhere,
+            "inside the audited tree": inside,
+        }.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {variable: str(target)}):
+                self.assertEqual(self._audit_index()[0], 2)
+        ledger, read_bytes = self.ledger.read_bytes(), Path.read_bytes
+        for name, raw in {
+            "empty": b"", "not JSON": b"{", "not UTF-8": b"\xff", "not an object": b"[]", "no records": b"{}",
+            "records no list": b'{"records": {}}', "malformed record": b'{"records": [1]}',
+            "repeated key": b'{"records": [], "records": []}',
+        }.items():
+            with self.subTest(name):
+                self.ledger.write_bytes(raw)
+                self.assertEqual(self._audit_index()[0], 2)
+        self.ledger.write_bytes(ledger)
+        for denied in (self.ledger, good):
+            def refuse(path: Path, denied: Path = denied) -> bytes:
+                if path.name == denied.name:
+                    raise PermissionError(13, "denied")
+                return read_bytes(path)
+
+            with self.subTest("unreadable", file=denied.name), mock.patch.object(Path, "read_bytes", refuse):
+                self.assertEqual(self._audit_index()[0], 2)
+        admission = good.read_bytes()
+        with self.subTest("malformed admission"):
+            good.write_bytes(b"{}")
+            self.assertEqual(self._audit_index()[0], 2)
+        with self.subTest("admission under another name"):
+            good.write_bytes(admission)
+            good.rename(self.deltas / f"{'0' * 64}.json")
+            self.assertEqual(self._audit_index()[0], 2)
+
+    def test_a_hosted_run_ignores_the_variable(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self._commit(self.base_files, self.base_components)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                mock.patch.object(publish_audit, "load_admitted_binaries") as load:
+            hosted = self._audit_index()
+            os.environ[publish_audit.TRUSTED_LEDGER_ENV] = str(self.outside / "absent.json")
+            self.assertEqual(self._audit_index(), hosted)
+            self.assertNotEqual(hosted[0], 2)
+            load.assert_not_called()
+
+    def test_the_variable_does_nothing_without_the_option(self) -> None:
+        self._commit({**self.base_files, self.ICON: self.DATA},
+                     [*self.base_components, self._component(self.ICON, self.DATA)])
+        listing = run_git(["ls-files"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.split()
+        policy, export = hermetic_policy(self.outside, listing)
+        argv = ["--repo-root", str(self.repo), "--tracked-only", "--policy", str(policy), "--export", str(export)]
+        os.environ[publish_audit.TRUSTED_LEDGER_ENV] = str(self.outside / "absent.json")
+        for extra, expected in (([], 0), (["--trusted-base", self.base], 0)):
+            with self.subTest(extra=extra), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(publish_audit.main([*argv, *extra]), expected, err.getvalue())
+                self.assertNotIn("BINARY_ADMITTED", err.getvalue())
 
 
 class ByteBindingTests(unittest.TestCase):

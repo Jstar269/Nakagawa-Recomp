@@ -1151,6 +1151,19 @@ path until the admission. The hosted **Trusted provenance attestation** audits w
 release audit with `--candidate-root`; both refuse the option, so the attestation stays red too and an unadmitted
 path cannot land. `make readiness` and `contrib-check` run both tools without it.
 
+A contributor needs nothing more for a new binary: the maintainer admits it. The maintainer pushes a branch with a
+newly admitted binary like this:
+
+1. Admit the file, so that its record is in the detailed ledger and its admission in `policy-deltas-v4/` beside it
+   binds the file's bytes. The branch carries the file's `approved_binary` entry in `assets/release_manifest.json`.
+2. Set `NK_TRUSTED_LEDGER` to the path of that ledger, outside this repository, then commit and push as usual.
+
+The hook then accepts the file only at the admitted path with the admitted SHA-256, and prints it as
+`BINARY_ADMITTED`. A name in the high-risk list above, a font for example, is still refused until `main` has the file.
+A ledger that is missing, unreadable or malformed, or that has no `policy-deltas-v4/` folder beside it, stops the hook
+with an error. Only `tools/publish_audit.py` with `--admission-pending-base` uses the ledger this way, and a hosted run
+ignores it.
+
 ### V4 policy deltas
 
 A V4 policy-delta authority records only what a pull request changes in the profile. It binds each added path to
