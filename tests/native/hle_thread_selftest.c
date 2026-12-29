@@ -16626,6 +16626,49 @@ static void test_net_offline_utilities(void) {
     }
     expect(net_call(NID_STRTON, 0, ANSWER, 0, 0, 0) == 0u, "sceNetEtherStrton with a NULL name returns 0");
 
+    /* #6232: the ten texts of PSP-HLE-NET-ARGS-001 (k_net_text), each in 64 zeroed bytes as there. The
+     * issue gives four of the PSP's answers word for word (3, 4, 5 and 7) and the rule that gives all
+     * ten; the other six are worked out by hand from that rule. The last text is no recorded one: it
+     * has the rule's highest letter in both cases. */
+    static const struct { const char *text; uint8_t mac[6]; uint32_t answer; } ethers[] = {
+        { "01:23:45:67:89:ab", { 0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu }, 0xabu },
+        { "01:23:45:67:89:AB", { 0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu }, 0xabu },
+        { "01-23-45-67-89-ab", { 0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu }, 0xabu },
+        { "0123456789ab", { 0x01u, 0x34u, 0x67u, 0x9au, 0x6fu, 0x6fu }, 0x0a21fe6fu },
+        { "1:2:3:4:5:6", { 0x8fu, 0xf3u, 0xbfu, 0xf6u, 0x6fu, 0x6fu }, 0x0a21fe6fu },
+        { "01:23:45", { 0x01u, 0x23u, 0x45u, 0x6fu, 0x6fu, 0x6fu }, 0x0a21fe6fu },
+        { "", { 0x6fu, 0x6fu, 0x6fu, 0x6fu, 0x6fu, 0x6fu }, 0x0a21fe6fu },
+        { "0g:23:45:67:89:ab", { 0x10u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu }, 0xabu },
+        { "01:23:45:67:89:ab:cd:ef", { 0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu }, 0xabu },
+        { " 01:23:45:67:89:ab", { 0xf0u, 0xf2u, 0xf4u, 0xf6u, 0xf8u, 0xfau }, 0x098967fau },
+        { "01:23:45:67:89:zZ", { 0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0x53u }, 0x253u },
+    };
+    extern void sr_hle_test_net_apctl_note_reset(void);
+    for (size_t i = 0; i < sizeof ethers / sizeof ethers[0]; i++) {
+        char what[128];
+        const int plain = i < 3u || i == 8u;
+        sr_hle_test_net_apctl_note_reset();
+        memset(SR_HOST(TEXT), 0, 64u);
+        fd_guest_copy(TEXT, ethers[i].text, (uint32_t)strlen(ethers[i].text));
+        memset(SR_HOST(ANSWER), 0xa5, 8u);
+        memset(log, 0, sizeof log);
+        const int captured = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t answer = net_call(NID_STRTON, TEXT, ANSWER, 0, 0, 0);
+        if (captured) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        snprintf(what, sizeof what, "sceNetEtherStrton('%s') answers 0x%08x and stores the PSP's six bytes", ethers[i].text,
+                 (unsigned)ethers[i].answer);
+        expect(answer == ethers[i].answer && memcmp(SR_HOST(ANSWER), ethers[i].mac, 6u) == 0 &&
+                   MEM_R8(ANSWER + 6u) == 0xa5u && MEM_R8(ANSWER + 7u) == 0xa5u, what);
+        snprintf(what, sizeof what, "sceNetEtherStrton('%s'): only a text that is no address is logged", ethers[i].text);
+        expect(captured && (strstr(log, "HLE: sceNetEtherStrton: ") == NULL) == plain, what);
+    }
+    /* The last character the rule reads is the 17th, so a text may end with guest memory. */
+    uint8_t ram_end[17];
+    memcpy(ram_end, SR_HOST(SR_GUEST_RAM_END - 17u), sizeof ram_end);
+    fd_guest_copy(SR_GUEST_RAM_END - 17u, "01:23:45:67:89:ab", 17u);
+    expect(net_call(NID_STRTON, SR_GUEST_RAM_END - 17u, ANSWER, 0, 0, 0) == 0xabu && memcmp(SR_HOST(ANSWER), ethers[0].mac, 6u) == 0,
+           "sceNetEtherStrton reads a text that ends with guest memory");
+
     /* addr.expected */
     static const struct { const char *text; uint32_t addr; int aton, pton; } addrs[] = {
         { "127.0.0.1", 0x0100007fu, 1, 1 }, { "0.0.0.0", 0u, 1, 1 }, { "255.255.255.255", 0xffffffffu, 1, 1 },
@@ -16651,8 +16694,14 @@ static void test_net_offline_utilities(void) {
            "sceNetInetInetNtop writes 255.255.255.255 into 16 bytes and returns the buffer");
     expect(sr_hle_test_unmodelled_stops() == stops, "Net utilities: no recorded call stops the run");
 
-    fd_guest_copy(TEXT, "1:2:3:4:5:6", 12u);
-    (void)net_call(NID_STRTON, TEXT, ANSWER, 0, 0, 0);
+    /* One byte later the last character lies behind guest memory: nothing is stored. */
+    memset(SR_HOST(SR_GUEST_RAM_END - 16u), 0, 16u);
+    fd_guest_copy(SR_GUEST_RAM_END - 16u, "01:23:45", 8u);
+    memset(SR_HOST(ANSWER), 0xa5, 8u);
+    expect(net_call(NID_STRTON, SR_GUEST_RAM_END - 16u, ANSWER, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_r32(ANSWER) == 0xa5a5a5a5u && sr_r32(ANSWER + 4u) == 0xa5a5a5a5u,
+           "sceNetEtherStrton with a text that runs out of guest memory stops by name and stores nothing");
+    memcpy(SR_HOST(SR_GUEST_RAM_END - 17u), ram_end, sizeof ram_end);
     fd_guest_copy(TEXT, "4294967296", 11u);
     (void)net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
     (void)net_call(NID_INET_PTON, 23u, TEXT, ANSWER, 0, 0);
@@ -17238,6 +17287,9 @@ enum {
     ADH_ID = 0x089e1000u,        /* AdhocId: type, product[9], padding[3] */
     ADH_ID_LOWER = 0x089e1020u,
     ADH_ID_TYPE3 = 0x089e1040u,
+    ADH_ID_TYPE_M1 = 0x089e1060u,
+    ADH_ID_TYPE1 = 0x089e1080u,
+    ADH_ID_TYPE4 = 0x089e10a0u,
     ADH_NAMES = 0x089e1100u,     /* group names, 16 bytes apart */
     ADH_OUT = 0x089e1400u,
     ADH_STATE_IN_HANDLER = 0x089e1410u,
@@ -17403,6 +17455,14 @@ static void adh_main_fn(CpuState *cpu) {
     for (int i = 0; i < 16; i++) MEM_W8(ADH_ID_TYPE3 + (uint32_t)i, MEM_R8(ADH_ID + (uint32_t)i));
     MEM_W8(ADH_ID_LOWER + 4u, 't');
     MEM_W32(ADH_ID_TYPE3, 3u);
+    for (int i = 0; i < 16; i++) {
+        MEM_W8(ADH_ID_TYPE_M1 + (uint32_t)i, MEM_R8(ADH_ID + (uint32_t)i));
+        MEM_W8(ADH_ID_TYPE1 + (uint32_t)i, MEM_R8(ADH_ID + (uint32_t)i));
+        MEM_W8(ADH_ID_TYPE4 + (uint32_t)i, MEM_R8(ADH_ID + (uint32_t)i));
+    }
+    MEM_W32(ADH_ID_TYPE_M1, 0xffffffffu);
+    MEM_W32(ADH_ID_TYPE1, 1u);
+    MEM_W32(ADH_ID_TYPE4, 4u);
 
     /* Before init (adhocctl.expected:4-7). */
     expect(adh_get_state(&state) == 0x80410b08u && state == 0xffffffffu &&
@@ -17411,7 +17471,9 @@ static void adh_main_fn(CpuState *cpu) {
            adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u,
            "adhocctl before init: NOT_INITIALIZED, the state untouched, and Term 0");
 
-    /* Init's checks (adhocctl.expected:10-18): nothing starts, and GetState stays NOT_INITIALIZED. */
+    /* Init's checks (adhocctl.expected:10-18): nothing starts, and GetState stays NOT_INITIALIZED.
+     * Behind them, from PSP-HLE-NET-ARGS-001 (#6232): type -1, and calls with two or three wrong
+     * arguments, where the stack is checked first, then the type, then the priority. */
     static const struct { uint32_t stack, priority, id, rc; } init_cells[] = {
         {0u, 0x30u, ADH_ID, 0x80410b13u},
         {0x400u, 0x30u, ADH_ID, 0x80410b13u},
@@ -17420,7 +17482,17 @@ static void adh_main_fn(CpuState *cpu) {
         {0x2000u, 0x80u, ADH_ID, 0x80020193u},
         {0x2000u, 0x30u, 0u, 0x80410b04u},
         {0x2000u, 0x30u, ADH_ID_TYPE3, 0x80410b04u},
+        {0x2000u, 0x20u, ADH_ID_TYPE_M1, 0x80410b04u},
+        {0xbffu, 0u, ADH_ID, 0x80410b13u},
+        {0xbffu, 0x20u, ADH_ID_TYPE3, 0x80410b13u},
+        {0x2000u, 0u, ADH_ID_TYPE3, 0x80410b04u},
+        {0xbffu, 0u, ADH_ID_TYPE3, 0x80410b13u},
     };
+    char log[1024] = {0};
+    FILE *capture;
+    int saved_fd;
+    extern void sr_hle_test_net_apctl_note_reset(void);
+    sr_hle_test_net_apctl_note_reset();
     const int threads_before = s_ntcb;
     for (size_t i = 0; i < sizeof(init_cells) / sizeof(init_cells[0]); i++) {
         char msg[160];
@@ -17439,8 +17511,23 @@ static void adh_main_fn(CpuState *cpu) {
     expect(small_ok && small_term && lower_ok && small_thread != 0u && lower_thread != 0u &&
            adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u,
            "adhocctl Init with stack 0xC00, and with a lower-case product, answers 0");
+    /* PSP-HLE-NET-ARGS-001 (#6232): id type 1 is accepted. A type no recording has still stops. */
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t type1_rc = adh_init(0x2000u, 0x20u, ADH_ID_TYPE1);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    const uint32_t type1_state_rc = adh_get_state(&state), type1_thread = sr_hle_test_adhocctl_thread();
+    expect(type1_rc == 0u && type1_state_rc == 0u && state == 0u && type1_thread != 0u &&
+           adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && sr_hle_test_unmodelled_stops() == stops &&
+           capturing && strstr(log, "HLE: sceNetAdhocctlInit: id type 1 ") != NULL,
+           "adhocctl Init with id type 1 answers 0, is logged, and Term ends it");
+    stops = sr_hle_test_unmodelled_stops();
+    expect(adh_init(0x2000u, 0x20u, ADH_ID_TYPE4) == ADH_STOPPED && sr_hle_test_unmodelled_stops() == stops + 1u &&
+           adh_get_state(&state) == 0x80410b08u,
+           "adhocctl Init with id type 4, which no recording has, stops by name");
     adh_delay_until(cpu, sched_vtime_us() + 100000u);   /* Term returns before the thread ends */
-    expect(tcb_by_uid(small_thread) == NULL && tcb_by_uid(lower_thread) == NULL,
+    expect(tcb_by_uid(small_thread) == NULL && tcb_by_uid(lower_thread) == NULL &&
+           tcb_by_uid(type1_thread) == NULL,
            "adhocctl Term: the library's thread ends after Term");
 
     expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u, "adhocctl Init(0x2000, 0x30, TEST000001) answers 0");
@@ -17480,6 +17567,15 @@ static void adh_main_fn(CpuState *cpu) {
            adh(ADH_NID_DEL_HANDLER, 100u, 0u, 0u) == 0x80410b06u &&
            adh(ADH_NID_DEL_HANDLER, 0xffffffffu, 0u, 0u) == 0x80410b06u,
            "adhocctl DelHandler: registered ids 0, 100 and -1 refused with 0x80410b06");
+    /* PSP-HLE-NET-ARGS-001 (#6232): an id whose place is free is as wrong as any other. */
+    stops = sr_hle_test_unmodelled_stops();
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t free_1 = adh(ADH_NID_DEL_HANDLER, 1u, 0u, 0u), free_3 = adh(ADH_NID_DEL_HANDLER, 3u, 0u, 0u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(free_1 == 0x80410b06u && free_3 == 0x80410b06u && sr_hle_test_unmodelled_stops() == stops &&
+           capturing && strstr(log, "HLE: sceNetAdhocctlDelHandler: ") != NULL,
+           "adhocctl DelHandler: an id without a handler is refused with 0x80410b06 and logged");
 
     /* Group names (adhocctl.expected:42-45). */
     adh_expect_request(cpu, "adhocctl Create(NULL)", ADH_NID_CREATE, 0u, ADH_CREATE_US, 0u, 0u, 1, 1u);
@@ -17593,7 +17689,7 @@ static void adh_main_fn(CpuState *cpu) {
 
     /* BUSY is recorded for those three during a Create and for Disconnect during a Connect
      * (abandon.expected:12); any other request while one is in flight stops by name. */
-    uint32_t stops = sr_hle_test_unmodelled_stops();
+    stops = sr_hle_test_unmodelled_stops();
     const uint64_t t2 = sched_vtime_us();
     expect(adh(ADH_NID_CREATE, adh_name(9, "BUSYA"), 0u, 0u) == 0u &&
            adh(ADH_NID_CONNECT, adh_name(10, "BUSYB"), 0u, 0u) == ADH_STOPPED &&
