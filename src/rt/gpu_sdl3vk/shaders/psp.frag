@@ -10,7 +10,7 @@
  * stores its own target as a storage image inside a pixel-ordered interlock, so every primitive of
  * a batch sees what the primitives before it stored. Early fragment tests: a fragment the depth
  * test rejects never reaches the store. A run that holds a batch whose shader kill would have to
- * undo an early depth write (ge_gpu.c rmw_shader_depth) is drawn with k_zfunc set instead: the
+ * undo an early depth write (ge_gpu.c rmw_shader_depth) is drawn with k_ztest set instead: the
  * pipeline tests no depth, and the shader tests and writes it in the critical section. */
 #extension GL_ARB_fragment_shader_interlock : require
 layout(pixel_interlock_ordered) in;
@@ -52,17 +52,16 @@ layout(set = 3, binding = 0) uniform sampler2D u_pal;
  * every texture's set. */
 #ifdef SR_DST_INTERLOCK
 /* The target itself, read and written in the interlock (coherent: a store is visible to the next
- * critical section's load). The render pass has no colour attachment, so the pipeline's write
- * mask is this constant, merged into the store. */
+ * critical section's load). The render pass has no colour attachment, so the write mask comes with the
+ * draw (pc.cfg.z, ge_gpu.c rmw_pc) and is merged into the store. */
 layout(set = 2, binding = 0, rgba8) uniform coherent image2D u_dsti;
-layout(constant_id = 0) const int k_cmask = 15;   /* VkColorComponentFlags: R 1, G 2, B 4, A 8 */
-/* Shader-owned depth (ge_gpu.c, a run that holds a rmw_shader_depth batch): k_zfunc is the batch's
- * VkCompareOp (0 NEVER .. 7 ALWAYS), -1 where the pipeline tests depth early. u_z holds the run's
+/* Shader-owned depth (ge_gpu.c, a run that holds a rmw_shader_depth batch): true there, false where the
+ * pipeline tests depth early. The batch's depth function and write come with the draw too: a value fixed in
+ * the pipeline would need one for every PSP state, made at its first draw (#4076). u_z holds the run's
  * depth image, copied in before the pass and out after it: the D16 values two to a word, row by row
  * at the image's width. Every access is an atomic, so the neighbour that shares a word (another
  * pixel, outside this pixel's critical section) never loses a write. */
-layout(constant_id = 1) const int k_zfunc = -1;
-layout(constant_id = 2) const bool k_zwrite = false;
+layout(constant_id = 0) const bool k_ztest = false;
 layout(set = 2, binding = 1, std430) buffer ZBuf { uint w[]; } u_z;
 #else
 layout(set = 2, binding = 0) uniform sampler2D u_dst;
@@ -105,7 +104,8 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
 layout(push_constant) uniform PC {
     ivec4 cfg;      /* x = texfunc | flags<<8; for a texture from the cache also U clamp<<3 | V clamp<<4 |
                        minified linear<<5 | magnified linear<<6 | 1<<7 (exact_level); y = alpha test (func|ref<<8|mask<<16),
-                       z = minz, w = maxz */
+                       z = minz, w = maxz; in the SR_DST_INTERLOCK variant z also holds write mask<<16 |
+                       depth function<<20 | depth write<<23 (ge_gpu.c rmw_pc) */
     vec4  texenv;   /* rgb = GE_TEXENVCOLOR / 255 */
     vec4  fogcol;   /* rgb = GE_FOGCOLOR / 255 */
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
@@ -358,7 +358,11 @@ void main() {
     /* PSP depth-range test: discard transform-mode pixels outside [minz,maxz]. */
     if ((flags & 16) != 0) {
         int z16 = int(gl_FragCoord.z * 65535.0 + 0.5);
+#ifdef SR_DST_INTERLOCK
+        if (z16 < (pc.cfg.z & 0xFFFF) || z16 > pc.cfg.w) discard;
+#else
         if (z16 < pc.cfg.z || z16 > pc.cfg.w) discard;
+#endif
     }
 
     /* The vertex colour at this pixel, cut to whole steps as ge.c and a PSP cut it (PSP-GE-EXACT-006
@@ -760,22 +764,23 @@ void main() {
      * not require, so an EQUAL or NOTEQUAL test between an early-depth run and a shader-depth run
      * of one op relies on it. A failing fragment is dropped: the depth-fail op is KEEP
      * wherever the test can fail (ge_gpu.c stencil_gpu_supported). */
-    if (k_zfunc >= 0 && !kill && !stencil_fail) {
+    if (k_ztest && !kill && !stencil_fail) {
+        int zfunc = (pc.cfg.z >> 20) & 7;        /* VkCompareOp: 0 NEVER .. 7 ALWAYS */
         uint zi = uint(gl_FragCoord.y) * uint(imageSize(u_dsti).x) + uint(gl_FragCoord.x);
         uint zsh = (zi & 1u) * 16u;
         uint z = uint(clamp(gl_FragCoord.z * 65535.0 + 0.5, 0.0, 65535.0));
         uint zold = (atomicOr(u_z.w[zi >> 1u], 0u) >> zsh) & 0xFFFFu;
         bool zpass;
-        if      (k_zfunc == 0) zpass = false;
-        else if (k_zfunc == 1) zpass = z <  zold;
-        else if (k_zfunc == 2) zpass = z == zold;
-        else if (k_zfunc == 3) zpass = z <= zold;
-        else if (k_zfunc == 4) zpass = z >  zold;
-        else if (k_zfunc == 5) zpass = z != zold;
-        else if (k_zfunc == 6) zpass = z >= zold;
-        else                   zpass = true;
+        if      (zfunc == 0) zpass = false;
+        else if (zfunc == 1) zpass = z <  zold;
+        else if (zfunc == 2) zpass = z == zold;
+        else if (zfunc == 3) zpass = z <= zold;
+        else if (zfunc == 4) zpass = z >  zold;
+        else if (zfunc == 5) zpass = z != zold;
+        else if (zfunc == 6) zpass = z >= zold;
+        else                 zpass = true;
         if (!zpass) kill = true;
-        else if (k_zwrite) atomicXor(u_z.w[zi >> 1u], (z ^ zold) << zsh);
+        else if (((pc.cfg.z >> 23) & 1) != 0) atomicXor(u_z.w[zi >> 1u], (z ^ zold) << zsh);
     }
 #endif
 
@@ -894,10 +899,11 @@ void main() {
      * destination (never the blend's 565 alpha of 0). */
     if (!kill) {
         vec4 o = col * (1.0 / 255.0);
-        if ((k_cmask & 1) == 0) o.r = dst_raw.r;
-        if ((k_cmask & 2) == 0) o.g = dst_raw.g;
-        if ((k_cmask & 4) == 0) o.b = dst_raw.b;
-        if ((k_cmask & 8) == 0) o.a = dst_raw.a;
+        int cmask = pc.cfg.z >> 16;              /* VkColorComponentFlags: R 1, G 2, B 4, A 8 */
+        if ((cmask & 1) == 0) o.r = dst_raw.r;
+        if ((cmask & 2) == 0) o.g = dst_raw.g;
+        if ((cmask & 4) == 0) o.b = dst_raw.b;
+        if ((cmask & 8) == 0) o.a = dst_raw.a;
         imageStore(u_dsti, ivec2(gl_FragCoord.xy), o);
     }
     endInvocationInterlockARB();

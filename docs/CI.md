@@ -1222,8 +1222,11 @@ then holds the start-up check's six pictures to `ge.c` and to the device on both
 pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject.
 target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
 object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed
-allocation did not free. Six
-mutant targets follow, and each broken variant must fail its case with its own message:
+allocation did not free. The legs over a pipeline cache or a list of keys draw with one pipeline for each PSP state
+(`--dynamic-state 0`, #4076); the others take the pipelines that all states share where the driver has them on, and
+`pipe-shared` draws every blend state both ways and compares the frames, then draws that each change one state and must
+be `ge.c`'s. A software driver compiles the shader again for every state it draws, so there the case takes one or two
+states of each kind. Six mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
 pipeline cache (pipeline-cache-cold), and `gpu-dst-read-mutants` breaks the destination-read paths sixteen ways

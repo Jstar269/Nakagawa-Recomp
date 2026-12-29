@@ -1575,6 +1575,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # data root, and pipeline-prewarm-exit ends its process by exit() while the worker makes a pipeline.
 # Over the same list kill-variants runs on the other destination-read path, where the interlock's keys must be left
 # out, and device-lost, live-scale and live-scale-lost run with the worker at work.
+# Every leg over a pipeline cache or a list draws with a pipeline for each PSP state (`--dynamic-state 0`), as a device
+# without the extensions of #4076 does; the others take the shared pipelines on the drivers that have them on, and
+# pipe-shared compares the two ways, once more with them asked for.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1966,6 +1969,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
+	$(GPU_COHERENCE_RUN) --dynamic-state 1 --case pipe-shared
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
@@ -1973,24 +1977,24 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --startup-check 1 --case startup-check
 	$(GPU_COHERENCE_RUN) --validation --startup-check fail
 	@"$(PYTHON)" -c "import shutil; shutil.rmtree('$(BUILD_DIR)/pipeline_cache_test', ignore_errors=True)"
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-warm
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-reject
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-reject
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
-	$(GPU_COHERENCE_RUN) --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
-	$(GPU_COHERENCE_RUN) --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
-	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
-	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case live-scale-lost
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
-	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
-	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
-	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
-	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
@@ -2043,7 +2047,7 @@ gpu-coherence-pcache-mutant: shader-verify $(RT_GE_O)
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
-	$$bin --pipeline-cache $(BUILD_DIR)/pipeline_cache_mutant --case pipeline-cache-cold > $$bin.log 2>&1; result=$$?; \
+	$$bin --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_mutant --case pipeline-cache-cold > $$bin.log 2>&1; result=$$?; \
 	if test $$result -eq 77; then echo "pcache mutant: SKIP (no Vulkan device)"; exit 77; fi; \
 	if test $$result -eq 0; then cat $$bin.log; echo "pcache mutant unexpectedly passed" >&2; exit 1; fi; \
 	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "pcache mutant failed for another reason" >&2; exit 1; fi; \

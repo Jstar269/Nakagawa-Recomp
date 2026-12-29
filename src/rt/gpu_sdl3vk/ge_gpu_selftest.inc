@@ -15015,6 +15015,8 @@ static int coherence_run_pipeline_minmax(void) {
 
     parity_vertices(vaddr, sprites);
     ge_set_gpu_hooks(&k_hooks);
+    const int shared = s_dyn_state;
+    s_dyn_state = 0;   /* a pipeline per state (#4076): pipe-shared has the other way */
     for (size_t op = 0; op < sizeof equations / sizeof equations[0]; op++) {
         const uint32_t eq = equations[op];
         const unsigned variants = eq == 4u ? 3u : 2u;
@@ -15038,6 +15040,7 @@ static int coherence_run_pipeline_minmax(void) {
                         name, operations[op], variant, s_replay_stats.draws - draws0,
                         s_replay_stats.fallback_prims - fallback0, s_replay_stats.snapshot_requests - snapshots0);
                 coherence_reset_targets();
+                s_dyn_state = shared;
                 return 0;
             }
             const unsigned long creates = s_pcache_creates - creates0;
@@ -15083,6 +15086,7 @@ static int coherence_run_pipeline_minmax(void) {
             }
         }
     }
+    s_dyn_state = shared;
     coherence_reset_targets();
     if (!coherence_run_minmax_routes()) ok = 0;
     if (ok) printf("gpu coherence selftest: PASS %-22s MIN/MAX reused both factor pairs; ADD and the mask "
@@ -15110,26 +15114,25 @@ static int pcache_set_env(const char *name, const char *value) {
 #endif
 }
 
-/* Every blend state of the parity matrix on the Vulkan path, one guest frame each (about 970
- * draws over the pipelines they need). *hash: FNV-1a 64 of every frame the guest reads back. */
-static int pcache_scene(uint32_t eq_end, uint64_t *hash) {
+/* Every `step`-th blend state of the parity matrix on the Vulkan path, one guest frame each: 1 draws all
+ * (about 970 draws over the pipelines they need), 89 each equation and each factor at least once (11 draws).
+ * *hash: FNV-1a 64 of every frame the guest reads back. */
+static int pcache_scene(uint32_t eq_end, uint32_t step, uint64_t *hash) {
     const uint32_t base = 0x04000000u | 0x00140000u, vaddr = 0x00101000u;
     const uint32_t sprites = PARITY_GRID * PARITY_GRID;
     parity_vertices(vaddr, sprites);
     ge_set_gpu_hooks(&k_hooks);
     *hash = 0;
-    for (uint32_t eq = 0; eq < eq_end; eq++)
-        for (uint32_t sfp = 0; sfp <= 10; sfp++)
-            for (uint32_t dfp = 0; dfp <= 10; dfp++) {
-                const uint32_t list = parity_list(base, vaddr, sfp | (dfp << 4) | (eq << 8), PARITY_FIXA,
-                                                  PARITY_FIXB, sprites, 0);
-                coherence_reset_targets();
-                parity_fill_background(base);
-                ge_run_list(list, 0);
-                GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 512u, .width = 480, .height = FB_H };
-                if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
-                *hash = nk_pcache_fnv1a64(*hash, SR_HOST(base), FB_W * FB_H * 4u);
-            }
+    for (uint32_t n = 0; n < eq_end * 121u; n += step) {   /* 11 source by 11 destination factors */
+        const uint32_t blend = n / 11u % 11u | (n % 11u << 4) | (n / 121u << 8);
+        const uint32_t list = parity_list(base, vaddr, blend, PARITY_FIXA, PARITY_FIXB, sprites, 0);
+        coherence_reset_targets();
+        parity_fill_background(base);
+        ge_run_list(list, 0);
+        GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 512u, .width = 480, .height = FB_H };
+        if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
+        *hash = nk_pcache_fnv1a64(*hash, SR_HOST(base), FB_W * FB_H * 4u);
+    }
     coherence_reset_targets();
     return 1;
 }
@@ -15162,7 +15165,7 @@ static int coherence_run_pipeline_cache(int warm) {
     const unsigned long creates0 = s_pcache_creates, through0 = s_pcache_through;
     const uint64_t ns0 = s_pcache_create_ns;
     uint64_t hash = 0;
-    if (!pcache_scene(8u, &hash)) {
+    if (!pcache_scene(8u, 1u, &hash)) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL the scene did not run\n", name);
         return 0;
     }
@@ -15271,7 +15274,7 @@ static int pcache_reopen_cell(const char *cell, VkPhysicalDevice pdev, const cha
     pcache_drop_pipelines();
     const unsigned long creates0 = s_pcache_creates;
     uint64_t hash = 0;
-    const int drew = pcache_scene(1u, &hash) &&   /* the run goes on, with or without the cache, */
+    const int drew = pcache_scene(1u, 1u, &hash) &&   /* the run goes on, with or without the cache, */
                      s_pcache_creates > creates0;      /* and creates its pipelines again */
     const int ok = drew && !s_pcache_loaded && (s_pcache != VK_NULL_HANDLE) == want_cache &&
                    s_pcache_discards - discards0 == (unsigned long)want_discard;
@@ -15323,12 +15326,15 @@ static int coherence_run_pcache_shader_set(void) {
 
 /* pipe-index: the pipeline cache's index finds every pipeline the run made, past its growths:
  * 256 distinct keys each make one pipeline, a second lookup of each returns the same pipeline and
- * makes none, and every entry is found where a scan of the cache finds it. */
+ * makes none, and every entry is found where a scan of the cache finds it. A pipeline per state,
+ * whatever the device can do (#4076). */
 static int coherence_run_pipe_index(void) {
     const char *name = "pipe-index";
     enum { KEYS = 256 };
     static VkPipeline made[KEYS];
+    const int shared = s_dyn_state;
     int ok = 1, n1 = 0;
+    s_dyn_state = 0;
     for (int pass = 0; pass < 2 && ok; pass++) {
         int k = 0;
         for (int cull = 0; cull < 4 && ok; cull++)
@@ -15364,7 +15370,161 @@ static int coherence_run_pipe_index(void) {
         }
     }
     if (ok) printf("gpu coherence selftest: PASS %s %d pipelines, each found again by the index\n", name, s_pipe_n);
+    s_dyn_state = shared;
     return ok;
+}
+
+/* Cells, each drawn after one more change of the write mask, culling, the depth test, its function, depth
+ * writes or blending: a change that does not reach the command buffer leaves the cell drawn as the one before
+ * it. In a cell, triangles of both windings lie before, at and behind the stored depth, and two more show
+ * which of them wrote theirs. Every blend here is exact, so the picture is ge.c's (`hooks` NULL) to the bit.
+ * `keep` is a bit that every pixel mask keeps, which takes the draws to the destination read. `out` gets the
+ * two rows of cells. `few` draws only the cells marked FEW, one to three for each kind of state.
+ * Returns the number of cells drawn, or 0. */
+enum { PSS_CELL = 16, PSS_ACROSS = FB_W / PSS_CELL, PSS_ROWS = 2 * PSS_CELL };
+static int pipe_state_scene(const GeGpuHooks *hooks, uint32_t keep, int few, uint32_t out[PSS_ROWS][FB_W]) {
+    enum { FEW = 1 << 24 };   /* drawn by the short form too */
+    static const struct { uint32_t cmd, value; } change[] = {
+        { 0xE8, FEW | 0x0000FF }, { 0xE8, 0x00FF00 }, { 0xE8, 0x00FFFF }, { 0xE8, 0xFF0000 }, { 0xE8, 0xFF00FF },
+        { 0xE8, 0xFFFF00 }, { 0xE8, 0xFFFFFF }, { 0xE8, FEW | 0 },                           /* channels kept */
+        { 0x1D, FEW | 1 }, { 0x9B, FEW | 1 }, { 0x1D, 0 },                                      /* culling */
+        { 0xDE, FEW | 0 }, { 0xDE, 2 }, { 0xDE, 3 }, { 0xDE, FEW | 4 }, { 0xDE, 5 }, { 0xDE, 6 }, { 0xDE, FEW | 7 },
+        { 0xE7, FEW | 1 }, { 0xE7, 0 }, { 0xDE, 0 }, { 0x23, FEW | 0 }, { 0x23, 1 }, { 0xDE, 1 },   /* depth */
+        { 0x21, FEW | 1 }, { 0xDF, FEW | 0x1AA }, { 0xDF, 0x2AA }, { 0xDF, 0x3AA }, { 0xDF, 0x4AA }, { 0xDF, 0x0AA },
+        { 0xE0, FEW | 0 }, { 0xE0, 0xFFFFFF }, { 0xE1, FEW | 0 }, { 0xE1, FEW | 0xFFFFFF },           /* blending */
+        { 0x24, FEW | 1 }, { 0x24, 0 }, { 0x21, 0 },                                         /* and alpha made 0 */
+    };
+    const int cells = (int)(sizeof change / sizeof change[0]) + 1;
+    const uint32_t base = 0x04140000u;
+    uint32_t vaddr = 0x08060000u;
+    int drawn = 0;
+    StpList l;
+    coherence_reset_targets();
+    ge_set_gpu_hooks(hooks);
+    stp_begin(&l, base, 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0xDC, 1u | (0xFFu << 16)); stp_emit(&l, 0xDD, 1u << 16);   /* ZERO */
+    stp_emit(&l, 0x21, 0); stp_emit(&l, 0xDF, 0x0AA); stp_emit(&l, 0xE0, 0xFFFFFF); stp_emit(&l, 0xE1, 0xFFFFFF);
+    stp_emit(&l, 0x9B, 0); stp_emit(&l, 0xDE, 1); stp_emit(&l, 0xE7, 0);
+    stp_sprite(&l, &vaddr, 0, 0.0f, 0.0f, (float)FB_W, (float)FB_H, 0.0f);   /* no depth test yet: the next draw switches it on */
+    stp_emit(&l, 0x23, 1);
+    stp_emit(&l, 0xD3, 1u | (7u << 8));
+    stp_sprite(&l, &vaddr, 0x5A3C5A96u, 0.0f, 0.0f, (float)FB_W, (float)FB_H, 32768.0f);
+    stp_emit(&l, 0xD3, 0);
+    stp_emit(&l, 0xE8, keep);
+    for (int c = 0; c < cells; c++) {
+        if (c) stp_emit(&l, change[c - 1].cmd, (change[c - 1].value & 0xFFFFFFu) | (change[c - 1].cmd == 0xE8u ? keep : 0u));
+        if (few && c && !(change[c - 1].value & FEW)) continue;
+        drawn++;
+        ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
+        const float x = (float)(PSS_CELL * (c % PSS_ACROSS)), y = (float)(PSS_CELL * (c / PSS_ACROSS));
+        uint32_t n = 0;
+        for (int strip = 0; strip < 4; strip++) {              /* three down, then one across them */
+            const int down = strip < 3;
+            const float x0 = x + 1.0f + (down ? 4.0f * (float)strip : 0.0f), x1 = x0 + (down ? 4.0f : 12.0f);
+            const float y0 = y + (down ? 1.0f : 8.0f), y1 = y + (down ? 15.0f : 13.0f);
+            const float z = down ? 28672.0f + 4096.0f * (float)strip : 34816.0f;
+            const uint32_t rgba = wrap_hash(0x4076u + 8u * (uint32_t)c + (uint32_t)strip);
+            for (int i = 0; i < 6; i++) {
+                const int k = i % 3 + i / 3;                   /* corners 0 1 2, then 1 2 3: the other winding */
+                v[n++] = (ParityGuestVtx){ rgba, k & 1 ? x1 : x0, k & 2 ? y1 : y0, z };
+            }
+        }
+        stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        stp_emit(&l, 0x04, (3u << 16) | n);
+        vaddr += n * (uint32_t)sizeof(ParityGuestVtx);
+    }
+    stp_end(&l);
+    ge_run_list(0x08040000u, 0);
+    GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 512u, .width = 480, .height = FB_H };
+    const int ok = !hooks || gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_OK;
+    for (int row = 0; row < PSS_ROWS; row++)
+        memcpy(out[row], (const uint32_t *)SR_HOST(base) + 512 * row, sizeof out[row]);
+    coherence_reset_targets();
+    ge_set_gpu_hooks(&k_hooks);
+    return ok ? drawn : 0;
+}
+
+/* The first cell of `a` that differs from `b`, or -1. */
+static int pipe_state_differs(uint32_t a[PSS_ROWS][FB_W], uint32_t b[PSS_ROWS][FB_W]) {
+    for (int c = 0; c < PSS_ACROSS * PSS_ROWS / PSS_CELL; c++)
+        for (int row = 0; row < PSS_CELL; row++) {
+            const int y = c / PSS_ACROSS * PSS_CELL + row, x = c % PSS_ACROSS * PSS_CELL;
+            if (memcmp(&a[y][x], &b[y][x], PSS_CELL * sizeof(uint32_t))) return c;
+        }
+    return -1;
+}
+
+/* pipe-shared (#4076): on a device that sets blend, culling and depth while recording, every PSP state
+ * draws with a pipeline gegpu_init made: one for ordinary draws, two for the interlock's. No state has a
+ * pipeline of its own to wait for: not 256 keys of culling, write mask and depth test, not the about 970
+ * draws of every blend state, and not draws that each change one state. The blend states give the same
+ * frames with a pipeline each, and the single changes give ge.c's (pipe_state_scene). A software driver
+ * compiles the shader again for every state it draws, so it gets one or two states of each kind. Failing
+ * before: each state made its own. */
+static int coherence_run_pipe_shared(void) {
+    const char *name = "pipe-shared";
+    Sdl3VkInfo vi;
+    const int up = sdl3vk_get_vk(&vi);
+    if (!s_dyn_state) {
+        const char *env = getenv("SR_GPU_DYNAMIC_STATE");
+        if (!up || vi.dynamic_state) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL the device sets the states, the renderer does not\n",
+                    name);
+            return 0;
+        }
+        printf("gpu coherence selftest: SKIP %s: %s, so every state keeps a pipeline of its own\n", name,
+               env && strcmp(env, "0") == 0 ? "SR_GPU_DYNAMIC_STATE is 0"
+               : env && strcmp(env, "1") == 0 ? "this device cannot set blend, culling and depth while recording"
+                                              : "this driver has it off, --dynamic-state 1 tries it");
+        return 1;
+    }
+    const PipeKey clear = pipe_clear_key(0x701u, 7u, 1);
+    const unsigned long creates0 = s_pcache_creates;
+    const int modes = s_dst_interlock ? (s_depth32 ? 1 : 2) : 0;   /* shader-depth runs need the 16-bit depth */
+    const VkPipeline one = pipe_get(&clear), lock[2] = { modes > 0 ? pipe_get_rmw(&clear, 0) : VK_NULL_HANDLE,
+                                                         modes > 1 ? pipe_get_rmw(&clear, 1) : VK_NULL_HANDLE };
+    unsigned other = 0;
+    for (unsigned i = 0; i < 256u; i++) {
+        PipeKey key;
+        memset(&key, 0, sizeof key);
+        key.cull = (uint8_t)(i & 3u); key.cmask = (uint8_t)((i >> 2) & 15u);
+        key.ztest = key.zwrite = 1u; key.zfunc = (uint8_t)(i >> 6);
+        other += pipe_get(&key) != one;
+        for (int m = 0; m < modes; m++) other += !lock[m] || pipe_get_rmw(&key, m) != lock[m];
+    }
+    VkPhysicalDeviceProperties device = { 0 };
+    if (up) vkGetPhysicalDeviceProperties((VkPhysicalDevice)vi.physical, &device);
+    const int few = device.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU, paths = 1 + (modes > 0);
+    const uint32_t step = few ? 89u : 1u;
+    uint64_t together = 0, apart = 0;
+    int drew = 1, changes = 0;
+    for (int m = 0; m < paths; m++) {   /* ordinary draws, and the interlock's */
+        static uint32_t ref[PSS_ROWS][FB_W], got[PSS_ROWS][FB_W];
+        changes += pipe_state_scene(NULL, m ? 0x010000u : 0u, few, ref) - 1;
+        drew = pipe_state_scene(&k_hooks, m ? 0x010000u : 0u, few, got) && drew;
+        const int c = pipe_state_differs(got, ref);
+        if (c < 0) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL after change %d of the state, %s draws are not ge.c's\n",
+                name, c, m ? "interlock" : "ordinary");
+        return 0;
+    }
+    drew = pcache_scene(8u, step, &together) && drew;
+    const unsigned long shared_made = s_pcache_creates - creates0;
+    s_dyn_state = 0;
+    drew = pcache_scene(8u, step, &apart) && drew;
+    s_dyn_state = 1;
+    const unsigned long apart_made = s_pcache_creates - creates0 - shared_made;
+    if (!one || other || !drew || shared_made || apart_made < 2u || together != apart) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u look-ups of 256 keys got another pipeline than the one "
+                        "made at the start; drew %d; keys and draws made %lu pipelines (want 0), with one per state %lu; "
+                        "frames %016llx against %016llx\n", name, other, drew, shared_made, apart_made,
+                (unsigned long long)together, (unsigned long long)apart);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %d pipeline(s) for 256 keys, %s and %d single changes of state, "
+           "frames as with one per state (%lu)\n",
+           name, 1 + modes, few ? "each blend equation and factor" : "every blend state", changes, apart_made);
+    return 1;
 }
 
 static int coherence_run_pipeline_cache_reject(void) {
@@ -15381,7 +15541,7 @@ static int coherence_run_pipeline_cache_reject(void) {
     /* A good file of this run's own: the driver's data after a small scene. */
     uint64_t hash = 0;
     size_t sz = 0;
-    if (!pcache_scene(1u, &hash) || vkGetPipelineCacheData(s_dev, s_pcache, &sz, NULL) != VK_SUCCESS || sz < 32) {
+    if (!pcache_scene(1u, 1u, &hash) || vkGetPipelineCacheData(s_dev, s_pcache, &sz, NULL) != VK_SUCCESS || sz < 32) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL the driver gave no cache data\n", name);
         return 0;
     }
@@ -17292,8 +17452,8 @@ static int coherence_run_dst_read_pins(void) {
     /* An Ace run on a device with VK_KHR_present_id and VK_KHR_present_wait turns on both, with
      * their features in the chain on either path. An Authentic run never does. */
     const uint32_t base_ext = 1u + (vi.portability_subset ? 1u : 0u) + (vi.denorm_preserve_f32 ? 1u : 0u) +
-                              (vi.present_ids ? 2u : 0u);
-    const int base_chain = vi.present_ids ? 2 : 0;
+                              (vi.present_ids ? 2u : 0u) + (vi.dynamic_state ? 2u : 0u);
+    const int base_chain = (vi.present_ids ? 2 : 0) + (vi.dynamic_state ? 2 : 0);   /* ... and #4076's, on both */
     const int storage = (s_target_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     const int objects = s_rp_rmw != VK_NULL_HANDLE || s_fs_rmw != VK_NULL_HANDLE ||
                         s_playout_rmw != VK_NULL_HANDLE || s_dpool_rmw != VK_NULL_HANDLE ||
@@ -17329,7 +17489,7 @@ static int coherence_run_dst_read_pins(void) {
         printf("gpu coherence selftest: PASS %-22s %s path: %s%s\n", "dst-read-pins",
                s_dst_interlock ? "interlock" : "snapshot",
                s_dst_interlock ? "extension, features chain, STORAGE_BIT and RMW objects present"
-               : vi.present_ids ? "no interlock extension, STORAGE_BIT or RMW object"
+               : base_chain ? "no interlock extension, STORAGE_BIT or RMW object"
                                 : "no interlock extension, features chain, STORAGE_BIT or RMW object",
                vi.present_ids ? "; present_id and present_wait on" : "");
     return ok;
@@ -22598,7 +22758,7 @@ static int prewarm_scene(int blends, uint64_t *hash) {
     tex[GR_T_8888] = 0x08700000u;
     (void)gr_texture(GR_T_8888, (uint8_t *)SR_HOST(0x08700000u));
     *hash = 0;
-    int ok = !blends || pcache_scene(1u, hash);
+    int ok = !blends || pcache_scene(1u, 1u, hash);
     GeState saved = *s_ge;
     for (int i = 0; ok && i < 2; i++) {
         uint32_t px[GR_N];
@@ -22722,7 +22882,8 @@ static int prewarm_ranges_ok(void) {
         { offsetof(PrewarmRec, key.zwrite), 1 },   { offsetof(PrewarmRec, key.zfunc), 7 },
         { offsetof(PrewarmRec, key.cmask), 15 },   { offsetof(PrewarmRec, key.tnl), 1 },
         { offsetof(PrewarmRec, key.azero), 1 },    { offsetof(PrewarmRec, key.zbias), 2 },
-        { offsetof(PrewarmRec, key.nokill), 1 },   { offsetof(PrewarmRec, rmw), 2 },
+        { offsetof(PrewarmRec, key.nokill), 1 },   { offsetof(PrewarmRec, key.dyn), 0 },
+        { offsetof(PrewarmRec, rmw), 0 },          /* dyn 1 and rmw 1 and 2: with a key of their own, below */
     };
     _Static_assert(sizeof k_field / sizeof k_field[0] == sizeof(PrewarmRec), "every byte of a record has its range");
     int ok = prewarm_rec_valid(&zero);
@@ -22736,8 +22897,22 @@ static int prewarm_ranges_ok(void) {
         }
     PrewarmRec r = zero;
     r.key.zbias = 1u; r.key.zwrite = 1u; ok = ok && !prewarm_rec_valid(&r);
-    r = zero; r.rmw = 1u; r.key.blend_on = 1u; ok = ok && !prewarm_rec_valid(&r);
-    r = zero; r.rmw = 1u; r.key.nokill = 1u;   ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.key.cmask = 0; r.rmw = 1u;     ok = ok && prewarm_rec_valid(&r);
+    r.key.blend_on = 1u;                       ok = ok && !prewarm_rec_valid(&r);
+    r.key.blend_on = 0; r.key.nokill = 1u;     ok = ok && !prewarm_rec_valid(&r);
+    r.key.nokill = 0; r.rmw = 3u;              ok = ok && !prewarm_rec_valid(&r);
+    /* A pipeline's key holds nothing that the draw or the command buffer brings (#4076, pipe_shared_key). */
+    for (unsigned i = 0; i < 6u; i++) {
+        const PipeKey full = { 0, 0, 0, 0, 2, 1, 1, 6, 7, 0, 1, 0, 0, 0 };
+        const int was = s_dyn_state, rmw = (int)(i >> 1);
+        s_dyn_state = (int)(i & 1u);
+        const PrewarmRec key = { .key = pipe_shared_key(&full, rmw), .rmw = (uint8_t)rmw };
+        ok = ok && prewarm_rec_valid(&key);
+        r = key; r.key.cull = 1u;  ok = ok && prewarm_rec_valid(&r) == !s_dyn_state;
+        r = key; r.key.zfunc = 3u; ok = ok && prewarm_rec_valid(&r) == (!s_dyn_state && rmw != 2);
+        r = key; r.key.cmask = 3u; ok = ok && prewarm_rec_valid(&r) == (!s_dyn_state && !rmw);
+        s_dyn_state = was;
+    }
     return ok;
 }
 
@@ -32293,6 +32468,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
         if (strcmp(only, "pipeline-create-slow") == 0) return coherence_run_pipeline_create_slow();
         if (strcmp(only, "pipe-index") == 0) return coherence_run_pipe_index();
+        if (strcmp(only, "pipe-shared") == 0) return coherence_run_pipe_shared();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
         return 0;
     }
@@ -32397,6 +32573,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;
     if (!coherence_run_pipe_index()) ok = 0;
+    if (!coherence_run_pipe_shared()) ok = 0;   /* #4076 */
     if (!coherence_run_fallback_reasons()) ok = 0;
     /* Last: its chain-fallback case draws through the software fallback, which hands the
      * current depth surface to ge.c, and the fixtures above start from the depth state the

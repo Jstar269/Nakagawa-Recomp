@@ -305,6 +305,8 @@ typedef struct {
                                               passing, 1 up (GEQUAL), 2 down (LEQUAL); 0 otherwise */
     uint8_t nokill;                        /* 1: the fragment module without a discard (#2578); set as the
                                               batch is recorded (kill_variant_key), never in Batch.key */
+    uint8_t dyn;                           /* 1: a pipeline that leaves its blend, culling and depth state to the
+                                              command buffer (#4076); only in pipe_shared_key's keys */
 } PipeKey;
 
 typedef struct {
@@ -3032,10 +3034,120 @@ static PipeKey kill_variant_key(const PipeKey *key, const PushPC *pc) {
     return k;
 }
 
-/* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
- * constant, no colour attachment, the depth-only pass and the storage-image set 2. 1 tests depth
- * in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's depth test off and gives
- * the shader the depth function and write as specialization constants. This one only calls the
+/* What the interlock's shader takes from the batch's key with the push constants, in the half of cfg.z the depth
+ * range leaves free (psp.frag): the write mask, since its pass has no colour attachment, and for a shader-depth
+ * run the depth function and write, since that run's pipeline tests no depth. */
+static void rmw_pc(PushPC *pc, const PipeKey *k) {
+    uint32_t cmask = k->cmask, zfunc = k->zfunc, zwrite = k->zwrite != 0;
+#if SR_GPU_DSTREAD_MUTANT == 1
+    cmask = 0;
+#elif SR_GPU_DSTREAD_MUTANT == 13
+    zfunc = VK_COMPARE_OP_ALWAYS;
+#elif SR_GPU_DSTREAD_MUTANT == 17
+    zwrite = 1;
+#endif
+    pc->cfg[2] = (int32_t)(((uint32_t)pc->cfg[2] & 0xFFFFu) | cmask << 16 | zfunc << 20 | zwrite << 23);
+}
+
+/* A key's depth and blend state. The pipeline is made with it, or the command buffer gets it
+ * (dyn_state_record): one place, so both ways draw the same. */
+static VkPipelineDepthStencilStateCreateInfo key_depth(const PipeKey *k, int rmw) {
+    VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    ds.depthTestEnable = k->ztest && rmw != 2;
+#if SR_GPU_DSTREAD_MUTANT == 5
+    if (rmw) ds.depthTestEnable = VK_FALSE;
+#endif
+    ds.depthWriteEnable = k->zwrite && rmw != 2;
+    ds.depthCompareOp = (VkCompareOp)k->zfunc;
+    return ds;
+}
+
+static VkPipelineColorBlendAttachmentState key_blend(const PipeKey *k) {
+    VkPipelineColorBlendAttachmentState ba = {0};
+    ba.blendEnable = k->blend_on;
+    ba.srcColorBlendFactor = (VkBlendFactor)k->srcf;
+    ba.dstColorBlendFactor = (VkBlendFactor)k->dstf;
+    ba.colorBlendOp = (VkBlendOp)k->eq;
+    /* PSP: dst alpha = clamp(sa + da); a constant stencil of 0 (stencil_fixed_alpha) stores 0 */
+    ba.srcAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+    ba.dstAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+    ba.alphaBlendOp = VK_BLEND_OP_ADD;
+    ba.colorWriteMask = k->cmask;
+    return ba;
+}
+
+/* ---- blend, culling and depth set while recording (#4076) ----------------------------------------
+ *
+ * A pipeline that no cache holds takes the driver a few hundred milliseconds, and the guest waits for
+ * it at the first draw that needs it. With VK_EXT_extended_dynamic_state and _state3 (sdl3vk.c says when
+ * the device has them on) most of a key is no part of the pipeline: every batch that takes one shader pair
+ * shares one pipeline, gegpu_init makes the ones a game can need before it starts, and dyn_state_record
+ * gives each batch its state. What stays in the key: the shader modules (tnl, nokill) and whether depth is
+ * biased. SR_GPU_DYNAMIC_STATE=0 keeps a pipeline per state. */
+static int s_dyn_state = 0;
+static PFN_vkCmdSetCullModeEXT s_set_cull;
+static PFN_vkCmdSetDepthTestEnableEXT s_set_ztest;
+static PFN_vkCmdSetDepthWriteEnableEXT s_set_zwrite;
+static PFN_vkCmdSetDepthCompareOpEXT s_set_zfunc;
+static PFN_vkCmdSetColorBlendEnableEXT s_set_blend_on;
+static PFN_vkCmdSetColorBlendEquationEXT s_set_blend;
+static PFN_vkCmdSetColorWriteMaskEXT s_set_cmask;
+
+static void dyn_state_init(int device_has) {
+    s_set_cull     = (PFN_vkCmdSetCullModeEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetCullModeEXT");
+    s_set_ztest    = (PFN_vkCmdSetDepthTestEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthTestEnableEXT");
+    s_set_zwrite   = (PFN_vkCmdSetDepthWriteEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthWriteEnableEXT");
+    s_set_zfunc    = (PFN_vkCmdSetDepthCompareOpEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthCompareOpEXT");
+    s_set_blend_on = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorBlendEnableEXT");
+    s_set_blend    = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorBlendEquationEXT");
+    s_set_cmask    = (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorWriteMaskEXT");
+    s_dyn_state = device_has && s_set_cull && s_set_ztest && s_set_zwrite && s_set_zfunc && s_set_blend_on &&
+                  s_set_blend && s_set_cmask;
+    fprintf(stderr, "gegpu: pipelines: %s\n", s_dyn_state ? "one per shader (blend, culling and depth are set while "
+                    "recording)" : "one per PSP state");
+}
+
+/* The key of the pipeline that draws `k`. `rmw` is pipe_make's. What rmw_pc hands over is in none of them. */
+static PipeKey pipe_shared_key(const PipeKey *k, int rmw) {
+    if (s_dyn_state) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = k->nokill, .dyn = 1 };
+    PipeKey d = *k;
+    if (rmw) d.cmask = 0;
+    if (rmw == 2) d.ztest = d.zwrite = d.zfunc = 0;
+    return d;
+}
+
+/* What the command buffer holds of it. A new render pass starts unknown, as BatchCommandState does. */
+typedef struct { PipeKey key; int known; } DynState;
+
+/* Sets what batch state `k` needs and `s` doesn't hold yet, after the pipeline is bound. The passes never mix the
+ * three kinds of `rmw`, so no bind takes a value back that was set here. */
+static void dyn_state_record(VkCommandBuffer cmd, DynState *s, const PipeKey *k, int rmw) {
+    const PipeKey *o = &s->key;
+    const int all = !s->known;
+    if (all || o->cull != k->cull) s_set_cull(cmd, k->cull);
+    if (rmw != 2) {
+        const VkPipelineDepthStencilStateCreateInfo ds = key_depth(k, rmw);
+        if (all || o->ztest != k->ztest) s_set_ztest(cmd, ds.depthTestEnable);
+        if (all || o->zwrite != k->zwrite) s_set_zwrite(cmd, ds.depthWriteEnable);
+        if (all || o->zfunc != k->zfunc) s_set_zfunc(cmd, ds.depthCompareOp);
+    }
+    if (!rmw) {
+        const VkPipelineColorBlendAttachmentState ba = key_blend(k);
+        if (all || o->blend_on != k->blend_on) s_set_blend_on(cmd, 0, 1, &ba.blendEnable);
+        if (all || o->srcf != k->srcf || o->dstf != k->dstf || o->eq != k->eq || o->azero != k->azero) {
+            const VkColorBlendEquationEXT eq = { ba.srcColorBlendFactor, ba.dstColorBlendFactor, ba.colorBlendOp,
+                                                 ba.srcAlphaBlendFactor, ba.dstAlphaBlendFactor, ba.alphaBlendOp };
+            s_set_blend(cmd, 0, 1, &eq);
+        }
+        if (all || o->cmask != k->cmask) s_set_cmask(cmd, 0, 1, &ba.colorWriteMask);
+    }
+    s->key = *k;
+    s->known = 1;
+}
+
+/* `rmw`: the RMW variant (#2109): psp_frag_rmw, no colour attachment, the depth-only pass and the
+ * storage-image set 2. 1 tests depth in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's
+ * depth test off and has the shader test it (k_ztest, its specialization constant). This one only calls the
  * driver: it reads objects gegpu_init made and writes no renderer state, so the start-up check may use
  * it beside the renderer's caches and counters. */
 static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPipeline *out) {
@@ -3045,25 +3157,9 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : k->nokill ? s_fs_nokill : s_fs; st[1].pName = "main";
-    /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite */
-    typedef struct { int32_t cmask, zfunc; VkBool32 zwrite; } RmwConsts;
-    RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE };
-#if SR_GPU_DSTREAD_MUTANT == 1
-    rmw_consts.cmask = 0;
-#endif
-    if (rmw == 2) {
-        rmw_consts.zfunc = (int32_t)k->zfunc;
-#if SR_GPU_DSTREAD_MUTANT == 13
-        rmw_consts.zfunc = VK_COMPARE_OP_ALWAYS;
-#endif
-        rmw_consts.zwrite = k->zwrite || SR_GPU_DSTREAD_MUTANT == 17 ? VK_TRUE : VK_FALSE;
-    }
-    const VkSpecializationMapEntry rmw_entries[3] = {
-        { 0, (uint32_t)offsetof(RmwConsts, cmask), sizeof(int32_t) },
-        { 1, (uint32_t)offsetof(RmwConsts, zfunc), sizeof(int32_t) },
-        { 2, (uint32_t)offsetof(RmwConsts, zwrite), sizeof(VkBool32) },
-    };
-    VkSpecializationInfo rmw_spec = { 3, rmw_entries, sizeof(rmw_consts), &rmw_consts };
+    const VkBool32 rmw_ztest = rmw == 2;                 /* psp.frag constant_id 0 k_ztest */
+    const VkSpecializationMapEntry rmw_entry = { 0, 0, sizeof rmw_ztest };
+    const VkSpecializationInfo rmw_spec = { 1, &rmw_entry, sizeof rmw_ztest, &rmw_ztest };
     if (rmw) st[1].pSpecializationInfo = &rmw_spec;
 
     VkVertexInputBindingDescription bind[3];
@@ -3115,31 +3211,26 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
-    ds.depthTestEnable = k->ztest && rmw != 2;
-#if SR_GPU_DSTREAD_MUTANT == 5
-    if (rmw) ds.depthTestEnable = VK_FALSE;
-#endif
-    ds.depthWriteEnable = k->zwrite && rmw != 2;
-    ds.depthCompareOp = (VkCompareOp)k->zfunc;
-
-    VkPipelineColorBlendAttachmentState ba = {0};
-    ba.blendEnable = k->blend_on;
-    ba.srcColorBlendFactor = (VkBlendFactor)k->srcf;
-    ba.dstColorBlendFactor = (VkBlendFactor)k->dstf;
-    ba.colorBlendOp = (VkBlendOp)k->eq;
-    /* PSP: dst alpha = clamp(sa + da); a constant stencil of 0 (stencil_fixed_alpha) stores 0 */
-    ba.srcAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
-    ba.dstAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
-    ba.alphaBlendOp = VK_BLEND_OP_ADD;
-    ba.colorWriteMask = k->cmask;
+    const VkPipelineDepthStencilStateCreateInfo ds = key_depth(k, rmw);
+    const VkPipelineColorBlendAttachmentState ba = key_blend(k);
     VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
     cb.attachmentCount = rmw ? 0u : 1u; cb.pAttachments = rmw ? NULL : &ba;
 
-    VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                             VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS };
+    VkDynamicState dyn[11] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
     VkPipelineDynamicStateCreateInfo dn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    dn.dynamicStateCount = k->zbias ? 4 : 3; dn.pDynamicStates = dyn;
+    dn.dynamicStateCount = 3; dn.pDynamicStates = dyn;
+    if (k->zbias) dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+    if (k->dyn) dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_CULL_MODE_EXT;   /* what dyn_state_record sets */
+    if (k->dyn && rmw != 2) {
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+    }
+    if (k->dyn && !rmw) {
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+    }
 
     VkGraphicsPipelineCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     pci.stageCount = 2; pci.pStages = st;
@@ -3268,7 +3359,7 @@ enum { PREWARM_QUEUED, PREWARM_MAKING, PREWARM_DONE, PREWARM_FAILED, PREWARM_TAK
 /* One record of the list. `rmw` is pipe_make's: 0 the ordinary pipeline, 1 and 2 the interlock's. */
 typedef struct { PipeKey key; uint8_t rmw; } PrewarmRec;
 _Static_assert(sizeof(PrewarmRec) == sizeof(PipeKey) + 1u, "a record has no padding: it is written as bytes");
-_Static_assert(sizeof(PipeKey) == 13u, "a new PipeKey field needs its range in prewarm_rec_valid");
+_Static_assert(sizeof(PipeKey) == 14u, "a new PipeKey field needs its range in prewarm_rec_valid");
 typedef struct { PrewarmRec rec; atomic_int state; VkPipeline pipe; } PrewarmJob;
 static int s_prewarm = 0;                      /* on: the list is written at shutdown */
 static PrewarmJob *s_prewarm_jobs = NULL;      /* the loaded list, in its order */
@@ -3290,12 +3381,16 @@ static int prewarm_rec_valid(const PrewarmRec *r) {
     if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u) return 0;
     if (k->srcf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || k->dstf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return 0;
     if (k->eq > VK_BLEND_OP_MAX || k->zfunc > VK_COMPARE_OP_ALWAYS || k->cull > VK_CULL_MODE_FRONT_AND_BACK) return 0;
-    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u) return 0;
+    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u || k->dyn > 1u) return 0;
+    if (k->dyn && (k->blend_on || k->srcf || k->dstf || k->eq || k->cull || k->ztest || k->zwrite || k->zfunc ||
+                   k->cmask || k->azero || k->zbias > 1u)) return 0;                                /* pipe_shared_key */
+    if (r->rmw && (k->cmask || (r->rmw == 2u && (k->ztest || k->zwrite || k->zfunc)))) return 0;    /* the same */
     return !r->rmw || (!k->blend_on && !k->nokill);     /* rmw_refuses, kill_variant_key */
 }
 
 /* Can this run draw with the pipeline? What pipe_make would need is there, and a draw may ask for it. */
 static int prewarm_rec_useful(const PrewarmRec *r) {
+    if (r->key.dyn != s_dyn_state) return 0;
     if (r->rmw && (!s_dst_interlock || (r->rmw == 2 && s_depth32))) return 0;
     if (r->key.tnl && !s_vs_tnl) return 0;
     if (r->key.nokill && !s_kill_variants) return 0;
@@ -3493,6 +3588,8 @@ static VkPipeline pipe_get(const PipeKey *k) {
         minmax_key.srcf = minmax_key.dstf = VK_BLEND_FACTOR_ONE;
         k = &minmax_key;
     }
+    const PipeKey shared = pipe_shared_key(k, 0);
+    k = &shared;
     const int hit = pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, k);
     if (hit >= 0) {
         if (s_cpu_profile) {
@@ -3529,6 +3626,8 @@ static VkPipeline pipe_get(const PipeKey *k) {
  * the shader tests and writes depth, record_rmw_range). */
 static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
     const int m = zshader ? 1 : 0;
+    const PipeKey shared = pipe_shared_key(k, 1 + m);
+    k = &shared;
     const int hit = pipe_index_find(&s_rmw_pipe_idx[m], s_rmw_pipes[m], s_rmw_pipe_n[m], k);
     if (hit >= 0) return s_rmw_pipes[m][hit].pipe;
     if (s_rmw_pipe_n[m] == s_rmw_pipe_cap[m]) {
@@ -4396,6 +4495,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     /* Dynamic state and set 0 belong to this command buffer and this compatible layout. A fresh
      * render pass starts unknown; no remembered values cross a pass or command-buffer begin. */
     BatchCommandState batch_state = {0};
+    DynState dyn_state = {0};
     for (uint32_t i = b0; i < b1; i++) {
         const Batch *b = &r->arr[i];
         const PipeKey pkey = rmw ? b->key : kill_variant_key(&b->key, &b->pc);
@@ -4420,6 +4520,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         } else if (s_cpu_profile) {
             s_cpu_profile_stats.pipeline_bind_redundant++;
         }
+        if (s_dyn_state) dyn_state_record(s_cmd, &dyn_state, &b->key, rmw ? 1 + (r->zshader != 0) : 0);
         if (lean != (int)b->key.zbias) depth_lean(lean = (int)b->key.zbias, scale, (float)cw, (float)ch);
         VkRect2D sc = { { b->sx * scale, b->sy * scale },
                         { (uint32_t)(b->sw * scale), (uint32_t)(b->sh * scale) } };
@@ -4443,8 +4544,10 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         }
         PushPC tpc;
         if (twin) twin_pc(b, &tpc);
+        else if (rmw) tpc = b->pc;
+        if (rmw) rmw_pc(&tpc, &b->key);
         vkCmdPushConstants(s_cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(b->pc),
-                           twin ? &tpc : &b->pc);
+                           twin || rmw ? &tpc : &b->pc);
         uint64_t bind_started = cpu_profile_now();
         if (emit.descriptor) {
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dset, 0, NULL);
@@ -15556,10 +15659,16 @@ typedef struct {
     VkCommandBuffer cmd; VkFence fence;
 } StartObjs;
 
+/* The interlock's pipeline draws the cell that reads the destination (pipe_make's `rmw`). */
+static int start_rmw(int cell) { return cell == START_STENCIL && s_dst_interlock; }
+
 static void start_draw(const StartObjs *o, int cell, VkPipelineLayout layout) {
     PipeKey k; PushPC pc;
     start_state(cell, &k, &pc);
     vkCmdBindPipeline(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, o->pipe[cell]);
+    DynState unknown = {0};
+    if (s_dyn_state) dyn_state_record(o->cmd, &unknown, &k, start_rmw(cell));
+    if (start_rmw(cell)) rmw_pc(&pc, &k);
     vkCmdPushConstants(o->cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     vkCmdDraw(o->cmd, 6, 1, (uint32_t)cell * 6u, 0);
 }
@@ -15622,13 +15731,14 @@ static int start_render(StartObjs *o) {
     for (int cell = 0; cell < START_CELLS; cell++) {
         PipeKey k; PushPC pc;
         start_state(cell, &k, &pc);
+        k = pipe_shared_key(&k, start_rmw(cell));
         for (int c = 0; c < cell && !o->pipe[cell]; c++) {   /* cells of one key share a pipeline */
             PipeKey kc;
             start_state(c, &kc, &pc);
-            if (!memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
+            kc = pipe_shared_key(&kc, start_rmw(c));
+            if (start_rmw(c) == start_rmw(cell) && !memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
         }
-        if (!o->pipe[cell])
-            VKC(pipe_make(&k, cell == START_STENCIL && s_dst_interlock, VK_NULL_HANDLE, &o->pipe[cell]));
+        if (!o->pipe[cell]) VKC(pipe_make(&k, start_rmw(cell), VK_NULL_HANDLE, &o->pipe[cell]));
         static const uint8_t corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
         for (int i = 0; i < 6; i++) {
             const float u = (float)(corner[i][0] * START_W), w = (float)(corner[i][1] * START_H);
@@ -16240,6 +16350,7 @@ static int gegpu_init_parts(void) {
     smc.codeSize = sizeof(k_frag_spv); smc.pCode = k_frag_spv;
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
     kill_variants_init();
+    dyn_state_init(vi.dynamic_state);
     if (s_dst_interlock) {
         smc.codeSize = sizeof(k_frag_rmw_spv); smc.pCode = k_frag_rmw_spv;
         VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_rmw));
@@ -16363,6 +16474,10 @@ static int gegpu_init_parts(void) {
     clear_key.nokill = (uint8_t)s_kill_variants;   /* a clear sprite passes no test (kill_variant_key) */
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
+    /* Where that one serves every ordinary draw, the interlock's two are the only others a game can ask for (#4076). */
+    for (int zshader = 0; s_dyn_state && s_dst_interlock && zshader < (s_depth32 ? 1 : 2); zshader++)
+        if (!pipe_get_rmw(&clear_key, zshader))
+            fprintf(stderr, "gegpu: interlock pipeline warmup failed; first use will retry\n");
     s_readback_commit_failures = 0;
     /* Registered only now, after the last step that can fail: a failed init registers nothing
      * (ge_gpu.h), so the Ace report never confirms a part the software rasterizer stood in for. */
