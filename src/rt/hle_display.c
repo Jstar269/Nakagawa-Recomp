@@ -1415,6 +1415,11 @@ uint32_t sr_get_ge_status(void) {
     uint32_t vblank   = sched_display_is_vblank() ? 0x20u : 0x0u;
     return 0x18u | vblank;
 }
+static uint32_t h_DisplayIsVsync(CpuState *s) {
+    (void)s;
+    return sched_display_is_vsync();
+}
+
 static uint32_t h_DisplayIsVblank(CpuState *s) {
     (void)s;
     return (sr_get_ge_status() & 0x20) ? 1 : 0;
@@ -1445,7 +1450,11 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 /* Direct save states (state_direct.h). The watchdog's place is held too, so a restored run reports
  * a stretch without a new frame where the saved one would. The picture probe, the captures and
  * the shown-scanout baseline are the host's. */
+static uint32_t s_hcount_offset, s_resume_mode;
+
 void hle_display_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_hcount_offset);
+    SR_STATE_FIELD(io, s_resume_mode);
     SR_STATE_FIELD(io, s_display_active);
     SR_STATE_FIELD(io, s_display_latched);
     SR_STATE_FIELD(io, s_display_latched_pending);
@@ -1712,9 +1721,52 @@ static uint32_t h_DisplayGetCurrentHcount(CpuState *s) {
     (void)s;
     return sched_display_current_hcount();
 }
+/* pspautotests display/hcount. Only the accumulated count moves. */
 static uint32_t h_DisplayGetAccumulatedHcount(CpuState *s) {
     (void)s;
-    return sched_display_accumulated_hcount();
+    return (sched_display_accumulated_hcount() + s_hcount_offset) & 0x7fffffffu;
+}
+static uint32_t h_DisplayAdjustAccumulatedHcount(CpuState *s) {
+    if (A0 > 0x7fffffffu) return 0x800001feu;
+    s_hcount_offset = A0 - sched_display_accumulated_hcount();
+    return 0;
+}
+
+/* display/pointers records both outputs and the error, but not the brightness.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, brightnessLevel and sceDisplayGetBrightness. */
+static uint32_t h_DisplayGetBrightness(CpuState *s) {
+    static int noted;
+    if ((A0 | A1) & 0x80000000u) return 0x80000023u;
+    if (!A0 || !A1 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceDisplayGetBrightness", "cannot write both values");
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplayGetBrightness uses level 84\n");
+    }
+    MEM_W32(A0, 84);
+    MEM_W32(A1, 0);
+    return 0;
+}
+
+/* pspautotests display/pointers records the initial mode and kernel address error.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, sceDisplaySetResumeMode and sceDisplayGetResumeMode. */
+static uint32_t h_DisplaySetResumeMode(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplaySetResumeMode stores the mode for sceDisplayGetResumeMode\n");
+    }
+    s_resume_mode = A0;
+    return 0;
+}
+static uint32_t h_DisplayGetResumeMode(CpuState *s) {
+    if (A0 & 0x80000000u) return 0x80000023u;
+    if (!A0 || !sr_guest_span_writable(A0, 4u))
+        return hle_unmodelled_stop("sceDisplayGetResumeMode", "cannot write the mode");
+    MEM_W32(A0, s_resume_mode);
+    return 0;
 }
 
 /* sceDisplaySetMode(mode, width, height). PSPAutotests tests/display/setmode.expected (recorded on a
@@ -1813,6 +1865,11 @@ void hle_register_display_handlers(void) {
     sr_hle_register(0x0e20f177, "sceDisplaySetMode", h_DisplaySetMode);
     sr_hle_register(0x9c6eaad7, "sceDisplayGetVcount", h_DisplayGetVcount);
     sr_hle_register(0x773dd3a3, "sceDisplayGetCurrentHcount", h_DisplayGetCurrentHcount);
+    sr_hle_register(0xa83ef139u, "sceDisplayAdjustAccumulatedHcount", h_DisplayAdjustAccumulatedHcount);
+    sr_hle_register(0x21038913u, "sceDisplayIsVsync", h_DisplayIsVsync);
+    sr_hle_register(0x31c4baa8u, "sceDisplayGetBrightness", h_DisplayGetBrightness);
+    sr_hle_register(0xbf79f646u, "sceDisplayGetResumeMode", h_DisplayGetResumeMode);
+    sr_hle_register(0xa544c486u, "sceDisplaySetResumeMode", h_DisplaySetResumeMode);
     sr_hle_register(0x210eab3a, "sceDisplayGetAccumulatedHcount", h_DisplayGetAccumulatedHcount);
     sr_hle_register(0x4d4e10ec, "sceDisplayIsVblank", h_DisplayIsVblank);
     sr_hle_register(0xb4f378fa, "sceDisplayIsForeground", h_DisplayIsForeground);

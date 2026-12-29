@@ -1993,7 +1993,8 @@ static uint32_t h_ExitGame(CpuState *s) {
      * `void sceKernelExitGame(void)`; PPSSPP registers NID 0x05572a5f with the
      * empty argument signature, and PSPAutotests tests/modules/loadexec-imports.S
      * imports it as an export distinct from sceKernelExitGameWithStatus
-     * 0x2ac9954b, which is the one that does take a status). $a0 therefore holds
+     * 0x2ac9954b, which takes no status either, whatever its name says: uOFW
+     * include/loadexec_user.h). $a0 therefore holds
      * whatever the caller last left in it and must never become the host process
      * result -- a caller with a stale register would otherwise pick the runtime
      * exit status. Guest termination is unconditionally a successful host exit. */
@@ -2195,6 +2196,19 @@ static uint32_t h_GetModuleIdList(CpuState *s) {
  * ELF has a SceModuleInfo (tools/codegen.py main_module_record). NULL when it has none, and
  * again after LoadExec replaces the program. */
 const SrMainModuleRecord *s_main_module_record;
+
+/* pspautotests modules/selfunload. Check both addresses before looking up the owner. */
+static uint32_t h_GetModuleGPByAddress(CpuState *s) {
+    if (!A1 || ((A0 | A1) & 0x80000000u) || !sr_guest_span_writable(A1, 4u))
+        return MODULE_MGR_ILLEGAL_ADDR;
+    const uint32_t uid = module_uid_at(A0);
+    if (!uid) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
+    const LoadedModule *mod = find_loaded_module(uid);
+    if (!mod && (uid != s_main_module_uid || !s_main_module_record))
+        return hle_unmodelled_stop("sceKernelGetModuleGPByAddress", "the module has no GP record");
+    MEM_W32(A1, mod ? mod->gp : s_main_module_record->gp_value);
+    return 0;
+}
 
 #define SCE_MODULE_PRIVILEGE_LEVELS        0x1e00u   /* MS|USB_WLAN|APP|VSH|KERNEL */
 
@@ -2827,6 +2841,22 @@ static int module_is_main_program(const LoadedModule *mod) {
     return !mod || (s_loadexec_program_path[0] && strcmp(mod->path, s_loadexec_program_path) == 0);
 }
 
+/* pspautotests modules/selfunload. The four-argument form ends the caller with 0. */
+static uint32_t h_StopUnloadSelfModule(CpuState *s) {
+    if (sched_is_intr_context()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    if ((A1 && !module_user_buffer(A1, A0)) ||
+        (A2 && ((A2 & 0x80000000u) || !sr_guest_span_writable(A2, 4u))))
+        return MODULE_MGR_ILLEGAL_ADDR;
+    ModuleEntryThread thread = MODULE_STOP_THREAD_DEFAULT;
+    uint32_t error = read_module_sm_option(A3, &thread, &k_module_stop_entry);
+    if (error) return error;
+    LoadedModule *mod = module_for_guest_pc(s);
+    if (!sched_current_uid() || module_is_main_program(mod) || !mod->start_entry_ran ||
+        mod->state != MODULE_STATE_STARTED || !mod->module_stop)
+        return hle_unmodelled_stop("sceKernelStopUnloadSelfModule", "no running module with a stop entry");
+    return self_stop_unload(s, mod, 0, A0, A1, A2, thread);
+}
+
 /* sceKernelStopUnloadSelfModuleWithStatus(status, arglen, argp, int *stop_status, option).
  *
  * From a module that a call loaded and that is running, it is self_stop_unload() above, after the
@@ -3451,6 +3481,7 @@ static const char *hle_fd_guest_path(uint32_t fd) {
 
 void hle_register_exit_game_handler(void) {
     sr_hle_register(0x05572a5f, "sceKernelExitGame", h_ExitGame);
+    sr_hle_register(0x2ac9954bu, "sceKernelExitGameWithStatus", h_ExitGame);
 }
 
 int sr_hle_loadexec_take(SrLoadExecRequest *out) {
@@ -3477,10 +3508,12 @@ void hle_register_module_lifecycle_handlers(void) {
     sr_hle_register(0x50f0c1ec, "sceKernelStartModule", h_StartModule);
     sr_hle_register(0xf0a26395, "sceKernelGetModuleId", h_GetModuleId);
     sr_hle_register(0x644395e2, "sceKernelGetModuleIdList", h_GetModuleIdList);
+    sr_hle_register(0xd2fbc957u, "sceKernelGetModuleGPByAddress", h_GetModuleGPByAddress);
     sr_hle_register(0xd8b73127, "sceKernelGetModuleIdByAddress", h_GetModuleIdByAddress);
     sr_hle_register(0x748cbed9, "sceKernelQueryModuleInfo", h_QueryModuleInfo);
     sr_hle_register(0xd1ff982a, "sceKernelStopModule", h_StopModule_Trace);
     sr_hle_register(0x2e0911aa, "sceKernelUnloadModule", h_UnloadModule_Trace);
+    sr_hle_register(0xcc1d3699u, "sceKernelStopUnloadSelfModule", h_StopUnloadSelfModule);
     sr_hle_register(0x8f2df740, "sceKernelStopUnloadSelfModuleWithStatus", h_StopUnloadSelfModuleWithStatus);
     sr_hle_register(0xd675ebb8, "sceKernelSelfStopUnloadModule", h_SelfStopUnloadModule);
 }

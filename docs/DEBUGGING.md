@@ -3313,6 +3313,36 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   The page reuses populated rows during a pause. Over a running game it reads them again
   on each update. See [CPU time per redraw](NATIVE_UI_REGRESSION_MATRIX.md#developer-pages).
 
+## Game imports without handlers
+
+A game that calls a system function we don't have stops with its name, or with its number if no name is known.
+This command lists every call that PPSSPP has and we don't, with its number and source file (#5680):
+
+```bash
+python tools/hle_manifest.py --ppsspp-gaps /path/to/ppsspp
+```
+
+- Compare numbers. Two tables can use one name for different calls.
+- The command leaves out PPSSPP's empty handlers, and a call that stops here by name counts as present. Look in
+  the [coverage table](HLE_COVERAGE.md) and the PSPSDK headers too: `sceRtcParseRFC3339` was missing from both lists.
+- About a third of the list belongs to the kernel, to drivers, to the system menu or to custom firmware. Games don't
+  import those. For the rest, a name alone doesn't show that a game needs the call.
+- Check first which module owns the function. If the game ships the library, its own code runs
+  ([LLE first](../AGENTS.md#6-correctness-and-evidence)).
+
+What a game may still miss, and why:
+
+| Group | What it needs |
+| --- | --- |
+| Thread events, redirected standard output, remote control callbacks, power requests | An event or a device state that the runtime doesn't have |
+| When the clock was last set or reset | A history. A made-up date would mislead the game |
+| Deleting registry entries | Rules for writes to the PSP's settings |
+| Microphone, camera, GPS, infrared and other USB devices | A device. A call must not claim that one is running |
+| Screenshot and sign-in windows | A window of our own. Only the size checks of `utility/dialog/sizes.expected` answer |
+| A list's saved registers (`sceGeGetStack`) | The PSP's full register frame |
+| Protected content and console values | A value that only the user's own console has |
+| Network services | A supported service and the user's opt-in (#4323) |
+
 ## Quick recipes
 
 - **Find an HLE handler.** `git grep -n "sr_hle_register(0x<nid>" src/rt/` names the handler for a NID

@@ -572,6 +572,12 @@ static uint32_t user_partition_ceiling(void) {
  * [0x082f0000, SR_NESTED_FRAME_END). A partition based below them (an image linked at a
  * low address) ends there, so no allocation is ever placed over a runtime stack. */
 #define USER_PARTITION_RUNTIME_STACKS_BASE 0x082f0000u   /* sched.c SR_VBLANK_STACK_BASE */
+/* uOFW src/kd/sysmem/partition.c, sceKernelTotalMemSize: all of partition 2. */
+uint32_t user_partition_size(void) {
+    user_partition_init();
+    uint32_t ceiling = user_partition_ceiling();
+    return ceiling > USER_PARTITION_BASE ? ceiling - USER_PARTITION_BASE : 0;
+}
 static uint32_t partition_high_floor_above(uint32_t addr);
 uint32_t user_partition_top(void) {
     uint32_t ceiling = user_partition_ceiling();
@@ -4987,8 +4993,6 @@ static void hle_register_unregistered_import_batch(void) {
     hle_register_unregistered_import_display();
     hle_register_unregistered_import_utility();
     hle_register_unregistered_import_network_1();
-    /* sceRtcGetAccumulativeTime (0x011f03c1) is not declared in the PSPSDK RTC header, so its contract
-     * is not established here and it is refused under its name rather than guessed. */
     hle_register_unregistered_import_rtc();
     hle_register_unregistered_import_network_2();
 }

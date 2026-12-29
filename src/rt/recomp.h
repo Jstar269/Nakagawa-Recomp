@@ -2815,6 +2815,7 @@ extern uint32_t g_ge_stall_addr;
  * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
+uint32_t ge_signal_stack_depth(void);
 extern uint32_t g_ge_signal_handler;
 typedef struct {
     uint32_t pending;   /* PAUSE or SYNC word waiting for FINISH */
@@ -3781,6 +3782,7 @@ void     sched_vtime_refresh(void);
 uint32_t sched_display_current_hcount(void);
 uint32_t sched_display_accumulated_hcount(void);
 int      sched_display_is_vblank(void);
+int      sched_display_is_vsync(void);
 /* Advance guest-visible VCOUNT by the number of elapsed display periods the
  * scheduler source just latched.  This is display-period accounting, deliberately
  * separate from deliver_vblank()/sr_vblank_tick(), which runs once per serviced
@@ -3821,7 +3823,8 @@ uint32_t sched_terminate_thread(uint32_t uid);      /* sceKernelTerminateThread 
 uint32_t sched_suspend_thread(uint32_t uid);        /* sceKernelSuspendThread */
 uint32_t sched_resume_thread(uint32_t uid);         /* sceKernelResumeThread */
 uint32_t sched_rotate_thread_ready_queue(int priority); /* sceKernelRotateThreadReadyQueue; 0 = caller's priority */
-uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
+uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]);
+uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
 uint32_t sched_alarm_cancel(uint32_t uid);          /* sceKernelCancelAlarm; 0 or UNKNOWN_ALMID */
 uint32_t sched_delete_thread(uint32_t uid);          /* sceKernelDeleteThread object removal */
 int      sched_thread_cancel_wakeup(uint32_t uid);  /* sceKernelCancelWakeupThread; uid 0=current */

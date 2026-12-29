@@ -3301,6 +3301,12 @@ static void rt_self_run(uint32_t entry, uint32_t nid, uint32_t status, uint32_t 
     s_rt_self.args[1] = 4u;
     s_rt_self.args[2] = RT_ARG_ADDR;
     s_rt_self.args[3] = status_ptr;
+    if (nid == 0xcc1d3699u) {
+        s_rt_self.args[0] = 4;
+        s_rt_self.args[1] = RT_ARG_ADDR;
+        s_rt_self.args[2] = status_ptr;
+        s_rt_self.args[3] = 0;
+    }
     s_rt_self.result = 0xFFFFFFFFu;
     s_rt_self.returned = 0;
     memset(&cpu, 0, sizeof(cpu));
@@ -3389,6 +3395,9 @@ static void rt_self_unload_main(CpuState *main_cpu) {
         {SELF_STOP, 0x1234u, 1u, 0x777u, 0x80020136u, 0xFFFFFFFFu, 0, "SelfStopUnloadModule, stop 1"},
         {SELF_STOP, 0x1234u, 2u, 0x777u, 0x80020138u, 0xFFFFFFFFu, 0, "SelfStopUnloadModule, stop 2"},
         {SELF_STOP, 0xFFFFFFFFu, 0u, 0x800200d2u, 0u, 0xFFFFFFFFu, 1, "SelfStopUnloadModule, status -1"},
+        /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, modules/selfunload. */
+        {0xcc1d3699u, 0, 0, 0, 0, 0, 1, "StopUnloadSelfModule, stop 0"},
+        {0xcc1d3699u, 0, 2, 0x777, 0x80020138u, 2, 0, "StopUnloadSelfModule, stop 2"},
         {SELF_STATUS, 0x1234u, 0u, 0x1234u, 0u, 0u, 1, "StopUnloadSelfModuleWithStatus, stop 0"},
         {SELF_STATUS, 0x1234u, 2u, 0x777u, 0x80020138u, 2u, 0, "StopUnloadSelfModuleWithStatus, stop 2"},
         /* PSP-HLE-MODULE-CALLS-002 me-self-stop-refused. */
@@ -3447,6 +3456,9 @@ static void rt_self_unload_main(CpuState *main_cpu) {
     expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid,
            "self unload: the module starts for the main program's cases");
     unsigned stops = s_rt_stop_calls;
+    rt_self_run(s_rt_alpha_base + RT_QUERY, 0xcc1d3699u, 0, 0x88000000u);
+    expect(s_rt_self.returned && s_rt_self.result == 0x800200d3u && s_rt_main_wait == 0x777u &&
+               s_rt_stop_calls == stops && s_rt_self.uid_seen == uid, "StopUnloadSelfModule checks status first");
     rt_self_run(s_rt_alpha_base + RT_QUERY, SELF_STATUS, 0x1234u, 0x88000000u);
     expect(s_rt_self.returned && s_rt_self.result == 0x800200d3u && s_rt_main_wait == 0x777u &&
                s_rt_stop_calls == stops && s_rt_self.uid_seen == uid,
@@ -10298,6 +10310,23 @@ static void test_fd_namespace(void) {
     expect(sr_hle_test_fd_kind(fd) == FD_KIND_FILE,
            "ordinary allocation records file identity independently of fd number");
 
+    /* hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceIo.cpp, sceIoGetFdList,
+     * sceIoGetDevType and sceIoCancel. These are reference values, not PSP measurements. */
+    const uint32_t list = payload_addr, total = list + 32;
+    MEM_W32(list + 8, 99);
+    expect(fd_progress_call(0x5c2be2ccu, list, 2, total) == 2 && MEM_R32(total) == 4 &&
+           MEM_R32(list) == 0 && MEM_R32(list + 4) == 1 && MEM_R32(list + 8) == 99,
+           "short list counts all four descriptors but writes two");
+    expect(fd_progress_call(0x5c2be2ccu, list, 4, total) == 4 && MEM_R32(list + 12) == fd,
+           "the fourth slot is the open file");
+    MEM_W32(list, 99);
+    (void)fd_progress_call(0x5c2be2ccu, list, 4, 0xffffffffu);
+    expect(MEM_R32(list) == 99, "a bad count pointer prevents the list write");
+    expect(fd_progress_call(0x08bd7374u, 1, 0, 0) == 0x10 && fd_progress_call(0x08bd7374u, fd, 0, 0) == 0x10 &&
+           fd_progress_call(0x08bd7374u, -1, 0, 0) == 0x80020323u, "file device types and bad descriptor");
+    expect(fd_progress_call(0xe8bc6571u, fd, 0, 0) == 0x80020325u &&
+           fd_progress_call(0xe8bc6571u, -1, 0, 0) == 0x80020323u, "unsupported cancel leaves the file open");
+
     fd_guest_copy(payload_addr, payload, sizeof(payload) - 1u);
     fd_set_write(&cpu, fd, payload_addr, (uint32_t)(sizeof(payload) - 1u));
     expect(sr_hle_test_io_write(&cpu) == sizeof(payload) - 1u,
@@ -15049,6 +15078,24 @@ static void test_sysreg_virtual_registry(void) {
         expect(r == 0u && rw != 0u && rw != reg, "sceRegOpenRegistry opens the system registry with mode 2");
         expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, rw, 0u, 0u, 0u, 0u) == 0u,
                "sceRegCloseRegistry closes the mode-2 registry handle");
+        /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, misc/reg.cpp and reg.expected.
+         * The test closes the registry before both queries and allocates only four slots. */
+        const char *names[] = {"REGISTRY", "CONFIG", "DATA", "SYSPROFILE"};
+        expect(sysreg_call(0xbe8c1263u, rw, SYSREG_OUT, 0, 0, 0) == 0 && MEM_R32(SYSREG_OUT) == 4,
+               "the root still has four categories after close");
+        for (uint32_t slots = 4; slots <= 5; ++slots) {
+            memset(SR_HOST(SYSREG_OUT), 0xcc, 109);
+            expect(sysreg_call(0x835ece6fu, rw, SYSREG_OUT, slots, 0, 0) == 0 &&
+                   MEM_R8(SYSREG_OUT + 108) == 0xcc, "the list ends after four names");
+            for (unsigned i = 0; i < 4; ++i)
+                expect(!strncmp((const char *)SR_HOST(SYSREG_OUT + 27 * i), names[i], 27), names[i]);
+        }
+        MEM_W32(SR_GUEST_RAM_END - 4, 99);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)sysreg_call(0x835ece6fu, reg, SR_GUEST_RAM_END - 4, 4, 0, 0);
+        (void)sysreg_call(0xbe8c1263u, reg, 0x88000000u, 0, 0, 0);
+        expect(sr_hle_test_unmodelled_stops() == stops + 2 && MEM_R32(SR_GUEST_RAM_END - 4) == 99,
+               "a bad span leaves the root list alone");
     }
     expect(sysreg_call(NID_SCE_REG_OPEN_REGISTRY, SYSREG_PARAM, 3u, SYSREG_OUT, 0u, 0u) == SYSREG_E_INVAL &&
                sysreg_call(NID_SCE_REG_OPEN_REGISTRY, SYSREG_PARAM, 0u, SYSREG_OUT, 0u, 0u) == SYSREG_E_INVAL,
@@ -15521,8 +15568,8 @@ static void test_named_refusals(void) {
     static const uint8_t mac[6] = {0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu};
     reset_fixture();
     sr_hle_init();
-    expect(refuse_call(0x011f03c1u) == REFUSE_UNSUPPORTED_CODE,
-           "sceRtcGetAccumulativeTime is a named refusal (0x80020002): not in the PSPSDK RTC header");
+    expect(refuse_call(0x438a385au) == REFUSE_UNSUPPORTED_CODE,
+           "sceGeSaveContext is a named refusal (0x80020002)");
     /* Ad hoc discovery has no peers to find offline: all six calls refuse with the code Stop
      * already used, instead of stopping the run at an unknown NID (#3402). */
     expect(refuse_call(0x941b3877u) == REFUSE_NET_CODE &&
@@ -17168,7 +17215,7 @@ static void test_unregistered_batch_refusals(void) {
     } refused[] = {
         /* sceDisplaySetHoldMode left this list for a handler (#2886);
          * test_display_set_hold_mode covers it. */
-        {0x72189c48u, 0x80010086u, "sceImposeSetUMDPopup"},
+        /* test_impose_language_mode_pair now checks the UMD popup setter and getter. */
         {0x8c943191u, 0x80010086u, "sceImposeGetBatteryIconStatus"},
         {0x2255551eu, 0x80010086u, "sceHttpGetNetworkPspError"},
         /* The other sceHttp calls left this list when the offline library was modelled (#5679);
@@ -26711,6 +26758,27 @@ static uint32_t utility_fixture_size(uint32_t init) {
 }
 
 static void test_storage_dialog_parameter_sizes(void) {
+    /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, utility/dialog/sizes.expected.
+     * The sweep skips accepted sizes. Those requests must stop without taking the slot. */
+    const uint32_t param = UTILITY_OTHER_PARAM_ADDR;
+    const uint32_t shot = 0x0251b134u, signin = 0x16d02af0u;
+    CpuState probe;
+    sr_hle_test_osk_slot_reset();
+    utility_param_block(param, 0x800);
+    for (uint32_t size = 0; size <= 0x800; ++size) {
+        MEM_W32(param, size);
+        if (size != 0x1b4 && size != 0x3a0 && size != 0x3a4)
+            expect(utility_call(&probe, shot, param) == 0x80110004u, "bad screenshot size");
+        if (size != 0x40) expect(utility_call(&probe, signin, param) == 0x80110004u, "bad sign-in size");
+    }
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    MEM_W32(param, 0x1b4);
+    (void)utility_call(&probe, shot, param);
+    MEM_W32(param, 0x40);
+    (void)utility_call(&probe, signin, param);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2 && utility_call(&probe, 0x86abdb1bu, 0) == 0x80110005u &&
+           utility_call(&probe, 0xd81957b7u, 0) == 0x80110005u, "neither dialog started");
+
     static const struct { uint32_t nid; uint32_t valid[3]; unsigned count; } cases[] = {
         {NID_GAMEDATA_DIALOG_INIT, {0x590u, 0x598u, 0u}, 2},
         {NID_SHARING_DIALOG_INIT, {0x50u, 0x54u, 0x64u}, 3},
@@ -39714,6 +39782,34 @@ static void test_display_clock_reads_are_observational(void) {
     expect(sr_syscall(&cpu, NID_DISPLAY_IS_VBLANK) == 0u,
            "display VBLANK is clear before any edge has been delivered");
 
+    /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, tests/display/hcount,
+     * isstate and pointers. The PSP sees sync inside blank, about 631 us from the start. */
+    expect(td24b_dispatch4(0xa83ef139u, 0xffffffffu, 0, 0, 0) == 0x800001feu &&
+           td24b_dispatch4(0xa83ef139u, 0x80000000u, 0, 0, 0) == 0x800001feu,
+           "negative hcount adjustments fail");
+    expect(td24b_dispatch4(0xa83ef139u, 0x7fffffffu, 0, 0, 0) == 0 &&
+           sr_syscall(&cpu, NID_DISPLAY_ACCUMULATED_HCOUNT) == 0x7fffffffu, "set hcount to INT_MAX");
+    s_vtime_us += 60u;
+    expect(sr_syscall(&cpu, NID_DISPLAY_ACCUMULATED_HCOUNT) == 0, "hcount wraps at 31 bits");
+    const uint32_t out = 0x08900000u;
+    /* display/pointers prints only "level written". The initial 84 comes from
+     * hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceDisplay.cpp, brightnessLevel. */
+    MEM_W32(out, 99);
+    MEM_W32(out + 4, 98);
+    expect(td24b_dispatch4(0x31c4baa8u, out, (out + 4) | 0x80000000u, 0, 0) == 0x80000023u &&
+           td24b_dispatch4(0x31c4baa8u, out | 0x80000000u, out + 4, 0, 0) == 0x80000023u &&
+           MEM_R32(out) == 99 && MEM_R32(out + 4) == 98, "brightness checks both pointers first");
+    expect(td24b_dispatch4(0x31c4baa8u, out, out + 4, 0, 0) == 0 &&
+           MEM_R32(out) == 84 && MEM_R32(out + 4) == 0, "brightness writes both words");
+    MEM_W32(out, 99);
+    expect(td24b_dispatch4(0xbf79f646u, out, 0, 0, 0) == 0 && MEM_R32(out) == 0, "resume mode starts at 0");
+    MEM_W32(out, 99);
+    expect(td24b_dispatch4(0xbf79f646u, out | 0x80000000u, 0, 0, 0) == 0x80000023u &&
+           MEM_R32(out) == 99, "a kernel pointer leaves the mode alone");
+    /* hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceDisplaySetResumeMode. */
+    expect(td24b_dispatch4(0xa544c486u, 1, 0, 0, 0) == 0 &&
+           td24b_dispatch4(0xbf79f646u, out, 0, 0, 0) == 0 && MEM_R32(out) == 1, "resume mode round trip");
+
     /* Deliver an edge at a known stamp, then walk the interval. */
     s_vbl_count = 1;
     s_vbl_last_us = 16683u;
@@ -39722,6 +39818,9 @@ static void test_display_clock_reads_are_observational(void) {
     cpu.r[4] = 0;
     expect(sr_syscall(&cpu, NID_DISPLAY_IS_VBLANK) == 1u,
            "display VBLANK is set at the delivered start edge");
+    expect(sr_syscall(&cpu, 0x21038913u) == 0, "no sync at the start of blank");
+    s_vtime_us += 632u;
+    expect(sr_syscall(&cpu, 0x21038913u) == 1, "sync inside blank");
 
     s_vtime_us = 16683u + 700u;
     cpu.r[4] = 0;
@@ -39732,6 +39831,7 @@ static void test_display_clock_reads_are_observational(void) {
     cpu.r[4] = 0;
     expect(sr_syscall(&cpu, NID_DISPLAY_IS_VBLANK) == 0u,
            "display VBLANK clears at the end of the measured 729 us interval");
+    expect(sr_syscall(&cpu, 0x21038913u) == 0, "no sync after blank");
 
     /* The cell that pins the placement: late in the period, just before the
      * NEXT edge, hardware is not in vblank. The superseded end-of-period model
@@ -39811,6 +39911,14 @@ static void test_rtc_epoch_is_fixed_in_a_deterministic_run(void) {
            "deterministic clock: the RTC starts at the fixed date");
     s_vtime_us += 5000u;
     expect(rtc_now_tick() == fixed + 5000u, "the fixed-date RTC then follows guest time");
+    /* hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceRtcGetAccumulativeTime.
+     * The two spellings return the current tick in v0 and v1. No PSP recording. */
+    const uint32_t aliases[] = {0x011f03c1u, 0x029ca3b3u};
+    for (unsigned i = 0; i < 2; ++i) {
+        CpuState cpu = {0};
+        uint32_t lo = sr_syscall(&cpu, aliases[i]);
+        expect(((uint64_t)cpu.r[3] << 32 | lo) == fixed + 5000u, "both RTC spellings return the full tick");
+    }
     s_det_clock = 0;
     sr_hle_test_reset_rtc_epoch();
     s_vtime_us = 1234u;
@@ -40419,6 +40527,10 @@ static void test_rtc_rfc2822_local(void) {
         for (size_t i = 0; i <= strlen(expected); i++)
             if (MEM_R8(out + (uint32_t)i) != (uint8_t)expected[i]) equal = 0;
         expect(equal, "RFC2822 local time formats the profile zone");
+        /* PSPSDK 7a228d4b, psprtc.h. The same local zone applies to the RFC 3339 form. */
+        expect(td24b_dispatch4(0x27f98543u, out, tick, 0, 0) == 0 &&
+               strcmp((const char *)SR_HOST(out), "1970-01-01T09:00:00.00+09:00") == 0,
+               "RFC3339 local time formats the profile zone");
         cpu.r[4] = 0u;
         expect(sr_syscall(&cpu, nid) == 0xffffffffu, "RFC2822 rejects null output");
         cpu.r[4] = out; cpu.r[5] = tick + 1u;
@@ -65126,6 +65238,15 @@ static void test_ge_signal_depth_origin_stall(void) {
     const uint32_t wrong = 0x09000000u | (t5 & 0x00ffffffu);
     MEM_W32(wrong, 0xcf0000eeu);                /* where BASE 0x09 would have sent it */
     MEM_W32(wrong + 4u, 0x0b000000u);
+    /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, gpu/ge/get. Its printf
+     * prints the word indices, not the eight saved values. Test depth and bounds only. */
+    const uint32_t stack = 0xe66cb92eu;
+    expect(gsw_call(stack, 255, 0, 0, 0) == 0, "no list has no stack");
+    const uint32_t paused = gsw_call(NID_SCE_GE_LIST_ENQUEUE, m5, c5, 0xffffffffu, 0u);
+    expect(gsw_call(stack, -1, 0, 0, 0) == 1 && gsw_call(stack, 0, 0, 0, 0) == 1 &&
+           gsw_call(stack, 255, 0, 0, 0) == 0x80000102u, "one SIGNAL frame at the stall");
+    expect(gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, paused, 0, 0, 0) == 0 &&
+           gsw_call(stack, 0, 0, 0, 0) == 0, "SIGNAL RET drops the frame");
     const uint32_t c = gsw_call(NID_SCE_GE_LIST_ENQUEUE, m5, 0u, 0xffffffffu, 0u);
     expect(gsw_call(NID_SCE_GE_LIST_SYNC, c, 1u, 0u, 0u) == 0u &&
                gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xcf0000b3u,
@@ -74406,6 +74527,11 @@ static void test_td24d_hle_batch(void) {
     expect(sr_hle_test_power_lock_count() == 0u && sr_hle_test_power_tick_count() == 0u,
            "power lock fixture starts at zero locks and ticks");
 
+    /* PSPSDK 7a228d4b86ac4af8105eaf33db9feb0375c727d6, psppower.h, lock and unlock take 0. */
+    expect(td24b_dispatch4(0xd6d016efu, 0, 0, 0, 0) == 0 && sr_hle_test_power_lock_count() == 1 &&
+           td24b_dispatch4(0xca3d34c1u, 0, 0, 0, 0) == 0 && sr_hle_test_power_lock_count() == 0,
+           "the two scePower calls take and release a lock");
+
     /* Rejects invalid lockType != 0 */
     expect(td24b_dispatch4(NID_SCE_KERNEL_POWER_LOCK, 1u, 0u, 0u, 0u) == 0x80000107u,
            "sceKernelPowerLock rejects lockType 1 with INVALID_MODE (0x80000107)");
@@ -74736,6 +74862,16 @@ static void test_td24d_hle_batch(void) {
 static void test_impose_language_mode_pair(void) {
     reset_fixture();
     sr_hle_init();
+    /* PSPSDK 7a228d4b86ac4af8105eaf33db9feb0375c727d6, pspimpose.h. Initial values from
+     * hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceImpose.cpp. */
+    expect(td24b_dispatch4(0xe0887bc8u, 0, 0, 0, 0) == 0 &&
+           td24b_dispatch4(0x8f6e3518u, 0, 0, 0, 0) == 0, "popup and backlight start at zero");
+    expect(td24b_dispatch4(0x72189c48u, 1, 0, 0, 0) == 0 &&
+           td24b_dispatch4(0x967f6d4au, 30, 0, 0, 0) == 0 &&
+           td24b_dispatch4(0xe0887bc8u, 0, 0, 0, 0) == 1 &&
+           td24b_dispatch4(0x8f6e3518u, 0, 0, 0, 0) == 30, "popup and timer are separate");
+    expect(td24b_dispatch4(0x72189c48u, 0, 0, 0, 0) == 0 &&
+           td24b_dispatch4(0xe0887bc8u, 0, 0, 0, 0) == 0, "the popup can be disabled");
     enum { IMPOSE_LANG = 0x08007300u, IMPOSE_BTN = 0x08007310u };
     MEM_W32(IMPOSE_LANG, 0xdeadbeefu);
     MEM_W32(IMPOSE_BTN, 0xdeadbeefu);
@@ -84637,6 +84773,16 @@ static void test_query_module_info_answers_main_module_record(void) {
 
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0x08804100u;
     const uint32_t main_id = sr_syscall(&cpu, NID_GET_ID_BY_ADDR);
+    /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, modules/selfunload.
+     * Use the synthetic module's own GP for the success case. */
+    MEM_W32(BUF, 99);
+    expect(td24b_dispatch4(0xd2fbc957u, 0, BUF, 0, 0) == 0x8002012eu &&
+           td24b_dispatch4(0xd2fbc957u, 0x88000000u, BUF, 0, 0) == 0x800200d3u &&
+           td24b_dispatch4(0xd2fbc957u, rec.text_addr, 0, 0, 0) == 0x800200d3u &&
+           td24b_dispatch4(0xd2fbc957u, rec.text_addr, 0x88000000u, 0, 0) == 0x800200d3u &&
+           MEM_R32(BUF) == 99, "module GP errors leave the output alone");
+    expect(td24b_dispatch4(0xd2fbc957u, rec.text_addr, BUF, 0, 0) == 0 && MEM_R32(BUF) == 0x08c98d00u,
+           "module GP comes from the image");
     sr_hle_test_set_compiled_sdk_version(0x06060010u);
 
     memset(SR_HOST(BUF), 0xa5, 96u);
@@ -85002,6 +85148,8 @@ static void test_partition_spans_the_whole_user_partition(void) {
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = big;
     uint32_t head = sr_syscall(&cpu, NID_GET_HEAD);
     expect(head >= base0 && head + request <= floor, "the block lies between the image and the stacks");
+    /* uofw/uofw c82c4ba34114948ac5e0c67a8c5372ef7d9f8032, partition.c, sceKernelTotalMemSize. */
+    expect(sr_syscall(&cpu, 0xacbd88cau) == 0x01800000u, "partition 2 includes the image, stacks and block");
 
     sr_nested_frame_region(&nested_base, &nested_end);
     expect(nested_end <= 0x08400000u && SR_VBLANK_STACK_BASE >= 0x08000000u &&
@@ -85724,6 +85872,30 @@ static void test_tlspl_lifecycle_and_thread_isolation(void) {
     if (!thread_a || !thread_b || !thread_c || !thread_d) return;
     s_cur = (int)(thread_a - s_tcb);
 
+    /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, threads/tls/allocate. */
+    const uint32_t tls = selftest_tlspl_create(TLSPL_NAMEBUF, 2, 0, 16, 4, 0);
+    const uint32_t out = TLSPL_INFO, timeout = out + 4;
+    MEM_W32(out, 99);
+    MEM_W32(timeout, 100);
+    expect(td24b_dispatch4(0x65f54ffbu, 0xdeadbeefu, out, 0, 0) == 0x800201d0u &&
+           td24b_dispatch4(0x65f54ffbu, tls, out, 0x88000000u, 0) == 0x800200d3u &&
+           td24b_dispatch4(0x65f54ffbu, tls, 0x88000000u, 0, 0) == 0x800200d3u &&
+           MEM_R32(out) == 99, "invalid TLS arguments leave the address alone");
+    expect(td24b_dispatch4(0x65f54ffbu, tls, out, timeout, 0) == 0 && MEM_R32(timeout) == 100 &&
+           MEM_R32(out) == selftest_tlspl_get_addr(tls), "TLS allocation shares the block and keeps the timeout");
+    uint32_t first = MEM_R32(out);
+    const int writable = first >= s_fixture_loaded_end && sr_guest_span_writable(first, 32);
+    expect(writable, "two TLS blocks fit in the fixture heap");
+    if (writable) {
+        MEM_W32(first, 0xccccccccu);
+        expect(td24b_dispatch4(0x65f54ffbu, tls, out, 0, 0) == 0 && MEM_R32(out) == first &&
+               MEM_R32(first) == 0xccccccccu, "the second allocation keeps the data");
+        expect(selftest_tlspl_simple(tls, NID_TLSPL_FREE) == 0 &&
+               td24b_dispatch4(0x65f54ffbu, tls, out, 0, 0) == 0 && MEM_R32(out) == first + 16 &&
+               MEM_R32(first + 16) == 0, "after free the next block is clear");
+    }
+    expect(selftest_tlspl_simple(tls, NID_TLSPL_DELETE) == 0, "delete the four-block pool");
+
     expect(selftest_tlspl_create(TLSPL_NAMEBUF, 2u, 0u, 0u, 2u, 0u) == 0x800201b7u,
            "TLSPL rejects a zero block size");
     expect(selftest_tlspl_create(TLSPL_NAMEBUF, 2u, 0u, 32u, 0u, 0u) == 0x800201b7u,
@@ -85784,6 +85956,15 @@ static void test_tlspl_lifecycle_and_thread_isolation(void) {
     expect(selftest_tlspl_refer(pool, TLSPL_INFO) == 0u &&
            MEM_R32(TLSPL_INFO + 52u) == (addr_b ? 0u : 1u),
            "TLSPL status reflects the remaining free block count");
+
+    /* threads/tls/timeout at the same revision. Neither immediate timeout spends the supplied time. */
+    s_cur = (int)(thread_c - s_tcb);
+    MEM_W32(out, 99);
+    for (uint32_t us = 0; us <= 1; ++us) {
+        MEM_W32(timeout, us);
+        expect(td24b_dispatch4(0x65f54ffbu, pool, out, timeout, 0) == 0x800201a8u &&
+               MEM_R32(out) == 99 && MEM_R32(timeout) == us, "a full TLS pool times out at once");
+    }
 
     s_cur = (int)(thread_b - s_tcb);
     expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u,
@@ -91476,6 +91657,127 @@ static void test_extend_thread_stack_autotest(void) {
     sr_hle_test_partition_reset();
 }
 
+/* PSPSDK 7a228d4b86ac4af8105eaf33db9feb0375c727d6, psprtc.h and sceRtc.S, RFC 3339 section 5.6.
+ * pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, rtc/convert, supplies the first
+ * three strings for ParseDateTime. It never calls this NID. */
+static void test_rtc_parse_rfc3339(void) {
+    const uint32_t out = 0x08900000u, text = out + 16, nid = 0x28e1e988u;
+    static const struct { const char *text; uint64_t tick; } cases[] = {
+        {"2010-09-20T07:12:15.00Z", 63420563535000000ull},
+        {"2010-09-20T07:12:15.00+01:00", 63420559935000000ull},
+        {"2010-09-20T07:12:15Z", 63420563535000000ull},
+        {"1969-12-31T23:30:00.123456-00:30", 62135596800123456ull},
+        {"1970-01-01t00:00:00z", 62135596800000000ull},
+    };
+    reset_fixture();
+    sr_hle_init();
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        fd_guest_copy(text, cases[i].text, strlen(cases[i].text) + 1);
+        expect(td24b_dispatch4(nid, out, text, 0, 0) == 0 && MEM_R32(out) == (uint32_t)cases[i].tick &&
+               MEM_R32(out + 4) == cases[i].tick >> 32, cases[i].text);
+    }
+    const char *bad[] = {"Mon, 30 Jan 2012 02:12:15 +0000", "2010-09-20T07:12:15", "2010-09-20T07:12:15.Z",
+                         "2010-02-29T07:12:15Z", "2010-09-20T07:12:15+24:00", "2010-09-20T07:12:15+00:60"};
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    MEM_W32(out, 99);
+    MEM_W32(out + 4, 98);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        fd_guest_copy(text, bad[i], strlen(bad[i]) + 1);
+        (void)td24b_dispatch4(nid, out, text, 0, 0);
+        expect(sr_hle_test_unmodelled_stops() == ++stops && MEM_R32(out) == 99 && MEM_R32(out + 4) == 98,
+               "unmeasured RFC 3339 error stops without writing");
+    }
+    fd_guest_copy(text, cases[0].text, strlen(cases[0].text) + 1);
+    (void)td24b_dispatch4(nid, 0, text, 0, 0);
+    (void)td24b_dispatch4(nid, out, 0, 0, 0);
+    (void)td24b_dispatch4(nid, out | 0x80000000u, text, 0, 0);
+    (void)td24b_dispatch4(nid, out, 0xffffffffu, 0, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 4 && MEM_R32(out) == 99 && MEM_R32(out + 4) == 98,
+           "bad tick and text spans stop without writing");
+}
+
+/* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, audio/sceaudio/routing. */
+static void test_audio_routing(void) {
+    /* audio/sceaudio/input at the same revision. The fixture has no microphone samples. */
+    const uint32_t input = 0x6d4bec68u, blocking = 0x086e5895u, buf = 0x08900000u;
+    const uint32_t mode = 0x39240e7du, volume = 0x28235c56u;
+    const uint32_t values[] = {0, 1, 2, 3, 4, 7, 8, 256, 0x7fffffff, 0xffffffff, 0};
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    MEM_W32(buf, 99);
+    expect(td24b_dispatch4(input, 64, 44100, buf, 0) == 0x80000001u, "audio input before init");
+    expect(td24b_dispatch4(0x7de61688u, 0, 0, 0, 0) == 0, "audio input init");
+    expect(td24b_dispatch4(input, 65, 0, buf, 0) == 0x80260006u &&
+           td24b_dispatch4(input, 64, 48000, buf, 0) == 0x8026000au &&
+           td24b_dispatch4(blocking, 0, 0, buf, 0) == 0x80260006u &&
+           td24b_dispatch4(blocking, 64, 0, buf, 0) == 0x8026000au &&
+           MEM_R32(buf) == 99, "sample count is checked before rate");
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)td24b_dispatch4(input, 64, 44100, buf, 0);
+    (void)td24b_dispatch4(blocking, 64, 44100, buf, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2 && MEM_R32(buf) == 99,
+           "no samples are invented for a valid input request");
+    for (int vol = 1; vol >= 0; --vol) {
+        uint32_t previous = 0;
+        for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i) {
+            uint32_t value = values[i], valid = value <= (vol ? 1u : 3u);
+            uint32_t result = td24b_dispatch4(vol ? 0xbb548475u : 0x36fd8aa9u, value, 0, 0, 0);
+            expect(result == (!valid ? 0x802c01feu : vol ? 0 : previous), "audio routing setter result");
+            if (valid) previous = value;
+            expect(td24b_dispatch4(mode, 0, 0, 0, 0) == (vol ? 0 : previous) &&
+                   td24b_dispatch4(volume, 0, 0, 0, 0) == (vol ? previous : 0), "independent routing modes");
+        }
+    }
+}
+
+/* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, threads/alarm/set and refer. */
+static void test_sysclock_alarm(void) {
+    const uint32_t clock = 0x08900000u, info = clock + 8, handler = 0x08801234u;
+    const uint32_t set = 0xb2c25152u, refer = 0xdaa3f564u;
+    reset_fixture();
+    sr_hle_init();
+    s_pace_on = 0;
+    s_vtime_us = 1000;
+    MEM_W32(clock, 100);
+    MEM_W32(clock + 4, 0);
+    expect(td24b_dispatch4(set, clock, 0, 0, 0) == 0x800200d3u, "a null alarm handler is refused");
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)td24b_dispatch4(set, 0x88000000u, handler, 0, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1, "a kernel clock address stops before allocation");
+    uint32_t id = td24b_dispatch4(set, clock, handler, 0, 0);
+    expect(id && id < 0x80000000u, "a 100 us system clock alarm has a UID");
+    MEM_W32(info, 20);
+    (void)td24b_dispatch4(refer, id, info | 0x80000000u, 0, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2 && MEM_R32(info) == 20,
+           "a kernel address stops before writing the alarm status");
+    for (uint32_t size = 0; size <= 21; ++size) {
+        memset(SR_HOST(info), 0, 24);
+        MEM_W32(info, size);
+        expect(td24b_dispatch4(refer, id, info, 0, 0) == 0 && MEM_R32(info) == (size ? 20u : 0u) &&
+               MEM_R32(info + 4) == (size > 4 ? 1100u : 0u) && MEM_R32(info + 8) == 0 &&
+               MEM_R32(info + 12) == (size > 12 ? handler : 0u) && MEM_R32(info + 16) == 0 &&
+               MEM_R32(info + 20) == 0, "alarm status respects the caller's size");
+    }
+    expect(td24b_dispatch4(0x7e65b999u, id, 0, 0, 0) == 0 &&
+           td24b_dispatch4(refer, id, info, 0, 0) == 0x8002019fu &&
+           td24b_dispatch4(refer, 0xdeadbeefu, info, 0, 0) == 0x8002019fu, "deleted and invalid alarms");
+    MEM_W32(clock, 0xffffffffu);
+    MEM_W32(clock + 4, 0x7fffffffu);
+    id = td24b_dispatch4(set, clock, handler, 42, 0);
+    MEM_W32(info, 20);
+    expect(td24b_dispatch4(refer, id, info, 0, 0) == 0 && MEM_R32(info + 8) == 0x80000000u &&
+           MEM_R32(info + 16) == 42, "the deadline includes the high word and status includes common");
+    expect(td24b_dispatch4(0x7e65b999u, id, 0, 0, 0) == 0, "cancel the wide alarm");
+    /* set.expected reports 0## for LONG_LONG_MAX * 2. */
+    MEM_W32(clock, 0xfffffffeu);
+    MEM_W32(clock + 4, 0xffffffffu);
+    id = td24b_dispatch4(set, clock, handler, 0, 0);
+    expect(td24b_dispatch4(refer, id, info, 0, 0) == 0 && MEM_R32(info + 4) == 998 &&
+           MEM_R32(info + 8) == 0, "the system clock wraps at 64 bits");
+    expect(td24b_dispatch4(0x7e65b999u, id, 0, 0, 0) == 0, "cancel the wrapped alarm");
+}
+
 /* #5680: sceRtcParseDateTime against PSPAutotests tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP:
  * its fourteen texts), then the PPSSPP-derived forms and the named stops. */
 static void test_rtc_parse_date_time_autotest(void) {
@@ -95935,7 +96237,7 @@ static int run_exit_game_poisoned(void) {
         const char *cheats_log = getenv("SR_TEST_EXITGAME_CHEATS");
         if (cheats_log && cheats_log[0] && !exit_game_cheats_held(cheats_log)) return EXITGAME_NO_CHEATS;
     }
-    (void)sr_syscall(&cpu, 0x05572a5fu);
+    (void)sr_syscall(&cpu, getenv("SR_TEST_EXITGAME_STATUS") ? 0x2ac9954bu : 0x05572a5fu);
     return EXITGAME_RETURNED;
 }
 
@@ -96260,6 +96562,12 @@ static void test_exit_game_ignores_argument_registers(const char *self) {
            "sceKernelExitGame does not adopt a poisoned $a0 as the process result");
     expect(rc == 0,
            "a no-argument sceKernelExitGame yields a zero host process result");
+    /* uOFW c82c4ba34114948ac5e0c67a8c5372ef7d9f8032, include/loadexec_user.h:
+     * sceKernelExitGameWithStatus takes no status argument either. */
+    hle_test_setenv("SR_TEST_EXITGAME_STATUS", "1");
+    rc = exit_game_spawn_child(self);
+    hle_test_setenv("SR_TEST_EXITGAME_STATUS", NULL);
+    expect(rc == 0, "sceKernelExitGameWithStatus exits and ignores the poisoned registers");
     hle_test_setenv("SR_TEST_EXITGAME_ATEXIT", "1");
     rc = exit_game_spawn_child(self);
     hle_test_setenv("SR_TEST_EXITGAME_ATEXIT", NULL);
@@ -101432,6 +101740,9 @@ static void test_power_unregister_callback_slots(void) {
     expect(sr_syscall(&cpu, NID_POWER_UNREGISTER_CALLBACK) == 0u,
            "power unregister: a registered slot releases with 0");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 3u;
+    /* PSPSDK 7a228d4b86ac4af8105eaf33db9feb0375c727d6, scePower.S, and hrydgard/ppsspp
+     * 5116eb3416142fde2efa8252701d5e893cb9bbe8, scePower table, same slot operation. */
+    expect(td24b_dispatch4(0xdb9d28ddu, 3, 0, 0, 0) == 0x80000025u, "the older spelling sees the empty slot");
     expect(sr_syscall(&cpu, NID_POWER_UNREGISTER_CALLBACK) == 0x80000025u,
            "power unregister: an empty slot is refused with 0x80000025 (PSP-measured)");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 3u; cpu.r[5] = cb;
@@ -103405,7 +103716,7 @@ static void test_flight_recorder_refusals_are_events_not_terminals(void) {
     memset(&cpu, 0, sizeof(cpu));
     expect(sr_syscall(&cpu, 0xe1d621d7u) == 0x80010086u,
            "refused call returns its named error and the guest keeps running");
-    expect(sr_syscall(&cpu, 0x011f03c1u /* sceRtcGetAccumulativeTime, a named refusal */) == 0x80020002u,
+    expect(sr_syscall(&cpu, 0x438a385au /* sceGeSaveContext, a named refusal */) == 0x80020002u,
            "a second named refusal returns its own error and the guest keeps running");
     expect(sr_syscall(&cpu, 0xe1d621d7u) == 0x80010086u,
            "a repeated refusal returns the same error");
@@ -103433,7 +103744,7 @@ static void test_flight_recorder_refusals_are_events_not_terminals(void) {
     expect(strstr(bundle, needle) != NULL, "bundle keeps the first refused NID in its own field");
     snprintf(needle, sizeof(needle), "{\"nid\": %u, \"count\": 2}", 0xe1d621d7u);
     expect(strstr(bundle, needle) != NULL, "bundle lists each refused NID with its count");
-    snprintf(needle, sizeof(needle), "{\"nid\": %u, \"count\": 1}", 0x011f03c1u);
+    snprintf(needle, sizeof(needle), "{\"nid\": %u, \"count\": 1}", 0x438a385au);
     expect(strstr(bundle, needle) != NULL, "bundle lists the second refused NID");
     remove(output);
     sr_flight_test_disable();
@@ -114581,6 +114892,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pool_cancel_autotest();
     test_threadman_id_type();
     test_extend_thread_stack_autotest();
+    test_rtc_parse_rfc3339();
+    test_audio_routing();
+    test_sysclock_alarm();
     test_rtc_parse_date_time_autotest();
     test_html_viewer_without_a_browser();
     test_html_viewer_notice_gives_way();

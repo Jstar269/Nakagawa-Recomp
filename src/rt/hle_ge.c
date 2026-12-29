@@ -496,6 +496,19 @@ static void ge_timing_wait(int slot) {
     }
 }
 
+/* pspautotests gpu/ge/get and uOFW src/kd/ge/ge.c, sceGeGetStack.
+ * The saved hardware registers in a full frame are not all available. */
+static uint32_t h_GeGetStack(CpuState *s) {
+    if (!ge_async_settle(s, GE_THREAD_WAIT_STATE)) return 0;
+    if (ge_queue_head() < 0 && !ge_signal_handler_running()) return 0;
+    const uint32_t depth = ge_signal_stack_depth();
+    if ((int32_t)A0 < 0) return depth;
+    if (A0 >= depth) return 0x80000102u;
+    if (A1 & 0x80000000u) return 0x80000023u;
+    if (A1) return hle_unmodelled_stop("sceGeGetStack", "the saved hardware registers are unavailable");
+    return depth;
+}
+
 /* sceGeGetCmd(cmd): the last word of a GE command, its command byte included. pspautotests
  * tests/gpu/ge/get.expected (recorded on a PSP, rev 49ed32cd5890d3817d18d253fa7ea95b7faa8279;
  * corroborative, not measured by this project) reads back whole words for the state commands and
@@ -1529,6 +1542,7 @@ void hle_register_ge_handlers(void) {
     sr_hle_register(0x1f6752ad, "sceGeEdramGetSize", h_GeEdramGetSize);
     sr_hle_register(0xb77905ea, "sceGeEdramSetAddrTranslation", h_GeEdramSetAddrTranslation);
     sr_hle_register(0xe0d68148, "sceGeListUpdateStallAddr", h_GeListUpdateStallAddr);
+    sr_hle_register(0xe66cb92eu, "sceGeGetStack", h_GeGetStack);
     sr_hle_register(0xdc93cfef, "sceGeGetCmd", h_GeGetCmd);
     sr_hle_register(0x57c8945b, "sceGeGetMtx", h_GeGetMtx);
 }

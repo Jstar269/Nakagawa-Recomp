@@ -82,6 +82,38 @@ static uint32_t s_impose_language;
 static uint32_t s_impose_button;
 static int s_impose_inited;
 
+/* PSPSDK pspimpose.h. Initial values are PPSSPP-derived, not PSP-measured.
+ * hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceImpose.cpp, __ImposeInit. */
+static uint32_t s_impose_popup, s_impose_timer;
+static uint32_t h_ImposeGetUMDPopup(CpuState *s) {
+    static int noted;
+    (void)s;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceImposeGetUMDPopup starts off\n");
+    }
+    return s_impose_popup;
+}
+static uint32_t h_ImposeSetUMDPopup(CpuState *s) {
+    if (A0 > 1) return hle_unmodelled_stop("sceImposeSetUMDPopup", "unknown mode %u", A0);
+    s_impose_popup = A0;
+    return 0;
+}
+static uint32_t h_ImposeGetBacklightOffTime(CpuState *s) {
+    static int noted;
+    (void)s;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceImposeGetBacklightOffTime starts at zero\n");
+    }
+    return s_impose_timer;
+}
+static uint32_t h_ImposeSetBacklightOffTime(CpuState *s) {
+    if ((int32_t)A0 < 30) return hle_unmodelled_stop("sceImposeSetBacklightOffTime", "unknown time %d", (int32_t)A0);
+    s_impose_timer = A0;
+    return 0;
+}
+
 static void impose_init_once(void) {
     if (s_impose_inited) return;
     s_impose_inited = 1;
@@ -250,6 +282,8 @@ void hle_utility_module_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_impose_inited);
     SR_STATE_FIELD(io, s_impose_language);
     SR_STATE_FIELD(io, s_impose_button);
+    SR_STATE_FIELD(io, s_impose_popup);
+    SR_STATE_FIELD(io, s_impose_timer);
 }
 
 static uint32_t h_UtilityLoadModule(CpuState *s) {
@@ -1420,9 +1454,26 @@ static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
 static uint32_t h_GamedataDialogInit(CpuState *s) { return utility_storage_init(&s_gamedata_dialog, A0); }
 /* The install itself is declined at its first Update (gamedata_install_decline, #3387). */
 UTILITY_DIALOG_HANDLERS(h_GamedataDialog, s_gamedata_dialog)
-/* sceUtilityScreenshotGetStatus: the runtime has no screenshot dialog (its InitStart import is not
- * registered and stops the run), so that type never holds the dialog slot, and a GetStatus for a type
- * that does not hold it is WRONG_TYPE. pspautotests utility/dialog/status.expected and
+/* pspautotests utility/dialog/sizes skips valid requests. Neither dialog can
+ * take the slot here. Return only the measured size errors and idle status. */
+static uint32_t utility_unavailable_init(const char *name, uint32_t param, int screenshot) {
+    if (utility_slot_busy() || !param || (param & 0x80000000u) || !sr_guest_span_readable(param, 4))
+        return hle_unmodelled_stop(name, "the slot is busy or the size is unreadable");
+    const uint32_t size = MEM_R32(param);
+    const int skipped = screenshot ? size == 0x1b4 || size == 0x3a0 || size == 0x3a4 : size == 0x40;
+    if (size > 0x800 || skipped) return hle_unmodelled_stop(name, "this dialog is unavailable");
+    return 0x80110004u;
+}
+static uint32_t h_ScreenshotInit(CpuState *s) {
+    return utility_unavailable_init("sceUtilityScreenshotInitStart", A0, 1);
+}
+static uint32_t h_NpSigninInit(CpuState *s) {
+    return utility_unavailable_init("sceUtilityNpSigninInitStart", A0, 0);
+}
+static uint32_t h_NpSigninStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
+
+/* sceUtilityScreenshotGetStatus: a screenshot dialog never holds the slot.
+ * pspautotests utility/dialog/status.expected and
  * htmlviewer.expected (rev 1a9e6c31, recorded on a PSP): "shot=WRONG_TYPE" at boot, while a message
  * dialog runs, and after it. */
 static uint32_t h_ScreenshotStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
@@ -1891,6 +1942,9 @@ void hle_register_utility_dialog_handlers(void) {
     sr_hle_register(0xbda7d894, "sceUtilityHtmlViewerGetStatus", h_HtmlViewerStatus);
     sr_hle_register(0x05afb9e4u, "sceUtilityHtmlViewerUpdate", h_HtmlViewerUpdate);
     sr_hle_register(0xf5ce1134u, "sceUtilityHtmlViewerShutdownStart", h_HtmlViewerShutdown);
+    sr_hle_register(0x16d02af0u, "sceUtilityNpSigninInitStart", h_NpSigninInit);
+    sr_hle_register(0x86abdb1bu, "sceUtilityNpSigninGetStatus", h_NpSigninStatus);
+    sr_hle_register(0x0251b134u, "sceUtilityScreenshotInitStart", h_ScreenshotInit);
     sr_hle_register(0xd81957b7, "sceUtilityScreenshotGetStatus", h_ScreenshotStatus);
     sr_hle_register(0xc492f751, "sceUtilityGameSharingInitStart", h_SharingDialogInit);
     sr_hle_register(0x7853182d, "sceUtilityGameSharingUpdate", h_SharingDialogUpdate);
@@ -1913,6 +1967,10 @@ void hle_register_utility_module_handlers(void) {
 /* sceImpose language/confirm-button mode (see h_ImposeSetLanguageMode). One definition, called
  * by both registry branches, so the executable harness dispatches the production mapping. */
 void hle_register_impose_handlers(void) {
+    sr_hle_register(0x72189c48u, "sceImposeSetUMDPopup", h_ImposeSetUMDPopup);
+    sr_hle_register(0xe0887bc8u, "sceImposeGetUMDPopup", h_ImposeGetUMDPopup);
+    sr_hle_register(0x967f6d4au, "sceImposeSetBacklightOffTime", h_ImposeSetBacklightOffTime);
+    sr_hle_register(0x8f6e3518u, "sceImposeGetBacklightOffTime", h_ImposeGetBacklightOffTime);
     sr_hle_register(0x36aa6e91, "sceImposeSetLanguageMode", h_ImposeSetLanguageMode);
     sr_hle_register(0x24fd7bcf, "sceImposeGetLanguageMode", h_ImposeGetLanguageMode);
 }
@@ -2135,6 +2193,5 @@ void hle_register_sysreg_utility(void) {
 
 /* From hle_register_unregistered_import_batch(). */
 void hle_register_unregistered_import_utility(void) {
-    sr_hle_register_unsupported(0x72189c48u, "sceImposeSetUMDPopup", 0x80010086u);
     sr_hle_register_unsupported(0x8c943191u, "sceImposeGetBatteryIconStatus", 0x80010086u);
 }

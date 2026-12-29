@@ -303,6 +303,10 @@ static uint32_t partition_top_free(void) {
     const uint32_t start = (s_heap + 0xffu) & ~0xffu;
     return start < top ? top - start : 0u;
 }
+static uint32_t h_TotalMemSize(CpuState *s) {
+    (void)s;
+    return user_partition_size();
+}
 /* sceKernelTotalFreeMemSize: every free byte of the partition. A block costs its size rounded up
  * to 256 bytes and nothing more, and freeing it gives all of that back. pspautotests
  * tests/sysmem/freesize.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP):
@@ -1624,6 +1628,60 @@ static uint32_t h_GetTlsAddr(CpuState *s) {
     return tlspl_wait(uid, invocation, 0);
 }
 
+/* pspautotests threads/tls/allocate and timeout. Unlike GetTlsAddr, the kernel
+ * call checks dispatch even for an existing block and returns the wait error. */
+static uint32_t h_AllocateTlspl(CpuState *s) {
+    const uint32_t uid = A0, out = A1, timeout = A2;
+    if (!out || ((out | timeout) & 0x80000000u) || !sr_guest_span_writable(out, 4u) ||
+        (timeout && (!sr_guest_span_readable(timeout, 4u) || !sr_guest_span_writable(timeout, 4u))))
+        return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    TlsplPool *p = tlspl_find(uid);
+    if (!p) return TLSPL_UNKNOWN_ID;
+    const uint32_t owner = sched_current_uid();
+    if (!owner || !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    uint32_t addr = tlspl_held_addr(p, owner);
+    if (!addr && p->free_blocks) {
+        addr = tlspl_take_block(p, owner);
+        if (!addr) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    }
+    if (addr) {
+        MEM_W32(out, addr);
+        return 0;
+    }
+    const uint32_t requested = timeout ? MEM_R32(timeout) : 0;
+    if (timeout && requested <= 1) return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+    sched_vtime_refresh();
+    const uint64_t deadline = timeout ? sched_vtime_deadline_after(requested) : 0;
+    const uint64_t delay = timeout ? wait_timing_timeout_us(requested) : 0;
+    const uint64_t end = sched_vtime_deadline_after(delay > UINT32_MAX ? UINT32_MAX : delay);
+    SrWaitHandle wait = p->nwaiters < TLSPL_MAX_WAITERS ? sched_wait_begin(uid, deadline, 0, hle_tlspl_detach) : 0;
+    if (!wait) return hle_unmodelled_stop("_sceKernelAllocateTlspl", "cannot record another waiting thread");
+    p->waiters[p->nwaiters++] = wait;
+    uint32_t result;
+    while (!sched_wait_take_result(wait, &result)) {
+        uint64_t now = sched_vtime_us();
+        if (timeout && now >= end) {
+            result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+            break;
+        }
+        (void)sched_wait_block(wait, timeout ? (uint32_t)(end - now) : 0, timeout != 0);
+    }
+    if (!sr_guest_span_writable(out, 4u) || (timeout && !sr_guest_span_writable(timeout, 4u))) {
+        result = HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    } else if (result == 0) {
+        p = tlspl_find(uid);
+        addr = p ? tlspl_held_addr(p, owner) : 0;
+        if (!addr) result = SCE_KERNEL_ERROR_WAIT_DELETE;
+        else {
+            MEM_W32(out, addr);
+            if (timeout) MEM_W32(timeout, sched_wait_time_left(wait));
+        }
+    } else if (timeout && result == SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
+        MEM_W32(timeout, 0);
+    }
+    return sched_wait_finish(wait) ? sched_preempt_answer(result) : result;
+}
+
 static uint32_t h_ReferTlsplStatus(CpuState *s) {
     TlsplPool *p = tlspl_find(A0);
     uint32_t info = A1;
@@ -2038,6 +2096,7 @@ void hle_register_partition_savedata_kernel_memory(void) {
     sr_hle_register(0x237dbd4f, "sceKernelAllocPartitionMemory", h_AllocPartitionMemory);
     sr_hle_register(0x9d9a5ba1, "sceKernelGetBlockHeadAddr", h_GetBlockHeadAddr);
     sr_hle_register(0xb6d61d02, "sceKernelFreePartitionMemory", h_FreePartitionMemory);
+    sr_hle_register(0xacbd88cau, "sceKernelTotalMemSize", h_TotalMemSize);
     sr_hle_register(0xf919f628, "sceKernelTotalFreeMemSize", h_TotalFreeMemSize);
     sr_hle_register(0xa291f107, "sceKernelMaxFreeMemSize", h_MaxFreeMemSize);
 }
@@ -2048,6 +2107,7 @@ void hle_register_wait_conformance_kernel_memory_1(void) {
     sr_hle_register(0x32bf938e, "sceKernelDeleteTlspl", h_DeleteTlspl);
     sr_hle_register(0x4a719fb2, "sceKernelFreeTlspl", h_FreeTlspl);
     sr_hle_register(0x721067f3, "sceKernelReferTlsplStatus", h_ReferTlsplStatus);
+    sr_hle_register(0x65f54ffbu, "_sceKernelAllocateTlspl", h_AllocateTlspl);
     sr_hle_register(0xfa835cde, "sceKernelGetTlsAddr", h_GetTlsAddr);
     sr_hle_register(0xc07bb470, "sceKernelCreateFpl", h_CreateFpl);
     sr_hle_register(0xd979e9bf, "sceKernelAllocateFpl", h_AllocateFpl);

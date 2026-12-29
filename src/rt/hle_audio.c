@@ -609,7 +609,46 @@ static void audio_note_buf(uint32_t ch, uint32_t buf) {
     hle_note_buf(g_audio_bufs[ch], &g_audio_nbufs[ch], 4, buf);
 }
 
+/* pspautotests audio/sceaudio/routing. Only the mode setter returns the old value. */
+static uint32_t s_routing_mode, s_routing_volume;
+static uint32_t h_AudioRoutingGetMode(CpuState *s) { (void)s; return s_routing_mode; }
+static uint32_t h_AudioRoutingGetVolumeMode(CpuState *s) { (void)s; return s_routing_volume; }
+static uint32_t h_AudioRoutingSetMode(CpuState *s) {
+    if (A0 > 3) return 0x802c01feu;
+    const uint32_t previous = s_routing_mode;
+    s_routing_mode = A0;
+    return previous;
+}
+static uint32_t h_AudioRoutingSetVolumeMode(CpuState *s) {
+    if (A0 > 1) return 0x802c01feu;
+    s_routing_volume = A0;
+    return 0;
+}
+
+/* pspautotests audio/sceaudio/input. Check the count before the rate.
+ * The runtime has no microphone source. Never report samples we did not take. */
+static int s_input_ready;
+static uint32_t h_AudioInputInit(CpuState *s) {
+    if (A0 || A1 || A2 || s_input_ready)
+        return hle_unmodelled_stop("sceAudioInputInit", "only the first call with three zeros is recorded");
+    s_input_ready = 1;
+    return 0;
+}
+static uint32_t audio_input(const char *name, uint32_t samples, uint32_t rate) {
+    uint32_t error;
+    if (!s_input_ready) error = 0x80000001u;
+    else if ((int32_t)samples <= 0 || (samples & 63u)) error = 0x80260006u;
+    else if (rate != 11025 && rate != 22050 && rate != 44100) error = 0x8026000au;
+    else return hle_unmodelled_stop(name, "no microphone input is available");
+    fprintf(stderr, "HLE: %s(%u samples, %u Hz) returned 0x%08x\n", name, samples, rate, error);
+    return error;
+}
+static uint32_t h_AudioInput(CpuState *s) { return audio_input("sceAudioInput", A0, A1); }
+static uint32_t h_AudioInputBlocking(CpuState *s) { return audio_input("sceAudioInputBlocking", A0, A1); }
+
 void hle_audio_guest_reset(void) {
+    s_input_ready = 0;
+    s_routing_mode = s_routing_volume = 0;
     memset(s_audio_ch, 0, sizeof(s_audio_ch));
     memset(s_audio_fmt, 0, sizeof(s_audio_fmt));
     memset(s_audio_len, 0, sizeof(s_audio_len));
@@ -1046,6 +1085,13 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
  * mapping. The Output2 family is registered by hle_register_output2_audio_handlers(),
  * which both the harness and the production branch of sr_hle_init call. */
 void hle_register_regular_audio_handlers(void) {
+    sr_hle_register(0x7de61688u, "sceAudioInputInit", h_AudioInputInit);
+    sr_hle_register(0x6d4bec68u, "sceAudioInput", h_AudioInput);
+    sr_hle_register(0x086e5895u, "sceAudioInputBlocking", h_AudioInputBlocking);
+    sr_hle_register(0x39240e7du, "sceAudioRoutingGetMode", h_AudioRoutingGetMode);
+    sr_hle_register(0x28235c56u, "sceAudioRoutingGetVolumeMode", h_AudioRoutingGetVolumeMode);
+    sr_hle_register(0x36fd8aa9u, "sceAudioRoutingSetMode", h_AudioRoutingSetMode);
+    sr_hle_register(0xbb548475u, "sceAudioRoutingSetVolumeMode", h_AudioRoutingSetVolumeMode);
     sched_auto_load_audio_hooks(sr_audio_load_silent, audio_auto_load_transition);
     sr_hle_register(0x5ec81c55, "sceAudioChReserve", h_AudioChReserve);
     sr_hle_register(0x6fc46853, "sceAudioChRelease", h_AudioChRelease);
@@ -2420,6 +2466,9 @@ static void sas_voice_state_check(SrStateIo *io, const char *which, const SasVoi
                       v->pcm_stays, v->noise, (int)v->noise_wait);
 }
 void hle_sound_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_input_ready);
+    SR_STATE_FIELD(io, s_routing_mode);
+    SR_STATE_FIELD(io, s_routing_volume);
     SR_STATE_FIELD(io, s_audio_ch);
     SR_STATE_FIELD(io, s_audio_fmt);
     SR_STATE_FIELD(io, s_audio_len);

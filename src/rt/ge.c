@@ -802,6 +802,7 @@ typedef struct {
 } GeSignalFrame;
 static GeSignalFrame s_sig_stack[GE_SIGNAL_STACK_CAPACITY];
 static uint32_t s_sig_sp = 0;
+uint32_t ge_signal_stack_depth(void) { return s_sig_sp; }
 static int s_hw_floor = 0;
 /* A SIGNAL whose END lies at or past the stall address waits for the resumed run: the driver's
  * interrupt reads the SIGNAL and END words together once the END has run, so the pair holds
