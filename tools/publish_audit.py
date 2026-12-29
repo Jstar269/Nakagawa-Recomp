@@ -2097,8 +2097,8 @@ def _artifact_check_zip_bytes(name: str, data: bytes, archive: zipfile.ZipFile) 
             whole = info.compress_size == info.file_size
         else:
             inflate = zlib.decompressobj(-zlib.MAX_WBITS)
-            inflate.decompress(packed, info.file_size + 1)
-            whole = inflate.eof and not inflate.unused_data
+            unpacked = len(inflate.decompress(packed, info.file_size + 1))
+            whole = unpacked == info.file_size and inflate.eof and not inflate.unused_data
         if not whole:
             refuse(f"holds other bytes in the packed data of {entry}")
     end = position + sum(len(record) for _, record in records)

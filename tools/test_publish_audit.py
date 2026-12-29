@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 import warnings
 import zipfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -422,10 +423,20 @@ class ReleaseArtifactTests(unittest.TestCase):
         # The last entry ends where the directory starts, so the rest goes there.
         with zipfile.ZipFile(io.BytesIO(archive)) as old:
             last = old.infolist()[-1]
+            data = old.read(last)
         changed = bytearray(archive)
         directory, = struct.unpack_from("<I", changed, len(changed) - 6)
         record = changed.rindex(b"PK\x01\x02")
         at = directory
+        if where == "the end of the last file":
+            # Its packed data gives `hidden` after the file, while both headers still give the file's own size and CRC.
+            packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+            longer = packer.compress(data + hidden) + packer.flush()
+            struct.pack_into("<I", changed, last.header_offset + 18, len(longer))
+            struct.pack_into("<I", changed, record + 20, len(longer))
+            struct.pack_into("<I", changed, len(changed) - 6, directory - last.compress_size + len(longer))
+            changed[directory - last.compress_size:directory] = longer
+            return bytes(changed)
         if where == "the last local header":
             at = last.header_offset + 30 + len(last.filename.encode())
             struct.pack_into("<H", changed, last.header_offset + 28, len(hidden))
@@ -469,6 +480,17 @@ class ReleaseArtifactTests(unittest.TestCase):
                         self.assertIsNone(archive.testzip())
                     self.assertEqual(self._refused(self._changed(files, pack, changed)),
                                      f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+            # Failing-before: one byte more than the entry's size was unpacked and never looked at.
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.infolist()[-1].compress_type, zipfile.ZIP_DEFLATED)
+            for more in (1, 2, 300):
+                with self.subTest(pack=pack, where="the end of the last file", more=more):
+                    changed = self._hide(data, "the end of the last file", b"\x5a" * more)
+                    with zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        self.assertIsNone(archive.testzip())
+                    self.assertEqual(self._refused(self._changed(files, pack, changed)),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} holds other bytes in the packed "
+                                     f"data of {last}\n")
 
     def test_every_header_byte_of_a_zip_is_the_packers(self):
         """Failing-before: both readers of the files skip most of these fields, so foreign bytes passed there. And
