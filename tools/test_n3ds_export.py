@@ -800,12 +800,16 @@ class SdFolderTests(TemporaryFolderCase):
                     save.write_bytes(b"mine")
                 self.assertEqual(save.read_bytes(), b"mine")
                 kept = list(parent.glob("*.previous-*"))
-                self.assertEqual(len(kept), build if code == errno.EIO else 0)
-                self.assertEqual(len(log), len(kept))
+                # The new export is whole once its mark is there: the old one waits for the next build, unnamed (#6084).
+                marked = operation == "mark" and code == errno.EIO
+                expected = min(build, 1) if marked else build if code == errno.EIO else 0
+                self.assertEqual(len(kept), expected)
+                self.assertEqual(len(log), 0 if marked else len(kept))
                 for folder in kept:
-                    self.assertIn(str(folder), "\n".join(log))
+                    if not marked:
+                        self.assertIn(str(folder), "\n".join(log))
                     self.assertEqual((folder / "sd/save").read_bytes(), b"mine")
-                self.assertFalse(any(parent.glob("*.replaced-*")))
+                self.assertEqual(len(list(parent.glob("*.replaced-*"))), expected if marked else 0)
 
     def test_every_flush_that_fails_keeps_the_old_export(self) -> None:
         """Each folder on the way to the user's file is flushed, then the mark. While the new export

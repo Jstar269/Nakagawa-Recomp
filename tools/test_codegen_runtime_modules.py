@@ -323,8 +323,8 @@ class RuntimeModuleTranslation(unittest.TestCase):
                     return self.stub
                 return self.elf.sec(name)
 
-        def elf_factory(path, base=None):
-            elf = real_elf(path, base=base)
+        def elf_factory(path, base=None, **options):
+            elf = real_elf(path, base=base, **options)
             return ExtraLibStubView(elf) if Path(path).resolve() == extra_path else elf
 
         def parse_imports(elf):
