@@ -2040,9 +2040,24 @@ One console is one data point; see §11. Nothing here closes issue #70
   D was 500, 1024, 1208 and 2500. Decodable frames start in frame 0 at offsets 1 through 954
   (455 samples at 500). The earlier refusal on the #1096 stream may have been a bad first
   frame. That explanation is inferred.
-- **Maintainer report from PSP-3000 boot 462, `at3-refusals`**. These observations from
-  27 December use synthetic ATRAC3 tracks with 304-byte frames of 1024 samples each.
-  They do not change the formal campaign status below.
+- **PSP-3000 run of `at3-refusals` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 462, case 297 in
+  `tests/fixtures/psp_oracle/probe.c` at `509c237a3873`. Complete and acceptance-eligible: 385 records and the done
+  record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-006` | `at3-refusals-*` (boot 462) | ATRAC3plus and mono tracks; a SAS-bound ID; the MOut calls; the game context; another console | MEASURED: 385 records and the done record, all PASS |
+
+  The tracks are synthetic (#5930, #5634, #5685): ATRAC3 frames of 304 bytes and 1024 samples. The track of the first
+  table has a header of 144 bytes and 14 frames.
+
+  | The first piece ends after | `sceAtracSetData`, `sceAtracSetDataAndGetID` | `sceAtracSetHalfwayBuffer`, `sceAtracSetHalfwayBufferAndGetID` |
+  | --- | --- | --- |
+  | 8 to 144 bytes, inside the header or at its end | `0x80630011` | `0x80630011` |
+  | 145 or 447 bytes, inside the first frame | `0x80630011` | `0x80630023` |
+  | 448 or 1055 bytes, one or two whole frames | `0x80630011` | taken |
+  | 1056 bytes, three whole frames | taken | taken |
+
   - With no sound units in frame 0, offsets 1024 and 955 fail during `sceAtracSetData`
     with `0x80630002`. At 954 and 500 setup succeeds and each decode returns `0x80630002`
     with zero samples. With frame 3 broken, two calls succeed. Repeated failures at position
@@ -2050,17 +2065,28 @@ One console is one data point; see §11. Nothing here closes issue #70
     untouched. `sceAtracGetInternalErrorInfo` returns 0 and writes 386.
   - The data chunk sets the length. RIFF sizes one or three frames short, header only, 1
     and too large gave identical playback.
-  - #6158 names three more answers of this program. A first piece below 44 bytes gives
-    `0x80630011` from `sceAtracSetData`, `SetDataAndGetID`, `SetHalfwayBuffer` and
-    `SetHalfwayBufferAndGetID`. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
+  - A data chunk that names one frame more than the file has makes a whole track a streamed one: it asks for 304 bytes
+    at the file's end. If the sample count needs that frame, the decode after the last whole frame answers `0x80630023`
+    with zero samples and end flag 0; if not, the track plays to its end.
+  - A streamed track of 14 frames whose loop ends in its frame 9 needs a second buffer. `sceAtracGetSecondBufferInfo`
+    names frame 10 on, a decode answers `0x80630012` until the buffer is set, and one byte less than three frames is
+    refused with `0x80630011`. What follows the last pass comes from that buffer, wrong frames too.
+  - #6158 names two more answers of this program. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
     track stays ended. A changed loop count never takes back what a streamed track has asked
     for: the next places in the file stay as they were until the loop ends. Nakagawa answers
-    as the PSP does for the first two, and not yet for the third (`atrac_refit_ring`).
+    as the PSP does for the first, and not yet for the second (`atrac_refit_ring`).
   - After a replacement returns `0x80630008`, the previous track is at position 0 and the
     next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
-- **Maintainer report from PSP-3000 boot 461, `ge-signal-handlers`** (`PSP-GE-SIGNAL-002`, #2397). These
-  observations from 27 December come from the menu context: 38 display lists, 154 records and the done record, all
-  PASS. They do not change the formal campaign status below.
+- **PSP-3000 run of `ge-signal-handlers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 461, case
+  296 in `tests/fixtures/psp_oracle/probe.c` at `d094600e990b`. Complete and acceptance-eligible: 38 display lists, 154
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-SIGNAL-002` | `gsg-setup`, `gsg-*-cb`, `gsg-*-run`, `gsg-*-end`, `gsg-*-act`, `gsg-teardown`, `ge-signal-handlers-done` (boot 461) | how soon a handler runs, because the menu draws too; the calls named last below; the game context; another console | MEASURED: 154 records and the done record, all PASS |
+
+  What it shows (#2397):
+
   - 0x01 (suspend): the signal handler gets the SIGNAL's 16 bits, `signal_arg` and the address after its END. Nothing
     after the END runs until it returns. 0x02 (continue) gives the same call, but the commands after the END have run
     when the handler starts, and the GE waits at the next SIGNAL or FINISH until the handler is back.
@@ -5825,7 +5851,7 @@ not expected PSP values.
 | `ge-depth-bounds` | `PSP-GE-RASTER-004` | `MEASURED` (2026-11-20 UTC, PSP-3000, boot 225, XMB context, `306579a11`; 63 records and the done record, all PASS, acceptance-eligible) | #2193 cells `ctl-zbw512`, `dw-test-zbw256`, `dw-clear-zbw256`, `dr-zbw256` and `dc-scissor`, read as colour through EQUAL depth tests: a depth write and the depth test at a column at or past zbw both use index y * zbw + x (the next row), and a depth-only clear honours the scissor. Also the eDRAM size in this context and position-free counts of the depth block through the plain and the `0x04200000` mirror. Run again on boot 230 with the same binary: every measured word identical. |
 | `insn-trace` | `PSP-TRACE-001` | `MEASURED` (2026-10-29, `84568280`; 2026-11-02, `1fbab0c6`, boot 98; single launches, not in the campaign queue) | #312: per instruction of four source-owned microprograms single-stepped on the Allegrex (ALU, shifts, compares, mult/divu, loads and stores of every width, a delay-slot loop; branches and likely branches, bal/bltzal calls returning by jr, a store in a delay slot; `add.s`/`mfc1`/`c.eq.s`/`cfc1` and `mfv`/`mtv`), the traced register state, including FCR31 and selected VFPU registers, and any store. 136 result records in 2026-10-29's two-fixture build, 149 in the four-fixture build; the v2 traces agree with Nakagawa's. See [#1375 and #312 runs 2026-11-02](#1375-and-312-runs-2026-11-02). |
 | `ge-sync-ids` | `PSP-GE-SYNC-001` | `MEASURED` (2026-10-31, `66940d76`, boot 86; single launch, not in the campaign queue; captured earlier from `96fe29f6` and `f6da6125`) | #1374: `sceGeListSync`, `sceGeDrawSync` and `sceGeListDeQueue` on an unknown queue id, on completed lists before and after later lists, on a list a `sceGeBreak(1)` reset removed, and with sync types other than 0 and 1, each blocking call bounded in a helper thread. See [PSP-GE-SYNC-001 runs 2026-10-31](#psp-ge-sync-001-runs-2026-10-31). |
-| `ge-signal-handlers` | `PSP-GE-SIGNAL-002` | `NOT_RUN` | #2397: the `ge-signal` cells that end, with a reset as a word of a passing record, and what the runtime stops at by name: `sceGeContinue`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListDeQueue` and `sceGeListUpdateStallAddr` inside a signal handler, two SIGNALs in a row, a SIGNAL met while interrupts are suspended, other END arguments for 0x01 and 0x03, behaviour 0x08, and a program compiled for SDK 2.00. The unaligned jumps are left out; no hardware result is claimed. |
+| `ge-signal-handlers` | `PSP-GE-SIGNAL-002` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 461, XMB context, `d094600e990b`; 154 records and the done record, all PASS, acceptance-eligible) | #2397: the `ge-signal` cells that end, with a reset as a word of a passing record, and what the runtime stopped at by name before this run: `sceGeContinue`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListDeQueue` and `sceGeListUpdateStallAddr` inside a signal handler, two SIGNALs in a row, a SIGNAL met while interrupts are suspended, other END arguments for 0x01 and 0x03, behaviour 0x08, and a program compiled for SDK 2.00. The unaligned jumps are left out. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-signal` | `PSP-GE-SIGNAL-001` | `CAPTURED` (2026-11-10, PSP-3000, boot 179, XMB context, `80e7c9eb`; 37 records, 12 of 14 cells; incomplete, stalled at `rjump-un`, console power-cycled; not acceptance-eligible) | #2095: whether the signal handler runs for SIGNAL behaviours 0x01-0x03 (and the undefined 0x00 and 0x04), whether the list waits for it, whether 0x03 pauses until `sceGeContinue`, what a NULL-handler callback id does, and where RJUMP and RCALL go with an aligned and an unaligned offset; every cell bounded, a `sceGeBreak(1)` reset after a `TIMEOUT`. Continue and reset are decided from the probe's own list state and a bounded (100 ms) idle wait, never one `sceGeDrawSync(1)` sample, as the VSH draws its own lists in the XMB context. POWER RISK: `rjump-un` and `rcall-un` are not to be re-run unattended. See [PSP-GE-SIGNAL-001 capture 2026-11-10](#psp-ge-signal-001-capture-2026-11-10). |
 | `ge-mip` | `PSP-GE-MIP-001` | `MEASURED` (2026-10-31, `66940d76`, boot 86, 57 cells; 2026-11-03, `99a384bb`, boot 111, 66 cells; single launches, not in the campaign queue) | #1373: the raw pixels of a 16x4 window after 66 textured draws over eight one-colour mip levels: constant, automatic, slope and the unused level mode, biases and their rounding, blends, the highest-level clamp, footprints along either axis, and transform-mode quads at fixed and varying w, mirrored ramps included. 330 result records (285 in the 57-cell run, whose windows the 66-cell run repeats bit for bit). |
 | `memory-edge` | `PSP-MEMEDGE-001` | `CAPTURED` (2026-11-02, `bb3f36e4`, boot 104, game context, firmware 6.6.1; single launch, not in the campaign queue; 33 PASS and 42 intentional SKIP, so not acceptance-eligible) | #303, #1380: the top of user RAM from the partition allocator and the end of VRAM from the DMA engine; `sceIoWrite`, `sceIoRead`, `sceDmacMemcpy` and `sceDmacTryMemcpy` with a buffer whose last 0x100 bytes sit at the edge and lengths 0x100 plus 0, 1, 4 and 0x1000. See [PSP-MEMEDGE-001 capture 2026-11-02](#psp-memedge-001-capture-2026-11-02). |
@@ -5843,7 +5869,7 @@ not expected PSP values.
 | `sas-off` | `PSP-SAS-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 380, game context, `8de513651dc8`; 8 of 8 records, acceptance-eligible) | #5651: a key-off on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that has no sound: refused with `0x80420016`, and the voice goes on as it was. See [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26). |
 | `sas-rest` | `PSP-SAS-008` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 382, game context, `8b0da842ec60`; 234 of 234 records, all PASS) | #6094, #5864, #3413: argument limits, pitch 0, pause, noise at ten clock values and a click through the nine effect types. See [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26). |
 | `at3-starts` | `PSP-AT3-005` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 458, XMB context, `68858000bf8a`; 434 records, 359 PASS and 75 SKIP, the ATRAC3plus rows, whose module loads only in the game context, not acceptance-eligible) | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `at3-refusals` | `PSP-AT3-006` | `NOT_RUN` | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM; no hardware result is claimed. |
+| `at3-refusals` | `PSP-AT3-006` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 462, XMB context, `509c237a3873`; 385 records and the done record, all PASS, acceptance-eligible) | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `at3-calls` | `PSP-AT3-004` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 386, game context, `b375f7430bfb`; 227 of 227 records, all PASS) | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`. See [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26). |
 | `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 384, game context, `b375f7430bfb`; 8 of 8 records, acceptance-eligible) | #6094: format, volume and length changes of a regular audio channel. See [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26). |
 | `sas-rev` | `PSP-SAS-009` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 428, game context, `fcddb5d100cc`; 1221 of 1221 records, acceptance-eligible) | #3413: a click through each SAS effect type, sample by sample. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
