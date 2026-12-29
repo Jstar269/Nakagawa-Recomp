@@ -1,0 +1,921 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Nakagawa Recomp authors
+#
+# Nightly dev build (#5104): the newest main, built, checked and put on the one pre-release `nightly`
+# every night. docs/PREVIEW_RELEASE.md, "Nightly dev builds", says what is in it and what it is not.
+#
+# The jobs, each one needing all before it, so anything red publishes nothing and the last build stays:
+#   plan     names the build, and stops here when the newest nightly already is main's head
+#   windows  builds the player and writes the Windows ZIP
+#   linux    builds the player and writes the Linux archive
+#   check_*  unpack each finished package on a fresh machine, scan it, start it and build a title with it
+#   attest   GitHub's build attestation of the checked files
+#   publish  renews the pre-release; the only job that can write, and it runs no code of the project
+#
+# Android is not here yet (#6302): it needs a signing key of its own. Its job goes beside `windows` and
+# `linux`, uploads an artifact named nightly-android-arm64, and gets a check of its own that `attest` needs.
+#
+# It reads no secret and needs no repository setting.
+name: Nightly dev build
+
+on:
+  schedule:
+    - cron: "20 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build again even when the newest nightly already is main's head
+        type: boolean
+        default: false
+
+permissions: {}
+
+# One group for every run, and nothing is cancelled: two runs must never renew the pre-release together.
+concurrency:
+  group: nightly-dev-build
+  cancel-in-progress: false
+
+env:
+  # The apt helper and its mirrors are ci.yml's, byte for byte; ci.yml says why (#4590).
+  NK_APT_MIRRORS: >-
+    http://azure.archive.ubuntu.com/ubuntu/
+    http://archive.ubuntu.com/ubuntu/
+    http://mirrors.edge.kernel.org/ubuntu/
+    http://mirrors.mit.edu/ubuntu/
+    http://ftp.osuosl.org/pub/ubuntu/
+  NK_APT_INSTALL: |
+    set -euo pipefail
+    root="${NK_APT_ROOT:-}"
+    apt_etc="$root/etc/apt"
+    list="$apt_etc/apt-mirrors.txt"
+    options=()
+    packages=()
+    for arg in "$@"; do
+      case "$arg" in
+        -*) options+=("$arg") ;;
+        *) packages+=("$arg") ;;
+      esac
+    done
+    if [ "${#packages[@]}" -eq 0 ]; then
+      echo "::error::nk-apt-install: no package named" >&2
+      exit 2
+    fi
+    missing=()
+    for package in "${packages[@]}"; do
+      status="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)"
+      if [ "$status" != installed ]; then
+        missing+=("$package")
+      fi
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+      echo "nk-apt-install: already installed: ${packages[*]}"
+      exit 0
+    fi
+    codename="$(. "$root/etc/os-release" && echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
+    if [ -z "$codename" ]; then
+      echo "::error::nk-apt-install: $root/etc/os-release names no release" >&2
+      exit 1
+    fi
+    reachable=()
+    for mirror in ${NK_APT_MIRRORS:?}; do
+      mirror="${mirror%/}/"
+      if curl -fsS --connect-timeout 10 --max-time 20 -o /dev/null "${mirror}dists/$codename/InRelease"; then
+        reachable+=("$mirror")
+      else
+        echo "nk-apt-install: $mirror did not serve dists/$codename/InRelease; not using it" >&2
+      fi
+    done
+    if [ "${#reachable[@]}" -eq 0 ]; then
+      echo "::error::nk-apt-install: no Ubuntu mirror answered for $codename (tried: $NK_APT_MIRRORS)" >&2
+      exit 1
+    fi
+    printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+      | sudo tee "$apt_etc/apt.conf.d/79-nk-apt-network" >/dev/null
+    # The hosted image's Ubuntu sources already read mirror+file:/etc/apt/apt-mirrors.txt;
+    # point any plain Canonical URI (another image) at the same list.
+    for sources in "$apt_etc/sources.list" "$apt_etc"/sources.list.d/*.sources "$apt_etc"/sources.list.d/*.list; do
+      if [ -f "$sources" ]; then
+        sudo sed -i -E "s#https?://((azure\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:$list#g" "$sources"
+      fi
+    done
+    # apt reads only the source files that name the Ubuntu mirror list, through a configuration of
+    # this helper's own (APT_CONFIG),
+    # which leaves the system's files as they are. Every package these steps install comes from
+    # Ubuntu, and `apt-get update` fails when any source fails: on 2026-12-12 a source the hosted
+    # image adds (packages.microsoft.com) answered 403 to all three attempts and failed the step,
+    # though the Ubuntu mirrors answered. Every index is still verified against its key.
+    only="$apt_etc/nk-apt-ubuntu-only"
+    sudo rm -rf "$only"
+    sudo mkdir -p "$only/sources.list.d"
+    { grep -F "mirror+file:" "$apt_etc/sources.list" 2>/dev/null || true; } | sudo tee "$only/sources.list" >/dev/null
+    for sources in "$apt_etc"/sources.list.d/*.sources "$apt_etc"/sources.list.d/*.list; do
+      if [ -f "$sources" ] && grep -qF "mirror+file:" "$sources"; then
+        sudo cp "$sources" "$only/sources.list.d/"
+      elif [ -f "$sources" ]; then
+        echo "nk-apt-install: not reading ${sources##*/}, which names no Ubuntu mirror" >&2
+      fi
+    done
+    if [ ! -s "$only/sources.list" ] && [ -z "$(ls -A "$only/sources.list.d")" ]; then
+      echo "::error::nk-apt-install: no apt source names the Ubuntu mirror list" >&2
+      exit 1
+    fi
+    printf '%s\n' "Dir::Etc::SourceList \"$only/sources.list\";" "Dir::Etc::SourceParts \"$only/sources.list.d\";" \
+      | sudo tee "$only/apt.conf" >/dev/null
+    apt_config=(env "APT_CONFIG=$only/apt.conf")
+    # Only the network phases are killed when slow: the index update and a --download-only
+    # install. The real install then unpacks and configures from the local archive with no kill
+    # timeout (the job's own limit bounds it), because a kill while dpkg unpacks or configures
+    # leaves dpkg interrupted, and every later attempt would fail on "dpkg was interrupted"
+    # whichever mirror it used. A retry first finishes any such interrupted dpkg run.
+    for attempt in 1 2 3; do
+      printf '%s\n' "${reachable[@]}" | sudo tee "$list" >/dev/null
+      echo "nk-apt-install: attempt $attempt of 3, mirrors in order: ${reachable[*]}"
+      if { [ "$attempt" -eq 1 ] || sudo dpkg --configure -a; } \
+          && sudo "${apt_config[@]}" timeout 180 apt-get update \
+          && sudo "${apt_config[@]}" timeout 480 apt-get install -y --download-only "${options[@]}" "${missing[@]}" \
+          && sudo "${apt_config[@]}" apt-get install -y "${options[@]}" "${missing[@]}"; then
+        exit 0
+      fi
+      reachable=("${reachable[@]:1}" "${reachable[0]}")
+    done
+    echo "::error::nk-apt-install: installing ${missing[*]} failed on every attempt" >&2
+    exit 1
+
+  # One package folder from a bundle (bin/ and toolchain.json): the bundle, source/ as this commit has it,
+  # the pages a player needs at the top and, for Windows, the build tools in prereqs/. Every package holds
+  # bin/portable.txt, so a dev build keeps its library, saves and settings in its own bin/data.
+  #   bash -c "$NK_NIGHTLY_LAYOUT" nk-layout BUNDLE LAYOUT PLAYER-NAME [PREREQS]
+  NK_NIGHTLY_LAYOUT: |
+    set -euo pipefail
+    bundle="$1" layout="$2" player="$3" prereqs="${4:-}"
+    mkdir -p "$layout"
+    cp -R "$bundle/." "$layout/"
+    "$PYTHON" -c 'import sys; from pathlib import Path; sys.path.insert(0, "tools"); import stage_install; stage_install.export_source(Path.cwd(), Path(sys.argv[1]))' "$layout/source"
+    cp LICENSE NOTICE.md CREDITS.md recomplauncher.json "$layout/"
+    cp -R "$layout/bin/THIRD_PARTY_NOTICES" "$layout/bin/THIRD_PARTY_NOTICES.txt" \
+      "$layout/bin/SOURCE.txt" "$layout/bin/RELINK.md" "$layout/"
+    if [ -n "$prereqs" ]; then
+      cp -R "$prereqs" "$layout/prereqs"
+    fi
+    {
+      echo "Nakagawa Recomp, nightly dev build ${NIGHTLY_DATE:?}, commit ${NIGHTLY_SHORT:?}"
+      echo
+      echo "An automatic build of the newest code. Nobody has tested it, so things can be broken."
+      echo "Extract everything into a new folder. This can take a few minutes."
+      echo "Open the bin folder and run $player."
+      echo "Your games, saves and settings for this build stay in the folder bin/data."
+      echo "To play a PSP game, you need your own copy."
+    } > "$layout/START HERE.txt"
+
+  # The two scans of docs/PREVIEW_RELEASE.md ("Before a maintainer treats the zip as publishable"): no file
+  # of a game's or a key's kind, and no private path or build folder outside source/. toolchain.json is
+  # the record of the hosted machine's tools and names their folders, in the release as well.
+  #   python -c "$NK_NIGHTLY_SCAN" PACKAGE BUILD-FOLDER...
+  NK_NIGHTLY_SCAN: |
+    import re, sys
+    from pathlib import Path
+    package = Path(sys.argv[1])
+    forbidden = re.compile(r"\.(iso|prx|elf|pbp|cso|sfo|bin|edat|pmf|at3|vag|gim|psar|chd|dax|sav|key|pgf|pgd)$", re.I)
+    private = re.compile(rb"[A-Z]:([\\/][^\r\n]*)?[\\/](private|\.codex)([\\/]|$)", re.I | re.M)
+    roots = {spelling.lower().encode() for root in sys.argv[2:] if root
+             for spelling in (root, root.replace("\\", "/"), root.replace("/", "\\"), root.replace("\\", "\\\\"))}
+    files = [path for path in package.rglob("*") if path.is_file()]
+    if len(files) < 1000 or not roots:
+        sys.exit(f"NIGHTLY_SCAN_EMPTY: {len(files)} files, {len(roots)} build folders")
+    problems = []
+    for path in files:
+        name = path.relative_to(package).as_posix()
+        if forbidden.search(name) and not re.match(r"bin/font/nk[^/]*\.pgf$", name):
+            problems.append(f"NIGHTLY_FORBIDDEN_FILE: {name}")
+        if name.startswith("source/"):
+            continue
+        data = path.read_bytes()
+        folded = data.lower()
+        if private.search(data) or name != "toolchain.json" and any(root in folded for root in roots):
+            problems.append(f"NIGHTLY_PRIVATE_PATH: {name}")
+    print("\n".join(problems) or f"NIGHTLY_SCAN status=PASS files={len(files)}")
+    sys.exit(1 if problems else 0)
+
+  # A source-owned title for the check: the display guest of tools/test_player_package_route.py on a made-up
+  # disc, and its manifest in the package's own data folder, where the player and the build look for titles.
+  #   python -c "$NK_NIGHTLY_TITLE" PACKAGE FOLDER
+  NK_NIGHTLY_TITLE: |
+    import json, subprocess, sys
+    from pathlib import Path
+    source, data, folder = Path(sys.argv[1], "source"), Path(sys.argv[1], "bin", "data"), Path(sys.argv[2])
+    sys.path.insert(0, str(source / "tools"))
+    import test_player_package_route as route
+    subprocess.run([sys.executable, str(source / "tests/fixtures/display_smoke/generate.py"), "generate",
+                    "--out-dir", str(folder / "guest"), "--frames", str(route.FRAMES)], check=True)
+    guest = route.align_executable((folder / "guest" / "guest.prx").read_bytes())
+    route.create_test_iso_with_modules(folder / f"{route.DISC_ID}.iso",
+                                       route.fixed_address_exec_elf(guest, route.DISPLAY_SMOKE_BASE),
+                                       sysdir_modules={}, usrdir_modules={}, disc_id=route.DISC_ID)
+    manifest = route.synthetic_manifest()
+    (data / manifest["filesystem"]["data_root"]).mkdir(parents=True)
+    (data / "manifests").mkdir()
+    (data / "manifests" / "nightly-check.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (folder / "disc-id").write_text(route.DISC_ID, encoding="ascii")
+
+  # Everything a finished package must pass, on a fresh machine as a player has: its checksums, the scans,
+  # and the packaged player alone, without a window. The player draws its first page, then takes a
+  # source-owned disc image through --prepare, the route a launcher uses, which builds the game from the
+  # package's own source/ and, on Windows, with nothing but the package's own prereqs/. Only a clean
+  # environment is passed on. All it wrote must be in bin/data, and nothing in the user's own folders.
+  #   bash -c "$NK_NIGHTLY_CHECK" nk-check windows-x64|linux-x64
+  NK_NIGHTLY_CHECK: |
+    set -euo pipefail
+    kind="$1"
+    temp="${RUNNER_TEMP//\\//}"
+    root="nakagawa-recomp-$NIGHTLY_NAME-$kind"
+    cd "$temp/download"
+    sha256sum --check --strict ./*.sha256
+    mkdir "$temp/unpacked"
+    case "$kind" in
+      windows-x64) python -m zipfile -e "$root.zip" "$temp/unpacked/$root" ;;
+      linux-x64) tar -xzf "$root.tar.gz" -C "$temp/unpacked" ;;
+    esac
+    package="$temp/unpacked/$root"
+    (cd "$package" && sha256sum --quiet --check --strict SHA256SUMS.txt)
+    test -f "$package/bin/portable.txt"
+    test -f "$package/source/tools/nk_cli.py"
+    ls -l "$package"
+
+    echo "The build ran on a hosted machine with these same folders."
+    python -c "$NK_NIGHTLY_SCAN" "$package" "$RUNNER_TEMP" "$GITHUB_WORKSPACE" "$HOME" "${USERPROFILE:-}"
+
+    work="$temp/work"
+    mkdir -p "$work/user" "$work/tmp"
+    PYTHONDONTWRITEBYTECODE=1 python -c "$NK_NIGHTLY_TITLE" "$package" "$work/title"
+    clean=(env -i HOME="$work/user" SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy)
+    if [ "$kind" = windows-x64 ]; then
+      # The player also looks for tools in MSYS2's default folder, whatever PATH says.
+      mv /c/msys64 /c/msys64-put-aside
+      player="$package/bin/nakagawa_player.exe"
+      system=/c/Windows/System32
+      clean+=(PATH="$system:/c/Windows:$system/Wbem:$system/WindowsPowerShell/v1.0"
+        OS=Windows_NT SystemRoot="$SYSTEMROOT" SystemDrive=C: ComSpec="$COMSPEC" PATHEXT=".COM;.EXE;.BAT;.CMD"
+        NUMBER_OF_PROCESSORS="$NUMBER_OF_PROCESSORS" PROCESSOR_ARCHITECTURE=AMD64
+        USERPROFILE="$work/user" APPDATA="$work/user/roaming" LOCALAPPDATA="$work/user/local"
+        TEMP="$work/tmp" TMP="$work/tmp")
+      mkdir -p "$work/user/roaming" "$work/user/local"
+    else
+      if ldconfig -p | grep -q libSDL3; then
+        echo "NIGHTLY_CHECK_INVALID: this machine has an SDL3 of its own" >&2
+        exit 1
+      fi
+      player="$package/bin/nakagawa_player"
+      clean+=(PATH="$(dirname "$(command -v python)"):/usr/bin:/bin" TMPDIR="$work/tmp")
+    fi
+    cd "$work"
+    timeout 120s "${clean[@]}" "$player" --screenshot "$work/player.bmp"
+    test "$(head -c 2 player.bmp)" = BM
+    test "$(wc -c < player.bmp)" -gt 100000
+    disc="$(cat "$work/title/disc-id")"
+    status=0
+    timeout 1800s "${clean[@]}" "$player" --prepare "--expect-disc=$disc" "--game=$work/title/$disc.iso" \
+      > prepare.log 2>&1 || status=$?
+    tail -n 60 prepare.log
+    if [ "$status" -ne 0 ]; then
+      find "$package/bin/data" -name 'build_*.log' -exec tail -n 60 {} +
+      exit "$status"
+    fi
+    grep -Fq "PREPARE_RESULT status=PASS disc_id=$disc" prepare.log
+    test -s "$package/bin/data/packages/$disc/package.json"
+    written="$(find "$work/user" -iname '*nakagawa*')"
+    if [ -n "$written" ]; then
+      printf 'NIGHTLY_NOT_PORTABLE: %s\n' "$written" >&2
+      exit 1
+    fi
+
+jobs:
+  plan:
+    name: Name the build
+    if: ${{ github.repository == 'Jstar269/Nakagawa-Recomp' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      name: ${{ steps.plan.outputs.name }}
+      date: ${{ steps.plan.outputs.date }}
+      title_date: ${{ steps.plan.outputs.title_date }}
+      short: ${{ steps.plan.outputs.short }}
+      sources_url: ${{ steps.plan.outputs.sources_url }}
+    steps:
+      # The nightly is up to date only when its tag is this commit and the page and every file name it, so
+      # a run that stopped halfway through publishing is finished by the next one.
+      # The prerequisite sources: the latest release offers them, and its archive serves this build too while
+      # both commits pin the same prerequisites. Otherwise sources_url stays empty and the build makes its own.
+      - name: Name the build, and see whether there is anything new
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          short="${GITHUB_SHA:0:7}"
+          now="$(date -u +%s)"
+          build=true
+          tagged="$(gh api "repos/$GH_REPO/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)"
+          if [ "$FORCE" != true ] && [ "$tagged" = "$GITHUB_SHA" ]; then
+            complete="$(SHORT="$short" gh api "repos/$GH_REPO/releases/tags/nightly" --jq '
+              (.body | contains(env.SHORT)) and (.assets | length >= 4)
+              and all(.assets[]; .state == "uploaded" and (.name | contains("-" + env.SHORT + "-")))' || true)"
+            if [ "$complete" = true ]; then
+              build=false
+              echo "The newest nightly already is $GITHUB_SHA: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          pins() { gh api "repos/$GH_REPO/contents/assets/prereq_manifest.json?ref=$1" --jq .sha; }
+          sources_url=""
+          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+          if [ "$(pins "$latest")" = "$(pins "$GITHUB_SHA")" ]; then
+            sources_url="$(gh api "repos/$GH_REPO/releases/latest" --jq '
+              [.assets[] | select(.name | endswith("-prerequisite-sources.zip")) | .browser_download_url][0] // ""')"
+          fi
+          {
+            echo "build=$build"
+            echo "name=nightly-$(date -u -d "@$now" +%Y%m%d)-$short"
+            echo "date=$(date -u -d "@$now" +%Y-%m-%d)"
+            echo "title_date=$(date -u -d "@$now" +'%B %-d, %Y')"
+            echo "short=$short"
+            echo "sources_url=$sources_url"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # The build steps of this job and of `linux` are those of the release's candidate jobs in
+  # provenance-attestation.yml, which explains them; a static test keeps the copied steps equal.
+  windows:
+    name: Windows package
+    needs: [plan]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      SR_SOURCE_COMMIT: ${{ github.sha }}
+      VULKAN_SDK: /ucrt64
+      MSYS2_PATH_TYPE: inherit
+      NIGHTLY_NAME: ${{ needs.plan.outputs.name }}
+      NIGHTLY_DATE: ${{ needs.plan.outputs.date }}
+      NIGHTLY_SHORT: ${{ needs.plan.outputs.short }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Windows CPython 3.15.3
+        id: windows-cpython
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+          architecture: x64
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-sdl3-ttf
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+
+      - name: Pin the Windows Python toolchain (CPython 3.15.3)
+        shell: pwsh
+        env:
+          PYTHON_EXE: ${{ steps.windows-cpython.outputs.python-path }}
+        run: |
+          $version = & $env:PYTHON_EXE -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
+          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.3") {
+            throw "Expected Windows CPython 3.15.3, got '$version'"
+          }
+          $pythonPath = $env:PYTHON_EXE.Replace('\', '/')
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "PYTHON=$pythonPath`n", $utf8NoBom)
+
+      - name: Install SDL3 from the Windows prerequisite lock
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euo pipefail
+          package=mingw-w64-ucrt-x86_64-sdl3
+          archive="$(cygpath -u "$RUNNER_TEMP")/nk-sdl3.pkg.tar.zst"
+          version="$("$PYTHON" -B - "$package" "$(cygpath -m "$archive")" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          from tools.nk_core.prereq_fetcher import download_verified_item
+
+          package, archive = sys.argv[1:]
+          manifest = json.loads(Path("assets/prereq_manifest.json").read_text(encoding="utf-8"))
+          matches = [item for item in manifest["artifacts"] if item["id"] == package and item["status"] == "ready"]
+          if len(matches) != 1:
+              raise SystemExit(f"SDL3_PACKAGE_LOCK_INVALID: expected one ready entry for {package}")
+          item = matches[0]
+          download_verified_item(item, Path(archive))
+          print(item["version"])
+          PY
+          )"
+          pacman -U --noconfirm "$archive"
+          if ! installed="$(pacman -Q "$package")" || [[ "$installed" != "$package $version" ]]; then
+            echo "SDL3_PACKAGE_VERSION_MISMATCH: expected $package $version, got ${installed:-missing}" >&2
+            exit 1
+          fi
+
+      - name: Keep only the UCRT64 toolchain on PATH
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euo pipefail
+          IFS=';' read -r -a exts <<< "${PATHEXT:-.COM;.EXE;.BAT;.CMD}"
+          exts=('' "${exts[@]}")
+          kept=()
+          IFS=: read -r -a entries <<< "$PATH"
+          for dir in "${entries[@]}"; do
+            case "$dir" in
+              '') continue ;;
+              "$MINGW_PREFIX"/*|/usr/*|/bin) kept+=("$dir"); continue ;;
+            esac
+            for tool in gcc g++ make mingw32-make; do
+              for ext in "${exts[@]}"; do
+                if [ -e "$dir/$tool$ext" ]; then
+                  echo "dropped from PATH: $dir ($tool$ext)"
+                  continue 3
+                fi
+              done
+            done
+            kept+=("$dir")
+          done
+          (IFS=:; printf '%s' "${kept[*]}") > "$(cygpath -u "$RUNNER_TEMP")/nk-toolchain-path"
+
+      - name: Record the toolchain used for these binaries
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euo pipefail
+          PATH="$(cat "$(cygpath -u "$RUNNER_TEMP")/nk-toolchain-path")"
+          export PATH
+          command -v git
+          command -v gcc mingw32-make
+          "$PYTHON" --version
+          toolchain_json="$(cygpath -u "$RUNNER_TEMP")/nakagawa-toolchain.json"
+          "$PYTHON" tools/record_toolchain.py \
+            --require-clean-tree \
+            --output "$toolchain_json" \
+            --msys-path "$(cygpath -m "$MINGW_PREFIX/bin")" \
+            --vulkan-sdk "$(cygpath -m "$VULKAN_SDK")"
+          test -s "$toolchain_json"
+          echo "NAKAGAWA_TOOLCHAIN_JSON=$toolchain_json" >> "$GITHUB_ENV"
+
+      - name: Build the player
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PATH="$(cat "$(cygpath -u "$RUNNER_TEMP")/nk-toolchain-path")"
+          export PATH
+          command -v pwsh
+          mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 player project-fonts
+
+      - name: Stage the player and its runtime files
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PATH="$(cat "$(cygpath -u "$RUNNER_TEMP")/nk-toolchain-path")"
+          export PATH
+          bundle="$(cygpath -m "$RUNNER_TEMP")/bundle"
+          mkdir -p "$bundle/bin"
+          cp build/nakagawa_player.exe "$bundle/bin/"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/copy_build_assets.ps1 \
+            -BuildDir "$bundle/bin" \
+            -ProjectFontDir "$(cygpath -m "$PWD/build/project-font")" \
+            -Sdl3DllPath "$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")" \
+            -ExcludeOptionalFonts
+          "$PYTHON" tools/stage_runtime_dlls.py --target "$bundle/bin" --include-ui-fonts --runtime-manifest
+          "$PYTHON" tools/stage_runtime_dlls.py --target "$bundle/bin" --verify-runtime-manifest \
+            --require-identical "SDL3.dll=$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")"
+          test -s "$bundle/bin/assets/fonts/ui/manifest.json"
+          cp "$NAKAGAWA_TOOLCHAIN_JSON" "$bundle/toolchain.json"
+          : > "$bundle/bin/portable.txt"
+
+      # ci.yml's cache of the same archives; staging checks each one's pinned size and SHA-256 before use.
+      - name: Restore the pinned prerequisite archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\prereq-archives
+          key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}
+
+      # The release's own writer: two folders assembled apart, the finished ZIP audited member by member
+      # against the second one, the bundle and the pinned prerequisites. The scan for original game bytes
+      # needs private inputs, so it does not run here and the writer's line says NOT_RUN.
+      - name: Write the Windows ZIP
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PATH="$(cat "$(cygpath -u "$RUNNER_TEMP")/nk-toolchain-path")"
+          export PATH
+          temp="$(cygpath -m "$RUNNER_TEMP")"
+          "$PYTHON" -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json \
+            --bundle-dest "$temp/prereqs" --download-cache "$temp/prereq-archives"
+          for layout in reference stage; do
+            bash -c "$NK_NIGHTLY_LAYOUT" nk-layout "$temp/bundle" "$temp/$layout" nakagawa_player.exe "$temp/prereqs"
+          done
+          mkdir -p "$temp/out"
+          zip="nakagawa-recomp-$NIGHTLY_NAME-windows-x64.zip"
+          "$PYTHON" tools/stage_install.py --portable-zip "$temp/out/$zip" --zip-stage "$temp/stage" \
+            --revision "$GITHUB_SHA" --artifact-reference "$temp/reference" --approved-bundle "$temp/bundle" \
+            --approved-prereqs "$temp/prereqs"
+          cd "$temp/out"
+          sha256sum --text "$zip" > "$zip.sha256"
+          cat "$zip.sha256"
+
+      - name: Write the prerequisite source archive, when no release offers these pins
+        if: ${{ needs.plan.outputs.sources_url == '' }}
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          temp="$(cygpath -m "$RUNNER_TEMP")"
+          sources="nakagawa-recomp-$NIGHTLY_NAME-prerequisite-sources.zip"
+          "$PYTHON" -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json \
+            --source-archive "$temp/out/$sources" --download-cache "$temp/prereq-sources"
+          cd "$temp/out"
+          sha256sum --text "$sources" > "$sources.sha256"
+
+      - name: Keep the package for the next jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-windows-x64
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  linux:
+    name: Linux package
+    needs: [plan]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      SR_SOURCE_COMMIT: ${{ github.sha }}
+      NK_LINUX_GLIBC: "2.39"
+      SDL3_VERSION: "3.4.22"
+      SDL3_COMMIT: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+      SDL3_TTF_VERSION: "3.2.2"
+      SDL3_TTF_COMMIT: a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b
+      PYTHON: python
+      NIGHTLY_NAME: ${{ needs.plan.outputs.name }}
+      NIGHTLY_DATE: ${{ needs.plan.outputs.date }}
+      NIGHTLY_SHORT: ${{ needs.plan.outputs.short }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm the glibc baseline of this runner
+        run: |
+          set -euo pipefail
+          glibc="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
+          if [ "$glibc" != "$NK_LINUX_GLIBC" ]; then
+            echo "LINUX_GLIBC_BASELINE_MISMATCH: this runner has glibc $glibc, the release baseline is $NK_LINUX_GLIBC" >&2
+            exit 1
+          fi
+
+      - name: Set up CPython 3.15.3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Install the build tools and the desktop development packages
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git \
+            libvulkan-dev libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev \
+            libx11-dev libxext-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \
+            libxrandr-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libdecor-0-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libudev-dev libdbus-1-dev libibus-1.0-dev
+
+      - name: Build the pinned SDL3 with the desktop backends
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF \
+            -DSDL_VULKAN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_OFFSCREEN=ON \
+            -DSDL_X11=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_LIBDECOR=ON \
+            -DSDL_PIPEWIRE=ON -DSDL_PULSEAUDIO=ON -DSDL_ALSA=ON \
+            -DSDL_LIBUDEV=ON -DSDL_DBUS=ON
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel 2
+          sudo cmake --install "$RUNNER_TEMP/SDL/build"
+          sudo ldconfig
+          test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
+
+      - name: Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/SDL_ttf" rev-parse HEAD)" = "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH=/usr/local -DBUILD_SHARED_LIBS=ON \
+            -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON \
+            -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel 2
+          sudo cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+          sudo ldconfig
+          test "$(pkg-config --modversion sdl3-ttf)" = "$SDL3_TTF_VERSION"
+
+      - name: Record the toolchain used for these binaries
+        run: |
+          set -euo pipefail
+          command -v git gcc g++ make
+          python --version
+          toolchain_json="$RUNNER_TEMP/nakagawa-toolchain.json"
+          python tools/record_toolchain.py \
+            --require-clean-tree \
+            --output "$toolchain_json" \
+            --msys-path "$(dirname "$(command -v gcc)")" \
+            --vulkan-sdk /usr
+          test -s "$toolchain_json"
+          echo "NAKAGAWA_TOOLCHAIN_JSON=$toolchain_json" >> "$GITHUB_ENV"
+
+      - name: Build the player
+        run: |
+          set -euo pipefail
+          make --no-print-directory CC=gcc PYTHON=python player
+          test -x build/nakagawa_player
+
+      - name: Stage the player and its runtime files
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle"
+          python tools/stage_install.py --dest "$RUNNER_TEMP/nk-linux-install" --player build/nakagawa_player
+          mkdir -p "$bundle"
+          cp -a "$RUNNER_TEMP/nk-linux-install/bin" "$bundle/bin"
+          python tools/stage_runtime_dlls.py --target "$bundle/bin" --verify-runtime-manifest
+          python tools/stage_runtime_dlls.py --target "$bundle/bin" --verify-desktop-backends
+          cmp "$(readlink -f /usr/local/lib/libSDL3.so.0)" "$bundle/bin/libSDL3.so.0"
+          cmp "$(readlink -f /usr/local/lib/libSDL3_ttf.so.0)" "$bundle/bin/libSDL3_ttf.so.0"
+          # Ubuntu 24.04 packages no SDL3: a game's build there needs the headers the package carries.
+          mkdir -p "$bundle/bin/include"
+          cp -r /usr/local/include/SDL3 "$bundle/bin/include/SDL3"
+          test -s "$bundle/bin/include/SDL3/SDL.h"
+          test -s "$bundle/bin/assets/fonts/ui/manifest.json"
+          cp "$NAKAGAWA_TOOLCHAIN_JSON" "$bundle/toolchain.json"
+          : > "$bundle/bin/portable.txt"
+
+      - name: Check the glibc symbol versions the bundle needs
+        run: |
+          set -euo pipefail
+          status=0
+          while IFS= read -r -d '' file; do
+            if [ "$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
+              continue
+            fi
+            newest="$(objdump -T "$file" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+            if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$NK_LINUX_GLIBC" | sort -V | tail -n 1)" != "$NK_LINUX_GLIBC" ]; then
+              echo "LINUX_GLIBC_BASELINE_EXCEEDED: $file needs GLIBC_$newest, newer than $NK_LINUX_GLIBC" >&2
+              status=1
+            fi
+          done < <(find "$RUNNER_TEMP/bundle/bin" -type f -print0)
+          exit "$status"
+
+      # As for the ZIP. No prereqs/: as in the release, a Linux build uses the system's compiler and Make.
+      - name: Write the Linux archive
+        run: |
+          set -euo pipefail
+          for layout in reference stage; do
+            bash -c "$NK_NIGHTLY_LAYOUT" nk-layout "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/$layout" nakagawa_player
+          done
+          mkdir -p "$RUNNER_TEMP/out"
+          archive="nakagawa-recomp-$NIGHTLY_NAME-linux-x64.tar.gz"
+          python tools/stage_install.py --portable-tar "$RUNNER_TEMP/out/$archive" \
+            --archive-stage "$RUNNER_TEMP/stage" --revision "$GITHUB_SHA" \
+            --artifact-reference "$RUNNER_TEMP/reference" --approved-bundle "$RUNNER_TEMP/bundle"
+          cd "$RUNNER_TEMP/out"
+          sha256sum "$archive" > "$archive.sha256"
+          cat "$archive.sha256"
+
+      - name: Keep the package for the next jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-linux-x64
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  check_windows:
+    name: Check the Windows package
+    needs: [plan, windows]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      NIGHTLY_NAME: ${{ needs.plan.outputs.name }}
+    steps:
+      - name: Set up CPython 3.15.3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Download the finished package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-windows-x64
+          path: ${{ runner.temp }}/download
+
+      - name: Unpack it, scan it, start it and build a title with it
+        shell: bash
+        run: bash -c "$NK_NIGHTLY_CHECK" nk-check windows-x64
+
+  check_linux:
+    name: Check the Linux package
+    needs: [plan, linux]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      NIGHTLY_NAME: ${{ needs.plan.outputs.name }}
+    steps:
+      - name: Set up CPython 3.15.3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      # What docs/SETUP.md asks of a Linux player for building a game, besides CPython.
+      - name: Install the compiler and the Vulkan development files
+        timeout-minutes: 30
+        run: bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends build-essential libvulkan-dev
+
+      - name: Download the finished package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-linux-x64
+          path: ${{ runner.temp }}/download
+
+      - name: Unpack it, scan it, start it and build a title with it
+        shell: bash
+        run: bash -c "$NK_NIGHTLY_CHECK" nk-check linux-x64
+
+  attest:
+    name: Attest the packages
+    needs: [plan, check_windows, check_linux]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      attestations: write
+      id-token: write
+    steps:
+      - name: Download the checked packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: nightly
+
+      - name: Attest them
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            nightly/*.zip
+            nightly/*.tar.gz
+          push-to-registry: false
+          create-storage-record: false
+
+  publish:
+    name: Renew the nightly pre-release
+    needs: [plan, attest]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download the checked packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: nightly
+
+      # One pre-release and one tag, both named `nightly`, and no other is ever touched. The order keeps a
+      # working download at every moment: the new files, the tag, the page, and only then the old files go.
+      # The tag moves by a fast-forward (force=false), the only move the repository's tag ruleset allows.
+      - name: Renew the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: ${{ needs.plan.outputs.name }}
+          DATE: ${{ needs.plan.outputs.date }}
+          TITLE_DATE: ${{ needs.plan.outputs.title_date }}
+          SHORT: ${{ needs.plan.outputs.short }}
+          SOURCES_URL: ${{ needs.plan.outputs.sources_url }}
+        run: |
+          set -euo pipefail
+          cd nightly
+          files=()
+          names=("nakagawa-recomp-$NAME-windows-x64.zip" "nakagawa-recomp-$NAME-linux-x64.tar.gz")
+          if [ -z "$SOURCES_URL" ]; then
+            sources="nakagawa-recomp-$NAME-prerequisite-sources.zip"
+            names+=("$sources")
+            SOURCES_URL="$GITHUB_SERVER_URL/$GH_REPO/releases/download/nightly/$sources"
+          fi
+          for name in "${names[@]}"; do
+            files+=("$name" "$name.sha256")
+          done
+          test "$(find . -type f | wc -l)" -eq "${#files[@]}"
+          for name in "${names[@]}"; do
+            test "$(cut -d' ' -f1 "$name.sha256")" = "$(sha256sum < "$name" | cut -d' ' -f1)"
+          done
+
+          title="Nightly dev build, $TITLE_DATE"
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          An automatic build of the newest code, made every night. Nobody has tested it, so things can be broken.
+
+          - It keeps its games, saves and settings in its own folder and doesn't touch your normal Nakagawa.
+          - For normal playing, take the [latest release]($GITHUB_SERVER_URL/$GH_REPO/releases/latest).
+          - If something goes wrong, [report it]($GITHUB_SERVER_URL/$GH_REPO/issues/new/choose) and name this build: $DATE, $SHORT.
+          - You need your own copy of each game. No game data is included.
+
+          The Windows package includes build tools made by others. Their source code: [prerequisite sources]($SOURCES_URL).
+          NOTES
+
+          # Prints nothing when it is not there. Any answer but "not found" is an error, never "not there".
+          optional() {
+            local answer
+            if answer="$(gh api "$1" --jq "$2" 2>"$RUNNER_TEMP/error")"; then
+              printf '%s' "$answer"
+            elif ! grep -Fq 'HTTP 404' "$RUNNER_TEMP/error"; then
+              cat "$RUNNER_TEMP/error" >&2
+              return 1
+            fi
+          }
+          page="repos/$GH_REPO/releases/tags/nightly"
+          old="$(optional "repos/$GH_REPO/git/ref/tags/nightly" .object.sha)"
+          release="$(optional "$page" '"\(.tag_name) prerelease=\(.prerelease) draft=\(.draft)"')"
+          if [ -n "$old" ]; then
+            moved="$(gh api "repos/$GH_REPO/compare/$old...$GITHUB_SHA" --jq .status)"
+            if [ "$moved" != ahead ] && [ "$moved" != identical ]; then
+              echo "::error::the tag nightly is at $old, and $GITHUB_SHA is $moved, not ahead of it"
+              exit 1
+            fi
+          fi
+          if [ -n "$release" ]; then
+            if [ "$release" != "nightly prerelease=true draft=false" ]; then
+              echo "::error::expected the pre-release nightly, found $release: a person must look at it"
+              exit 1
+            fi
+            present="$(gh api "$page" --jq '.assets[] | "\(.id) \(.name)"')"
+            gh release upload nightly "${files[@]}" --clobber
+          fi
+          if [ -n "$old" ]; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=false --silent
+          fi
+          if [ -n "$release" ]; then
+            gh release edit nightly --title "$title" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
+            while read -r id name; do
+              if [ -n "$id" ] && [[ " ${files[*]} " != *" $name "* ]]; then
+                gh api -X DELETE "repos/$GH_REPO/releases/assets/$id" --silent
+              fi
+            done <<<"$present"
+          else
+            gh release create nightly "${files[@]}" --target "$GITHUB_SHA" --title "$title" \
+              --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
+          fi
+          echo "$title: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"
