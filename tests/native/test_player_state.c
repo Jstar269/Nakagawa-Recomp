@@ -58013,6 +58013,15 @@ static void test_memstick_stock_restart(const char *self) {
         if (!orphan) {
             memstick_old_files_unchanged(old, 3u);
             assert(nk_remove_utf8(kept) == 0);
+            /* A change in either old folder keeps both, whichever would go first. */
+            for (size_t i = 0u; i < 3u; i += 2u) {
+                write_text_file(old[i].path, "changed after the move");
+                assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+                assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
+                assert(!player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+                write_text_file(old[i].path, i ? "retired game's loose save" : "first save");
+                memstick_old_files_unchanged(old, 3u);
+            }
             assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
             assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
             assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
