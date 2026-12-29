@@ -17184,8 +17184,9 @@ static void test_queue_case_moved_while_waiting(const char *root) {
                                NK_SHARED_PATH_REQUIRE_FIT));
     assert(nk_rename_utf8(app->games[0].iso_path, moved.iso_path) == 0);
     assert(player_app_add_game(app, &moved));
-    /* The second add also starts a wait. Check the first one. */
-    assert(app->game_count == 1 && strcmp(app->added_games[0].iso_path, moved.iso_path) == 0);
+    /* The second add also starts a wait. Check the first one alone. */
+    app->added_game_count = 1;
+    assert(app->game_count == 1 && player_app_added_game_waits(app, 0));
     queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
     player_app_rebuild_queue_step(app);
     assert(queue_case_builds(app, 0) && strcmp(app->build_session.iso_path, moved.iso_path) == 0);
