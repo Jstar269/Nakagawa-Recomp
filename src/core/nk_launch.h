@@ -106,6 +106,7 @@ typedef struct {
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
+    int second_screen_pct;  /* Android status text size, zero when off */
     bool pause_in_background; /* SR_PAUSE_IN_BACKGROUND: the pause menu opens when the player
                                  goes to another window (#5865) */
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */

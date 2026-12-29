@@ -1296,6 +1296,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_MOVE "Move"
 #define NK_UI_EN_SETTINGS_MUSIC_VOLUME "Music volume"
 #define NK_UI_EN_SETTINGS_SAVE_BACKUPS "Auto save backups"
+#define NK_UI_EN_SETTINGS_SECOND_SCREEN "Show game status on the second screen"
+#define NK_UI_EN_SETTINGS_HELP_SECOND_SCREEN "Experimental. Starts with the next game."
 #define NK_UI_EN_SETTINGS_PAUSE_IN_BACKGROUND "Pause in background"
 #define NK_UI_EN_SETTINGS_NEW_CONSOLE_ID "New console ID"
 #define NK_UI_EN_SETTINGS_NEXT_TAB "Next tab"

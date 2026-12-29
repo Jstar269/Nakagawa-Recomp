@@ -76,6 +76,10 @@ bool nk_overlay_system_choice(const char *choice, bool system);
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#if defined(__ANDROID__) && defined(SR_SDL3VK) && !defined(SR_LITE_PROFILE)
+#include <SDL3/SDL_system.h>
+#include <jni.h>
+#endif
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
 #ifdef SR_SDL3VK
@@ -217,6 +221,64 @@ static void gui_toast_unlock(void) {
     atomic_flag_clear_explicit(&s_gui_toast_lock, memory_order_release);
 }
 
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+/* One process per game. The toast lock also covers the last heading after the toast is gone.
+ * Only the presenter writes the count. No JNI or lock on a frame. */
+typedef struct {
+    char title[SR_WINDOW_TITLE_GAME_MAX + 1];
+    char mode[sizeof("Authentic")];
+    char notice[GUI_TOAST_HEAD_MAX];
+} GameStatus;
+static GameStatus s_status;
+static atomic_uint s_status_frames;
+static atomic_bool s_status_watched;
+
+static void status_notice(const char *head) {
+    if (s_status.mode[0]) sr_window_title_sanitize(head, s_status.notice, sizeof s_status.notice);
+}
+
+/* A decimal uint32, three line breaks and the three fields, including room for the terminator. */
+#define STATUS_CAP (sizeof("4294967295\n\n\n") + sizeof s_status)
+static int status_text(char *out, size_t size) {
+    gui_toast_lock();
+    const unsigned frames = atomic_load_explicit(&s_status_frames, memory_order_relaxed);
+    GameStatus copy = s_status;
+    gui_toast_unlock();
+    int n = snprintf(out, size, "%u\n%s\n%s\n%s", frames, copy.mode, copy.title, copy.notice);
+    return n > 0 && (size_t)n < size;
+}
+
+static jstring JNICALL status_read(JNIEnv *env, jclass cls, jboolean watching) {
+    (void)cls;
+    atomic_store_explicit(&s_status_watched, watching, memory_order_relaxed);
+    char text[STATUS_CAP];
+    if (!watching || !status_text(text, sizeof text)) return NULL;
+    return nk_platform_android_new_string(env, text, "game status", false);
+}
+
+/* SDL can load a package by path, without JNI_OnLoad. Register on its Java thread before play. */
+static void status_start(void) {
+    const char *size = getenv("NK_ANDROID_STATUS");
+    if (!size || (strcmp(size, "100") && strcmp(size, "125") && strcmp(size, "150"))) return;
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    jclass cls = env ? (*env)->FindClass(env, "io/github/jstar269/nakagawa/GameStatus") : NULL;
+    JNINativeMethod method = {"readStatus", "(Z)Ljava/lang/String;", (void *)status_read};
+    if (!cls || (*env)->RegisterNatives(env, cls, &method, 1) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        fprintf(stderr, "GAME_STATUS: could not connect to the second screen\n");
+    } else {
+        char title[sizeof s_status.title];
+        sr_window_title_from_env(title, sizeof title);
+        gui_toast_lock();
+        snprintf(s_status.title, sizeof s_status.title, "%s", title);
+        snprintf(s_status.mode, sizeof s_status.mode, "%s",
+                 g_ace_on ? ace_tier_name() : NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
+        gui_toast_unlock();
+    }
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+}
+#endif
+
 /* The oldest waiting message into head and text: 1, or 0 when none waits. */
 static int gui_toast_take(char *head, size_t head_size, char *text, size_t text_size) {
     int taken = 0;
@@ -263,6 +325,9 @@ void gui_toast(const char *head, const char *text) {
     GuiToast passed_over;
     int passed = 0;
     gui_toast_lock();
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+    status_notice(head);
+#endif
     const char *why = gui_toast_refusal();
     if (why) {
         gui_toast_unlock();
@@ -1046,6 +1111,11 @@ static int gui_memory_notice_ui_make(char *error, size_t error_size) {
 static void gui_memory_notice_check(void) {
     if (s_memory_notice.due || !gegpu_target_memory_failed()) return;
     s_memory_notice.due = 1;
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+    gui_toast_lock();
+    status_notice(NK_UI_STR(RUNTIME_MEMORY_NOTICE_HEAD));
+    gui_toast_unlock();
+#endif
     char error[256] = "";
     if (!gui_memory_notice_ui_make(error, sizeof error)) {
         s_memory_notice.unavailable = 1;
@@ -3392,6 +3462,11 @@ static void gui_report_render_path(bool vulkan_asked, bool vulkan_started, bool 
     s_render_notice.fallback = path.fallback;
     if (!render_notice_shows(&s_render_notice, 0)) return;
 #ifdef SR_SDL3VK
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+    gui_toast_lock();
+    status_notice(NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD));
+    gui_toast_unlock();
+#endif
     if (path.vulkan && !s_ui_ready) {
         char error[256] = "";
         if (!gui_ui_create(error, sizeof(error))) {
@@ -3491,6 +3566,9 @@ void gui_init(const char *title) {
         const char *v = getenv("SR_VIDEO");
         if (!v || strcmp(v, "gdi") != 0) {
             vulkan_asked = true;
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+            if (!s_headless_accept_requested) status_start();
+#endif
             if (sdl3vk_init(title)) {
 #ifdef SR_PUBLIC_SAFE
                 /* Only the public audio backend exports this query; without a
@@ -3998,6 +4076,10 @@ static void gui_headless_acceptance_record_present(int accepted) {
  * neither. A step of its own, so the selftest runs the code every flip ends with. */
 static void gui_present_flip(int accepted) {
     if (s_present_again) return;
+#if defined(__ANDROID__) && defined(SR_SDL3VK) && !defined(SR_LITE_PROFILE)
+    if (accepted && atomic_load_explicit(&s_status_watched, memory_order_relaxed))
+        atomic_fetch_add_explicit(&s_status_frames, 1u, memory_order_relaxed);
+#endif
     gui_headless_acceptance_record_present(accepted);
     /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
      * already paces vblanks to real time (the default): pacing twice on unaligned grids makes

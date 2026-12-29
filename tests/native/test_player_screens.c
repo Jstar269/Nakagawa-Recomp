@@ -18513,6 +18513,22 @@ static void test_settings_main_pause_in_background(int w, int h, int pct) {
         CHECK(!find_command(end_frame(ui), row + 2u, NK_UI_DRAW_TEXT, 0u),
               "Android does not show Pause in background");
     }
+    const NkUiId status = PLAYER_UI_ID_SETTINGS_SECOND_SCREEN;
+    NkUiRect box;
+    CHECK(!nk_ui_element_rect(ui, status, &box), "No second screen and off");
+    for (int on = 0; on < 2; ++on) {
+        model.has_second_screen = !on;
+        model.second_screen = on != 0;
+        nk_ui_focus(ui, status);
+        const NkUiDrawList *draw = NULL;
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            draw = end_frame(ui);
+        }
+        CHECK(nk_ui_element_rect(ui, status, &box), "Second screen connected or still on");
+        check_switch(draw, status, on != 0, false, density);
+    }
     nk_ui_destroy(ui);
 }
 

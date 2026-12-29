@@ -36,6 +36,7 @@
     X("NK_ANDROID_DISC", "string", "unset (the launcher sets it for the builder)", "core/nk_platform_posix.c", "Android only: the inherited descriptor of the disc document the builder reads, then a colon and its library key (#5867).") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
     X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
+    X("NK_ANDROID_STATUS", "number", "unset (off)", "gui.c", "Android only. Show game status on the second screen at the player's text size (100, 125 or 150 percent).") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
     X("NK_TEST_VRAMDUMP_LOG", "path", "unset (the self-test sets it for its child)", "hle_thread_selftest.c", "Test only: file the VRAM dump self-test's child (--vramdump-present-child) sends its standard error to.") \
     X("NK_VIDEOREC_FAKE_FFMPEG", "string", "unset (the self-test sets it per case)", "videorec_selftest.c", "How the videorec self-test, run as a fake FFmpeg, ends: enc= and mux= each ok, slow:MS, fail, dead or crash.") \

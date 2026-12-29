@@ -2130,6 +2130,73 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
 
+    def test_second_screen_text(self) -> None:
+        """#4007. Host data only. Use gui.c's toast queue and recomp.h's window title rules."""
+        cc = shutil.which("gcc")
+        if not cc or sys.platform != "linux":
+            self.skipTest("needs Linux and gcc")
+        gui = (ROOT / "src/rt/gui.c").read_text(encoding="utf-8")
+        queue = gui[gui.index("#define GUI_TOAST_QUEUE_MAX"):gui.index("static jstring JNICALL status_read")]
+        toast = gui[gui.index("/* The oldest waiting message"):gui.index("#ifdef SR_GUI_INPUT_PATH\n/* Keep boot")]
+        flip = gui[gui.index("static void gui_present_flip("):gui.index("    gui_headless_acceptance_record_present(")]
+        launch = (ROOT / "src/core/nk_launch.c").read_text(encoding="utf-8")
+        switch = launch[launch.index("    envp[env_count++] = env_vsync;"):launch.index("    /* Always set, as the display")]
+        probe = r"""
+#include "recomp.h"
+#include <assert.h>
+#define SR_GUI_PRESENT_SELFTEST
+#define SR_SDL3VK
+#define __ANDROID__
+#ifdef SR_SDL3VK
+""" + queue + "\n#endif\n" + toast + "\nstatic int s_present_again;\n" + flip + r"""
+}
+static void check_launch(int pct, int acceptance, const char *expected) {
+    struct { struct { int second_screen_pct, headless_accept_presented_frames, benchmark_mode; } config; }
+        run = {{pct, acceptance, 0}}, *session = &run;
+    const char *envp[3] = {"SR_ACE=off"}, *env_vsync = "SR_VSYNC=1";
+    int env_count = 1;
+""" + switch + r"""
+    assert(env_count == (expected ? 3 : 2));
+    assert(!strcmp(envp[0], "SR_ACE=off") && envp[1] == env_vsync);
+    assert(!expected || !strcmp(envp[2], expected));
+}
+int main(void) {
+    check_launch(0, 0, NULL);
+    check_launch(151, 0, NULL);
+    check_launch(125, 1, NULL);
+    check_launch(125, 0, "NK_ANDROID_STATUS=125");
+    gui_present_flip(1);
+    assert(!atomic_load(&s_status_frames));
+    char text[STATUS_CAP], head[GUI_TOAST_HEAD_MAX], body[GUI_TOAST_TEXT_MAX];
+    gui_toast("Save refused", "Private");
+    assert(!s_status.notice[0] && gui_toast_take(head, sizeof head, body, sizeof body));
+    assert(!strcmp(head, "Save refused") && !strcmp(body, "Private"));
+    strcpy(s_status.mode, "Authentic");
+    strcpy(s_status.title, "Game");
+    atomic_store(&s_status_watched, true);
+    for (int i = 0; i < 42; ++i) gui_present_flip(1);
+    gui_present_flip(0);
+    s_present_again = 1;
+    gui_present_flip(1);
+    gui_toast("Old", "Hidden");
+    gui_toast("Save\nrefused", "Private");
+    assert(status_text(text, sizeof text) && !strcmp(text, "42\nAuthentic\nGame\nSave refused"));
+    assert(!status_text(text, strlen(text)));
+    char huge[4096];
+    memset(huge, 'a', sizeof huge);
+    huge[sizeof huge - 1] = 0;
+    gui_toast(huge, "Private");
+    assert(status_text(text, sizeof text) && strlen(s_status.notice) == GUI_TOAST_HEAD_MAX - 1);
+    gui_toast("cut\xe2\x82", "");
+    assert(status_text(text, sizeof text) && !strcmp(s_status.notice, "cut"));
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "status"
+            subprocess.run([cc, "-std=c11", "-I", str(ROOT / "src/rt"), "-x", "c", "-", "-o", str(binary)],
+                           input=probe, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_title_play_state(self) -> None:
         """#5861. Android AudioManager and View contracts, with a fake title surface."""
         title = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java"
@@ -2141,8 +2208,15 @@ class AndroidAppContractTests(unittest.TestCase):
         java = shutil.which("java")
         if not java or not shutil.which("javac"):
             self.skipTest("a JDK is required")
+        status = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/GameStatus.java").read_text(encoding="utf-8")
+        status = status[status.index("final class GameStatus"):].replace(
+            "private static native String readStatus(boolean active);",
+            r"""private static int count;
+    private static String readStatus(boolean active) {
+        return (count += 30) + "\nAuthentic\nGame\nSave refused";
+    }""")
         methods = title[title.index("    private boolean mResumed"):title.index("    /** SDL3 always")]
-        probe = """import java.util.*;
+        probe = r"""import java.util.*;
 class Probe extends Host {
     static class AudioManager {
         static final int AUDIOFOCUS_GAIN_TRANSIENT = 2, AUDIOFOCUS_REQUEST_GRANTED = 1;
@@ -2158,15 +2232,13 @@ class Probe extends Host {
     }
     static class Log { static void w(String tag, String message) {} }
     static class NakagawaHost { static final String TAG = "test"; }
-    final AudioManager audio = new AudioManager();
-    AudioManager getSystemService(Class<?> type) { return audio; }
     void runOnUiThread(Runnable r) { r.run(); }
     final Probe mSurface = this;
     List<Rect> rects;
     int immediate;
     void requestUnbufferedDispatch(MotionEvent e) { immediate++; }
     void setSystemGestureExclusionRects(List<Rect> r) { rects = r; }
-""" + methods + """
+""" + methods + r"""
     public static void main(String[] args) {
         Probe p = new Probe();
         int[] pad = {0, 10, 60, 90, 900, 12, 960, 72};
@@ -2189,19 +2261,205 @@ class Probe extends Host {
         p.onResume();
         p.onPause();
         assert p.audio.asks == 3 && p.audio.releases == 2;
+        // #4007. Android Presentation and DisplayManager, with the Duo layout in the issue.
+        assert p.queries == 0 && Handler.pending == null && Presentation.calls == 0;
+        p = new Probe();
+        p.mStatus = new GameStatus(p, 150);
+        DisplayManager dm = p.dm;
+        Display second = new Display(2, true), remote = new Display(3, false);
+        remote.flags = Display.FLAG_SECURE | Display.FLAG_SUPPORTS_PROTECTED_BUFFERS;
+        dm.category = new Display[] {remote};
+        dm.all = new Display[] {p.getDisplay(), remote};
+        assert !GameStatus.available(new Context());
+        p.onResume();
+        assert p.queries == 0;
+        p.setPlayState(true, pad);
+        assert dm.listener != null && Presentation.current == null && Handler.pending == null;
+        for (int i = 0; i < 2; i++) {
+            dm.all = new Display[] {second};
+            dm.listener.onDisplayAdded(2);
+            Presentation first = Presentation.current;
+            assert first.d == second;
+            dm.listener.onDisplayAdded(2);
+            assert first == Presentation.current;
+            Handler.tick();
+            assert Handler.delay == 1000 && TextView.text.contains("Battery 85%");
+            Handler.tick();
+            assert TextView.text.contains("30 FPS") && TextView.text.contains("Save refused");
+            second.width++;
+            dm.listener.onDisplayChanged(2);
+            assert first != Presentation.current;
+            dm.all = new Display[0];
+            dm.listener.onDisplayRemoved(2);
+            dm.listener.onDisplayRemoved(2);
+            assert Presentation.current == null && Handler.pending == null;
+        }
+        dm.category = new Display[] {remote, second};
+        dm.all = new Display[] {new Display(4, true)};
+        Presentation.refused = true;
+        dm.listener.onDisplayAdded(2);
+        assert Presentation.current == null && Handler.pending == null;
+        Presentation.refused = false;
+        dm.listener.onDisplayChanged(2);
+        assert Presentation.current.d == second;
+        dm.all = new Display[0];
+        second.state = 1;
+        dm.listener.onDisplayChanged(2);
+        assert Presentation.current == null;
+        second.state = Display.STATE_ON;
+        dm.listener.onDisplayChanged(2);
+        DisplayManager.DisplayListener stale = dm.listener;
+        p.setPlayState(false, pad);
+        stale.onDisplayAdded(2);
+        assert dm.listener == null && Presentation.current == null && Handler.pending == null;
+        p.setPlayState(true, pad);
+        p.onPause();
+        assert dm.listener == null && Presentation.current == null && Handler.pending == null;
+        p.onResume();
+        assert Presentation.current.d == second;
+        Presentation.current.dismiss();
+        assert Handler.pending == null;
+        p.onPause();
+        Build.VERSION.SDK_INT_FULL = 3600000;
+        dm.category = new Display[] {second};
+        assert !GameStatus.available(p);
+        second.flags = Display.FLAG_SECURE | Display.FLAG_SUPPORTS_PROTECTED_BUFFERS;
+        assert GameStatus.available(p);
+        // An older Android, whose maker declares the second screen as an external one.
+        Build.VERSION.SDK_INT = 33;
+        assert GameStatus.available(p);
+        second.flags = 0;
+        assert !GameStatus.available(p);
+        second.flags = Display.FLAG_SECURE | Display.FLAG_SUPPORTS_PROTECTED_BUFFERS;
+        Build.VERSION.SDK_INT = 36;
+        second.flags |= Display.FLAG_PRIVATE;
+        assert !GameStatus.available(p);
+        String prefix = "42\nAuthentic\n";
+        for (String bad : new String[] {null, "", "42", prefix + "X\nbad\nline", prefix + "X\n\u202e",
+                prefix + "X\n\ud800", prefix + "X\n\u0000", prefix + "X\n" + "x".repeat(48),
+                prefix + "X".repeat(97) + "\n", "x".repeat(1000000), "4294967296\nAce\nX\n"}) {
+            assert GameStatus.fields(bad) == null;
+        }
+        assert GameStatus.fields(prefix + "ゲーム\n") != null;
     }
 }
 record Rect(int l, int t, int r, int b) {}
 record MotionEvent(int getActionMasked) { static final int ACTION_DOWN = 0; }
-class Host {
+class Context {
+    final DisplayManager dm = new DisplayManager();
+    final Probe.AudioManager audio = new Probe.AudioManager();
+    int queries;
+    <T> T getSystemService(Class<T> type) {
+        if (type == DisplayManager.class) { queries++; return type.cast(dm); }
+        if (type == BatteryManager.class) return type.cast(new BatteryManager());
+        return type.cast(audio);
+    }
+    Display getDisplay() { return new Display(0, true); }
+}
+class Build {
+    static class VERSION { static int SDK_INT = 36, SDK_INT_FULL = 3600001; }
+    static class VERSION_CODES { static int BAKLAVA = 36; }
+    static class VERSION_CODES_FULL { static int BAKLAVA_1 = 3600001; }
+}
+class BatteryManager {
+    static int BATTERY_PROPERTY_CAPACITY;
+    int getIntProperty(int id) { return 85; }
+}
+class Display {
+    static final int DEFAULT_DISPLAY = 0, STATE_ON = 2, FLAG_PRIVATE = 1, FLAG_SECURE = 2,
+            FLAG_SUPPORTS_PROTECTED_BUFFERS = 4;
+    int id, state = STATE_ON, width = 1280, flags;
+    boolean internal;
+    Display(int id, boolean internal) { this.id = id; this.internal = internal; }
+    int getDisplayId() { return id; }
+    boolean isInternal() { return internal; }
+    boolean isValid() { return true; }
+    int getState() { return state; }
+    int getFlags() { return flags; }
+    int getRotation() { return 0; }
+    Mode getMode() { return new Mode(width, 960); }
+    record Mode(int getPhysicalWidth, int getPhysicalHeight) {}
+}
+class DisplayManager {
+    interface DisplayListener {
+        void onDisplayAdded(int id);
+        void onDisplayRemoved(int id);
+        void onDisplayChanged(int id);
+    }
+    static final String DISPLAY_CATEGORY_PRESENTATION = "presentation";
+    Display[] category = {}, all = {};
+    DisplayListener listener;
+    Display[] getDisplays(String category) { assert category.equals(DISPLAY_CATEGORY_PRESENTATION); return this.category; }
+    Display[] getDisplays() { return all; }
+    void registerDisplayListener(DisplayListener l, Handler h) { assert listener == null; listener = l; }
+    void unregisterDisplayListener(DisplayListener l) { assert listener == l; listener = null; }
+}
+class Looper { static Looper getMainLooper() { return null; } }
+class SystemClock { static long now; static long uptimeMillis() { return now; } }
+class Handler {
+    static Runnable pending;
+    static long delay;
+    Handler(Looper l) {}
+    void removeCallbacks(Runnable r) { if (pending == r) pending = null; }
+    void postDelayed(Runnable r, long ms) { assert pending == null; pending = r; delay = ms; }
+    static void tick() {
+        SystemClock.now += delay;
+        Runnable r = pending;
+        pending = null;
+        r.run();
+    }
+}
+class WindowManager {
+    static class LayoutParams { static int FLAG_NOT_FOCUSABLE = 1, FLAG_NOT_TOUCHABLE = 2, FLAG_SECURE = 4; }
+    static class InvalidDisplayException extends RuntimeException {}
+    static class BadTokenException extends RuntimeException {}
+}
+class Color { static int BLACK, WHITE; }
+class Gravity { static int CENTER; }
+class TextView {
+    static String text;
+    TextView(Context c) {}
+    void setText(CharSequence s) { text = s.toString(); }
+    void setGravity(int g) {}
+    void setTextColor(int c) {}
+    void setBackgroundColor(int c) {}
+    void setTextSize(float sp) { assert sp > 22; }
+}
+class Presentation {
+    static Presentation current;
+    static boolean refused;
+    static int calls;
+    final Display d;
+    int flags;
+    java.util.function.Consumer<Presentation> dismiss;
+    Presentation(Context host, Display d) { this.d = d; }
+    Display getDisplay() { return d; }
+    Presentation getWindow() { return this; }
+    void addFlags(int f) { flags |= f; }
+    Context getContext() { return new Context(); }
+    void setContentView(TextView text) {}
+    void setOnDismissListener(java.util.function.Consumer<Presentation> c) { dismiss = c; }
+    void show() {
+        assert current == null && (flags & 3) == 3;
+        if (refused) throw new WindowManager.InvalidDisplayException();
+        current = this;
+        calls++;
+    }
+    boolean isShowing() { return current == this; }
+    void dismiss() { if (isShowing()) { current = null; dismiss.accept(this); } }
+}
+class NakagawaHost { static final String TAG = "test"; }
+class Log { static void w(String tag, String message, Throwable... e) {} }
+class Host extends Context {
     protected void onResume() {}
     protected void onPause() {}
     public boolean dispatchTouchEvent(MotionEvent e) { return true; }
-}"""
+}""" + status
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "Probe.java"
             source.write_text(probe, encoding="utf-8")
-            subprocess.run([java, "-ea", str(source)], check=True, timeout=90)
+            subprocess.run(["javac", str(source)], check=True, timeout=90)
+            subprocess.run([java, "-ea", "-cp", directory, "Probe"], check=True, timeout=90)
 
     def test_the_surface_takes_the_keys_back_with_the_window_focus(self) -> None:
         """#4030: a touch on a handheld's second screen moves the system focus there, and once it
@@ -8297,13 +8555,15 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         cache.mkdir(parents=True, exist_ok=True)
         c = cache.as_posix()
         names = self._probe("--launch-variables")
-        taken = [f"{name}=value" for name in names if name != "SR_BOOT_EVENT_FILE"]
+        taken = [f"{name}=value" for name in names if name not in ("SR_BOOT_EVENT_FILE", "NK_ANDROID_STATUS")]
+        taken += [f"NK_ANDROID_STATUS={size}" for size in (100, 125, 150)]
         taken += [f"SR_BOOT_EVENT_FILE={c}/player-boot-1-1.events", "SR_GPU_GE=", "SR_GESTAT=1",
                   "SR_EXIT_AT_VBLANK=600", "SR_PERF=1",
                   f"NK_ANDROID_EXIT_FILE={c}/title-launch-1-1.exit",
                   f"NK_ANDROID_PID_FILE={c}/title-launch-1-1.pid"]
         self.assertEqual(self._probe("--variable", c, *taken), ["OK"] * len(taken))
         refused = [
+            "NK_ANDROID_STATUS=", "NK_ANDROID_STATUS=151", "NK_ANDROID_STATUS=1000",
             f"NK_ANDROID_DATA_DIR={self.outside.as_posix()}", f"NK_ANDROID_APP_DIR={c}",
             f"NK_ANDROID_NATIVE_LIB_DIR={c}", f"NK_ANDROID_LOG_FILE={c}/player-boot-1-1.events",
             f"NK_ANDROID_PACKAGE_INBOX={c}", "HOME=home",

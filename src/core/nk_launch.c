@@ -3717,7 +3717,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
 
     char env_mods[sizeof(session->config.mods) + sizeof("SR_MODS=")];
     char env_mods_dir[NK_MAX_PATH + sizeof("SR_MODS_DIR=")];
-    const char *envp[102];
+    const char *envp[102 + 1]; /* one optional Android status entry */
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -3826,6 +3826,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         else envp[env_count++] = session->config.low_latency ? "SR_LOW_LATENCY=on" : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+    if (!session->config.headless_accept_presented_frames && !session->config.benchmark_mode) {
+        switch (session->config.second_screen_pct) {
+            case 100: envp[env_count++] = "NK_ANDROID_STATUS=100"; break;
+            case 125: envp[env_count++] = "NK_ANDROID_STATUS=125"; break;
+            case 150: envp[env_count++] = "NK_ANDROID_STATUS=150"; break;
+        }
+    }
+#endif
     /* Always set, as the display settings are, so an inherited value never pauses a game. */
     envp[env_count++] = session->config.pause_in_background ? "SR_PAUSE_IN_BACKGROUND=1"
                                                             : "SR_PAUSE_IN_BACKGROUND=0";

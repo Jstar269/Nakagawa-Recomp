@@ -1628,6 +1628,7 @@ bool nk_platform_android_import_environment(void *jni_env);
 /* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
 #define NK_DISC_DOCUMENT "/nk-disc/"
 #if defined(__ANDROID__)
+bool nk_platform_android_status_display(void);
 struct stat;
 static inline bool nk_disc_document(const char *path) {
     return path && strncmp(path, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1u) == 0;

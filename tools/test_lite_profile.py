@@ -80,7 +80,7 @@ LAUNCHER_AUTHENTIC_EXPORTS = (
     "SR_SMART_2D=",
 )
 
-# Every SR_* name the launcher writes into the child's environment, with a value or bare (which
+# Every SR_* name and the Android panel size the launcher writes into the child's environment, with a value or bare (which
 # removes it), is either fixed by the table or named here with why a Lite build leaves it alone.
 # A name the launcher starts to write fails test_every_launcher_variable_is_fixed_or_left_alone.
 LEFT_ALONE = {
@@ -108,7 +108,8 @@ LEFT_ALONE = {
     # guest-memory channel (a name no player serves is refused by name, gui.c), whether it keeps
     # the pause menu's render scale (it only picks the row's words), and the stop when no window
     # opens for a game the player started (#5083).
-    "launcher-only routes": ("SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
+    "launcher-only routes": ("NK_ANDROID_STATUS", "SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL",
+                             "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
                              "SR_RENDER_SCALE_NOT_KEPT", "SR_VIDEO", "SR_WINDOW_REQUIRED"),
     # One session a person asks to record (#4969), and the other recording modes it clears.
     "session recording": ("SR_DETERMINISTIC_CLOCK", "SR_LOADSTATE", "SR_RECORD", "SR_RECORD_PLAYED",
@@ -120,7 +121,7 @@ LEFT_ALONE = {
 FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE",)
 
 # A "NAME=..." literal or format names an export; a bare "NAME" written into envp removes it.
-EXPORT_RE = re.compile(r'"(SR_[A-Z0-9_]+)=')
+EXPORT_RE = re.compile(r'"(SR_[A-Z0-9_]+|NK_ANDROID_STATUS)=')
 ENVP_WRITE_RE = re.compile(r"\benvp\[env_count\+\+\]\s*=([^;]*);")
 BARE_NAME_RE = re.compile(r'"(SR_[A-Z0-9_]+)"')
 

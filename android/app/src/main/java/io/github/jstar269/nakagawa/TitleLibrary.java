@@ -116,7 +116,7 @@ final class TitleLibrary {
      */
     private static final Set<String> LAUNCH_VARIABLES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList(
-                    "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
+                    "NK_ANDROID_STATUS", "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
                     "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
                     "SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK",
                     "SR_ADHOC_OFF_FILE", "SR_ADHOC_ROOM_TAG",
@@ -165,6 +165,8 @@ final class TitleLibrary {
     static boolean launchVariable(String name, String value, String cacheDir) {
         if (name == null || value == null || value.indexOf('\0') >= 0) return false;
         switch (name) {
+            case "NK_ANDROID_STATUS":
+                return value.equals("100") || value.equals("125") || value.equals("150");
             case "NK_ANDROID_EXIT_FILE":
                 return launchFile(value, "exit", cacheDir) != null;
             case "NK_ANDROID_PID_FILE":

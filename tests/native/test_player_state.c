@@ -9999,6 +9999,34 @@ static bool generic_import_count_other_entry(const char *name, bool is_dir, void
     return true;
 }
 
+static void test_second_screen_setting(void) {
+    char path[NK_MAX_PATH];
+    snprintf(path, sizeof path, "%s%cstatus.json", native_test_get_root(), nk_platform_path_separator());
+    PlayerApp *app = calloc(1, sizeof *app);
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    assert(!app->settings.second_screen);
+    assert(player_app_save_settings(app, path) == NK_OK);
+    char *defaults = read_text_file(path);
+    assert(defaults && !strstr(defaults, "\"second_screen\""));
+    free(defaults);
+    player_app_toggle_second_screen(app);
+    app->settings.text_size_pct = 150;
+    assert(player_app_save_settings(app, path) == NK_OK);
+    player_app_settings_init_default(&app->settings);
+    assert(player_app_load_settings(app, path) == NK_OK && app->settings.second_screen);
+    NkRuntimeConfig run = {0};
+    player_app_apply_settings_to_session(&app->settings, &run);
+    assert(run.second_screen_pct == 150);
+    write_text_file(path, "{\"schema_version\":2,\"second_screen\":\"on\"}");
+    assert(player_app_load_settings(app, path) == NK_OK && !app->settings.second_screen);
+    player_app_apply_settings_to_session(&app->settings, &run);
+    assert(!run.second_screen_pct);
+    write_text_file(path, "{\"schema_version\":2}");
+    assert(player_app_load_settings(app, path) == NK_OK && !app->settings.second_screen);
+    free(app);
+}
+
 static void test_android_generic_package_uses_its_build_manifest(void) {
     const char *disc = "ULUS99998", *title = "experimental-ulus99998";
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
@@ -48204,6 +48232,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
        the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
     authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
+    authentic_expect(fresh, "NK_ANDROID_STATUS", NULL);
     authentic_stop(&w);
     /* An acceptance start cannot take an invite. The real synthetic child
        sees the same environment except for its per-run boot marker. */
@@ -58851,6 +58880,7 @@ static int run_player_state_test(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {
         native_test_create_root("android-generic-import");
         native_test_isolate_user_data_roots();
+        test_second_screen_setting();
         test_android_generic_package_uses_its_build_manifest();
         test_android_inbox_copy();
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
@@ -59186,6 +59216,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_android_exported_file_name_lengths();
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
+    test_second_screen_setting();
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();

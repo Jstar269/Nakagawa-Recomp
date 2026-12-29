@@ -2127,6 +2127,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->launcher_fullscreen = false;
     settings->vsync = true;
     settings->pause_in_background = false;
+    settings->second_screen = false;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
     settings->performance_mode = false;
     settings->fps_cap = -1;
@@ -3394,6 +3395,10 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         app->settings.vsync = vsync_val;
     }
 
+    bool status = false;
+    if (nk_json_get_bool(nk_json_obj_get(root, "second_screen"), &status)) {
+        app->settings.second_screen = status;
+    }
     bool background_val = false;
     if (nk_json_get_bool(nk_json_obj_get(root, "pause_in_background"), &background_val)) {
         app->settings.pause_in_background = background_val;
@@ -4046,6 +4051,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"performance_mode\": %s,\n", app->settings.performance_mode ? "true" : "false");
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
+    if (app->settings.second_screen) fprintf(f, "  \"second_screen\": true,\n");
     fprintf(f, "  \"pause_in_background\": %s,\n",
             app->settings.pause_in_background ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
@@ -5041,6 +5047,12 @@ void player_app_toggle_vsync(PlayerApp *app) {
     if (!app) return;
     app->settings.vsync = !app->settings.vsync;
     graphics_preset_row_edited(app);
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_second_screen(PlayerApp *app) {
+    if (!app) return;
+    app->settings.second_screen = !app->settings.second_screen;
     maybe_persist_settings(app);
 }
 
@@ -14705,6 +14717,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
     config->pause_in_background = settings->pause_in_background;
+    config->second_screen_pct = settings->second_screen && text_size_valid(settings->text_size_pct)
+        ? settings->text_size_pct : 0;
     config->fullscreen = settings->fullscreen;
     config->master_volume = settings->master_volume;
     config->developer_mode = settings->developer_mode;

@@ -340,6 +340,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     const NkUiTheme *theme = nk_ui_theme(ui);
     const bool pc = player_ui_host_is_pc(model->host);
     const bool launcher = pc || model->launcher_fullscreen_choice;
+    const bool status = model->host == NK_HOST_ANDROID && (model->has_second_screen || model->second_screen);
     float column = width - 2.0f * (width < 900.0f ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER);
     float card;
     float name_width;
@@ -468,6 +469,11 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              model->pause_in_background, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND);
             }
+            if (status && settings_row(ui, 19u, PLAYER_UI_ID_SETTINGS_SECOND_SCREEN,
+                                       NK_UI_STR(SETTINGS_SECOND_SCREEN), NK_UI_STR(SETTINGS_HELP_SECOND_SCREEN),
+                                       NULL, model->second_screen, rows)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_SECOND_SCREEN);
+            }
             if (settings_row(ui, 20u, PLAYER_UI_ID_LANGUAGE, NK_UI_STR(GAME_LANGUAGE),
                              NK_UI_STR(GAME_LANGUAGE_SENTENCE),
                              safe_text(model->language, NK_UI_STR(SETTINGS_AUTOMATIC)), false, rows)) {
@@ -574,7 +580,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
             {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
             {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
-            {pc ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : 0u, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
+            {pc ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : status ? PLAYER_UI_ID_SETTINGS_SECOND_SCREEN : 0u,
+             PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
             {PLAYER_UI_ID_LANGUAGE, PLAYER_UI_ID_SETTINGS_GAME_MUSIC},
         };
         size_t rows = sizeof(beside) / sizeof(beside[0]);

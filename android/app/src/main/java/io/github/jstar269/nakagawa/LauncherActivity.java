@@ -1323,6 +1323,11 @@ public class LauncherActivity extends SDLActivity {
         return sCurrent;
     }
 
+    public static boolean hasStatusDisplay() {
+        LauncherActivity launcher = sCurrent;
+        return launcher != null && GameStatus.available(launcher);
+    }
+
     /**
      * Starts one title's runtime in the ":title" process (TitleActivity). Called from native code
      * (nk_platform_spawn_process) with what a desktop launch passes to its child: the runtime's

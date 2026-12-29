@@ -3758,6 +3758,18 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     return JNI_VERSION_1_6;
 }
 
+/* Only the launcher's Settings page asks. */
+bool nk_platform_android_status_display(void) {
+    JNIEnv *env = NULL;
+    if (!s_android_launcher_class ||
+        (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return false;
+    jmethodID get = (*env)->GetStaticMethodID(env, s_android_launcher_class, "hasStatusDisplay", "()Z");
+    bool found = get && (*env)->CallStaticBooleanMethod(env, s_android_launcher_class, get);
+    if (!(*env)->ExceptionCheck(env)) return found;
+    (*env)->ExceptionClear(env);
+    return false;
+}
+
 /* A duplicate of the launcher's locked descriptor, kept for the title of launch
    s_android_stick_launch until it takes it (on a Binder thread) or is seen to end. */
 static pthread_mutex_t s_android_stick_mutex = PTHREAD_MUTEX_INITIALIZER;

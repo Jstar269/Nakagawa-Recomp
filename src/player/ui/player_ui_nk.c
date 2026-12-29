@@ -338,6 +338,10 @@ struct PlayerUiNk {
     char wizard_detail[160];
     char wizard_blocked[PLAYER_UI_BLOCKED_REASON_MAX];
     char settings_resolution[32];
+#ifdef __ANDROID__
+    uint64_t status_display_check;
+    bool status_display;
+#endif
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     char settings_resolution_reported[32];
 #endif
@@ -2279,6 +2283,20 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.preset = player_app_graphics_preset_label(app);
     model.vsync = app->settings.vsync;
     model.pause_in_background = app->settings.pause_in_background;
+#if defined(__ANDROID__) && !defined(SR_LITE_PROFILE)
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
+        model.second_screen = app->settings.second_screen;
+        if (!model.second_screen) {
+            /* The row enters or leaves the draw list, changing player_ui_frame_key. */
+            uint64_t now = SDL_GetTicks();
+            if (now >= player->status_display_check) {
+                player->status_display = nk_platform_android_status_display();
+                player->status_display_check = now + SDL_MS_PER_SECOND;
+            }
+            model.has_second_screen = player->status_display;
+        }
+    }
+#endif
     model.display_refresh_hz = player_ui_display_refresh_hz(player->window);
     model.fullscreen = app->settings.fullscreen;
     model.volume = app->settings.master_volume;

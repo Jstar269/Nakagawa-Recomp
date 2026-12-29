@@ -4941,6 +4941,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_fps_cap(app, app->settings.fps_cap < 0 ? 0 : -1);
             break;
         case PLAYER_UI_SETTINGS_TOGGLE_VSYNC: player_app_toggle_vsync(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_SECOND_SCREEN:
+            player_app_toggle_second_screen(app);
+            break;
         case PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND:
             player_app_toggle_pause_in_background(app);
             break;

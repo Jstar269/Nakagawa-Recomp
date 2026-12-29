@@ -141,6 +141,36 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
      your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
+## Game status on the second screen (Experimental)
+
+On a two-screen Android handheld, open **Settings** and turn on **Show game status on the second screen**
+under **Game**. It starts off. The switch stays hidden without a second screen unless it is on.
+Start the next game with a package built with this support. The panel uses **Accessibility**'s text size.
+It shows the title, play mode, frames accepted by the presenter per second, this device's battery level,
+time played this run and the last runtime notice heading. A dash means no reading or notice yet.
+Pausing or leaving the game clears the panel. The game keeps its own picture, sound and controls.
+
+The launcher sends `NK_ANDROID_STATUS` only when on (100, 125 or 150 percent). Lite and acceptance
+runs leave it off. The title reads one bounded snapshot per second while the panel is visible. It counts
+play time across screen changes and reads the battery from Android. Nothing goes over the network.
+
+[DisplayManager](https://developer.android.com/reference/android/hardware/display/DisplayManager)
+orders presentation displays, which can include wireless and virtual displays. From Android 16 minor
+release 1, [Display.isInternal](https://developer.android.com/reference/android/view/Display#isInternal())
+rules those out. Try the first active built-in presentation screen, then another active built-in screen
+if the category missed it. Up to Android 16.0 the category and secure, protected output flags are all we
+check. They cannot prove the screen is built in. Before Android 16 a
+[Presentation](https://developer.android.com/reference/android/app/Presentation) works only on a second
+screen that the maker declares as an external one. Android can still refuse a screen without the
+presentation flag. The game continues and the log says why.
+
+On the Retroid Pocket Duo in [#4007](https://github.com/Jstar269/Nakagawa-Recomp/issues/4007), check
+display 0 for the game and display 2 (1280 × 960) for the panel. Check its category, internal flag and
+whether Android accepts it. The [window flags](https://developer.android.com/reference/android/view/WindowManager.LayoutParams)
+keep the panel from taking keys or touches. A touch can pass to a window below it, so verify that tapping
+there leaves focus and pad input with the game. Check sleep, resize, disconnect and reconnect twice,
+pause, quit and process death. The system launcher should return when the panel closes.
+
 ## The first picture
 
 The window shows the N on the launcher's usual dark ground in either Android colour mode.

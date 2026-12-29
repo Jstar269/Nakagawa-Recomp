@@ -110,6 +110,8 @@ public class TitleActivity extends SDLActivity {
         String cwd = getIntent().getStringExtra(EXTRA_CWD);
         String log = getIntent().getStringExtra(EXTRA_LOG);
         String pidFile = null;
+        int statusSize = 0;
+        boolean acceptance = false;
         if (args != null) mArgs = args;
         // A debug build lets adb start this activity (src/debug/AndroidManifest.xml), so only
         // the launcher's own variables and files are taken (#5129).
@@ -130,6 +132,8 @@ public class TitleActivity extends SDLActivity {
                             + ": not a variable or file the launcher sets");
                     continue;
                 }
+                if (name.equals("NK_ANDROID_STATUS")) statusSize = Integer.parseInt(value);
+                if (name.equals("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES")) acceptance = true;
                 if (name.equals("NK_ANDROID_EXIT_FILE")) mExitFile = value;
                 if (name.equals("NK_ANDROID_PID_FILE")) pidFile = value;
                 NakagawaHost.setenv(name, value);
@@ -184,6 +188,7 @@ public class TitleActivity extends SDLActivity {
         if (cwd != null) Log.i(NakagawaHost.TAG, "TITLE_ACTIVITY package folder " + cwd);
         if (log != null) NakagawaHost.setenv("NK_ANDROID_LOG_FILE", log);
         Log.i(NakagawaHost.TAG, "TITLE_ACTIVITY library=" + mLibraryPath + " args=" + mArgs.length);
+        if (statusSize != 0 && !acceptance) mStatus = new GameStatus(this, statusSize);
         super.onCreate(savedInstanceState);
         if (mBrokenLibraries) {
             // SDL could not load a library (its message is in the log above it) and shows its own
@@ -286,6 +291,7 @@ public class TitleActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        if (mStatus != null) mStatus.play(false);
         if (mStartupObserver != null) mStartupObserver.stopWatching();
         super.onDestroy();
     }
@@ -341,6 +347,7 @@ public class TitleActivity extends SDLActivity {
     }
 
     private boolean mResumed, mPlaying, mFocusHeld;
+    private GameStatus mStatus;
     private int[] mEdges = new int[0];
     private final AudioFocusRequest mFocus = new AudioFocusRequest.Builder(
             AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).build();
@@ -356,6 +363,7 @@ public class TitleActivity extends SDLActivity {
 
     private void applyPlayState() {
         boolean active = mResumed && mPlaying;
+        if (mStatus != null) mStatus.play(active);
         if (active != mFocusHeld) {
             AudioManager audio = getSystemService(AudioManager.class);
             if (!active) {
