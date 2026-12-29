@@ -559,7 +559,7 @@ ifeq ($(OS),Windows_NT)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh
 # One call that also makes the player makes it first, order-only (#6229). Each stages the same files into
 # the same folder and reads every program and DLL there, and one that is still being written can't be read.
-$(PLAYER_UI_TEST_EXE): | $(if $(filter player display-smoke-player $(PLAYER_EXE),$(MAKECMDGOALS)),player)
+$(PLAYER_UI_TEST_EXE): | $(if $(filter player display-smoke-player showcase-smoke $(PLAYER_EXE),$(MAKECMDGOALS)),player)
 endif
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py

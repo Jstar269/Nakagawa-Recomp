@@ -4669,7 +4669,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             build_root = Path(tmp).as_posix()
             ui_test = f"{build_root}/nakagawa_player_ui_test.exe"
             for goals, player_first in (([ui_test, "player"], True), ([ui_test, "display-smoke-player"], True),
-                                        ([ui_test], False)):
+                                        ([ui_test, "showcase-smoke"], True), ([ui_test], False)):
                 with self.subTest(goals=[Path(goal).name for goal in goals]):
                     completed = subprocess.run(
                         [make, "--no-print-directory", "-n", "-p", "help", f"MAKECMDGOALS={' '.join(goals)}",
