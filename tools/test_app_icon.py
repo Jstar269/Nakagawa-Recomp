@@ -24,6 +24,7 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_app_icon  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+import stage_runtime_dlls  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 WIDGETS_C = ROOT / "src" / "ui" / "nk_ui_widgets.c"
@@ -345,6 +346,97 @@ TITLE_MANIFEST = ROOT / "assets" / "titles" / "hst-ucus98701.json"
 
 
 # Tracks #2001: the VERSIONINFO that names the executables for Task Manager and Explorer.
+class SdlDelayLibraryTests(unittest.TestCase):
+    def test_a_library_without_sdl_is_refused(self) -> None:
+        with patch.object(stage_runtime_dlls.subprocess, "check_output", return_value=b"TTF_Init\nmy_SDL_Init\n"):
+            with self.assertRaisesRegex(stage_runtime_dlls.StageError, "No SDL_Init in lib"):
+                stage_runtime_dlls.build_sdl_delay_library(Path("never"), Path("lib"))
+
+
+@unittest.skipUnless(sys.platform == "win32", "SKIP: only a Windows program has this start check")
+class WindowsSdlStartupTests(unittest.TestCase):
+    """#6168: a small program and a stand-in SDL3.dll, linked with the library the Makefile makes."""
+
+    folder: Path
+    LIBRARY = """
+__declspec(dllexport) int SDL_Init(void) { return 101; }
+__declspec(dllexport) int SDL_Alpha(void) { return 102; }
+#ifndef INCOMPLETE
+__declspec(dllexport) int SDL_Zulu(void) { return 103; }
+#endif
+"""
+    PROGRAM = r"""
+#include <windows.h>
+#include <stdio.h>
+static int WINAPI test_box(HWND window, LPCSTR text, LPCSTR caption, UINT type) {
+    (void)window; (void)caption; (void)type;
+    printf("BOX %s\n", text);
+    return IDOK;
+}
+#define MessageBoxA test_box
+#include "core/nk_sdl_startup_win32.c"
+const char *const *nk_ui_ttf_symbols(void) {
+    static const char *const names[] = {"TTF_Init", NULL};
+    return getenv("TEST_TTF") ? names : NULL;
+}
+int SDL_Init(void), SDL_Alpha(void), SDL_Zulu(void);
+int main(void) { printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha()); return 0; }
+"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        gcc = shutil.which("gcc")
+        if not gcc or not all(shutil.which(tool) for tool in ("nm", "dlltool", "objcopy")):
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc, nm, dlltool and objcopy are needed")
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.folder = folder = Path(temp.name)
+        (folder / "sdl.c").write_text(cls.LIBRARY, encoding="ascii")
+        (folder / "program.c").write_text(cls.PROGRAM, encoding="ascii")
+
+        def build(*arguments: str) -> None:
+            subprocess.run([gcc, *arguments], cwd=folder, check=True)
+
+        build("-shared", "sdl.c", "-o", "whole.dll", "-Wl,--out-implib,whole.a")
+        build("-shared", "-DINCOMPLETE", "sdl.c", "-o", "incomplete.dll")
+        stage_runtime_dlls.build_sdl_delay_library(folder / "delay.a", folder / "whole.a")
+        includes = [f"-I{ROOT / name}" for name in ("src", "src/core", "src/ui", "third_party/clay")]
+        for name, define in (("game.exe", ["-DNK_SDL_STARTUP_GAME"]), ("player.exe", [])):
+            build(*define, *includes, "program.c", "delay.a", "-ldelayimp", "-o", name)
+
+    def start(self, name: str, library: str, variables: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        """Start a copy in a folder of its own, with `library` as its SDL3.dll. PATH can hold a real one."""
+        with tempfile.TemporaryDirectory() as temp:
+            program = shutil.copy2(self.folder / name, temp)
+            if library:
+                shutil.copy2(self.folder / library, Path(temp) / "SDL3.dll")
+            clean = {key: value for key, value in os.environ.items() if not key.startswith(("SR_", "TEST_"))}
+            return subprocess.run([program], env={**clean, **variables}, capture_output=True, text=True,
+                                  timeout=60)
+
+    def test_each_function_reaches_its_own_name(self) -> None:
+        for name in ("game.exe", "player.exe"):
+            with self.subTest(name=name):
+                done = self.start(name, "whole.dll", {})
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "103 101 102\n", ""))
+
+    def test_a_game_that_the_launcher_started_opens_no_box(self) -> None:
+        """Failing before: the box waited for a click. After 15 seconds the launcher stopped the game,
+        and its card said "The game didn't start"."""
+        game, player = " for this game. Rebuild the game.", ". Unpack or install Nakagawa again."
+        launched, hidden = {"SR_BOOT_EVENT_FILE": "run.txt"}, {"SR_WINDOW_HIDDEN": "1"}
+        for name, variables, repair, box in (
+                ("game.exe", launched, game, False), ("game.exe", hidden, game, False), ("game.exe", {}, game, True),
+                ("player.exe", launched, player, True), ("player.exe", hidden, player, False)):
+            for library, text, code, missing in (("", {}, 10, "SDL3.dll"), ("incomplete.dll", {}, 10, "SDL3.dll"),
+                                                 ("whole.dll", {"TEST_TTF": "1"}, 11, "SDL3_ttf.dll")):
+                with self.subTest(name=name, variables=variables, library=library):
+                    line = f"Windows couldn't load {missing}{repair}\n"
+                    done = self.start(name, library, {**variables, **text})
+                    self.assertEqual((done.returncode, done.stderr), (code, line))
+                    self.assertEqual(done.stdout, f"BOX {line}" if box else "")
+
+
 class VersionInfoScriptTests(unittest.TestCase):
     def test_version_is_the_one_the_about_page_shows(self) -> None:
         version = make_app_icon.read_version()

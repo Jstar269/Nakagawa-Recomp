@@ -1205,8 +1205,9 @@ def build_sdl_delay_library(target: Path, imports: Path) -> None:
         # dlltool derives the descriptor symbol from the whole output argument.
         subprocess.run(["dlltool", "-d", "sdl.def", "-D", "SDL3.dll",
                         "--output-delaylib", "sdl.a"], cwd=work, check=True)
-        # GNU ld makes .idata read-only and sorts it by object name. Keep the
-        # delay names and writable slots together in the same link order.
+        # The pinned dlltool (binutils 2.47) writes .didat sections, which its ld places itself: the
+        # renames find nothing there. An older one (Debian 13's MinGW) writes .idata, which GNU ld makes
+        # read-only and sorts by object name: keep the names and the writable slots in one link order.
         subprocess.run(["objcopy", "--rename-section", ".idata$4=.data$nk_sdl_names",
                         "--rename-section", ".idata$5=.data$nk_sdl_slots",
                         "sdl.a", "delay.a"], cwd=work, check=True)

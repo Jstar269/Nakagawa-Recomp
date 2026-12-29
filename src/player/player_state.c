@@ -15480,7 +15480,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         !player_session_has_boot_event(app->boot_event_file_path)) {
         premature_exit = true;
     }
-    /* The Windows error box can stay open past the early exit window. */
+    /* Windows can take longer than the early exit window to refuse a file. */
     if (host == NK_HOST_WINDOWS &&
         (code == NK_LAUNCH_EXIT_SDL || code == NK_LAUNCH_EXIT_TTF) &&
         !player_session_has_boot_event(app->boot_event_file_path)) {

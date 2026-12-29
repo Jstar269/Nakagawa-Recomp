@@ -30,8 +30,9 @@ static HMODULE load_beside_program(const wchar_t *name) {
 #define STARTUP_REPAIR NK_SDL_REPAIR
 #endif
 
-/* GNU ld doesn't list dlltool's descriptor in the PE delay directory. Resolve
-   the linked functions by name now, so an incomplete DLL fails before use. */
+/* Resolve the linked functions by name now, so an incomplete DLL fails before
+   use. The descriptor comes by its symbol: only a newer GNU ld also lists it in
+   the PE delay directory. */
 static bool bind_sdl(HMODULE library) {
     extern IMAGE_DOS_HEADER __ImageBase;
     extern const ImgDelayDescr __DELAY_IMPORT_DESCRIPTOR_sdl_a;
@@ -47,12 +48,21 @@ static bool bind_sdl(HMODULE library) {
     return true;
 }
 
+static bool env_set(const char *name) {
+    const char *value = getenv(name);
+    return value && *value && strcmp(value, "0") != 0;
+}
+
 static void startup_error(const char *message, int status) {
-    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    bool box = !env_set("SR_WINDOW_HIDDEN");
+#ifdef NK_SDL_STARTUP_GAME
+    /* The launcher sets this for every game it starts and names the error on its own card, from
+       the exit code. A box left open would run into its limit for a game's first event. */
+    box = box && !env_set("SR_BOOT_EVENT_FILE");
+#endif
     fprintf(stderr, "%s\n", message);
     fflush(stderr);
-    if (!hidden || !*hidden || !strcmp(hidden, "0"))
-        MessageBoxA(NULL, message, NK_APP_NAME, MB_OK | MB_ICONERROR);
+    if (box) MessageBoxA(NULL, message, NK_APP_NAME, MB_OK | MB_ICONERROR);
     exit(status);
 }
 

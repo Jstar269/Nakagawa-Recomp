@@ -70052,7 +70052,11 @@ static int run_player_state_test(int argc, char **argv) {
                                 failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
                                 "Game couldn't start", failed_starts[i].details);
         }
-        /* #6168: dismissing the Windows DLL error can take longer than 500 ms. */
+        /* #6168: the exit code names the file, however late the end is seen: past the 500 ms of an
+         * early exit, and past the start limit. */
+        check_run_exit_card(rep, NK_HOST_WINDOWS, 10, "", "", PLAYER_GAME_START_TIMEOUT_MS + 1000u,
+                            "RUNTIME_PREMATURE_EXIT", "Game couldn't start",
+                            "Windows couldn't load SDL3.dll. Exit code 10 after 16000 ms.");
         check_run_exit_card(rep, NK_HOST_WINDOWS, 10, "", "", 900u, "RUNTIME_PREMATURE_EXIT",
                             "Game couldn't start", "Windows couldn't load SDL3.dll. Exit code 10 after 900 ms.");
         assert(strcmp(rep->last_error.message,

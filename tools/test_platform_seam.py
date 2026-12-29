@@ -263,9 +263,9 @@ class PlatformSeamTests(unittest.TestCase):
         startup = sources[STARTUP_BOX_OWNER]
         self.assertEqual(len(MESSAGE_BOX_CALL.findall(startup)), 1)
         body = _function_body(startup, "static void startup_error(const char *message, int status) {")
-        self.assertIn('const char *hidden = getenv("SR_WINDOW_HIDDEN");', body)
-        self.assertIn('if (!hidden || !*hidden || !strcmp(hidden, "0"))\n'
-                      '        MessageBoxA(NULL, message, NK_APP_NAME, MB_OK | MB_ICONERROR);', body)
+        # What each switch does is run in tools/test_app_icon.py, WindowsSdlStartupTests.
+        self.assertIn('bool box = !env_set("SR_WINDOW_HIDDEN");', body)
+        self.assertIn("if (box) MessageBoxA(NULL, message, NK_APP_NAME, MB_OK | MB_ICONERROR);", body)
 
     def test_the_runtime_opens_a_message_box_only_through_its_refusing_seam(self) -> None:
         """The runtime's box asks a game's dialog of a person. One call, behind
