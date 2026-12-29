@@ -910,6 +910,10 @@ static void test_session_cancellation(void) {
 #define ROUTE_BUILD_TIMEOUT_MS 900000
 #define ROUTE_POLL_INTERVAL_MS 50
 
+/* The wait for a child that should end. It only ends a test that would hang, so it is long: a child
+   at background priority has taken 25 s just to start and end on a busy PC (#6214). */
+#define CHILD_END_LIMIT_MS 300000u
+
 static uint64_t route_now_ms(void) {
 #if defined(_WIN32) || defined(_WIN64)
     return (uint64_t)GetTickCount64();
@@ -1383,7 +1387,7 @@ static void test_clean_exit_without_completion_is_a_failure(void) {
                                           NULL, &session.process);
     assert(spawned);
 
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -1644,7 +1648,7 @@ static const char *toolchain_child_log(const char *prerequisites_root, const cha
     }
     assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
                                  log_dir) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -1668,7 +1672,7 @@ static const char *toolchain_child_note(const char *data_root, const char *log_d
     package_builder_init_session(&session, "TEST80010", "Synthetic Toolchain Path Fixture");
     assert(package_builder_start(&session, s_self_executable, "--print-child-path", data_root,
                                  log_dir) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -4536,7 +4540,7 @@ static void run_failed_child(PackageBuildSession *session, const char *const *ch
     bool spawned = nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
                                           &session->process);
     assert(spawned);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -4659,7 +4663,7 @@ static void run_failed_build_fixture(PackageBuildSession *session, const char *m
     session->disk_full_limit_bytes = disk_full_limit_bytes;
     assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
                                  native_test_get_root()) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -4812,7 +4816,7 @@ static int run_one_event_build(int argc, char *argv[]) {
 static void run_session_to_end(PackageBuildSession *session, const char *mode) {
     assert(package_builder_start(session, s_self_executable, mode, native_test_get_root(),
                                  native_test_get_root()) == NK_OK);
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);
@@ -5002,7 +5006,7 @@ static void test_pass_then_failed_exit_is_not_complete(void) {
                                           NULL, &session.process);
     assert(spawned);
 
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -5044,7 +5048,7 @@ static void test_install_complete_is_not_a_package_build(void) {
                                           NULL, &session.process);
     assert(spawned);
 
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.is_building && route_now_ms() < deadline) {
         package_builder_poll(&session, route_now_ms());
         if (session.is_building) route_pause_ms(10);
@@ -5122,7 +5126,7 @@ static void test_bootstrap_start_refuses_a_running_worker(void) {
     bool succeeded = true;
     char code[48] = "";
     char message[512] = "";
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (!finished && route_now_ms() < deadline) {
         assert(package_builder_bootstrap_python_poll(&session, NULL, &finished, &succeeded,
                                                      code, sizeof(code),
@@ -5276,7 +5280,7 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     assert(session.stop_overdue && session.stop_pending);
 
     assert(touch_path(release));
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.stop_pending && route_now_ms() < deadline) {
         route_pause_ms(20);
         package_builder_poll(&session, route_now_ms());
@@ -5369,7 +5373,7 @@ static void test_cancel_keeps_a_build_whose_stop_was_refused(void) {
     assert(session.stop_pending && session.process.process_id == pid);
 
     assert(touch_path(release));
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session.stop_pending && route_now_ms() < deadline) {
         route_pause_ms(20);
         package_builder_poll(&session, route_now_ms());
@@ -5941,7 +5945,7 @@ static void test_build_speed_reaches_the_child(void) {
             assert(f != NULL);
             fclose(f);
         }
-        uint64_t deadline = route_now_ms() + 30000u;
+        uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
         while (session.is_building && route_now_ms() < deadline) {
             package_builder_poll(&session, route_now_ms());
             if (session.is_building) route_pause_ms(10);
@@ -6008,7 +6012,7 @@ static void run_probe_build(PackageBuildSession *session, const char *self,
         assert(f != NULL);
         fclose(f);
     }
-    uint64_t deadline = route_now_ms() + 30000u;
+    uint64_t deadline = route_now_ms() + CHILD_END_LIMIT_MS;
     while (session->is_building && route_now_ms() < deadline) {
         package_builder_poll(session, route_now_ms());
         if (session->is_building) route_pause_ms(10);

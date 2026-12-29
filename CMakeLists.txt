@@ -333,7 +333,11 @@ set_tests_properties(disc_verify_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURC
 add_executable(test_nk_zip
     tests/native/test_nk_zip.c
     tests/native/native_test_isolation.c
+    # Its own copy, with the seam that counts the folder listings: the static nakagawa_core's
+    # seam-free one is then never pulled in.
+    src/core/nk_zip.c
 )
+target_compile_definitions(test_nk_zip PRIVATE NK_SAVES_TEST_SEAMS)
 target_link_libraries(test_nk_zip PRIVATE nakagawa_core)
 # The nested-header case counts reads by wrapping fread; MSVC's and Apple's linkers have no
 # --wrap, so there the test prints a SKIP for that count and runs the rest.

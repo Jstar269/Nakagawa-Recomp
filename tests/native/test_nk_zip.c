@@ -1466,9 +1466,8 @@ static void test_each_folder_has_its_own_listing(const char *root) {
     printf("PASS: nk_zip asks each folder's own listing for its chosen paths\n");
 }
 
-/* The count itself, from the listing seam, where the build has it. */
+/* The count itself, from the listing seam. */
 static void test_listings_are_counted(const char *root) {
-#if defined(NK_SAVES_TEST_SEAMS)
     static ManyPaths many;
     char tree[1024], zip[1024], name[40];
     NkZipError err;
@@ -1492,10 +1491,6 @@ static void test_listings_are_counted(const char *root) {
           "a backup lists it once to write and once to look again");
     nk_zip_test_reset();
     printf("PASS: nk_zip lists a folder of %u chosen files once for each walk\n", MANY_FILES);
-#else
-    (void)root;
-    printf("SKIP nk_zip listing count: built without NK_SAVES_TEST_SEAMS\n");
-#endif
 }
 
 int main(void) {

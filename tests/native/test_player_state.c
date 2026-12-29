@@ -3081,6 +3081,14 @@ static size_t dev_log_count(const PlayerApp *app, const char *needle) {
     return count;
 }
 
+/* Whether `ms` is a time of this launch, which began at `before_ms`. A minute on either side: the
+   system's clock may be set back meanwhile, as WSL's is (#6213). */
+static bool is_time_of_launch(int64_t ms, int64_t before_ms) {
+    const int64_t minute = 60000, now_ms = (int64_t)time(NULL) * 1000;
+    return ms >= (before_ms < now_ms ? before_ms : now_ms) - minute &&
+           ms <= (before_ms > now_ms ? before_ms : now_ms) + minute;
+}
+
 /* Launch through the player-owned session path, let the child reach a
  * bounded exit, then settle the session at `settle_tick`. Pins the repeat
  * contract: identical save root, no stuck running state, no retained child
@@ -3098,8 +3106,9 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert(strcmp(app->launch_session.memstick_root, expected_memstick) == 0);
     /* Discord status (#2259) shows this game's own title and when it started. */
     assert(strcmp(app->running_title, app->games[game_index].title_name) == 0);
-    assert(app->running_start_ms >= before_ms &&
-           app->running_start_ms <= (int64_t)time(NULL) * 1000);
+    assert(is_time_of_launch(app->running_start_ms, before_ms));
+    assert(is_time_of_launch(before_ms - 5000, before_ms) && is_time_of_launch(before_ms + 5000, before_ms));
+    assert(!is_time_of_launch(0, before_ms) && !is_time_of_launch(before_ms / 1000, before_ms));
     assert(app->running_play_mode == PLAYER_PLAY_AUTHENTIC ||
            app->running_play_mode == PLAYER_PLAY_ENHANCED ||
            app->running_play_mode == PLAYER_PLAY_ACE);
