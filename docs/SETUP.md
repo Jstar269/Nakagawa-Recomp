@@ -1322,8 +1322,14 @@ The importer opens only those lists, one per group, and then only the files a li
 Every PSP model gets the same fonts, so it never opens another model's list. A font that both groups have is
 taken once; if the two differ, the later one in the archive counts and the log says so. A list that needs a key Nakagawa
 does not carry stops the import with that key's tag (`PSAR_FONT_DECODE`). Please report the tag: it is not
-private. One real updater is confirmed: 6.20, from a game disc (UCUS98701). Others were tested only with synthetic
-archives.
+private.
+
+On 29 December 2026 the importer read the updaters of 21 game discs, one of each of these versions: 1.50, 1.52, 2.00,
+2.60, 2.71, 2.81, 2.82, 3.11, 3.30, 3.51, 3.71, 3.72, 3.80, 3.95, 4.05, 5.01, 5.03, 6.00, 6.20, 6.31 and 6.37. Each gave
+all 18 fonts, except 1.50, which gave 17: it has no `kr0.pgf`. Other versions were tested only with synthetic archives.
+With the fonts of 5.03 imported, Hot Shots Tennis (UCUS98701) opened one of them, and its text was drawn with it through a
+whole match. The updater file on Gran Turismo's disc (UCUS98632) holds only zeros, so the importer refuses it
+(`PSAR_FONT_FORMAT`).
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.
 The importer skips other payloads, including the boot loader (IPL), without reading or decrypting them.
