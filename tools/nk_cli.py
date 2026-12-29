@@ -5586,10 +5586,13 @@ def _play_seeds(folder: Path, review=None) -> Path | None:
     for item in [path, *runs]:
         if item.is_symlink() or (item.exists() and not item.is_file()):
             raise PackageBuildError("The code path list must be a regular file.")
-        if item.exists() and item.stat().st_size > (2097152 if item == path else 32768):
-            raise PackageBuildError("The code path list is too large.")
+    if path.exists() and path.stat().st_size > 2097152:
+        raise PackageBuildError("The code path list is too large.")
 
     def read_run(run):
+        # The runtime writes at most 2,048 addresses, 24 KiB. A longer list isn't its work.
+        if run.stat().st_size > 32768:
+            raise PackageBuildError("The code path list is too large.")
         text = run.read_text(encoding="ascii")
         found = miss_seeds.parse_seed_text(text)
         count = re.search(r"^# miss_targets=(\d+) ", text, re.MULTILINE)
@@ -5599,7 +5602,14 @@ def _play_seeds(folder: Path, review=None) -> Path | None:
 
     try:
         old = miss_seeds.read_seed_file(path) if path.exists() else miss_seeds.SeedFile()
-        seeds, added, _, overflow = miss_seeds.merge(old, map(read_run, sorted(runs)), "play")
+        found = []
+        for run in sorted(runs):
+            # A full disk or a killed game leaves a short list. It costs that run, never the build.
+            try:
+                found.append(read_run(run))
+            except (PackageBuildError, UnicodeError, miss_seeds.SeedFileError) as exc:
+                print(f"Left out one play's code addresses: {exc}", file=sys.stderr)
+        seeds, added, _, overflow = miss_seeds.merge(old, found, "play")
     except (UnicodeError, miss_seeds.SeedFileError) as exc:
         raise PackageBuildError("Could not read the saved code addresses.") from exc
     if len(seeds) > 65536:

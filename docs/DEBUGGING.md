@@ -608,7 +608,9 @@ so it is no floor entry, its instructions count as generated, and `SR_PERF` coun
 reached with no registered body. Setting `SR_MISS_SEEDS=<file>` makes the runtime also write those
 distinct targets at exit, one `0x%08x` per line in ascending order, under a `# nakagawa-miss-seeds-v1`
 header. A run that exceeded the entry-point set says so in the file (`entry_points_overflow=N`) and on
-stderr, and the merge tool calls the list incomplete. The loop is then:
+stderr, and the merge tool calls the list incomplete. Start the title's own program with the variable: the
+launcher doesn't hand your value on to a game, and writes its own lists with **Learn from play**, below. The
+loop is then:
 
 ```powershell
 python tools/miss_seeds.py merge --out <title seed list> --run <label> --elf <the image the run executed> <miss file>...
@@ -662,8 +664,9 @@ renames `miss-*.part` to `miss-*.txt`. Steam and command-line launches end there
 The launcher checks pending games in the background at startup and after play, one at a time.
 It takes over a leftover `.part` only once the game has released its locks. Starting a game or
 build or closing the launcher stops the check. Unchecked files wait for the next scan. At eight
-pending files per game, recording pauses. Each run has at most 2,048 addresses. The check refuses
-a run over 32 KiB or a merged list over 2 MiB or 65,536 addresses. Under the game's build lock,
+pending files per game, recording pauses. Each run has at most 2,048 addresses. A run's list that
+is cut short, can't be read or is over 32 KiB is left out, named in the log and removed; the others
+count. The check refuses a merged list over 2 MiB or 65,536 addresses. Under the game's build lock,
 it merges finished runs into a sorted `seeds.txt` with one entry per address. The check runs
 offline. Nothing is sent. Code captures follow their separate rules below.
 

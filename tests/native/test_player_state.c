@@ -50502,7 +50502,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_GE_CAPTURE*", "a capture"}, {"SR_GESCENE*", "a capture"}, {"SR_GE_PRIM*", "numbers"},
     {"SR_GEMAT*", "a log"}, {"SR_GEUNK", "a log"}, {"SR_GE_ARM_RECT", "a record"},
     {"SR_GPU_TIMESTAMPS", "numbers"}, {"SR_GPU_PRESENT_DBG", "a log"}, {"SR_PIXWHO", "a log"},
-    {"SR_EXEC_SHARE_JSON", "numbers"}, {"SR_MISS_SEEDS", "a list"}, {"SR_PCSAMPLE", "numbers"},
+    {"SR_EXEC_SHARE_JSON", "numbers"}, {"SR_PCSAMPLE", "numbers"},
     {"SR_DEBUG", "a log"}, {"SR_DEBUG_COMMANDS", "a log: the commands only read"},
     {"SR_CONTENT_CADENCE", "numbers"}, {"SR_CODE_CAPTURE", "a copy of code the game made, for its next build"},
     {"SR_ALLOC_GUARD", "a log"}, {"SR_MPEGAV", "a log"}, {"SR_STALE_DETECT", "a check"},

@@ -5395,13 +5395,24 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         self.assertEqual(self._build()["options"], first["options"])
         run.write_text("0x10004\n")
         self.assertNotEqual(self._build()["options"], first["options"])
-        run.write_text("broken\n")
-        self.assertEqual(self._build()["cache_checks"], 0)
-        run.write_text("# miss_targets=2 entry_points_overflow=0\n0x10000\n")
-        self.assertEqual(self._build()["cache_checks"], 0)
-        self.assertTrue(run.exists())
-        run.write_bytes(b" " * 32769)
-        self.assertEqual(self._build()["cache_checks"], 0)
+        kept = self._build()["options"]
+        for bad in ("", "broken\n", "# miss_targets=2 entry_points_overflow=0\n0x10008\n",
+                    "0x10008\n0x1000", "0x10008\n" * 4097):   # the last is over 32 KiB
+            with self.subTest(list=bad[:40]):
+                run.write_text(bad)
+                seen = self._build()
+                self.assertEqual(seen["options"], kept)
+                self.assertIn("Left out one play's code addresses", seen["stderr"])
+                self.assertFalse(run.exists())
+        # The longest list a game can write, half of the runtime's table in Windows lines, is taken.
+        table = re.search(r"#define SR_EXEC_ENTRY_POINT_SLOTS (\d+)u",
+                          (ROOT / "src" / "rt" / "perf.c").read_text(encoding="utf-8"))
+        most = int(table[1]) // 2
+        run.write_bytes(b"".join(
+            [b"# nakagawa-miss-seeds-v1\r\n",
+             b"# miss_targets=%d entry_points_overflow=18446744073709551615\r\n" % most,
+             *(b"0x%08x\r\n" % (0x10000 + 4 * i) for i in range(most))]))
+        self.assertEqual(self._build()["options"]["miss_seeds"], most)
         self.entry["learn_from_play"] = False
         self.assertIsNone(self._build()["user_args"])
 
