@@ -245,12 +245,12 @@ static int text_size_runs(const NkUiDrawList *list, uint32_t id) {
 
 /* A text backend that measures as a font engine does: each character advances the pen by a
    fraction of a pixel (a space and a narrow letter about a quarter of the size, any other
-   character about half), and a run's width is the whole pixels of the sum. */
+   character about half), and a run's width is the whole pixels of the sum, or the next whole
+   pixel with `user` set. */
 static NkUiTextSize whole_pixel_measure(void *user, int font, int px, const char *text,
                                         size_t length) {
     NkUiTextSize measured = {0.0f, 0.0f, 0.0f};
     float pen = 0.0f;
-    (void)user;
     (void)font;
     if (text == NULL || px <= 0) return measured;
     for (size_t i = 0u; i < length; ++i) {
@@ -259,7 +259,7 @@ static NkUiTextSize whole_pixel_measure(void *user, int font, int px, const char
         pen += (c == ' ' ? 0.25f : c != 0u && strchr("iljtf.,;'", (int)c) != NULL ? 0.24f : 0.52f) *
                (float)px;
     }
-    measured.width = floorf(pen);
+    measured.width = user != NULL ? ceilf(pen) : floorf(pen);
     measured.height = (float)px;
     measured.baseline = (float)px * 0.8f;
     return measured;
@@ -683,6 +683,15 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
         CHECK(nk_ui_text_break(ui, texts[0], &body, 100.0f)[0] == '\0',
               "nk_ui_text_break outside a frame gives \"\"");
     }
+    nk_ui_destroy(ui);
+    /* With widths rounded up, eleven letters add 68 px beside the "A" and are 69 px alone, on
+       the next line. Failing before: they were one piece. */
+    whole.user = &whole;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL && broken_lines_frame(ui, "A abcdefghijklmnopqrstuvwxyz", 68.0f, broken,
+                                           sizeof(broken)) != NULL, "measure with widths rounded up");
+    CHECK(strncmp(broken, "A abcdefghij", 12u) == 0 && strstr(broken, "abcdefghijk") == NULL,
+          "a broken word's first piece also fits a line of its own");
     nk_ui_destroy(ui);
     return 1;
 }

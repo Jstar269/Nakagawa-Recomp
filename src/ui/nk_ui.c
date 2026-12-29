@@ -1517,7 +1517,9 @@ static float nk_ui_measure_part(const NkUi *ui, const NkUiTextStyle *style, cons
     spacing = nk_ui_clay_device_spacing(nk_ui_clay_layout_spacing(style->letter_spacing),
                                         ui->scale.density, ui->text_scale);
     if (!isfinite(size.width) || size.width < 0.0f) size.width = 0.0f;
-    size.width = nk_ui_clay_word_px(ui->clay, style->font, device_px, whole, text, length, size.width);
+    /* Never less than alone: the first piece can go to a line of its own. */
+    size.width = fmaxf(size.width, nk_ui_clay_word_px(ui->clay, style->font, device_px, whole, text,
+                                                      length, size.width));
     return (size.width + (spacing > 0.0f ? spacing * (float)count : 0.0f)) /
            ui->scale.density;
 }
