@@ -10730,10 +10730,12 @@ typedef struct {
     int n, persp;
 } TexPrim;
 
-/* psp.frag's rounding of a texel coordinate: to 1/4096 and, for linear, down to a 1/16 step. */
+/* psp.frag's rounding of a texel coordinate: for linear to 1/4096 and down to a 1/16 step, for nearest onto a
+ * step it almost reaches (snap_within). */
 static double tex_coord_snap(double c, int linear) {
-    c = floor(c * 4096.0 + 0.5) / 4096.0;
-    return linear ? floor((c - 0.5) * 16.0) / 16.0 + 0.5 : c;
+    const double step = floor(c * 16.0 + 0.5) / 16.0;
+    if (!linear) return fabs(c - step) <= fmax(fabs(c) / 8388608.0, 1.0 / 16384.0) ? step : c;
+    return floor((floor(c * 4096.0 + 0.5) / 4096.0 - 0.5) * 16.0) / 16.0 + 0.5;
 }
 
 /* The texels a primitive can read from a target bound directly, as a box inside the texture. A
@@ -13965,8 +13967,8 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 /* A point's or a line pixel's texel coordinate on one axis, moved to where psp.frag's own rounding and filter
  * rule return ge.c sample_level_f's sample unchanged: the centre of texel floor(u) for nearest,
  * and for linear the tap pair and 1/16 weight ge.c truncates from u - 0.5. Both are multiples of
- * 1/32, which psp.frag's 1/4096 rounding keeps, so a coordinate within 1/8192 below a texel edge
- * samples ge.c's texel instead of the next one. */
+ * 1/32, which psp.frag's rounding keeps, so a coordinate just below a texel edge samples ge.c's texel
+ * instead of the next one. */
 static float point_texel_axis(float u, int linear) {
     if (!linear) return floorf(u) + 0.5f;
     const float su = u - 0.5f, u0 = floorf(su);

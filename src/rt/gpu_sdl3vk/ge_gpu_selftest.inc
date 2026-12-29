@@ -2612,12 +2612,12 @@ static float coh_edge_texel(int i, int clampwrap) {
     return i == 0 ? 0.0f : i == 15 ? 255.0f : (float)(16 * i);   /* a ramp between the dark and bright edges */
 }
 
-/* One channel at coordinate c (texels), as psp.frag samples it: rounded to 1/4096, then nearest
- * takes texel floor(c) and linear blends floor(c - 0.5) and the next texel by a weight truncated
- * to 1/16. */
+/* One channel at coordinate c (texels), as psp.frag samples it: nearest takes texel floor(c), or the next one if its
+ * edge is at most 1/16384 away; linear rounds c to 1/4096 and blends floor(c - 0.5) and the next texel by a weight
+ * truncated to 1/16. */
 static float coh_edge_sample(double c, int nearest, int clampwrap) {
+    if (nearest) return coh_edge_texel((int)floor(c + 1.0 / 16384.0), clampwrap);
     c = floor(c * 4096.0 + 0.5) / 4096.0;
-    if (nearest) return coh_edge_texel((int)floor(c), clampwrap);
     const double f = c - 0.5, i0 = floor(f), w = floor((f - i0) * 16.0) / 16.0;
     return (float)((1.0 - w) * coh_edge_texel((int)i0, clampwrap) + w * coh_edge_texel((int)i0 + 1, clampwrap));
 }
@@ -9233,6 +9233,22 @@ static int pri_scene_borders(PriList *p, PriMark *m) {
     m[n++] = (PriMark){303, 129, 17};
     m[n++] = (PriMark){0, 130, 1};
     m[n++] = (PriMark){479, 131, 3};
+    /* PSP-GE-EXACT-006 edge-3, its columns 510 and 511 as 30 and 31: 1/16 texel over 256 pixels, whose middle two lie 1/8192
+     * of a texel before and after 511. A sprite, a strip, and both backwards. */
+    for (int r = 0; r < 4; r++) {
+        const float a = (r < 2 ? 510.96875f : 511.03125f) * scale, b = (r < 2 ? 511.03125f : 510.96875f) * scale;
+        const int y = 140 + r, strip = r & 1;
+        const uint32_t first = p->vaddr;
+        pri_vtx(p, 0, a, 6.5f * scale, 100, y);
+        if (strip) {
+            pri_vtx(p, 0, b, 6.5f * scale, 356, y);
+            pri_vtx(p, 0, a, 6.5f * scale, 100, y + 1);
+        }
+        pri_vtx(p, 0, b, 6.5f * scale, 356, y + 1);
+        pri_prim(p, strip ? 4 : 6, strip ? 4 : 2, first);
+        m[n++] = (PriMark){227, y, (r < 2 ? 30 : 31) | 6 << 8};
+        m[n++] = (PriMark){228, y, (r < 2 ? 31 : 30) | 6 << 8};
+    }
     stp_emit(l, 0x1E, 0);
     return n;
 }
@@ -9276,7 +9292,7 @@ static int coherence_run_primitives(void) {
         /* Above 1x a sprite's device pixel samples at its own middle, not at its PSP pixel's (hook_sprite), so what
          * the guest reads back is another place of the texture and the borders in question lie elsewhere. */
         if (s_scale > 1 && scenes[c / 2u].build == pri_scene_borders) continue;
-        PriMark m[4 * (30 + 6 + 12 + 12 + 14 + 4) + 4];
+        PriMark m[4 * (30 + 6 + 12 + 12 + 14 + 4) + 4 + 8];
         int n = 0;
         for (int gpu = 0; gpu < 2; gpu++) {
             PriList p;
@@ -9347,7 +9363,7 @@ static int coherence_run_primitives(void) {
  * pixel (0, 0)). Kinds: untextured on 8888, 5650 and 4444; under a GEQUAL depth test with depth
  * writes over a striped depth buffer (depth compared too); under the color test; textured
  * (REPLACE) with nearest magnification and the alpha test, and with linear magnification, at
- * coordinates on texel edges and 1/16384 of a texel below one, which psp.frag's 1/4096 rounding
+ * coordinates on texel edges and 1/16384 of a texel below one, which psp.frag's rounding
  * would move to the next texel without hook_point's placement; modulated with the colour doubled,
  * dithered and blended over the background, as the opening scene of Ys: The Oath in Felghana
  * draws its points; in transform mode through a projection with w from 1.6 to 2.4, textured,

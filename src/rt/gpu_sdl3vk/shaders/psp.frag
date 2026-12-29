@@ -255,11 +255,13 @@ ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim, int le
  * interpolation and ge.c's float arithmetic can disagree in either direction, snap or not, and the
  * pixel then takes the next texel or weight, which can flip its colour key. That is the trade: a
  * rare one-pixel key flip near a filter step, on draws main sent to ge.c exactly, for keeping them
- * on the GPU. main's nearest path, which reads at the 1/4096-rounded coordinate, already carries
- * the same float noise. */
+ * on the GPU. The nearest path without the color test carries the same float noise.
+ * With the nearest filter a PSP tells 1/8192 of a texel on either side of a texel's edge apart, at 511
+ * too (PSP-GE-EXACT-006 edge-3): there the band is at most half of that, or a bit or two of |u|. */
 vec2 snap_within(vec2 u, float least) {
     vec2 s = floor(u * 16.0 + vec2(0.5)) / 16.0;
     vec2 tol = max(max(abs(u), vec2(1.0)) * (1.0 / 2097152.0), vec2(least));
+    if (((pc.cfg.x >> 8) & 64) != 0) tol = min(tol, max(abs(u) * (1.0 / 8388608.0), vec2(1.0 / 16384.0)));
     return mix(u, s, lessThanEqual(abs(u - s), tol));
 }
 vec2 ct_snap(vec2 u) { return snap_within(u, 0.0); }
@@ -387,7 +389,8 @@ void main() {
              * of a texel: a host's fp32 attribute interpolation can land an exact edge like
              * u = 1.0 a few ulps below it (lavapipe does at the half-scale case's first
              * pixel), and floor then takes the texel before. The rounding moves only values
-             * within 1/8192 of that lattice, far below the 1/16 weight step. */
+             * within 1/8192 of that lattice, far below the 1/16 weight step. Nearest on the
+             * guest's own texels takes snap_within's narrower band. */
             float rw = max(abs(v_rw), 1e-20);
             vec2 uv = v_uv / rw;
             /* Above 1x a screen-aligned through-mode primitive carries the coordinates its 1x
@@ -403,7 +406,7 @@ void main() {
             }
             vec2 uv_raw = uv;
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
-            uv = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
+            uv = (flags & (64 | 7 << 17)) == 64 ? snap_within(uv, 1.0 / 16384.0) : floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
              * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
              * own texel lattice, so nearest keeps the copy's detail and linear steps in
