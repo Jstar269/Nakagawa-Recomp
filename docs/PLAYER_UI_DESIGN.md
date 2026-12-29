@@ -454,8 +454,10 @@ cut motion too; the motion itself is tested at a moving clock in `tests/native/t
 
 Four project-authored ribbons drift behind every launcher screen (`nk_ui_waves_element`, drawn first and outside
 the layout), never in game. Their combined alpha is capped so every text colour keeps WCAG AA over the brightest
-point. The SDL_Renderer and Vulkan backends both draw them through the CPU reference at a third of the window
-size, scaled up with a linear filter, and keep the frame until the command changes.
+point. SDL_Renderer and Vulkan reuse the same texture until the wave command changes. Both draw it on the CPU
+at a third of the window width (up to 480 pixels) and scale it up with a linear filter. In each column the CPU
+blends only the rows each ribbon covers. All four ribbons use one table of opacity values per picture.
+`test_wave_picture` compares each RGBA channel with the original formula and allows one step of difference.
 
 ## Components
 

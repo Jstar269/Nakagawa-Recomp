@@ -329,12 +329,16 @@ achievements-selftest: native-core-objects-core
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Linux)
+NK_UI_WRAP_EXP := -DNK_TEST_WRAP_EXP -Wl,--wrap=exp
+endif
+
 .PHONY: nk-ui-core-selftest
 nk-ui-core-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c -lm \
+		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c $(NK_UI_WRAP_EXP) -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_core$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_ui_core$(EXE_EXT)
 
