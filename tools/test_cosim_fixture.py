@@ -478,8 +478,15 @@ class FixtureLayoutTests(unittest.TestCase):
                 continue
             looped.append(name)
             first = words[0]
-            sets = ((first >> 16) & 31) if (first >> 21) == (0x09 << 5) else 0   # addiu rt, zero, n
-            self.assertFalse(sets and sets in counters, f"cell {name} sets its loop counter in its first word")
+            # An R-type word writes rd, an immediate one and a load rt; one that reads the register
+            # it writes (a counter's own step) sets nothing.
+            sources = {(first >> 21) & 31}
+            sets = (first >> 16) & 31 if 8 <= first >> 26 <= 15 or 32 <= first >> 26 <= 38 else 0
+            if first >> 26 == 0:
+                sources.add((first >> 16) & 31)
+                sets = (first >> 11) & 31
+            self.assertFalse(sets and sets in counters and sets not in sources,
+                             f"cell {name} sets its loop counter in its first word")
         self.assertIn("rs_unframe", looped)
         self.assertIn("rs_inner", looped)
 
