@@ -5480,6 +5480,10 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-28 (UTC) at3-starts run of 68858000bf8a (#5634, #5685, boot 482, game context).
+                "PSP-AT3-005",
+                # The 2026-12-28 (UTC) ge-depth-views run of 32809c9d22d0 (#2279, boot 480, game context).
+                "PSP-GE-DEPTHMAP-001",
                 # The 2026-12-28 (UTC) io-times run of 6fca0a82e3f2 (#6092, boot 487, XMB context).
                 "PSP-IO-TIMES-001",
                 # The 2026-12-28 (UTC) cpu-loops run of ac6f49392598 (#6092, boot 484, game context).
@@ -5515,7 +5519,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
                 # The 2026-12-28 (UTC) hle-unload-armed run of 63ee5522b914 (#5333, boot 459, XMB context).
                 "PSP-HLE-UNLOAD-ARMED-001",
-                # The 2026-12-28 (UTC) hle-rtc-callback run of 63ee5522b914 (#5334, boot 456, XMB context).
+                # The 2026-12-28 (UTC) hle-rtc-callback runs of 63ee5522b914 (#5334, boot 456, XMB, and 478, game context).
                 "PSP-HLE-RTC-CALLBACK-001",
                 # The 2026-12-28 (UTC) hle-module-self-live run of 94a60f5f683f (#5656, #2397, boot 454, XMB context).
                 "PSP-HLE-MODULE-SELF-001",
@@ -5607,10 +5611,6 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-TIME-005",
                 # 2026-12-28: ge-time-texture (c935766ddc4f, boot 474, game context): 21 cells after 8888-512-x4 are SKIP.
                 "PSP-GE-TIME-003",
-                # 2026-12-28: at3-starts (68858000bf8a, boot 458, XMB context): complete, with rows that skip in the menu.
-                "PSP-AT3-005",
-                # 2026-12-28: ge-depth-views (32809c9d22d0, boot 457, XMB context): complete, with rows that skip in the menu.
-                "PSP-GE-DEPTHMAP-001",
                 # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
                 # console hung and needed a power cycle. Never run again.
                 "PSP-HLE-FONT-CALLS-002",
@@ -26181,7 +26181,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-off", "PSP-SAS-007", "MEASURED"),
             ("sas-rest", "PSP-SAS-008", "MEASURED"),
             ("at3-calls", "PSP-AT3-004", "MEASURED"),
-            ("at3-starts", "PSP-AT3-005", "CAPTURED"),
+            ("at3-starts", "PSP-AT3-005", "MEASURED"),
             ("at3-refusals", "PSP-AT3-006", "MEASURED"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
@@ -26241,7 +26241,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),
             ("ge-exact-rest", "PSP-GE-EXACT-006", "MEASURED"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
-            ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "CAPTURED"),
+            ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),

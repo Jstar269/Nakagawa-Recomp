@@ -2578,31 +2578,43 @@ One console is one data point; see §11. Nothing here closes issue #70
     of memory, there is no error: it gets 4 and a copy that reads 0.
   - When `module_stop` returns 1 the call returns `0x80020136`, for `0x44` it returns `0x80020138`; the module stays,
     and a later stop and unload work.
-- **PSP-3000 run of `hle-rtc-callback` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 456, case 247
-  in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `63ee5522b914`. Complete and acceptance-eligible: 11
-  records and the done record, all PASS. The raw log stays private.
+- **PSP-3000 runs of `hle-rtc-callback` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 456 in the XMB context
+  and on boot 478 in the game context, case 247 in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at
+  `63ee5522b914`. Both are complete and acceptance-eligible: 11 records and the done record, all PASS. The raw logs stay
+  private.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
   | --- | --- | --- | --- |
-  | `PSP-HLE-RTC-CALLBACK-001` | `rc-stubs`, `rc-alarm-state`, `rc-unregister-unknown`, `rc-register`, `rc-slot-form`, `rc-four`, `rc-pending`, `rc-pending-twice`, `rc-wrong-object`, `rc-other-thread`, `rc-deleted`, `hle-rtc-callback-done` (boot 456) | a registration that succeeds, and what becomes of a waiting notification when its callback is taken out: in the menu another callback has the place; a real alarm; the game context; another console | MEASURED: 11 records and the done record, all PASS |
+  | `PSP-HLE-RTC-CALLBACK-001` | `rc-stubs`, `rc-alarm-state`, `rc-unregister-unknown`, `rc-register`, `rc-slot-form`, `rc-four`, `rc-pending`, `rc-pending-twice`, `rc-wrong-object`, `rc-other-thread`, `rc-deleted`, `hle-rtc-callback-done` (boots 456 and 478) | a real alarm; another console | MEASURED: 11 records and the done record each time, all PASS |
 
-  What it establishes (#5334), with the menu's own callback registered:
+  What it establishes (#5334). The console has one place for a callback, and both calls take the callback as their first
+  argument.
 
-  | Call | Answer |
-  | --- | --- |
-  | `sceRtcRegisterCallback` of a good callback, the thread's own or another thread's | `0x80000020` |
-  | `sceRtcRegisterCallback` of 0, 1, -1, a semaphore, a thread, a deleted callback or one whose thread has ended | `0x80000100` |
-  | `sceRtcUnregisterCallback` of anything but the callback registered | `0x80000025`, also for what is no callback |
-  | `sceRtcIsAlarmed`, `sceRtcGetAlarmTick` with no alarm set | 0; 0 and a time of 0 |
+  | Call | In a game | In the menu, whose own callback has the place |
+  | --- | --- | --- |
+  | `sceRtcRegisterCallback` of a good callback, the thread's own or another thread's | 0; `0x80000020` when one is registered, the same one again too | `0x80000020` |
+  | `sceRtcRegisterCallback` of 0, 1, -1, a semaphore, a thread, a deleted callback or one whose thread has ended | `0x80000100` | the same |
+  | `sceRtcUnregisterCallback` of the registered one | 0, then `0x80000025` | |
+  | `sceRtcUnregisterCallback` of anything else, also of what is no callback | `0x80000025`; -1 with an empty place answers 0 | `0x80000025` |
+  | `sceRtcIsAlarmed`, `sceRtcGetAlarmTick` with no alarm set | 0; 0 and a time of 0 | the same |
 
-  Both take the callback as their first argument. A refused call leaves the callback and its waiting notifications as
-  they were.
-- **PSP-3000 run of `ge-depth-views` (2026-12-28 UTC), captured, not measured**: one PSP-3000, XMB context, one launch
-  on boot 457, case 294 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `32809c9d22d0`. Complete, 62 records PASS
-  and 7 SKIP: the cells that draw through a view of VRAM need the 2 MiB a game has, and the menu has 4 MiB switched on.
-  The skipped rows make the run not acceptance-eligible. The raw log stays private.
+  - **Registering a callback notifies it at once**: its count goes up by one, with the argument 0.
+  - Taking a callback out drops none of its waiting notifications.
+  - A callback that is deleted while it is registered, or whose thread ends, keeps the place. It can still be taken out
+    once, with 0.
+  - A refused call leaves the callback and its waiting notifications as they were.
+- **PSP-3000 runs of `ge-depth-views` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 457 in the XMB context and
+  on boot 480 in the game context, case 294 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `32809c9d22d0`. The
+  second is complete and acceptance-eligible: 68 records and the done record, all PASS. In the first the 7 cells that
+  draw through a view of VRAM are SKIP: they need the 2 MiB a game has, and the menu has 4 MiB switched on. The raw logs
+  stay private.
 
-  Every pixel and texel had a number of its own, and every one of them was found where these rules put it:
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-DEPTHMAP-001` | `vram`, `cpu-v*`, `dz-*`, `tx-*`, `fb-*`, `vram-restore`, `ge-depth-views-done` (boots 457 and 480) | a depth buffer that wraps at the end of VRAM; another console | MEASURED: 68 records and the done record, all PASS |
+
+  What it establishes (#2279). Every pixel and texel had a number of its own, and every one was found where these rules
+  put it:
 
   | Depth drawn beside | Where the value of the plain address `a` lies (`a` = zbp + 2 (y zbw + x)) |
   | --- | --- |
@@ -2610,20 +2622,26 @@ One console is one data point; see §11. Nothing here closes issue #70
   | an 8888 picture | bits 5 to 9 of `a` rotated left by one (bit 9 to bit 5), then `^ 0x2040` |
 
   - The rule goes by the address itself, not by the place in the buffer or by zbw: 512 and 256 values a row and a zbp
-    with bit 13 set give the same. So the CPU's `0x04200000` view shows the depth beside a 16-bit picture in plain
-    order, and its `0x04600000` view the depth beside an 8888 picture.
-  - The texture unit reads through a view as the CPU does: from the view with `^ 0x2040` each of 8,192 texels (5650)
-    and 4,096 (8888) came from the place the CPU's rule names, plain and swizzled. The view that also rotates was not
-    reached.
-  - With 4 MiB switched on (`sceGeEdramGetSize` 0x400000) the views lie elsewhere, for the CPU and the GE alike:
-    `0x04400000` is the first 2 MiB with `^ 0x2040`, and `0x04200000` and `0x04600000` reach the second 2 MiB.
-- **PSP-3000 run of `at3-starts` (2026-12-28 UTC), captured, not measured**: one PSP-3000, XMB context, one launch on
-  boot 458, case 295 in `tests/fixtures/psp_oracle/probe.c` at `68858000bf8a`. Complete, 359 records PASS and 75 SKIP:
-  the ATRAC3plus rows, whose module loads only in the game context. The skipped rows make the run not
-  acceptance-eligible. The raw log stays private.
+    with bit 13 set give the same.
+  - **A game's views of its 2 MiB, for the CPU and for the texture unit alike:** `0x04200000` is `a ^ 0x2040`,
+    `0x04400000` is `a` itself, and `0x04600000` the rotation and then `^ 0x2040`. So the first shows the depth beside
+    a 16-bit picture in plain order and the last the depth beside an 8888 picture. The texture unit was asked in 5650
+    and 8888, plain and swizzled.
+  - The GE's own buffers ignore the view's bits: a depth buffer at 0x308000 or 0x708000 lies where one at 0x108000 does,
+    and a picture drawn at 0x200000 or 0x600000 lies in plain order.
+  - With 4 MiB switched on (`sceGeEdramGetSize` 0x400000) the views lie elsewhere: `0x04400000` is the first 2 MiB with
+    `^ 0x2040`, and `0x04200000` and `0x04600000` reach the second 2 MiB.
+- **PSP-3000 runs of `at3-starts` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 458 in the XMB context and on
+  boot 482 in the game context, case 295 in `tests/fixtures/psp_oracle/probe.c` at `68858000bf8a`. The second is complete
+  and acceptance-eligible: 433 records and the done record, all PASS. In the first the 75 ATRAC3plus rows are SKIP, as
+  their module loads only in the game context; its other rows are the same. The raw logs stay private.
 
-  Every sample of the ATRAC3 tracks was found in the reference play, and none differs. For every shape of the fact
-  chunk (#5634, #5685), with D as the start offset of the file:
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-005` | `at3-starts-*` (boots 458 and 482) | where an ATRAC3plus track starts: `sceAtracSetData` refuses the probe's made-up silent frames with `0x80630002`; other start offsets; another console | MEASURED: 433 records and the done record, all PASS |
+
+  What it establishes (#5634, #5685). Every sample of the ATRAC3 tracks was found in the reference play, and none
+  differs. For every shape of the fact chunk, with D as the start offset of the file:
 
   | What | On the PSP |
   | --- | --- |
@@ -6525,7 +6543,7 @@ not expected PSP values.
 | `ge-exact-texfunc` | `PSP-GE-EXACT-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 396, game context, `11784b9a4a3b`; 69 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: texture functions, colour doubling, decal over every alpha, 16-bit texels and vertex colours, 68 rules: `ge.c` equals the PSP in every pixel |
 | `ge-exact-rest` | `PSP-GE-EXACT-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 398, game context, `11784b9a4a3b`; 1110 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: 16-bit targets, dither, fog, bilinear filtering, and raw interpolation. 87 of 95 rules equal; bilinear in both directions is cut twice on a PSP (#6099) |
 | `ge-exact-prims` | `PSP-GE-EXACT-008` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 452, XMB context, `06475bfa4f91`; 991 records, all PASS, acceptance-eligible) | #5776, #6088, #6057, #3249: what a strip does that goes on after a light, material, fog, texture or shade change; which texels mirrored 2D pictures show; the pixels of lines at 45 degrees; lines and points in clear mode. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `ge-depth-views` | `PSP-GE-DEPTHMAP-001` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 457, XMB context, `32809c9d22d0`; 69 records, 62 PASS and 7 SKIP, as the menu's 4 MiB of VRAM leave no view to draw through, not acceptance-eligible) | Where the GE keeps each depth value beside a 5650, 5551, 4444 and 8888 picture, and which bytes its texture unit, a picture address and a depth address reach through the views `0x04200000`, `0x04400000` and `0x04600000`. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-depth-views` | `PSP-GE-DEPTHMAP-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 457, XMB context, with 7 SKIP, and boot 480, game context, `32809c9d22d0`; 68 records and the done record, all PASS, acceptance-eligible) | Where the GE keeps each depth value beside a 5650, 5551, 4444 and 8888 picture, and which bytes its texture unit, a picture address and a depth address reach through the views `0x04200000`, `0x04400000` and `0x04600000`. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-region` | `PSP-GE-REGION-001` | `NOT_RUN` | #5717: where a drawing region that does not start at 0 puts pixels and their depth, in the picture widths and formats that `PSP-GE-FAMILY-002` does not have, and what a blend and the depth test read there. Case 304, 58 cells; it draws only in the game context. No hardware result is claimed. |
 | `ge-exact-filter` | `PSP-GE-EXACT-003` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-exact-target` | `PSP-GE-EXACT-004` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
@@ -6545,7 +6563,7 @@ not expected PSP values.
 | `hle-module-calls-sdk6` | `PSP-HLE-MODULE-CALLS-003` | `MEASURED` (2026-12-26 UTC, boot 450, one run) | #6094: the cells of `hle-module-calls` by a program that first declares SDK 6.06 (`sceKernelSetCompiledSdkVersion606`), because several answers depend on the declared version. Case 245, 57 records and the done record. It loads the helper module of case 242. |
 | `hle-module-self-live` | `PSP-HLE-MODULE-SELF-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 454, XMB context, `94a60f5f683f`; 8 records and the done record, all PASS, acceptance-eligible) | #5656, #2397: the helper module ends itself, with `sceKernelStopUnloadSelfModuleWithStatus` and with `sceKernelSelfStopUnloadModule`, while a second thread of its own sleeps; the status its thread ends with; what `module_stop` is given; and a `module_stop` that refuses. Case 292, 8 records and the done record. It loads the helper module of case 242. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-unload-armed` | `PSP-HLE-UNLOAD-ARMED-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 459, XMB context, `63ee5522b914`; 7 records and the done record, all PASS, acceptance-eligible) | #5333: the helper module is stopped and unloaded while an alarm, a timer or a VBLANK handler that its `module_start` set is still to come: does the handler run, is the object still there, and can another module end it? With the handler in the probe's code, in the unloaded module's own code, and after a `module_start` that returns 1. Case 246, 7 records and the done record. It loads the helper module of case 242. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `hle-rtc-callback` | `PSP-HLE-RTC-CALLBACK-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 456, XMB context, `63ee5522b914`; 11 records and the done record, all PASS, acceptance-eligible) | #5334: `sceRtcRegisterCallback` and `sceRtcUnregisterCallback`: twice, for four callbacks, for other objects, for another thread's callback and for a deleted one, and whether a waiting notification stays when its callback is taken out. No alarm is set and the clock is not changed, so what the clock itself delivers stays open. Case 247, 11 records and the done record. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-rtc-callback` | `PSP-HLE-RTC-CALLBACK-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 456, XMB context, and boot 478, game context, `63ee5522b914`; 11 records and the done record, all PASS, acceptance-eligible) | #5334: `sceRtcRegisterCallback` and `sceRtcUnregisterCallback`: twice, for four callbacks, for other objects, for another thread's callback and for a deleted one, and whether a waiting notification stays when its callback is taken out. No alarm is set and the clock is not changed, so what the clock itself delivers stays open. Case 247, 11 records and the done record. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |
@@ -6574,7 +6592,7 @@ not expected PSP values.
 | `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
 | `sas-off` | `PSP-SAS-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 380, game context, `8de513651dc8`; 8 of 8 records, acceptance-eligible) | #5651: a key-off on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that has no sound: refused with `0x80420016`, and the voice goes on as it was. See [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26). |
 | `sas-rest` | `PSP-SAS-008` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 382, game context, `8b0da842ec60`; 234 of 234 records, all PASS) | #6094, #5864, #3413: argument limits, pitch 0, pause, noise at ten clock values and a click through the nine effect types. See [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26). |
-| `at3-starts` | `PSP-AT3-005` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 458, XMB context, `68858000bf8a`; 434 records, 359 PASS and 75 SKIP, the ATRAC3plus rows, whose module loads only in the game context, not acceptance-eligible) | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `at3-starts` | `PSP-AT3-005` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 458, XMB context, with 75 SKIP, and boot 482, game context, `68858000bf8a`; 433 records and the done record, all PASS, acceptance-eligible) | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `at3-refusals` | `PSP-AT3-006` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 462, XMB context, `509c237a3873`; 385 records and the done record, all PASS, acceptance-eligible) | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `at3-calls` | `PSP-AT3-004` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 386, game context, `b375f7430bfb`; 227 of 227 records, all PASS) | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`. See [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26). |
 | `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 384, game context, `b375f7430bfb`; 8 of 8 records, acceptance-eligible) | #6094: format, volume and length changes of a regular audio channel. See [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26). |
