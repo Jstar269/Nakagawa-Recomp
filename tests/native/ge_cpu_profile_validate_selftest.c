@@ -9630,6 +9630,29 @@ static int tr_submit(unsigned format) {
     return ge_run_list(TR_LIST, 0) == 0;
 }
 
+/* #2808. gpu/depth/precision measures w where only z and a constant add to it: a small negative z term is cut off.
+ * With an x or y term nobody has measured the sum, so it stays plain arithmetic (translated_w in ge.c). Here the
+ * x term itself is too small to change w, and the depth still shows which sum was taken. */
+static void test_w_with_an_x_term(void) {
+    static const struct { int term; uint16_t depth; } cases[] = { { 11, 0x1234 }, { 3, 0x1233 }, { 7, 0x1233 } };
+    const int16_t corners[] = { -32768, 32767, 0x6dcc, 32767, -32768, 0x6dcc };
+    memcpy(SR_HOST(DC_V), corners, sizeof corners);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        DcTest t = {0};
+        dc_begin(&t, "w with an x term", (int)i, 0, 240, -136, -32767.5f, 32767.5f, cases[i].depth);
+        dc_word(&t, 0x3e, (uint32_t)cases[i].term);
+        dc_float(&t, 0x3f, 1e-30f);
+        dc_word(&t, 0x3e, 11);
+        dc_float(&t, 0x3f, -.00002f);
+        dc_word(&t, 0x23, 1);
+        dc_word(&t, 0xde, 2);   /* equal */
+        dc_prim(&t, 0x100, DC_V, 6, 2);
+        dc_run(&t, 0);
+        expect(!t.failed && (MEM_R32(DC_FB) & 0xffffffu) == 0xffffffu, "w with an x term",
+               "the sum for w is not the one its matrix asks for");
+    }
+}
+
 int main(int argc, char **argv) {
     int strip_cache = 1;
     if (argc == 3 && (!strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
@@ -9871,6 +9894,7 @@ int main(int argc, char **argv) {
     test_ge_highlight_shapes();
     if (!dc_recordings()) s_failures++;
     if (!tr_recordings()) s_failures++;
+    test_w_with_an_x_term();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,
