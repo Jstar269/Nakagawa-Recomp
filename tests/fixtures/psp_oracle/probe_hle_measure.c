@@ -14315,12 +14315,13 @@ static uint32_t gi_drive(const GiRun *run)
                 end[12] = now / 1000u;
                 end[11] = (uint32_t)nkUtilGamedataInstallAbort();
                 limit = now;
+            } else {
+                const uint32_t rc = (uint32_t)nkUtilGamedataInstallUpdate(1);
+                if (end[5] == 0u) end[6] = rc;
+                end[5]++;
+                end[7] = rc;
+                if (rc != 0u) end[8]++;
             }
-            const uint32_t rc = (uint32_t)nkUtilGamedataInstallUpdate(1);
-            if (end[5] == 0u) end[6] = rc;
-            end[5]++;
-            end[7] = rc;
-            if (rc != 0u) end[8]++;
         } else if (status == GI_FINISHED && end[10] == HLE_SENTINEL) {
             gi_mark(run->tag, "shutdown", now);
             end[10] = now / 1000u;
@@ -14348,7 +14349,7 @@ static void gi_run(const GiRun *run)
         s_gi_end[15] = s_gi_block[GI_W_RESULT];
         for (uint32_t i = 0; i < 3u; i++) s_gi_end[16u + i] = s_gi_block[GI_W_PROGRESS + i];
         s_gi_end[22] = (uint32_t)nkUtilGamedataInstallGetStatus();
-        if (s_gi_end[1] == GI_END_STUCK || s_gi_end[1] == GI_END_NO_STATUS) s_gi_why = GI_WHY_STUCK;
+        if (s_gi_end[1] != GI_END_GONE && s_gi_end[1] != GI_END_REFUSED) s_gi_why = GI_WHY_STUCK;   /* it may still come up */
         else s_gi_end[23] = gi_free_mib();
         for (uint32_t i = 0; i < GI_BLOCK_WORDS; i++) {
             if (s_gi_block[i] == s_gi_given[i]) continue;
@@ -14484,6 +14485,8 @@ static int gi_cells(void)
     if (s_gi_why == GI_WHY_STUCK) {
         hle_step("dialog-still-up-do-not-unload-power-cycle-needed");
         s_hle_main_thread = -1;              /* module_stop refuses */
+        hle_finish(0);
+        hle_park_until_stop();               /* the picture stays on: a dark screen is the normal end */
     } else if (s_gi_activated) {
         (void)sceUmdDeactivate(1, "disc0:");
     }

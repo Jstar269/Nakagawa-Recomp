@@ -22538,7 +22538,7 @@ class GamedataDiscProbeTests(unittest.TestCase):
         self.assertEqual(self.section.count("nkUtilGamedataInstallAbort("), 2)
         self.assertIn("nkUtilGamedataInstallAbort()", running)
         self.assertEqual(self.section.count("nkUtilGamedataInstallUpdate("), 2)
-        self.assertIn("nkUtilGamedataInstallUpdate(1)", running)
+        self.assertIn("} else { const uint32_t rc = (uint32_t)nkUtilGamedataInstallUpdate(1);", running)
         # The loop has an end in every status, and its picture and vblank in every round.
         self.assertIn("if (now >= limit + GI_GRACE_US) return GI_END_STUCK; (void)sceDisplayWaitVblankStart(); "
                       "hle_frame_end(); }", drive)
@@ -22554,12 +22554,13 @@ class GamedataDiscProbeTests(unittest.TestCase):
 
     def test_a_dialog_that_stays_up_keeps_the_program_loaded_and_the_folder_alone(self) -> None:
         run = " ".join(self.bodies["gi_run"].split())
-        self.assertIn("if (s_gi_end[1] == GI_END_STUCK || s_gi_end[1] == GI_END_NO_STATUS) s_gi_why = GI_WHY_STUCK;", run)
+        # Also a dialog that was accepted and has not begun: it may still come up.
+        self.assertIn("if (s_gi_end[1] != GI_END_GONE && s_gi_end[1] != GI_END_REFUSED) s_gi_why = GI_WHY_STUCK;", run)
         self.assertIn("if (s_gi_why == GI_GO) { gi_list(GI_DIR, &s_gi_list);", run)
         cells = " ".join(self.bodies["gi_cells"].split())
         self.assertIn("if (s_gi_why == GI_WHY_STUCK) {", cells)
-        self.assertIn("s_hle_main_thread = -1; } else if (s_gi_activated) { (void)sceUmdDeactivate(1, \"disc0:\"); } "
-                      "return gone;", cells)
+        self.assertIn("s_hle_main_thread = -1; hle_finish(0); hle_park_until_stop(); } else if (s_gi_activated) { "
+                      "(void)sceUmdDeactivate(1, \"disc0:\"); } return gone;", cells)
         self.assertIn("if (main_thread < 0) { return 1; }", self.stop)
         self.assertEqual(" ".join(self.bodies["hle_run"].split()), "{ return hle_over_frame(gi_cells); }")
 
