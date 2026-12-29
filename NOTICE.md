@@ -514,6 +514,13 @@ the N1 mark, a short MIPS listing written for the card, and text set in Chakra P
 assets/fonts/ui/geist-mono/OFL.txt). It shows no game imagery and no game code. It is distributed under GPL-3.0-or-later and
 listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
 
+## Android TV banner
+
+The PNG file android/app/src/main/res/drawable-xhdpi/tv_banner.png is the project-authored picture that stands
+for the app on Android TV's home screen: the N1 mark and the words NAKAGAWA RECOMP, set in Chakra Petch Bold
+(SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt). It shows no game imagery and no game code. It is
+distributed under GPL-3.0-or-later and listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
+
 ## Project-authored Nakagawa brand artwork
 
 The files docs/images/brand/nakagawa-mark-light.svg and

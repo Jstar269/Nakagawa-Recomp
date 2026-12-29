@@ -2109,13 +2109,31 @@ class AndroidAppContractTests(unittest.TestCase):
                 self.assertNotIn(ANDROID_NS + "networkSecurityConfig", app.attrib, manifest)
 
     def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
-        """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
-        Leanback launcher entry without one is an error. The entry was dropped until TV support
-        (#3897) adds the banner with it."""
+        """#3843 item 11, #3897: Android TV's home screen shows an app by its banner, 320 x 180 pixels in
+        drawable-xhdpi with the name in the picture. The same single entry stays a phone's."""
+        main = ANDROID / "app" / "src" / "main"
+        entries = []
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
-            text = manifest.read_text(encoding="utf-8")
-            if "android.intent.category.LEANBACK_LAUNCHER" in text:
-                self.assertTrue("android:banner=" in text, f"{manifest} has a TV launcher entry without a banner")
+            for launched in ET.parse(manifest).getroot().iterfind("application/activity/intent-filter/.."):
+                for found in launched.iterfind("intent-filter"):
+                    names = {node.get(ANDROID_NS + "name") for node in found}
+                    if any(str(name).endswith("LAUNCHER") for name in names):
+                        entries.append((manifest, launched.get(ANDROID_NS + "name"), names))
+        self.assertEqual(entries, [(main / "AndroidManifest.xml", ".LauncherActivity",
+                                    {"android.intent.action.MAIN", "android.intent.category.LAUNCHER",
+                                     "android.intent.category.LEANBACK_LAUNCHER"})])
+        root = ET.parse(main / "AndroidManifest.xml").getroot()
+        application = root.find("application")
+        assert application is not None
+        self.assertEqual(application.get(ANDROID_NS + "banner"), "@drawable/tv_banner")
+        data = (main / "res" / "drawable-xhdpi" / "tv_banner.png").read_bytes()
+        self.assertEqual((data[:8], data[12:16]), (b"\x89PNG\r\n\x1a\n", b"IHDR"))
+        # 8 bits a channel, colour type 2: a TV asks for a picture without transparency.
+        self.assertEqual(struct.unpack(">IIBB", data[16:26]), (320, 180, 8, 2))
+        # A TV has no touch screen and a phone no TV home screen: neither may be required.
+        optional = {node.get(ANDROID_NS + "name"): node.get(ANDROID_NS + "required") for node in root.iterfind("uses-feature")}
+        self.assertEqual(optional.get("android.hardware.touchscreen"), "false")
+        self.assertEqual(optional.get("android.software.leanback"), "false")
 
     def test_the_activities_have_no_title_bar(self) -> None:
         """The activities show only SDL's surface: the default theme's ActionBar put a separate

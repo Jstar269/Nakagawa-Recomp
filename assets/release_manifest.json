@@ -825,6 +825,23 @@
       "comment": "Project-authored 1024 x 500 banner: the N1 mark drawn from docs/images/brand/nakagawa-mark-dark.svg and the NAKAGAWA RECOMP wordmark of the website's share card before v0.1.0, og-card-2.png (lettered in that card's OFL-1.1 fonts) on that card's background colour. No game imagery or game code. Owner admission 2026-12-08."
     },
     {
+      "id": "android-tv-banner",
+      "name": "Android TV home screen banner",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "android/app/src/main/res/drawable-xhdpi/tv_banner.png",
+      "license": "GPL-3.0-or-later",
+      "notice_path": "NOTICE.md",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "9804d5027e9a5958153d3dae619bf2d84fd2d26e883d6e1187506299eb89b70c"
+      },
+      "comment": "Project-authored 320 x 180 banner: the N1 mark of docs/images/brand/nakagawa-mark-dark.svg and the words NAKAGAWA RECOMP in Chakra Petch Bold (OFL-1.1) on the website share card's background colour. No game imagery or game code. Owner admission 2026-12-29."
+    },
+    {
       "id": "readme-showcase-ge-scene-animation",
       "name": "README animation: 3D scene showcase",
       "type": "asset",
