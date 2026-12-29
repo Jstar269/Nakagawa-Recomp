@@ -235,7 +235,7 @@ static void write_iso_with_fixture_eboot(const char *path, const uint8_t *clip,
     write_iso_record(sysdir_dir, 68, eboot, sizeof(eboot) - 1, 20, 7, false);
     memcpy(image + 20 * SECTOR_SIZE, "fixture", 7);
 
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, sizeof(image), file) == sizeof(image));
     if (clip_available != 0u)
@@ -667,7 +667,7 @@ static void write_module_scan_iso(const char *path, size_t candidate_count,
         }
     }
 
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, image_size, file) == image_size);
     assert(fclose(file) == 0);
@@ -748,7 +748,7 @@ static bool test_remove_tree(const char *path) {
 }
 
 static void append_json_whitespace(const char *path, size_t count) {
-    FILE *file = fopen(path, "ab");
+    FILE *file = nk_fopen_utf8(path, "ab");
     assert(file != NULL);
     char spaces[4096];
     memset(spaces, ' ', sizeof(spaces));
@@ -766,7 +766,7 @@ static void append_json_whitespace(const char *path, size_t count) {
  * same-size rewrite is visible when the platform change value advances
  * (#683) - see rewrite_preserving_size_and_mtime below. */
 static long fixture_file_size(const char *path) {
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     assert(file != NULL);
     assert(fseek(file, 0, SEEK_END) == 0);
     long size = ftell(file);
@@ -911,7 +911,7 @@ static FILE *open_fixture_program(const char *path) {
     const ULONGLONG give_up = GetTickCount64() + 60000u;
     for (;;) {
         SetLastError(ERROR_SUCCESS);
-        FILE *file = fopen(path, "wb");
+        FILE *file = nk_fopen_utf8(path, "wb");
         const int crt_error = errno;
         const DWORD why = GetLastError();
         if (file) return file;
@@ -925,7 +925,7 @@ static FILE *open_fixture_program(const char *path) {
         Sleep(20);
     }
 #else
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     if (!file) {
         fprintf(stderr, "[PLAYER_STATE_TEST] cannot write the fixture program %s: errno %d\n",
                 path, errno);
@@ -939,7 +939,7 @@ static FILE *open_fixture_program(const char *path) {
  * historical "fixture" payload, whose digest is FIXTURE_SHA256 below. */
 static void copy_executable_file(const char *source_path,
                                  const char *destination_path) {
-    FILE *source = fopen(source_path, "rb");
+    FILE *source = nk_fopen_utf8(source_path, "rb");
     FILE *destination = open_fixture_program(destination_path);
     assert(source != NULL);
     assert(destination != NULL);
@@ -1186,7 +1186,7 @@ static void test_fixture_program_waits_for_its_name(void) {
     HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, NULL);
     assert(held != INVALID_HANDLE_VALUE);
-    assert(fopen(path, "wb") == NULL);
+    assert(nk_fopen_utf8(path, "wb") == NULL);
     HANDLE releaser = CreateThread(NULL, 0, release_fixture_program, held, 0, NULL);
     assert(releaser != NULL);
     FILE *file = open_fixture_program(path);
@@ -1374,7 +1374,7 @@ static bool git_status_snapshot(const char *out_path) {
 /* Reads a small file whole into out. Returns its length, or -1 when it cannot be read or
  * does not fit. */
 static long read_small_file(const char *path, char *out, size_t max) {
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     size_t length;
     bool failed;
     if (!file) return -1;
@@ -1385,8 +1385,8 @@ static long read_small_file(const char *path, char *out, size_t max) {
 }
 
 static bool files_identical(const char *left, const char *right) {
-    FILE *a = fopen(left, "rb");
-    FILE *b = fopen(right, "rb");
+    FILE *a = nk_fopen_utf8(left, "rb");
+    FILE *b = nk_fopen_utf8(right, "rb");
     if (!a || !b) {
         if (a) fclose(a);
         if (b) fclose(b);
@@ -1434,7 +1434,7 @@ static void copy_report_value(char *dst, size_t cap, const char *value) {
 static RepeatLaunchReport read_repeat_launch_report(const char *path) {
     RepeatLaunchReport report;
     memset(&report, 0, sizeof(report));
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     if (!file) return report;
     char line[2048];
     while (fgets(line, sizeof(line), file)) {
@@ -1506,7 +1506,7 @@ static void fixture_sha_bytes(const void *data, size_t length, char out[65]) {
 static void fixture_sha_file(const char *path, char out[65]) {
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     assert(file != NULL);
     uint8_t buffer[4096];
     size_t count;
@@ -1546,7 +1546,7 @@ static void build_synthetic_mips_elf(unsigned char elf[88]) {
 static void write_synthetic_mips_elf(const char *path) {
     unsigned char elf[88];
     build_synthetic_mips_elf(elf);
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(elf, 1, sizeof(elf), file) == sizeof(elf));
     assert(fclose(file) == 0);
@@ -1680,7 +1680,7 @@ static void write_player_package_preflight_iso(const char *path,
     memcpy(image + SFO_LBA * SECTOR, sfo, sfo_size);
     memcpy(image + EBOOT_LBA * SECTOR, eboot, eboot_size);
 
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, sizeof(image), file) == sizeof(image));
     assert(fclose(file) == 0);
@@ -1716,7 +1716,7 @@ static void write_synthetic_guest_prx(const char *path, size_t length) {
     unsigned char elf[88];
     build_synthetic_guest_prx(elf);
     assert(length <= sizeof(elf));
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(elf, 1, length, file) == length);
     assert(fclose(file) == 0);
@@ -1790,7 +1790,7 @@ static void write_guest_module_disc(const char *path, const char *disc_id, const
     iso_dir_record(module_dir + off, (const uint8_t *)name, strlen(name), DATA_LBA,
                    (uint32_t)module_size, false);
     memcpy(image + (size_t)DATA_LBA * SECTOR, module, module_size);
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, total, file) == total);
     assert(fclose(file) == 0);
@@ -1834,7 +1834,7 @@ static void write_sysdir_eboot_iso(const char *path, const unsigned char *eboot,
     iso_dir_record(sysdir + off, (const uint8_t *)"EBOOT.BIN", 9, DATA_LBA,
                    (uint32_t)eboot_size, false);
     memcpy(image + (size_t)DATA_LBA * SECTOR, eboot, eboot_size);
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, total, file) == total);
     assert(fclose(file) == 0);
@@ -1976,7 +1976,7 @@ static void write_sealed_class_iso(const char *path, const char *disc_id,
 
     memcpy(image + SFO * SECTOR, sfo, sfo_size);
     memcpy(image + EBOOT * SECTOR, eboot->data, eboot->size);
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, total, file) == total);
     assert(fclose(file) == 0);
@@ -2032,7 +2032,7 @@ static void write_prototype_boot_iso(const char *path, char v1_key[10], char v2_
     iso_dir_record(sysdir + off, (const uint8_t *)"EBOOT.BIN;1", 11, EBOOT, SECTOR, false);
     memcpy(image + SFO * SECTOR, sfo, sfo_size);
     memcpy(image + BOOT * SECTOR, boot, sizeof(boot));
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, (size_t)TOTAL * SECTOR, file) == (size_t)TOTAL * SECTOR);
     assert(fclose(file) == 0);
@@ -2673,7 +2673,7 @@ static FILE *synthetic_event_open(const char *boot_event_path) {
 #endif
         return stderr;
     }
-    return boot_event_path && *boot_event_path ? fopen(boot_event_path, "ab") : NULL;
+    return boot_event_path && *boot_event_path ? nk_fopen_utf8(boot_event_path, "ab") : NULL;
 }
 
 static int synthetic_event_close(FILE *events) {
@@ -2736,7 +2736,7 @@ static int repeat_launch_child_mode(void) {
     if (memstick && *memstick) {
         snprintf(marker, sizeof(marker), "%s%cf511_repeat.marker", memstick,
                  nk_platform_path_separator());
-        FILE *existing = fopen(marker, "rb");
+        FILE *existing = nk_fopen_utf8(marker, "rb");
         if (existing) {
             marker_present = true;
             fclose(existing);
@@ -2849,7 +2849,7 @@ static int repeat_launch_child_mode(void) {
         const char *release_path = getenv("NK_REPEAT_LAUNCH_RELEASE_FILE");
         for (int i = 0; i < 600; i++) {
             /* The test lets it end by itself, with code 0, by making this file. */
-            FILE *release = release_path && *release_path ? fopen(release_path, "rb") : NULL;
+            FILE *release = release_path && *release_path ? nk_fopen_utf8(release_path, "rb") : NULL;
             if (release) {
                 fclose(release);
                 return 0;
@@ -2918,7 +2918,7 @@ static int repeat_launch_child_mode(void) {
         if (fflush(stdout) != 0) return 6;
     }
     if (marker[0]) {
-        FILE *save = fopen(marker, "ab");
+        FILE *save = nk_fopen_utf8(marker, "ab");
         if (!save) return 5;
         ok = fputs("run\n", save) >= 0;
         if (fclose(save) != 0) ok = 0;
@@ -2943,7 +2943,7 @@ static int repeat_launch_child_mode(void) {
     if (outlive_stop && *outlive_stop) {
         char ready[NK_MAX_PATH + 8];
         snprintf(ready, sizeof(ready), "%s.ready", outlive_stop);
-        FILE *mark = fopen(ready, "wb");
+        FILE *mark = nk_fopen_utf8(ready, "wb");
         if (!mark || fclose(mark) != 0) return 9;
         for (int i = 0; i < 6000 && nk_platform_path_missing(outlive_stop); i++) {
             const struct timespec delay = { 0, 10000000L };
@@ -3001,7 +3001,7 @@ static bool append_runtime_event(const char *path, const char *event) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (nk_launch_test_feed_output(path, event, strlen(event))) return true;
 #endif
-    FILE *file = path ? fopen(path, "ab") : NULL;
+    FILE *file = path ? nk_fopen_utf8(path, "ab") : NULL;
     if (!file) return false;
     bool ok = fputs(event, file) >= 0;
     if (fclose(file) != 0) ok = false;
@@ -3428,14 +3428,14 @@ static void test_bundled_license_documents(void) {
         FILE *f;
         n = snprintf(file_path, sizeof(file_path), "%s%c%s", android_dir, sep, docs[i].filename);
         assert(n > 0 && (size_t)n < sizeof(file_path));
-        f = fopen(file_path, "wb");
+        f = nk_fopen_utf8(file_path, "wb");
         assert(f != NULL);
         assert(fwrite(docs[i].body, 1u, strlen(docs[i].body), f) == strlen(docs[i].body));
         fclose(f);
 
         n = snprintf(file_path, sizeof(file_path), "%s%c%s", desktop_dir, sep, docs[i].filename);
         assert(n > 0 && (size_t)n < sizeof(file_path));
-        f = fopen(file_path, "wb");
+        f = nk_fopen_utf8(file_path, "wb");
         assert(f != NULL);
         assert(fwrite(docs[i].body, 1u, strlen(docs[i].body), f) == strlen(docs[i].body));
         fclose(f);
@@ -5768,7 +5768,7 @@ static void test_disc_check_after_add(void) {
         assert(player_app_plan_game_removal(app, 0, &plan) && !plan.files_shared &&
                plan.path_count > 0);
         assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
-        FILE *kept = fopen(marker, "rb");
+        FILE *kept = nk_fopen_utf8(marker, "rb");
         assert(kept != NULL);
         fclose(kept);
         assert(nk_library_load(&loaded, path) == NK_OK && nk_library_count(&loaded) == 1 &&
@@ -5791,7 +5791,7 @@ static void test_disc_check_after_add(void) {
         loaded.entries[0] = rehashed;
         assert(nk_library_save(&loaded, path) == NK_OK);
         assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
-        kept = fopen(marker, "rb");
+        kept = nk_fopen_utf8(marker, "rb");
         assert(kept != NULL);
         fclose(kept);
         /* The card goes by its own hash: the other bytes' record stays. */
@@ -5813,7 +5813,7 @@ static void test_disc_check_after_add(void) {
         loaded.entries[0].disc_verification = NK_DISC_TIER_VERIFIED_RETAIL;
         assert(nk_library_save(&loaded, path) == NK_OK);
         assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
-        kept = fopen(marker, "rb");
+        kept = nk_fopen_utf8(marker, "rb");
         assert(kept != NULL);
         fclose(kept);
         player_app_disc_check_cancel(app);
@@ -5825,7 +5825,7 @@ static void test_disc_check_after_add(void) {
         write_text_file(path, newer);
         assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
         assert(strstr(error, "could not be read") != NULL);
-        kept = fopen(marker, "rb");
+        kept = nk_fopen_utf8(marker, "rb");
         assert(kept != NULL);
         fclose(kept);
         assert(app->game_count == 1);
@@ -6202,7 +6202,7 @@ static int player_state_prerequisite_fetcher_child(void) {
 }
 
 static void append_test_text_file(const char *path, const char *text) {
-    FILE *file = fopen(path, "ab");
+    FILE *file = nk_fopen_utf8(path, "ab");
     assert(file != NULL);
     size_t length = strlen(text);
     assert(fwrite(text, 1, length, file) == length);
@@ -31100,7 +31100,7 @@ static void test_removal_that_stops_keeps_the_saves(void) {
         char held_path[NK_MAX_PATH * 2];
         removal_test_path(held_path, sizeof(held_path), stuck, late ? "partial.bin" : "package.json",
                           NULL, NULL);
-        FILE *held = fopen(held_path, "rb");
+        FILE *held = nk_fopen_utf8(held_path, "rb");
         assert(held != NULL);
 #else
         /* One descriptor for both changes, so they apply to the folder made here. */
@@ -31935,7 +31935,7 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
         removal_fixture_make(&f, "RMV01304");
         app = removal_test_app(&f, "RMV01304");
         removal_test_path(held_path, sizeof(held_path), f.discs, "expanded.iso", NULL, NULL);
-        held = fopen(held_path, "rb");
+        held = nk_fopen_utf8(held_path, "rb");
         assert(held != NULL);
         assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_DISC_COPY, error,
                                                 sizeof(error)));
@@ -33625,7 +33625,7 @@ static bool psn_test_meddle_never(void *userdata) {
 }
 
 static uint8_t *psn_test_read_file(const char *path, size_t *size) {
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     long length;
     uint8_t *bytes;
     assert(file != NULL);
@@ -34135,7 +34135,7 @@ static void test_versioned_library(PlayerApp *app) {
         const char *large = backup ? bak : path;
         static const char primary[] = "{\"schema_version\":1,\"games\":[]}";
         if (backup) write_text_file(path, primary);
-        FILE *f = fopen(large, "wb");
+        FILE *f = nk_fopen_utf8(large, "wb");
         assert(f && fseek(f, NK_LIBRARY_MAX_BYTES, SEEK_SET) == 0);
         assert(fputc('X', f) == 'X' && fclose(f) == 0);
         assert(nk_library_save(&library, path) == NK_ERROR_IO);
@@ -37117,7 +37117,7 @@ static void test_psn_package_imports_as_its_iso(void) {
             assert(nk_disc_legacy_fingerprint(pbp_path, NK_DISC_FORMAT_NONE, sampled,
                                               &sample_status));
             snprintf(sidecar, sizeof(sidecar), "%s.source", expected_iso);
-            record = fopen(sidecar, "wb");
+            record = nk_fopen_utf8(sidecar, "wb");
             assert(record != NULL);
             fprintf(record, "%s %lld\n", sampled, (long long)second_image_len);
             assert(fclose(record) == 0);
@@ -37485,7 +37485,7 @@ static void test_library_search_leaves_current_folder_and_path(void) {
     const char *const names[2] = {cwd_probe_name, path_probe_name};
     for (int i = 0; i < 2; ++i) {
         snprintf(file, sizeof(file), "%s\\%s", dirs[i], names[i]);
-        FILE *probe = fopen(file, "wb");
+        FILE *probe = nk_fopen_utf8(file, "wb");
         assert(probe != NULL);
         fputs("MZ planted by test_player_state: not a library\n", probe);
         fclose(probe);
@@ -37670,7 +37670,7 @@ static void test_game_build_check_names_the_executable_build(void) {
    copy, as a user would. */
 static void expect_file_bytes(const char *path, const unsigned char *bytes, size_t size) {
     unsigned char read_back[256];
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     assert(file != NULL && size < sizeof(read_back));
     assert(fread(read_back, 1, sizeof(read_back), file) == size);
     assert(fclose(file) == 0);
@@ -37776,7 +37776,7 @@ static void test_each_dump_builds_from_its_own_copies(void) {
     build_synthetic_mips_elf(own);
     own[87] ^= 0x5Au;
     {
-        FILE *file = fopen(elf, "wb");
+        FILE *file = nk_fopen_utf8(elf, "wb");
         assert(file != NULL && fwrite(own, 1, sizeof(own), file) == sizeof(own));
         assert(fclose(file) == 0);
     }
@@ -38116,7 +38116,7 @@ static void test_prototype_entry_keeps_its_v1_key(void) {
 /* A CSO v1 of the file at iso_path, every block stored, at cso_path. */
 static void write_stored_cso(const char *iso_path, const char *cso_path) {
     enum { BLOCK = 2048 };
-    FILE *in = fopen(iso_path, "rb");
+    FILE *in = nk_fopen_utf8(iso_path, "rb");
     assert(in != NULL);
     assert(fseek(in, 0, SEEK_END) == 0);
     long size = ftell(in);
@@ -41825,7 +41825,7 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
 static void test_large_settings_round_trip(int count) {
     char path[NK_MAX_PATH];
     snprintf(path, sizeof(path), "%s%clarge-settings.json", native_test_get_root(), nk_platform_path_separator());
-    FILE *f = fopen(path, "wb");
+    FILE *f = nk_fopen_utf8(path, "wb");
     assert(f);
     fprintf(f, "{\"schema_version\":2,\"resolution_scale\":3,\"master_volume\":37,"
                "\"enhanced\":{\"default\":\"authentic\"," V010_PARTS "},\"title_play\":{");
@@ -41880,7 +41880,7 @@ static void test_large_settings_round_trip(int count) {
     free(kept);
     assert(player_app_persist_settings(app) == NK_OK && !app->settings_save_failed);
     /* An existing file over the limit cannot be replaced by the fallback defaults. */
-    f = fopen(path, "wb");
+    f = nk_fopen_utf8(path, "wb");
     assert(f && fwrite(full, 1, limit, f) == (size_t)limit &&
            fputc(' ', f) == ' ' && fclose(f) == 0);
     for (int pass = 0; pass < 2; pass++) {
@@ -45104,7 +45104,7 @@ static void test_play_mode_texpack_settings(void) {
     assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == -1);
     assert(player_app_title_pack_info(app, 0) == NULL);
     {
-        FILE *still = fopen(file, "rb");
+        FILE *still = nk_fopen_utf8(file, "rb");
         assert(still != NULL);
         fclose(still);
     }
@@ -45709,7 +45709,7 @@ static void test_texture_pack_zip(void) {
     {
         /* One byte of the image: only the checksum tells. */
         test_zip_write(other, bare, 2u, 0u);
-        FILE *file = fopen(other, "rb+");
+        FILE *file = nk_fopen_utf8(other, "rb+");
         assert(file && fseek(file, (long)(30u + 12u + strlen(ini) + 30u + 9u + 60u), SEEK_SET) == 0);
         const int was = fgetc(file);
         assert(was != EOF && fseek(file, -1L, SEEK_CUR) == 0 && fputc(was ^ 1, file) != EOF);
@@ -45720,7 +45720,7 @@ static void test_texture_pack_zip(void) {
         test_zip_write(other, bare, 2u, 0u);
         size = (size_t)nk_platform_get_file_size(other);
         bytes = (char *)malloc(size);
-        file = fopen(other, "rb");
+        file = nk_fopen_utf8(other, "rb");
         assert(bytes && file && fread(bytes, 1u, size, file) == size && fclose(file) == 0);
         write_binary_file(other, (const unsigned char *)bytes, size - 8u);
         test_texpack_zip_refused(app, other, "This .zip is damaged or incomplete.");
@@ -51484,7 +51484,7 @@ static void test_missing_file_to_add_says_so(void) {
 
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
-    file = fopen(kept, "wb");
+    file = nk_fopen_utf8(kept, "wb");
     assert(file != NULL);
     assert(fclose(file) == 0);
     app->active_view = VIEW_LIBRARY;
@@ -51554,7 +51554,7 @@ static bool test_android_file_copy(const char *source, const char *dest_dir,
     ++t->copy_calls;
     t->options_as_wanted = options.max_bytes == NK_ANDROID_FILE_MAX_BYTES && options.consume != NULL &&
                            !options.keep_digest && options.lease == NULL;
-    TestAndroidFileReader reader = { fopen(source, "rb") };
+    TestAndroidFileReader reader = { nk_fopen_utf8(source, "rb") };
     if (!reader.file) {
         snprintf(error, error_size, "cannot open the test source");
         return false;
@@ -56142,7 +56142,7 @@ static void saves_test_writer_start(const char *path, unsigned writes) {
 static void saves_test_make_older_runtime(const char *path) {
     static const char text[] = NK_OUTPUT_RELAY_VERSION;
     const size_t length = sizeof(text) - 1u;
-    FILE *file = fopen(path, "r+b");
+    FILE *file = nk_fopen_utf8(path, "r+b");
     assert(file != NULL && fseek(file, 0, SEEK_END) == 0);
     long size = ftell(file);
     assert(size > 0 && fseek(file, 0, SEEK_SET) == 0);
@@ -57693,7 +57693,7 @@ static int run_player_state_test(int argc, char **argv) {
         /* A test that must prove this "Python" is never started names a file to count starts. */
         const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
         if (record && record[0]) {
-            FILE *starts = fopen(record, "ab");
+            FILE *starts = nk_fopen_utf8(record, "ab");
             if (starts) {
                 fprintf(starts, "%s\n", argv[0]);
                 fclose(starts);
@@ -58773,7 +58773,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(player_app_save_settings(first, settings) == NK_OK);
         assert(player_app_load_settings(first, settings) == NK_OK);
         assert(first->settings.text_size_pct == 100);
-        FILE *old = fopen(settings, "wb");
+        FILE *old = nk_fopen_utf8(settings, "wb");
         assert(old != NULL && fputs("{\"schema_version\": 2}\n", old) >= 0 && fclose(old) == 0);
         assert(player_app_load_settings(first, settings) == NK_OK);
         assert(first->settings.text_size_pct == 100);
@@ -58809,7 +58809,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(input_settings_load(&first->input_settings, controls) == NK_OK);
         assert(!first->input_settings.profile.touch_pad_off);
         /* A controls file that can't be read leaves a TV on a TV's defaults. */
-        old = fopen(controls, "wb");
+        old = nk_fopen_utf8(controls, "wb");
         assert(old != NULL && fputs("{", old) >= 0 && fclose(old) == 0);
         assert(input_settings_load(&first->input_settings, controls) != NK_OK);
         assert(first->input_settings.profile.touch_pad_off == tv);
@@ -58922,7 +58922,7 @@ static int run_player_state_test(int argc, char **argv) {
             char fitted[NK_MAX_PATH];
             snprintf(exe, sizeof(exe), "%s/second_stick_runtime.bin", run_scratch_root());
             for (int old = 0; old < 2; ++old) {
-                FILE *f = fopen(exe, "wb");
+                FILE *f = nk_fopen_utf8(exe, "wb");
                 assert(f != NULL && fputs(runtimes[old], f) >= 0 && fclose(f) == 0);
                 snprintf(fitted, sizeof(fitted), "%s", profile_path);
                 player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
@@ -59597,7 +59597,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(check->issue_count == 1 && check->issue_numbers[0] == 308);
         /* Nothing was decrypted or staged. */
         {
-            FILE *produced = fopen(decrypted_elf, "rb");
+            FILE *produced = nk_fopen_utf8(decrypted_elf, "rb");
             assert(produced == NULL);
         }
         assert(!nk_platform_dir_exists(staging_dir));
@@ -59665,7 +59665,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(strstr(check->message, "decrypted from the disc with the built-in tables") != NULL);
             /* #308: the built-in tables decrypted it, so nothing is left to supply. */
             expect_input(&wiz->wizard.preflight.input, PLAYER_INPUT_DECRYPTED_RETAIL, 1, 1, 0);
-            produced = fopen(decrypted_elf, "rb");
+            produced = nk_fopen_utf8(decrypted_elf, "rb");
             assert(produced != NULL);
             assert(fread(read_back, 1, sizeof(read_back), produced) == sizeof(plain_elf));
             assert(fclose(produced) == 0);
@@ -59681,14 +59681,14 @@ static int run_player_state_test(int argc, char **argv) {
             /* A copy the user put there wins and is never replaced. */
             build_synthetic_mips_elf(user_elf);
             user_elf[sizeof(user_elf) - 1] ^= 0x5Au; /* differs from the disc's */
-            produced = fopen(decrypted_elf, "wb");
+            produced = nk_fopen_utf8(decrypted_elf, "wb");
             assert(produced != NULL);
             assert(fwrite(user_elf, 1, sizeof(user_elf), produced) == sizeof(user_elf));
             assert(fclose(produced) == 0);
             player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
             check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
             assert(check && check->status == PREFLIGHT_OK);
-            produced = fopen(decrypted_elf, "rb");
+            produced = nk_fopen_utf8(decrypted_elf, "rb");
             assert(produced != NULL);
             assert(fread(read_back, 1, sizeof(read_back), produced) == sizeof(user_elf));
             assert(fclose(produced) == 0);
@@ -59806,7 +59806,7 @@ static int run_player_state_test(int argc, char **argv) {
                        strstr(module_check->message, "keyfile") == NULL);
                 assert(strstr(module_check->message, g_decoy_key_path) == NULL);
                 {
-                    FILE *produced = fopen(module_copy, "rb");
+                    FILE *produced = nk_fopen_utf8(module_copy, "rb");
                     assert(produced == NULL);
                 }
 
@@ -59881,7 +59881,7 @@ static int run_player_state_test(int argc, char **argv) {
                     assert(strstr(module_check->message,
                                   "Guest modules: 1 of 1 ready; 1 decrypted from the disc "
                                   "with the built-in tables.") != NULL);
-                    produced = fopen(module_copy, "rb");
+                    produced = nk_fopen_utf8(module_copy, "rb");
                     assert(produced != NULL);
                     assert(fread(read_back, 1, sizeof(read_back), produced) ==
                            sizeof(prx_bytes));
@@ -60129,7 +60129,7 @@ static int run_player_state_test(int argc, char **argv) {
                                    nk_platform_path_separator());
             assert(elf_written > 0 && (size_t)elf_written < sizeof(elf_path));
             build_synthetic_mips_elf(elf);
-            elf_file = fopen(elf_path, "wb");
+            elf_file = nk_fopen_utf8(elf_path, "wb");
             assert(elf_file != NULL);
             assert(fwrite(elf, 1, sizeof(elf), elf_file) == sizeof(elf));
             assert(fclose(elf_file) == 0);
@@ -60337,7 +60337,7 @@ static int run_player_state_test(int argc, char **argv) {
 
         snprintf(path, sizeof(path), "%s%coversize.pgf", check_dir, sep);
         {
-            FILE *big = fopen(path, "wb");
+            FILE *big = nk_fopen_utf8(path, "wb");
             assert(big != NULL);
             assert(fseek(big, (long)NK_FONT_PGF_MAX_BYTES, SEEK_SET) == 0);
             assert(fputc(0, big) == 0);
@@ -63201,7 +63201,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
         {
-            FILE *nf = fopen(test_settings_path, "rb");
+            FILE *nf = nk_fopen_utf8(test_settings_path, "rb");
             char saved[4096] = {0};
             assert(nf != NULL);
             size_t n = fread(saved, 1, sizeof(saved) - 1, nf);
@@ -63886,7 +63886,7 @@ static int run_player_state_test(int argc, char **argv) {
                every file, and no key of the switch's own. */
             assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
             {
-                FILE *f = fopen(test_settings_path, "rb");
+                FILE *f = nk_fopen_utf8(test_settings_path, "rb");
                 assert(f);
                 saved[fread(saved, 1u, sizeof(saved) - 1u, f)] = '\0';
                 (void)fclose(f);
