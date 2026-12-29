@@ -32393,11 +32393,17 @@ static bool player_build_image_there(const PlayerBuildDiscImage *image) {
 }
 
 /* What the file at iso_path is, in one number: another one once it is replaced, added or gone.
-   Taken before a read, so that a change since then shows (player_build_disc_answer_stands). */
+   Taken before a read, so that a change since then shows (player_build_disc_answer_stands). On a
+   FAT32 card only the size and the write time tell a file from the one written over it. */
 static uint64_t player_build_disc_file(const char *iso_path) {
-    uint64_t part[3], file = 0;
-    nk_platform_file_change_identity(iso_path, &part[0], &part[1], &part[2]);
-    for (int i = 0; i < 3; i++) file = (file ^ part[i]) * 0x100000001b3ull;
+    NkDiscSourceStamp stamp;
+    uint64_t file = 0;
+    (void)nk_disc_source_stamp(iso_path, &stamp);   /* a file that is gone has one too */
+    const uint64_t part[] = {(uint64_t)stamp.size, stamp.modified, stamp.changed, stamp.volume,
+                             stamp.file_id};
+    for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
+        file = (file ^ part[i]) * 0x100000001b3ull;
+    }
     return file;
 }
 
@@ -32554,7 +32560,8 @@ static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscA
         player_app_set_build_refusal(app, NULL, false, "This build is no longer available.");
     } else if (stands && answer->result == PLAYER_BUILD_DISC_MATCHES) {
         (void)player_app_run_package_build(app, game, show, NULL, entry, false);
-    } else if (answer->result == PLAYER_BUILD_DISC_UNRECORDED) {
+    } else if (!stands || answer->result == PLAYER_BUILD_DISC_UNRECORDED) {
+        /* The file changed since it was read, if only its date or rights: it is read again. */
         (void)player_app_start_package_build_view(app, game, show, NULL, entry, false, NULL);
     } else {
         player_app_set_build_refusal(app, &app->games[game], false,

@@ -14855,6 +14855,25 @@ static bool file_time_is_past(const char *path) {
     return nk_platform_file_clock_past(changed);
 }
 
+/* As on a FAT32 card, which keeps no change time: the file has its old one again. */
+static void keep_change_time(const char *path, uint64_t changed) {
+#if defined(_WIN32) || defined(_WIN64)
+    FILE_BASIC_INFO basic = {0};
+    HANDLE file = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+    uint64_t now = 0;
+    basic.ChangeTime.QuadPart = (LONGLONG)changed;
+    assert(file != INVALID_HANDLE_VALUE &&
+           SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic)));
+    CloseHandle(file);
+    nk_platform_file_change_identity(path, &now, NULL, NULL);
+    assert(now == changed);
+#else
+    (void)path;     /* only the system sets it here */
+    (void)changed;
+#endif
+}
+
 /* The image the queue's first entry takes at its turn when several share its disc ID: the disc
    check's answer, as an index, -1 for none. Its session ends there, and the queue is emptied:
    nothing is built. */
@@ -14989,7 +15008,7 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     const GameRecord saved_third = app->games[2];
     int length = snprintf(third, sizeof(third), "%s%cshared-id-all-2.iso", user_root, sep);
     assert(length > 0 && (size_t)length < sizeof(app->games[2].iso_path));
-    enum { ADDED, ADDED_FOR_ONE_GONE, REPLACED, COMES };
+    enum { ADDED, ADDED_FOR_ONE_GONE, REPLACED, REPLACED_ON_FAT32, COMES };
     for (int how = ADDED; how < COMES; how++) {
         if (how == ADDED_FOR_ONE_GONE) assert(nk_remove_utf8(isos[0]) == 0);
         memset(queue, 0, sizeof(*queue));
@@ -15002,9 +15021,12 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
         player_build_disc_request_free(&request);
         assert(answer.result == (how == ADDED_FOR_ONE_GONE ? PLAYER_BUILD_DISC_GONE
                                                            : PLAYER_BUILD_DISC_DIFFERS));
-        if (how == REPLACED) {      /* in place: the library knows nothing of it */
+        if (how >= REPLACED) {      /* in place: the library knows nothing of it */
+            uint64_t changed = 0;
             assert(file_time_is_past(isos[0]));
+            nk_platform_file_change_identity(isos[0], &changed, NULL, NULL);
             write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", true);
+            if (how == REPLACED_ON_FAT32) keep_change_time(isos[0], changed);
         } else {
             write_player_package_preflight_iso(third, disc, "Rebuild fixture", true);
             app->games[2] = app->games[second];
@@ -15017,11 +15039,11 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
                "expected %d\n", how, (int)queue->entries[0].state, (int)PLAYER_REBUILD_PENDING);
         assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_PENDING &&
                !app->build_session.is_building);
-        assert(queued_disc_choice(app, &result) == (how == REPLACED ? 0 : 2) &&
+        assert(queued_disc_choice(app, &result) == (how >= REPLACED ? 0 : 2) &&
                result == PLAYER_BUILD_DISC_MATCHES);
         app->games[2] = saved_third;
         app->game_count = second + 1;
-        if (how != REPLACED) assert(nk_remove_utf8(third) == 0);
+        if (how < REPLACED) assert(nk_remove_utf8(third) == 0);
         write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);
         player_app_runtime_package_cache_invalidate(app);
     }
@@ -15366,25 +15388,25 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
     printf("[PLAYER_STATE_TEST] one build starts, once its disc was checked PASS\n");
 
     /* Review 2026-12-29: a removal or a launch holds an answer back. The file is replaced
-       meanwhile, so the one that is there now was never compared. Failing before: a build. */
+       meanwhile, so the one that is there now was never compared. Failing before: a build, then
+       a card that called any such file changed, one whose date alone is another included. */
     package_builder_init_session(&app->build_session, "", "");
     app->active_view = VIEW_LIBRARY;
     assert((player_app_start_package_build)(app, 0));
     answer = read_blocked_disc(app, frames_while_disc_is_read);
     assert(answer.result == PLAYER_BUILD_DISC_MATCHES && file_time_is_past(iso));
     write_player_package_preflight_iso(iso, disc, "Rebuild fixture", false);
-    assert(player_app_build_disc_check_finish(app, &answer));
-    printf("[PLAYER_STATE_TEST] a disc replaced after its check: building=%d, expected 0\n",
-           app->build_session.is_building);
-    assert(!app->build_session.is_building && !app->build_session.process.is_active &&
-           app->active_view == VIEW_ERROR &&
-           strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
+    assert(player_app_build_disc_check_finish(app, &answer));
+    printf("[PLAYER_STATE_TEST] a disc replaced after its check: building=%d, expected 0; checked "
+           "again=%d, expected 1\n", app->build_session.is_building && !app->build_session.checking_disc,
+           app->build_session.checking_disc);
+    /* The new file is read first. */
+    assert(app->build_session.checking_disc && !app->build_session.process.is_active &&
+           !app->last_error.error_code[0]);
 
     /* The disc holds another program: no build, and the card says so. */
-    package_builder_init_session(&app->build_session, "", "");
-    app->active_view = VIEW_LIBRARY;
-    assert((player_app_start_package_build)(app, 0) && app->build_session.checking_disc);
     answer = read_blocked_disc(app, frames_while_disc_is_read);
     assert(answer.result == PLAYER_BUILD_DISC_DIFFERS);
     assert(player_app_build_disc_check_finish(app, &answer));
