@@ -1844,6 +1844,8 @@ def _make_input_images(
     module_dir: Path | None,
     psp_header: Path | None,
     selected_optional: set[str],
+    *,
+    cheat_variant: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[dict[str, str]]]:
     """Validate source ELF inputs and collect deterministic analysis/import counts."""
     try:
@@ -1893,7 +1895,8 @@ def _make_input_images(
         for source in sources:
             base = source["base"]
             try:
-                elf = analyze.Elf(str(source["path"]), base=base)
+                elf = analyze.Elf(str(source["path"]), base=base,
+                                  cheat_variant=cheat_variant and source["name"] == "executable")
             except analyze.InvalidCodeOverlayInitTarget as exc:
                 # Only runtime-placed code overlays have a codegen refusal descriptor.
                 if source["module_name"] is None or base is not None:
@@ -2643,7 +2646,9 @@ def _patch_code(path: Path, patch: Path, executable: dict, stage: Path) -> tuple
         return PackageRouteError("PACKAGE_CHEAT_REFUSED", reason)
 
     base = executable["base"]
-    elf = analyze.Elf(path, base)
+    elf = analyze.Elf(path, base, cheat_variant=True)
+    if elf.reloc is not None and base not in (0, 0x08804000):
+        raise refusal("relocated code needs the PSP load address or a base of zero")
     digest = hashlib.sha256(elf.data).hexdigest()
     with patch.open("rb") as source:
         text = source.read(64 * 1024 * 1024 + 1)
@@ -2989,6 +2994,7 @@ def build_package(
                     module_dir,
                     psp_header,
                     selected_optional,
+                    cheat_variant=stock_digest is not None,
                 )
             except PackageRouteError:
                 raise

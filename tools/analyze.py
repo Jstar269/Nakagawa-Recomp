@@ -448,7 +448,8 @@ def _fixed_address_elf(load, image, memsz, sections):
 
 
 class Elf:
-    def __init__(self, path, base=None):
+    def __init__(self, path, base=None, *, cheat_variant=False):
+        self.cheat_variant = cheat_variant
         memory_input = isinstance(path, (bytes, bytearray, memoryview))
         input_label = "<ELF memory buffer>" if memory_input else path
         if memory_input:
@@ -808,11 +809,16 @@ def exec_ranges(elf, extra_spans=None):
     # Extra code spans that live outside the section table are *caller-supplied title
     # configuration*, never a built-in default. They are guest addresses. A base-zero
     # image and a fixed-address executable (one GAME_BASE does not move) are analyzed at
-    # those addresses, so the span applies as written. A relocated image was moved by
-    # GAME_BASE, and a span written for it could name either address space, so that
-    # combination still fails closed instead of analyzing the wrong bytes.
+    # those addresses. Only a cheat build explicitly names caves in the loaded image.
     if extra_spans:
-        if elf.reloc is not None and elf.base:
+        if elf.cheat_variant:
+            for lo, hi in extra_spans:
+                if lo % 4 or hi % 4 or not any(
+                    s["type"] == 1 and s["vaddr"] <= lo and hi <= s["vaddr"] + s["filesz"]
+                    for s in elf.segments
+                ):
+                    raise RuntimeError(f"cheat span {lo:#x}..{hi:#x} needs aligned, file-backed words")
+        elif elf.reloc is not None and elf.base:
             raise RuntimeError(
                 "explicit extra executable spans cannot be applied to an image relocated "
                 "to GAME_BASE=0x%x" % elf.base
