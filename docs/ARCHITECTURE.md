@@ -954,9 +954,12 @@ walks its frame alone, although entries that run into the same code share one wa
 gets no resume point, and the LLVM backend leaves it in C. Every other body is generated as if there
 were no such analysis. The build follows, within one image, the transfers whose target the code
 names (`j`, branches, running on) and a call that returns, for the registers that a callee
-preserves. It does not follow a jump through a register, or a body that goes to the other stack by
-`lw sp` itself, because the free of an alloca looks the same: the body after one of those knows only
-what it does to `$sp` itself.
+preserves. A jump through a register names no target. When a chain takes one while it is still away,
+after a move of a word that an earlier body loaded, the build tells every piece of a function in the
+image: an entry that moves a register into `$sp` which it did not set, or that frees stack which it
+did not make. Nothing else is followed: not a word past a jump through a register, nor a body that
+goes to the other stack by `lw sp` or with a word it loaded itself, because the free of an alloca
+looks the same. The body after one of those knows only what it does to `$sp` itself.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still

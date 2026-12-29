@@ -1433,7 +1433,7 @@ def _chain_shapes() -> dict[str, Shape]:
         # Y does both: it was entered on the other stack, and that is no part of the frame it is back in.
         shapes[f"{where}, back and there again in one body"] = Shape(
             [*away, load, boundary._addu(_S2, _A1, 0), *go("X"), "X", move, *call, *go("Y"), "Y", back, *call,
-             boundary._addu(_SP, _S2, 0), *_to("T"), "T", *leaf()], ("X", "Y", "T"), ((0x5A, offset - 0x20),))
+             boundary._addu(_SP, _S2, 0), *go("T"), "T", *leaf()], ("X", "Y", "T"), ((0x5A, offset - 0x20),))
         # It comes back and leaves for good by a word that F loaded.
         shapes[f"{where}, back and there again"] = Shape(
             [*away, load, boundary._addu(_S2, _A1, 0), *go("X"), "X", move, *call, *go("Y"), "Y", back,
@@ -1497,7 +1497,8 @@ class ChainTests(_ShapeRuns):
         guest thread runs at every yield."""
         hand, tail = "{emit_hand_on(ctx.chain, target)}", "{emit_tail_transfer("
         known = "G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or "
-        saved = "_CALL_SAVED_MARKS = _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)"
+        saved = ("_CALL_SAVED_MARKS = _ELSEWHERE | _STILL_AWAY | "
+                 "sum((1 | 1 << _EARLIER) << reg for reg in _CALL_SAVED_GPRS)")
         held, copied = "a load held across a call", "a copy of the other stack's $sp that the next body moves"
         cut, one_way = "below, for good, cut at [1]", "below, back on one of two ways"
         round_trip, past = "below, back in the body after the one that left", "below, back past a frame there"
@@ -1507,8 +1508,8 @@ class ChainTests(_ShapeRuns):
         frees = "a piece that frees part of the frame by a loaded word"
         mutants = (
             # What the build finds.
-            ("no chain is found", "", "codegen.py", "    if not moves:\n        return {}\n",
-             "    return {}\n", cut, 0, 0),
+            ("no chain is found", "", "codegen.py", "    if not moves:\n        return HandedSpState()\n",
+             "    return HandedSpState()\n", cut, 0, 0),
             ("a copy of a loaded word is none", "", "codegen.py", "            elif held or w >> 26 == 0x23:\n",
              "            elif held and source == 29 or w >> 26 == 0x23:\n",
              "a loaded word that the body between copies", 0, 0),
@@ -1519,13 +1520,13 @@ class ChainTests(_ShapeRuns):
              "            if _sets_sp(w) and not _moves_into_sp(w):\n                marks |= _ELSEWHERE\n"
              "            elif", "            if", copied, 0, 0),
             ("a call changes every register", "", "codegen.py", saved,
-             "_CALL_SAVED_MARKS = _ELSEWHERE | _AWAY", held, 0, 0),
+             "_CALL_SAVED_MARKS = _ELSEWHERE | _STILL_AWAY | _AWAY", held, 0, 0),
             ("a call brings the chain back", "", "codegen.py", saved,
              "_CALL_SAVED_MARKS = sum(1 << reg for reg in _CALL_SAVED_GPRS if reg != 29)", round_trip, 0, -0x20),
             ("no entry is told that the chain is away", "", "codegen.py",
-             "~(0 if entry in judged else _AWAY)", "~_AWAY", one_way, 1, _BELOW - 0x20),
+             "and (reg != 29 or entry in judged)", "and reg != 29", one_way, 1, _BELOW - 0x20),
             ("an entry that frees stack is not told that the chain is away", "", "codegen.py",
-             "(_sets_sp(way.word) or _frees_stack(way.word))", "_sets_sp(way.word)",
+             "(_sets_sp(way.word) or _makes_stack(way.word) < 0)", "_sets_sp(way.word)",
              "below, a frame there that the body that went makes and the next one frees", 0, _BELOW - 0x30),
             ("only the body that comes back is told", "", "codegen.py",
              "pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY",
@@ -1695,6 +1696,60 @@ class ChainTests(_ShapeRuns):
                 v0, moved = self.shapes[shape].ends[a0]
                 self.assertNotEqual(moved, wrong)
                 self.assertEqual(ends, (v0, wrong), "MUTANT_SURVIVED" if ends == (v0, moved) else "")
+
+    def test_a_chain_that_is_away_goes_on_through_a_register(self) -> None:
+        # The build does not see where such a jump leads, so it tells every piece of a function: one
+        # that moves a register into $sp which it did not set, and one that frees stack which it did
+        # not make. With a load and a move in two bodies the base saw no way to another stack, and
+        # so it had the trips to a stack below right.
+        away = [boundary._addu(_S0, _SP, 0), boundary._sw(_T8, 0x10, _S1), boundary._lw(_A1, 0x10, _S1)]
+        move, back = boundary._addu(_SP, _A1, 0), boundary._addu(_SP, _S0, 0)
+        call, leaf = [_jal("G"), _NOP], [boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A),
+                                         boundary._jr(_RA), _NOP]
+        jalr = [*_to("Y")[:1], _T9 << 21 | 0x09, _NOP]      # jalr $zero, t9
+        shapes: dict[str, tuple[list[Item], tuple[str, ...], int]] = {
+            "comes back": ([move, *call, *_to("Y"), "Y", back, *call, *_to("P"), "P", *_epilogue(0x20, 0x3A)],
+                           ("X", "Y", "P"), 0),
+            "comes back by jalr and returns": ([move, *call, *jalr, "Y", back, *_epilogue(0x20, 0x3A)],
+                                               ("X", "Y"), 0),
+            "hands on a frame there": ([boundary._addiu(_SP, _A1, -0x10), *_to("Y"),
+                                        "Y", *call, boundary._addiu(_SP, _SP, 0x10), *leaf], ("X", "Y"), 1),
+            "stays": ([move, *_to("Y"), "Y", *call, *leaf], ("X", "Y"), 1),
+        }
+        jobs = [(name, offset, way) for name, (_code, entries, _moved) in shapes.items()
+                for offset in (_BELOW, _ABOVE)
+                for way in ((), ("--stack-census",), ("F",), *((entry,) for entry in entries), ("F", *entries))]
+
+        def ends(name: str, offset: int, way: tuple[str, ...],
+                 mutate: dict[str, tuple[str, str]] | None = None) -> tuple[int, int]:
+            code, entries, _moved = shapes[name]
+            shape = Shape([*_FRAME, boundary._addiu(_T8, _SP, offset), *away, _j("X"), _NOP, "X", *code],
+                          entries, ((0, 0),))
+            return self._ends(shape, tuple(word for word in way if word.startswith("--")), mutate=mutate,
+                              interpreted=tuple(word for word in way if not word.startswith("--")))
+
+        mutants = (
+            ("a register jump hands nothing on", "comes back", _ABOVE, _ABOVE - 0x20,
+             "    if chain is None or target not in chain.hands:\n",
+             "    if chain is None or target is None or target not in chain.hands:\n"),
+            ("no piece is told", "comes back by jalr and returns", _ABOVE, _ABOVE - 0x20,
+             "pieces() if way.anywhere and arrive & _STILL_AWAY else ())", "())"),
+            ("a piece that frees stack is not told", "hands on a frame there", _BELOW, _BELOW - 0x30,
+             " or frees_more(entry))]", ")]"),
+            ("a chain that leaves through a register is not away", "comes back", _BELOW, -0x20,
+             "marks |= 1 << target | (0 if not earlier else _STILL_AWAY if target == 29 else",
+             "marks |= 1 << target | (0 if not earlier else 0 if target == 29 else"),
+        )
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            found = list(pool.map(lambda job: ends(*job), jobs))
+            broken = list(pool.map(lambda mutant: ends(mutant[1], mutant[2], (), {
+                "codegen.py": (mutant[4], mutant[5])}), mutants))
+        for (name, offset, way), result in zip(jobs, found, strict=True):
+            with self.subTest(name, offset=offset, way=way):
+                self.assertEqual(result, (0x5A, (offset - 0x20) * shapes[name][2]))
+        for (name, shape_name, _offset, wrong, _old, _new), result in zip(mutants, broken, strict=True):
+            with self.subTest(name, shape=shape_name):
+                self.assertEqual(result, (0x5A, wrong))
 
     def test_a_body_in_a_chain_walks_a_frame_of_its_own(self) -> None:
         # W and X lead to the same code at R, which is no entry, and entries that share code share
@@ -1910,6 +1965,28 @@ class HandedSpStateTests(unittest.TestCase):
         for name, shape in _stack_shapes().items():
             with self.subTest(name):
                 self.assertEqual(self._handed(shape), {})
+
+    def test_a_chain_that_is_still_away_tells_every_piece_past_a_register_jump(self) -> None:
+        # X goes to the other stack with a word that F loaded, and on through a register. The build
+        # tells the pieces: one that moves a register into $sp which it did not set (MOVES, X), one that
+        # frees stack which it did not make (FREES), and one that goes on to such a one (ON), but no
+        # function with a frame of its own (OWN). When X came back before the jump, it tells nobody,
+        # and nor does it for a word that X loaded itself, as the base sees that one.
+        load, move = boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0)
+        ret = [boundary._jr(_RA), _NOP]
+        rest: list[Item] = ["MOVES", boundary._addu(_SP, _S0, 0), *ret, "FREES", *_epilogue(0x20, 0),
+                            "ON", _j("FREES"), _NOP, "OWN", *_FRAME, boundary._addu(_FP, _SP, 0),
+                            boundary._addu(_SP, _FP, 0), *_epilogue(0x20, 0)]
+        entries, away = ("X", "MOVES", "FREES", "ON", "OWN"), {_SP}
+        for name, code, expected in (
+            ("still away", [*_FRAME, load, _j("X"), _NOP, "X", move, *_to("MOVES")],
+             {"X": {_A1, _SP}, "MOVES": away, "FREES": away, "ON": away}),
+            ("came back", [*_FRAME, load, _j("X"), _NOP, "X", move, boundary._addu(_SP, _S1, 0), *_to("MOVES")],
+             {"X": {_A1}}),
+            ("its own word", [*_FRAME, _j("X"), _NOP, "X", load, move, *_to("MOVES")], {}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._handed(Shape([*code, *rest], entries, ((0, 0),))), expected)
 
     def test_the_slot_of_a_likely_branch_runs_on_the_taken_way_alone(self) -> None:
         # The slot replaces the word for X, and Y gets it.

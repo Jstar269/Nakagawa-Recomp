@@ -18,6 +18,7 @@ import argparse
 import bisect
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import struct
 import re
@@ -2333,30 +2334,42 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
 _AWAY = 1 << 29
 #: "$sp may be another stack's by any write of this body": a copy of it counts as a loaded word there.
 _ELSEWHERE = 1 << 32
-_CALL_SAVED_MARKS = _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)
+#: The mark of a register, this far up: an earlier body of the chain loaded the word in it.
+_EARLIER = 40
+#: "The last word that set $sp moved a word there that an earlier body loaded": without the marks no
+#: body would take that for a way to another stack, and nothing has brought the chain back since.
+_STILL_AWAY = 1 << 33
+_CALL_SAVED_MARKS = _ELSEWHERE | _STILL_AWAY | sum((1 | 1 << _EARLIER) << reg for reg in _CALL_SAVED_GPRS)
 
 
 @dataclass(frozen=True)
 class _Way:
     """A way on from a word that the code itself names (_static_ways), and what it does to marks:
-    bit r of a mask is set while GPR r may hold a loaded word, and _ELSEWHERE beside them."""
+    bit r of a mask is set while GPR r may hold a loaded word, with _ELSEWHERE, _STILL_AWAY and those
+    of _EARLIER beside them."""
     target: int | None     # None where a register jump leads
     word: int | None       # the word that runs on the way: a transfer's is its delay slot, if any
     link: int = 0          # the register a transfer links in before that, as a mask
     calls: bool = False    # a callee runs after it
+    anywhere: bool = False   # a register jump that is no return: to any piece (handed_sp_state)
 
     def after(self, marks):
         """The marks at the target, from those before the word: _frame_step's reading of them."""
-        marks &= ~self.link
+        marks &= ~(self.link | self.link << _EARLIER)
         if (w := self.word) is not None:
             source, target = _copy_source(w), rd(w) if w >> 26 == 0 else rt(w)
             held = marks & (_AWAY | _ELSEWHERE if source == 29 else 1 << source)
-            marks &= ~sum(1 << reg for reg in _walk_writes(w) if reg != 29)
+            earlier = marks >> _EARLIER + source & 1
+            written = sum(1 << reg for reg in _walk_writes(w) if reg != 29)
+            marks &= ~(written | written << _EARLIER)
+            if _sets_sp(w):
+                marks &= ~_STILL_AWAY
             if _sets_sp(w) and not _moves_into_sp(w):
                 marks |= _ELSEWHERE
             elif held or w >> 26 == 0x23:
-                marks |= 1 << target
-            marks &= ~1   # $zero holds nothing
+                marks |= 1 << target | (0 if not earlier else _STILL_AWAY if target == 29 else
+                                        1 << _EARLIER + target)
+            marks &= ~(1 | 1 << _EARLIER)   # $zero holds nothing
         return marks & _CALL_SAVED_MARKS if self.calls else marks
 
     def before(self, wanted):
@@ -2386,7 +2399,7 @@ def _static_ways(elf, addr, ranges):
     except Unsupported:   # a relocation that refuses every body with this word
         return ()
     if op == 0 and (fn == 0x08 or rd(w) == 0) or op == 2 and unrelocated:
-        return (_Way(None, slot),)
+        return (_Way(None, slot, anywhere=op == 0 and rs(w) != 31),)
     if op == 2:
         return (_Way(jump_target(addr, w), slot),)
     if op in (0, 3) or is_linked_call(elf, addr, w, ranges):
@@ -2399,9 +2412,16 @@ def _static_ways(elf, addr, ranges):
     return (taken, _Way(addr + 8, None if is_likely(w) else slot, link))
 
 
-def _frees_stack(w):
-    """True for ``addiu $sp, $sp, n`` with a positive ``n``, as in an epilogue."""
-    return w >> 26 in (8, 9) and rs(w) == rt(w) == 29 and 0 < w & 0xFFFF < 0x8000
+def _makes_stack(w):
+    """The bytes of stack that ``w`` makes, as ``addiu $sp, $sp, -n`` does: less than 0 for the free of
+    an epilogue, and 0 for any other word."""
+    return -s16(w) if w >> 26 in (8, 9) and rs(w) == rt(w) == 29 else 0
+
+
+class HandedSpState(dict):
+    """handed_sp_state's answer, {entry: registers}. ``jumps`` are the register jumps at which a chain
+    may be away from its frame: they hand that on too, to whatever they lead to."""
+    jumps: frozenset = frozenset()
 
 
 def handed_sp_state(elf, ranges, entries):
@@ -2416,13 +2436,17 @@ def handed_sp_state(elf, ranges, entries):
     that decide one (``wanted``); forwards, from the loads of such a register, what may arrive where.
     A copy of $sp that a body takes on another stack counts as a loaded word too. A chain leaves its
     frame by such a move. A `lw sp` is not followed to the next body: the free of an alloca looks
-    the same, and the pieces after one are right as they are. A register jump names no way, so
-    nothing is found behind one (docs/ARCHITECTURE.md). A branch into an entry counts: a body that is
-    not split there holds that code itself, but the interpreter hands over to the entry's body.
+    the same, and the pieces after one are right as they are. A branch into an entry counts: a body
+    that is not split there holds that code itself, but the interpreter hands over to the entry's
+    body.
+
+    A register jump names no way, so a loaded word is not followed past one (docs/ARCHITECTURE.md).
+    Where a chain takes one while it is still away, every piece of a function has to know so: an
+    entry that moves a register into $sp which it did not set, or frees stack that it did not make.
     """
     moves = [addr for addr, w in _iter_code_words(elf, ranges) if _moves_into_sp(w)]
     if not moves:
-        return {}
+        return HandedSpState()
     spans, found = span_index(ranges), {}
     transfers = {target: list(sources) for target, sources in direct_j_edges(elf, ranges).items()}
     for target, sources in direct_branch_edges(elf, ranges).items():
@@ -2438,8 +2462,11 @@ def handed_sp_state(elf, ranges, entries):
         return [at for at in (addr - 4, addr - 8, *transfers.get(addr, ())) if at in spans]
 
     def within(target, marks):
-        # _ELSEWHERE ends with a body: the next one starts on its own stack.
-        return marks & ~_ELSEWHERE if target in entries else marks
+        # _ELSEWHERE ends with a body: the next one starts on its own stack, with words that an
+        # earlier one loaded.
+        if target not in entries:
+            return marks
+        return marks & ~_ELSEWHERE | (marks & 0xFFFFFFFF & ~_AWAY) << _EARLIER
 
     def running(words):
         # Where each word runs: at its own address, and on the way of the transfer whose slot it is.
@@ -2458,11 +2485,33 @@ def handed_sp_state(elf, ranges, entries):
         addr = pending.pop()
         need = wanted.get(addr, 0)
         for way in ways(addr):
-            need |= way.before(within(way.target, wanted.get(way.target, 0)))
+            after = wanted.get(way.target, 0)
+            need |= way.before(after & ~_ELSEWHERE if way.target in entries else after)
         if need != wanted.get(addr, 0):
             wanted[addr] = need
             pending.extend(leading_to(addr))
             seen.update(leading_to(addr))
+
+    def frees_more(entry):
+        # Whether some way from the entry frees more stack than it made, before a word sets $sp.
+        made, pending = {}, [(entry, 0)]
+        while pending:
+            addr, depth = pending.pop()
+            if addr not in spans or made.get(addr, depth + 1) <= depth:
+                continue
+            made[addr] = depth
+            for way in ways(addr):
+                after = depth + (_makes_stack(way.word) if way.word is not None else 0)
+                if after < 0:
+                    return True
+                if way.target is not None and not (way.word is not None and _sets_sp(way.word)):
+                    pending.append((way.target, after))
+        return False
+
+    @functools.cache
+    def pieces():
+        return [entry for entry in entries if entry in spans
+                and (wanted.get(entry, 0) & ~_ELSEWHERE or frees_more(entry))]
 
     def arriving(loads):
         # The marks before each word that a chain may run after one of the loads.
@@ -2470,33 +2519,41 @@ def handed_sp_state(elf, ranges, entries):
         while pending:
             addr = pending.pop()
             for way in ways(addr):
+                kept = wanted.get(way.target, 0)
                 arrive = within(way.target, way.after(marks.get(addr, 0)) & (
-                    wanted.get(way.target, 0) | _AWAY))
-                if way.target is not None and arrive & ~marks.get(way.target, 0):
-                    marks[way.target] = marks.get(way.target, 0) | arrive
-                    pending.append(way.target)
+                    kept | kept << _EARLIER | _AWAY | _STILL_AWAY))
+                targets = ([way.target] if way.target is not None else
+                           pieces() if way.anywhere and arrive & _STILL_AWAY else ())
+                for target in targets:
+                    if arrive & ~marks.get(target, 0):
+                        marks[target] = marks.get(target, 0) | arrive
+                        pending.append(target)
         return marks
 
     def needed(marks):
         # What of it matters at each entry. A chain that is away has to know so as long as a word that
         # may bring it back, or that frees stack, is still ahead.
-        judged, pending = set(), [addr for addr, held in marks.items() if held & _AWAY and any(
-            way.word is not None and (_sets_sp(way.word) or _frees_stack(way.word)) for way in ways(addr))]
+        jumps = frozenset(addr for addr, held in marks.items() for way in ways(addr)
+                          if way.anywhere and way.after(held) & _STILL_AWAY and pieces())
+        judged, pending = set(), [*jumps, *(addr for addr, held in marks.items() if held & _AWAY and any(
+            way.word is not None and (_sets_sp(way.word) or _makes_stack(way.word) < 0)
+            for way in ways(addr)))]
         while pending:
             addr = pending.pop()
             if addr not in judged:
                 judged.add(addr)
                 pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY
                             and any(way.target == addr for way in ways(at))]
-        masks = {entry: marks[entry] & ~(0 if entry in judged else _AWAY)
-                 for entry in entries if entry in marks}
-        return {entry: frozenset(reg for reg in range(32) if mask >> reg & 1)
-                for entry, mask in masks.items() if mask}
+        masks = {entry: frozenset(reg for reg in range(32) if marks[entry] >> reg & 1
+                                  and (reg != 29 or entry in judged)) for entry in entries if entry in marks}
+        handed = HandedSpState({entry: registers for entry, registers in masks.items() if registers})
+        handed.jumps = jumps
+        return handed
 
     loads = [addr for addr in seen if any(
         within(way.target, way.after(0) & wanted.get(way.target, 0)) for way in ways(addr))]
     if not (handed := needed(arriving(loads))):
-        return {}
+        return handed
     # Some of the loads may be data that reads as code. Only what the entries lead to runs.
     runs, pending = set(), [entry for entry in entries if entry in spans]
     while pending:
@@ -2511,7 +2568,7 @@ def handed_sp_state(elf, ranges, entries):
 class _Chain:
     """A body's place in a chain that shares its $sp state (handed_sp_state). ``taken`` are the
     registers in which it may be entered with a loaded word, and ``hands`` the entries it hands on
-    to, each with the registers that the code there needs.
+    to, each with the registers that the code there needs: None for whatever its register jumps lead to.
 
     Such a body goes on where the one before it left off, in the chain's frame or away from it. So
     what becomes of $sp is decided as it runs, and none of its exits restores the entry $sp."""
@@ -2534,6 +2591,8 @@ def _chain_of(elf, start, insns, edges, handed):
             w = read32(elf, addr)
             if w is None or not is_control(w):
                 continue
+            if addr in handed.jumps:
+                yield None
             if w >> 26 == 2:
                 target = jump_target(addr, w)
                 if edges.jumps_out(addr, target) and not ADDRESS_SPACE.unrelocated_jump(addr):
@@ -2545,20 +2604,22 @@ def _chain_of(elf, start, insns, edges, handed):
         # Many entries can share the words after their own first run.
         region = insns.region
         if region.leaves_for is None:
-            region.leaves_for = handed.keys() & {*leaves_for(region.words)}
+            region.leaves_for = {None, *handed} & {*leaves_for(region.words)}
         targets = region.leaves_for.union(leaves_for(insns.head))
     else:
         targets = {*leaves_for(insns)}
     hands = {target: handed[target] for target in targets.union(edges.continuations.values())
              if target in handed}
+    if None in targets:
+        hands[None] = frozenset({29})
     if start not in handed and not hands:
         return None
     return _Chain(handed.get(start, frozenset()) - {29}, hands)
 
 
 def emit_hand_on(chain, target):
-    """What precedes the record of a TAIL transfer to ``target``: what the body knows of its $sp,
-    when the code there needs it (_Chain.hands), or ""."""
+    """What precedes the record of a TAIL transfer to ``target``, or through a register (None): what the
+    body knows of its $sp, when the code there needs it (_Chain.hands), or ""."""
     if chain is None or target not in chain.hands:
         return ""
     mask = sum(1 << reg for reg in chain.hands[target] if reg != 29)
@@ -6426,7 +6487,7 @@ def _emit_jalr(ctx, out, addr, w, ds, dsw):
         _emit_slot_exit(ctx, out, addr)
     else:
         out.append(
-            f"      {emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}"
+            f"      {emit_hand_on(ctx.chain, None)}{emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}"
         )
 
 
@@ -6465,7 +6526,7 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
         out.append(f"      {emit_code_pointer_check('_t', addr)}")
         out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
         out.append(f"      sr_raw_syscall(s, 0x{(dsw >> 6) & 0xFFFFF:x}u, {G(ds)});")
-        out.append(f"      {emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
+        out.append(f"      {emit_hand_on(ctx.chain, None)}{emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
     elif ds_is_syscall and dsw is not None:
         # LLE: the delay-slot syscall raises with BD set (spec 3.4).
         out.append(f"    sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
@@ -6479,7 +6540,7 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
         out.append(f"      sr_begin(s, {G(addr)}, 0x{w:08x}u); sr_end(s, 0u, 0);")
         out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
                                     indent="      ", options=ctx.options))
-        out.append(f"      {emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
+        out.append(f"      {emit_hand_on(ctx.chain, None)}{emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
 
 
 def _emit_unrelocated_j(ctx, out, addr, w, ds, dsw):
