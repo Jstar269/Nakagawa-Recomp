@@ -1730,8 +1730,9 @@ def _without_decrypted(encrypted: list[Path], decrypted: list[Path]) -> list[int
     """The places in ``encrypted`` (from 1) of the modules that no file of ``decrypted`` is.
 
     A decrypted module has a size that the encrypted header gives and holds the module's name, or the
-    note beside it names the encrypted file by its checksum.
+    note beside it names the encrypted file by its checksum. A file too short to be scanned is none.
     """
+    decrypted = [path for path in decrypted if path.stat().st_size >= ORIGINAL_RUN_BYTES]
     by_size: dict[int, list[Path]] = {}
     for path in decrypted:
         by_size.setdefault(path.stat().st_size, []).append(path)
@@ -2011,9 +2012,11 @@ def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int
     is found wherever it starts; it counts when that many bytes in a row are left outside its common
     stretches (``_is_common``: filler, constant steps and the public tables of ``_public_tables``). A
     long shared stretch also counts as a whole, however few byte values it has (``_long_run_outline``),
-    and simple stretches of one file count together (``_say_enough_together``). A file is compared as the package stores it: what a compressed or encrypted file inside the package
-    holds is not seen. Other public code or data that a game also carries is a hit like any other. The
-    refusal lists each run by the package's own file name, offset and length, and nothing of an original.
+    and simple stretches of one file count together (``_say_enough_together``). A file is compared as the
+    package stores it: what a compressed or encrypted file inside the package holds is not seen. The two
+    archives of the packed Windows ZIP are the exception (``_with_packed_files``): their files are scanned
+    too. Other public code or data that a game also carries is a hit like any other. The refusal lists each
+    run by the package's own file name, offset and length, and nothing of an original.
     """
     if not originals:
         raise InstallError("ORIGINAL_BYTES_INPUT_EMPTY: no original input was given")

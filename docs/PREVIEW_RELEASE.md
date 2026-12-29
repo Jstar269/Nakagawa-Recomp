@@ -473,7 +473,8 @@ What the scan does not show:
 - A module that is still encrypted inside a disc image or an `EBOOT.PBP` is compared as it is stored, and nothing says
   so. Give its decrypted module as well.
 - The bytes of a `.tar.gz` outside its files, such as the headers and the padding, are not scanned.
-- A compressed or encrypted file inside the package is compared as it is stored. What it holds is not seen.
+- A compressed or encrypted file inside the package is compared as it is stored. What it holds is not seen. The
+  Windows ZIP's `source.zip` and `prereqs/build-tools.zip` are the exception: the files inside them are scanned too.
 - Other public code and tables that the game carries too are reported like any other run. Check every listed run.
   To see what to expect, a made-up PSP program that links zlib, libpng, libjpeg, Lua, Vorbis, Expat, Mbed TLS and the
   C++ runtime was compared with v0.1.0's files. The APK shares one run with it and the Linux archive three, all

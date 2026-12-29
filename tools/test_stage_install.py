@@ -2929,6 +2929,11 @@ class PackedZipTests(unittest.TestCase):
             archive.extractall(self.root / "unpacked")
         with self.assertRaisesRegex(stage_install.InstallError, "'source/src/rt/a.c' at offset 6"):
             stage_install.scan_original_bytes(self.root / "unpacked", stage_install.original_input_files([disc]))
+        # The archive of the build tools is opened too.
+        (self.stage / "prereqs/python/python.exe").write_bytes(b"MZ" + disc.read_bytes()[2000:2064])
+        with self.assertRaisesRegex(stage_install.InstallError, "'prereqs/python/python.exe' at offset 2"):
+            self._write(self.stage, "tools.zip", original_bytes=[disc])
+        self.assertFalse((self.root / "tools.zip").exists())
 
     def test_the_linux_archive_and_a_stage_without_the_tools_stay_as_they_were(self):
         names = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
@@ -3118,6 +3123,23 @@ class OriginalBytesTests(unittest.TestCase):
         for zeros in range(8):
             crc = [zlib.crc32(bytes([value]) + bytes(zeros), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
             self.assertIn(struct.pack("<256I", *crc), tables.values())
+
+    def test_the_public_tables_are_the_reviewed_ones(self):
+        """Each table lets its bytes through the release scan, so a changed or a new one shows here: compare
+        it with the public source its label names, byte for byte, before its digest is added."""
+        reviewed = (  # the first 16 digits of each table's SHA-256, in the order of _public_tables
+            "54163634aebd5768", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35", "da23a731f5cb6c49",
+            "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54", "959a3233ba53857d",
+            "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa", "7543b37fa53fde2c",
+            "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b", "3389c80ad68d015d",
+            "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f", "906a3584938396dd",
+            "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "555a5cf4dd430d6c", "ec3438eea867cafc",
+            "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+        )
+        found = {label: hashlib.sha256(table).hexdigest()[:16]
+                 for label, table in stage_install._public_tables().items()}
+        self.assertEqual({label: digest for label, digest in found.items() if digest not in reviewed}, {})
+        self.assertEqual(tuple(found.values()), reviewed)
 
     def test_the_deflate_tables_read_and_write_what_zlib_does(self):
         """zlib's own stream of fixed codes, decoded with inflate's tables and written again with deflate's, gives
@@ -3513,7 +3535,9 @@ class OriginalBytesTests(unittest.TestCase):
                 ("no note", None, module, True), ("both files", (source, copy), module, False),
                 ("another encrypted file", (another, copy), module, True),
                 ("another copy", (source, another), module, True),
-                ("a changed copy", (source, copy), module + bytes(4), True)):
+                ("a changed copy", (source, copy), module + bytes(4), True),
+                # Too short to hold a run of 64 bytes, so the scan would leave it out.
+                ("a copy of 5 bytes", (source, hashlib.sha256(b"\x7fELF\0").hexdigest()), b"\x7fELF\0", True)):
             with self.subTest(label):
                 folder = Path(tempfile.mkdtemp(dir=self.root))
                 (folder / "a.prx").write_bytes(encrypted)
@@ -4693,8 +4717,9 @@ class AssetsOnceTests(unittest.TestCase):
 
     @staticmethod
     def _stage_assets(target: Path, repo_root: Path) -> list[str]:
-        return stage_runtime_dlls.stage_runtime_dlls(target, roots=[], search_dirs=[], env={}, notices=False,
-                                                     include_ui_fonts=True, repo_root=repo_root)
+        staged: list[str] = stage_runtime_dlls.stage_runtime_dlls(target, roots=[], search_dirs=[], env={}, notices=False,
+                                                                  include_ui_fonts=True, repo_root=repo_root)
+        return staged
 
     @classmethod
     def setUpClass(cls) -> None:
