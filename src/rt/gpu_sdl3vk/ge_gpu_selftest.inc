@@ -17530,8 +17530,9 @@ static int coherence_run_dst_read_pins(void) {
     /* An Ace run on a device with VK_KHR_present_id and VK_KHR_present_wait turns on both, with
      * their features in the chain on either path. An Authentic run never does. */
     const uint32_t base_ext = 1u + (vi.portability_subset ? 1u : 0u) + (vi.denorm_preserve_f32 ? 1u : 0u) +
-                              (vi.present_ids ? 2u : 0u) + (uint32_t)vi.dynamic_state;   /* 1 or 2 of #4076's */
-    const int base_chain = (vi.present_ids ? 2 : 0) + vi.dynamic_state;
+                              (vi.present_ids ? 2u : 0u) + (uint32_t)vi.dynamic_state +   /* 1 or 2 of #4076's */
+                              (vi.cache_control ? 1u : 0u);
+    const int base_chain = (vi.present_ids ? 2 : 0) + vi.dynamic_state + (vi.cache_control != 0);
     const int storage = (s_target_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     const int objects = s_rp_rmw != VK_NULL_HANDLE || s_fs_rmw != VK_NULL_HANDLE ||
                         s_playout_rmw != VK_NULL_HANDLE || s_dpool_rmw != VK_NULL_HANDLE ||
@@ -22646,8 +22647,8 @@ static int coherence_run_kill_variants(void) {
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
         printf("gpu coherence selftest: PASS %-22s %u states, %u without a discard through %d pipelines, frames "
-               "equal to the switch off and to ge.c; %d discards left out of the module\n", name,
-               (unsigned)(sizeof(k_cells) / sizeof(k_cells[0])), free_cells, census + special, dropped);
+               "equal to the switch off%s; %d discards left out of the module\n", name,
+               (unsigned)(sizeof(k_cells) / sizeof(k_cells[0])), free_cells, census + special, s_scale == 1 ? " and to ge.c" : "", dropped);
     return ok;
 }
 
@@ -23348,6 +23349,7 @@ static int coherence_run_special_worker(void) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL the scene did not run, or made a state while switched off\n", name);
         return 0;
     }
+    const unsigned jobs = atomic_load(&s_pipe_worker_jobs);
     atomic_store(&s_selftest_special_hold, 1);
     ok = blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &got) && special_wait(2);
     const int states = atomic_load(&s_special_n);
@@ -23373,13 +23375,14 @@ static int coherence_run_special_worker(void) {
     }
     atomic_store(&s_selftest_special_hold, 0);
     ok = special_wait(0);
+    const unsigned went_in = atomic_load(&s_pipe_worker_jobs) - jobs;
     early = s_special_early;
     ok = ok && blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &got);
     if (!ok || got != want || special_ready() != states || atomic_load(&s_special_n) != states || s_special_early != early ||
-        s_special_draws < SPT_STATES) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL after the worker: %d of %d states are ready, %lu batches took theirs, %lu "
-                "did not; frames %016llx, want %016llx\n", name, special_ready(), atomic_load(&s_special_n), s_special_draws,
-                s_special_early - early, (unsigned long long)got, (unsigned long long)want);
+        s_special_draws < SPT_STATES || went_in != (unsigned)states) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL after the worker: %d of %d states are ready, and it said %u times that it was in "
+                "the driver; %lu batches took theirs, %lu did not; frames %016llx, want %016llx\n", name, special_ready(),
+                atomic_load(&s_special_n), went_in, s_special_draws, s_special_early - early, (unsigned long long)got, (unsigned long long)want);
         return 0;
     }
     /* One that the driver cannot make: asked for once. */
@@ -23402,6 +23405,7 @@ static int coherence_run_special_worker(void) {
         SpecialPipe *s = special_entry(&k);
         if (s) atomic_store(&s->state, SPECIAL_FAILED);   /* nothing for the worker, who stands */
     }
+    special_wake();
     for (int i = 0; i < SPECIAL_MAX; i++) {
         k = s_special[i].key;
         lost += special_entry(&k) != &s_special[i];
@@ -23421,6 +23425,68 @@ static int coherence_run_special_worker(void) {
     return 1;   /* the worker stands: gegpu_shutdown has to join it */
 }
 
+/* The dear kind of driver, and the worker is at the general pipeline when the next new state comes: that one waits for it. */
+static int special_first_at_general(const char *name) {
+    /* Once more with no pipeline at all. A state of the other kind has its general one, and its own is in the queue, drawn twice. Then a new
+     * state of the dear kind asks for a general one, which goes ahead of that. While the worker is at it, the next new state waits for it. */
+    atomic_store(&s_selftest_special_hold, 0);
+    int ok = special_wait(0);
+    atomic_store(&s_selftest_special_hold, 1);
+    SDL_SignalSemaphore(s_special_wake);
+    ok = ok && special_wait(2);   /* the worker stands, and holds nothing */
+    pcache_drop_pipelines();
+    for (int m = 0; m < 2; m++) {
+        for (int i = 0; i < s_rmw_pipe_n[m]; i++) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
+        s_rmw_pipe_n[m] = 0;
+    }
+    special_drop();
+    uint64_t other = 0, one = 0, two = 0, want_one = 0, want_two = 0;
+    const unsigned long waits = s_special_waits;
+    const uint32_t next = SPT_FIRST + SPT_STEP;
+    ok = ok && blend_frames(121u + 25u, 121u + 26u, 1u, &other) && blend_frames(121u + 25u, 121u + 26u, 1u, &other);
+    s_general_dear = 1;
+    s_general_ns = UINT64_MAX;
+    ok = ok && blend_frames(SPT_FIRST, SPT_FIRST + 1u, 1u, &one);
+    atomic_store(&s_selftest_special_hold, 3);
+    ok = ok && special_wait(4);
+    int queued = 0;
+    for (int i = 0; i < atomic_load(&s_special_n); i++) queued += atomic_load(&s_special[i].state) == SPECIAL_QUEUED;
+    s_general_ns = 0;   /* the worker has been at it for that long */
+    s_selftest_special_shared = 0;
+    ok = ok && blend_frames(next, next + 1u, 1u, &two);
+    const unsigned long waited = s_special_waits - waits;
+    const unsigned shared = s_selftest_special_shared;
+    atomic_store(&s_selftest_special_hold, 0);
+    s_special_mode = 0;
+    ok = ok && special_wait(0) && blend_frames(SPT_FIRST, SPT_FIRST + 1u, 1u, &want_one) && blend_frames(next, next + 1u, 1u, &want_two);
+    s_special_mode = 1;
+    if (!ok || one != want_one || two != want_two || waited != 2u || shared != 1u || !queued) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a new state while the worker is at the general pipeline: waited %lu times (want 2), "
+                "%u of them until the general one was there (want 1); %d states stood behind that one (want 1 or more); frames %016llx and "
+                "%016llx, want %016llx and %016llx\n", name, waited, shared, queued, (unsigned long long)one, (unsigned long long)two,
+                (unsigned long long)want_one, (unsigned long long)want_two);
+        return 0;
+    }
+    return 1;
+}
+
+static int special_first_from_cache(const char *name) {
+    /* A general pipeline that a cache holds is there at once, and nobody waits. */
+    s_selftest_pipe_ask = 1;
+    const unsigned asked = s_selftest_pipe_asked, had = s_selftest_pipe_had;
+    const unsigned long before = s_special_waits;
+    const int there = s_pipe_n;
+    uint64_t other = 0;
+    const int ok = blend_frames(121u + 24u, 121u + 25u, 1u, &other);
+    if (!ok || s_special_waits != before || s_pipe_n != there + 1 || s_selftest_pipe_asked != asked + 1u || s_selftest_pipe_had != had + 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a general pipeline out of a cache: the game waited %lu times (want 0) and has %d more "
+                "(want 1); the caches were asked %u times and gave %u (want 1, 1)\n", name, s_special_waits - before, s_pipe_n - there,
+                s_selftest_pipe_asked - asked, s_selftest_pipe_had - had);
+        return 0;
+    }
+    return 1;
+}
+
 static int coherence_run_special_first(void) {
     const char *name = "special-first";
     if (s_special_mode != 1 || !s_special_thread || s_dyn_state == 2) {
@@ -23431,8 +23497,12 @@ static int coherence_run_special_first(void) {
     uint64_t got = 0, more = 0, want = 0, want_more = 0;
     const int general = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1], dear = s_general_dear;
     const uint64_t dear_ns = s_general_ns;
+    const int control = s_cache_control;
+    s_cache_control = 0;         /* the worker's quick ones don't take the verdict back, */
+    s_selftest_general_still = 1;   /* and the game's slow ones don't make it */
+    s_selftest_pipe_ask = -1;    /* no cache holds a general pipeline */
     s_general_dear = 1;
-    s_general_ns = UINT64_MAX;   /* the waits never add up to it */
+    s_general_ns = 0;            /* used up at once, but the worker is not at one: it stands before it */
     atomic_store(&s_selftest_special_hold, 1);
     int ok = blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &got) && special_wait(2);
     const int made = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1] - general;
@@ -23458,9 +23528,10 @@ static int coherence_run_special_first(void) {
     uint64_t other = 0;
     const int pipes = s_pipe_n;
     ok = ok && blend_frames(121u + 25u, 121u + 26u, 1u, &other);
-    if (ok && (s_special_waits != waits || s_pipe_n != pipes + 1)) {
+    if (ok && (s_special_waits != waits || s_pipe_n != pipes + 1 || s_selftest_create_due != 1 || s_special_due)) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL where a general pipeline is quick to make: waited %lu times more, %d general "
-                "pipelines made (want 1)\n", name, s_special_waits - waits, s_pipe_n - pipes);
+                "pipelines made (want 1), the worker had not heard of %d states while it was made (want 1) and of %d after it (want 0)\n",
+                name, s_special_waits - waits, s_pipe_n - pipes, s_selftest_create_due, s_special_due);
         return 0;
     }
     if (!ok || got != want || more != want_more || s_special_waits != waits || !early || !taken || again) {
@@ -23470,33 +23541,8 @@ static int coherence_run_special_first(void) {
                 (unsigned long long)got, (unsigned long long)more, (unsigned long long)want, (unsigned long long)want_more);
         return 0;
     }
-    /* The same states once more, with no pipeline at all and a general one that takes a nanosecond: the first wait uses that up, so the
-     * second state waits for whichever pipeline the worker has first, and by the third the general one is there. */
-    atomic_store(&s_selftest_special_hold, 0);
-    ok = special_wait(0);
-    atomic_store(&s_selftest_special_hold, 1);
-    SDL_SignalSemaphore(s_special_wake);
-    ok = ok && special_wait(2);   /* the worker stands, and holds nothing */
-    pcache_drop_pipelines();
-    for (int m = 0; m < 2; m++) {
-        for (int i = 0; i < s_rmw_pipe_n[m]; i++) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
-        s_rmw_pipe_n[m] = 0;
-    }
-    special_drop();
-    s_general_dear = 1;
-    s_general_ns = 1;
-    uint64_t summed = 0;
-    ok = ok && blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &summed);
-    const unsigned long waited = s_special_waits - waits;
-    const unsigned shared = s_selftest_special_shared;
-    s_general_dear = dear;
-    s_general_ns = dear_ns;
-    if (!ok || summed != want || waited < 2u || shared != waited - 1u || !special_wait(0)) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d new states with the time of a general pipeline used up by the first: waited "
-                "%lu times, %u of them for whichever came first (want all but one); frames %016llx, want %016llx\n", name, SPT_STATES,
-                waited, shared, (unsigned long long)summed, (unsigned long long)want);
-        return 0;
-    }
+    if (!special_first_at_general(name) || !special_first_from_cache(name)) return 0;
+    s_selftest_pipe_ask = -1;
     /* A general pipeline that SR_GPU_PREWARM made ahead is there too, so nobody waits for that one. */
     const PipeKey ahead = { .blend_on = 1, .srcf = VK_BLEND_FACTOR_DST_ALPHA, .dstf = VK_BLEND_FACTOR_DST_ALPHA, .eq = VK_BLEND_OP_SUBTRACT,
                             .zfunc = VK_COMPARE_OP_ALWAYS, .cmask = 15 };
@@ -23510,7 +23556,11 @@ static int coherence_run_special_first(void) {
     s_prewarm_jobs = NULL;
     s_prewarm_n = 0;
     const int owed = special_general_awaited(&ahead, 0) != NULL;
+    s_selftest_pipe_ask = 0;
+    s_selftest_general_still = 0;
+    s_cache_control = control;
     s_general_dear = dear;
+    s_general_ns = dear_ns;
     atomic_store(&s_selftest_special_hold, 0);
     if (!there || !owed) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL a general pipeline made ahead: taken for there %d, and for missing without it %d "
@@ -23518,8 +23568,8 @@ static int coherence_run_special_first(void) {
         return 0;
     }
     printf("gpu coherence selftest: PASS %-22s %lu states made their own pipeline first, in %.1f ms; the worker made the general one, and "
-           "the next new state drew with it at once; past its time %u waited for whichever came first\n", name, waits,
-           (double)s_special_wait_ns / 1e6, shared);
+           "the next new state drew with it at once; a state that came while the worker was at one waited for that, and nobody waited for one "
+           "out of a cache\n", name, waits, (double)s_special_wait_ns / 1e6);
     return 1;
 }
 
@@ -23541,8 +23591,23 @@ static int coherence_run_general_dear(int warm) {
                     "general pipelines (want the clear's alone)\n", name, s_general_known, s_general_dear, (double)s_general_ns / 1e6, s_pipe_n);
             return 0;
         }
-        printf("gpu coherence selftest: PASS %-22s the start knew what one before it had found, and made no pipeline to find out\n", name);
+        /* The start before this one left the general pipelines of a state in the cache. Where the driver finds them, nobody waits. */
+        const unsigned asked = s_selftest_pipe_asked, had = s_selftest_pipe_had;
+        uint64_t hash = 0;
+        const int drew = blend_frames(SPT_FIRST, SPT_FIRST + 1u, 1u, &hash);
+        const unsigned asks = s_selftest_pipe_asked - asked, gave = s_selftest_pipe_had - had;
+        if (!drew || (s_cache_control && !asks) || (asks && (gave == asks) != !s_special_waits)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL a state of the last start: drew %d, the driver was asked for %u general pipelines "
+                    "and gave %u without compiling, and the game waited %lu times\n", name, drew, asks, gave, s_special_waits);
+            return 0;
+        }
+        printf("gpu coherence selftest: PASS %-22s the start knew what one before it had found, and made no pipeline to find out; the driver "
+               "gave %u of %u general pipelines without compiling, and the game waited %lu times\n", name, gave, asks, s_special_waits);
         return 1;
+    }
+    if (s_pipe_n < 2) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the start made no second general pipeline to find out\n", name);
+        return 0;
     }
     enum { KNOWN = 1, ALONE = 2, QUIET = 4, ALL = KNOWN | ALONE | QUIET };
     enum { EDGE = GENERAL_DEAR_NS, PAST = GENERAL_DEAR_NS + 1u };
@@ -23554,7 +23619,12 @@ static int coherence_run_general_dear(int warm) {
         { "a worker that came and went", { PAST, PAST, PAST }, ALL - QUIET, 0 },
         { "just past the limit", { PAST, PAST, 0 }, ALL, 1 },
     };
-    if (!special_wait(0)) return 0;   /* so that no worker is in the driver */
+    uint64_t hash = 0;
+    /* A state whose general pipelines the next start finds in the cache; then no worker is in the driver. */
+    if (!blend_frames(SPT_FIRST, SPT_FIRST + 1u, 1u, &hash) || !special_wait(0)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a state did not draw, or the worker did not end\n", name);
+        return 0;
+    }
     unsigned wrong = 0;
     for (size_t i = 0; i < sizeof k_steps / sizeof k_steps[0]; i++) {
         const int how = k_steps[i].how, pipes = s_pipe_n;
@@ -23590,13 +23660,37 @@ static int coherence_run_general_dear(int warm) {
     ran = ran && remove(path) == 0;
     general_load();
     ran = pcs_create(slow) && pcs_create(slow + 5000000u) && ran;   /* the shorter one counts; the next process looks for it */
-    if (wrong || !ran || other || damaged || s_general_ns != slow) {
+    /* Two quick ones in a row that the worker had to compile take it back, here and in the file. */
+    const int control = s_cache_control;
+    const uint64_t found = s_general_ns;
+    s_cache_control = 0;
+    general_made(1u);
+    general_made(1u);
+    int stays = general_dear();   /* this driver can't be asked, and a cache may have answered */
+    s_cache_control = 1;
+    general_made(EDGE - 1u);
+    stays = general_dear() && stays;
+    general_made(EDGE);
+    general_made(EDGE - 1u);
+    stays = general_dear() && stays;
+    general_made(EDGE - 1u);
+    const int back = general_dear();
+    general_load();
+    const int back_in_file = s_general_dear;
+    s_cache_control = control;
+    ran = pcs_create(slow) && pcs_create(slow + 5000000u) && ran;
+    if (!stays || back || back_in_file) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the worker's pipelines: dear %d while no two quick ones came in a row (want 1), %d "
+                "after them and %d in the file (want 0, 0)\n", name, stays, back, back_in_file);
+        return 0;
+    }
+    if (wrong || !ran || other || damaged || found != slow || s_general_ns != slow) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u steps are wrong; ran %d, dear %d for another driver version and %d from a damaged "
                 "file (want 0, 0), then %.1f ms (want %.1f)\n", name, wrong, ran, other, damaged, (double)s_general_ns / 1e6, (double)slow / 1e6);
         return 0;
     }
     printf("gpu coherence selftest: PASS %-22s two slow creations in a row said it; one, quick ones, a new shader's and those beside a worker "
-           "did not; the file was refused for another driver and when damaged\n", name);
+           "did not; the file was refused for another driver and when damaged; two quick ones of the worker's took it back\n", name);
     return 1;
 }
 

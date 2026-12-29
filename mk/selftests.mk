@@ -1587,8 +1587,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # special-mixed holds the keys of batches that mix kinds of primitives and plants a fault for most of what a key holds, on both
 # destination-read paths. special-worker and special-exit hold the worker that makes these pipelines beside a game, and device-lost
 # runs with it at work. special-first draws a new state on a device that keeps the blending in its pipelines (`--dynamic-state 0`, and
-# `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, never for a general one. general-dear
-# and general-dear-warm, two starts over one folder, hold how the renderer finds out on which drivers that is the better way.
+# `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, and for a general one only while the worker
+# is at it. general-dear and general-dear-warm, two starts over one folder, hold how the renderer finds out on which drivers that is the
+# better way, and that the second start takes the general pipelines out of the cache.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline

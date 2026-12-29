@@ -717,13 +717,16 @@ each, too much for the one file that all titles share. At most 1,024 states of a
 On a device that keeps the blending in its pipelines, a state may have no general pipeline yet (#4076), and the game must wait for one.
 Drivers differ in what that costs, so the renderer makes a second general pipeline before the game starts and takes the time. Where that is quick
 (Qualcomm's driver keeps the compiled shader: 1 ms), the game makes the general one and the worker the special one. Where each
-general one is compiled again (Intel's Windows driver: a second), the game makes the special one, which takes a fifth of the time, and the worker the general one,
-which later states that blend alike start with (`special_first`). Once the waits for one general pipeline add up to the time that one takes,
-the game makes nothing more itself and goes on with whichever is ready first. A line at the start says which way the run takes.
+general one is compiled again (Intel's Windows driver: a second), the renderer first asks the driver for one that needs no compiling
+(`VK_EXT_pipeline_creation_cache_control`, `pipe_from_caches`), because another title may have left it in the cache. Where there is none, the
+game makes the special one, which takes a fifth of the time, and the worker the general one, which later states that blend alike start with
+(`special_first`). Once the worker has been at that one for as long as one takes, the game makes nothing more itself and goes on with
+whichever is ready first. A line at the start says which way the run takes.
 
 A quick creation proves nothing, because a cache may have answered. So it takes two slow ones in a row, each of a shader the driver had compiled
 before and with no worker in the driver, and then `gegpu-<vendor>-<device>.vkpd` beside the pipeline cache keeps the time for later starts,
-under the cache's header: another driver version or shader finds out again (`general_timed`, `general_load`).
+under the cache's header: another driver version or shader finds out again (`general_timed`, `general_load`). Two quick ones in a row take it
+back, if the worker made them after the driver had said that no cache holds them (`general_made`).
 
 The self-test draws a whole suite with them (`--special 2`: each made at its first draw). `special-mixed` and `gpu-special-mutants` leave one
 thing after the other out of the keys, and a picture must change; for the mark of a triangle past the target, which some devices don't need, it is
@@ -1056,11 +1059,12 @@ totals by reason and cause.
   most, one for ordinary draws and two for the interlock's (depth tested by the pipeline or by the shader),
   and the renderer makes them at its start, so the first draw of a new state has nothing to compile. A device
   with the first extension alone (Intel's Windows driver, phones) gets culling and depth so, and needs a pipeline for
-  each way to blend and each write mask; `depth` takes that way on any device. Unset, it is on for NVIDIA's, Intel's and
-  Mesa's software driver, where the self-test draws the same pictures both
-  ways (`gpu-coherence-selftest`, `pipe-shared`; the legs over a pipeline cache or a list of pipelines run
-  with one for each state). To add a driver, run `gpu_coherence_selftest --dynamic-state 1` on it and name it
-  in `sdl3vk.c`, `dynamic_state_wanted`. `gegpu: pipelines:` says at the start which way the run takes.
+  each way to blend and each write mask; `depth` takes that way on any device. Unset, it is on for NVIDIA's own
+  driver, Intel's Windows driver (culling and depth) and Mesa's software driver, where the self-test draws the
+  same pictures both ways (`gpu-coherence-selftest`, `pipe-shared`; the legs over a pipeline cache or a list of
+  pipelines run with one for each state, except for `pipeline-clear-prewarm-cold`, `-warm` and `special-cache`).
+  To add a driver, run `gpu_coherence_selftest --dynamic-state 1` on it and name it in `sdl3vk.c`,
+  `dynamic_state_most`. `gegpu: pipelines:` says at the start which way the run takes.
 - `SR_GPU_SPECIAL_PIPELINES=0|1|2` — [special pipelines](#special-pipelines): 0 makes none, 1 (as unset) has the worker make them, 2 makes
   each at the first draw that needs it, which waits for it (the self-tests). `gegpu: special pipelines: exit` says how many states got one,
   how long that took, how long the game waited for first ones, and how many batches came before theirs was ready.

@@ -858,6 +858,7 @@ typedef struct Sdl3VkInfo {
     int      portability_subset;
     int      dynamic_state;          /* what is set while recording (#4076): 0 nothing, 1 culling and depth
                                       * (VK_EXT_extended_dynamic_state), 2 blending and the write mask too (_state3) */
+    int      cache_control;          /* a pipeline may be asked of the caches alone (VK_EXT_pipeline_creation_cache_control) */
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

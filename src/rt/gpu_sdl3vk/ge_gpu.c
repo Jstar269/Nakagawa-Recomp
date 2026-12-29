@@ -3191,7 +3191,7 @@ enum { SPW_CFG_X, SPW_CFG_Y, SPW_BL_X, SPW_BL_Y, SPW_BL_Z, SPW_BL_W, SPW_NEED, S
  * of a special pipeline, NULL for a general one. This one only calls the
  * driver: it reads objects gegpu_init made and writes no renderer state, so the start-up check may use
  * it beside the renderer's caches and counters. */
-static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkPipelineCache cache, VkPipeline *out) {
+static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkPipelineCache cache, int ask, VkPipeline *out) {
     VkPipelineShaderStageCreateInfo st[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
@@ -3283,6 +3283,7 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
     pci.pMultisampleState = &ms; pci.pDepthStencilState = &ds;
     pci.pColorBlendState = &cb; pci.pDynamicState = &dn;
     pci.layout = rmw ? s_playout_rmw : s_playout; pci.renderPass = rmw ? s_rp_rmw : s_rp;
+    if (ask) pci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 
     return vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, out);
 }
@@ -3294,11 +3295,17 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
  * cache keeps that for later starts, whose caches would hide it. A new driver or another shader makes the file void, as it does the caches. */
 static int s_general_dear = 0;
 static int s_general_known = 0;            /* an earlier start found that out */
+static atomic_int s_general_quick;         /* quick ones in a row that the worker had to compile (general_made) */
+static int s_cache_control = 0;            /* the driver can be asked for a pipeline that needs no compiling (sdl3vk.h cache_control) */
 static uint64_t s_general_ns = 0;          /* how long one takes, when dear */
 static uint64_t s_general_slow_ns = 0;     /* the last one, if it was slow */
 static atomic_int s_pipe_workers;          /* workers inside the driver now, */
 static atomic_uint s_pipe_worker_jobs;     /* and how often one went in */
+static int s_special_due = 0;              /* entries the worker has not been told of (special_wake) */
 #define GENERAL_DEAR_NS 50000000u
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_general_still;       /* the times settle nothing: a busy computer must not change what a case has set */
+#endif
 
 static void pipe_worker_enters(void) { atomic_fetch_add(&s_pipe_worker_jobs, 1u); atomic_fetch_add(&s_pipe_workers, 1); }
 static void pipe_worker_leaves(void) { atomic_fetch_sub(&s_pipe_workers, 1); }
@@ -3324,30 +3331,62 @@ static void general_load(void) {
     const char *why = NULL;
     s_general_dear = 0;
     s_general_ns = s_general_slow_ns = 0;
+    atomic_store(&s_general_quick, 0);
     if (general_file(path, sizeof path) && nk_pcache_read_file_max(path, &buf, &n, &why, NK_PCACHE_HEADER + 4u))
         s_general_ns = (uint64_t)nk_pdear_check(buf, n, &s_pcache_key) * 1000000u;
     s_general_dear = s_general_known = s_general_ns != 0;
     free(buf);
 }
 
-/* A general pipeline took `ns`. `known`: the driver had compiled its shader before. `alone`: no worker was in the driver when it began, and
- * `jobs` had gone in until then. Nobody asks where one pipeline serves all states. */
-static void general_timed(uint64_t ns, int known, int alone, unsigned jobs) {
+static void general_save(void) {   /* where this fails, a later start finds out again */
     char path[4200];
     size_t n = 0;
     const char *why = NULL;
+    uint8_t *file = nk_pdear_pack(&s_pcache_key, (uint32_t)(s_general_ns / 1000000u), &n);
+    if (file && general_file(path, sizeof path)) (void)nk_pcache_write_file(path, file, n, &why);
+    free(file);
+}
+
+/* A general pipeline took `ns`. `known`: the driver had compiled its shader before. `alone`: no worker was in the driver when it began, and
+ * `jobs` had gone in until then. Nobody asks where one pipeline serves all states. */
+static void general_timed(uint64_t ns, int known, int alone, unsigned jobs) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_general_still) return;
+#endif
     if (s_general_dear || s_dyn_state == 2 || !known || !alone || jobs != atomic_load(&s_pipe_worker_jobs)) return;
     const uint64_t last = s_general_slow_ns;
     s_general_slow_ns = ns > GENERAL_DEAR_NS ? ns : 0;
     if (!last || !s_general_slow_ns) return;
     s_general_dear = 1;
     s_general_ns = ns < last ? ns : last;
-    uint8_t *file = nk_pdear_pack(&s_pcache_key, (uint32_t)(s_general_ns / 1000000u), &n);
-    if (file && general_file(path, sizeof path)) (void)nk_pcache_write_file(path, file, n, &why);   /* a later start finds out again */
-    free(file);
+    general_save();
 }
 
-/* pipe_make through the open cache, counted and timed. */
+/* The worker made a general pipeline in `ns`. special_general_awaited had asked the driver, and no cache held it, so its time does prove
+ * something: two quick ones in a row show that the slow ones were the system's doing. general_dear, on the game's thread, then takes the
+ * verdict back, in the file too. */
+static void general_made(uint64_t ns) {
+    if (ns >= GENERAL_DEAR_NS) atomic_store(&s_general_quick, 0);
+    else if (s_cache_control) atomic_fetch_add(&s_general_quick, 1);
+}
+static int general_dear(void) {
+    if (!s_general_dear || atomic_load(&s_general_quick) < 2) return s_general_dear;
+    atomic_store(&s_general_quick, 0);
+    s_general_dear = 0;
+    s_general_ns = s_general_slow_ns = 0;
+    general_save();
+    return 0;
+}
+
+static int s_pipe_ask = 0;                 /* pipe_from_caches is asking */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_pipe_ask;            /* what the caches answer: 0 the driver says, 1 they hold every pipeline, -1 none */
+static unsigned s_selftest_pipe_asked, s_selftest_pipe_had;   /* how often they were asked, and had it */
+static int s_selftest_create_due;          /* entries held back from the worker while the last pipeline was made (special_wake) */
+#endif
+
+/* pipe_make through the open cache, counted and timed. VK_NULL_HANDLE without a word where pipe_from_caches asks and the driver would
+ * have to compile. */
 static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     uint64_t profile_started = cpu_profile_now();
     VkPipeline p = VK_NULL_HANDLE;
@@ -3361,14 +3400,23 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
 #else
     const VkPipelineCache cache = s_pcache;
 #endif
+    int ask = s_pipe_ask;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_pipe_asked += ask != 0;
+    if (ask && s_selftest_pipe_ask < 0) return VK_NULL_HANDLE;
+    if (s_selftest_pipe_ask > 0) ask = 0;
+    s_selftest_create_due = s_special_due;
+#endif
     VkResult r =
 #ifdef SR_GPU_COHERENCE_SELFTEST
-        s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
+        !s_pipe_ask && s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
 #endif
-        pipe_make(k, rmw, NULL, cache, &p);
+        pipe_make(k, rmw, NULL, cache, ask, &p);
+    if (r == VK_PIPELINE_COMPILE_REQUIRED_EXT) return VK_NULL_HANDLE;
     uint64_t create_ns = SDL_GetTicksNS() - create_started;
 #ifdef SR_GPU_COHERENCE_SELFTEST
-    if (s_selftest_pipeline_create_ns) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
+    if (s_selftest_pipeline_create_ns && !s_pipe_ask) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
+    s_selftest_pipe_had += s_pipe_ask != 0 && r == VK_SUCCESS;
 #endif
     pipe_note_create(k, rmw, create_ns);
     if (r == VK_SUCCESS) general_timed(create_ns, pipe_shader_known(k, rmw), alone, jobs);
@@ -3519,7 +3567,7 @@ static int SDLCALL prewarm_worker(void *unused) {
         }
 #endif
         pipe_worker_enters();
-        const int ok = pipe_make(&j->rec.key, j->rec.rmw, NULL, s_pcache, &j->pipe) == VK_SUCCESS;
+        const int ok = pipe_make(&j->rec.key, j->rec.rmw, NULL, s_pcache, 0, &j->pipe) == VK_SUCCESS;
         pipe_worker_leaves();
         if (!ok) j->pipe = VK_NULL_HANDLE;
         s_prewarm_made += ok;
@@ -3732,7 +3780,7 @@ typedef struct {
     atomic_uint draws;
     atomic_int state;
     VkPipeline pipe;
-    uint64_t waited_ns;                    /* a general one: how long the game has waited for pipelines while it had none for this key */
+    atomic_uint began_ms;                  /* when somebody began to make it, SDL_GetTicks + 1; 0 before */
 } SpecialPipe;
 #define SPECIAL_MAX 1024                   /* states in one run; the ones after them keep the general pipeline */
 static SpecialPipe s_special[SPECIAL_MAX];
@@ -3753,14 +3801,15 @@ static size_t s_special_loaded_n = 0;      /* the data it started from */
 static unsigned long s_special_waits = 0;  /* states the game waited for (special_first), */
 static uint64_t s_special_wait_ns = 0;     /* and how long */
 #ifdef SR_GPU_COHERENCE_SELFTEST
-static atomic_int s_selftest_special_hold; /* 1: the worker stands before its next pipeline; it answers with 2 */
+static atomic_int s_selftest_special_hold; /* 1: the worker stands before its next pipeline and answers with 2. 3: it stands while it makes a
+                                              general one, and answers with 4. For half a minute at most, so that a lost wake-up shows as a failure */
 static int s_selftest_special_fail;        /* the next one cannot be made */
 static int s_selftest_special_fault;       /* a planted fault (special-mixed, gpu-special-mutants, special-cache): 1 to 11 leaves that NEED_ bit out of every key,
                                               12 to 19 a word (SPW_CFG_X first), 20 takes the state from the authentic image's
                                               constants in the twin's pass too, 21 asks the batch's first triangle alone, 22 gives the
                                               driver no cache */
 static atomic_uint s_selftest_special_through;   /* pipelines made with the title's cache */
-static unsigned s_selftest_special_shared;       /* first draws that waited for whichever pipeline came first */
+static unsigned s_selftest_special_shared;       /* first draws whose wait ended with the general pipeline */
 #endif
 
 /* psp.frag's NEED_ bits, the same values. The four that say where a texel's place comes from are NEED_SPRITE << the kind tri_uvq
@@ -3839,20 +3888,31 @@ static uint32_t special_hash(const SpecialKey *k) {
     return (uint32_t)h;
 }
 
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static void special_stand(int answer) {
+    for (int ms = 0; atomic_load(&s_selftest_special_hold) == answer && ms < 30000; ms++) SDL_Delay(1);
+}
+#endif
+
 /* Makes the pipeline of entry `s` and hands it over, unless somebody else has. Returns the time it took. */
 static uint64_t special_make(SpecialPipe *s) {
     int want = SPECIAL_QUEUED;
     if (!atomic_compare_exchange_strong(&s->state, &want, SPECIAL_MAKING)) return 0;
+    atomic_store(&s->began_ms, (unsigned)SDL_GetTicks() + 1u);
     const uint64_t started = SDL_GetTicksNS();
     VkPipelineCache cache = s->key.general ? s_pcache : s_special_cache;
     VkPipeline p = VK_NULL_HANDLE;
     int ok = 1;
 #ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s->key.general && atomic_load(&s_selftest_special_hold) == 3) {
+        atomic_store(&s_selftest_special_hold, 4);
+        special_stand(4);
+    }
     if (s_selftest_special_fail) ok = s_selftest_special_fail = 0;
     if (s_selftest_special_fault == 22) cache = VK_NULL_HANDLE;
     if (ok && cache != VK_NULL_HANDLE && cache == s_special_cache) s_selftest_special_through++;
 #endif
-    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.general ? NULL : s->key.word, cache, &p) == VK_SUCCESS;
+    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.general ? NULL : s->key.word, cache, 0, &p) == VK_SUCCESS;
     s->pipe = ok ? p : VK_NULL_HANDLE;
     atomic_store_explicit(&s->state, ok ? SPECIAL_READY : SPECIAL_FAILED, memory_order_release);
     return SDL_GetTicksNS() - started;
@@ -3866,7 +3926,7 @@ static int SDLCALL special_worker(void *unused) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (atomic_load(&s_selftest_special_hold) == 1) {
             atomic_store(&s_selftest_special_hold, 2);
-            while (atomic_load(&s_selftest_special_hold) == 2) SDL_Delay(1);
+            special_stand(2);
         }
 #endif
         if (atomic_load_explicit(&s_special_stop, memory_order_acquire)) return 0;
@@ -3879,8 +3939,10 @@ static int SDLCALL special_worker(void *unused) {
         }
         if (!most) continue;
         pipe_worker_enters();
-        s_special_ns += special_make(most);
+        const uint64_t ns = special_make(most);
         pipe_worker_leaves();
+        s_special_ns += ns;
+        if (ns && most->key.general) general_made(ns);
     }
 }
 
@@ -3905,14 +3967,20 @@ static SpecialPipe *special_entry(const SpecialKey *k) {
     SpecialPipe *s = &s_special[s_special_last = n];
     s->key = *k;
     s->pipe = VK_NULL_HANDLE;
-    s->waited_ns = 0;
+    atomic_store_explicit(&s->began_ms, 0u, memory_order_relaxed);
     atomic_store_explicit(&s->draws, 0u, memory_order_relaxed);
     atomic_store_explicit(&s->state, SPECIAL_QUEUED, memory_order_relaxed);
     s_special_slot[at] = (uint16_t)(n + 1);
     atomic_store_explicit(&s_special_n, n + 1, memory_order_release);
     if (s_special_mode == 2) s_special_ns += special_make(s);
-    else SDL_SignalSemaphore(s_special_wake);
+    else s_special_due++;
     return s;
+}
+
+/* Tells the worker of the entries made since the last call. A new state's draw does it when its general pipeline is there: with a worker in
+ * the driver beside it, that creation's time would say nothing (general_timed). */
+static void special_wake(void) {
+    for (; s_special_due; s_special_due--) SDL_SignalSemaphore(s_special_wake);
 }
 
 static int special_state(const SpecialPipe *s) { return atomic_load_explicit(&s->state, memory_order_acquire); }
@@ -3940,35 +4008,55 @@ static VkPipeline special_take_general(const PipeKey *key, int rmw) {
     return p;
 }
 
+static VkPipeline pipe_get(const PipeKey *k);
+static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader);
+
+/* Takes the general pipeline for `key` (pipe_shared_key's) from a cache, the renderer's or the driver's own, if one of them holds it: 1, and
+ * pipe_get has it from now on. Never compiles. */
+static int pipe_from_caches(const PipeKey *key, int rmw) {
+    s_pipe_ask = 1;
+    const VkPipeline p = rmw ? pipe_get_rmw(key, rmw - 1) : pipe_get(key);
+    s_pipe_ask = 0;
+    return p != VK_NULL_HANDLE;
+}
+
 /* The general pipeline that a draw with `key` would have to wait for, asked for from the worker ahead of all special ones. NULL where
- * the draw can go on: this driver makes one at once, one is there, or the table is full and pipe_get makes it. */
+ * the draw can go on: this driver makes one at once, one is there or in a cache, or the table is full and pipe_get makes it. */
 static SpecialPipe *special_general_awaited(const PipeKey *key, int rmw) {
-    if (!s_general_dear) return NULL;
+    if (!general_dear()) return NULL;
     if (rmw ? pipe_index_find(&s_rmw_pipe_idx[rmw - 1], s_rmw_pipes[rmw - 1], s_rmw_pipe_n[rmw - 1], key) >= 0
             : pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, key) >= 0) return NULL;
     if (prewarm_ready(key, rmw)) return NULL;
     const SpecialKey k = special_general_key(key, rmw);
+    int asks = s_cache_control;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    asks |= s_selftest_pipe_ask;
+#endif
+    if (asks && !s_special_slot[special_slot(&k)] && pipe_from_caches(key, rmw)) return NULL;   /* asked once: then it or the entry is there */
     SpecialPipe *g = special_entry(&k);
     if (!g || special_state(g) > SPECIAL_MAKING) return NULL;
     special_drawn(g, 1u << 20);
     return g;
 }
 
-/* No pipeline draws this state yet, so the game waits. For the state's own, which it makes here unless the worker is at it, until the waits for
- * this one general pipeline `g` add up to the time that one takes. From then on for whichever is ready first: the worker has been at `g`
- * all the while. Returns the state of `s`. */
+/* No pipeline draws this state yet, so the game waits for the state's own, which it makes here unless the worker is at it. Once the worker
+ * has been at this one general pipeline `g` for the time that one takes, the game makes nothing more itself and goes on with whichever is
+ * ready first. For a `g` that stands in the queue behind others it doesn't wait: the state's own takes a fifth of the time.
+ * Returns the state of `s`. */
 static int special_first(SpecialPipe *s, SpecialPipe *g) {
     const uint64_t started = SDL_GetTicksNS();
-    if (!s_special_thread || g->waited_ns < s_general_ns) (void)special_make(s);
+    special_wake();
+    const unsigned began = atomic_load(&g->began_ms);
+    const uint64_t at_it = (uint64_t)((unsigned)SDL_GetTicks() + 1u - began) * 1000000u;
+    if (!s_special_thread || !began || at_it < s_general_ns) (void)special_make(s);
 #ifdef SR_GPU_COHERENCE_SELFTEST
-    else {   /* the worker stands until here, so nothing is ready yet */
-        s_selftest_special_shared++;
-        atomic_store(&s_selftest_special_hold, 0);
-    }
+    else if (atomic_load(&s_selftest_special_hold) == 4) atomic_store(&s_selftest_special_hold, 1);   /* the worker finishes `g`, and stands again */
 #endif
     while (s_special_thread && special_state(s) <= SPECIAL_MAKING && special_state(g) <= SPECIAL_MAKING) SDL_Delay(1);
     const uint64_t ns = SDL_GetTicksNS() - started;
-    g->waited_ns += ns;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_special_shared += special_state(s) <= SPECIAL_MAKING;
+#endif
     s_special_waits++;
     s_special_wait_ns += ns;
     pipe_note_create(&s->key.key, s->key.rmw, ns);
@@ -4066,7 +4154,6 @@ static void special_cache_close(int save, char *said, size_t said_n) {
     s_special_cache = VK_NULL_HANDLE;
 }
 
-static VkPipeline pipe_get(const PipeKey *k);
 static void special_open(void) {
     const char *mode = getenv("SR_GPU_SPECIAL_PIPELINES");
     s_special_mode = mode && strcmp(mode, "0") == 0 ? 0 : mode && strcmp(mode, "2") == 0 ? 2 : 1;
@@ -4109,7 +4196,7 @@ static void special_drop(void) {
         s_special[i].pipe = VK_NULL_HANDLE;
     }
     atomic_store(&s_special_n, 0);
-    s_special_last = 0;
+    s_special_last = s_special_due = 0;
     memset(s_special_slot, 0, sizeof s_special_slot);
 }
 
@@ -5059,6 +5146,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         if (rmw) rmw_pc(&pc, &b->key);
         VkPipeline p = special_get(b, &pc, &pkey, zmode, verts);
         if (!p) p = rmw ? pipe_get_rmw(&pkey, r->zshader) : pipe_get(&pkey);
+        if (s_special_due) special_wake();
         if (!p) {
             /* Not expected once the cache grows; say so rather than dropping silently. */
             static int pipe_drop_reported = 0;
@@ -16342,7 +16430,7 @@ static int start_render(StartObjs *o) {
             kc = pipe_shared_key(&kc, start_rmw(c));
             if (start_rmw(c) == start_rmw(cell) && !memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
         }
-        if (!o->pipe[cell]) VKC(pipe_make(&k, start_rmw(cell), NULL, VK_NULL_HANDLE, &o->pipe[cell]));
+        if (!o->pipe[cell]) VKC(pipe_make(&k, start_rmw(cell), NULL, VK_NULL_HANDLE, 0, &o->pipe[cell]));
         static const uint8_t corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
         for (int i = 0; i < 6; i++) {
             const float u = (float)(corner[i][0] * START_W), w = (float)(corner[i][1] * START_H);
@@ -16957,6 +17045,7 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
     kill_variants_init();
     dyn_state_init(vi.dynamic_state);
+    s_cache_control = vi.cache_control;
     if (s_dst_interlock) {
         smc.codeSize = sizeof(k_frag_rmw_spv); smc.pCode = k_frag_rmw_spv;
         VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_rmw));

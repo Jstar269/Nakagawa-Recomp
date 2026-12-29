@@ -284,6 +284,7 @@ static int      s_denorm_preserve_f32 = 0;   /* see sdl3vk_init: VK_KHR_shader_f
 static int      s_portability_subset = 0;    /* see sdl3vk_init: VK_KHR_portability_subset */
 static int      s_dst_read = SDL3VK_DST_READ_SNAPSHOT;   /* see sdl3vk_init: SR_GPU_DST_READ */
 static int      s_dynamic_state = 0;         /* see dynamic_state_wanted: SR_GPU_DYNAMIC_STATE */
+static int      s_cache_control = 0;         /* VK_EXT_pipeline_creation_cache_control is on */
 static uint32_t s_dev_extensions = 0;        /* what vkCreateDevice was given (sdl3vk_get_vk) */
 static int      s_dev_features = 0, s_dev_features2 = 0;
 static VkInstanceCreateFlags s_inst_flags = 0;   /* what vkCreateInstance was given (sdl3vk_get_vk) */
@@ -3022,6 +3023,7 @@ static int vulkan_start(void) {
      * with shaderDenormPreserveFloat32. Optional; a device without it keeps T&L in ge.c. */
     s_denorm_preserve_f32 = 0;
     s_portability_subset = 0;
+    s_cache_control = 0;
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
@@ -3031,7 +3033,7 @@ static int vulkan_start(void) {
             else extensions_known = 1;
         }
         int have = 0, have_interlock = 0, have_present_id = 0, have_present_wait = 0;
-        int have_dyn1 = 0, have_dyn3 = 0, have_driver = 0;
+        int have_dyn1 = 0, have_dyn3 = 0, have_driver = 0, have_cache_control = 0;
         if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
             extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
@@ -3041,6 +3043,7 @@ static int vulkan_start(void) {
                 if (strcmp(xs[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0) have_dyn1 = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) have_dyn3 = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME) == 0) have_driver = 1;
+                if (strcmp(xs[i].extensionName, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME) == 0) have_cache_control = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) have_present_id = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0)
                     have_present_wait = 1;
@@ -3103,6 +3106,13 @@ static int vulkan_start(void) {
         fprintf(stderr, "sdl3vk: destination reads: %s\n",
                 s_dst_read == SDL3VK_DST_READ_INTERLOCK ? "interlock" : "snapshot");
         s_dynamic_state = dynamic_state_wanted(have_dyn1, have_dyn3, have_driver);
+        if (have_cache_control) {
+            VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cc = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT };
+            VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &cc };
+            vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
+            s_cache_control = cc.pipelineCreationCacheControl == VK_TRUE;
+        }
         if (have) {
             VkPhysicalDeviceFloatControlsPropertiesKHR fc = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR };
@@ -3113,7 +3123,7 @@ static int vulkan_start(void) {
             s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
-    const char *dev_ext[9] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[10] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     uint32_t dev_ext_n = 1u;
     if (s_portability_subset) dev_ext[dev_ext_n++] = "VK_KHR_portability_subset";
     if (s_denorm_preserve_f32) dev_ext[dev_ext_n++] = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
@@ -3126,6 +3136,7 @@ static int vulkan_start(void) {
     if (s_hdr_metadata) dev_ext[dev_ext_n++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     if (s_dynamic_state) dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
     if (s_dynamic_state == 2) dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+    if (s_cache_control) dev_ext[dev_ext_n++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -3188,6 +3199,13 @@ static int vulkan_start(void) {
     if (s_dynamic_state) {
         dyn1_on.pNext = (void *)dci.pNext;
         dci.pNext = s_dynamic_state == 2 ? (void *)&dyn3_on : (void *)&dyn1_on;
+    }
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cache_control_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT,
+        .pipelineCreationCacheControl = VK_TRUE };
+    if (s_cache_control) {
+        cache_control_on.pNext = (void *)dci.pNext;
+        dci.pNext = &cache_control_on;
     }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
@@ -5250,6 +5268,7 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->present_ids = s_present_ids;
     out->portability_subset = s_portability_subset;
     out->dynamic_state = s_dynamic_state;
+    out->cache_control = s_cache_control;
     return 1;
 }
 
@@ -8613,6 +8632,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_support_fault = 0;
     s_denorm_preserve_f32 = 0;
     s_portability_subset = 0;
+    s_cache_control = 0;
     s_quit_requested = 0;
     s_pstep_fault = PSTEP_NONE;
     sdl3vk_reset_input_profile();
