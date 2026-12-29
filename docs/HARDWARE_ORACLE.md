@@ -1980,8 +1980,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   | --- | --- | --- | --- |
   | `PSP-SAS-013` | `sas-effect-*` (boot 497) | `__sceSasRevParam` during an effect of another type than 6; a grain other than 256; a change of type while the effect volume moves; the XMB context; another console | MEASURED: 505 records and the done record, all PASS |
 
-  What it establishes (#3413). One set of rules, run over the calls of every cell, gives all 24 cells: 21 of them to the
-  last bit over 4096 frames. In `evol-later`, `two-loud` and `send-odd` a few samples differ, by 2, 2 and 4 at most.
+  What it establishes (#3413, #6230). One set of rules, run over the calls of every cell, gives every sample of all 24
+  cells, 16,384 frames each. It gives every hash of the 84 effect cells of `sas-rev` and `sas-rev-set` too.
 
   - **`__sceSasRevType`, `RevParam`, `RevEVOL`, `RevVON` and `__sceSasInit` only store.** The first `__sceSasCore` after
     any of them makes one step of each effect volume and of the wet switch: `x += (target - x) * 31 >> 5`, with volumes
@@ -1990,9 +1990,12 @@ One console is one data point; see §11. Nothing here closes issue #70
   - **The effect volumes and the wet switch start at 0.**
   - **A second `__sceSasInit` of the same core sets the targets back:** type -1, volumes 0, wet off, dry on. What plays
     goes on until the next grain.
+  - **A step of the effect volume is a slope:** over the first 32 frames of its grain the k-th pair of frames, counted
+    from 0, gets `old + (new - old) * (k + 1) / 16` (`evol-later`). Whether the wet switch moves so too was not asked.
   - **`__sceSasRevParam` ends an echo that sounds**, as `__sceSasRevType` does (asked with type 6).
-  - **The sends of all voices are added without a cut to 16 bits:** the effect gets `(sum * wet >> 5) >> 2` (asked with
-    two voices).
+  - **The sends of all voices are added without a cut to 16 bits**, and the effect takes `sum * wet / 128` of them. That
+    keeps its fraction until the effect's own reflection has been added to it; only their sum is rounded down (asked with
+    two voices, and with a send volume of 0x333).
   - **After `__sceSasSetOutputmode(1)` and an init in stereo** `__sceSasCore` still writes left and right in turn, with
     the reverb in them.
   - An odd send volume (0x333) follows the rule of `PSP-SAS-010`. A voice whose sample stays at 0x7000 sounds with
@@ -7256,9 +7259,9 @@ With a delay and a feedback of 64, for the sound sent left and sent right:
   at `0x7fff`.
 - *A new volume is not taken whole.* Once in each cell both volumes of the effect go `x += (target - x) * 31 >> 5`: that of
   `__sceSasRevEVOL` on a scale of 4096, and the second switch, which scales what goes in, on one of 32. Rounding down stops
-  them at 4095 and 31. A set-up without a type makes both exact. This is a fit: with it one model of the effect gives 83 of
-  the 84 effect cells in every hash, and six of the eight hashes of the last one, `loud-t0`. Every cell makes each call
-  once, so it doesn't say which call makes the step.
+  them at 4095 and 31. A set-up without a type makes both exact. This is a fit. Every cell makes each call once, so these
+  two programs don't say which call makes the step: `PSP-SAS-013` does, and with its rules one model of the effect gives
+  all 84 effect cells in every hash.
 
 The noise at all 64 values of `__sceSasSetNoise` (#5864): with the value as 4a + r, a tick comes every (`0x4000` >> a) + 1
 frames from the sound's start on, and of eight ticks 4 + r move the register. What is heard is that register as a signed
