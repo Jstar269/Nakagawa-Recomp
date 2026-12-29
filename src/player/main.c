@@ -2938,6 +2938,24 @@ static void player_ui_disc_apply(PlayerApp *app, PlayerUiDiscOp op) {
     }
 }
 
+/* A worker whose job the launcher reads and frees once `done` is 1. Closing waits for none: a job
+   whose worker still runs is the worker's to free, since on Android the process can live on. */
+
+/* The worker's last step. True: the launcher has closed, and the job is freed here. */
+static bool player_worker_ends_alone(SDL_AtomicInt *done) {
+    return !SDL_CompareAndSwapAtomicInt(done, 0, 1);
+}
+
+/* Closing. True: the worker still runs, and the job is its own from here. */
+static bool player_worker_left(SDL_Thread *thread, SDL_AtomicInt *done) {
+    if (SDL_CompareAndSwapAtomicInt(done, 0, -1)) {
+        SDL_DetachThread(thread);
+        return true;
+    }
+    SDL_WaitThread(thread, NULL);
+    return false;
+}
+
 /* ---- Check for updates (update_check.h) -------------------------------------------
    One step at a time runs on a worker thread: the check, the download or the
    install. Each starts from a click, once at start when the user turned that on,
@@ -3010,6 +3028,12 @@ static bool player_update_progress(void *context, uint64_t received, uint64_t ex
     return SDL_GetAtomicInt(&job->cancel) == 0;
 }
 
+static void player_update_job_free(PlayerUpdateJob *job) {
+    if (!job) return;
+    package_http_cancel_destroy(job->http.cancel);
+    free(job);
+}
+
 static int SDLCALL player_update_thread_main(void *userdata) {
     PlayerUpdateJob *job = (PlayerUpdateJob *)userdata;
     switch (job->kind) {
@@ -3035,14 +3059,8 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             break;
     }
     job->ended_ms = SDL_GetTicks();
-    SDL_SetAtomicInt(&job->done, 1);
+    if (player_worker_ends_alone(&job->done)) player_update_job_free(job);
     return 0;
-}
-
-static void player_update_job_free(PlayerUpdateJob *job) {
-    if (!job) return;
-    package_http_cancel_destroy(job->http.cancel);
-    free(job);
 }
 
 /* Ends the job's request now, one waiting inside a read included (#5211). The flag comes first:
@@ -3259,17 +3277,11 @@ static void player_update_poll(PlayerApp *app) {
     player_update_job_free(job);
 }
 
-/* Closing the player never waits on GitHub: a running step is told to stop and
-   left to end with the process. */
+/* Closing the player never waits on GitHub: a running step is told to stop. */
 static void player_update_shutdown(void) {
     if (!s_update_job) return;
     player_update_cancel(s_update_job);
-    if (SDL_GetAtomicInt(&s_update_job->done)) {
-        SDL_WaitThread(s_update_job->thread, NULL);
-        player_update_job_free(s_update_job);
-    } else {
-        SDL_DetachThread(s_update_job->thread);
-    }
+    if (!player_worker_left(s_update_job->thread, &s_update_job->done)) player_update_job_free(s_update_job);
     s_update_job = NULL;
 }
 
@@ -3758,7 +3770,7 @@ static int SDLCALL player_adhoc_list_thread_main(void *userdata) {
     PlayerAdhocListJob *job = (PlayerAdhocListJob *)userdata;
     job->status = nk_adhoc_list_fetch(job->transport, NULL, true, &job->list,
                                       player_adhoc_list_job_log, job);
-    SDL_SetAtomicInt(&job->done, 1);
+    if (player_worker_ends_alone(&job->done)) free(job);
     return 0;
 }
 
@@ -3838,12 +3850,7 @@ static void player_online_play_list_poll(PlayerApp *app) {
 /* Closing the player never waits on the download. */
 static void player_online_play_list_shutdown(void) {
     if (!s_adhoc_list_job) return;
-    if (SDL_GetAtomicInt(&s_adhoc_list_job->done)) {
-        SDL_WaitThread(s_adhoc_list_job->thread, NULL);
-        free(s_adhoc_list_job);
-    } else {
-        SDL_DetachThread(s_adhoc_list_job->thread);
-    }
+    if (!player_worker_left(s_adhoc_list_job->thread, &s_adhoc_list_job->done)) free(s_adhoc_list_job);
     s_adhoc_list_job = NULL;
 }
 
@@ -4656,7 +4663,7 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     out->phase = job->create ? PLAYER_REPORT_DONE : PLAYER_REPORT_PREVIEWED;
 finished:
     (void)nk_remove_utf8(job->output_path);
-    SDL_SetAtomicInt(&job->done, 1);
+    if (player_worker_ends_alone(&job->done)) free(job);
     return 0;
 }
 
@@ -4768,12 +4775,7 @@ static void player_open_notices(PlayerApp *app, bool from_about) {
 
 static void player_report_shutdown(void) {
     if (!s_report_job) return;
-    if (SDL_GetAtomicInt(&s_report_job->done)) {
-        SDL_WaitThread(s_report_job->thread, NULL);
-        free(s_report_job);
-    } else {
-        SDL_DetachThread(s_report_job->thread);
-    }
+    if (!player_worker_left(s_report_job->thread, &s_report_job->done)) free(s_report_job);
     s_report_job = NULL;
 }
 

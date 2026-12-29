@@ -1809,6 +1809,59 @@ class OpenCardWiringSourceTests(unittest.TestCase):
         self.assertIn("NK_UI_STR(SHARED_OFFLINE_REASON)", body)
 
 
+class WorkerLeftAtCloseSourceTests(unittest.TestCase):
+    HARNESS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef struct { int value; } SDL_AtomicInt;
+typedef int SDL_Thread;
+static int detached, joined;
+static bool SDL_CompareAndSwapAtomicInt(SDL_AtomicInt *a, int from, int to) {
+    if (a->value != from) return false;
+    a->value = to;
+    return true;
+}
+static void SDL_DetachThread(SDL_Thread *thread) { (void)thread; detached++; }
+static void SDL_WaitThread(SDL_Thread *thread, int *status) { (void)thread; (void)status; joined++; }
+@FUNCTIONS@
+int main(void) {
+    SDL_Thread thread = 0;
+    SDL_AtomicInt done = {0};
+    assert(!player_worker_ends_alone(&done) && done.value == 1);
+    assert(!player_worker_left(&thread, &done) && joined == 1 && detached == 0);
+    done.value = 0;
+    assert(player_worker_left(&thread, &done) && joined == 1 && detached == 1);
+    assert(player_worker_ends_alone(&done));
+    return 0;
+}
+'''
+
+    def test_the_later_of_worker_and_launcher_frees_the_job(self) -> None:
+        """Closing the launcher waits for no request, and on Android its process lives on. Failing
+        before: the job of a worker that still ran was never freed."""
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        for job, release in (("update", "player_update_job_free(%s)"), ("adhoc_list", "free(%s)"),
+                             ("report", "free(%s)")):
+            with self.subTest(job=job):
+                worker = _c_function_body(main, f"player_{job}_thread_main")
+                self.assertIn(f"if (player_worker_ends_alone(&job->done)) {release % 'job'};\n    return 0;", worker)
+                name = f"s_{job}_job"
+                self.assertIn(f"if (!player_worker_left({name}->thread, &{name}->done)) {release % name};\n"
+                              f"    {name} = NULL;", main)
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if compiler is None:
+            self.skipTest("no C compiler")
+        functions = "\n".join(re.findall(r"^static bool player_worker_(?:ends_alone|left)\(.*?^}$", main,
+                                         re.M | re.S))
+        with tempfile.TemporaryDirectory() as scratch:
+            source, program = Path(scratch) / "left.c", Path(scratch) / "left.exe"
+            source.write_text(self.HARNESS.replace("@FUNCTIONS@", functions), encoding="utf-8")
+            subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", "-o", str(program), str(source)],
+                           check=True, timeout=120)
+            self.assertEqual(subprocess.run([str(program)], check=False, timeout=60).returncode, 0)
+
+
 class ResetAndFontPickWiringSourceTests(unittest.TestCase):
     """main.c takes both factory resets by one step, and a font choice as it takes a disc's. No
     desktop run can hold a copy open under a font picker, so these pins read src/player/main.c;
