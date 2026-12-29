@@ -5191,6 +5191,22 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-EXACT-009",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 306: what the graphics chip has for 1/w, from the places of 56,000 points, the depths of 2,048 and the texels of 18,000 small triangles and points, each with a w of its own. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_one_over_w.prx",
+        "apis": ["sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll", "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"],
+        "diagnostic_case_ids": ["ge-one-over-w"],
+        "case_ids": ["one", "x24", "all", "low", "neg", "minus", "exp", "prod", "scale", "down", "wide", "sub", "depth", "tex", "texe", "dot", "ge-one-over-w-done"],
+        "invariant": "#5832, #6099: the column of a point in its cell is 1/w itself, one pixel for the last of 16 significant bits. Group all has every w of 16 significant bits; one and x24 have w = 1 and are the control; the others change the sign, the exponent, X, the viewport and the axis, and read the same number from the depth buffer and from texture coordinates. An exact quotient that is cut, one that is rounded and a table with a line between its entries give three different sets of codes.",
+        "issues": [5832, 6099],
+        "risk": "low; the case draws only when no framebuffer is scanned out (the game context), 256x128 pixels at VRAM 0x100000 and 16 rows of depth at 0x180000; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+      },
+      {
         "id": "PSP-GE-EXACT-003",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",
@@ -12396,6 +12412,22 @@
       "invariant": "Fixed-shape records of times; user mode only; one file of its own on the Memory Stick, refused when it is there already and removed at the end; flash0: is only read; the clocks are put back.",
       "issues": [6092],
       "risk": "low; writes 2 MiB to one file of its own on the Memory Stick and removes it, reads one font file of the flash",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
+      "id": "PSP-DISC-TIMES-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 307. Needs a game disc in the drive, any one. No hardware run is cited.",
+      "group": "io",
+      "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+      "prx": "disc_times.prx",
+      "apis": ["sceUmdCheckMedium", "sceUmdGetDriveStat", "sceUmdActivate", "sceUmdDeactivate", "sceUmdWaitDriveStatWithTimer", "sceIoOpen", "sceIoClose", "sceIoRead", "sceIoLseek32", "sceIoGetstat", "sceIoReadAsync", "sceIoWaitAsync", "sceKernelReferThreadStatus", "scePowerSetClockFrequency"],
+      "diagnostic_case_ids": ["disc-times"],
+      "case_ids": ["drive", "row-1", "row-2", "row-4", "row-8", "row-16", "row-32", "row-64", "row-128", "again-1", "again-16", "on-0", "on-1", "on-8", "on-32", "on-128", "on-512", "on-2048", "on-8192", "on-32768", "on-131072", "on-524288", "back-0", "back-1", "back-8", "back-32", "back-128", "back-512", "back-2048", "back-8192", "back-32768", "back-131072", "back-524288", "zone-0", "zone-1", "zone-2", "zone-3", "zone-4", "zone-5", "zone-6", "zone-7", "zone-8", "rest-1", "rest-3", "rest-10", "rest-30", "file-open", "file-lseek", "file-close", "file-getstat", "file-open-missing", "file-512", "file-2048", "file-16384", "file-65536", "file-odd-2048", "async-call-65536", "async-done-65536", "share", "wait-state", "two-readers", "clock-333", "row-333-1", "row-333-32", "clock-restored", "drive-end"],
+      "invariant": "Fixed-shape records of times; user mode only; the disc is only read and no byte of it is recorded; a raw read asks for at most 128 sectors of 2,048 bytes, which its buffer holds; the clocks are put back.",
+      "issues": [6092],
+      "risk": "low; reads the game disc in the drive for about two and a half minutes and writes nothing but its log",
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {

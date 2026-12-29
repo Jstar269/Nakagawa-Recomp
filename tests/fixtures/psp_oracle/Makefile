@@ -454,6 +454,9 @@ CASE_ID = 294
 # 304: where a drawing region that does not start at 0 puts its pixels and their depth (PSP-GE-REGION-001).
 else ifeq ($(CASE),ge-region)
 CASE_ID = 304
+# 306: 1/w for every w of 16 significant bits, at a corner, in a depth and in a texture (PSP-GE-EXACT-009, #5832).
+else ifeq ($(CASE),ge-one-over-w)
+CASE_ID = 306
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -712,6 +715,9 @@ CASE_ID = 288
 # What each instruction costs, from loops that last one reading of system time (#6092).
 else ifeq ($(CASE),cpu-loops)
 CASE_ID = 248
+# How long the game disc in the drive takes to answer (#6092).
+else ifeq ($(CASE),disc-times)
+CASE_ID = 307
 # How long the Memory Stick and the flash take to answer (#6092).
 else ifeq ($(CASE),io-times)
 CASE_ID = 299
@@ -1135,7 +1141,7 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
-else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds cpu-loops io-times,$(CASE)),)
+else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds cpu-loops io-times disc-times,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
@@ -1306,7 +1312,7 @@ else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274, 289 and 1272.
-else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region,$(CASE)),)
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region ge-one-over-w,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.
@@ -1612,6 +1618,16 @@ ifeq ($(CASE),io-times)
 LIBS += -lpsppower
 USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x109F50BC,0x27EB27B8,0x42EC03AC,0x54F5FB11,0x55F4717D,0x68963324,0x6A638D83,0x810C4BC3,0xA0B5A7C2,0xACE946E8,0xB29DDF9C,0xE23EEC33,0xE3EB004C,0xEB092469,0xF27A9C51
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
+endif
+# disc-times: the same clock calls, five of the drive's, and of the file calls none that removes or controls a device. It
+# writes only its log.
+ifeq ($(CASE),disc-times)
+LIBS += -lpsppower -lpspumd
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0x56202973,0x6B4A146C,0xC6183D47,0xE83742BA
+USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x109F50BC,0x27EB27B8,0x42EC03AC,0x55F4717D,0x68963324,0x6A638D83,0x810C4BC3,0xA0B5A7C2,0xACE946E8,0xB29DDF9C,0xE23EEC33,0xE3EB004C,0xEB092469
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
 endif

@@ -10389,6 +10389,13 @@ def costs_section(probe: str) -> str:
     return probe[start:probe.index(mark, start) + len(mark)]
 
 
+def times_section(probe: str) -> str:
+    """The section of io-times and disc-times in probe_hle_issues.c."""
+    start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_IO_TIMES || PSP_ORACLE_CASE == HLE_CASE_DISC_TIMES\n")
+    mark = "#endif /* HLE_CASE_IO_TIMES, HLE_CASE_DISC_TIMES */"
+    return probe[start:probe.index(mark, start) + len(mark)]
+
+
 class HleIssuesProbeTests(unittest.TestCase):
     """The HLE issue cells in probe_hle_issues.c: hle-issues-batch (106) and hle-intr-cells (107).
 
@@ -10482,12 +10489,11 @@ class HleIssuesProbeTests(unittest.TestCase):
         cls.threadman = (cls.fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
         cls.manifest = json.loads((cls.root / "tools" / "psp_oracle" / "manifest.json")
                                   .read_text(encoding="utf-8"))
-        # The cost cases (285 to 288), cpu-loops (248) and io-times (299) have test classes of their own, with their own
-        # loops and calls.
-        code = cls.probe.replace(costs_section(cls.probe), "")
-        for macro in ("HLE_CASE_CPU_LOOPS", "HLE_CASE_IO_TIMES"):
-            start = code.rindex(f"#if PSP_ORACLE_CASE == {macro}\n")
-            code = code[:start] + code[code.index(f"#endif /* {macro} */", start):]
+        # The cost cases (285 to 288), cpu-loops (248), io-times (299) and disc-times (307) have test classes of their
+        # own, with their own loops and calls.
+        code = cls.probe.replace(costs_section(cls.probe), "").replace(times_section(cls.probe), "")
+        start = code.rindex("#if PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS\n")
+        code = code[:start] + code[code.index("#endif /* HLE_CASE_CPU_LOOPS */", start):]
         cls.code = _c_code(code)
 
     def _section(self, macro: str) -> str:
@@ -10506,7 +10512,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         ]
         for section in [("HLE_CASE_VFPU_FORMS",), ("HLE_CASE_INTR_CAUSE",), ("HLE_CASE_CPU_EDGES",),
                         ("HLE_CASE_INTR_ORDER",),
-                        ("HLE_CASE_CPU_LOOPS",), ("HLE_CASE_IO_TIMES",),
+                        ("HLE_CASE_CPU_LOOPS",), ("HLE_CASE_IO_TIMES", "HLE_CASE_DISC_TIMES"),
                         ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS", "HLE_CASE_VFPU_PREFIX_REST"),
                         *((macro,) for macro in [*new_macros, *reversed(macros)])]:
             start = text.rindex(f"#if {' || '.join(f'PSP_ORACLE_CASE == {macro}' for macro in section)}\n")
@@ -16747,13 +16753,14 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases, the ge-exact, ge-region and ge-time cases, under their own guard; no other case's PRX imports sceDisplay.
+        # cases and the ge-exact, ge-region, ge-one-over-w and ge-time cases, under their own guard; no other case's PRX
+        # imports sceDisplay.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -17835,6 +17842,59 @@ class GeRegionProbeTests(unittest.TestCase):
         self.assertNotIn("GQ_MENU", self.section)
 
 
+class GeOneOverWProbeTests(unittest.TestCase):
+    """CASE=ge-one-over-w (306, PSP-GE-EXACT-009, #5832, #6099): its groups, and that it draws only where nothing is shown."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W\n/* ---- What the graphics chip has for 1/w")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_ONE_OVER_W */", start)]
+
+    def _number(self, name: str) -> int:
+        return int(_matched(re.search(rf"#define {name} (0x[0-9a-f]+|\d+)u\b", self.section)).group(1), 0)
+
+    def test_the_records_are_the_programs_groups_and_hold_every_cell(self) -> None:
+        dots, tris, rows = (self._number(name) for name in ("OW_DOTS", "OW_TRIS", "OW_ROWS"))
+        table = _matched(re.search(r"groups\[16\] = \{(.*?)\};", self.section, re.DOTALL)).group(1)
+        expected = []
+        for name, kind, lists in re.findall(r'\{"([a-z0-9]+)", OW_([A-Z0-9]+), (\d+)\}', table):
+            self.assertEqual(name.upper(), kind)
+            cells, bits = {"WIDE": (rows, 8), "SUB": (rows, 8), "DEPTH": (dots, 16), "TEX": (tris, 16),
+                           "TEXE": (tris, 16), "DOT": (tris, 16)}.get(kind, (dots, 4))
+            words, over = divmod(int(lists) * cells * bits, 32)
+            self.assertEqual((words % 64, over), (0, 0), name)      # the last record of a group is written too
+            expected.append((name, words // 64))
+        self.assertEqual(tuple(expected), parse_golden.GE_ONE_OVER_W_GROUPS)
+        kinds = _matched(re.search(r"enum \{ (OW_ONE.*?) \};", self.section, re.DOTALL)).group(1)
+        self.assertEqual([name.upper() for name, _ in expected], re.findall(r"OW_([A-Z0-9]+)", kinds))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-one-over-w"), "ge-one-over-w").complete)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-one-over-w"], 300)
+
+    def test_all_covers_every_w_of_sixteen_bits_and_the_textures_every_fifteen_bit_step(self) -> None:
+        self.assertIn("else if (kind == OW_ALL) w = 32768u + i;", self.section)
+        self.assertEqual(16 * self._number("OW_DOTS"), 32768)
+        self.assertIn("m = g->kind == OW_TEX ? 2u * n : 32u * n;", self.section)
+        self.assertEqual(32769 + 2 * (16 * self._number("OW_TRIS") - 1), 65535)
+
+    def test_it_draws_only_where_no_picture_is_shown_and_inside_its_two_blocks(self) -> None:
+        refusal = self.probe.index("gs_scanout_refusal(")
+        guard = self.probe.rindex("#if ", 0, refusal)
+        self.assertIn("GE_CASE_ONE_OVER_W", self.probe[guard:refusal])
+        self.assertNotIn("GQ_MENU", self.section)
+        picture = 0x100000 + 256 * self._number("OW_ROWS") * 4
+        self.assertLessEqual(picture, self._number("OW_ZB"))
+        self.assertLessEqual(self._number("OW_ZB") + 16 * 256 * 2, 0x200000)
+        self.assertEqual(self._number("OW_DOTS"), 16 * 128)         # the depth cells: 16 rows of 128, every other pixel
+        # A list that would not hold its own end isn't sent, and after one that did not end nothing more is drawn.
+        submit = _c_function_bodies(_c_code(self.section))["ow_submit"]
+        self.assertLess(submit.index("if (s_gq_n + 2u > GQ_LIST_WORDS)"), submit.index("gq_submit(name)"))
+        self.assertIn("return go_on && s_gq_out[4] <= GQ_WAIT_FREED;", submit)
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -17898,7 +17958,7 @@ class XmbVramRefusalTests(unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -20049,8 +20109,7 @@ class IoTimesProbeTests(unittest.TestCase):
         assert "#define HLE_CASE_IO_TIMES 299\n" in probe
         assert ('#define HLE_CAMPAIGN_ID "io-times"\n#define HLE_TEST_ID "PSP-IO-TIMES-001"\n'
                 '#define HLE_LOG "host0:/io_times_log.txt"') in probe
-        start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_IO_TIMES\n\n")
-        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_IO_TIMES */", start)])
+        cls.section = _c_code(_select_case_blocks(times_section(probe), "HLE_CASE_IO_TIMES"))
 
     def test_rows_are_the_probes_cells(self) -> None:
         reads = re.findall(r'\{"([a-z0-9-]+)", IO_F(?:ILE|LASH), (\d+)u, IO_\w+\}', self.section)
@@ -20084,6 +20143,105 @@ class IoTimesProbeTests(unittest.TestCase):
         gate = self.makefile.split("ifeq ($(CASE),io-times)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
         self.assertEqual([lib.split("=")[0] for lib in re.findall(r"--exact-library (\S+)", gate)],
                          ["scePower", "IoFileMgrForUser"])
+        self.assertEqual(sorted(re.findall(r"--forbid-library (\w+)", gate)),
+                         ["InterruptManager", "KUBridge", "SystemCtrlForUser", "sceReg"])
+
+
+class DiscTimesProbeTests(unittest.TestCase):
+    """CASE=disc-times (307, PSP-DISC-TIMES-001) in probe_hle_issues.c (#6092)."""
+
+    makefile: ClassVar[str]
+    section: ClassVar[str]
+    bodies: ClassVar[dict[str, str]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        probe = probe_source(fixture / "probe_hle_issues.c")
+        assert "#define HLE_CASE_DISC_TIMES 307\n" in probe
+        assert ('#define HLE_CAMPAIGN_ID "disc-times"\n#define HLE_TEST_ID "PSP-DISC-TIMES-001"\n'
+                '#define HLE_LOG "host0:/disc_times_log.txt"') in probe
+        cls.section = _c_code(_select_case_blocks(times_section(probe), "HLE_CASE_DISC_TIMES"))
+        cls.bodies = _c_function_bodies(cls.section)
+
+    def _numbers(self, name: str) -> list[int]:
+        return [int(n) for n in re.findall(r"(\d+)u", self.section.split(f"{name}[", 1)[1].split("{", 1)[1].split("}", 1)[0])]
+
+    def test_rows_are_the_probes_cells(self) -> None:
+        run = self.bodies["hle_run"]
+        rows = re.findall(r'\{"(row-\d+)", (\d+)u\}', run)
+        self.assertEqual([name for name, _ in rows], [f"row-{sectors}" for _, sectors in rows])
+        far = self._numbers("far")
+        self.assertIn("dt_distance(fd, far[i % 11u], i >= 11u)", run)
+        files = re.findall(r'dt_file\("([a-z0-9-]+)", (\d+)u, (\d)u\)', run)
+        for name, size, odd in files:
+            self.assertEqual(name, f"file-{'odd-' if odd == '1' else ''}{size}")
+        calls = re.findall(r'"([a-z-]+)"', run.split("calls[5] = {", 1)[1].split("}", 1)[0])
+        self.assertEqual((*(name for name, _ in rows), "again-1", "again-16",
+                          *(f"{way}-{n}" for way in ("on", "back") for n in far), *(f"zone-{n}" for n in range(9)),
+                          *(f"rest-{n}" for n in self._numbers("rest")), *calls, *(name for name, _, _ in files),
+                          "async-call-65536", "async-done-65536"), parse_golden.DISC_TIMES_ROWS)
+        order = [run.index(part) for part in (
+            "dt_drive()", "dt_row(rows[i].name", '"again-1"', '"again-16"', "dt_distance(", '"zone-%u"', "dt_rest(",
+            "io_calls(IO_PROGRAM, calls)", '"file-512"', '"file-odd-2048"', "io_async()", "io_threads()", '"clock-333"',
+            '"row-333-1"', '"row-333-32"', '"clock-restored"', '"drive-end"')]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["disc-times"][0].semantic_cases), 66)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "disc-times").name, "disc_times_log.txt")
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["disc-times"], 300)
+
+    def test_a_row_the_disc_is_too_small_for_is_skipped_and_a_failed_read_refuses_the_stream(self) -> None:
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("disc-times"), "disc-times").complete)
+        row = "case_id=on-524288 status="
+        stream = _campaign_stream("disc-times")
+        self.assertEqual(stream.count(row + "PASS"), 1)
+        self.assertTrue(parse_campaign_probe_output(stream.replace(row + "PASS", row + "SKIP"), "disc-times").complete)
+        with self.assertRaisesRegex(ProtocolError, "machinery-only"):
+            parse_campaign_probe_output(stream.replace(row + "PASS", row + "FAIL"), "disc-times")
+
+    def test_it_only_reads_and_a_raw_read_fits_its_buffer(self) -> None:
+        """umd0: counts places and lengths in sectors of 2,048 bytes (PSP-UMDRAW-001): a length in bytes is 2,048 times
+        too long for the buffer."""
+        self.assertNotRegex(self.section, r"sceIo(?:Write|Remove|Rename|Mkdir|Rmdir|Devctl|Ioctl|Chstat|Assign)\w*\(")
+        self.assertEqual(set(re.findall(r"sceIoOpen\(\w+, ([^,]+), 0\)", self.section)), {"PSP_O_RDONLY"})
+        self.assertEqual(len(re.findall(r"sceIoOpen\(\w+, [^,]+, 0\)", self.section)), self.section.count("sceIoOpen("))
+        self.assertEqual(set(re.findall(r'"([a-z]+\d?:[^"]*)"', self.section)),
+                         {"umd0:", "disc0:", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN", "disc0:/PSP_GAME/SYSDIR/NKIOTIM0.BIN"})
+        self.assertIn("#define IO_UNIT 2048u\n", self.section)
+        self.assertIn("static uint8_t s_io_buffer[2][IO_BIG + 64u]", self.section)
+        self.assertIn("_Static_assert(IO_BIG / IO_UNIT == 128u,", self.section)
+        lengths = {name: re.findall(r"sceIoRead(?:Async)?\(\w+, [^,;]+, ([^;]+?)\)(?: ==[^;]*)?;", body)
+                   for name, body in self.bodies.items() if "sceIoRead" in body}
+        self.assertEqual(sum(map(len, lengths.values())), len(re.findall(r"sceIoRead(?:Async)?\(", self.section)))
+        self.assertEqual(lengths.pop("dt_read"), ["sectors"])
+        self.assertIn("if (sectors > IO_BIG / IO_UNIT || place + sectors > s_dt_last + 1u) return 0;", self.bodies["dt_read"])
+        self.assertEqual(lengths.pop("dt_file"), ["bytes"])         # a file's own bytes, at most 65,536
+        self.assertIn("sceIoOpen(IO_PROGRAM, PSP_O_RDONLY, 0)", self.bodies["dt_file"])
+        for name, sizes in lengths.items():
+            for size in sizes:
+                self.assertRegex(size, r"^(?:IO_BIG|65536u) / IO_UNIT$", name)
+
+    def test_the_clocks_and_the_drive_are_put_back(self) -> None:
+        run = self.bodies["hle_run"]
+        order = [run.index(part) for part in ('io_clock("clock-333", 333, 166)', 'io_clock("clock-restored", cpu, bus)',
+                                              "sceIoClose(fd)", 'sceUmdDeactivate(1, "disc0:")')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('started == 1 || started == -2 ? (uint32_t)sceUmdDeactivate(1, "disc0:") : 1u', run)
+        self.assertIn("return ready ? started : started ? -2 : -1;", self.bodies["dt_drive"])
+
+    def test_only_user_mode_and_bounded_waits(self) -> None:
+        self.assertNotRegex(self.section, r"kuKernelCall|CpuSuspendIntr|\bmfc0\b|\bmtc0\b|\bcache\b")
+        self.assertEqual(re.findall(r"\bwhile \((.*?)\) ", self.section), ["!s_io_stop"])
+        self.assertIn("sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, DT_WAIT_US)", self.bodies["dt_drive"])
+        self.assertNotRegex(self.section, r"sceUmdWaitDriveStat\(|sceUmdRegister|sceUmdReplace")
+        for name in ("dt_row", "dt_distance", "dt_rest", "dt_file"):
+            self.assertIn("dt_late()", self.bodies[name])
+        self.assertIn("else ifeq ($(CASE),disc-times)\nCASE_ID = 307\n", self.makefile)
+        gate = self.makefile.split("ifeq ($(CASE),disc-times)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
+        self.assertEqual([lib.split("=")[0] for lib in re.findall(r"--exact-library (\S+)", gate)],
+                         ["scePower", "sceUmdUser", "IoFileMgrForUser"])
+        self.assertNotIn("0xF27A9C51", gate)                        # sceIoRemove
         self.assertEqual(sorted(re.findall(r"--forbid-library (\w+)", gate)),
                          ["InterruptManager", "KUBridge", "SystemCtrlForUser", "sceReg"])
 
@@ -26220,6 +26378,7 @@ class Record20261015Tests(unittest.TestCase):
             ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
             ("cpu-loops", "PSP-CPU-COSTS-003", "MEASURED"),
             ("io-times", "PSP-IO-TIMES-001", "MEASURED"),
+            ("disc-times", "PSP-DISC-TIMES-001", "NOT_RUN"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "MEASURED"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
@@ -26248,6 +26407,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
+            ("ge-one-over-w", "PSP-GE-EXACT-009", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

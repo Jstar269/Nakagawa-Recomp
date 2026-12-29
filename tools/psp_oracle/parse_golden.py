@@ -3397,6 +3397,22 @@ _register_campaign_probe(
      "clock-333": 3, "read-333-4096": 8, "read-333-65536": 8, "clock-restored": 3, "remove": 3},
 )
 
+# disc-times (307, probe_hle_issues.c): #6092, in hle_run's order. A row of times has io-times' 8 words and then the times
+# themselves, 24 words; a row that the disc is too small for is SKIP.
+DISC_TIMES_ROWS = (
+    *(f"row-{sectors}" for sectors in (1, 2, 4, 8, 16, 32, 64, 128)), "again-1", "again-16",
+    *(f"{way}-{far}" for way in ("on", "back")
+      for far in (0, 1, 8, 32, 128, 512, 2048, 8192, 32768, 131072, 524288)),
+    *(f"zone-{eighth}" for eighth in range(9)), *(f"rest-{seconds}" for seconds in (1, 3, 10, 30)),
+    "file-open", "file-lseek", "file-close", "file-getstat", "file-open-missing",
+    "file-512", "file-2048", "file-16384", "file-65536", "file-odd-2048", "async-call-65536", "async-done-65536",
+)
+_register_campaign_probe(
+    "disc-times", "PSP-DISC-TIMES-001",
+    {"drive": 8, **dict.fromkeys(DISC_TIMES_ROWS, 32), "share": 4, "wait-state": 9, "two-readers": 7,
+     "clock-333": 3, "row-333-1": 32, "row-333-32": 32, "clock-restored": 3, "drive-end": 2},
+)
+
 # hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
 # asked of a game's font library. A row has as many words as its kind: an open 9, a code 6, a font's
 # or a character's info 9, an image 10. font-hangs counts the groups that never came back.
@@ -5233,6 +5249,8 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr", "hle-mpeg-csc16",
     "hle-mpeg-rest",
+    # disc-times (probe_hle_issues.c): SKIP where the disc is too small for a row.
+    "disc-times",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",
@@ -5395,6 +5413,19 @@ _register_campaign_probe(
     "ge-region", "PSP-GE-REGION-001",
     {name: count for cell in GE_REGION_CELLS for part in (("", "z") if cell[0] in "cz" else ("",))
      for name, count in (((f"{cell}-z", 22) if part else (cell, 31)), *((f"{cell}-{part or 'm'}{i}", 64) for i in range(6)))},
+)
+
+
+# ge-one-over-w (306, probe_ge_sample.c): #5832 and #6099; the numbers of a group's cells, 64 words a record, and then the
+# group's own 8 words.
+GE_ONE_OVER_W_GROUPS: tuple[tuple[str, int], ...] = (
+    ("one", 4), ("x24", 4), ("all", 64), ("low", 4), ("neg", 4), ("minus", 4), ("exp", 4), ("prod", 8), ("scale", 8),
+    ("down", 4), ("wide", 2), ("sub", 1), ("depth", 16), ("tex", 128), ("texe", 8), ("dot", 8),
+)
+_register_campaign_probe(
+    "ge-one-over-w", "PSP-GE-EXACT-009",
+    {name: count for group, records in GE_ONE_OVER_W_GROUPS
+     for name, count in (*((f"{group}-{n}", 64) for n in range(records)), (group, 8))},
 )
 
 
