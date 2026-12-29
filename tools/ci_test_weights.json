@@ -363,6 +363,13 @@
     },
     {
       "tests": [
+        "test_player_package_route.TestPlayerPackageRoute"
+      ],
+      "reason": "NOT_RUN: the launcher needs",
+      "runs_in": "native_tools: Run the Linux player package route"
+    },
+    {
+      "tests": [
         "test_release_notes_download_checks.DownloadChecksTest.test_attestation_check_windows_powershell",
         "test_release_notes_download_checks.DownloadChecksTest.test_listed_files_check_windows_powershell",
         "test_release_notes_download_checks.DownloadChecksTest.test_zip_check_windows_powershell"
