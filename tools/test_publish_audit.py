@@ -68,7 +68,8 @@ class ReleaseArtifactTests(unittest.TestCase):
     @staticmethod
     def _entry(name: str) -> zipfile.ZipInfo:
         """An entry in the form the release packer gives it."""
-        return stage_install._zip_info(name, (2026, 1, 2, 3, 4, 6), directory=name.endswith("/"))
+        entry: zipfile.ZipInfo = stage_install._zip_info(name, (2026, 1, 2, 3, 4, 6), directory=name.endswith("/"))
+        return entry
 
     def _zip(self, files: dict[str, bytes]) -> Path:
         out = self.root / "package.zip"
@@ -479,7 +480,8 @@ class ReleaseArtifactTests(unittest.TestCase):
         for pack, data in (("source.zip", source), ("the ZIP", whole.read_bytes())):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 publish_audit._artifact_check_zip_bytes(pack, data, archive)
-                first, second, last = *archive.infolist()[:2], archive.infolist()[-1]
+                entries = archive.infolist()
+            first, second, last = entries[0], entries[1], entries[-1]
             directory, = struct.unpack_from("<I", data, len(data) - 6)
             for where, start, size in (
                     ("the first header", first.header_offset, 30), ("the last header", last.header_offset, 30),
@@ -503,6 +505,41 @@ class ReleaseArtifactTests(unittest.TestCase):
                     changed[at] ^= 1
                     self.assertEqual(self._refused(self._changed(files, pack, bytes(changed))),
                                      f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+
+    def test_a_name_in_a_zip_has_the_packers_form(self):
+        """Failing-before: the audit believed an entry's own flag for a UTF-8 name. A name in the old DOS letters,
+        without the flag, passed, and the launcher opens no archive that has one."""
+        accent = "source/src/rt/\u00e9t\u00e9.c"
+        self.members[accent] = b"int accent;\n"
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            source = archive.read("source.zip")
+
+        class DosName(zipfile.ZipInfo):
+            __slots__ = ()
+
+            def _encodeFilenameFlags(self) -> tuple[bytes, int]:  # noqa: N802 - zipfile's own name
+                return self.filename.encode("cp437"), 0
+
+        class FlaggedName(zipfile.ZipInfo):
+            __slots__ = ()
+
+            def _encodeFilenameFlags(self) -> tuple[bytes, int]:  # noqa: N802 - zipfile's own name
+                return self.filename.encode("utf-8"), 0x800
+
+        for name, form in ((accent, DosName), ("source/src/rt/a.c", FlaggedName)):
+            changed = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(source)) as archive, zipfile.ZipFile(changed, "w") as out:
+                for old in archive.infolist():
+                    entry = self._entry(old.filename)
+                    if old.filename == name:
+                        entry.__class__ = form
+                    out.writestr(entry, archive.read(old))
+            with self.subTest(name=name), zipfile.ZipFile(changed) as archive:
+                self.assertIn(name, archive.namelist())
+                self.assertEqual(self._refused(self._packed_zip(files, change={"source.zip": changed.getvalue()})),
+                                 f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: source.zip gives {name} a header the "
+                                 "packer does not write\n")
 
     def test_the_archives_of_the_release_packer_pass(self):
         self.members.update({"source/src/rt/\u00e9t\u00e9.c": b"int accent;\n", "source/src/rt/empty.h": b"",

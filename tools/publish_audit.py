@@ -2083,8 +2083,9 @@ def _artifact_check_zip_bytes(name: str, data: bytes, archive: zipfile.ZipFile) 
         # The local header ends with the lengths of its name and of its extra field.
         if info.extra or header[26:] != struct.pack("<HH", length, 0):
             refuse(f"gives {entry} an extra field")
-        # Version 2.0, no flag but the one for a UTF-8 name, and the date of the first entry.
-        if header[:8] != struct.pack("<4s2H", b"PK\3\4", 20, info.flag_bits & 0x800) or header[10:14] != data[10:14]:
+        # Version 2.0, no flag but the one for a name that isn't ASCII, and the date of the first entry.
+        flag = 0 if entry.isascii() else 0x800
+        if header[:8] != struct.pack("<4s2H", b"PK\3\4", 20, flag) or header[10:14] != data[10:14]:
             refuse(f"gives {entry} a header the packer does not write")
         start = position + 30 + length
         records.append((entry, struct.pack("<4s2B", b"PK\1\2", 20, 3) + header[4:] + struct.pack(

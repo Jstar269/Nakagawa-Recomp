@@ -36481,6 +36481,16 @@ static bool homebrew_start_says_cut_off(void) {
     free(next);
     return said;
 }
+
+/* One file of the restore's copy goes, as when Windows removes a part of the copy and then meets a file
+   that another program has open. Whether it was there. */
+static bool homebrew_copy_loses(const char *key, const char *stamp, const char *file) {
+    char saves[NK_MAX_PATH], copy[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    snprintf(copy, sizeof(copy), "%s%c.%s-restore-%s", saves, nk_platform_path_separator(), key, stamp);
+    stick_test_path(path, sizeof(path), copy, file);
+    return nk_remove_utf8(path) == 0;
+}
 #endif
 
 /* A homebrew program that came with saves in its folder, as one copied from a PSP does. `root` is the
@@ -36496,6 +36506,7 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     char error[NK_MAX_PATH * 2 + 512], expected[256], path[NK_MAX_PATH * 3], view[NK_MAX_PATH * 2];
     char backups[NK_MAX_PATH], savedata[64];
     const int game = player_app_find_game_by_disc_id(app, key);
+    const bool shared = player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK;
     assert(player_app_save_backup_folder(&app->games[game], backups, sizeof(backups)));
     snprintf(savedata, sizeof(savedata), "PSP/SAVEDATA/%sS1/DATA.BIN", key);
     snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_RESTORE_PROGRAM_FORMAT),
@@ -36547,7 +36558,6 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
 
 #if defined(NK_SAVES_TEST_SEAMS)
     /* Cut off at each rename: at the next start the big file is there, as it was or restored. */
-    const bool shared = player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK;
     unsigned stop = 1u, away = 0u;
     for (; shared; ++stop) {
         char stamp[16];
@@ -36567,51 +36577,63 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(away == (unsigned)shared);
     homebrew_big_file(root, world, 1u, HOMEBREW_BIG);
 
-    /* Two files, and the stop comes between them: the next start says once that only some of the saves are
-       back. It says nothing when none or all of them are. First the restore replaces both, then both
-       were gone (#6212). */
-    unsigned halves[2] = {0u, 0u};
-    for (unsigned gone = 0u, stop_at = 1u; gone < 2u; ++stop_at) {
+    /* Some files, and the stop comes between them: the next start says once that only some of the saves are
+       back. It says nothing when none or all of them are. First the restore replaces them, then they were
+       gone (#6212). In the third round nothing stops: a move fails, and the restore itself says it.
+       The copy of each can't be removed as a whole at first. Failing before: with a part of it gone, the
+       next start took that part for restored. In a game's own folder a save can have any name, also the
+       word that ends the restore's plan. */
+    const char *const files[] = {save, small, "end"}, *const texts[] = {"100 hours", "DATA00.BIN", "the last page"};
+    const unsigned total = shared ? 2u : 3u;
+    if (!shared) stick_test_file(root, "end", "the last page");
+    assert(player_app_back_up_saves(app, game, "20261229-100350", PLAYER_SAVE_BACKUP_MANUAL, second,
+                                    sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    unsigned halves[3] = {0u, 0u, 0u}, parts[3] = {0u, 0u, 0u};
+    for (unsigned round = 0u, stop_at = 1u; round < 3u; ++stop_at) {
         PlayerSavesWatch watch;   /* the Saves page's: with it the work notes its unfinished copy */
         char stamp[16];
-        assert(stop_at < 20u);
+        assert(stop_at < 30u);
         memset(&watch, 0, sizeof(watch));
-        snprintf(stamp, sizeof(stamp), "20261229-1%u%02u00", 2u + gone, stop_at);
-        stick_test_file(root, save, "new game");
-        stick_test_file(root, small, "changed");
-        if (gone) {
-            stick_test_path(path, sizeof(path), root, save);
-            assert(nk_remove_utf8(path) == 0);
-            stick_test_path(path, sizeof(path), root, small);
-            assert(nk_remove_utf8(path) == 0);
+        snprintf(stamp, sizeof(stamp), "20261229-1%u%02u00", 2u + round, stop_at);
+        for (unsigned i = 0u; i < total; ++i) {
+            stick_test_file(root, files[i], "changed");
+            stick_test_path(path, sizeof(path), root, files[i]);
+            assert(round != 1u || nk_remove_utf8(path) == 0);
         }
         app->saves_watch = &watch;
-        player_saves_test_stop_at_rename(stop_at);
+        if (round < 2u) player_saves_test_stop_at_rename(stop_at);
+        else player_saves_test_fail_rename(stop_at);
         player_saves_test_fail_removes_from(1u);   /* nothing is tidied up after a stop */
-        result = player_app_restore_saves(app, game, first, stamp, kept, sizeof(kept), error,
+        result = player_app_restore_saves(app, game, second, stamp, kept, sizeof(kept), error,
                                           sizeof(error));
-        player_saves_test_fail_removes_from(0u);
         player_saves_test_stop_at_rename(0u);
         app->saves_watch = NULL;
         if (result == PLAYER_SAVES_DONE) {
             /* All of them are back, and only the empty copy is left. */
+            player_saves_test_fail_removes_from(0u);
             assert(!homebrew_start_says_cut_off());
-            ++gone;
+            ++round;
             stop_at = 0u;
             continue;
         }
+        if (round == 2u) parts[round] += homebrew_copy_loses(key, stamp, small);
         for (unsigned start = 0u; start < 2u; ++start) {
             const bool said = homebrew_start_says_cut_off();
-            const bool one_back = stick_test_has_text(root, save, "100 hours");
-            const bool other_back = stick_test_has_text(root, small, "DATA00.BIN");
-            if (said != (start == 0u && one_back != other_back))
-                fprintf(stderr, "gone %u, stop %u, start %u: %d and %d, said %d\n", gone, stop_at, start,
-                        one_back, other_back, said);
-            assert(said == (start == 0u && one_back != other_back));
-            halves[gone] += said;
+            unsigned back = 0u;
+            for (unsigned i = 0u; i < total; ++i) back += stick_test_has_text(root, files[i], texts[i]);
+            const bool half = round < 2u && start == 0u && back > 0u && back < total;
+            if (said != half)
+                fprintf(stderr, "round %u, stop %u, start %u: %u of %u back, said %d\n", round, stop_at, start,
+                        back, total, said);
+            assert(said == half);
+            halves[round] += said;
+            if (start == 0u && round < 2u) parts[round] += homebrew_copy_loses(key, stamp, small);
+            player_saves_test_fail_removes_from(0u);
         }
     }
-    assert(halves[0] > 0u && halves[1] > 0u);
+    assert(halves[0] > 0u && halves[1] > 0u && parts[0] > 0u && parts[1] > 0u && parts[2] > 0u);
+    stick_test_path(path, sizeof(path), root, "end");
+    assert(shared || nk_remove_utf8(path) == 0);
 #else
     homebrew_big_file(root, world, 1u, HOMEBREW_BIG);
     stick_test_file(root, small, "DATA00.BIN");
@@ -54378,6 +54400,7 @@ static void memstick_stock_request_choices(const char *root, const NkGameEntry *
         assert(requested == first_index);
         assert(player_app_launch_game(app, requested));
         assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+        player_app_finish_game_output(app);
         nk_launch_stop(&app->launch_session);
         app->is_game_running = false;
         assert(run_log_contains(active, "recovered save"));
@@ -55032,6 +55055,7 @@ static void test_memstick_stock_entry(const char *self) {
         assert(strcmp(app->launch_session.memstick_root, paths.stick) == 0);
         assert(nk_launch_wait(&app->launch_session, 10000) == 0);
         assert(!app->launch_session.shared_stick_lock.held);
+        player_app_finish_game_output(app);
         nk_launch_stop(&app->launch_session);
         app->is_game_running = false;
         observed = read_repeat_launch_report(report);
@@ -55076,6 +55100,7 @@ static void test_memstick_stock_entry(const char *self) {
     app->request_launch = false;
     assert(player_app_launch_game(app, 0));
     assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    player_app_finish_game_output(app);
     nk_launch_stop(&app->launch_session);
     app->is_game_running = false;
     char active[NK_MAX_PATH + 64];
@@ -55896,6 +55921,7 @@ static void memstick_restart_cancel(const NkGameEntry *game, const char *root,
 /* A started game ends and gives the stick back, with no owner hint left. */
 static void memstick_restart_end(NkLaunchSession *session, const NkMemstickPaths *paths) {
     assert(nk_launch_wait(session, 10000) == 0 && !session->shared_stick_lock.held);
+    nk_launch_output_finish(session, NULL, NULL, 0u, NULL);
     nk_launch_stop(session);
     assert(nk_platform_path_missing(paths->owner));
 }
@@ -57425,6 +57451,7 @@ static void memstick_clear_by_hand(PlayerApp *app, const char *saves, const NkMe
            started ? "succeeded" : "refused: ", started ? "" : app->last_error.boundary_text);
     assert(started);
     nk_launch_wait(&app->launch_session, 10000);
+    player_app_finish_game_output(app);
     nk_launch_stop(&app->launch_session);
     app->is_game_running = false;
     memstick_assert_ready(saves);
@@ -57949,6 +57976,7 @@ static void test_memstick_refusal_cards(const char *self) {
                started ? "succeeded" : "refused: ", started ? "" : app->last_error.boundary_text);
         assert(started);
         nk_launch_wait(&app->launch_session, 10000);
+        player_app_finish_game_output(app);
         nk_launch_stop(&app->launch_session);
         app->is_game_running = false;
         memstick_assert_ready(saves);
@@ -58194,6 +58222,7 @@ static void test_memstick_refusal_cards(const char *self) {
             memset(&app->last_error, 0, sizeof(app->last_error));
             if (player_app_launch_game(app, 0)) {
                 nk_launch_wait(&app->launch_session, 10000);
+                player_app_finish_game_output(app);
                 nk_launch_stop(&app->launch_session);
                 app->is_game_running = false;
                 continue;

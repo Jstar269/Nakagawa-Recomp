@@ -19296,6 +19296,7 @@ static void player_work_note_folder(PlayerApp *app, const char *folder, const ch
                                     size_t live_count);
 static void player_work_end(PlayerApp *app, const char *path);
 static void player_work_forget(PlayerApp *app);
+static bool player_work_remove_copy(const char *copy);
 static void player_work_locked(PlayerApp *app, const char *root);
 static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *lock, bool *io);
 
@@ -19305,7 +19306,7 @@ static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *loc
    can have been carried out. */
 static void player_saves_refused(PlayerApp *app, const char *unfinished, const char *live,
                                  const char *safety) {
-    (void)player_saves_remove_tree(unfinished);
+    (void)player_work_remove_copy(unfinished);
     player_work_end(app, unfinished);
     if (!live || !nk_platform_path_missing(live)) player_saves_drop_backup(safety);
 }
@@ -21542,8 +21543,9 @@ static char *player_swap_next_hiding(const char *root, const char *marker, unsig
 #define PLAYER_WORK_RECORD ".nakagawa-save-work"
 #define PLAYER_WORK_NEW ".new"
 #define PLAYER_WORK_ASIDE ".unused"
-/* In a restore's copy, from before the first save goes in: each path of the copy that it puts in place,
-   one a line, then "end". One that is gone from the copy is in its place (player_restore_note_plan). */
+/* In a restore's copy, from before the first save goes in: "in " and a path of the copy for each that it
+   puts in place, one a line, then "end". One that is gone from the copy is in its place
+   (player_restore_note_plan), so the plan goes before anything else of the copy does. */
 #define PLAYER_RESTORE_PLAN ".nakagawa-restore-plan"
 
 static bool player_work_path(const char *root, const char *ending, char *out, size_t size) {
@@ -21679,11 +21681,24 @@ static bool player_work_named(const char *root, char *line, char *out, size_t si
     return false;
 }
 
+/* An unfinished copy goes, or as much of it as can. A restore's plan goes first: with it, what stays of
+   the copy would read like a restore that was cut off. */
+static bool player_work_remove_copy(const char *copy) {
+    char plan[NK_MAX_PATH * 2];
+    bool stopped = false;
+#if defined(NK_SAVES_TEST_SEAMS)
+    stopped = s_saves_stopped;
+#endif
+    if (!stopped && player_stick_join(copy, PLAYER_RESTORE_PLAN, plan, sizeof(plan)))
+        (void)nk_remove_utf8(plan);
+    return player_saves_remove_tree(copy);
+}
+
 /* The game whose restore, stopped with its copy at `staging`, had put some of the saves back and not the
    rest, by the plan in the copy. "" for any other: also for a restore that ended and only could not
    remove its copy, which may still hold what it left out. */
 static void player_work_half_restored(const char *staging, char *disc_id, size_t size) {
-    char path[NK_MAX_PATH * 2], line[NK_MAX_PATH + 2];
+    char path[NK_MAX_PATH * 2], line[NK_MAX_PATH + 5];
     const char *name = staging + strlen(staging);
     bool left = false, back = false, whole = false;
     while (name > staging && !nk_platform_is_path_separator(name[-1])) --name;
@@ -21698,7 +21713,7 @@ static void player_work_half_restored(const char *staging, char *disc_id, size_t
         line[length] = '\0';
         whole = strcmp(line, "end") == 0;
         if (whole) continue;
-        if (!player_stick_join(staging, line, path, sizeof(path))) break;
+        if (strncmp(line, "in ", 3u) != 0 || !player_stick_join(staging, line + 3u, path, sizeof(path))) break;
         if (nk_platform_path_missing(path)) back = true;
         else left = true;
     }
@@ -21753,7 +21768,7 @@ static void player_work_recover_locked(const char *root, PlayerSaveUnitSummary *
         if (ok) {
             if (summary && !file)
                 player_work_half_restored(path, summary->half_restored, sizeof(summary->half_restored));
-            const bool gone = file ? nk_remove_utf8(path) == 0 : nk_platform_remove_tree(path, NULL);
+            const bool gone = file ? nk_remove_utf8(path) == 0 : player_work_remove_copy(path);
             fprintf(stderr, "[PLAYER] An unfinished copy of saves %s: %s\n",
                     gone ? "was removed" : "could not be removed yet", path);
             if (!gone) return; /* the next start tries again */
@@ -24747,7 +24762,7 @@ static void player_restore_note_plan(PlayerApp *app, const char *staging, const 
     bool ok = true;
     for (size_t i = 0u; ok && i < count; ++i) {
         if (units[i].write)
-            ok = !strpbrk(units[i].path, "\r\n") && fprintf(file, "%s\n", units[i].path) > 0;
+            ok = !strpbrk(units[i].path, "\r\n") && fprintf(file, "in %s\n", units[i].path) > 0;
     }
     ok = ok && fprintf(file, "end\n") > 0 && nk_platform_sync_file(file);
     if (fclose(file) != 0) ok = false;
@@ -25335,7 +25350,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     } else if (!touched) {
         player_saves_refused(app, staging, NULL, safety);
     } else {
-        (void)player_saves_remove_tree(staging);
+        (void)player_work_remove_copy(staging);
         player_work_end(app, staging);
     }
     if (kept && kept_size && moved_any) snprintf(kept, kept_size, "%s", kept_dir);

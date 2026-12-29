@@ -215,6 +215,11 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("package-builder-test-bin",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST", "NK_PLATFORM_STOP_TEST_SEAM"),
     ),
+    # The listing count that nk_zip.h declares under this define (#4266).
+    "tests/native/test_nk_zip.c": StrictUnit(
+        recipes=("native-core-tests",),
+        defines=("NK_SAVES_TEST_SEAMS",),
+    ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
     "src/core/nk_achievements.c": StrictUnit(
