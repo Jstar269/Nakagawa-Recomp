@@ -5744,16 +5744,16 @@ static int hle_run(void)
      return): InitStart, then a poll every vblank for at most HLE_UD_ATTEND_POLLS polls (about
      90 s, the attended window), Update(1) on every RUNNING poll, the one ShutdownStart at
      FINISHED, and nothing else, until the status is NONE again. A run
-     still not at NONE when the window ends is recorded as stuck (outcome 1), makes COMPLETE
-     report FAIL, and gets one more ShutdownStart in the status it is stuck in, as case 166's
-     stuck dialog got; that boot then needs a power cycle.
+     still not at NONE when the window ends is recorded as stuck (outcome 1) and makes COMPLETE
+     report FAIL. Stuck in RUNNING it gets no ShutdownStart, because on boot 276 that call never
+     returned; stuck in another status it gets one more. Either way that boot then needs a power cycle.
    - <t>-attended-shutdown (20 words; result the run's ShutdownStart calls): the first
      ShutdownStart made in each status, NONE, INIT, RUNNING, FINISHED, SHUTDOWN in that order,
      four words each: its return, its vblank, GetStatus just before it and GetStatus just after
      it (all four HLE_SENTINEL when none was made in that status). The probe makes the FINISHED
      one, one on the first SHUTDOWN poll, one on the poll that finds NONE again, and one in INIT
-     or RUNNING only when the window ends there. It made one in RUNNING until boot 276
-     (HLE_UD_ATTEND_RUN_PROBE below): that call never returned. A step marker precedes each,
+     only when the window ends there. It makes none in RUNNING since boot 276
+     (HLE_UD_ATTEND_RUN_PROBE below), where that call never returned. A step marker precedes each,
      and a status that moves on while the marker is written shows in the before word.
    Records, in order: netconf-setup, netconf-attended, netconf-attended-shutdown,
    netconf-teardown (189); the same for sharing (190); gamedata-precheck, gamedata-attended,
@@ -6393,9 +6393,8 @@ static void hle_ud_attend_shutdown(HleUdRun *r, int status)
 }
 
 /* The attended drive: a poll every vblank for at most HLE_UD_ATTEND_POLLS polls until the dialog
-   is back at NONE. Update(1) while RUNNING; ShutdownStart once in RUNNING (the probe poll), at
-   FINISHED, on the first SHUTDOWN poll and at NONE again. Nothing cancels a RUNNING dialog
-   early: only the person at the console ends it. */
+   is back at NONE. Update(1) while RUNNING; ShutdownStart at FINISHED, on the first SHUTDOWN poll
+   and at NONE again, never in RUNNING. Only the person at the console ends a RUNNING dialog. */
 static void hle_ud_attend_drive(HleUdRun *r)
 {
     uint32_t running = 0;
@@ -6436,9 +6435,11 @@ static void hle_ud_attend_drive(HleUdRun *r)
         }
         (void)sceDisplayWaitVblankStart();
     }
-    /* The window ended with the dialog still up: one more ShutdownStart in the status it is
-       stuck in, as case 166's stuck dialog got, and the run is recorded as stuck. */
-    hle_ud_attend_shutdown(r, r->last);
+    /* The window ended with the dialog still up, and the run is recorded as stuck. A RUNNING dialog
+       gets no ShutdownStart: on boot 276 that call never returned. */
+    if (r->last != HLE_UD_STATUS_RUNNING) {
+        hle_ud_attend_shutdown(r, r->last);
+    }
 }
 
 /* One attended run of a dialog type: InitStart, the attended drive, the timing-layout record,

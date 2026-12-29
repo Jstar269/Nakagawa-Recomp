@@ -21639,6 +21639,10 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         self.assertEqual(drive.count("r->t->update(1)"), 1)
         self.assertNotIn("r->t->shutdown()", drive)
         self.assertEqual(drive.count("hle_ud_attend_shutdown(r, "), 5)
+        # Nor when the window ends with nobody there: that dialog may still be RUNNING.
+        end = " ".join(drive[drive.rindex("(void)sceDisplayWaitVblankStart();"):].split())
+        self.assertIn("if (r->last != HLE_UD_STATUS_RUNNING) { hle_ud_attend_shutdown(r, r->last); }", end)
+        self.assertEqual(end.count("hle_ud_attend_shutdown(r, "), 1)
         helper = self._body(code, "static void hle_ud_attend_shutdown(HleUdRun *r, int status)")
         self.assertLess(helper.index('hle_ud_step(r->t, "shutdown");'),
                         helper.index("const int rc = r->t->shutdown();"))
