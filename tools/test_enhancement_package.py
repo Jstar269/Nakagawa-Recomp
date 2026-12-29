@@ -16,6 +16,7 @@ Tests fail-closed boundaries:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import decimal
 import difflib
@@ -4825,6 +4826,13 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "has no sites"):
             self._select_hook(path)
+        # A package of file patches (section 9.6.1) has none either, and is no less a package.
+        patches = self._hook_pkg("patches.json", id="synth.story.text", capabilities=["disc_file_patch"],
+                                 sites=[], data_files=[{
+                                     "id": "story", "path": "PSP_GAME/USRDIR/story.bin", "format": "byte_ranges",
+                                     "stock_size": 16, "sha256": "0" * 64, "patched_sha256": "1" * 64,
+                                     "ranges": [{"offset": 3, "bytes_hex": "4f574e"}]}])
+        self.assertEqual(self._select_hook(patches), patches.resolve())
 
     def test_a_code_hook_package_is_checked_like_the_enhancement_package(self) -> None:
         cases = {
@@ -6588,7 +6596,8 @@ class TestClipXWiden(unittest.TestCase):
             "sites": [entry],
         }
 
-    def _build(self, tmp: Path, pkg: dict[str, Any] | None, name: str) -> tuple[int, str, str]:
+    def _build(self, tmp: Path, pkg: dict[str, Any] | None, name: str,
+               *arguments: str) -> tuple[int, str, str]:
         elf_path = tmp / "synth.elf"
         if not elf_path.exists():
             self.elf_bytes = _write_synthetic_mips_elf(elf_path, self.words, self.ENTRY)
@@ -6598,7 +6607,7 @@ class TestClipXWiden(unittest.TestCase):
         if pkg is not None:
             (tmp / f"{name}.json").write_text(json.dumps(pkg), encoding="utf-8")
             (tmp / f"{name}.symbols.json").write_text(json.dumps(self.symbols), encoding="utf-8")
-            extra = [f"--enhancement-package={tmp / (name + '.json')}"]
+            extra = [f"--enhancement-package={tmp / (name + '.json')}", *arguments]
         rc, out, files = TestEnhancementAotCodegenAndCache._run_codegen(elf_path, out_dir / "out.c", extra)
         return rc, out, b"\n".join(files.values()).decode("utf-8")
 
@@ -6618,6 +6627,180 @@ class TestClipXWiden(unittest.TestCase):
             self.assertLess(call, widened.index("sr_enhancement_widen_clip_x(s->r["))
             # It is not the 60 Hz toggle: no gate, no logic-update counter.
             self.assertNotIn("nk_enhancement_gate_30hz()) {", widened)
+
+    # Every value here is synthetic: a "stock" file made of a counter, and text written for this test.
+    PATCH_PATH = "PSP_GAME/USRDIR/text/story.bin"
+
+    def _file_patch_package(self, tmp: Path, edits: dict[int, bytes] | None = None) -> dict[str, Any]:
+        """A file-patch package drafted from a synthetic stock file and its edited copy under tmp/disc."""
+        stock = b"".join(struct.pack("<I", 0x01020304 + i * 0x01000193 & 0xFFFFFFFF) for i in range(1024))
+        edited = bytearray(stock)
+        for offset, data in (edits or {0: b"A new first line", 2040: b"across the middle", 4095: b"!"}).items():
+            edited[offset:offset + len(data)] = data
+        self.stock, self.edited = stock, bytes(edited)
+        disc = tmp / "disc" / Path(self.PATCH_PATH).parent
+        disc.mkdir(parents=True, exist_ok=True)
+        (disc / "STORY.BIN").write_bytes(stock)
+        (tmp / "edited.bin").write_bytes(edited)
+        with contextlib.redirect_stdout(StringIO()) as printed:
+            self.assertEqual(enhancement_package.main([
+                "--file-patch", str(disc / "STORY.BIN"), str(tmp / "edited.bin"),
+                "--disc-path", self.PATCH_PATH, "--id", "story_text"]), 0)
+        pkg = self._package(getattr(self, "elf_bytes", b""))
+        pkg.update(id="synth.story.text", capabilities=["disc_file_patch"], sites=[],
+                   data_files=[json.loads(printed.getvalue())])
+        return pkg
+
+    def test_a_file_patch_package_is_checked_whole(self) -> None:
+        """Contract section 9.6.1: a file patch is the package's only content, its ranges are ordered,
+        inside the file and within budget, and nothing about it is guessed."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            good = self._file_patch_package(Path(tmp_dir))
+        validate_package(copy.deepcopy(good))
+        self.assertTrue(enhancement_package.is_file_patch_package(good))
+
+        def entry(**change: Any) -> Any:
+            return lambda pkg: pkg["data_files"][0].update(change)
+
+        def ranges(*items: tuple[Any, Any]) -> Any:
+            return entry(ranges=[{"offset": o, "bytes_hex": b} for o, b in items])
+
+        many = [(i * 2, "aa") for i in range(enhancement_package.FILE_PATCH_RANGES_MAX + 1)]
+        big = "ab" * (enhancement_package.FILE_PATCH_RANGE_BYTES_MAX + 1)
+        for why, change in {
+            r"sites: a package of file patches holds nothing else":
+                lambda pkg: pkg.update(sites=self._package(b"")["sites"]),
+            r"hooks: a package of file patches holds nothing else":
+                lambda pkg: pkg.update(hooks=[{"symbol": "synth_scene_cache", "type": "pre_call"}]),
+            r"capabilities: .*'disc_file_patch'": lambda pkg: pkg.update(capabilities=["widen_visibility"]),
+            r"category: Fields \['data_sites'\]": lambda pkg: pkg.update(data_sites=[]),
+            r"\[0\]\.format: format must be 'byte_ranges'": entry(format="csv"),
+            r"Unknown properties forbidden in file patch: \['cells'\]": entry(cells=[]),
+            r"under PSP_GAME/USRDIR/": entry(path="PSP_GAME/SYSDIR/EBOOT.BIN"),
+            r"story.bin' must be the file's whole path": entry(path="text/story.bin"),
+            r"path 'PSP_GAME/USRDIR/\.\./": entry(path="PSP_GAME/USRDIR/../SYSDIR/EBOOT.BIN"),
+            r"is patched twice": lambda pkg: pkg["data_files"].append(
+                dict(pkg["data_files"][0], id="again", path=self.PATCH_PATH.upper())),
+            r"\.patched_sha256: ": entry(patched_sha256="A" * 64),
+            r"\.stock_size: must be an integer": entry(stock_size=True),
+            r"ranges: ranges must be a non-empty array": ranges(),
+            r"ranges\[1\]: offset 7 overlaps the range before it": ranges((4, "aabbccdd"), (7, "ee")),
+            r"ranges\[1\]: offset 4 overlaps the range before it, or comes before it": ranges((9, "aa"), (4, "bb")),
+            r"2 bytes at 4095 reach past the end of a 4096-byte file": ranges((4095, "aabb")),
+            r"1 bytes at 4096 reach past the end": ranges((4096, "aa")),
+            r"\.offset: must be an integer": ranges((-1, "aa")),
+            r"\.bytes_hex: bytes_hex must be a non-empty string": ranges((0, "abc")),
+            r"\.bytes_hex: bytes_hex must be lowercase hex": ranges((0, "AB")),
+            r"\.bytes_hex: a range holds at most 1048576 bytes": ranges((0, big)),
+            r"\.ranges: a package holds at most 4096 ranges": lambda pkg: (
+                entry(stock_size=1 << 20)(pkg), ranges(*many)(pkg)),
+        }.items():
+            pkg = copy.deepcopy(good)
+            change(pkg)
+            with self.subTest(why), self.assertRaisesRegex(EnhancementPackageError, why):
+                validate_package(pkg)
+        # Neighbours that touch are two ranges, not an overlap.
+        touching = copy.deepcopy(good)
+        ranges((4, "aabb"), (6, "cc"))(touching)
+        validate_package(touching)
+        # A timing package keeps its CSV form only, and nothing publishes a file patch yet.
+        timing = {k: v for k, v in good.items() if k != "sites"} | {
+            "category": "timing_frame_presentation", "rng_policy": {"mode": "unmodified", "reason": "none"},
+            "sites": [], "data_sites": [{"id": "a", "symbol": "b", "offset": 0, "type": "u8",
+                                         "stock_digest": "0" * 64, "transform": "count_x2"}]}
+        with self.assertRaisesRegex(EnhancementPackageError, "forbidden in data file"):
+            validate_package(timing)
+        with self.assertRaisesRegex(EnhancementPackageError, "no published form yet"):
+            enhancement_package.publish_package(good, {}, executable=b"", disc_id="UCUS12345", disc_version="1.00",
+                                                read_words_fn=lambda _a, _n: None)
+
+    def test_a_file_patch_never_carries_the_games_own_bytes(self) -> None:
+        """The payload is compared with the user's own copy of the file: bytes the file already has
+        there, and a copy of any other part of it, refuse the package. So does a wrong file."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            entry = self._file_patch_package(tmp)["data_files"][0]
+            self.assertEqual(b"".join(d for _o, d in enhancement_package.verify_file_patch(entry, tmp / "disc")),
+                             b"".join(bytes.fromhex(r["bytes_hex"]) for r in entry["ranges"]))
+            stock = self.stock
+
+            def refused(why: str, changed: dict[str, Any]) -> None:
+                with self.subTest(why), self.assertRaisesRegex(EnhancementPackageError, why):
+                    enhancement_package.verify_file_patch(dict(entry, **changed), tmp / "disc")
+
+            def over(offset: int, data: bytes) -> dict[str, Any]:
+                result = stock[:offset] + data + stock[offset + len(data):]
+                return {"ranges": [{"offset": offset, "bytes_hex": data.hex()}],
+                        "patched_sha256": hashlib.sha256(result).hexdigest()}
+
+            own = b"written for this"
+            flip = bytes(b ^ 0x55 for b in stock[64:80])
+            refused("bytes the game's file already has there", over(64, stock[64:65] + own))
+            refused("bytes the game's file already has there", over(64, own + stock[80:81]))
+            refused("bytes the game's file already has there", over(64, flip + stock[80:88] + bytes(b ^ 0x55 for b in stock[88:92])))
+            refused(r"hold a copy of .*story\.bin at offset", over(64, own + stock[1001:1032] + own))
+            # Seven equal bytes happen by chance, and a run of one filler byte is nobody's data.
+            chance = flip + stock[80:87] + bytes([stock[87] ^ 1])
+            for data in (chance, own + bytes(64) + own):
+                enhancement_package.verify_file_patch(dict(entry, **over(64, data)), tmp / "disc")
+            refused("does not match its sha256", {"sha256": "0" * 64})
+            refused("does not match patched_sha256", {"patched_sha256": "0" * 64})
+            refused("is 4096 bytes, not the 4097", {"stock_size": 4097})
+            refused("is not under the title's data", {"path": "PSP_GAME/USRDIR/other.bin"})
+            refused("is not under the title's data", {"path": "PSP_GAME/USRDIR/story.bin"})
+            # Two edits closer than eight equal bytes are drafted as one range, others apart.
+            edited = bytearray(stock)
+            for at in (100, 108, 117):
+                edited[at] ^= 0xFF
+            (tmp / "edited.bin").write_bytes(edited)
+            drafted = enhancement_package.draft_file_patch(
+                tmp / "disc" / self.PATCH_PATH.replace("story.bin", "STORY.BIN"), tmp / "edited.bin",
+                disc_path=self.PATCH_PATH, entry_id="near")
+            self.assertEqual([(r["offset"], len(r["bytes_hex"]) // 2) for r in drafted["ranges"]],
+                             [(100, 9), (117, 1)])
+            enhancement_package.verify_file_patch(drafted, tmp / "disc")
+
+    def test_a_file_patch_builds_into_tables_the_launch_line_turns_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            self._build(tmp, None, "authentic")
+            pkg = self._file_patch_package(tmp)
+            rc, out, _ = self._build(tmp, pkg, "no_root")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("need --enhancement-data-root", out)
+            rc, out, text = self._build(tmp, pkg, "patched", f"--enhancement-data-root={tmp / 'disc'}")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(text.count("    if (!sr_file_patch_register(&nk_file_patch_0)) exit(1);"), 1)
+            self.assertNotIn("sr_timing_package_activate", text)
+            # The generated tables are C, and hold exactly the ranges.
+            compiler = shutil.which(os.environ.get("CC", "gcc"))
+            if compiler is None:
+                self.skipTest("no C compiler for the generated tables")
+            begin = text.index("static const uint8_t nk_file_patch_bytes_0[]")
+            tables = text[begin:text.index("};", text.index("static const SrFilePatch nk_file_patch_0")) + 2]
+            header = (ROOT / "src/rt/recomp.h").read_text(encoding="utf-8")
+            types = header[header.index("typedef struct {\n    uint32_t offset, size;"):
+                           header.index("} SrFilePatch;") + len("} SrFilePatch;")]
+            (tmp / "tables.c").write_text(
+                "#include <stdint.h>\n#include <stdio.h>\n" + types + "\n" + tables + """
+int main(void) {
+    const SrFilePatch *p = &nk_file_patch_0;
+    printf("%s %s %s %u\\n", p->package_id, p->file_id, p->disc_path, (unsigned)p->stock_size);
+    for (uint32_t i = 0; i < p->range_count; i++) {
+        printf("%u ", (unsigned)p->ranges[i].offset);
+        for (uint32_t k = 0; k < p->ranges[i].size; k++) printf("%02x", p->ranges[i].bytes[k]);
+        printf("\\n");
+    }
+    return 0;
+}
+""", encoding="utf-8")
+            exe = tmp / ("tables.exe" if os.name == "nt" else "tables")
+            subprocess.run([compiler, "-std=c11", "-Wall", "-Werror", str(tmp / "tables.c"), "-o", str(exe)],
+                           check=True, timeout=60)
+            printed = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=60).stdout
+            self.assertEqual(printed.splitlines(), [
+                f"synth.story.text story_text {self.PATCH_PATH} 4096",
+                *(f"{r['offset']} {r['bytes_hex']}" for r in pkg["data_files"][0]["ranges"])])
 
     def test_a_code_hook_package_does_not_activate_a_timing_package(self) -> None:
         """#3946 review: only a timing package rewrites game logic, so only it tells the runtime a
@@ -8170,11 +8353,12 @@ class TestTwoUpdateTransforms(unittest.TestCase):
     CAPABILITIES = ("two_update_motion", "launch_velocity_write")
 
     def _world(self) -> list[int]:
-        return [_lui(V0, 0), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, 0), _lwc1(self.F0, self.DATA + 4, V0),
+        hi = self.DATA >> 16
+        return [_lui(V0, hi), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, hi), _lwc1(self.F0, self.DATA + 4, V0),
                 JR_RA, NOP]
 
     def _integrate(self) -> list[int]:
-        return [_lui(V0, 0), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
+        return [_lui(V0, self.DATA >> 16), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
                 _lwc1(self.F2, 0x50, A0), _lwc1(self.F4, self.DATA + 8, V0), _fpu_s(0x02, self.F2, self.F2, self.F4),
                 _lwc1(self.F0, self.DATA + 0x10, V0), _fpu_s(0x01, self.F3, self.F0, self.F2), JR_RA, NOP]
 
@@ -8965,6 +9149,38 @@ class TestTwoUpdateTransforms(unittest.TestCase):
                     self.assertIn(why, output)
                     self.assertEqual(text, "")
 
+    def test_a_reference_resolves_in_a_program_loaded_at_the_usual_address(self) -> None:
+        """analyze.Elf moves the sections of a relocatable program to its load address, so the constant
+        reader takes them as they are (#5704): the same references resolve at 0 and at 0x08804000."""
+        from analyze import Elf
+
+        expected = {name: self._resolve()[name] for name in ("GRAVITY", "LAUNCH", "BOOST")}
+        for base in (0, 0x08804000):
+            with self.subTest(base=hex(base)), tempfile.TemporaryDirectory() as tmp_dir:
+                loaded = type(self)()   # the same guest, its words as the loader leaves them at base
+                for name in ("ENTRY", "WORLD", "INTEGRATE", "STATE", "IMPULSE", "LAUNCH", "TUNE", "SURGE",
+                             "END", "DATA"):
+                    setattr(loaded, name, getattr(self, name) + base)
+                words = loaded._words()
+                image = {addr - base: word for addr, word in words.items()}
+                image.update({self.DATA + 4 * i: w for i, w in enumerate(struct.unpack("<5I", self._data()))})
+                elf_bytes = _write_synthetic_mips_elf(
+                    Path(tmp_dir) / "loaded.prx", image, self.ENTRY,
+                    sections=((".text", self.ENTRY, self.END - self.ENTRY, 6), (".rodata", self.DATA, 20, 2)),
+                    elf_type=0xFFA0)
+                elf = Elf(elf_bytes, base=base)
+                read_const = enhancement_package.elf_constant_reader(elf)
+                self.assertEqual(read_const(loaded.DATA, 20), self._data())
+                self.assertIsNone(read_const(loaded.DATA + 20, 4))       # past the section
+                self.assertIsNone(read_const(loaded.ENTRY, 4))           # code is no constant
+                sha256 = hashlib.sha256(elf_bytes).hexdigest()
+                resolved = verify_and_resolve_sites(
+                    loaded._package(words, sha256), executable_sha256=sha256, symbol_to_addr=loaded._symbols(),
+                    read_words_fn=enhancement_package.elf_readers(elf)[0], read_const_fn=read_const,
+                    known_functions=loaded._known())
+                rewrites = {entry["id"]: entry["rewrite"] for entry in resolved.values()}
+                self.assertEqual({name: rewrites[name] for name in expected}, expected)
+
     def test_phase_follows_the_states_float32_time_for_hours(self) -> None:
         """The phase is the parity of the number of updates since the state's time was zero, read
         off the time by matching it exactly against the state's own float32 sum.
@@ -9101,14 +9317,14 @@ class TestTwoUpdateTransforms(unittest.TestCase):
             + f"static const uint32_t times[] = {{{', '.join(f'0x{_f32_bits_of(t):08x}u' for t in times)}}};\n"
             "static const float velocities[][4] = {"
             + ", ".join("{" + ", ".join(f"{v!r}f" for v in row) + "}" for row in velocities) + "};\n"
-            "static const char *const modes[] = {\"off\", \"held\", \"on\"};\n"
+            "static const char *const modes[] = {\"off\", \"held\", \"on\", \"stock\"};\n"
             "int main(void) {\n"
             "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
             f"    const uint32_t state = 0x{self.STATE_AT:x}u, body = 0x{self.BODY_AT:x}u;\n"
             f"    const uint32_t at = (body + {self.VELOCITY_AT}u - 0x4000u) / 4u;\n"
             f"    const float size = {self.SIZE!r}f;\n"
-            "    for (int mode = 0; mode < 3; mode++) {\n"
-            "        on = mode > 0; ready = mode > 1;\n"
+            "    for (int mode = 0; mode < 4; mode++) {\n"
+            "        on = mode == 1 || mode == 2; ready = mode > 1;\n"
             "        for (unsigned i = 0; i < sizeof times / sizeof times[0]; i++) {\n"
             "            s->r[16] = state; s->r[17] = state;\n"
             f"            page[(state + {self.TIME_AT}u - 0x4000u) / 4u] = times[i];\n"
@@ -9250,6 +9466,8 @@ class TestTwoUpdateTransforms(unittest.TestCase):
         for name, (out, err) in runs.items():
             with self.subTest(name):
                 self.assertEqual(self._mode(out, "off"), off)
+                # A shared Ace package must also run stock with every prerequisite ready.
+                self.assertEqual(self._mode(out, "stock"), off)
                 flag, axis = (1, 0) if name == "flipped" else (0, 1)
                 enhanced = time_lines(flag, True) + launch_lines(axis)
                 self.assertEqual(self._mode(out, "on"), enhanced)
@@ -9924,6 +10142,24 @@ class TestAcePartsLoad(_AcePartsFixture):
     """ace_parts.load and its vblank_wait_skip transform (ENHANCEMENT_CONTRACT.md sections 9.8 and
     11.3.10)."""
 
+    def test_verified_ace_load_wait_stays_in_c(self) -> None:
+        address = f"0x{self.loader:08x}"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for ace in (False, True):
+                with self.subTest(ace=ace):
+                    rc, output, files = self._codegen(
+                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
+                        extra=("--backend=llvm",))
+                    self.assertEqual(rc, 0, output)
+                    manifest = json.loads(files["out_llvm.json"])
+                    if ace:
+                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
+                                      manifest["fallbacks"])
+                        self.assertNotIn(address, manifest["lowered"])
+                    else:
+                        self.assertIn(address, manifest["lowered"])
+
     def test_llvm_keeps_update_boundary_function_in_c(self) -> None:
         pkg = self.package()
         # Keep the other executable rewrite outside the boundary function so that the
@@ -10535,6 +10771,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "}\n"
                 f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
                 "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "int sched_is_intr_context(void) { return 0; }\n"
                 "/* Late pad sampling's wait hook; this harness runs no pad plan. */\n"
                 "void sr_enhancement_update_waits(void) {}\n"
                 "void sched_delay_current_dispatching(uint64_t usec) {\n"
@@ -10681,7 +10918,7 @@ SrGuestLaneHold sr_guest_lane_hold;
 SrTailTransfer sr_tail_transfer;
 int nk_enhancement_on(void) { return 1; }
 uint32_t nk_enhancement_updates;
-static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint32_t s_pad_update_uid, s_pad_update_speed, s_pad_update_epoch, counter, s_vcount;
 static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
 static unsigned calls, blocks, skips;
 static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
@@ -10690,19 +10927,23 @@ static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return 
 static int ge_log_on(void) { return 0; }
 uint32_t sched_current_uid(void) { return 0x101u; }
 int sched_is_intr_context(void) { return 0; }
+int sched_servicing_interrupts(void) { return 0; }
 int sched_pause_pending(void) { return 0; }
 uint64_t sched_pause_count(void) { return 0; }
 int sched_fast_forward_on(void) { return 0; }
 uint32_t sched_fast_forward_speed(void) { return 1; }
+uint32_t sched_fast_forward_epoch(void) { return 0; }
 uint64_t sched_host_now_ns(void) { return now; }
 uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
 uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static void sched_vblank_wait_ended(void) {}  /* only the multi-period wait reads its record */
 static uint64_t s_vblank_episodes_served;
 int sr_perf_enabled;
-void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed) { (void)uid; (void)owed; }
+void sr_perf_update_begin(uint32_t uid) { (void)uid; }
 static void scheduler_service_pending(void) {
     while (next_vblank <= now) { counter++; s_vblank_episodes_served++; next_vblank += PERIOD_NS; }
 }
@@ -10723,6 +10964,7 @@ void sched_delay_current_dispatching(uint64_t us) {
             f"{wait_source}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('uint32_t hle_wait_refused(void)')}\n"
             f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
             f"{self._skip_helper_source()}\n"
             f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
@@ -12756,7 +12998,7 @@ class TestFormatVersion2(unittest.TestCase):
         self.assertEqual(set(csv_cell["properties"]), enhancement_package.CSV_CELL_KEYS | {"bound"})
         self.assertEqual(csv_cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
         # Apart from the cell's transform names and its bound, a csv file is version 1's, word for word.
-        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"])
+        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"]["else"])
         for file_schema in (csv_file, v1_file):
             file_schema.pop("description", None)
             cell_schema = file_schema["properties"]["cells"]["items"]
@@ -12902,9 +13144,37 @@ class TestFormatVersion2(unittest.TestCase):
                     validate_package(copy.deepcopy(doc))
                 self.assertNotEqual(errors(doc), [])
 
-    # -- building is a later change -----------------------------------------------------------
+    def test_a_gate_keeps_the_button_press_options(self) -> None:
+        """runs_on_press, press_flag_offset and follows_gate (#5720) in version 2 words, under the
+        version 1 rules for them."""
+        def gated(transform: str, **fields: Any) -> dict[str, Any]:
+            pkg = self._towers()
+            site = next(s for s in pkg["sites"] if s["id"] == "A1")
+            site.update(transform=transform, **fields)
+            return pkg
 
-    def test_a_build_refuses_a_version_2_package_by_name(self) -> None:
+        keys = ("runs_on_press", "press_flag_offset", "follows_gate")
+        for options in ({"runs_on_press": True}, {"runs_on_press": True, "press_flag_offset": 12},
+                        {"follows_gate": True, "runs_on_press": True}):
+            pkg = (gated("gate_alt", alternates=["syn_unit_move"], **options) if "follows_gate" in options
+                   else gated("gate", **options))
+            validate_package(copy.deepcopy(pkg))
+            published = self._publish(pkg)
+            resolved, _ = enhancement_package.resolve_published_package(
+                published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
+            site = next(s for s in resolved["sites"] if s["id"] == "A1")
+            self.assertEqual({key: site[key] for key in keys if key in site}, options)
+        for pkg, message in (
+            (gated("gate_hold", runs_on_press=True), r"runs_on_press belongs only to gate, gate_alt"),
+            (gated("gate", follows_gate=True), r"follows_gate belongs only to gate_alt"),
+            (gated("gate", press_flag_offset=4), r"press_flag_offset belongs only to a site with runs_on_press"),
+            (gated("gate", runs_on_press=False), r"leave it out for a plain gate"),
+        ):
+            self._refused(pkg, message)
+
+    # -- the version 1 resolvers never read it -----------------------------------------------
+
+    def test_a_version_1_resolver_refuses_a_version_2_package_by_name(self) -> None:
         private = self._towers()
         published = self._publish(private)
         resolved, symbols = enhancement_package.resolve_published_package(
@@ -12937,25 +13207,29 @@ class TestPackageRefusalStatus(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
-    def _refusal(self, output: str) -> Any:
-        """Run the package compile step with a planner that refused at status 2."""
+    def _compile(self, output: str, stream: str = "stdout") -> tuple[Any, Any]:
+        """Run the package compile step with a planner that ended with status 2."""
         from types import SimpleNamespace
 
+        reporter = mock.Mock(log_file=None)
         st = SimpleNamespace(
             aot_stage_dir=None,
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
-            reporter=self.nk_cli._BuildProgressReporter(None),
+            reporter=reporter,
             reuse_source=None,
             reuse_cache_stage=False,
             stage_observer=None,
             user_root=Path(self._tmp.name),
         )
-        completed = subprocess.CompletedProcess(["planner"], 2, stdout=output, stderr="")
+        completed = subprocess.CompletedProcess(["planner"], 2, **{"stdout": "", "stderr": "", stream: output})
         with mock.patch.object(self.nk_cli.subprocess, "run", return_value=completed):
-            with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
-                self.nk_cli._package_compile(st)
+            return self.nk_cli._package_compile(st), reporter
+
+    def _refusal(self, output: str) -> Any:
+        with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+            self._compile(output)
         return caught.exception
 
     def test_a_refused_path_keeps_the_planners_status(self) -> None:
@@ -12965,6 +13239,26 @@ class TestPackageRefusalStatus(unittest.TestCase):
     def test_a_missing_private_backend_keeps_the_planners_status(self) -> None:
         exc = self._refusal("PUBLIC_SAFE=0 requires the private PGF and PGD backends\n")
         self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_output_that_quotes_a_refusal_is_an_ordinary_build_failure(self) -> None:
+        """#4571: only a line that starts with the marker is that refusal."""
+        for marker in ("PACKAGE_UNSUPPORTED_PATH: C:/a b",
+                       "PUBLIC_SAFE=0 requires the private PGF and PGD backends"):
+            for stream in ("stdout", "stderr"):
+                with self.subTest(marker=marker, stream=stream):
+                    status, reporter = self._compile(
+                        f'part0.c:12:5: error: unknown name in "{marker}"\n   12 | "{marker}"\n', stream)
+                    self.assertEqual(status, 2)
+                    stage, state, message = reporter.report.call_args.args
+                    self.assertEqual((stage, state), ("compile", "FAIL"))
+                    self.assertRegex(message, r"^PACKAGE_BUILD_FAILED: part0\.c:12:5: error: ")
+
+    def test_a_refusal_after_other_output_keeps_its_own_reason(self) -> None:
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), self.assertRaisesRegex(
+                    self.nk_cli.PackageBuildError, r"^output-dir 'C:/a b' is not usable$"):
+                self._compile("note: planning\nPACKAGE_UNSUPPORTED_PATH: output-dir 'C:/a b' is not usable\n",
+                              stream)
 
     def test_the_build_wrapper_returns_the_refusal_status(self) -> None:
         from types import SimpleNamespace

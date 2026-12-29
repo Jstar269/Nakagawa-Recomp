@@ -49,12 +49,18 @@ enum {
 
 /* The presentation upscaler (SR_PRESENT_UPSCALE, #1273). Always exported: "off" for an authentic
    session whatever the setting, so neither the setting nor an inherited value can turn it on
-   there; an enhanced or Ace Mode session exports the setting. The movie upscaler
-   (SR_MOVIE_UPSCALE, anime4k_pass.h) has no setting: an authentic session exports it "off", and
-   any other session keeps the inherited value. */
+   there; an enhanced or Ace Mode session exports the setting. */
 enum {
     NK_PRESENT_UPSCALE_OFF = 0,   /* SR_PRESENT_UPSCALE=off: the frame scaling alone */
     NK_PRESENT_UPSCALE_FSR1 = 1,  /* SR_PRESENT_UPSCALE=fsr1: AMD FSR 1 EASU + RCAS */
+};
+
+/* The movie upscaler (SR_MOVIE_UPSCALE, src/rt/gpu_sdl3vk/anime4k_pass.h, #1273 and #2111), exported
+   by the same rule: "off" for an authentic session, the setting for any other, never inherited. */
+enum {
+    NK_MOVIE_UPSCALE_OFF = 0,      /* SR_MOVIE_UPSCALE=off: a movie is enlarged as any frame is */
+    NK_MOVIE_UPSCALE_FSR1 = 1,     /* SR_MOVIE_UPSCALE=fsr1 */
+    NK_MOVIE_UPSCALE_ANIME4K = 2,  /* SR_MOVIE_UPSCALE=anime4k: Anime4K's CNN x2, then FSR 1 */
 };
 
 /* The player's Reduce motion choice, as the runtime's in-game overlay is told it
@@ -73,6 +79,13 @@ enum {
     NK_HIGH_CONTRAST_FOCUS_OFF = 2,
 };
 
+/* The pad button that confirms in the in-game menu, as in the launcher (#2576). The game's own
+   buttons and the PSP's dialogs do not follow it. */
+enum {
+    NK_CONFIRM_BUTTON_SOUTH = 0,  /* SR_CONFIRM_BUTTON=south */
+    NK_CONFIRM_BUTTON_EAST = 1,   /* SR_CONFIRM_BUTTON=east */
+};
+
 /* Typed runtime provider configuration */
 typedef struct {
     int resolution_scale;
@@ -80,6 +93,10 @@ typedef struct {
                                    is for this run only, and its row doesn't say it is saved (#5339) */
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    int movie_upscale;    /* NK_MOVIE_UPSCALE_*; prepare_session defaults to OFF */
+    int hdr_nits;         /* SR_HDR: white in cd/m2 for HDR10 output (#2298), 0 off; exported as low_latency is */
+    bool low_latency;     /* SR_LOW_LATENCY=on (#2299); always exported, "off" for an authentic session;
+                             the launcher's own SR_LOW_LATENCY=measure is kept in any other */
     /* How many times normal speed fast forward runs at (docs/ENHANCEMENT_CONTRACT.md 10.15), 2 to
        8, always exported as SR_FAST_FORWARD_SPEED. prepare_session leaves the default, 3, and any
        other value exports that too. Not on the SR_ACE line: a runtime built before the choice
@@ -88,9 +105,12 @@ typedef struct {
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
+    bool pause_in_background; /* SR_PAUSE_IN_BACKGROUND: the pause menu opens when the player
+                                 goes to another window (#5865) */
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */
     int reduce_motion;      /* NK_REDUCE_MOTION_*, exported as SR_REDUCE_MOTION for the overlay */
     int high_contrast_focus; /* NK_HIGH_CONTRAST_FOCUS_*, exported as SR_HIGH_CONTRAST_FOCUS */
+    int confirm_button;     /* NK_CONFIRM_BUTTON_*, exported as SR_CONFIRM_BUTTON for the overlay */
     bool benchmark_mode;
     bool gui_mode;        /* launch with --gui (interactive GUI) or --sched (headless scheduler) */
     uint32_t headless_accept_presented_frames; /* 0 disables the windowed acceptance checkpoint */
@@ -128,6 +148,11 @@ typedef struct {
        SR_NICKNAME so an inherited value cannot name the console. The runtime re-validates it
        and serves NK_NICKNAME_DEFAULT, with a log line, for an empty or invalid value. */
     char nickname[NK_NICKNAME_MAX_BYTES + 1u];
+    int game_language;
+    bool timing_enabled;
+    /* Go offline (#4959) was on when the game was started: it gets no server and no room, whatever
+       the fields below say, also when the switch goes off before the game looks for its file. */
+    bool offline;
     /* Opt-in ad hoc online play (#1139): off by default. Always exported as SR_ADHOC_ENABLED and
        SR_ADHOC_SERVER (0 and empty when off) so inherited values never enable online play. */
     bool online_play;
@@ -140,6 +165,12 @@ typedef struct {
        never Local play, whose room's address is online_play_server too. Always exported as
        SR_ADHOC_NAME_MARK, 0 unless online play is on for the launch. */
     bool online_play_name_mark;
+    /* Whether the game sees PSP and PPSSPP players, online and in Local play (#4952): on as
+       prepare_session leaves it. Exported as SR_ADHOC_CROSS_PLAY, empty while online_play is off. */
+    bool adhoc_cross_play;
+    /* Whether the login may name the game's build (the room tag, #4952), as the answered card says.
+       Always exported as SR_ADHOC_ROOM_TAG, 0 unless online_play is on for the launch. */
+    bool adhoc_room_tag;
     /* Local play (#4085): when this device hosts, its address and subnet prefix
        ("192.168.1.20/24"), and online_play_server is that address. Always exported as
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
@@ -156,6 +187,11 @@ typedef struct {
        launch with cheats on. */
     bool cheats;
     char cheats_file[NK_MAX_PATH];
+    /* The file this run is recorded to while a person plays it (#4969, SR_RECORD_PLAYED in
+       src/rt/replay_checkpoint.h), or "" as prepare_session leaves it. A recording has to replay
+       without a cheat file or another console, so nk_launch_start refuses it with cheats or
+       online play on. */
+    char record_path[NK_MAX_PATH];
 } NkRuntimeConfig;
 
 typedef struct {
@@ -222,14 +258,14 @@ typedef struct {
        first move and set SR_SAVES_CLAIMS. */
     char shared_stick_saves[NK_MAX_PATH];
     /* A package launch on a platform where the game cannot keep the stick's lock once its
-       launcher ends (nk_platform_title_holds_launch_lock false: Android): the game keeps its
+       launcher ends (nk_platform_title_holds_launch_lock false): the game keeps its
        own save folder, as before the shared stick, with the named note SHARED_STICK_DEFERRED,
        so no game ever runs on the shared stick unheld. */
     bool shared_stick_deferred;
     /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
        nk_launch_wait_status or nk_launch_stop sees the child end (a stop alone does not free
        it: stop_pending), and dropped on every start
-       failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
+       failure. On POSIX the game also holds it (nk_platform_spawn_locked_process). */
     NkFileLock shared_stick_lock;
     /* The player's version, recorded as written_by when the first move writes the layout
        record; "" records "unknown". */
@@ -296,6 +332,14 @@ typedef struct {
     /* Optional player-owned BOOT_EVENT side channel for launch milestones and
        named runtime stops. The player prepares it for every child launch. */
     char boot_event_file_path[NK_MAX_PATH];
+    /* The relay that carries the running game's output into that file (#3750), while one
+       runs; NULL otherwise. It belongs to the session it was started in: a copy of the
+       session shares it, and only nk_launch_output_finish ends it. */
+    struct NkOutputRelay *output_relay;
+    /* Set by nk_launch_start: the game started, but its runtime cannot hand its output to the
+       launcher (NK_OUTPUT_RELAY_VERSION is not in it), as in a package built by an older
+       Nakagawa. It writes boot_event_file_path itself, with no size limit. */
+    bool output_unbounded;
 
     /* Live process tracking */
     NkProcessHandle process;
@@ -477,12 +521,20 @@ NkResult nk_launch_prepare_session_with_declarations(
  * package built before cheats existed, which nk_launch_start refuses to start with cheats on
  * instead of letting it ignore them silently. True when the file cannot be read. */
 bool nk_launch_runtime_reads_cheats(const char *executable_path);
+/* The same for recording a run a person plays (#4969): a package built before it ignores the
+ * switch that makes the dialogs wait and the game run at its own speed. */
+bool nk_launch_runtime_records_play(const char *executable_path);
 /* The same for the Cheats panel's saved choices: false for a package built before them, which
  * nk_launch_start refuses to start with cheats on and choices saved for the title. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
 /* The same for the picture shape on the SR_ACE line (wideshape=, #4966): a runtime built before it
  * refuses the whole line, so its game would run with no Enhanced option at all (#5727). */
 bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
+/* And for the second stick's buttons in the input profile (#1791): a runtime built before them
+   refuses a profile that has them, and with it the player's own keys and buttons. */
+bool nk_launch_runtime_reads_second_stick(const char *executable_path);
+/* The same for smooth lines (lines=, contract 11.3.14). */
+bool nk_launch_runtime_reads_smooth_lines(const char *executable_path);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.
@@ -548,15 +600,107 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
  * are closed and the stick is given back. A child that has not ended after the bounded
  * terminate wait (nk_platform_terminate_process) keeps all three and sets stop_pending: poll
  * nk_launch_is_running until it is gone, then call this again to close the handles. A call
- * while the stop is pending never waits. */
-void nk_launch_stop(NkLaunchSession *session);
+ * while the stop is pending never waits. False when the child was not seen to end: the session
+ * then stays running, for the caller to follow or to stop again. */
+bool nk_launch_stop(NkLaunchSession *session);
+
+/* Asks a child whose stop is pending to end once more, with the terminate wait, and answers as
+ * nk_launch_stop does. For a stop the person asks for again; a tick calls nk_launch_stop. */
+bool nk_launch_stop_again(NkLaunchSession *session);
+
+/* ---- A game's output, bounded (#3750) -------------------------------------------------
+ *
+ * Where the host can (nk_platform_can_relay_game_output), a game whose session names a
+ * boot-event file is started with its stdout and stderr on a pipe. A thread of the launcher
+ * reads it and writes the file, which never grows past NK_LAUNCH_RUN_LOG_MAX_BYTES: up to that
+ * size it holds the output byte for byte. Once more arrives, the file keeps the first part of
+ * the run (the last line that ends within NK_LAUNCH_RUN_LOG_HEAD_BYTES, or exactly that many
+ * bytes when no line ends there) and its most recent part, with one line between them. That
+ * part is what each cut keeps of the last NK_LAUNCH_RUN_LOG_TAIL_BYTES the run had written:
+ * from the first line start in their first NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES (from their
+ * first byte when no line starts there), so at most NK_LAUNCH_RUN_LOG_TAIL_BYTES and at least
+ * NK_LAUNCH_RUN_LOG_TAIL_BYTES - NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES, then all the run wrote
+ * after the cut. The line between them reads:
+ *
+ *   [nakagawa] OUTPUT_CUT: <n> bytes of this run's output were left out here; ...
+ *
+ * which says how many bytes were left out, how many the run wrote in all, and how many of the
+ * BOOT_EVENT lines among the left-out bytes follow it (the last NK_LAUNCH_RUN_LOG_GAP_EVENTS,
+ * in order) and how many were left out too. Every line that holds "BOOT_EVENT" and ends within
+ * NK_LAUNCH_OUTPUT_LINE_MAX bytes also reaches nk_launch_take_output_lines, whether its bytes
+ * stay in the file or not. The relay's memory is fixed: it never holds the output itself. */
+#define NK_LAUNCH_RUN_LOG_HEAD_BYTES (1u * 1024u * 1024u)
+#define NK_LAUNCH_RUN_LOG_TAIL_BYTES (8u * 1024u * 1024u)
+#define NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES (64u * 1024u)
+#define NK_LAUNCH_RUN_LOG_GAP_EVENTS 64u
+/* The most the relay reads from the pipe, and writes to the file, at once: a cut happens on
+   the read that would take the file past NK_LAUNCH_RUN_LOG_MAX_BYTES, before it is written. */
+#define NK_LAUNCH_OUTPUT_READ_BYTES (64u * 1024u)
+/* The longest line, its newline not counted, handed to nk_launch_take_output_lines; the
+   player's own reader takes no longer one. */
+#define NK_LAUNCH_OUTPUT_LINE_MAX 1023u
+
+/* Whether the runtime in a package's executable hands its output to the launcher
+   (NK_OUTPUT_RELAY_VERSION, nk_shared_helpers.h): a package built before #3750 appends its
+   boot events to the file itself, with no size limit, and starts that way (output_unbounded).
+   An executable that cannot be read answers true, so the launch reports what is wrong with
+   it. */
+bool nk_launch_runtime_relays_output(const char *executable_path);
+
+/* A line the relay hands on, without its newline (and a '\r' before it), NUL-terminated. */
+typedef void (*NkLaunchOutputLineFn)(void *context, const char *line, size_t length);
+
+/* Hand the lines holding "BOOT_EVENT" or "SEMANTIC_BOUNDARY: " that the running game wrote since the last call to fn,
+   oldest first, and return how many. The first call makes the caller the relay's reader:
+   from then on, every such line waits for it (when NK_LAUNCH_OUTPUT_QUEUE_BYTES of them are
+   waiting, the relay, and so the game's next write, waits too), so none is lost. Before it, a
+   full queue drops its oldest line, and the count is reported at the end. 0 without a relay. */
+#define NK_LAUNCH_OUTPUT_QUEUE_BYTES (256u * 1024u)
+size_t nk_launch_take_output_lines(NkLaunchSession *session, NkLaunchOutputLineFn fn,
+                                   void *context);
+
+/* What a finished relay did. */
+typedef struct {
+    bool relayed;              /* the session had a relay to finish */
+    bool reached_end;          /* every writer closed the pipe (else it was stopped) */
+    uint64_t output_bytes;     /* what the game wrote */
+    uint64_t file_bytes;       /* the file's size at the end */
+    uint64_t left_out_bytes;   /* output bytes the file does not hold (0: the file is it all) */
+    uint64_t left_out_events;  /* BOOT_EVENT lines among those, not kept after the marker */
+    uint64_t dropped_lines;    /* lines the reader never took (a full queue before it read) */
+    int write_error;           /* the OS error of the first failed write to the file, else 0 */
+    int read_error;            /* the OS error that ended the pipe read, else 0 */
+} NkLaunchOutputReport;
+
+/* End the session's relay: wait up to timeout_ms for the game's output to reach its end of
+   file (the game and what it started have exited or been stopped), handing the waiting
+   lines to fn meanwhile (NULL drops them), then stop reading, close the file and free the
+   relay. The file is complete when this returns. Safe without a relay (report->relayed
+   false). */
+void nk_launch_output_finish(NkLaunchSession *session, NkLaunchOutputLineFn fn, void *context,
+                             unsigned timeout_ms, NkLaunchOutputReport *report);
+
+/* Remove the run files that launchers which have ended left in cache_dir: files named
+   player-boot-<process id>-<n>.events (nk_shared_boot_event_format_path) and their
+   ".online-off" companions, whose process ID is not own_process_id and names no running
+   process, that are plain files and that no live launcher holds open
+   (nk_platform_remove_left_behind_file). A link or folder with such a name is never removed
+   nor followed. Counts what was removed and what was left because it is in use; returns false
+   when the folder could not be listed or a removal failed (then *failed counts those). */
+bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_process_id,
+                                            unsigned *removed, unsigned *in_use,
+                                            unsigned *failed);
 
 /* Keep a finished run's output after its session ends (#1303). The boot-event
  * file holds the runtime's stdout and stderr as well as its BOOT_EVENT lines;
  * it is copied, unchanged, to <log_dir>/game-<disc id>-last.txt. An existing
  * -last file first becomes game-<disc id>-prev.txt, replacing the older -prev.
  * A run longer than max_bytes keeps its tail from the first whole line, after
- * one line saying how many bytes were cut. The disc ID must be 1-32 letters,
+ * one line saying how many bytes were cut; a relayed run's file never passes
+ * NK_LAUNCH_RUN_LOG_MAX_BYTES (its middle is already left out, see above), so
+ * it is kept whole. The pause menu's problem marks (SR_MARK
+ * lines, #3404) in the cut part are kept too, on top of max_bytes: after a second
+ * line that counts them, the last NK_LAUNCH_RUN_LOG_MARKS_MAX. The disc ID must be 1-32 letters,
  * digits, '-' or '_'. Returns true and writes the kept path to out_path; on
  * failure out_path is empty and both earlier logs keep their names. One keep of
  * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
@@ -570,6 +714,7 @@ void nk_launch_stop(NkLaunchSession *session);
  * player end a run of the same game at the same moment in the same logs folder,
  * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
+#define NK_LAUNCH_RUN_LOG_MARKS_MAX 64u
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
                                char *out_path, size_t out_size);
@@ -624,6 +769,26 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_LAUNCH_TEST_SEAMS)
+#define NK_RELAY_TEST_SEAMS
+/* Test builds only: the nth file operation of this kind that the output relay makes fails once
+   with this error (#4178). Set before one game starts, cleared once its output is finished. */
+typedef struct {
+    enum { NK_RUN_OPEN, NK_RUN_SEEK, NK_RUN_WRITE, NK_RUN_TRUNCATE } operation;
+    unsigned nth;
+    int error;
+    unsigned calls, opens, after_failure;
+} NkLaunchTestFileFault;
+extern NkLaunchTestFileFault *nk_launch_test_file_fault;
+/* Wait until the relay has read everything the ended game wrote. */
+void nk_launch_test_join_output(NkLaunchSession *session);
+/* Test builds only: bytes the running game writes, given to the relay of the live
+   run whose file is run_file_path as if read from the game's output, for tests that write a
+   runtime's event after the game has started or ended. False when no live run has that file.
+   Not while the game itself is writing. */
+bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, size_t length);
+#endif
+
 #if defined(NK_SAVES_TEST_SEAMS)
 /* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
    (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
@@ -643,6 +808,12 @@ typedef bool (*NkLaunchSpawnGuardFn)(const char *executable_path, void *ctx);
 void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx);
 /* The platform tool spawners also consult the same player-state test guard. */
 bool nk_launch_test_spawn_allowed(const char *executable_path);
+/* The OS error a tool start the guard refuses reports, and what a POSIX host, which names no
+ * block of its own, reads it as; Windows reads the error itself. 0 turns it off: the host's own
+ * access-denied error. */
+void nk_launch_test_set_spawn_failure(int os_error, NkSpawnBlock block);
+int nk_launch_test_spawn_error(int access_denied);
+NkSpawnBlock nk_launch_test_spawn_block(int os_error);
 #endif
 
 #ifdef __cplusplus

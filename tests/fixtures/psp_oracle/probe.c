@@ -123,6 +123,11 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_REGISTRY_READONLY 66
 #define PSP_ORACLE_CASE_KERNEL_MISC 67
 #define PSP_ORACLE_CASE_SYSCLOCK_NULL 195
+/* #3429: more NULL-output clocks; see run_sysclock_more. Case 237 HANGS THE PSP; see the warning there. */
+#define PSP_ORACLE_CASE_SYSCLOCK_MORE 214
+#define PSP_ORACLE_CASE_SYSCLOCK_RISK 237
+/* #3363: the size and free space the Memory Stick reports; see run_ms_free. */
+#define PSP_ORACLE_CASE_MS_FREE 238
 #define PSP_ORACLE_CASE_VFPU_COMPARE 68
 #define PSP_ORACLE_CASE_VFPU_TRANSCENDENTAL_CORPUS 71
 #define PSP_ORACLE_CASE_REGISTRY_FONT 72
@@ -134,6 +139,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_GE_SYNC_IDS 78
 /* GE SIGNAL handler behaviours 0x00-0x04 and RJUMP/RCALL offset alignment (PSP-GE-SIGNAL-001). */
 #define PSP_ORACLE_CASE_GE_SIGNAL 181
+/* #2397: the cells of 181 that end, what a signal handler may call, SDK 2.00 programs; see run_ge_signal. */
+#define PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS 296
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -174,6 +181,10 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_REST 221
 /* #6094: the sceAtrac calls a game streams and loops with; see run_at3_calls. */
 #define PSP_ORACLE_CASE_AT3_CALLS 222
+/* #5634, #5685: where an ATRAC track starts and loops for each shape of its fact chunk; see run_at3_starts. */
+#define PSP_ORACLE_CASE_AT3_STARTS 295
+/* #5930, #5634: tracks with a wrong size, a cut header or a frame without sound units; see run_at3_refusals. */
+#define PSP_ORACLE_CASE_AT3_REFUSALS 297
 /* #6094: format, volume and length changes of a regular audio channel; see run_audio_chan. */
 #define PSP_ORACLE_CASE_AUDIO_CHAN 223
 /* #3413, #5864: the samples of the SAS effects, whole; see run_sas_rev. */
@@ -363,6 +374,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_sync_ids_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL
 #define PROBE_HOST0_LOG "host0:/ge_signal_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
+#define PROBE_HOST0_LOG "host0:/ge_signal_handlers_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -371,6 +384,12 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/kernel_misc_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
 #define PROBE_HOST0_LOG "host0:/sysclock_null_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE
+#define PROBE_HOST0_LOG "host0:/sysclock_more_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_RISK
+#define PROBE_HOST0_LOG "host0:/sysclock_risk_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_MS_FREE
+#define PROBE_HOST0_LOG "host0:/ms_free_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VFPU_COMPARE
 #define PROBE_HOST0_LOG "host0:/vfpu_compare_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VFPU_TRANSCENDENTAL_CORPUS
@@ -447,6 +466,10 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_rest_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
 #define PROBE_HOST0_LOG "host0:/at3_calls_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
+#define PROBE_HOST0_LOG "host0:/at3_starts_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+#define PROBE_HOST0_LOG "host0:/at3_refusals_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
 #define PROBE_HOST0_LOG "host0:/audio_chan_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV
@@ -2966,6 +2989,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_BREAK_CONTINUE || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SYNC_IDS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -10518,7 +10542,7 @@ static void run_ge_sync_ids(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
 /* What the GE driver does with a SIGNAL whose behaviour is a handler code (0x01 suspend, 0x02
  * continue, 0x03 pause), an undefined low code (0x00, 0x04), and the relative jump and call
  * forms (RJUMP 0x13, RCALL 0x14) with a word-aligned and an unaligned offset. The runtime
@@ -10555,7 +10579,21 @@ static void run_ge_sync_ids(int emulated) {
  * the VSH draws its own lists every frame. The
  * undefined behaviours come last among the handler cells and the unaligned jump cells last of
  * all. Teardown restores the four marker commands with one more list, leaves the GE idle and
- * unregisters both callback ids. */
+ * unregisters both callback ids.
+ *
+ * ge-signal-handlers (296, PSP-GE-SIGNAL-002, #2397) is the case that can be accepted: the unaligned
+ * jumps, which stalled the console, are left out, and a reset is a word of a passing record. It adds a
+ * fourth record per cell and cells for what the runtime stops at by name: other END arguments, two
+ * SIGNALs in a row, list calls inside the handler, a SIGNAL met while interrupts are suspended, a
+ * program compiled for SDK 2.00, whose driver path differs, and behaviour 0x08 (SYNC in uofw). */
+#define GSG_MORE (PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS)
+#if GSG_MORE
+#define GSG_CASE "ge-signal-handlers"
+#define GSG_TEST_ID "PSP-GE-SIGNAL-002"
+#else
+#define GSG_CASE "ge-signal"
+#define GSG_TEST_ID "PSP-GE-SIGNAL-001"
+#endif
 #define GSG_CMD_NOP 0x00u
 #define GSG_CMD_END 0x0Cu
 #define GSG_CMD_SIGNAL 0x0Eu
@@ -10588,7 +10626,7 @@ static void run_ge_sync_ids(int emulated) {
 #define GSG_SIGNAL_ARG 0x00005161u
 #define GSG_FINISH_ARG 0x0000f161u
 
-enum { GSG_KIND_CONTROL, GSG_KIND_HANDLER, GSG_KIND_RJUMP, GSG_KIND_RCALL };
+enum { GSG_KIND_CONTROL, GSG_KIND_HANDLER, GSG_KIND_RJUMP, GSG_KIND_RCALL, GSG_KIND_TWO };
 
 typedef struct {
     const char *name;        /* step and record stem             */
@@ -10600,7 +10638,9 @@ typedef struct {
     uint16_t busy_us;        /* signal handler busy time         */
 } GsgCell;
 
+#if !GSG_MORE
 #define GSG_CELLS 14u
+#define GSG_CELL_AT(i) (&s_gsg_cells[i])
 static const GsgCell s_gsg_cells[GSG_CELLS] = {
     {"ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u},
     {"b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u},
@@ -10617,6 +10657,91 @@ static const GsgCell s_gsg_cells[GSG_CELLS] = {
     {"rjump-un", GSG_KIND_RJUMP, 0x13u, 0u, 1u, 0x22u, 0u},
     {"rcall-un", GSG_KIND_RCALL, 0x14u, 0u, 1u, 0x22u, 0u},
 };
+#else
+/* What the signal handler calls on its first run. */
+enum { GSG_ACT_NONE, GSG_ACT_STALL, GSG_ACT_ENQUEUE, GSG_ACT_ENQUEUE_HEAD, GSG_ACT_DEQUEUE, GSG_ACT_CONTINUE };
+#define GSG_F_MASKED 1u   /* the stall is released, and 2 ms pass, with the CPU's interrupts suspended */
+#define GSG_F_OLD 2u      /* the cell runs with the compiled SDK version set to 0x02000010 */
+#define GSG_OLD_SDK 0x02000010
+#define GSG_MASKED_US 2000u
+#define GSG_SECOND_ID 0x5679u
+
+typedef struct {
+    GsgCell cell;
+    uint8_t action;
+    uint8_t flags;
+} GsgMoreCell;
+
+#define GSG_CELLS 38u
+#define GSG_CELL_AT(i) (&s_gsg_more[i].cell)
+static const GsgMoreCell s_gsg_more[GSG_CELLS] = {
+    /* 181's cells that ended without a reset */
+    {{"ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b02", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03", GSG_KIND_HANDLER, 0x03u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b01-nocb", GSG_KIND_HANDLER, 0x01u, 0u, 0u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b02-nocb", GSG_KIND_HANDLER, 0x02u, 0u, 0u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-nocb", GSG_KIND_HANDLER, 0x03u, 2u, 0u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b02-block", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 5000u}, GSG_ACT_NONE, 0u},
+    {{"rjump-al", GSG_KIND_RJUMP, 0x13u, 0u, 1u, 0x20u, 0u}, GSG_ACT_NONE, 0u},
+    {{"rcall-al", GSG_KIND_RCALL, 0x14u, 0u, 1u, 0x20u, 0u}, GSG_ACT_NONE, 0u},
+    /* two SIGNALs in a row, the first handler still running when the second is met */
+    {{"two-b01", GSG_KIND_TWO, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"two-b02", GSG_KIND_TWO, 0x02u, 0u, 1u, 0u, 2000u}, GSG_ACT_NONE, 0u},
+    /* the interrupt comes due while the CPU's interrupts are suspended */
+    {{"mask-ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_MASKED},
+    {{"mask-b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_MASKED},
+    {{"mask-b02", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_MASKED},
+    /* list calls inside the handler */
+    {{"in-stall", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_STALL, 0u},
+    {{"in-enq", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_ENQUEUE, 0u},
+    {{"in-head", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_ENQUEUE_HEAD, 0u},
+    {{"in-deq", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_DEQUEUE, 0u},
+    {{"in-cont", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_CONTINUE, 0u},
+    {{"in-cont-b03", GSG_KIND_HANDLER, 0x03u, 2u, 1u, 0u, 0u}, GSG_ACT_CONTINUE, 0u},
+    /* other END arguments */
+    {{"b01-e2", GSG_KIND_HANDLER, 0x01u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-e0", GSG_KIND_HANDLER, 0x03u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-e1", GSG_KIND_HANDLER, 0x03u, 1u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-e3", GSG_KIND_HANDLER, 0x03u, 3u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b08", GSG_KIND_HANDLER, 0x08u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    /* a program compiled for SDK 2.00: for 0x01 the END argument becomes the list's state (uofw) */
+    {{"old-ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b02", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b03", GSG_KIND_HANDLER, 0x03u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-nocb", GSG_KIND_HANDLER, 0x01u, 0u, 0u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b03-e0", GSG_KIND_HANDLER, 0x03u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e1", GSG_KIND_HANDLER, 0x01u, 1u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e2", GSG_KIND_HANDLER, 0x01u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e3", GSG_KIND_HANDLER, 0x01u, 3u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e4", GSG_KIND_HANDLER, 0x01u, 4u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    /* undefined behaviours: the GE stays busy until the reset */
+    {{"b00", GSG_KIND_HANDLER, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b04", GSG_KIND_HANDLER, 0x04u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+};
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x7591C7DB, sceKernelSetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+static uint32_t s_gsg_second[8] __attribute__((aligned(64)));   /* the list a handler enqueues */
+static const GsgMoreCell *s_gsg_now;
+static volatile int s_gsg_cbid = -1;
+/* The handler's call: its result, and the list and draw states right after it. */
+static volatile uint32_t s_gsg_act[3];
+#endif
 
 static uint32_t s_gsg_list[GSG_LIST_WORDS] __attribute__((aligned(64)));
 static uint32_t s_gsg_restore[8] __attribute__((aligned(64)));
@@ -10637,12 +10762,40 @@ static volatile uint32_t s_gsg_busy_us;
 
 static void emit_ge_signal(int emulated, const char *case_id, const char *status,
                            uint32_t result, const uint32_t *out, size_t count) {
-    emit_record_extended(emulated, "PSP-GE-SIGNAL-001", case_id, status, result, out, count);
+    emit_record_extended(emulated, GSG_TEST_ID, case_id, status, result, out, count);
 }
 
 static uint32_t gsg_cmd(uint32_t cmd, uint32_t payload) {
     return (cmd << 24) | (payload & 0x00ffffffu);
 }
+
+#if GSG_MORE
+static void gsg_act(void) {
+    int rc = -1;
+    switch (s_gsg_now->action) {
+    case GSG_ACT_STALL:
+        rc = sceGeListUpdateStallAddr(s_gsg_qid, (void *)&s_gsg_list[GSG_LIST_WORDS]);
+        break;
+    case GSG_ACT_ENQUEUE:
+        rc = sceGeListEnQueue((const void *)s_gsg_second, NULL, s_gsg_cbid, NULL);
+        break;
+    case GSG_ACT_ENQUEUE_HEAD:
+        rc = sceGeListEnQueueHead((const void *)s_gsg_second, NULL, s_gsg_cbid, NULL);
+        break;
+    case GSG_ACT_DEQUEUE:
+        rc = sceGeListDeQueue(s_gsg_qid);
+        break;
+    case GSG_ACT_CONTINUE:
+        rc = sceGeContinue();
+        break;
+    default:
+        break;
+    }
+    s_gsg_act[0] = (uint32_t)rc;
+    s_gsg_act[1] = (uint32_t)sceGeListSync(s_gsg_qid, 1);
+    s_gsg_act[2] = (uint32_t)sceGeDrawSync(1);
+}
+#endif
 
 /* Runs in the GE interrupt. The third argument register is recorded as the handlers receive it
  * (uofw passes the list address there for an SDK version above 0x02000010). */
@@ -10661,6 +10814,9 @@ static void gsg_note(uint32_t which, int id, void *arg, void *a2) {
     r[GSG_CALL_STATE] = (uint32_t)sceGeListSync(s_gsg_qid, 1);
     r[GSG_CALL_MARK_IN] = sceGeGetCmd((int)GSG_REG_A);
     r[GSG_CALL_T_IN] = t_in - s_gsg_t0;
+#if GSG_MORE
+    if (which == GSG_SIG) gsg_act();
+#endif
     if (which == GSG_SIG && s_gsg_busy_us != 0u) {
         /* Hold the handler for busy_us; the cap only bounds a system timer that stops. */
         for (uint32_t k = 0; k < GSG_BUSY_SPIN_CAP; k++) {
@@ -10708,6 +10864,19 @@ static void gsg_build(const GsgCell *cell, uint32_t c) {
         w[9] = gsg_cmd(GSG_CMD_END, 0u);
         return;
     }
+#if GSG_MORE
+    if (cell->kind == GSG_KIND_TWO) {
+        w[5] = gsg_cmd(GSG_CMD_SIGNAL, ((uint32_t)cell->behaviour << 16) | GSG_SIGNAL_ID);
+        w[6] = gsg_cmd(GSG_CMD_END, cell->end_arg);
+        w[7] = gsg_cmd(GSG_REG_A, GSG_MARK_B | c);
+        w[8] = gsg_cmd(GSG_CMD_SIGNAL, ((uint32_t)cell->behaviour << 16) | (GSG_SIGNAL_ID + 1u));
+        w[9] = gsg_cmd(GSG_CMD_END, cell->end_arg);
+        w[10] = gsg_cmd(GSG_REG_A, GSG_MARK_NEXT | c);
+        w[11] = gsg_cmd(GSG_CMD_FINISH, GSG_FINISH_ID);
+        w[12] = gsg_cmd(GSG_CMD_END, 0u);
+        return;
+    }
+#endif
     /* Jump family: offset high 16 bits in the SIGNAL, low 16 in the END. */
     w[5] = gsg_cmd(GSG_CMD_SIGNAL, ((uint32_t)cell->behaviour << 16) | ((uint32_t)cell->offset >> 16));
     w[6] = gsg_cmd(GSG_CMD_END, (uint32_t)cell->offset & 0xffffu);
@@ -10796,17 +10965,37 @@ static void gsg_continue(uint32_t *out) {
 #define GSG_CB_WORDS 24u
 #define GSG_RUN_WORDS (GSG_SEQ_WORDS + GSG_REGS + 1u)
 #define GSG_END_WORDS (4u + GSG_SEQ_WORDS + 5u + GSG_REGS)
+/* 296 only: -act (16): the handler's call, its result, sceGeListSync(qid, 1) and sceGeDrawSync(1) after it; the
+ *      finish handler's last id, a2 and us; the state of the list the handler enqueued; for a masked cell us at
+ *      the resume, the signal and finish counts before it and right after it, us after it; the compiled SDK
+ *      version of the cell, the result of setting it, and the version afterwards. */
+#define GSG_ACT_WORDS 16u
 static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_null) {
-    const GsgCell *cell = &s_gsg_cells[index];
+    const GsgCell *cell = GSG_CELL_AT(index);
     const uint32_t c = index + 1u;
     char case_id[48];
-    probe_step(emulated, "ge-signal", cell->name);
+    probe_step(emulated, GSG_CASE, cell->name);
     gsg_build(cell, c);
     for (uint32_t w = 0; w < 2u; w++) {
         for (uint32_t k = 0; k < GSG_CALL_WORDS; k++) s_gsg_calls[w][k] = 0u;
     }
     s_gsg_busy_us = cell->busy_us;
     s_gsg_qid = -1;
+#if GSG_MORE
+    uint32_t act[GSG_ACT_WORDS];
+    const GsgMoreCell *more = &s_gsg_more[index];
+    memset(act, 0, sizeof(act));
+    s_gsg_now = more;
+    s_gsg_cbid = cbid_handlers;
+    for (uint32_t k = 0; k < 3u; k++) s_gsg_act[k] = 0xffffffffu;
+    s_gsg_second[0] = gsg_cmd(GSG_REG_FIRST + 3u, GSG_MARK_PREV | c);
+    s_gsg_second[1] = gsg_cmd(GSG_CMD_FINISH, GSG_SECOND_ID);
+    s_gsg_second[2] = gsg_cmd(GSG_CMD_END, 0u);
+    s_gsg_second[3] = gsg_cmd(GSG_CMD_NOP, 0u);
+    const int sdk = sceKernelGetCompiledSdkVersion();
+    if ((more->flags & GSG_F_OLD) != 0u) act[14] = (uint32_t)sceKernelSetCompiledSdkVersion(GSG_OLD_SDK);
+    act[13] = (uint32_t)sceKernelGetCompiledSdkVersion();
+#endif
     sceKernelDcacheWritebackAll();
     PspGeListArgs args;
     memset(&args, 0, sizeof(args));
@@ -10821,6 +11010,25 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
     if (qid >= 0) {
         s_gsg_qid = qid;
         s_gsg_t0 = (uint32_t)sceKernelGetSystemTimeLow();
+#if GSG_MORE
+        if ((more->flags & GSG_F_MASKED) != 0u) {
+            const unsigned int intr = sceKernelCpuSuspendIntr();
+            stall_rc = sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[GSG_LIST_WORDS]);
+            for (uint32_t k = 0; k < GSG_BUSY_SPIN_CAP; k++) {
+                if ((uint32_t)sceKernelGetSystemTimeLow() - s_gsg_t0 >= GSG_MASKED_US) break;
+            }
+            act[8] = s_gsg_calls[GSG_SIG][GSG_CALL_COUNT];
+            act[9] = s_gsg_calls[GSG_FIN][GSG_CALL_COUNT];
+            act[7] = (uint32_t)sceKernelGetSystemTimeLow() - s_gsg_t0;
+            sceKernelCpuResumeIntr(intr);
+            act[10] = s_gsg_calls[GSG_SIG][GSG_CALL_COUNT];
+            act[11] = s_gsg_calls[GSG_FIN][GSG_CALL_COUNT];
+            act[12] = (uint32_t)sceKernelGetSystemTimeLow() - s_gsg_t0;
+        } else if (more->action == GSG_ACT_STALL) {
+            /* Only to the word after the SIGNAL's END: the handler moves the stall on. */
+            stall_rc = sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[7]);
+        } else
+#endif
         stall_rc = sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[GSG_LIST_WORDS]);
     }
 
@@ -10836,7 +11044,7 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
        paused (PSPSDK PspGeListState 1-4). sceGeDrawSync is recorded but not used here: in the
        XMB context the VSH queues its own lists every frame. */
     if (qid >= 0 && last1 >= 1 && last1 <= 4) {
-        probe_step(emulated, "ge-signal", "continue");
+        probe_step(emulated, GSG_CASE, "continue");
         end[0] = 1u;
         gsg_continue(&end[1]);
         (void)gsg_poll(qid, &end[4]);
@@ -10850,7 +11058,7 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
     const int final_list = (int)tail[0];
     const int timed_out = !w.idle || (qid >= 0 && final_list >= 1 && final_list <= 4);
     if (timed_out) {
-        probe_step(emulated, "ge-signal", "reset");
+        probe_step(emulated, GSG_CASE, "reset");
         tail[2] = 1u;
         tail[3] = (uint32_t)ge_reset_queues(&w);
     }
@@ -10871,20 +11079,38 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
         cb[5u + GSG_CALL_WORDS + k] = s_gsg_calls[GSG_FIN][fin[k]];
     }
     const char *status = qid < 0 ? "SKIP" : "PASS";
+#if GSG_MORE
+    if ((more->flags & GSG_F_OLD) != 0u) (void)sceKernelSetCompiledSdkVersion606(sdk);
+    act[0] = s_gsg_act[0];
+    act[1] = s_gsg_act[1];
+    act[2] = s_gsg_act[2];
+    act[3] = s_gsg_calls[GSG_FIN][GSG_CALL_LAST_ID];
+    act[4] = s_gsg_calls[GSG_FIN][GSG_CALL_LAST_A2];
+    act[5] = s_gsg_calls[GSG_FIN][GSG_CALL_LAST_T];
+    const int queued = more->action == GSG_ACT_ENQUEUE || more->action == GSG_ACT_ENQUEUE_HEAD;
+    act[6] = queued && (int)act[0] >= 0 ? (uint32_t)sceGeListSync((int)act[0], 1) : 0xffffffffu;
+    act[15] = (uint32_t)sceKernelGetCompiledSdkVersion();
+#endif
     snprintf(case_id, sizeof(case_id), "gsg-%s-cb", cell->name);
     emit_ge_signal(emulated, case_id, status, cb[5], cb, GSG_CB_WORDS);
     snprintf(case_id, sizeof(case_id), "gsg-%s-run", cell->name);
     emit_ge_signal(emulated, case_id, status, (uint32_t)draw1, run, GSG_RUN_WORDS);
     snprintf(case_id, sizeof(case_id), "gsg-%s-end", cell->name);
+#if GSG_MORE   /* the reset is the cell's measured outcome: end[20] */
+    emit_ge_signal(emulated, case_id, status, tail[4], end, GSG_END_WORDS);
+    snprintf(case_id, sizeof(case_id), "gsg-%s-act", cell->name);
+    emit_ge_signal(emulated, case_id, status, act[0], act, GSG_ACT_WORDS);
+#else
     emit_ge_signal(emulated, case_id, qid < 0 ? "SKIP" : timed_out ? "TIMEOUT" : "PASS",
                    tail[4], end, GSG_END_WORDS);
+#endif
 }
 
 static void run_ge_signal(int emulated) {
     uint32_t out[12];
     uint32_t orig[GSG_REGS];
 
-    probe_step(emulated, "ge-signal", "setup");
+    probe_step(emulated, GSG_CASE, "setup");
     gsg_read_markers(orig);
     PspGeCallbackData cb;
     memset(&cb, 0, sizeof(cb));
@@ -10904,15 +11130,20 @@ static void run_ge_signal(int emulated) {
     out[1] = (uint32_t)cbid_handlers;
     out[2] = (uint32_t)cbid_null_rc;
     for (uint32_t r = 0; r < GSG_REGS; r++) out[3u + r] = orig[r];
+    /* 296 adds the addresses of the list and of the one a handler enqueues, for the third argument. */
+#if GSG_MORE
+    out[3u + GSG_REGS] = (uint32_t)(uintptr_t)s_gsg_list;
+    out[4u + GSG_REGS] = (uint32_t)(uintptr_t)s_gsg_second;
+#endif
     emit_ge_signal(emulated, "gsg-setup", cbid_handlers >= 0 ? "PASS" : "SKIP",
-                   (uint32_t)cbid_handlers, out, 3u + GSG_REGS);
+                   (uint32_t)cbid_handlers, out, 3u + GSG_REGS + 2u * GSG_MORE);
 
     for (uint32_t i = 0; i < GSG_CELLS; i++) {
         gsg_cell(emulated, i, cbid_handlers, cbid_null);
     }
 
     /* Restore the four marker commands, leave the GE idle and unregister both ids. */
-    probe_step(emulated, "ge-signal", "teardown");
+    probe_step(emulated, GSG_CASE, "teardown");
     for (uint32_t r = 0; r < GSG_REGS; r++) {
         s_gsg_restore[r] = gsg_cmd(GSG_REG_FIRST + r, orig[r]);
     }
@@ -10946,8 +11177,8 @@ static void run_ge_signal(int emulated) {
     emit_ge_signal(emulated, "gsg-teardown", w.idle ? "PASS" : "TIMEOUT", (uint32_t)reset_rc,
                    out, 12u);
 
-    uint32_t done = 1u + 3u * GSG_CELLS + 1u;  /* the records above */
-    emit_record_extended(emulated, "PSP-GE-SIGNAL-001", "ge-signal-done", "PASS", 0, &done, 1);
+    uint32_t done = 1u + (3u + GSG_MORE) * GSG_CELLS + 1u;  /* the records above */
+    emit_record_extended(emulated, GSG_TEST_ID, GSG_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_SIGNAL */
 
@@ -11035,6 +11266,146 @@ static void run_sysclock_null(int emulated) {
     emit_record_extended(emulated, SCN_TEST, "sysclock-null-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_SYSCLOCK_NULL */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_RISK
+/* #3429 follow-up (#3472's review): sceKernelSysClock2USec (pointer form) and sceKernelSysClock2USecWide
+   with one NULL output over more clocks. sysclock-more (214): a NULL seconds output with clocks below 2^32
+   (0, 1, 999999, 1000000, 4294967295) and a NULL microseconds output with those and 2^32, bit 63 set and all
+   ones. sysclock-risk (237), each call after a step marker, in this order: a NULL seconds output with clocks
+   of 2^32, bit 63 set and all ones; both outputs NULL; then a NULL clock pointer, last.
+
+   WARNING: sysclock-risk HANGS THE PSP. On a PSP-3000 (boot 292, #3429) its seventh call, ptr-both-null
+   (sceKernelSysClock2USec(&clock, NULL, NULL)), never returned and the console had to be reset. The six
+   cells before it are measured; wide-both-null and ptr-null-clock after it have never run. Do not run it
+   again for a result #3429 already has, and never as part of a group. The Makefile refuses to build it
+   without SYSCLOCK_RISK_HANGS_PSP=1, and the campaign runner and the oracle matrix refuse to schedule it.
+
+   The measured runs were built from commit fac96bf41, where these were cases 196 and 197.
+   Each record: result = the call's return; out0/out1 = the clock's low/high words (0/0 for the NULL clock);
+   out2/out3 = the seconds and microseconds outputs after the call, preset to 0xA5A5A5A5, and 0 in a slot
+   passed as NULL. */
+#define SCM_FILL 0xA5A5A5A5u
+struct scm_cell {
+    const char *name;
+    uint32_t lo, hi;
+    uint8_t wide, null_sec, null_usec, null_clock;
+};
+
+static void scm_run(int emulated, const struct scm_cell *c, int stepped)
+{
+    unsigned int sec = SCM_FILL, usec = SCM_FILL;
+    int rc;
+    if (stepped) {
+        probe_step(emulated, "sysclock", c->name);
+    }
+    if (c->wide) {
+        const SceInt64 clock = (SceInt64)(((uint64_t)c->hi << 32) | c->lo);
+        rc = sceKernelSysClock2USecWide(clock, c->null_sec ? NULL : &sec, c->null_usec ? NULL : &usec);
+    } else {
+        SceKernelSysClock clock;
+        clock.low = c->lo;
+        clock.hi = c->hi;
+        rc = sceKernelSysClock2USec(c->null_clock ? NULL : &clock, c->null_sec ? NULL : &sec,
+                                    c->null_usec ? NULL : &usec);
+    }
+    const uint32_t out[4] = {c->null_clock ? 0u : c->lo, c->null_clock ? 0u : c->hi,
+                             c->null_sec ? 0u : sec, c->null_usec ? 0u : usec};
+    emit_record_extended(emulated, "PSP-KERNEL-SYSCLOCK-002", c->name, "PASS", (uint32_t)rc, out, 4);
+}
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE
+static const struct scm_cell scm_cells[] = {
+    {"ptr-nsec-0", 0u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-1", 1u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-999999", 999999u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-1000000", 1000000u, 0u, 0, 1, 0, 0},
+    {"ptr-nsec-ffffffff", 0xffffffffu, 0u, 0, 1, 0, 0},
+    {"wide-nsec-0", 0u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-1", 1u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-999999", 999999u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-1000000", 1000000u, 0u, 1, 1, 0, 0},
+    {"wide-nsec-ffffffff", 0xffffffffu, 0u, 1, 1, 0, 0},
+    {"ptr-nusec-0", 0u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-1", 1u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-999999", 999999u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-1000000", 1000000u, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-ffffffff", 0xffffffffu, 0u, 0, 0, 1, 0},
+    {"ptr-nusec-2pow32", 0u, 1u, 0, 0, 1, 0},
+    {"ptr-nusec-hibit", 1u, 0x80000000u, 0, 0, 1, 0},
+    {"ptr-nusec-allones", 0xffffffffu, 0xffffffffu, 0, 0, 1, 0},
+    {"wide-nusec-0", 0u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-1", 1u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-999999", 999999u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-1000000", 1000000u, 0u, 1, 0, 1, 0},
+    {"wide-nusec-ffffffff", 0xffffffffu, 0u, 1, 0, 1, 0},
+    {"wide-nusec-2pow32", 0u, 1u, 1, 0, 1, 0},
+    {"wide-nusec-hibit", 1u, 0x80000000u, 1, 0, 1, 0},
+    {"wide-nusec-allones", 0xffffffffu, 0xffffffffu, 1, 0, 1, 0},
+};
+#define SCM_DONE "sysclock-more-done"
+#define SCM_STEPPED 0
+#else
+static const struct scm_cell scm_cells[] = {
+    {"ptr-nsec-2pow32", 0u, 1u, 0, 1, 0, 0},
+    {"wide-nsec-2pow32", 0u, 1u, 1, 1, 0, 0},
+    {"ptr-nsec-hibit", 1u, 0x80000000u, 0, 1, 0, 0},
+    {"wide-nsec-hibit", 1u, 0x80000000u, 1, 1, 0, 0},
+    {"ptr-nsec-allones", 0xffffffffu, 0xffffffffu, 0, 1, 0, 0},
+    {"wide-nsec-allones", 0xffffffffu, 0xffffffffu, 1, 1, 0, 0},
+    {"ptr-both-null", 1234567890u, 0u, 0, 1, 1, 0},
+    {"wide-both-null", 1234567890u, 0u, 1, 1, 1, 0},
+    {"ptr-null-clock", 0u, 0u, 0, 0, 0, 1},
+};
+#define SCM_DONE "sysclock-risk-done"
+#define SCM_STEPPED 1
+#endif
+
+static void run_sysclock_more(int emulated)
+{
+    const uint32_t n = (uint32_t)(sizeof(scm_cells) / sizeof(scm_cells[0]));
+    for (uint32_t i = 0; i < n; i++) {
+        scm_run(emulated, &scm_cells[i], SCM_STEPPED);
+    }
+    emit_record_extended(emulated, "PSP-KERNEL-SYSCLOCK-002", SCM_DONE, "PASS", 0, &n, 1);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_MS_FREE
+/* #3363: what the Memory Stick reports for its size and free space. devctl 0x02425818 (the call
+   sceUtility and games use) on ms0: and fatms0:, each record: result = the devctl return; out0..out4 =
+   the five words it fills (maxClusters, freeClusters, maxSectors, sectorSize, sectorCount), preset to
+   0xA5A5A5A5; out5/out6 = free bytes low/high and out7/out8 = total bytes low/high, from clusters times
+   sectorSize times sectorCount. Then devctl 0x02025806 (stick inserted) on mscmhc0:, one output word.
+   Read-only: nothing is written to the stick. The measured run was built from commit fac96bf41, where this
+   was case 198. */
+static void msf_cell(int emulated, const char *name, const char *dev)
+{
+    uint32_t info[5];
+    for (uint32_t i = 0; i < 5u; i++) {
+        info[i] = 0xA5A5A5A5u;
+    }
+    uint32_t *pinfo = info;
+    const int rc = sceIoDevctl(dev, 0x02425818, &pinfo, sizeof(pinfo), NULL, 0);
+    const uint64_t unit = (uint64_t)info[3] * info[4];
+    const uint64_t free_b = (uint64_t)info[1] * unit;
+    const uint64_t total_b = (uint64_t)info[0] * unit;
+    const uint32_t out[9] = {info[0], info[1], info[2], info[3], info[4], (uint32_t)free_b,
+                             (uint32_t)(free_b >> 32), (uint32_t)total_b, (uint32_t)(total_b >> 32)};
+    emit_record_extended(emulated, "PSP-MS-FREE-001", name, "PASS", (uint32_t)rc, out, 9);
+}
+
+static void run_ms_free(int emulated)
+{
+    msf_cell(emulated, "ms0-2425818", "ms0:");
+    msf_cell(emulated, "fatms0-2425818", "fatms0:");
+    uint32_t inserted = 0xA5A5A5A5u;
+    const int rc = sceIoDevctl("mscmhc0:", 0x02025806, NULL, 0, &inserted, sizeof(inserted));
+    const uint32_t out[1] = {inserted};
+    emit_record_extended(emulated, "PSP-MS-FREE-001", "mscmhc0-2025806", "PASS", (uint32_t)rc, out, 1);
+    const uint32_t done = 3u;
+    emit_record_extended(emulated, "PSP-MS-FREE-001", "ms-free-done", "PASS", 0, &done, 1);
+}
+#endif
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_KERNEL_MISC
 static void run_kernel_misc(int emulated) {
@@ -14908,8 +15279,10 @@ static void run_sas_rest(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
 #include <psputility_avmodules.h>
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
 /* #6094: the sceAtrac calls Hot Shots Tennis makes, on tracks built in RAM: plain ATRAC3 (format 0x0270, two
    channels, 44100 Hz, 304-byte frames) with synthetic non-silent sound units, as at3-synth-sweep has them,
    and an smpl chunk where a cell loops. Nothing is compared on the console: status PASS means the calls ran
@@ -14938,13 +15311,82 @@ static void run_sas_rest(int emulated) {
    - at3-calls-reinit<n>: sceAtracReinit(out0, out1), its answer, the ids 0x1000 and then 0x1001 it leaves room
      for, the error that ends each, and Reinit with one id in use. These cells come last.
    - at3-calls-done (out0: the record count before it). */
+#define A3C_TEST_ID "PSP-AT3-004"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
+/* #5634, #5685: which samples of a track the library returns, first and after a loop or a seek, for each shape of
+   the fact chunk: 4 bytes (the sample count alone), 8 (one offset) and 12 (two), and without one. The tracks are
+   built in RAM like at3-calls' own; frame n's sound differs from every other's. The reference is one play of 14
+   frames behind two silent ones, so that every sample the decoder makes from frame 0's first on is in it, and the
+   samples a call returns are looked up there. Their place is counted from frame 0's first output sample: 1093 is
+   sample 69 of frame 1. No game data; status SKIP means the library does not answer.
+
+   Records (test_id PSP-AT3-005), the fixed sequence parse_golden registers for at3-starts:
+   - at3-starts-load: the two module loads and sceAtracGetAtracID(0x1001). In the menu the loads are refused and
+     the calls reach the library the system menu keeps loaded.
+   - at3-starts-ref: SetData, the decodes, the sample pairs, the first with sound, the last answer and end flag, a hash.
+   - at3-starts-<cell>-open: SetData, SetLoopNum, ResetPlayPosition; GetSoundSample and its three words; the
+     remaining frames, the next samples, the next decode position; GetStreamDataInfo's write offset in the buffer,
+     writable bytes and read offset in the file; the loops left and the loop status; the bytes given to SetData.
+   - at3-starts-<cell>-d<nn>: sceAtracDecodeData, the samples, the end flag, the remaining frames; the next samples
+     and decode position; the loops left and the status; write offset, writable bytes, read offset; the place of the
+     call's first sample, looked up by its first 32 pairs and by its last 32 (0x80000000: not found, or in more
+     than one place); how many pairs differ from the reference there, and by how much at most; a hash.
+     Cells: w- a whole track, k- the same after ResetPlayPosition to sample 3000, l- a loop in a whole track,
+     s- a buffer of 8 frames with a loop that ends at the last sample, p- the same questions for ATRAC3plus with
+     silent frames, where only the counts tell; SKIP where its module does not load. A cell stops two calls after
+     its end or an error.
+   - at3-starts-fit-<shape>: the fact chunk's bytes and offsets, the greatest sample count SetData takes for that
+     many frames, and its answers there, one sample more and at one sample.
+   - at3-starts-done (out0: the record count before it). */
+#define A3C_TEST_ID "PSP-AT3-005"
+#define A3S_CASE "at3-starts"
+#else
+/* #5930, #5634, #5685: ATRAC3 tracks that are not quite right, built and looked up as at3-starts does it: a first
+   piece that ends inside the header, a RIFF or data size that is wrong, a frame without sound units, a track that
+   a refused sceAtracSetData meets on its id, a loop count set late, and a streamed track whose loop ends before
+   its last sample, which needs a second buffer. No game data; status SKIP means the library does not answer.
+
+   Records (test_id PSP-AT3-006), the fixed sequence parse_golden registers for at3-refusals:
+   - at3-refusals-load and -ref: as in at3-starts.
+   - at3-refusals-piece-<bytes>: the bytes given of a track of 14 frames with a header of 144 bytes (its data
+     chunk's header begins at 136); the answers of sceAtracSetData, SetDataAndGetID, SetHalfwayBuffer and
+     SetHalfwayBufferAndGetID, the last two with a buffer for the whole track (an id counts as 0); after a
+     SetHalfwayBuffer that worked GetStreamDataInfo's write offset, writable bytes and read offset. The rest of the
+     track stands in the buffer behind the piece, so a library that reads on finds a whole header.
+   - at3-refusals-kept: a track and one decode; SetData on the same id with one sample too many; the seven state
+     words of a decode record; one more decode: its answer, samples, end flag, remaining frames and place.
+   - at3-refusals-<cell>-open and -d<nn>: as in at3-starts; ResetPlayPosition is not called.
+   - at3-refusals-<cell>-second, only for the cells that set one: sceAtracIsSecondBufferNeeded; GetSecondBufferInfo
+     and its two words; a decode without the buffer and its samples; SetSecondBuffer with a byte less than three
+     frames and with three; IsSecondBufferNeeded and GetSecondBufferInfo again; GetStreamDataInfo's three words.
+   - at3-refusals-<cell>-after: sceAtracGetInternalErrorInfo and its word; the late SetLoopNum; for a whole track
+     ResetPlayPosition to sample 4096 and one decode: its answer, samples, end flag and remaining frames; how many
+     sample pairs of a 2048-pair buffer a decode changed behind the ones it returned: in the first call, in the
+     last one that returned samples, and at most; the place of the one decode after ResetPlayPosition.
+     Cells, all but r-riff-s and t- a whole track of 10 frames:
+     r- the RIFF size: one frame and three frames too small, without the data, 1, one frame too large, and one
+        frame too small for a streamed track; the data size: one frame too large, with a sample count that needs
+        the frame and one that does not;
+     t- a buffer of 8 frames, the loop ends in the track's middle: with the second buffer; with frames 1 to 3 in it,
+        so that the place tells what is played from it; no loop to go and no second buffer; SetLoopNum 0 and then
+        1 after five decodes;
+     e- SetLoopNum 1 after the end;
+     b- a frame without sound units (z: all bytes 0, i: only the units' first byte): none, frame 0 with offsets
+        1024, 955, 954 and 500, frame 1, frame 3. These come last.
+   - at3-refusals-done (out0: the record count before it). */
+#define A3C_TEST_ID "PSP-AT3-006"
+#define A3S_CASE "at3-refusals"
+#endif
 #define A3C_FRAME 304u
+#define A3C_PLUS_FRAME 280u
 #define A3C_MAX_FRAMES 24u
-#define A3C_HEADER_MAX 144u
+#define A3C_HEADER_MAX 192u
 #define A3C_BUFFER_FRAMES 8u
 #define A3C_NOT_CALLED 0xfffffffeu
 #define A3C_UNTOUCHED 0x5a5a5a5au
 #define A3C_IDS 8
+#define A3C_NO_FACT 0xffffffffu
+#define A3C_SILENT 0xffffffffu
 
 /* PSPSDK's libpspatrac3.a has no stub for sceAtracReinit, so this case links one complete sceAtrac3plus import
    block of its own, as run_mpeg_ycbcr does for sceMpeg. Library name and version word match libpspatrac3.a;
@@ -14975,7 +15417,21 @@ __asm__(
     ".word __executable_start\n\t"
     ".set pop\n\t"
     A3C_STUB(0x0E2A73AB, sceAtracSetData)
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+    A3C_STUB(0x0FAE370E, sceAtracSetHalfwayBufferAndGetID)
+    A3C_STUB(0x3F6E26B5, sceAtracSetHalfwayBuffer)
+    A3C_STUB(0x7A20E7AF, sceAtracSetDataAndGetID)
+    A3C_STUB(0x83BF7AFD, sceAtracSetSecondBuffer)
+    A3C_STUB(0x83E85EA0, sceAtracGetSecondBufferInfo)
+    A3C_STUB(0xE88F759B, sceAtracGetInternalErrorInfo)
+    A3C_STUB(0xECA32A99, sceAtracIsSecondBufferNeeded)
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
     A3C_STUB(0x132F1ECA, sceAtracReinit)
+#else
+    A3C_STUB(0x644E5607, sceAtracResetPlayPosition)
+    A3C_STUB(0xA2BBA8BE, sceAtracGetSoundSample)
+#endif
     A3C_STUB(0x36FAABFB, sceAtracGetNextSample)
     A3C_STUB(0x5D268707, sceAtracGetStreamDataInfo)
     A3C_STUB(0x61EB33F5, sceAtracReleaseAtracID)
@@ -14988,7 +15444,21 @@ __asm__(
     A3C_STUB(0xFAA4F89B, sceAtracGetLoopStatus)
     ".text\n");
 int sceAtracSetData(int id, void *data, uint32_t bytes);
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
 int sceAtracReinit(int at3, int at3plus);
+#else
+int sceAtracResetPlayPosition(int id, uint32_t sample, uint32_t first, uint32_t second);
+int sceAtracGetSoundSample(int id, uint32_t *end, uint32_t *loop_start, uint32_t *loop_end);
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+int sceAtracSetHalfwayBufferAndGetID(void *data, uint32_t bytes, uint32_t buffer_bytes);
+int sceAtracSetHalfwayBuffer(int id, void *data, uint32_t bytes, uint32_t buffer_bytes);
+int sceAtracSetDataAndGetID(void *data, uint32_t bytes);
+int sceAtracSetSecondBuffer(int id, void *data, uint32_t bytes);
+int sceAtracGetSecondBufferInfo(int id, uint32_t *position, uint32_t *bytes);
+int sceAtracGetInternalErrorInfo(int id, uint32_t *error);
+int sceAtracIsSecondBufferNeeded(int id);
+#endif
 int sceAtracGetNextSample(int id, uint32_t *samples);
 int sceAtracGetStreamDataInfo(int id, uint32_t *write, uint32_t *writable, uint32_t *read_offset);
 int sceAtracReleaseAtracID(int id);
@@ -15009,7 +15479,7 @@ static uint32_t s_a3c_records;
 static void a3c_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
     char line[640];
     int used = snprintf(line, sizeof(line),
-                        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-004 case_id=%s status=%s result=0x00000000",
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" A3C_TEST_ID " case_id=%s status=%s result=0x00000000",
                         case_id, ok ? "PASS" : "SKIP");
     for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
         used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
@@ -15036,8 +15506,10 @@ static void a3c_unit(unsigned char *unit, uint32_t tag) {
     int m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const int amp = (int)(12u + tag % 19u);
     uint32_t bit = 0u;
-    m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
-    m[(tag % 8u) ^ 4u] = 6;
+    if (tag != A3C_SILENT) {
+        m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
+        m[(tag % 8u) ^ 4u] = 6;
+    }
     a3c_bits(unit, &bit, 0x28u, 6u);
     a3c_bits(unit, &bit, 0u, 15u);
     a3c_bits(unit, &bit, 1u, 1u);
@@ -15046,51 +15518,84 @@ static void a3c_unit(unsigned char *unit, uint32_t tag) {
     for (uint32_t i = 0; i < 8u; i++) a3c_bits(unit, &bit, (uint32_t)m[i] & 0x3fu, 6u);
 }
 
-/* Builds the track; loop_end 0 leaves the smpl chunk out. Returns its bytes. *header: where the frames start. */
-static uint32_t a3c_build(uint32_t frames, uint32_t samples, uint32_t delay, uint32_t loop_start, uint32_t loop_end,
-                          uint32_t *header) {
+/* A track to build: `silent` frames without sound, then `frames`. fact: the fact chunk's bytes (4: the sample count
+   alone; 8 and 12: one and two offsets), A3C_NO_FACT for none. loop_end 0 leaves the smpl chunk out. */
+typedef struct {
+    uint32_t codec, frames, silent, fact, offset, offset2, samples, loop_start, loop_end;
+} A3cTrack;
+
+/* Builds the track. Returns its bytes. *header: where the frames start. An ATRAC3plus frame here is the block list's
+   terminator alone, which has no sound. */
+static uint32_t a3c_track(const A3cTrack *t, uint32_t *header) {
+    static const unsigned char plus_tail[20] = {0xbf, 0xaa, 0x23, 0xe9, 0x58, 0xcb, 0x71, 0x44, 0xa1, 0x19, 0xff, 0xfa,
+                                                0x01, 0xe4, 0xce, 0x62, 0x01, 0x00, 0x28, 0x22};
+    const int plus = t->codec == 0x1000u;
+    const uint32_t frames = t->silent + t->frames, frame = plus ? A3C_PLUS_FRAME : A3C_FRAME;
     unsigned char *h = s_a3c_track;
+    uint32_t at = plus ? 72u : 52u;
     memset(s_a3c_track, 0, sizeof(s_a3c_track));
     memcpy(h, "RIFF", 4);
     memcpy(h + 8, "WAVEfmt ", 8);
-    a3c_put(h + 16, 32u, 4u);
-    a3c_put(h + 20, 0x0270u, 2u);
+    a3c_put(h + 16, at - 20u, 4u);
+    a3c_put(h + 20, plus ? 0xfffeu : 0x0270u, 2u);
     a3c_put(h + 22, 2u, 2u);
     a3c_put(h + 24, 44100u, 4u);
-    a3c_put(h + 28, 13230u, 4u);
-    a3c_put(h + 32, A3C_FRAME, 2u);
-    a3c_put(h + 36, 14u, 2u);
-    a3c_put(h + 38, 1u, 2u);
-    a3c_put(h + 40, 4096u, 4u);
-    a3c_put(h + 48, 1u, 2u);
-    memcpy(h + 52, "fact", 4);
-    a3c_put(h + 56, 8u, 4u);
-    a3c_put(h + 60, samples, 4u);
-    a3c_put(h + 64, delay, 4u);
-    uint32_t at = 68u;
-    if (loop_end != 0u) {
+    a3c_put(h + 28, plus ? 6029u : 13230u, 4u);
+    a3c_put(h + 32, frame, 2u);
+    a3c_put(h + 36, plus ? 34u : 14u, 2u);
+    if (plus) {
+        a3c_put(h + 38, 2048u, 2u);
+        a3c_put(h + 40, 3u, 4u);
+        memcpy(h + 44, plus_tail, sizeof(plus_tail));
+    } else {
+        a3c_put(h + 38, 1u, 2u);
+        a3c_put(h + 40, 4096u, 4u);
+        a3c_put(h + 48, 1u, 2u);
+    }
+    if (t->fact != A3C_NO_FACT) {
+        memcpy(h + at, "fact", 4);
+        a3c_put(h + at + 4u, t->fact, 4u);
+        a3c_put(h + at + 8u, t->samples, 4u);
+        if (t->fact >= 8u) a3c_put(h + at + 12u, t->offset, 4u);
+        if (t->fact >= 12u) a3c_put(h + at + 16u, t->offset2, 4u);
+        at += 8u + t->fact;
+    }
+    if (t->loop_end != 0u) {
         memcpy(h + at, "smpl", 4);
         a3c_put(h + at + 4u, 60u, 4u);
         a3c_put(h + at + 8u + 12u, 60u, 4u);
         a3c_put(h + at + 8u + 28u, 1u, 4u);
-        a3c_put(h + at + 8u + 44u, loop_start, 4u);
-        a3c_put(h + at + 8u + 48u, loop_end, 4u);
+        a3c_put(h + at + 8u + 44u, t->loop_start, 4u);
+        a3c_put(h + at + 8u + 48u, t->loop_end, 4u);
         at += 68u;
     }
     memcpy(h + at, "data", 4);
-    a3c_put(h + at + 4u, frames * A3C_FRAME, 4u);
+    a3c_put(h + at + 4u, frames * frame, 4u);
     at += 8u;
-    a3c_put(h + 4, at + frames * A3C_FRAME - 8u, 4u);
+    a3c_put(h + 4, at + frames * frame - 8u, 4u);
     for (uint32_t f = 0; f < frames; f++) {
-        a3c_unit(h + at + f * A3C_FRAME, 3u * f + 1u);
-        a3c_unit(h + at + f * A3C_FRAME + A3C_FRAME / 2u, 3u * f + 2u);
+        unsigned char *unit = h + at + f * frame;
+        const uint32_t tag = f < t->silent ? A3C_SILENT : 3u * (f - t->silent);
+        if (plus) {
+            unit[0] = 0x60u;
+            continue;
+        }
+        a3c_unit(unit, tag == A3C_SILENT ? tag : tag + 1u);
+        a3c_unit(unit + A3C_FRAME / 2u, tag == A3C_SILENT ? tag : tag + 2u);
     }
     *header = at;
-    return at + frames * A3C_FRAME;
+    return at + frames * frame;
 }
 
 static void a3c_fill(uint32_t *w, uint32_t value) {
     for (uint32_t i = 0; i < 16u; i++) w[i] = value;
+}
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+static uint32_t a3c_build(uint32_t frames, uint32_t samples, uint32_t delay, uint32_t loop_start, uint32_t loop_end,
+                          uint32_t *header) {
+    const A3cTrack t = {0x1001u, frames, 0u, 8u, delay, 0u, samples, loop_start, loop_end};
+    return a3c_track(&t, header);
 }
 
 /* Words 3 to 14 of a decode record: the state after the call. */
@@ -15419,6 +15924,531 @@ static void run_at3_calls(int emulated) {
     probe_step(emulated, "at3-calls", "park");
     probe_teardown(emulated);
 }
+#else
+#define A3S_SPF 1024u
+#define A3S_REF_FRAMES 14u
+/* The reference starts at file sample 1093 of its track, 955 pairs before frame 0's first. */
+#define A3S_LEAD 955u
+#define A3S_REF_PAIRS (A3S_REF_FRAMES * A3S_SPF + A3S_LEAD)
+#define A3S_MATCH 32u
+#define A3S_NOWHERE 0x80000000u
+
+static short s_a3s_ref[2u * A3S_REF_PAIRS] __attribute__((aligned(64)));
+static uint32_t s_a3s_pairs;
+
+static uint32_t a3s_hash(const short *pcm, uint32_t pairs) {
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < pairs * 2u; i++) {
+        const uint32_t v = (uint32_t)(uint16_t)pcm[i];
+        hash = (hash ^ (v & 0xffu)) * 16777619u;
+        hash = (hash ^ (v >> 8)) * 16777619u;
+    }
+    return hash;
+}
+
+/* The one place of `n` pairs in the reference, A3S_NOWHERE for none or more than one. */
+static uint32_t a3s_find(const short *pcm, uint32_t n) {
+    uint32_t at = A3S_NOWHERE;
+    for (uint32_t i = 0; n != 0u && i + n <= s_a3s_pairs; i++) {
+        if (memcmp(&s_a3s_ref[2u * i], pcm, n * 2u * sizeof(short)) != 0) continue;
+        if (at != A3S_NOWHERE) return A3S_NOWHERE;
+        at = i - A3S_LEAD;
+    }
+    return at;
+}
+
+static void a3s_reference(int emulated, int ok) {
+    const A3cTrack t = {0x1001u, A3S_REF_FRAMES, 2u, 8u, 1024u, 0u, A3S_REF_PAIRS, 0u, 0u};
+    uint32_t w[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u}, header = 0u;
+    if (ok) {
+        const uint32_t bytes = a3c_track(&t, &header);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, A3S_CASE, "ref");
+        const int id = sceAtracGetAtracID(0x1001u);
+        w[0] = id >= 0 ? (uint32_t)sceAtracSetData(id, s_a3c_track, bytes) : (uint32_t)id;
+        while (w[0] == 0u && w[4] == 0u && w[5] == 0u && w[1] < A3S_REF_FRAMES + 4u) {
+            uint32_t samples = 0u, remain = 0u;
+            w[4] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &samples, &w[5], &remain);
+            w[1]++;
+            if (w[4] != 0u || samples > A3S_REF_PAIRS - s_a3s_pairs) break;
+            memcpy(&s_a3s_ref[2u * s_a3s_pairs], s_a3c_pcm, samples * 2u * sizeof(short));
+            s_a3s_pairs += samples;
+        }
+        w[2] = s_a3s_pairs;
+        while (w[3] < s_a3s_pairs * 2u && s_a3s_ref[w[3]] == 0) w[3]++;
+        w[3] /= 2u;
+        w[6] = a3s_hash(s_a3s_ref, s_a3s_pairs);
+        if (id >= 0) (void)sceAtracReleaseAtracID(id);
+    }
+    a3c_record(emulated, A3S_CASE "-ref", ok, w, 7u);
+}
+
+/* The state words of both records: remaining frames are the caller's; from w[0] on the next samples, the next decode
+   position, the loops left and their status, the write offset, the writable bytes and the read offset. */
+static void a3s_state(int id, uint32_t *w) {
+    uint32_t write = A3C_UNTOUCHED;
+    for (uint32_t i = 0; i < 7u; i++) w[i] = A3C_UNTOUCHED;
+    (void)sceAtracGetNextSample(id, &w[0]);
+    (void)sceAtracGetNextDecodePosition(id, &w[1]);
+    (void)sceAtracGetLoopStatus(id, &w[2], &w[3]);
+    (void)sceAtracGetStreamDataInfo(id, &write, &w[5], &w[6]);
+    w[4] = write == A3C_UNTOUCHED ? write : write - (uint32_t)(uintptr_t)s_a3c_buffer;
+}
+
+static void a3s_decode(int id, uint32_t *w) {
+    uint32_t samples = A3C_UNTOUCHED, end = A3C_UNTOUCHED, remain = A3C_UNTOUCHED;
+    memset(s_a3c_pcm, 0, sizeof(s_a3c_pcm));
+    w[0] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &samples, &end, &remain);
+    w[1] = samples;
+    w[2] = end;
+    w[3] = remain;
+    a3s_state(id, &w[4]);
+    const uint32_t pairs = samples <= 2048u ? samples : 0u, n = pairs < A3S_MATCH ? pairs : A3S_MATCH;
+    w[11] = a3s_find(s_a3c_pcm, n);
+    w[12] = a3s_find(&s_a3c_pcm[2u * (pairs - n)], n);
+    if (w[12] != A3S_NOWHERE) w[12] -= pairs - n;
+    w[13] = w[14] = 0u;
+    for (uint32_t i = 0; i < pairs; i++) {
+        const uint32_t at = w[12] + A3S_LEAD + i;
+        uint32_t differs = w[12] == A3S_NOWHERE || at >= s_a3s_pairs;
+        for (uint32_t c = 0; c < 2u && !(w[12] == A3S_NOWHERE || at >= s_a3s_pairs); c++) {
+            const int d = (int)s_a3c_pcm[2u * i + c] - (int)s_a3s_ref[2u * at + c];
+            const uint32_t size = (uint32_t)(d < 0 ? -d : d);
+            if (size != 0u) differs = 1u;
+            if (size > w[14]) w[14] = size;
+        }
+        w[13] += differs;
+    }
+    w[15] = a3s_hash(s_a3c_pcm, pairs);
+}
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
+typedef struct {
+    const char *name;
+    A3cTrack track;
+    uint32_t buffer;      /* frames given to SetData; 0: the whole track */
+    int loops;            /* SetLoopNum's argument; not called without a loop in the file */
+    uint32_t seek;        /* ResetPlayPosition's sample; 0: not called */
+    uint32_t decodes;
+} A3sPlay;
+static const A3sPlay k_a3s_plays[] = {
+    {"w-f8-1024", {0x1001u, 10u, 0u, 8u, 1024u, 0u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f8-0", {0x1001u, 10u, 0u, 8u, 0u, 0u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f4", {0x1001u, 10u, 0u, 4u, 0u, 0u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-1024-1208", {0x1001u, 10u, 0u, 12u, 1024u, 1208u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-1208-1024", {0x1001u, 10u, 0u, 12u, 1208u, 1024u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-1024-1024", {0x1001u, 10u, 0u, 12u, 1024u, 1024u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-1024-2500", {0x1001u, 10u, 0u, 12u, 1024u, 2500u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-2500-1024", {0x1001u, 10u, 0u, 12u, 2500u, 1024u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-0-1208", {0x1001u, 10u, 0u, 12u, 0u, 1208u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-1024-0", {0x1001u, 10u, 0u, 12u, 1024u, 0u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-500-1024", {0x1001u, 10u, 0u, 12u, 500u, 1024u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f12-1024-500", {0x1001u, 10u, 0u, 12u, 1024u, 500u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f16-1024-1208", {0x1001u, 10u, 0u, 16u, 1024u, 1208u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-f8-500", {0x1001u, 10u, 0u, 8u, 500u, 0u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"w-none", {0x1001u, 10u, 0u, A3C_NO_FACT, 0u, 0u, 6000u, 0u, 0u}, 0u, 0, 0u, 8u},
+    {"k-f8-1024", {0x1001u, 10u, 0u, 8u, 1024u, 0u, 6000u, 0u, 0u}, 0u, 0, 3000u, 2u},
+    {"k-f4", {0x1001u, 10u, 0u, 4u, 0u, 0u, 6000u, 0u, 0u}, 0u, 0, 3000u, 2u},
+    {"k-f12-1024-1208", {0x1001u, 10u, 0u, 12u, 1024u, 1208u, 6000u, 0u, 0u}, 0u, 0, 3000u, 2u},
+    {"k-f8-500", {0x1001u, 10u, 0u, 8u, 500u, 0u, 6000u, 0u, 0u}, 0u, 0, 3000u, 2u},
+    {"l-f8-1024", {0x1001u, 10u, 0u, 8u, 1024u, 0u, 8000u, 3072u, 7167u}, 0u, 1, 0u, 15u},
+    {"l-f8-0", {0x1001u, 10u, 0u, 8u, 0u, 0u, 8000u, 3072u, 7167u}, 0u, 1, 0u, 15u},
+    {"l-f4", {0x1001u, 10u, 0u, 4u, 0u, 0u, 8000u, 3072u, 7167u}, 0u, 1, 0u, 15u},
+    {"l-f12-1024-1208", {0x1001u, 10u, 0u, 12u, 1024u, 1208u, 8000u, 3072u, 7167u}, 0u, 1, 0u, 15u},
+    {"l-f12-1208-1024", {0x1001u, 10u, 0u, 12u, 1208u, 1024u, 8000u, 3072u, 7167u}, 0u, 1, 0u, 15u},
+    {"s-f8-1024", {0x1001u, 14u, 0u, 8u, 1024u, 0u, 12000u, 5120u, 13023u}, 8u, 1, 0u, 23u},
+    {"s-f4-0", {0x1001u, 14u, 0u, 4u, 0u, 0u, 12000u, 5120u, 11999u}, 8u, 1, 0u, 23u},
+    {"s-f4-1024", {0x1001u, 14u, 0u, 4u, 0u, 0u, 12000u, 5120u, 13023u}, 8u, 1, 0u, 23u},
+    {"s-f12-1024", {0x1001u, 14u, 0u, 12u, 1024u, 1208u, 12000u, 5120u, 13023u}, 8u, 1, 0u, 23u},
+    {"s-f12-1208", {0x1001u, 14u, 0u, 12u, 1024u, 1208u, 12000u, 5120u, 13207u}, 8u, 1, 0u, 23u},
+    {"p-f8-2048", {0x1000u, 8u, 0u, 8u, 2048u, 0u, 9000u, 0u, 0u}, 0u, 0, 0u, 7u},
+    {"p-f4", {0x1000u, 8u, 0u, 4u, 0u, 0u, 9000u, 0u, 0u}, 0u, 0, 0u, 7u},
+    {"p-f12-2048-2232", {0x1000u, 8u, 0u, 12u, 2048u, 2232u, 9000u, 0u, 0u}, 0u, 0, 0u, 7u},
+    {"p-f12-2232-2048", {0x1000u, 8u, 0u, 12u, 2232u, 2048u, 9000u, 0u, 0u}, 0u, 0, 0u, 7u},
+    {"p-l-f8-2048", {0x1000u, 8u, 0u, 8u, 2048u, 0u, 11000u, 5000u, 10999u}, 0u, 1, 0u, 12u},
+    {"p-l-f4", {0x1000u, 8u, 0u, 4u, 0u, 0u, 11000u, 5000u, 10999u}, 0u, 1, 0u, 12u},
+    {"p-l-f12-2048-2232", {0x1000u, 8u, 0u, 12u, 2048u, 2232u, 11000u, 5000u, 10999u}, 0u, 1, 0u, 12u},
+};
+#define A3S_PLAYS (sizeof(k_a3s_plays) / sizeof(k_a3s_plays[0]))
+
+static void a3s_play(int emulated, int ok, const A3sPlay *c) {
+    char case_id[48];
+    uint32_t w[16], header = 0u, bytes = 0u;
+    int id = -1, usable = 0, past = 0;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t frame = c->track.codec == 0x1000u ? A3C_PLUS_FRAME : A3C_FRAME;
+        bytes = a3c_track(&c->track, &header);
+        const uint32_t given = c->buffer ? header + c->buffer * frame : bytes;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, "at3-starts", c->name);
+        id = sceAtracGetAtracID(c->track.codec);
+        w[0] = (uint32_t)id;
+        if (id >= 0) {
+            w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            usable = (int)w[0] >= 0;
+            if (c->track.loop_end != 0u) w[1] = (uint32_t)sceAtracSetLoopNum(id, c->loops);
+            if (c->seek != 0u && usable) w[2] = (uint32_t)sceAtracResetPlayPosition(id, c->seek, 0u, 0u);
+            w[4] = w[5] = w[6] = w[7] = A3C_UNTOUCHED;
+            w[3] = (uint32_t)sceAtracGetSoundSample(id, &w[4], &w[5], &w[6]);
+            (void)sceAtracGetRemainFrame(id, &w[7]);
+            a3s_state(id, &w[8]);
+        }
+        w[15] = given;
+    }
+    (void)snprintf(case_id, sizeof(case_id), "at3-starts-%s-open", c->name);
+    a3c_record(emulated, case_id, ok, w, 16u);
+    for (uint32_t n = 0; n < c->decodes; n++) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable && past < 3) {
+            a3s_decode(id, w);
+            if (past != 0 || w[0] != 0u || w[2] == 1u) past++;
+            if (past == 0 && w[9] != 0u && w[9] <= sizeof(s_a3c_buffer) && w[8] <= sizeof(s_a3c_buffer) - w[9] &&
+                w[10] < bytes && w[9] <= bytes - w[10]) {
+                memcpy(s_a3c_buffer + w[8], s_a3c_track + w[10], w[9]);
+                sceKernelDcacheWritebackInvalidateAll();
+                (void)sceAtracAddStreamData(id, w[9]);
+            }
+        }
+        (void)snprintf(case_id, sizeof(case_id), "at3-starts-%s-d%02u", c->name, (unsigned int)n);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+}
+
+typedef struct {
+    const char *name;
+    uint32_t codec, fact, offset, offset2;
+} A3sFit;
+static const A3sFit k_a3s_fits[] = {
+    {"f8-1024", 0x1001u, 8u, 1024u, 0u}, {"f8-0", 0x1001u, 8u, 0u, 0u}, {"f4", 0x1001u, 4u, 0u, 0u},
+    {"f12-1024-1208", 0x1001u, 12u, 1024u, 1208u}, {"f12-1208-1024", 0x1001u, 12u, 1208u, 1024u},
+    {"f12-1024-2500", 0x1001u, 12u, 1024u, 2500u}, {"f12-2500-1024", 0x1001u, 12u, 2500u, 1024u},
+    {"f12-0-1208", 0x1001u, 12u, 0u, 1208u}, {"f12-1024-0", 0x1001u, 12u, 1024u, 0u},
+    {"p-f8-2048", 0x1000u, 8u, 2048u, 0u}, {"p-f4", 0x1000u, 4u, 0u, 0u},
+    {"p-f12-2048-2232", 0x1000u, 12u, 2048u, 2232u}, {"p-f12-2232-2048", 0x1000u, 12u, 2232u, 2048u},
+};
+#define A3S_FITS (sizeof(k_a3s_fits) / sizeof(k_a3s_fits[0]))
+
+static uint32_t a3s_set(const A3sFit *c, uint32_t samples) {
+    const A3cTrack t = {c->codec, 8u, 0u, c->fact, c->offset, c->offset2, samples, 0u, 0u};
+    uint32_t header = 0u;
+    const uint32_t bytes = a3c_track(&t, &header);
+    sceKernelDcacheWritebackInvalidateAll();
+    const int id = sceAtracGetAtracID(c->codec);
+    if (id < 0) return (uint32_t)id;
+    const uint32_t rc = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+    (void)sceAtracReleaseAtracID(id);
+    return rc;
+}
+
+static void a3s_fit(int emulated, int ok, const A3sFit *c) {
+    char case_id[48];
+    uint32_t w[7] = {c->fact, c->offset, c->offset2, 0u, 0u, 0u, 0u};
+    if (ok) {
+        uint32_t taken = 1u, refused = 8u * (c->codec == 0x1000u ? 2048u : 1024u) + 1u;
+        probe_step(emulated, "at3-starts", c->name);
+        w[6] = a3s_set(c, 1u);
+        while (w[6] == 0u && refused - taken > 1u) {
+            const uint32_t middle = taken + (refused - taken) / 2u;
+            if (a3s_set(c, middle) == 0u) taken = middle; else refused = middle;
+        }
+        w[3] = taken;
+        w[4] = a3s_set(c, taken);
+        w[5] = a3s_set(c, refused);
+    }
+    (void)snprintf(case_id, sizeof(case_id), "at3-starts-fit-%s", c->name);
+    a3c_record(emulated, case_id, ok, w, 7u);
+}
+
+static void run_at3_starts(int emulated) {
+    uint32_t load[3];
+    probe_step(emulated, "at3-starts", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "at3-starts", "load-atrac3plus");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    const int id = sceAtracGetAtracID(0x1001u);
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+    load[2] = (uint32_t)id;
+    const int ok = id >= 0, plus = ok && load[1] == 0u;
+    a3c_record(emulated, "at3-starts-load", 1, load, 3u);
+    a3s_reference(emulated, ok);
+    for (uint32_t i = 0; i < A3S_PLAYS; i++)
+        a3s_play(emulated, k_a3s_plays[i].track.codec == 0x1000u ? plus : ok, &k_a3s_plays[i]);
+    for (uint32_t i = 0; i < A3S_FITS; i++) a3s_fit(emulated, k_a3s_fits[i].codec == 0x1000u ? plus : ok, &k_a3s_fits[i]);
+    const uint32_t done[1] = {s_a3c_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    a3c_record(emulated, "at3-starts-done", ok, done, 1u);
+    if (load[1] == 0u) {
+        probe_step(emulated, "at3-starts", "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "at3-starts", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "at3-starts", "park");
+    probe_teardown(emulated);
+}
+#else
+#define A3R_RIFF_ONE 1        /* A3rPlay.riff: the RIFF size is 1 */
+#define A3R_NO_CHANGE 9
+#define A3R_AT_END 0xffu
+#define A3R_SECOND_BYTES (3u * A3C_FRAME)
+static unsigned char s_a3r_second[A3R_SECOND_BYTES] __attribute__((aligned(64)));
+
+enum { A3R_NO_SECOND, A3R_SECOND, A3R_SECOND_MARKED };
+typedef struct {
+    const char *name;
+    A3cTrack track;
+    uint32_t buffer;      /* frames given to SetData; 0: the whole track */
+    int loops;            /* SetLoopNum's argument; not called without a loop in the file */
+    int riff, data;       /* bytes added to the RIFF size and to the data chunk's size */
+    int broken;           /* the frame without sound units, -1 for none */
+    uint32_t broken_bytes;   /* zeroed at the start of each of its two units */
+    uint32_t second;
+    int change;           /* a second SetLoopNum, A3R_NO_CHANGE for none, after `after` decodes or at the end */
+    uint32_t after;
+    uint32_t decodes;
+} A3rPlay;
+#define A3R_WHOLE(offset, samples) {0x1001u, 10u, 0u, 8u, offset, 0u, samples, 0u, 0u}
+#define A3R_LOOPS {0x1001u, 14u, 0u, 8u, 1024u, 0u, 12000u, 5120u, 9215u}
+#define A3R_GOOD -1, 0u
+#define A3R_ONCE A3R_NO_SECOND, A3R_NO_CHANGE, 0u
+static const A3rPlay k_a3r_plays[] = {
+    {"r-riff-f1", A3R_WHOLE(1400u, 8771u), 0u, 0, -304, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-f3", A3R_WHOLE(1400u, 8771u), 0u, 0, -912, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-head", A3R_WHOLE(1400u, 8771u), 0u, 0, -3040, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-1", A3R_WHOLE(1400u, 8771u), 0u, 0, A3R_RIFF_ONE, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-more", A3R_WHOLE(1400u, 8771u), 0u, 0, 304, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-s", {0x1001u, 14u, 0u, 8u, 1400u, 0u, 12867u, 0u, 0u}, 8u, 0, -304, 0, A3R_GOOD, A3R_ONCE, 17u},
+    {"r-data-f1", A3R_WHOLE(1400u, 9795u), 0u, 0, 0, 304, A3R_GOOD, A3R_ONCE, 13u},
+    {"r-data-f1-short", A3R_WHOLE(1400u, 8771u), 0u, 0, 0, 304, A3R_GOOD, A3R_ONCE, 12u},
+    {"t-loop", A3R_LOOPS, 8u, 1, 0, 0, A3R_GOOD, A3R_SECOND, A3R_NO_CHANGE, 0u, 20u},
+    {"t-marked", A3R_LOOPS, 8u, 1, 0, 0, A3R_GOOD, A3R_SECOND_MARKED, A3R_NO_CHANGE, 0u, 20u},
+    {"t-none", A3R_LOOPS, 8u, 0, 0, 0, A3R_GOOD, A3R_ONCE, 16u},
+    {"t-lower", A3R_LOOPS, 8u, 1, 0, 0, A3R_GOOD, A3R_SECOND, 0, 5u, 20u},
+    {"t-raise", A3R_LOOPS, 8u, 0, 0, 0, A3R_GOOD, A3R_SECOND, 1, 5u, 20u},
+    {"e-loop", {0x1001u, 10u, 0u, 8u, 1024u, 0u, 8000u, 3072u, 7167u}, 0u, 0, 0, 0, A3R_GOOD,
+     A3R_NO_SECOND, 1, A3R_AT_END, 22u},
+    {"b-none", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, A3R_GOOD, A3R_ONCE, 9u},
+    {"b-i0-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 0, 1u, A3R_ONCE, 9u},
+    {"b-z0-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z0-955", A3R_WHOLE(955u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z0-954", A3R_WHOLE(954u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z0-500", A3R_WHOLE(500u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-i0-500", A3R_WHOLE(500u, 6000u), 0u, 0, 0, 0, 0, 1u, A3R_ONCE, 9u},
+    {"b-z1-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 1, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z3-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 3, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-i3-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 3, 1u, A3R_ONCE, 9u},
+};
+#define A3R_PLAYS (sizeof(k_a3r_plays) / sizeof(k_a3r_plays[0]))
+static const uint16_t k_a3r_pieces[] = {8, 12, 20, 43, 44, 51, 52, 60, 68, 76, 100, 135, 136, 143, 144, 145, 447, 448,
+                                        1055, 1056};
+#define A3R_PIECES (sizeof(k_a3r_pieces) / sizeof(k_a3r_pieces[0]))
+
+/* 0 for an id, which is given back; otherwise the error. */
+static uint32_t a3r_id(int id) {
+    if (id < 0) return (uint32_t)id;
+    (void)sceAtracReleaseAtracID(id);
+    return 0u;
+}
+
+static void a3r_piece(int emulated, int ok, uint32_t size) {
+    static const A3cTrack t = {0x1001u, 14u, 0u, 8u, 1024u, 0u, 12000u, 5120u, 13023u};
+    char case_id[48];
+    uint32_t w[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    w[0] = size;
+    (void)snprintf(case_id, sizeof(case_id), "piece-%u", (unsigned int)size);
+    if (ok) {
+        const uint32_t bytes = a3c_track(&t, &header);
+        probe_step(emulated, A3S_CASE, case_id);
+        memcpy(s_a3c_buffer, s_a3c_track, sizeof(s_a3c_buffer));
+        sceKernelDcacheWritebackInvalidateAll();
+        int id = sceAtracGetAtracID(0x1001u);
+        w[1] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, size);
+        (void)a3r_id(id);
+        w[2] = a3r_id(sceAtracSetDataAndGetID(s_a3c_buffer, size));
+        id = sceAtracGetAtracID(0x1001u);
+        w[3] = (uint32_t)sceAtracSetHalfwayBuffer(id, s_a3c_buffer, size, bytes);
+        if (w[3] == 0u) {
+            (void)sceAtracGetStreamDataInfo(id, &w[5], &w[6], &w[7]);
+            w[5] -= (uint32_t)(uintptr_t)s_a3c_buffer;
+        }
+        (void)a3r_id(id);
+        w[4] = a3r_id(sceAtracSetHalfwayBufferAndGetID(s_a3c_buffer, size, bytes));
+    }
+    (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-piece-%u", (unsigned int)size);
+    a3c_record(emulated, case_id, ok, w, 8u);
+}
+
+/* What a refused SetData leaves of the track its id holds. */
+static void a3r_kept(int emulated, int ok) {
+    static const A3cTrack good = A3R_WHOLE(1024u, 6000u), refused = A3R_WHOLE(1024u, 9148u);
+    uint32_t w[16], d[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_track(&good, &header);
+        probe_step(emulated, A3S_CASE, "kept");
+        memcpy(s_a3c_buffer, s_a3c_track, bytes);
+        sceKernelDcacheWritebackInvalidateAll();
+        const int id = sceAtracGetAtracID(0x1001u);
+        w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, bytes);
+        a3s_decode(id, d);
+        w[1] = d[0];
+        w[2] = d[1];
+        (void)a3c_track(&refused, &header);
+        sceKernelDcacheWritebackInvalidateAll();
+        w[3] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+        a3s_state(id, &w[4]);
+        a3s_decode(id, d);
+        for (uint32_t i = 0; i < 4u; i++) w[11u + i] = d[i];
+        w[15] = d[11];
+        (void)a3r_id(id);
+    }
+    a3c_record(emulated, A3S_CASE "-kept", ok, w, 16u);
+}
+
+/* The sample pairs behind the first `pairs` that the last decode changed; a3s_decode clears them before. */
+static uint32_t a3r_behind(uint32_t pairs) {
+    uint32_t changed = 0u;
+    for (uint32_t i = pairs <= 2048u ? pairs : 0u; i < 2048u; i++)
+        changed += s_a3c_pcm[2u * i] != 0 || s_a3c_pcm[2u * i + 1u] != 0;
+    return changed;
+}
+
+static void a3r_second(int id, const A3rPlay *c, uint32_t header, uint32_t bytes, uint32_t *w) {
+    uint32_t samples = A3C_UNTOUCHED, end = 0u, remain = 0u;
+    w[0] = (uint32_t)sceAtracIsSecondBufferNeeded(id);
+    w[2] = w[3] = w[10] = w[11] = A3C_UNTOUCHED;
+    w[1] = (uint32_t)sceAtracGetSecondBufferInfo(id, &w[2], &w[3]);
+    w[4] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &samples, &end, &remain);
+    w[5] = samples;
+    const uint32_t from = c->second == A3R_SECOND_MARKED ? header + A3C_FRAME : w[2];
+    memset(s_a3r_second, 0, sizeof(s_a3r_second));
+    if (from < bytes)
+        memcpy(s_a3r_second, s_a3c_track + from, bytes - from < A3R_SECOND_BYTES ? bytes - from : A3R_SECOND_BYTES);
+    sceKernelDcacheWritebackInvalidateAll();
+    w[6] = (uint32_t)sceAtracSetSecondBuffer(id, s_a3r_second, A3R_SECOND_BYTES - 1u);
+    w[7] = (uint32_t)sceAtracSetSecondBuffer(id, s_a3r_second, A3R_SECOND_BYTES);
+    w[8] = (uint32_t)sceAtracIsSecondBufferNeeded(id);
+    w[9] = (uint32_t)sceAtracGetSecondBufferInfo(id, &w[10], &w[11]);
+    (void)sceAtracGetStreamDataInfo(id, &w[12], &w[13], &w[14]);
+    w[12] -= (uint32_t)(uintptr_t)s_a3c_buffer;
+}
+
+static void a3r_play(int emulated, int ok, const A3rPlay *c) {
+    char case_id[48];
+    uint32_t w[16], after[16], d[16], header = 0u, bytes = 0u, late = c->change == A3R_NO_CHANGE;
+    int id = -1, usable = 0, past = 0;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    a3c_fill(after, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        bytes = a3c_track(&c->track, &header);
+        a3c_put(s_a3c_track + 4, c->riff == A3R_RIFF_ONE ? 1u : bytes - 8u + (uint32_t)c->riff, 4u);
+        a3c_put(s_a3c_track + header - 4u, bytes - header + (uint32_t)c->data, 4u);
+        for (uint32_t unit = 0; c->broken >= 0 && unit < 2u; unit++)
+            memset(s_a3c_track + header + (uint32_t)c->broken * A3C_FRAME + unit * (A3C_FRAME / 2u), 0, c->broken_bytes);
+        const uint32_t given = c->buffer ? header + c->buffer * A3C_FRAME : bytes;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, A3S_CASE, c->name);
+        id = sceAtracGetAtracID(0x1001u);
+        w[0] = (uint32_t)id;
+        if (id >= 0) {
+            w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            usable = (int)w[0] >= 0;
+            if (c->track.loop_end != 0u) w[1] = (uint32_t)sceAtracSetLoopNum(id, c->loops);
+            w[4] = w[5] = w[6] = w[7] = A3C_UNTOUCHED;
+            w[3] = (uint32_t)sceAtracGetSoundSample(id, &w[4], &w[5], &w[6]);
+            (void)sceAtracGetRemainFrame(id, &w[7]);
+            a3s_state(id, &w[8]);
+        }
+        w[15] = given;
+    }
+    (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-open", c->name);
+    a3c_record(emulated, case_id, ok, w, 16u);
+    if (c->second != A3R_NO_SECOND) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable) a3r_second(id, c, header, bytes, w);
+        (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-second", c->name);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (usable) after[10] = 0u;
+    for (uint32_t n = 0; n < c->decodes; n++) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable && past < 3) {
+            if (!late && (c->after == A3R_AT_END ? past != 0 : n >= c->after)) {
+                after[2] = (uint32_t)sceAtracSetLoopNum(id, c->change);
+                late = 1u;
+                past = 0;
+            }
+            a3s_decode(id, w);
+            const uint32_t behind = a3r_behind(w[1]);
+            if (n == 0u) after[8] = behind;
+            if (w[0] == 0u && w[1] != 0u) after[9] = behind;
+            if (behind > after[10]) after[10] = behind;
+            if (past != 0 || w[0] != 0u || w[2] == 1u) past++;
+            if (past == 0 && w[9] != 0u && w[9] <= sizeof(s_a3c_buffer) && w[8] <= sizeof(s_a3c_buffer) - w[9] &&
+                w[10] < bytes && w[9] <= bytes - w[10]) {
+                memcpy(s_a3c_buffer + w[8], s_a3c_track + w[10], w[9]);
+                sceKernelDcacheWritebackInvalidateAll();
+                (void)sceAtracAddStreamData(id, w[9]);
+            }
+        }
+        (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-d%02u", c->name, (unsigned int)n);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (usable) {
+        after[1] = A3C_UNTOUCHED;
+        after[0] = (uint32_t)sceAtracGetInternalErrorInfo(id, &after[1]);
+        if (c->buffer == 0u) {
+            after[3] = (uint32_t)sceAtracResetPlayPosition(id, 4096u, 0u, 0u);
+            a3s_decode(id, d);
+            for (uint32_t i = 0; i < 4u; i++) after[4u + i] = d[i];
+            after[11] = d[11];
+        }
+    }
+    (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-after", c->name);
+    a3c_record(emulated, case_id, ok, after, 12u);
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+}
+
+static void run_at3_refusals(int emulated) {
+    uint32_t load[3];
+    probe_step(emulated, A3S_CASE, "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, A3S_CASE, "load-atrac3plus");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    const int id = sceAtracGetAtracID(0x1001u);
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+    load[2] = (uint32_t)id;
+    const int ok = id >= 0;
+    a3c_record(emulated, A3S_CASE "-load", 1, load, 3u);
+    a3s_reference(emulated, ok);
+    for (uint32_t i = 0; i < A3R_PIECES; i++) a3r_piece(emulated, ok, k_a3r_pieces[i]);
+    a3r_kept(emulated, ok);
+    for (uint32_t i = 0; i < A3R_PLAYS; i++) a3r_play(emulated, ok, &k_a3r_plays[i]);
+    const uint32_t done[1] = {s_a3c_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    a3c_record(emulated, A3S_CASE "-done", ok, done, 1u);
+    if (load[1] == 0u) {
+        probe_step(emulated, A3S_CASE, "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, A3S_CASE, "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, A3S_CASE, "park");
+    probe_teardown(emulated);
+}
+#endif
+#endif
 #endif
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
@@ -15602,8 +16632,8 @@ static void run_audio_chan(int emulated) {
    sas-voice (226): no effect; a voice at pitches between two samples, volumes that round, envelopes of every curve, and
    what is heard around a pause, a key-off, a second key-on, a sound's end and a change of pitch, volume or sound.
 
-   The case ends in time: no cell starts more than SAS_REV_TIME_US after the first one (it is then recorded with
-   0xfffffffd in out1), a cell runs at most 640 grains, and there is no wait.
+   After SAS_REV_TIME_US from setup, a late cell records 0xfffffffd in out1. An effect cell runs at most
+   256 grains, a noise cell 640 and a voice cell 1024 (curve-p1).
 
    Records (test_id PSP-SAS-009 for sas-rev, PSP-SAS-010 for sas-rev-set, PSP-SAS-012 for sas-voice), the fixed sequence parse_golden registers:
    - <case>-load (4 words: AVCODEC load, SASCORE load, init, grain).
@@ -18220,7 +19250,7 @@ int main(int argc, char *argv[]) {
     run_ge_break_continue(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SYNC_IDS
     run_ge_sync_ids(emulated);
-#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
     run_ge_signal(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
@@ -18230,6 +19260,10 @@ int main(int argc, char *argv[]) {
     run_kernel_misc(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
     run_sysclock_null(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_MORE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_RISK
+    run_sysclock_more(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_MS_FREE
+    run_ms_free(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_LLSC_LINK
     run_llsc_link(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_FPU_CC
@@ -18282,6 +19316,10 @@ int main(int argc, char *argv[]) {
     run_sas_rest(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
     run_at3_calls(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
+    run_at3_starts(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+    run_at3_refusals(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
     run_audio_chan(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \

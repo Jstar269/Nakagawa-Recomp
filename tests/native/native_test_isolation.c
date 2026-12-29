@@ -21,6 +21,9 @@
  */
 
 #if !defined(_WIN32) && !defined(_WIN64)
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -49,7 +52,9 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -359,6 +364,14 @@ void native_test_create_root(const char *tag) {
         created = result == 1;
     }
     assert(created);
+#if defined(__APPLE__)
+    /* The temporary folder is under /var, a link to /private/var, and the code under test
+       reports the real path. */
+    char resolved_root[NATIVE_TEST_PATH_MAX];
+    if (nk_platform_real_path(g_test_root, resolved_root, sizeof(resolved_root))) {
+        memcpy(g_test_root, resolved_root, strlen(resolved_root) + 1u);
+    }
+#endif
     g_test_root_owned = true;
     (void)atexit(cleanup_test_root);
 }
@@ -729,3 +742,22 @@ const char *native_test_get_real_config_probe(void) {
 const char *native_test_get_real_config_probe_at(size_t index) {
     return index < g_real_config_count ? g_real_config[index].path : "";
 }
+
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static int g_unstoppable;
+
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real) {
+    assert(!g_unstoppable && process->is_active && process->process_id > 0);
+    *real = *process;
+    g_unstoppable = process->process_id;
+    nk_platform_test_set_unstoppable(g_unstoppable);
+}
+
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real) {
+    /* The handle was the child's own all along; a session that let go of it has closed it. */
+    assert(g_unstoppable > 0 && real->process_id == g_unstoppable);
+    assert(process->process_id == 0 || process->process_id == g_unstoppable);
+    nk_platform_test_set_unstoppable(0);
+    g_unstoppable = 0;
+}
+#endif

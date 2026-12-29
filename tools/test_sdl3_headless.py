@@ -13,7 +13,7 @@ native job builds the stand-in; this module is what does:
   two targets stop by name rather than build nothing;
 * the stand-in's own contract check (`sdl3-headless-selftest`) builds and passes with gcc.
   ``SDL3_PROVIDER=none`` on the command line stands for a host without SDL3, so the target
-  builds the same way on a host that has one: it compiles only the stand-in and its selftest,
+  builds the same way on a host that has one. The scheduler also runs with the stand-in,
   whose forwarding headers come before any installed SDL3 on the include path, and the
   selftest's first check fails if a real SDL3 header was read instead.
 
@@ -142,6 +142,11 @@ class PosixHeadlessSwitchTests(unittest.TestCase):
                     self.assertEqual(len(links), 1, result.stdout)
                     self.assertNotIn("-lSDL3", links[0])
                     self.assertNotIn("-lvulkan", links[0])
+
+    def test_scheduler_with_the_stand_in(self) -> None:
+        result = self.make("NK_HEADLESS_SDL3=1", *SDL3_ABSENT, "sched-selftest-one", timeout=600)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout + result.stderr, r"sched_selftest: [1-9][0-9]* checks, 0 failures")
 
     def test_the_stand_in_selftest_builds_and_passes(self) -> None:
         result = self.make("NK_HEADLESS_SDL3=1", *SDL3_ABSENT, "sdl3-headless-selftest", timeout=600)

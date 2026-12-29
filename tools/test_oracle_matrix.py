@@ -448,6 +448,7 @@ class PlanValidationTests(MatrixTestCase):
         case = {"case_id": "delay-zero", "timeout_seconds": 60}
         self.refuses("duplicate case id", [case, case])
         self.refuses("retired", [{"case_id": "hle-null-out-pointers", "timeout_seconds": 60}])
+        self.refuses("retired", [{"case_id": "sysclock-risk", "timeout_seconds": 60}])
         self.refuses("needs timeout_seconds 180", [{"case_id": "ge-timing", "timeout_seconds": 60}])
         self.refuses("timeout_seconds must be", [{"case_id": "delay-zero", "timeout_seconds": 0}])
         self.refuses("timeout_seconds must be", [{"case_id": "delay-zero", "timeout_seconds": 7200}])

@@ -831,6 +831,17 @@ class SmokeCheckTests(unittest.TestCase):
         self.refused("SILENT", check, evidence(log(44000, 900)))
         self.refused("NO_AUDIO_MIX", check, evidence("AUDIODUMP: writing device mix to mix.wav (44100Hz)\n"))
 
+    def test_hosted_samples_reject_an_unchanged_picture_and_silence(self) -> None:
+        programs = {p["id"]: p for p in homebrew_corpus.load_corpus()["programs"]}
+        silent = "AUDIODUMP: mix.wav rate=44100 channels=2 frames=44100 silent_frames=44100 peak=0 dropped_frames=0\n"
+        evidence = homebrew_corpus.RunEvidence(self.PRESS + silent, dict.fromkeys(range(2, 20, 2), picture(300)))
+        for name, boundary in (("controller-basic", "PICTURE_UNCHANGED"), ("audio-polyphonic", "SILENT")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                host = homebrew_corpus.SmokeHost(Path(tmp), Path(tmp), None, sys.executable)
+                with patch.object(homebrew_corpus, "_play", return_value=evidence):
+                    result = homebrew_corpus.smoke_program(host, programs[name])
+                self.assertEqual((result["status"], result.get("boundary")), ("FAIL", boundary))
+
     def test_a_save_must_be_stored_and_then_loaded_back(self) -> None:
         check = homebrew_corpus.check_save_round_trip
         with tempfile.TemporaryDirectory(prefix="nk-corpus-save-") as tmp:

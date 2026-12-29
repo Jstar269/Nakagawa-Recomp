@@ -30,6 +30,7 @@ from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 import importlib.util
 import io
+import json
 import re
 import shutil
 import struct
@@ -1689,10 +1690,13 @@ class MainModuleRecordTest(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
         outputs = {}
         for label, exports in (("with", ((0x11, 0x08804000),)), ("without", ())):
-            out_c = os.path.join(out_dir, f"{label}_recomp.c")
+            out_c, report = (os.path.join(out_dir, f"{label}_{name}") for name in ("recomp.c", "cfg.json"))
             with unittest.mock.patch("imports.function_exports", return_value=exports):
-                self.assertEqual(codegen.main(["codegen.py", self._write(_elf(_text())), out_c]), 0)
+                self.assertEqual(codegen.main(["codegen.py", self._write(_elf(_text())), out_c,
+                                               f"--cfg-report={report}"]), 0)
             outputs[label] = Path(out_c).read_text(encoding="ascii")
+            self.assertEqual(json.loads(Path(report).read_text(encoding="ascii"))["exports"],
+                             [{"address": address, "nid": nid} for nid, address in exports])
         self.assertIn("    { 0x00000011u, 0x08804000u },", outputs["with"])
         self.assertIn("    sr_main_func_exports_register(sr_main_func_exports, 1u);", outputs["with"])
         self.assertNotIn("sr_main_func_exports", outputs["without"])

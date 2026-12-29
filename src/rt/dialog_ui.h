@@ -39,6 +39,7 @@
 #define SR_DIALOG_UI_H
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "msgdialog_overlay.h"
@@ -55,6 +56,104 @@ static inline int dialog_ui_wanted(const char *setting, int interactive, int win
     if (setting && setting[0]) return strcmp(setting, "0") != 0;
     return interactive && !window_hidden && !automation;
 }
+
+/* The smallest game window a person can make, in the window's own units: the size of the PSP's
+ * picture. Every dialog, save list and keyboard is drawn whole at it, at a size that can be read
+ * (ace_ui_selftest). The presenters set it as the window's minimum size; where the system gives
+ * a smaller window all the same, the dialogs are drawn smaller, down to the layout's floor. */
+#define DIALOG_UI_WINDOW_MIN_W 480
+#define DIALOG_UI_WINDOW_MIN_H 272
+
+/* What becomes of a dialog in this kind of run. */
+typedef enum {
+    DIALOG_UI_AT_ONCE,   /* nobody is asked: the default answer, at the first Update */
+    DIALOG_UI_WINDOW,    /* the window shows it and waits */
+    DIALOG_UI_UNSHOWN    /* a person sits at a window that cannot draw it: a system message box
+                          * asks it, and where none opens a question gets No (#5899) */
+} DialogUiPath;
+
+/* `can_draw`: the presenter draws dialogs: the Vulkan window while its renderer works, and the
+ * GDI window. SR_DIALOG_UI=1 in a run without a person asks for the dialogs, not for another
+ * answer where nothing can draw them. */
+static inline DialogUiPath dialog_ui_path(const char *setting, int interactive, int window_hidden,
+                                          int automation, int can_draw) {
+    if (!dialog_ui_wanted(setting, interactive, window_hidden, automation)) return DIALOG_UI_AT_ONCE;
+    if (can_draw) return DIALOG_UI_WINDOW;
+    return dialog_ui_wanted(NULL, interactive, window_hidden, automation) ? DIALOG_UI_UNSHOWN
+                                                                          : DIALOG_UI_AT_ONCE;
+}
+
+/* Whether a system message box may ask a dialog the window cannot draw (gui.c,
+ * gui_dialog_box_show): only with a person at a visible window, the default rule. A hidden
+ * window, a headless presenter and an automated run never get one, whatever SR_DIALOG_UI says:
+ * SR_DIALOG_UI=1 asks for the drawn dialogs, and a box nobody sees would wait for ever. */
+static inline int dialog_ui_box_allowed(const char *setting, int interactive, int window_hidden,
+                                        int automation) {
+    if (setting && setting[0] && strcmp(setting, "0") == 0) return 0;
+    return dialog_ui_wanted(NULL, interactive, window_hidden, automation);
+}
+
+/* SR_WINDOW_HIDDEN, as the presenters read it: the window was made hidden for a headless route. */
+static inline int dialog_ui_window_hidden_env(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
+}
+
+/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
+ * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
+ * once, so a route recorded before there was a dialog UI still replays (#3389). A recording a
+ * person plays (SR_RECORD_PLAYED, #4969) is theirs to answer. */
+static inline int dialog_ui_automation_env(void) {
+    const char *played = getenv("SR_RECORD_PLAYED");
+    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (played && strcmp(played, "1") == 0 && strcmp(names[i], "SR_RECORD") == 0) continue;
+        if (value && value[0]) return 1;
+    }
+    return 0;
+}
+
+/* Whether nobody may be there to answer a system message box (gui.c, gui_dialog_box_allowed), the
+ * one place that asks. An automated run (above) is one; so is every run with a variable that
+ * ends it by itself, feeds it answers or input, takes its measurements unattended or puts it on
+ * the deterministic clock. A box holds the scheduler's thread, so in such a run no timed exit
+ * and no watchdog could end it. A drawn dialog does not ask this: it holds nothing, and a person
+ * who plays a save state answers it. tools/test_env_registry.py holds the list to the registry.
+ *
+ * One run with the deterministic clock is watched: the session a person plays and records. The
+ * launcher starts it with SR_RECORD, SR_RECORD_PLAYED=1 and SR_DETERMINISTIC_CLOCK=1 together
+ * (src/core/nk_launch.c, #4969), so there SR_RECORD_PLAYED=1 decides and the clock does not
+ * count. Every other name on the list still does. */
+#define DIALOG_UI_UNWATCHED_ENV(X) \
+    X("SR_DETERMINISTIC_CLOCK") X("SR_GE_CAPTURE_EXIT") X("SR_HEADLESS") \
+    X("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES") X("SR_LOADSTATE") X("SR_NOINPUT") X("SR_OSK_SCRIPT") \
+    X("SR_PERF_FRAMES") X("SR_SAVEDATA_LIST_SELECT") X("SR_SAVESTATE_AT") X("SR_VIDEOREC_START") \
+    X("SR_WATCHDOG_EXIT")
+static inline int dialog_ui_unwatched_env(void) {
+#define DIALOG_UI_UNWATCHED_NAME(name) name,
+    static const char *const names[] = { DIALOG_UI_UNWATCHED_ENV(DIALOG_UI_UNWATCHED_NAME) };
+#undef DIALOG_UI_UNWATCHED_NAME
+    const char *record = getenv("SR_RECORD"), *played = getenv("SR_RECORD_PLAYED");
+    const int person_records = record && record[0] && played && strcmp(played, "1") == 0;
+    if (dialog_ui_automation_env()) return 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (person_records && strcmp(names[i], "SR_DETERMINISTIC_CLOCK") == 0) continue;
+        if (value && value[0] && strcmp(value, "0") != 0) return 1;
+    }
+    return 0;
+}
+
+/* gui_dialog_host for a presenter that draws no dialogs and can open no message box (the
+ * Nintendo 3DS build): always 0. `person` is 1 while someone holds the device or sits at the
+ * window. Then, unless the run is hidden or automated, it first latches that the window cannot
+ * show dialogs (sr_dialog_ui_abandon), so a question nobody can see gets No and never the game's
+ * default button, a save list is cancelled (hle_utility.c, SAVEDATA_LIST_UNSEEN) and the log
+ * names the question, as at a desktop window that cannot draw (#5899). Hidden and automated runs
+ * keep the answer given at once. */
+int sr_dialog_ui_host_undrawn(int person);
 
 /* ---- the save list chooser: instance API, no host dependency ---------------------------- */
 
@@ -111,6 +210,14 @@ void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveList
  * question, which returns to the rows. */
 int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key);
 
+/* A row's words: the save's own title, else its saveName (a save named by the game name alone
+ * has neither, and takes `unnamed`); a row with no save takes `empty`. */
+static inline const char *savelist_entry_words(const SaveListEntry *e, const char *empty,
+                                               const char *unnamed) {
+    if (!e->exists) return empty;
+    return e->title[0] ? e->title : e->name[0] ? e->name : unnamed;
+}
+
 /* The top row of a frame that shows `rows` rows at once: the one a finger scrolled to, else the
  * one that keeps the cursor in the middle, always within the list and with the cursor in view.
  * Inline, as dialog_ui_wanted is. */
@@ -153,11 +260,15 @@ enum { DIALOG_TAP_NONE = -1, DIALOG_TAP_YES = 0 /* or OK */, DIALOG_TAP_NO = 1, 
  * left, top, exclusive right, exclusive bottom. A zero rectangle is empty. */
 typedef struct DialogHitMap {
     uint64_t question;                 /* sr_dialog_ui_question of the frame; 0 for no dialog */
-    int rows;                          /* rows in the whole list; 0 when no list is shown */
-    int first;                         /* the row row[0] shows */
-    int shown;                         /* rows shown at once */
+    int rows;                          /* rows in the whole list, or lines in a message that
+                                        * scrolls; 0 for neither */
+    int first;                         /* the row row[0] shows, or the first line shown */
+    int shown;                         /* rows or lines shown at once */
     int button[2][4];                  /* Yes or OK, No */
     int row[SAVELIST_PAGE_ROWS][4];
+    int text[4];                       /* where a drag scrolls a long message: its panel, down to
+                                        * the buttons */
+    float line;                        /* and how far apart its lines are */
 } DialogHitMap;
 
 static inline int dialog_hit_target(const DialogHitMap *h, double x, double y) {
@@ -198,8 +309,17 @@ const SaveListOverlay *sr_savelist_overlay_view(void);
 /* 1 while the message dialog or the save list waits for the person. */
 int sr_dialog_ui_active(void);
 
-/* A Yes/No message is awaiting its first complete presentation. It takes no answer yet. */
+/* A Yes/No message, or the save list's question, is awaiting its first complete presentation. It
+ * takes no Yes yet, and input from before that presentation is dropped. */
 int sr_dialog_ui_msg_awaiting_draw(void);
+
+/* 1 while the window does not show the dialogs as they stand: a message of any kind, the list's
+ * rows or its question was not presented yet, its cursor, a long message's lines or the list's
+ * rows moved since, or a dialog that closed is still on screen. The display then shows the
+ * current picture again (hle_display.c), because the title may show no new one while it waits. A
+ * moved cursor does not hold input back: only a question's first presentation does
+ * (sr_dialog_ui_msg_awaiting_draw). */
+int sr_dialog_ui_awaiting_draw(void);
 
 /* A message longer than its panel scrolls (#5931). The presenter wraps it, so it says after a
  * present which of its lines were shown; the session keeps the first line to show next. */
@@ -229,8 +349,8 @@ typedef struct {
  * them. While it scrolls, Up and Down move the text and Left and Right the cursor; and Yes is
  * taken only once the message's end was shown: until then Cross on Yes moves on to the next
  * lines, one panel for each frame that showed one, so nobody confirms a question whose end they
- * have not seen. No and Circle always answer. For the save list it is the rows shown, which a
- * finger scrolls by. */
+ * have not seen. A tap on OK moves on the same way (#6014); Cross on OK, No and Circle always
+ * answer. For the save list it is the rows shown, which a finger scrolls by. */
 void sr_dialog_ui_msg_lines(const DialogUiLines *lines);
 /* The message's first line to show. */
 int sr_dialog_ui_msg_top(void);
@@ -256,21 +376,29 @@ uint64_t sr_dialog_ui_question(void);
  * Like a key, it answers nothing before the question was presented. */
 void sr_dialog_ui_tap(uint64_t question, int target);
 
-/* A finger dragged the save list of `question` until row `first` is on top. */
+/* A finger dragged the save list of `question` until row `first` is on top, or its long message
+ * until line `first` is (#6014). */
 void sr_dialog_ui_scroll(uint64_t question, int first);
 
 /* Report whether a present drew and presented the open dialog (f.dialog or f.save_list in gui.c,
  * ace_ui_record + sdl3vk present; #3507). On a failed draw (drawn == 0): abandons any open message
  * dialog and save list at once so the pad returns to the title and the pause is no longer refused,
  * marks dialog drawing unavailable for the rest of the run so later dialogs answer at once, and
- * logs the failure once by name. On a successful presentation (drawn != 0), marks the current
- * Yes/No message or save-list confirmation prompt as presented so Yes may be accepted. */
+ * logs the failure once by name. On a successful presentation (drawn != 0), marks the open
+ * message, list or list question as presented as it stands, so a question may take Yes; with
+ * none open, that the window no longer shows one. */
 void sr_dialog_ui_drawn(int drawn);
+/* The person was shown the open dialog whole some other way than by a frame (the system message
+ * box, gui.c): as sr_dialog_ui_drawn(1), and a message that scrolled in the window has no lines
+ * left to show, so its Yes is taken. */
+void sr_dialog_ui_shown_whole(void);
 /* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);
 
-/* The display works but cannot show the open question whole (`why`): close this one alone, with
- * the answer an abandoned dialog gets, and say so once. The next dialog opens as usual (#5931). */
+/* The display works but cannot show the open question whole (`why`): close this one alone and say
+ * so once. A question gets No, also where the title does not take Circle, since nobody saw it
+ * whole (#5899); a message gets no answer of its own and a list no choice. The next dialog opens
+ * as usual (#5931). */
 void sr_dialog_ui_unshown(const char *why);
 
 /* 1 once a present failed to draw an open dialog in this run. */

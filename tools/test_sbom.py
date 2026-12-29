@@ -56,7 +56,7 @@ class TestSBOMTooling(unittest.TestCase):
     def test_parse_python_lockfile(self):
         packages = generate_sbom.parse_python_lockfile(
             generate_sbom.ROOT / "tools" / "requirements-lock.txt")
-        self.assertEqual(len(packages), 5)
+        self.assertEqual(len(packages), 6)
         self.assertEqual(packages[0]["name"], "compiledb")
         self.assertEqual(packages[0]["version"], "0.10.7")
         self.assertEqual(
@@ -445,6 +445,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
             [
                 "https://pypi.org/pypi/bashlex/0.18/json",
                 "https://pypi.org/pypi/click/8.5.1/json",
+                "https://pypi.org/pypi/cmake/4.5.2/json",
                 "https://pypi.org/pypi/compiledb/0.10.7/json",
                 "https://pypi.org/pypi/coverage/7.18.0/json",
                 "https://pypi.org/pypi/ruff/0.17.8/json",
@@ -456,7 +457,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
             generate_sbom._normalize_python_name(source["name"]): source
             for source in metadata["sources"]
         }
-        self.assertEqual(sum(len(source["artifacts"]) for source in sources.values()), 143)
+        self.assertEqual(sum(len(source["artifacts"]) for source in sources.values()), 162)
         self.assertEqual(
             [package["name"] for package in packages],
             [
@@ -465,6 +466,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
                 "click",
                 "bashlex",
                 "coverage",
+                "cmake",
             ],
         )
         for package in packages:

@@ -758,6 +758,38 @@ not a proof, and it does not stop:
 
 Review, hosted CI and the publication audit still apply.
 
+## Issue forms, title manifests and Ace packages
+
+The owner approved these three class rules in #5197. As for a [new page](#the-documentation-class-rule),
+`make contrib-refresh` adds the path and its usual ledger entry. No per-path admission or policy delta is
+needed. The trusted verifier checks additions only. The path must be absent and unclassified at the base
+and included at the head. Removals, exclusions and other policy changes still need authority.
+
+Each file must be UTF-8, at most 64 KiB and free of the [test rule](#the-test-file-class-rule)'s encoded
+data shapes. A name that `policy_sync.py --apply` refuses or that collides under case and Unicode folding
+stays on the per-path route.
+
+* **Issue form** (`reviewed_configuration`). Use `.github/ISSUE_TEMPLATE/<name>.yml` with lowercase words
+  joined by underscores. `config.yml` is excluded. The documentation content checks apply. Use two-space
+  YAML block mappings and lists, simple one-line values or literal blocks. Labels, assignees and projects
+  can also use simple inline lists. Use only `name`, `description`, `title`, `labels`, `assignees`, `projects`,
+  `type` and `body`. Give a name, a description and a nonempty body. Each item must have type `markdown`,
+  `textarea`, `input`, `dropdown` or `checkboxes`. Use full HTTPS links to this GitHub repository.
+  Other links, ambiguous syntax and YAML outside this subset need review.
+* **Game description** (`public_factual_metadata`). Use `assets/titles/TEST00001.json`, replacing
+  `TEST00001` with the manifest's `disc.id` (four uppercase letters and five digits).
+* **Ace package** (`reviewed_configuration`). Use `assets/enhancements/test00001-widget.json` with the
+  lowercase disc ID and kind that the publication audit requires. The published package checks apply,
+  including the disc ID match. The audit passes over an Experimental package, so the rule takes one only with
+  its hooks and declared guest addresses. One with sites, data files or file patches, or with an address, an
+  instruction or encoded bytes in its text, needs an admission. Private patch declarations stay private.
+
+Both JSON rules check keys and values for the 512-character string limit and screen decoded text too.
+Duplicate keys fail. The verifier reads the schema and runs the validator from its own trusted checkout
+(`assets/title_manifest.schema.json` and `tools/title_manifest.py`, or `assets/enhancement_package.schema.json`
+and `tools/enhancement_package.py`). A candidate cannot change those checks for itself. Review, hosted CI
+and both publication audits still apply.
+
 ## Trusted admission of a genuinely new public path
 
 `refresh-reviewed` can only re-attest bytes on a path a trusted baseline
@@ -831,7 +863,8 @@ script files, CI workflows/actions, build/packaging fragments, and pre-commit
 hook/config surfaces can never use a deterministic class even when their path
 resembles one (`ADMISSION_CLASS_ESCAPE`); a test the
 [test-file class rule](#the-test-file-class-rule) admits, or a page the
-[documentation class rule](#the-documentation-class-rule) admits, needs no admission at all. An implementation/source path
+[documentation class rule](#the-documentation-class-rule) admits, needs no admission. The same applies to
+[qualifying forms, titles and Ace packages](#issue-forms-title-manifests-and-ace-packages). An implementation/source path
 additionally requires an exact `records` entry in the external trusted detailed
 ledger, plus an authority statement declaring `origin_kind`
 (`authored_from_scratch`, `derived_adapted`, or `third_party`), an origin
@@ -871,9 +904,9 @@ gates.
 ## Step by step: a pull request that adds a public path
 
 The sections above define each command. This is the order that works for an ordinary pull request that adds or
-removes a public file, with the failure each skipped step produces. A test the
-[test-file class rule](#the-test-file-class-rule) covers, and a new page the
-[documentation class rule](#the-documentation-class-rule) covers, skips every step: `make contrib-refresh` publishes
+removes a public file, with the failure each skipped step produces. Skip these steps for a covered
+[test](#the-test-file-class-rule), [page](#the-documentation-class-rule),
+[issue form, title or Ace package](#issue-forms-title-manifests-and-ace-packages). `make contrib-refresh` publishes
 it, and the steps below concern only the pull request's other new paths. The maintainer runs these steps. A
 contributor's pull request only says where each new file came from
 ([`AGENTS.md`](../AGENTS.md#new-files-what-to-put-in-the-pull-request)) and leaves the rest to the maintainer.
@@ -1071,14 +1104,20 @@ if the batch later fails; it grants nothing a component did not already grant.
 
 A branch that adds a public path can be committed and pushed before the maintainer admits the path, so its pull
 request can open first. This is the maintainer's decision of 2026-12-01. The commit and push hooks run
-`tools/policy_sync.py` and `tools/publish_audit.py` with `--admission-pending-base origin/main`. A path is new when
+`tools/policy_sync.py`, `tools/publish_audit.py` and `tools/provenance_record_gap.py --check` with
+`--admission-pending-base origin/main`. A path is new when
 `merge-base(HEAD, origin/main)` does not carry it. For a new path, the findings that only say it is not admitted
 yet print as an `ADMISSION_PENDING` warning that names the path, and the hook passes. pre-commit shows a passing
-hook's output only when the hook sets `verbose: true`, so both hooks set it: the warning, and each hook's OK line,
+hook's output only when the hook sets `verbose: true`, so all three set it: the warning, and each hook's OK line,
 print on every `git commit`, `git push` and `python -m pre_commit run`. Those findings are:
 
 * `POLICY_UNCLASSIFIED`, and the `UNRESOLVED_PUBLIC` it causes: the profile does not list the path yet;
-* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet.
+* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet;
+* a production path without a disposition in `docs/INDEPENDENCE_CAMPAIGN.md`, while no ledger entry speaks for it. A
+  path that the ledger calls upstream-derived needs one before the push, new or not. So does a renamed or copied
+  one, also when only capitals changed: the hook compares the branch with `merge-base(HEAD, origin/main)` as
+  `git diff --find-renames --find-copies-harder` does, fails for such a path and names both. Git calls two files
+  alike when at least half of their content is the same; a file changed more than that prints as a new one.
 
 Everything else still fails the hook:
 
@@ -1152,8 +1191,8 @@ Its name depends on the two profiles alone. It is the SHA-256 of the canonical s
 (sorted keys, two-space JSON, one final LF). The name therefore does not move when a claim-bound file is edited.
 Both attestation workflows derive it from the trusted checkout with
 `python tools/provenance_attest_verify.py --policy-delta-key-v4 --base <base> --candidate <head>` and fetch it at
-the pinned authority revision. When the [test-file class rule](#the-test-file-class-rule) or the
-[documentation class rule](#the-documentation-class-rule) took files out of the change, an HTTP 404 there is followed by a lookup under the name of what is left, which a step holding no token
+the pinned authority revision. When a class rule took files out of the change, an HTTP 404 there is
+followed by a lookup under the name of what is left, which a step holding no token
 derives first with `--policy-delta-key-v4-residual`.
 Only an HTTP 404 falls back to the V3 name and then to the V1/V2 layouts; any other fetch error fails the job.
 
@@ -1173,7 +1212,8 @@ What it still protects:
 
 * An added or removed path still needs a delta on the private `main`, except a test the trusted
   [test-file class rule](#the-test-file-class-rule) admits, or drops when the ledger lists it under the rule, and a
-  new page the [documentation class rule](#the-documentation-class-rule) admits. The candidate cannot supply it, and the verifier
+  new [page](#the-documentation-class-rule), [form, title or Ace package](#issue-forms-title-manifests-and-ace-packages)
+  a class rule admits. The candidate cannot supply it, and the verifier
   refuses any profile change the delta does not record.
 * A claim cannot change silently. Editing the trusted record, or moving a path to a class the gate derives
   differently, breaks the exact comparison. Because the record decides the claim, a contributor cannot edit their

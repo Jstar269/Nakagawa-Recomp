@@ -839,7 +839,12 @@ static void github_refused_error(int status, NkUpdateError *error) {
     if (error) snprintf(error->detail, sizeof(error->detail), "HTTP %d", status);
 }
 
-/* 407 is a proxy on the way asking for a sign-in: GitHub was not reached. */
+/* 407 is a proxy on the way asking for a sign-in: GitHub was not reached (#5666). */
+static void proxy_sign_in_error(NkUpdateError *error) {
+    set_error(error, "UPDATE_PROXY_SIGN_IN", NK_UI_STR(UPDATE_PROXY_SIGN_IN_TITLE),
+              NK_UI_STR(UPDATE_PROXY_SIGN_IN_BODY));
+    if (error) snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
+}
 static bool answered_refusal(int status) {
     return status != 0 && status != 200 && status != 407;
 }
@@ -862,18 +867,23 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
         github_refused_error(response->http_status, error);
         return;
     }
+    if (response->http_status == 407) {
+        proxy_sign_in_error(error);
+        return;
+    }
     offline_error(error);
     if (error && response->failure) {
         snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
-    } else if (error && response->http_status == 407) {
-        snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
     }
 }
 
-static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
-    static const PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native) {
+    const PackageHttpOptions *given = (const PackageHttpOptions *)*context;
     if (transport) return transport;
-    *context = (void *)&options;
+    native->user_agent = NK_UPDATE_USER_AGENT;
+    native->cancel = given ? given->cancel : NULL;
+    *context = native;
     return package_builder_native_transport();
 }
 
@@ -974,9 +984,14 @@ bool nk_update_check_supported(void) {
     return package_builder_native_transport() != NULL;
 }
 
+bool nk_update_check_available(PackageHttpOpen transport) {
+    return transport != NULL || nk_update_check_supported();
+}
+
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error) {
+    PackageHttpOptions native;
     char *json = NULL;
     size_t length = 0;
     int status = 0;
@@ -989,7 +1004,7 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                   NK_UI_STR(UPDATE_VERSION_UNKNOWN_BODY));
         return false;
     }
-    transport = resolve_transport(transport, &transport_context);
+    transport = nk_update_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
                     NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
@@ -1055,11 +1070,12 @@ static void download_error(const char *code, const char *message, const char *fo
     }
 }
 
-bool nk_update_download(PackageHttpOpen transport, void *transport_context,
-                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
-                        const char *downloads_dir, PackageDownloadContinue progress,
-                        void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+static bool download_release(PackageHttpOpen transport, void *transport_context,
+                             const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                             const char *downloads_dir, PackageDownloadContinue progress,
+                             void *progress_context, char *out_zip_path, size_t out_zip_path_size,
+                             NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+    PackageHttpOptions native;
     PackagePrerequisite item;
     StatusTransport download;
     char *checksum = NULL;
@@ -1088,7 +1104,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         return nk_update_expected_sha256(release, keys, NULL, 0, NULL, 0, NULL, 0, item.sha256,
                                          error);
     }
-    transport = resolve_transport(transport, &transport_context);
+    transport = nk_update_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,
@@ -1143,11 +1159,10 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                                            message, sizeof(message))) {
         if (answered_refusal(download.failed_status)) {
             github_refused_error(download.failed_status, error);
+        } else if (download.failed_status == 407) {
+            proxy_sign_in_error(error);
         } else {
             download_error(code, message, downloads_dir, error);
-            if (error && download.failed_status == 407) {
-                snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
-            }
         }
         return false;
     }
@@ -1166,6 +1181,28 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         out_identity->size_bytes = item.size_bytes;
     }
     return true;
+}
+
+bool nk_update_download(PackageHttpOpen transport, void *transport_context,
+                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                        const char *downloads_dir, PackageDownloadContinue progress,
+                        void *progress_context, char *out_zip_path, size_t out_zip_path_size,
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+    NkUpdateError failure;
+    if (download_release(transport, transport_context, release, keys, downloads_dir, progress,
+                         progress_context, out_zip_path, out_zip_path_size, out_identity,
+                         &failure)) {
+        clear_error(error);
+        return true;
+    }
+    /* A request that a cancel ended reads as a lost connection. Only progress knows that the
+       user stopped it (#5211). */
+    if (strcmp(failure.code, "UPDATE_OFFLINE") == 0 && progress &&
+        !progress(progress_context, 0u, release->zip_size)) {
+        download_error("INSTALL_CANCELLED", NULL, downloads_dir, &failure);
+    }
+    if (error) *error = failure;
+    return false;
 }
 
 bool nk_update_error_distrusts_release(const char *code) {
@@ -1423,6 +1460,66 @@ static bool remove_staging(const char *staging) {
         (void)write_staging_mark(mark);
     }
     return false;
+}
+
+static int move_host_remove(void *context, const char *path, int *os_error) {
+    int removed = nk_remove_utf8(path);
+    /* Read before any other call can change it. */
+    *os_error = removed == 0 ? 0 : nk_platform_last_os_error();
+    (void)context;
+    return removed;
+}
+
+static int move_host_rename(void *context, const char *from, const char *to, int *os_error) {
+    int moved = nk_rename_utf8(from, to);
+    *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
+    (void)context;
+    return moved;
+}
+
+static bool move_host_held(void *context, int os_error) {
+    (void)context;
+    return nk_platform_os_error_is_held(os_error);
+}
+
+static void move_host_pause(void *context, unsigned milliseconds) {
+    (void)context;
+    nk_platform_pause(milliseconds);
+}
+
+NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
+                                          const NkUpdateMoveHost *host) {
+    static const NkUpdateMoveHost this_computer = {move_host_remove, move_host_rename,
+                                                   move_host_held, move_host_pause, NULL};
+    static const unsigned waits_ms[NK_UPDATE_MOVE_TRIES - 1] = {100u,  250u,  500u, 1000u,
+                                                                1000u, 1000u, 1000u};
+    char mark[NK_MAX_PATH];
+    NkUpdateMoveResult result = NK_UPDATE_MOVE_FAILED;
+    if (!staging || !target_dir || !staging_mark_path(staging, mark, sizeof(mark))) return result;
+    if (!host) host = &this_computer;
+    for (unsigned tried = 0u;;) {
+        int os_error = 0;
+        bool held;
+        /* The mark was there during the whole unpack, so a program can hold it as well. */
+        if (host->remove(host->context, mark, &os_error) != 0 && !nk_platform_path_missing(mark)) {
+            result = NK_UPDATE_MOVE_MARK_LEFT;
+        } else {
+            os_error = 0;
+            if (host->rename(host->context, staging, target_dir, &os_error) == 0) {
+                return NK_UPDATE_MOVE_DONE;
+            }
+            result = NK_UPDATE_MOVE_FAILED;
+            /* Marked again, so a copy the clean-up cannot remove, or one left by a player closed
+               during the wait, is still Nakagawa's own to remove on the next try. */
+            (void)write_staging_mark(mark);
+        }
+        held = host->held(host->context, os_error) && nk_platform_dir_exists(staging) &&
+               nk_platform_path_missing(target_dir);
+        if (++tried == NK_UPDATE_MOVE_TRIES || !held) break;
+        host->pause(host->context, waits_ms[tried - 1u]);
+    }
+    (void)remove_staging(staging);
+    return result;
 }
 
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
@@ -2033,22 +2130,17 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
 #else
     /* The mark goes before the folder takes the new version's name: the installed
        folder holds exactly the release's files. */
-    if (nk_remove_utf8(staging_mark) != 0) {
-        (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
-        return false;
-    }
-    if (nk_rename_utf8(staging, target_dir) != 0) {
-        /* Marked again before the clean-up, so a copy the clean-up cannot remove (a file
-           held open) is still Nakagawa's own to remove on the next try. */
-        (void)write_staging_mark(staging_mark);
-        (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
-        return false;
+    {
+        NkUpdateMoveResult moved = nk_update_move_staging(staging, target_dir, NULL);
+        if (moved != NK_UPDATE_MOVE_DONE) {
+            if (moved == NK_UPDATE_MOVE_MARK_LEFT) {
+                snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
+            } else {
+                snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
+            }
+            set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
+            return false;
+        }
     }
     return true;
 #endif

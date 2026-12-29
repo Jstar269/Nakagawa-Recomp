@@ -28,7 +28,11 @@
 #include <3ds.h>
 #endif
 
+#ifdef NK_NEWLIB_DATA
+#define NK_3DS_DATA NK_NEWLIB_DATA
+#else
 #define NK_3DS_DATA "sdmc:/3ds/nakagawa-lite"
+#endif
 #define NK_3DS_LOGS NK_3DS_DATA "/logs"
 
 static bool copy_path(const char *path, char *out, size_t cap) {
@@ -80,7 +84,10 @@ bool nk_platform_get_path(NkPathType type, char *out, size_t cap) {
     const char *dir = type == NK_PATH_DATA ? NK_3DS_DATA :
                       type == NK_PATH_LOGS ? NK_3DS_LOGS : NULL;
     if (!dir || !out || strlen(dir) >= cap) return false;
-    if (!ensure_directory("sdmc:/3ds") || !ensure_directory(NK_3DS_DATA) ||
+#ifndef NK_NEWLIB_DATA
+    if (!ensure_directory("sdmc:/3ds")) return false;
+#endif
+    if (!ensure_directory(NK_3DS_DATA) ||
         (type == NK_PATH_LOGS && !ensure_directory(NK_3DS_LOGS))) return false;
     return copy_path(dir, out, cap);
 }
@@ -144,6 +151,47 @@ static bool app_output_path(const char *path) {
     }
 }
 
+#ifdef NK_NEWLIB_DATA
+/* A single link-free volume. The port mounts the parent of NK_NEWLIB_DATA. */
+bool nk_platform_path_is_absolute(const char *path) { return path && path[0] == '/'; }
+
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
+    struct stat info;
+    if (!path) return NK_ENTRY_UNKNOWN;
+    if (stat(path, &info) != 0)
+        return errno == ENOENT || errno == ENOTDIR ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
+    if (S_ISDIR(info.st_mode)) return NK_ENTRY_DIRECTORY;
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) return NK_ENTRY_OTHER;
+    if (size) *size = (uint64_t)info.st_size;
+    return NK_ENTRY_FILE;
+}
+
+bool nk_platform_mkdir_p(const char *path) {
+    char dir[PATH_MAX];
+    if (!path || (strcmp(path, NK_3DS_DATA) && !app_output_path(path)) ||
+        !copy_path(path, dir, sizeof dir)) return false;
+    for (char *p = dir + sizeof NK_3DS_DATA - 1u; ; ++p) {
+        if (*p && *p != '/') continue;
+        char end = *p;
+        *p = 0;
+        if (!ensure_directory(dir)) return false;
+        if (!end) return true;
+        *p = end;
+    }
+}
+
+#ifdef NK_NEWLIB_MEMALIGN
+#include <malloc.h>
+int posix_memalign(void **out, size_t alignment, size_t bytes) {
+    if (alignment < sizeof(void *) || (alignment & (alignment - 1u))) return EINVAL;
+    void *p = memalign(alignment, bytes);
+    if (!p) return ENOMEM;
+    *out = p;
+    return 0;
+}
+#endif
+#endif
+
 int nk_remove_utf8(const char *path) {
     if (!app_output_path(path)) { errno = EACCES; return -1; }
     return unlink(path);
@@ -152,6 +200,14 @@ int nk_remove_utf8(const char *path) {
 int nk_rename_utf8(const char *from, const char *to) {
     if (!app_output_path(from) || !app_output_path(to)) { errno = EACCES; return -1; }
     return rename(from, to);
+}
+
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size) {
+    if (!member || !out_path || out_size == 0) return false;
+    size_t length = strlen(member);
+    if (length >= out_size) return false;
+    memcpy(out_path, member, length + 1u);
+    return true;
 }
 
 #endif /* !_WIN32 */

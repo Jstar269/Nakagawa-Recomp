@@ -12,10 +12,12 @@
 
 **[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
-[![Latest release](https://img.shields.io/github/v/release/Jstar269/Nakagawa-Recomp?include_prereleases&label=release&color=2F6FD0)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
-[![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
-[![Platform: Windows 11 · Linux and Android (Experimental)](https://img.shields.io/badge/platform-Windows%2011%20%C2%B7%20Linux%20and%20Android%20%28Experimental%29-2F6FD0.svg)](docs/SETUP.md)
+[![Latest release](https://img.shields.io/github/v/release/Jstar269/Nakagawa-Recomp?style=flat&label=release&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
+[![Downloads](https://img.shields.io/github/downloads/Jstar269/Nakagawa-Recomp/total?style=flat&label=downloads&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
+[![Stars on GitHub](https://img.shields.io/github/stars/Jstar269/Nakagawa-Recomp?style=flat&label=stars&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp)
+[![Tests on main](https://img.shields.io/github/actions/workflow/status/Jstar269/Nakagawa-Recomp/ci.yml?branch=main&style=flat&label=tests&labelColor=1c2430)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2f6fdb?style=flat&labelColor=1c2430)](LICENSE)
+[![Platform: Windows 11 · Linux and Android (Experimental)](https://img.shields.io/badge/platform-Windows%2011%20%C2%B7%20Linux%20and%20Android%20%28Experimental%29-2f6fdb?style=flat&labelColor=1c2430)](docs/SETUP.md)
 
 <img src="docs/media/readme-four-games-960.png" width="100%" alt="Four PSP games running in Nakagawa Recomp: Hot Shots Tennis, God of War: Chains of Olympus, LittleBigPlanet and Guilty Gear XX Accent Core Plus">
 
@@ -30,14 +32,18 @@
 - **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC
   ([measured at 60](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393);
   [at 30](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
-- **Higher resolution and widescreen.** Any mode can draw a game at a higher resolution. Enhanced mode draws it
-  sharper, takes texture packs (Experimental), and can show more of a 3D scene on an ultrawide screen
+- **Higher resolution and widescreen.** Enhanced mode draws a game at up to 1920x1088, takes texture packs
+  (Experimental), and can show more of a 3D scene on an ultrawide screen
   ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 - **Loading speed.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
-Games start in Authentic mode, as released, until you choose Enhanced or Ace
-([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)).
+You choose how a game plays. It plays in Authentic until you pick another mode
+([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)):
+
+- **Authentic:** The original game, as close to a real PSP as possible.
+- **Enhanced:** The same game, looking, sounding and running better.
+- **Ace:** Improvements made for this one game.
 
 ## What to expect today
 
@@ -62,9 +68,9 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag in a disc image of a game you own: an `.iso`, `.cso`, `.zso` or `.chd`, or the `EBOOT.PBP` of a PSN release
    of a UMD game.
-3. On **Game found**, choose **Add to library**. If the player copies the game's files, wait until the library
-   opens.
-4. Open the game's card and choose **Build game**, then **Play**.
+3. On **Game found**, choose **Add to library**. If the player copies the game's files, wait until the game's
+   page opens.
+4. On that page, choose **Build game**, then **Play**.
 
 [Your first game on Windows](docs/FIRST_GAME.md) covers every step, updating and your saves. The ZIP isn't
 code-signed, so Windows may warn you the first time
@@ -77,7 +83,8 @@ typing `https://github.com/Jstar269/Nakagawa-Recomp` there yourself, and you add
 ([where Nakagawa is published](docs/PUBLISHING.md)). The app's signing certificate has this SHA-256 fingerprint:
 `F1:C6:F0:FA:A5:4A:F8:A3:6B:35:4E:C9:33:11:21:AD:6D:E0:3C:4D:7B:5F:84:03:DA:47:E3:18:15:AB:F3:8C`.
 
-No game at hand? The library's **Test this PC** row has two demos that need no game files:
+No game at hand? The library's **Test this device** row (**Test this PC** in v0.1.0) has two
+demos that need no game files:
 
 <div align="center">
 
@@ -89,7 +96,7 @@ No game at hand? The library's **Test this PC** row has two demos that need no g
 
 ## How it works
 
-Nakagawa translates a game's MIPS code into C ahead of time and compiles it, with a runtime, into a native Windows
+Nakagawa translates a game's MIPS code into C ahead of time and compiles it, with a runtime, into a native
 program. Like an emulator, the runtime re-creates the PSP's system software, graphics and sound, and a small
 interpreter runs valid code that wasn't translated, inside code the analyzer found.
 
@@ -140,7 +147,7 @@ Nakagawa is built with the help of AI coding tools, and a person must understand
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15701/badge)](https://www.bestpractices.dev/projects/15701)
 [![OpenSSF Baseline](https://www.bestpractices.dev/projects/15701/baseline)](https://www.bestpractices.dev/projects/15701)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Jstar269/Nakagawa-Recomp/badge)](https://scorecard.dev/viewer/?uri=github.com/Jstar269/Nakagawa-Recomp)
-[![hst-decomp code matched](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FJstar269%2Fhst-decomp%2Fmain%2Fdocs%2Fobjdiff-report.json&query=%24.measures.matched_code_percent&suffix=%25&label=hst-decomp%20code%20matched&color=2F6FD0)](https://github.com/Jstar269/hst-decomp)
+[![hst-decomp code matched: 90.3% on 26 December 2026 (commit baa236cb)](docs/images/badges/hst-decomp.svg)](https://github.com/Jstar269/hst-decomp)
 
 ## Legal
 
@@ -149,7 +156,8 @@ Entertainment, Clap Hanz, or any game publisher. PlayStation and PSP are tradema
 Entertainment Inc., and game titles are trademarks of their owners; they are named here only to say what the project
 works with. This repository contains no game files, firmware or Sony system fonts. Nakagawa decrypts your own disc
 locally with the public game key tables PPSSPP ships; it never downloads games, and it is built to refuse PSP system
-software ([how](docs/SETUP.md#encrypted-executables)).
+software when opening a game ([how](docs/SETUP.md#encrypted-executables)). You can separately
+[import fonts from your own updater](docs/SETUP.md#your-own-firmware).
 
 Rights holders with a concern about anything here can contact the maintainer privately through
 [GitHub private reporting](https://github.com/Jstar269/Nakagawa-Recomp/security/advisories/new) or the contact on

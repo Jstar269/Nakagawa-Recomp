@@ -6,6 +6,10 @@ minVersion = "2.0.0"
 # adding another secret-shaped value to tools/ or moving this fixture must still
 # fail the scanner.
 #
+# Hosted CI scans a pull request's commits with the exceptions of its base commit, so an
+# exception takes effect there only after it has landed: add it first, and the value it
+# allows in a later pull request (docs/CI.md). The local hook reads this file as it is.
+#
 # The prerequisite manifest records the OpenPGP fingerprint of each upstream
 # signing key that verified a pinned source. A fingerprint identifies a public
 # key, so it is not a secret, but generic-api-key matches the XZ maintainer's

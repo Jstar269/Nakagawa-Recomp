@@ -213,6 +213,10 @@ class TestDispatchWiring(unittest.TestCase):
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u",
             RECOMP_C,
         )
+        # A stop for want of host memory is recorded too: the recorder opens no stdio stream.
+        recorder = _strip_comments(RECOMP_C).split(
+            "static void dispatch_record_semantic_stop_issue(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotRegex(recorder, r"\b(?:_?w?fopen|fprintf|malloc|calloc)\s*\(")
         self.assertIn("dispatch_record_semantic_stop_issue(boundary, 308u);", RECOMP_C)
         self.assertIn("dispatch_record_semantic_stop_issue(boundary, 855u);", RECOMP_C)
         self.assertIn(
@@ -373,7 +377,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
             ("sched.c", "coro_body"),                        # thread entries
             (HLE, "hle_dispatch_guest_scoped"),              # VTimer and GE callbacks
             ("mpeg.c", "call_guest3"),                       # the ringbuffer callback
-            ("driver.c", "main"),                            # the scheduler-less boot entry
+            ("driver.c", "sr_runtime_run"),                  # the scheduler-less boot entry
         },
         # A linked export (the importer's $ra) and a trace replay (the traced $ra).
         "sr_call_body": {

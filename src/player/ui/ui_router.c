@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "player_ui_nk.h"
+#include "../player_state.h"
 #include "nk_ui_widgets.h"
 #include "nk_ui_text.h"
 
@@ -55,10 +56,12 @@ static NkUiRouteKind nk_ui_route_kind(PlayerUiRoute route) {
         case PLAYER_UI_ROUTE_REMOVE:
         case PLAYER_UI_ROUTE_SAVES:
         case PLAYER_UI_ROUTE_STEAM:
+        case PLAYER_UI_ROUTE_STEAM_ART:
         case PLAYER_UI_ROUTE_QUEUE:
         case PLAYER_UI_ROUTE_LOVE_ALL:
         case PLAYER_UI_ROUTE_CHEATS:
         case PLAYER_UI_ROUTE_ANDROID:
+        case PLAYER_UI_ROUTE_ONLINE_UPDATE:
             return NK_UI_ROUTE_PAGE;
         case PLAYER_UI_ROUTE_STOP:
         case PLAYER_UI_ROUTE_REBUILD:
@@ -227,12 +230,17 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
     prefs.reduce_motion = display->reduce_motion;
     prefs.high_contrast_focus = display->high_contrast_focus;
     prefs.prompt_style = prompt_style;
+    prefs.confirm_east = display->confirm_east;
     prefs.touch = display->touch;
     nk_ui_set_prefs(ui, &prefs);
 }
 
 bool player_ui_host_is_pc(NkHostKind host) {
     return host != NK_HOST_ANDROID;
+}
+
+bool player_ui_host_offers_recording(NkHostKind host, const char *disc_id) {
+    return player_ui_host_is_pc(host) && disc_id != NULL && disc_id[0] != '\0';
 }
 
 /* One edge in output pixels: a window-point edge times pixel / window, rounded up for a
@@ -258,6 +266,23 @@ NkUiPixelRect player_ui_safe_pixel_rect(int window_w, int window_h, int pixel_w,
     safe.y1 = player_ui_safe_edge(safe_points.y1, window_h, pixel_h, false);
     if (safe.x1 <= safe.x0 || safe.y1 <= safe.y0) return whole;
     return safe;
+}
+
+/* A Deck reports the same form in its dock. Treat a wider workspace as a monitor. */
+bool player_ui_compact(int form, float width_dp, float height_dp) {
+    bool small = width_dp < PLAYER_UI_DESIGN_WIDTH || height_dp < PLAYER_UI_DESIGN_HEIGHT;
+    return form == NK_DEVICE_TV || (form == NK_DEVICE_PHONE_OR_TABLET && small) ||
+           (form == NK_DEVICE_HANDHELD && (small || width_dp <= PLAYER_UI_DESIGN_WIDTH));
+}
+
+void player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+    viewport->min_logical_w = compact ? 960 : PLAYER_UI_DESIGN_WIDTH;
+    viewport->min_logical_h = compact ? 540 : PLAYER_UI_DESIGN_HEIGHT;
+    if (compact) {
+        float x = viewport->pixel_w / viewport->min_logical_w;
+        float y = viewport->pixel_h / viewport->min_logical_h;
+        viewport->display_scale = x < y ? x : y;
+    }
 }
 
 PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active) {

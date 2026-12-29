@@ -52,6 +52,12 @@ static uint32_t h_CreateThread(CpuState *s) {
     if (A3 < 0x200u) return HLE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
     uint32_t uid = sched_create_thread_ex(A1, (int)A2, A3, attr, name);
     if (uid) sched_mark_code_pointer_entry(uid);   /* the entry is a guest code pointer (#1375) */
+    /* pspautotests tests/threads/scheduling/dispatch, as read in issue #5681: a create from a thread
+     * that suspended dispatch turns it back on. Not in the record, so they change nothing: a refused
+     * create, one with the CPU's interrupts off, one inside an interrupt or GE handler, and one
+     * from a thread that runs while another thread's suspension is in force. */
+    if (uid && sched_current_suspended_dispatch() && !hle_in_interrupt_handler())
+        (void)sched_resume_dispatch(1u);
     return uid ? uid : 0x80020190u;   /* SCE_KERNEL_ERROR_NO_MEMORY */
 }
 static uint32_t h_StartThread(CpuState *s) {
@@ -98,6 +104,12 @@ static uint32_t h_ExitThread(CpuState *s) {
      * exit is part of normal boot teardown, not a libc failure. The exemption is a ROLE
      * test, not a UID-number test: a build with no launcher binding exempts nothing, so
      * an ordinary thread cannot inherit the exemption by its allocated number. */
+    /* A GE signal handler runs in interrupt context (hle_route.c): there is no thread to end. */
+    if (ge_signal_handler_running()) {
+        const char *name = s_exit_delete_request ? "sceKernelExitDeleteThread" : "sceKernelExitThread";
+        s_exit_delete_request = 0;
+        return hle_unmodelled_stop(name, "called while a GE signal handler runs has no measured result");
+    }
     int death_wish = sr_libc_death_wish;
     uint32_t uid = sched_current_uid();
     if (sched_uid_is_root(uid) || sched_uid_is_launcher(uid)) {
@@ -149,6 +161,54 @@ static uint32_t h_ExitDeleteThread(CpuState *s) {
     s_exit_delete_request = 1;
     return h_ExitThread(s);
 }
+/* SR_WAIT_TIMING=1 (#6101). Fit max(request, 200 + settle/MHz) + back/MHz
+ * to PSP-WAIT-KINDS-001 (PSP-3000 median, 10 and 500 us at 222 and 333 MHz).
+ * These are fitted cycle counts. PSP-THREAD-COSTS-001 corroborates the shape
+ * only (CAPTURED). Other inputs are extrapolations, including 1 and 2 us,
+ * for which the PSP sometimes returned immediately. Only the two plain
+ * syscalls below use the fit. Runtime delays keep their own deadlines. */
+#define WAIT_TIMING_FLOOR_US 200u
+#define WAIT_TIMING_DELAY_SETTLE 1200u     /* CPU cycles */
+#define WAIT_TIMING_DELAY_BACK 5600u
+#define WAIT_TIMING_TIMEOUT_SETTLE 1300u
+#define WAIT_TIMING_TIMEOUT_BACK 8700u
+
+static int s_wait_timing = -1;              /* -1 until SR_WAIT_TIMING is read */
+int wait_timing_on(void) {
+    if (s_wait_timing < 0) {
+        const char *on = getenv("SR_WAIT_TIMING");
+        s_wait_timing = on && strcmp(on, "1") == 0;
+        if (s_wait_timing)
+            fprintf(stderr, "WAIT_TIMING: on, fitted DelayThread and WaitSema deadlines "
+                            "(PSP-WAIT-KINDS-001), CPU clock %u MHz\n",
+                    (unsigned)sr_power_cpu_clock_mhz());
+    }
+    return s_wait_timing;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* 1 or 0, or -1 to read SR_WAIT_TIMING again. */
+void sr_hle_test_wait_timing(int on) { s_wait_timing = on; }
+#endif
+
+static uint64_t wait_timing_us(uint64_t usec, uint32_t settle, uint32_t back) {
+    if (usec == 0u || !wait_timing_on()) return usec;
+    uint32_t mhz = sr_power_cpu_clock_mhz();
+    if (mhz == 0u) mhz = SR_POWER_BOOT_CPU_MHZ;
+    /* In cycles, so that the two fractions are rounded once, together. */
+    const uint64_t floor_cycles = (uint64_t)WAIT_TIMING_FLOOR_US * mhz + settle;
+    if (usec > floor_cycles / mhz) {
+        const uint64_t way_back = ((uint64_t)back + mhz / 2u) / mhz;
+        return usec > UINT64_MAX - way_back ? UINT64_MAX : usec + way_back;
+    }
+    return (floor_cycles + back + mhz / 2u) / mhz;
+}
+uint64_t wait_timing_delay_us(uint64_t usec) {
+    return wait_timing_us(usec, WAIT_TIMING_DELAY_SETTLE, WAIT_TIMING_DELAY_BACK);
+}
+uint64_t wait_timing_timeout_us(uint64_t usec) {
+    return wait_timing_us(usec, WAIT_TIMING_TIMEOUT_SETTLE, WAIT_TIMING_TIMEOUT_BACK);
+}
+
 /* The delay of DelayThread and DelaySysClockThread: 0 when it runs its course, or the result a
  * sceKernelReleaseWaitThread ended it with (sched_release_thread_delay). */
 static uint32_t delay_thread_for_usec(uint64_t usec) {
@@ -160,16 +220,18 @@ static uint32_t delay_thread_for_usec(uint64_t usec) {
  * without yielding to an equal-priority ready thread and without dispatching
  * pending callbacks. Context check (CAN_NOT_WAIT) still precedes. (L2/L3) */
 static uint32_t h_DelayThread(CpuState *s) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     if (A0 == 0) return 0;
-    return delay_thread_for_usec(A0);
+    return delay_thread_for_usec(wait_timing_delay_us(A0));
 }
 /* sceKernelDelayThreadCB: delays the calling thread while servicing callbacks.
  * PSP-3001 6.6.1 hardware measurement (#340): sceKernelDelayThreadCB(0) returns 0
  * without yielding to an equal-priority ready thread, and dispatches pending
  * callbacks (exactly once). Context check (CAN_NOT_WAIT) still precedes. (L6/L7) */
 static uint32_t h_DelayThreadCBForUsec(uint64_t usec) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;  /* L6/L7 */
+    const uint32_t refused = hle_wait_refused();   /* L6/L7, L318 */
+    if (refused) return refused;
     uint32_t thread_uid = sched_current_uid();
     if (usec == 0) {
         /* Zero delay stays non-blocking: visit each callback slot present at entry at most
@@ -218,7 +280,8 @@ static uint32_t h_ReadSysClockDelay(uint32_t addr, uint64_t *usec_out) {
  * microseconds, so $a1 is not an argument of either call. */
 static uint32_t h_DelaySysClockThread(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
@@ -227,7 +290,8 @@ static uint32_t h_DelaySysClockThread(CpuState *s) {
 
 static uint32_t h_DelaySysClockThreadCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
@@ -316,6 +380,11 @@ static uint32_t terminate_intr_answer(const char *import_name, uint32_t uid, int
     }
     return result;
 }
+static uint32_t terminate_thread(uint32_t uid) {
+    const uint32_t result = sched_terminate_thread(uid);
+    if (result == 0u) module_entry_caller_gone(uid);
+    return result;
+}
 static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, int delete_after) {
     if (uid == 0u)
         return terminate_intr_answer(import_name, uid, delete_after, SCE_KERNEL_ERROR_ILLEGAL_THID);
@@ -325,7 +394,7 @@ static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, 
                                    "dispatch disabled is not modelled", uid);
     if (!delete_after && sched_is_dormant(uid))
         return terminate_intr_answer(import_name, uid, delete_after, SCE_KERNEL_ERROR_DORMANT);
-    uint32_t result = sched_terminate_thread(uid);
+    uint32_t result = terminate_thread(uid);
     if (result == SCE_KERNEL_ERROR_ILLEGAL_CONTEXT)
         return hle_unmodelled_stop(import_name, "of thread 0x%x from the interrupt handler that "
                                    "interrupted it is not modelled", uid);
@@ -337,7 +406,7 @@ static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, 
 static uint32_t h_TerminateDeleteThread(CpuState *s) {
     if (sched_servicing_interrupts())
         return terminate_from_interrupt("sceKernelTerminateDeleteThread", A0, 1);
-    uint32_t result = sched_terminate_thread(A0);
+    uint32_t result = terminate_thread(A0);
     if (result != 0) return result;
     result = sched_delete_thread(A0);
     /* Let queued replacement waiters run only after the composite lifecycle
@@ -360,7 +429,7 @@ static uint32_t h_TerminateThread(CpuState *s) {
     /* DORMANT and invalid/self targets have distinct public PSPSDK error
      * classes; sched_terminate_thread supplies ILLEGAL_THID/UNKNOWN_THID. */
     if (sched_is_dormant(A0)) return 0x800201a2u; /* SCE_KERNEL_ERROR_DORMANT */
-    uint32_t result = sched_terminate_thread(A0);
+    uint32_t result = terminate_thread(A0);
     if (result == 0u) sched_preempt();
     return result;
 }
@@ -403,6 +472,52 @@ static uint32_t h_CheckThreadStack(CpuState *s) {
                                    sp, base, size);
     return sp - base;
 }
+/* sceKernelExtendThreadStack(size, func, param): func(param) runs on the calling thread, on a new
+ * stack of `size` bytes, and its result is the call's. PSPAutotests tests/threads/threads/extend.expected
+ * (rev 49ed32cd, recorded on a PSP): the thread is the same one, its status names the new stack
+ * (0x4000 for 0x4000, 0x200 for 512, 0x300 for 640), a call inside the function gets a further stack,
+ * sizes 0 to 384 are ILLEGAL_STACK_SIZE and -1 NO_MEMORY; the new stack starts with the thread's id and
+ * is filled with 0xFF, and $k0 still points into the first one. After the return the first stack is
+ * current again: PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+ * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceKernelThread.cpp, sceKernelExtendThreadStack
+ * and __KernelReturnFromExtendStack), as are the function's first $sp, 16 bytes under the top, and the
+ * caller's other registers, which the function gets and leaves as any callee does; the first use says so
+ * in the log. A NULL function crashes a PSP. It, an unreadable one, a depth past sched.c's limit and a
+ * call from an interrupt handler or with no current thread, which no recording has, stop the run by name. */
+static uint32_t h_ExtendThreadStack(CpuState *s) {
+    static int noted;
+    const uint32_t size = A0, func = A1, param = A2;
+    if (sched_servicing_interrupts() || sched_current_uid() == 0u)
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "from an interrupt handler or with no current "
+                                   "thread is not measured");
+    if (size < 0x200u) return HLE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
+    if (!func || (func & 3u) || !sr_guest_span_readable(func, 4u))
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "with function 0x%08x is not measured", func);
+    uint32_t stack = 0u;
+    const int extended = sched_extend_stack(size, &stack);
+    if (extended < 0)
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "from a stack extended as deep as the runtime holds");
+    if (!extended) return SCE_KERNEL_ERROR_NO_MEMORY;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: the first stack pointer of "
+                        "sceKernelExtendThreadStack's function, and the first stack coming back after it\n");
+    }
+    const uint32_t caller_sp = s->r[29], caller_ra = s->r[31];
+    uint32_t fatal_target = 0u;
+    s->r[4] = param;
+    s->r[29] = stack;
+    s->r[31] = SR_HOST_RETURN_PC;
+    s->pc = func;
+    if (hle_dispatch_guest_scoped(s, func, "sceKernelExtendThreadStack function", &fatal_target)) {
+        s->flow_kind = SR_FLOW_FATAL;
+        s->flow_target = fatal_target;
+    }
+    s->r[29] = caller_sp;
+    s->r[31] = caller_ra;
+    sched_end_stack_extension();
+    return s->r[2];
+}
 /* sceKernelSleepThread[CB] blocks only when no wakeup is banked; a pending wakeup is
  * consumed and the call returns without waiting. The context check therefore asks the
  * wakeup count first, so a rejected call decrements nothing, sets no sleep marker, and
@@ -415,8 +530,10 @@ static uint32_t h_SleepThread(CpuState *s) {
         static int n=0;
         if (n++<8) fprintf(stderr, "SLEEP uid=0x%x\n", uid);
     }
-    if (!sched_current_has_pending_wakeup() && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_current_has_pending_wakeup()) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     return sched_thread_sleep();   /* 0, or WAIT_RELEASE from ReleaseWaitThread */
 }
 static uint32_t h_SleepThreadCB(CpuState *s) {
@@ -426,8 +543,10 @@ static uint32_t h_SleepThreadCB(CpuState *s) {
         static int n=0;
         if (n++<8) fprintf(stderr, "SLEEP_CB uid=0x%x\n", uid);
     }
-    if (!sched_current_has_pending_wakeup() && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_current_has_pending_wakeup()) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     return sched_thread_sleep_cb();   /* 0, or WAIT_RELEASE from ReleaseWaitThread */
 }
 static uint32_t h_WakeupThread(CpuState *s) {
@@ -507,6 +626,10 @@ static uint32_t h_ReferThreadStatus(CpuState *s) {
     const uint32_t input_size = MEM_R32(A1);
     if (input_size == 0u) return 0;
     const int extended = g_sdk_version > 0x02060010u;
+    /* A wait in the callback form of sceKernelWaitThreadEnd is type 9 with no SDK version and 0x109
+     * with 6.06 (PSP-HLE-THREAD-TIME-001 and -002, tt-wait-*). From which version on, and whether
+     * other CB waits have the bit, is not measured. */
+    if (g_sdk_version >= 0x06060000u && sched_thread_waits_cb_join(A0)) record.prefix.waitType |= 0x100u;
     record.prefix.size = (uint32_t)(extended ? sizeof(record) : sizeof(record.prefix));
     if (extended && input_size > record.prefix.size) {
         fprintf(stderr, "HLE: sceKernelReferThreadStatus ILLEGAL_SIZE (0x800201bc): "
@@ -596,10 +719,9 @@ static uint32_t h_ResumeDispatchThread(CpuState *s) {
 size_t s_callbacks_cap;
 
 /* Drop the deleted (unused) slots from the table, keeping the live callbacks in creation order.
- * Only between dispatch passes: a pass in progress holds slot indices (the once-pass visits the
- * slots below the length it captured), so no index may shift under it. */
+ * It may run while a callback is on the stack, and a thread may end inside a callback, so no
+ * dispatch pass holds a slot index across one (#5797). */
 static void sr_callback_table_compact(void) {
-    if (s_callback_dispatch_depth != 0) return;
     size_t kept = 0;
     for (size_t i = 0; i < s_callbacks_len; i++) {
         if (!s_callbacks[i].used) continue;
@@ -662,23 +784,26 @@ static int sr_thread_dispatch_callbacks_once(uint32_t thread_uid) {
     CpuState *cpu = sr_cpu_for_callbacks();
     if (!cpu) return 0;
 
-    /* This non-blocking caller gets one slot-order pass over the table length captured before
-     * guest code runs. Re-read each slot after the preceding callback because dispatch may
-     * realloc the table. Re-notifications of visited slots and newly appended slots wait for
-     * the next pump. */
-    const size_t slot_limit = s_callbacks_len;
+    /* This non-blocking caller gets one pass, in creation order, over the callbacks that exist
+     * before guest code runs. A body may create and delete callbacks, which moves the table and
+     * its slots, so the pass keeps its place by UID: UIDs rise with creation. Re-notifications
+     * of visited callbacks and new callbacks wait for the next pump. */
+    uint32_t last_uid = 0u;
+    for (size_t i = 0; i < s_callbacks_len; i++)
+        if (s_callbacks[i].used) last_uid = s_callbacks[i].uid;
     int total_dispatched = 0;
-    s_callback_dispatch_depth++;   /* the pass holds slot indices: no compaction until it ends */
-    for (size_t i = 0; i < slot_limit; i++) {
+    for (uint32_t visited_uid = 0u;;) {
         uint32_t selected_uid = 0u;
-        if (i < s_callbacks_len && s_callbacks[i].used &&
-            s_callbacks[i].owner_thread_uid == thread_uid && s_callbacks[i].pending) {
-            selected_uid = s_callbacks[i].uid;
+        for (size_t i = 0; i < s_callbacks_len && selected_uid == 0u; i++) {
+            const CallbackEntry *cb = &s_callbacks[i];
+            if (cb->used && cb->owner_thread_uid == thread_uid && cb->pending &&
+                cb->uid > visited_uid && cb->uid <= last_uid)
+                selected_uid = cb->uid;
         }
-        if (selected_uid != 0u)
-            total_dispatched += sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid);
+        if (selected_uid == 0u) break;
+        visited_uid = selected_uid;
+        total_dispatched += sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid);
     }
-    if (s_callback_dispatch_depth > 0) s_callback_dispatch_depth--;   /* a reset may have run */
     return total_dispatched;
 }
 /* h_NotifyCallback: 0xc11ba8c4 — synchronously dispatch a registered callback entry from
@@ -695,9 +820,12 @@ static uint32_t h_NotifyCallback(CpuState *s) {
  * callback was serviced, 0 if none were pending) -- guest code polls it in a loop
  * (e.g. waiting for the HOME-button exit callback) and only branches on
  * zero/nonzero. The internal pump (sr_thread_dispatch_callbacks) still returns a
- * count, which is collapsed to 0/1 here. */
+ * count, which is collapsed to 0/1 here.
+ * pspautotests tests/threads/callbacks/nested, as read in issue #5681: from inside one of the thread's own callbacks the
+ * call returns ILLEGAL_CONTEXT and runs nothing. */
 static uint32_t h_CheckCallback(CpuState *s) {
     (void)s;
+    if (sched_current_in_callback()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (!sr_thread_has_pending_callbacks(sched_current_uid())) return 0;
     return sr_thread_dispatch_callbacks() > 0 ? 1u : 0u;
 }
@@ -803,6 +931,8 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
     uint32_t uid = A0;
     uint32_t self = sched_current_uid();
     if (uid == 0u || uid == self) return 0x80020197u;
+    SrThreadRunStatus released;
+    const int known = sched_thread_run_status(uid, &released) == 0;
     if (!sched_wake_one_object_waiter_with_result(uid, SCE_KERNEL_ERROR_WAIT_RELEASE)) {
         if (sched_release_thread_delay(uid, SCE_KERNEL_ERROR_WAIT_RELEASE)) {
             if (!s_release_delay_noted) {
@@ -833,6 +963,7 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
                                    "of live thread 0x%x that is not waiting (status 0x%x) "
                                    "is not measured", uid, info.status);
     }
+    if (known) sr_hle_object_waiter_left(released.waitId);   /* a thread queued behind it may fit */
     sched_preempt();
     return 0;
 }
@@ -972,6 +1103,29 @@ static uint32_t h_GetThreadmanIdList(CpuState *s) {
     return sink.total < sink.cap ? sink.total : sink.cap;
 }
 
+/* sceKernelGetThreadmanIdType(uid): the PSPSDK (pspthreadman.h) documents the result as the object's
+ * SceKernelIdListType, or a negative error. PSPAutotests tests/threads/threads/threadmanidtype.expected
+ * (rev 49ed32cd, recorded on a PSP): a thread in any state is 1, and a deleted thread, 0, 1, -1, a
+ * partition block and a module are 0x800200d2. The other classes answer the header's numbers, which
+ * the recording does not print. */
+typedef struct { uint32_t uid; int found; } ThreadmanIdSearch;
+
+static void threadman_id_match(uint32_t uid, void *ctx) {
+    ThreadmanIdSearch *search = (ThreadmanIdSearch *)ctx;
+    if (uid == search->uid) search->found = 1;
+}
+
+static uint32_t h_GetThreadmanIdType(CpuState *s) {
+    ThreadmanIdSearch search = { A0, 0 };
+    if (search.uid == 0u) return 0x800200d2u;
+    for (int tmid = SR_TMID_THREAD; tmid <= 14; tmid++) {
+        if (!sched_visit_threadman_ids(tmid, threadman_id_match, &search))
+            (void)hle_visit_threadman_ids(tmid, threadman_id_match, &search);
+        if (search.found) return (uint32_t)tmid;
+    }
+    return 0x800200d2u;
+}
+
 void hle_register_thread_exit_handlers(void) {
     sr_hle_register(0xaa73c935, "sceKernelExitThread", h_ExitThread);
     sr_hle_register(0x809ce29b, "sceKernelExitDeleteThread", h_ExitDeleteThread);
@@ -1042,6 +1196,8 @@ void hle_register_kernel_import_sweep_kernel_thread_1(void) {
 /* From hle_register_kernel_import_sweep_handlers(). */
 void hle_register_kernel_import_sweep_kernel_thread_2(void) {
     sr_hle_register(0x94416130u, "sceKernelGetThreadmanIdList", h_GetThreadmanIdList);
+    sr_hle_register(0x57cf62ddu, "sceKernelGetThreadmanIdType", h_GetThreadmanIdType);
+    sr_hle_register(0xbc80ec7cu, "sceKernelExtendThreadStack", h_ExtendThreadStack);
     sr_hle_register(0x52089ca1, "sceKernelGetThreadStackFreeSize", h_GetThreadStackFreeSize);
 }
 

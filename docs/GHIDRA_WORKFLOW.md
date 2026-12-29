@@ -78,11 +78,37 @@ python tools/codegen.py build/cube.elf build/cube-recomp.c --cfg-report=build/cu
 python tools/analysis_ir.py build --cfg-report build/cube-cfg.json --out build/cube-ir.json
 python tools/analysis_ir.py verify --ir build/cube-ir.json --cfg-report build/cube-cfg.json
 python tools/analysis_ir.py explain --ir build/cube-ir.json <ADDR>
+python tools/analysis_ir.py pseudocode --ir build/cube-ir.json <ENTRY>
 ```
 
 `verify` checks that the IR's ownership matches the report. `explain` prints what the IR knows about one
 address, for example the `entry` value from the TOML: its instruction, block, owning function and how it is
 reached. The IR is advisory: it never feeds the build.
+
+`pseudocode` shows integer expressions, word loads and stores, and transfers for one entry.
+It marks delay slots, unresolved targets and unknown expressions. Read the lines in address
+order, with branch conditions and targets sampled before the delay slot. To inspect an API
+call, match its target to `imports[].address` or run `explain` there. The IR shares the
+[exporter's declarations](DECOMPME_INTEGRATION.md) and records their source and confidence.
+
+### Breakout's graphics switch
+
+During a static bring-up check of the [Breakout game](../tests/fixtures/showcase/breakout/main.c)
+I found 22 apparent functions inside `sceGuDisable`. To repeat it, use the showcase Makefile
+with PSPDEV v20261203 and run step 3 on `showcase_breakout_app.prx` with
+`--base=0x08804000 --profile=none` on codegen. Addresses below are for this build.
+
+- `psp-nm -nS` on the linked ELF gives offset `0x2c04`, size `0x3bc`. At `0x08806c04`,
+  pseudocode shows an unsigned bound of 22, an index scaled by four and a word load from
+  the table at `0x088247d8`. `explain` leaves the jump at `0x08806c20` unresolved.
+- I took the 22 `jump_table_candidates` in table order through `0x0882482c` and annotated
+  the jump with `switch-table` and those targets. For the second target, `0x08806f14`,
+  I added `not-function-start`. Both notes used manual evidence and high confidence.
+- `annotate` reported one advisory and one disagreement. `explain` showed a callable
+  entry reached from `.rodata` at `0x088247dc`. This is a switch arm inside the ELF symbol,
+  consistent with [PSPSDK's switch](https://github.com/pspdev/pspsdk/blob/6958d673dc3f52e90c52e8f45ab079ec2941a04a/src/gu/sceGuDisable.c).
+  Keep the entry for dispatch and group the arms under one function for source review.
+  This check establishes no runtime target.
 
 ## 4. Import the program into Ghidra
 
@@ -266,7 +292,9 @@ python tools/analysis_ir.py explain --ir build/cube-ir.json --annotation-report 
 
 `address` is a JSON integer (`142622940` is `0x088040dc`). `kind` is one of `function-start`,
 `not-function-start`, `function-name` (needs `name`), `indirect-targets` or `switch-table` (both need a
-`targets` list of integers), or `no-return`. `evidence_class` is one of `analyzer`, `decompiler`, `manual`,
+`targets` list of integers), `no-return`, `constant` (integer `value`) or `stack-variable`
+(`name` and integer `offset` from the stack pointer at this instruction).
+Constants and stack variables are advice. `evidence_class` is one of `analyzer`, `decompiler`, `manual`,
 `runtime` or `hardware`, and `confidence` one of `low`, `medium` or `high`. `annotate` counts agreements,
 advisories and disagreements; an annotation never adds, removes or renames anything the analyzer decided.
 

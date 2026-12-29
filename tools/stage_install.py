@@ -26,7 +26,8 @@ Only a folder this tool created (it holds a ``.nakagawa-install.json`` that pass
 checks ``--uninstall`` applies) is ever replaced, so pointing ``--dest`` at an unrelated
 folder fails closed. Staging again over a portable install (a ``bin/portable.txt``) moves
 ``bin/portable.txt`` and ``bin/data`` into the new ``bin/``, also out of a ``bin.old`` a
-crashed update left, so an update never deletes the user's data. A folder the
+crashed update left, so an update never deletes the user's data. An update that cannot put
+every part in place puts the old copy back whole (#5962). A folder the
 Windows installer set up (it holds ``unins000.exe``) is refused for staging and for
 ``--uninstall`` (``INSTALL_DESTINATION_INSTALLER_OWNED``), and a shortcut that starts a
 different existing copy is never replaced (``INSTALL_SHORTCUT_OTHER_COPY``, checked for
@@ -54,9 +55,11 @@ recorded entry starts is refused unless a shortcut flag rewrites the entry (#392
 The entry and its icon are written whole, as a new file that takes the name, and never
 through a symbolic link: a link at either name or at a folder between the data folder and
 it is refused (``INSTALL_DESKTOP_ENTRY_LINK``), and so is an existing entry this tool did
-not write (``INSTALL_DESKTOP_ENTRY_NOT_OURS``). A percent sign in the install folder or
+not write (``INSTALL_DESKTOP_ENTRY_NOT_OURS``) or that starts another copy that is still
+there (``INSTALL_DESKTOP_ENTRY_OTHER_COPY``). A percent sign in the install folder or
 the player's file name is refused (``INSTALL_DESKTOP_ENTRY_PERCENT``): GNOME drops such
-an entry.
+an entry. Staging with a shortcut flag makes every one of these checks before it changes
+anything (#5962).
 
 ``--uninstall --dest <folder>`` removes what this tool wrote and nothing else (#2003,
 #324): ``bin/``, ``source/``, the icon, the marker, any half-finished ``.old`` or
@@ -67,10 +70,10 @@ cache live under ``%LOCALAPPDATA%\\Nakagawa`` (on Linux ``~/.local/share/Nakagaw
 not in the install. In portable mode (a ``bin/portable.txt``) the data folder
 ``bin/data``, the portable marker and the install marker stay where they are, so the
 user's data is never removed with the program. ``bin/data`` stays without the marker too
-(#5576). A recorded path whose name this tool would
-not have written is skipped, so an edited marker cannot make it delete another file; the one
-exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
-folder with no marker is refused. ``--dry-run`` lists what would go.
+(#5576). A recorded shortcut or entry goes only while it starts a program in this
+install's ``bin/``, whatever its name is, and the entry's icon goes with it. One that starts
+another copy, or that cannot be read, is skipped and listed (#5962). So is any other file, so
+an edited marker cannot make it delete one. A folder with no marker is refused. ``--dry-run`` lists what would go.
 
 The install's ``bin/`` also carries ``runtime-manifest.json``
 (``tools/stage_runtime_dlls.py``): the size, SHA-256 and imports of the player
@@ -138,6 +141,7 @@ import shutil
 import re
 import secrets
 import stat
+import string
 import struct
 import subprocess
 import sys
@@ -348,7 +352,20 @@ def _check_destination(dest: Path) -> None:
     raise InstallError("INSTALL_DESTINATION_INVALID: the install must be outside the source tree")
 
 
-def _carry_entries(old: Path, final: Path, carry: tuple[str, ...]) -> None:
+class _MoveFailed(Exception):
+    """A rename of an update failed; the text says which one."""
+
+
+def _move(source: Path, target: Path, what: str, moves: list[tuple[Path, Path]]) -> None:
+    """Rename ``source`` to ``target`` and note it in ``moves``, so that it can be undone."""
+    try:
+        source.rename(target)
+    except OSError as exc:
+        raise _MoveFailed(f"{what} ({exc})") from exc
+    moves.append((source, target))
+
+
+def _carry_entries(old: Path, final: Path, carry: tuple[str, ...], moves: list[tuple[Path, Path]]) -> None:
     """Move each ``carry`` entry of ``old`` into ``final``. One both hold is refused untouched."""
     for name in carry:
         source = old / name
@@ -360,43 +377,111 @@ def _carry_entries(old: Path, final: Path, carry: tuple[str, ...]) -> None:
                 f"INSTALL_PORTABLE_DATA_CONFLICT: both {source} and {target} exist; a crashed update "
                 "left two copies of the portable data. Keep the one you want, move the other out of "
                 "the install, and run the install again")
-        try:
-            source.rename(target)
-        except OSError as exc:
-            raise InstallError(
-                f"INSTALL_IN_USE: {source} could not be moved into {final} ({exc}); close the player "
-                "and run the install again") from exc
+        _move(source, target, f"{name} could not be moved into the new {final.name} folder", moves)
 
 
-def _replace_owned(staged: Path, final: Path, carry: tuple[str, ...] = ()) -> None:
-    """Swap a freshly staged folder into place; the old copy is removed only after.
+def _old_name(final: Path) -> Path:
+    return final.with_name(final.name + ".old")
 
-    The ``carry`` entries (the portable marker and data folder in ``bin/``) belong to the user:
-    they move from the replaced copy into the new one before it is removed. A leftover ``.old``
-    copy from a crashed update hands its entries on the same way, so an update never deletes them."""
-    old = final.with_name(final.name + ".old")
-    if old.exists():
-        if carry and any((old / name).exists() or (old / name).is_symlink() for name in carry):
-            if final.exists():
-                _carry_entries(old, final, carry)
-            else:
-                # The crash came between the two renames: the leftover is the live copy.
-                old.rename(final)
-        if old.exists():
-            shutil.rmtree(old)
-    if final.exists():
-        try:
-            final.rename(old)
-        except OSError as exc:
-            raise InstallError(
-                f"INSTALL_IN_USE: {final} could not be replaced ({exc}); close the player "
-                "and run the install again"
-            ) from exc
-    staged.rename(final)
-    if old.exists():
-        if carry:
-            _carry_entries(old, final, carry)
+
+def _discard_old(old: Path, carry: tuple[str, ...] | None) -> None:
+    if carry is None:
+        old.unlink()
+    else:
         shutil.rmtree(old)
+
+
+def _recover_leftover(final: Path, carry: tuple[str, ...] | None) -> None:
+    """Deal with the ``.old`` copy a crashed update left, so that its name is free."""
+    old = _old_name(final)
+    if not old.exists() and not old.is_symlink():
+        return
+    try:
+        if final.exists() or final.is_symlink():
+            if carry:
+                _carry_entries(old, final, carry, [])
+            try:
+                _discard_old(old, carry)
+            except OSError as exc:
+                raise _MoveFailed(f"{old} could not be removed ({exc})") from exc
+        else:
+            # The update stopped between its renames: the leftover is the only copy.
+            _move(old, final, f"{old} could not be renamed to {final.name}", [])
+    except _MoveFailed as exc:
+        raise InstallError(f"INSTALL_IN_USE: {exc}; close the player and run the install again") from exc
+
+
+def _undo_swaps(swapped: list[tuple[Path, list[tuple[Path, Path]]]]) -> list[tuple[Path, OSError]]:
+    """Undo the renames in reverse order and return the entries that stay changed.
+
+    A folder's first rename that fails ends its undo: the user's data may still be in the new folder,
+    which must then not go back to the staging folder, where it would be deleted."""
+    stuck = []
+    for final, moves in reversed(swapped):
+        for source, target in reversed(moves):
+            try:
+                target.rename(source)
+            except OSError as exc:
+                stuck.append((final, exc))
+                break
+    return stuck
+
+
+def _replace_owned(entries: list[tuple[Path, Path, tuple[str, ...] | None]], marker: tuple[Path, Path]) -> None:
+    """Put a freshly staged copy in place, whole or not at all (#5962).
+
+    ``entries`` are (staged, final, carry), with None for a single file. The portable marker and data
+    folder in ``bin/`` belong to the user and move from the replaced folder into the new one. A leftover
+    ``.old`` folder from a crashed update hands its entries on the same way, so an update never deletes
+    them. Keep all old entries until the final atomic replacement of the install marker."""
+    for _staged, final, carry in entries:
+        _recover_leftover(final, carry)
+    had_old = any(final.exists() for _staged, final, _carry in entries)
+    files = {final for _, final, carry in entries if carry is None}
+    swapped: list[tuple[Path, list[tuple[Path, Path]]]] = []
+    try:
+        for staged, final, carry in entries:
+            moves: list[tuple[Path, Path]] = []
+            swapped.append((final, moves))
+            if final.is_symlink() or (final.is_file() if final in files else final.exists()):
+                _move(final, _old_name(final), f"{final} could not be replaced", moves)
+            name = final.name if carry is None else f"{final.name} folder"
+            _move(staged, final, f"the new {name} could not be moved into place", moves)
+        for (_staged, final, carry), (_final, moves) in zip(entries, swapped, strict=True):
+            if carry:
+                _carry_entries(_old_name(final), final, carry, moves)
+        try:
+            os.replace(*marker)
+        except OSError as exc:
+            raise _MoveFailed(f"the new {marker[1].name} could not be moved into place ({exc})") from exc
+    except BaseException as exc:
+        stuck = _undo_swaps(swapped)
+        if stuck:
+            details = []
+            for final, undo in stuck:
+                old = _old_name(final)
+                detail = (f"{final} could not be replaced ({undo})." if final in files else
+                          f"The {final.name} folder could not be put back ({undo}).")
+                if old.exists() or old.is_symlink():
+                    detail += f" The old one is in {old}."
+                    if final not in files and not final.exists():
+                        detail += f" You can also rename that folder to {final.name}."
+                details.append(detail)
+            raise InstallError(f"INSTALL_OLD_COPY_MOVED: {str(exc) or type(exc).__name__}. Close the player and run the "
+                               f"install again. {' '.join(details)}") from exc
+        if isinstance(exc, _MoveFailed):
+            still = "The old one is still there. " if had_old else ""
+            raise InstallError(f"INSTALL_IN_USE: {exc}. {still}Close the player and run the install again") from exc
+        raise
+    for _staged, final, carry in entries:
+        old = _old_name(final)
+        if old.exists() or old.is_symlink():
+            try:
+                _discard_old(old, carry)
+            except OSError as exc:
+                # The new copy is complete, so this is no failure.
+                print(f"stage_install: WARNING: {old} could not be removed ({exc}); the next install or "
+                      "--uninstall removes it", file=sys.stderr)
 
 
 def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
@@ -480,16 +565,21 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
             "staged_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         }
         if not (dest / MARKER).is_file():
-            # A first install is marked before its swaps: one that fails between them leaves
+            # A first install is marked before its swaps: one that is stopped between them leaves
             # bin/ without source/, and only a marked folder can be staged again or uninstalled.
             _write_marker(dest, record)
-        _replace_owned(bin_dir, dest / "bin", carry=(PORTABLE_DATA_LEAF, PORTABLE_MARKER))
-        _replace_owned(stage / "source", dest / "source")
-        os.replace(stage / "nakagawa.ico", dest / "nakagawa.ico")
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
-    _write_marker(dest, record)
+        _write_marker(stage, record)
+        # The marker is last: it names the player, so it changes only together with bin/.
+        _replace_owned([(bin_dir, dest / "bin", (PORTABLE_DATA_LEAF, PORTABLE_MARKER)),
+                        (stage / "source", dest / "source", ()),
+                        (stage / "nakagawa.ico", dest / "nakagawa.ico", None)],
+                       (stage / MARKER, dest / MARKER))
+    except BaseException:
+        # Whatever holds a staged file may also stop its removal; that must not replace the error that
+        # says what happened. --uninstall removes a .staging-* folder that stays.
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    shutil.rmtree(stage)
     return record
 
 
@@ -688,20 +778,55 @@ def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
         os.close(folder)
 
 
+def _in_this_bin(program: Path, dest: Path) -> bool:
+    """Whether ``program`` is a file of ``dest/bin``, which is what makes a shortcut or an entry this
+    copy's. The file's name doesn't count: a player can have any (#5962)."""
+    return os.path.normcase(os.path.realpath(program.parent)) == os.path.normcase(os.path.realpath(dest / "bin"))
+
+
+def check_desktop_entry(dest: Path, arguments: str, player_name: str) -> None:
+    """Refuse everything :func:`write_desktop_entry` would refuse, and change nothing.
+
+    The existing entry is replaced only when it starts this copy, or when this tool wrote it for a
+    copy that is gone, as after its folder was moved.
+    """
+    dest = dest.resolve()
+    data = xdg_data_home()
+    entry, icon = desktop_entry_paths()
+    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
+                                  "player arguments": arguments, "data folder": str(data)})
+    check_desktop_entry_command(**{"install folder": str(dest), "player name": player_name})
+    _refuse_entry_links(data, entry)
+    _refuse_entry_links(data, icon)
+    if not entry.exists():
+        return
+    current = desktop_entry_player(entry)
+    if current is not None and _in_this_bin(current, dest):
+        return
+    # Every release of this tool wrote the player's folder as Path. Without it the entry is the user's own, and
+    # the advice to remove another copy's entry would delete it.
+    if current is None or _desktop_entry_value(entry, "Path") != str(current.parent):
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} is a menu entry this tool did not write. "
+            "Nothing was changed. Move or rename that file, then try again"
+        )
+    if current.is_file():
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
+            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
+            "as --dest)"
+        )
+
+
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
                         player_name: str = "nakagawa_player") -> list[Path]:
     """Write the per-user application entry and its 256 px icon; return both paths."""
     dest = dest.resolve()
     data = xdg_data_home()
-    entry = data / "applications" / DESKTOP_ENTRY_NAME
-    icon = data / "icons" / "hicolor" / "256x256" / "apps" / DESKTOP_ICON_NAME
+    entry, icon = desktop_entry_paths()
     player = dest / "bin" / player_name
-    check_desktop_entry_values(**{"install folder": str(dest), "player name": player_name,
-                                  "player arguments": arguments, "data folder": str(data)})
-    check_desktop_entry_command(**{"install folder": str(dest), "player name": player_name})
-    # Both refusals before either write, so a refused icon leaves no new entry behind.
-    _refuse_entry_links(data, entry)
-    _refuse_entry_links(data, icon)
+    # Every refusal before either write, so a refused icon leaves no new entry behind.
+    check_desktop_entry(dest, arguments, player_name)
     command = _exec_quote(str(player)) + (f" {arguments.strip()}" if arguments.strip() else "")
     lines = [
         "[Desktop Entry]",
@@ -737,17 +862,25 @@ def _entry_string_value(raw: str) -> str:
     return "".join(out)
 
 
-def desktop_entry_player(entry: Path) -> Path | None:
-    """The player file a written entry starts (its ``TryExec``), or None when it names none."""
+def _desktop_entry_value(entry: Path, key: str) -> str | None:
+    """The first ``key`` of an entry, read back through its escapes, or None without one."""
     try:
         lines = entry.read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeDecodeError):
         return None
     for line in lines:
-        if line.startswith("TryExec="):
-            value = _entry_string_value(line.removeprefix("TryExec="))
-            return Path(value) if value else None
+        if line.startswith(f"{key}="):
+            return _entry_string_value(line.removeprefix(f"{key}="))
     return None
+
+
+def desktop_entry_player(entry: Path) -> Path | None:
+    """The player file a written entry starts (its ``TryExec``), or None when it names none.
+
+    This tool writes the whole path. A name without a folder is looked up in ``$PATH``, so an entry
+    that has one is somebody else's (#5962)."""
+    value = _desktop_entry_value(entry, "TryExec")
+    return Path(value) if value and Path(value).is_absolute() else None
 
 
 def desktop_entry_paths() -> tuple[Path, Path]:
@@ -774,23 +907,6 @@ def add_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
         raise InstallError(
             f"INSTALL_PLAYER_MISSING: {player} was not found; --dest names the folder that "
             "holds bin/, such as the unpacked release archive"
-        )
-    entry, icon = desktop_entry_paths()
-    data = xdg_data_home()
-    _refuse_entry_links(data, entry)
-    _refuse_entry_links(data, icon)
-    current = desktop_entry_player(entry)
-    if current is None and entry.exists():
-        raise InstallError(
-            f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} exists and names no player this tool can "
-            "read (every entry it writes has a TryExec line), so it was not written by this "
-            "tool; nothing was changed. Move that file away first"
-        )
-    if current is not None and current != player and current.is_file():
-        raise InstallError(
-            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
-            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
-            "as --dest)"
         )
     paths = write_desktop_entry(dest, arguments, player_name)
     if (dest / MARKER).is_file():
@@ -989,7 +1105,7 @@ def _shell_path(path: Path) -> str:
 
 def read_shortcut_app_id(shortcut: Path) -> str:
     """The AppUserModelID a .lnk carries, or "" when it has none (Windows only)."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are read on Windows only")
     environment = {**os.environ, "NK_LNK": _shell_path(shortcut), "NK_APP_ID_CS": _APP_ID_CSHARP}
     result = _run_powershell(_READ_APP_ID_SCRIPT, "INSTALL_SHORTCUT_UNREADABLE", environment)
@@ -1007,7 +1123,7 @@ _READ_TARGET_SCRIPT = (
 
 def read_shortcut_target(shortcut: Path) -> str:
     """The program a .lnk starts, or "" when it cannot be read (Windows only)."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are read on Windows only")
     result = _run_powershell(_READ_TARGET_SCRIPT, "INSTALL_SHORTCUT_UNREADABLE",
                              {**os.environ, "NK_LNK": _shell_path(shortcut)})
@@ -1016,43 +1132,64 @@ def read_shortcut_target(shortcut: Path) -> str:
 
 def _check_shortcut_not_another_copys(shortcut: Path, dest: Path) -> None:
     """Refuse to replace the shortcut of a different, existing copy (the Windows installer writes the same
-    name with the same taskbar identity, so replacing it would break that copy's shortcut, and removing either
-    copy would remove the other's). The same copy, a stale shortcut whose program is gone, and one that cannot
-    be read are replaced."""
+    name with the same taskbar identity, so replacing it would break that copy's shortcut). One that cannot be
+    read may be the user's own and is refused too (#5962). The same copy's, and a stale shortcut whose program
+    is gone, are replaced."""
     if not shortcut.is_file():
         return
     target = read_shortcut_target(shortcut)
     if not target:
-        print(f"stage_install: note: could not read where {shortcut} points, so it is replaced", file=sys.stderr)
-        return
-    ours = dest / "bin" / "nakagawa_player.exe"
+        raise InstallError(
+            f"INSTALL_SHORTCUT_UNREADABLE: could not read what {shortcut} starts. Nothing was changed. "
+            "Move or rename that file, then try again")
     existing = Path(target)
-    if existing.is_file() and os.path.normcase(os.path.realpath(existing)) != os.path.normcase(
-            os.path.realpath(ours)):
+    if existing.is_file() and not _in_this_bin(existing, dest):
         raise InstallError(
             f"INSTALL_SHORTCUT_OTHER_COPY: {shortcut} already starts another copy of {APP_PROSE_NAME} ({existing}); "
             "writing it here would replace that copy's shortcut. Uninstall or delete that copy and its "
             "shortcut first, or choose another shortcut with --shortcut")
 
 
-def write_shortcut(shortcut: Path, dest: Path, arguments: str = DEFAULT_ARGUMENTS) -> None:
-    """Write a .lnk that starts bin/nakagawa_player.exe the way Explorer does, with the
-    player's AppUserModelID. Refuses to replace another copy's shortcut."""
-    if os.name != "nt":
-        raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are written on Windows only")
+def check_recorded_shortcuts(dest: Path, player_name: str, rewritten: list[Path]) -> None:
+    """:func:`check_recorded_desktop_entry` for Windows: refuse a restage that would leave a recorded
+    shortcut starting a removed file. ``rewritten`` are the shortcuts this run writes anew."""
     dest = dest.resolve()
-    _check_shortcut_not_another_copys(shortcut, dest)
-    environment = os.environ.copy()
-    environment.update({
+    for shortcut in map(Path, _recorded_integration(dest)):
+        if shortcut in rewritten or shortcut.suffix.lower() != ".lnk" or not shortcut.is_file():
+            continue
+        target = read_shortcut_target(shortcut)
+        current = Path(target)
+        if (target and current.is_file() and _in_this_bin(current, dest)
+                and os.path.normcase(current.name) != os.path.normcase(player_name)):
+            raise InstallError(
+                f"INSTALL_SHORTCUT_STALE: {shortcut} starts {current}, and staging {player_name} would "
+                "remove that file. Delete the shortcut, or run the same command with the option that "
+                "writes it (--desktop-shortcut, --start-menu-shortcut or --shortcut)")
+
+
+def shortcut_values(shortcut: Path, dest: Path, arguments: str, player_name: str) -> dict[str, str]:
+    """What ``_SHORTCUT_SCRIPT`` writes into the .lnk, as its environment variables."""
+    return {
         "NK_LNK": _shell_path(shortcut),
-        "NK_TARGET": str(dest / "bin" / "nakagawa_player.exe"),
+        "NK_TARGET": str(dest / "bin" / player_name),
         "NK_ARGS": arguments,
         "NK_WORKDIR": str(dest / "bin"),
         "NK_ICON": str(dest / "nakagawa.ico"),
         "NK_APP_ID": APP_USER_MODEL_ID,
         "NK_SHORTCUT_DESCRIPTION": APP_NAME,
         "NK_APP_ID_CS": _APP_ID_CSHARP,
-    })
+    }
+
+
+def write_shortcut(shortcut: Path, dest: Path, arguments: str = DEFAULT_ARGUMENTS,
+                   player_name: str = "nakagawa_player.exe") -> None:
+    """Write a .lnk that starts bin/<player_name> the way Explorer does, with the
+    player's AppUserModelID. Refuses to replace another copy's shortcut."""
+    if not IS_WINDOWS:
+        raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are written on Windows only")
+    dest = dest.resolve()
+    _check_shortcut_not_another_copys(shortcut, dest)
+    environment = {**os.environ, **shortcut_values(shortcut, dest, arguments, player_name)}
     result = _run_powershell(_SHORTCUT_SCRIPT, "INSTALL_SHORTCUT_FAILED", environment)
     if result.returncode != 0 or not shortcut.is_file():
         raise InstallError(
@@ -1217,16 +1354,79 @@ def _scaled_pi(bits: int) -> int:
     return 4 * (4 * arctan_inverse(5) - arctan_inverse(239)) >> 32
 
 
+def _prime_root_fractions(count: int, bits: int) -> list[int]:
+    """The first ``bits`` bits of the fractions of the cube roots of the first ``count`` primes."""
+    primes: list[int] = []
+    for number in itertools.count(2):
+        if len(primes) == count:
+            break
+        if all(number % prime for prime in primes):
+            primes.append(number)
+    words = []
+    for prime in primes:
+        root, scaled = 0, prime << (3 * bits)  # the cube root of prime * 2**(3 * bits), rounded down
+        for bit in reversed(range(bits + 4)):
+            if (root | 1 << bit) ** 3 <= scaled:
+                root |= 1 << bit
+        words.append(root & ((1 << bits) - 1))
+    return words
+
+
+def _reversed_bits(value: int, bits: int) -> int:
+    return sum((value >> bit & 1) << (bits - 1 - bit) for bit in range(bits))
+
+
+def _deflate_tables() -> dict[str, bytes]:
+    """The tables of RFC 1951 that the scan has reported, in the form in which zlib keeps them."""
+    length_extra = [0] * 8 + [extra for extra in range(1, 6) for _ in range(4)] + [0]
+    length_base = [3 + sum(1 << extra for extra in length_extra[:code]) for code in range(28)] + [258]
+    distance_extra = [0] * 4 + [extra for extra in range(1, 14) for _ in range(2)]
+    distance_base = [1 + sum(1 << extra for extra in distance_extra[:code]) for code in range(30)]
+    # Section 3.2.6: the fixed code of every literal and length, as (bits, first code) of its range.
+    fixed = [(bits, first + symbol - start) for start, end, bits, first in (
+        (0, 144, 8, 0x30), (144, 256, 9, 0x190), (256, 280, 7, 0), (280, 288, 8, 0xC0)) for symbol in range(start, end)]
+    # inffixed.h: what the next 9 (5) bits decode to, as operation, code bits and value.
+    literals = [(0, symbol) for symbol in range(256)] + [(96, 0)]
+    literals += [(16 + extra, base) for extra, base in zip(length_extra, length_base, strict=True)] + [(64, 0)] * 2
+    lengths = [b""] * 512
+    for (bits, code), (operation, value) in zip(fixed, literals, strict=True):
+        for index in range(_reversed_bits(code, bits), 512, 1 << bits):
+            lengths[index] = struct.pack("<BBH", operation, bits, value)
+    distances = [(16 + extra, base) for extra, base in zip(distance_extra, distance_base, strict=True)] + [(64, 0)] * 2
+    decoded = [struct.pack("<BBH", distances[code][0], 5, distances[code][1])
+               for code in (_reversed_bits(index, 5) for index in range(32))]
+    return {
+        "RFC 1951, inflate's fixed literal and length table (zlib's inffixed.h, lenfix)": b"".join(lengths),
+        "RFC 1951, inflate's fixed distance table (zlib's inffixed.h, distfix)": b"".join(decoded),
+        "RFC 1951, deflate's fixed literal and length codes (zlib's trees.h, static_ltree)":
+            b"".join(struct.pack("<2H", _reversed_bits(code, bits), bits) for bits, code in fixed),
+        "RFC 1951, deflate's fixed distance codes (zlib's trees.h, static_dtree)":
+            b"".join(struct.pack("<2H", _reversed_bits(code, 5), 5) for code in range(30)),
+        "RFC 1951, length bases (zlib's inftrees.c, lbase)": struct.pack("<31H", *length_base, 0, 0),
+        "RFC 1951, distance bases (zlib's inftrees.c, dbase)": struct.pack("<32H", *distance_base, 0, 0),
+    }
+
+
 def _public_tables() -> dict[str, bytes]:
     """The reviewed exceptions of the original bytes scan, by their public source.
 
     C runtimes and common libraries carry these tables, so a game and this package can both hold one.
     Each is computed from its definition or written as numbers, never copied from a game. Add one only
-    when a public source defines every byte of it.
+    when the scan has reported it and a public source defines every byte of it.
     """
     crc = list(range(256))
     for _bit in range(8):
         crc = [value >> 1 ^ (0xEDB88320 if value & 1 else 0) for value in crc]
+    slices = [crc]  # slices[k][n] is the CRC of byte n with k zero bytes after it
+    for _slice in range(7):
+        slices.append([crc[value & 0xFF] ^ value >> 8 for value in slices[-1]])
+    forward = [value << 24 for value in range(256)]
+    for _bit in range(8):
+        forward = [(value << 1 ^ (0x04C11DB7 if value >> 31 else 0)) & 0xFFFFFFFF for value in forward]
+    # The diagonals of an 8 by 8 block from the first coefficient to the last, every other one upwards.
+    zigzag = sorted(range(64), key=lambda at: (at // 8 + at % 8, at % 8 if (at // 8 + at % 8) % 2 == 0 else at // 8))
+    places = [zigzag.index(at) for at in range(64)]
+    pi_words = _scaled_pi(32 * 1042) & ((1 << 32 * 1042) - 1)
     two_over_pi = (2 << 3200) // _scaled_pi(1600)  # 2/pi * 2**1600
     half_pi = _scaled_pi(1599)  # pi/2 * 2**1600
     multiples = [n * math.pi / 2 for n in range(1, 33)]
@@ -1240,7 +1440,21 @@ def _public_tables() -> dict[str, bytes]:
             struct.pack("<23d", *(float(10 ** power) for power in range(23))),
         "the three constants of dtoa's first estimate, after 1.5 (David M. Gay's dtoa.c)":
             struct.pack("<4d", 1.5, 0.289529654602168, 0.1760912590558, 0.301029995663981),
-        "CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8)": struct.pack("<256I", *crc),
+        **{f"CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8), {count} zero byte(s) after each":
+           struct.pack("<256I", *table) for count, table in enumerate(slices)},
+        "CRC-32, polynomial 0x04C11DB7 from the top bit (ISO 13818-1 annex A; bzip2 and Ogg)":
+            struct.pack("<256I", *forward),
+        "SHA-256 K (FIPS 180-4 section 4.2.2)": struct.pack("<64I", *_prime_root_fractions(64, 32)),
+        "SHA-512 K (FIPS 180-4 section 4.2.3)": struct.pack("<80Q", *_prime_root_fractions(80, 64)),
+        "Blowfish P and S: the fraction of pi (Schneier 1993)":
+            struct.pack("<1042I", *(pi_words >> 32 * (1041 - word) & 0xFFFFFFFF for word in range(1042))),
+        "base64 alphabet (RFC 4648 section 4)":
+            (string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/").encode("ascii"),
+        "the bits of every byte reversed": bytes(_reversed_bits(value, 8) for value in range(256)),
+        "masks of 0 to 32 low bits": struct.pack("<33I", *((1 << bits) - 1 for bits in range(33))),
+        "zigzag order of an 8 by 8 block (ITU-T T.81 figure A.6)": bytes(zigzag),
+        "places of an 8 by 8 block in the zigzag order (ITU-T T.81 figure A.6)": bytes(places),
+        **_deflate_tables(),
         "MD5 T[1] to T[64] (RFC 1321 section 3.4)":
             struct.pack("<64I", *(int(abs(math.sin(n)) * 2 ** 32) for n in range(1, 65))),
         "2/pi in 24-bit digits (Sun fdlibm e_rem_pio2.c, two_over_pi)":
@@ -1289,12 +1503,17 @@ def _has_constant_step(block: bytes) -> bool:
     return False
 
 
-def _is_plain(block: bytes) -> bool:
-    """Whether 32 bytes say nothing even in a long stretch: one pattern repeated every 16 bytes or
-    less, one constant step, or a piece of a public table. Few byte values alone are not plain."""
+def _is_regular(block: bytes) -> bool:
+    """Whether 32 bytes are one pattern repeated every 16 bytes or less, or have one constant step."""
     return (any(block[period:] == block[:-period] for period in range(9, 17))  # 9 to 16 hold a multiple of 1 to 8
             or len({(b - a) & 0xFF for a, b in itertools.pairwise(block)}) == 1
-            or _has_constant_step(block) or block in _public_blocks())
+            or _has_constant_step(block))
+
+
+def _is_plain(block: bytes) -> bool:
+    """Whether 32 bytes say nothing even in a long stretch: they are regular or a piece of a public
+    table. Few byte values alone are not plain."""
+    return _is_regular(block) or block in _public_blocks()
 
 
 def _is_common(block: bytes) -> bool:
@@ -1319,18 +1538,21 @@ def _long_run_outline(run: bytes) -> bytes | None:
     """None when a long ``run`` says something by itself, however few byte values it has: what is left of
     it outside its plain parts still needs ``_ORIGINAL_LONG_DEFLATED`` bytes after deflate.
 
-    Otherwise its outline, for ``_say_enough_together``: that rest, and of every plain part the first 16
-    bytes and the length. A whole ramp or table is one short entry there, a flat picture one for each edge.
+    Otherwise its outline, for ``_say_enough_together``: that rest, and of every regular part the first 16
+    bytes and the length. A whole ramp is one short entry there, a flat picture one for each edge. A piece of
+    a public table that is not regular is none, or a file with many tables would say enough.
     """
     rest, outline = bytearray(), bytearray()
     kept, enough = 0, 4096  # everything before ``kept`` is in ``rest`` or plain
-    first = last = -_ORIGINAL_BLOCK  # where the first and the latest plain block of the current plain part begin
+    first = last = -_ORIGINAL_BLOCK  # where the first and the latest block of the current regular part begin
     for at in range(len(run) - _ORIGINAL_BLOCK + 1):
         if _is_plain(run[at:at + _ORIGINAL_BLOCK]):
             rest += run[kept:at]
             outline += run[kept:at]
             kept = at + _ORIGINAL_BLOCK
-            if at - last > 8:  # a number ramp is plain only where a whole number begins
+            if not _is_regular(run[at:kept]):
+                continue
+            if at - last > 8:  # a number ramp is regular only where a whole number begins
                 outline += (last - first).to_bytes(4, "little") + run[at:at + _ORIGINAL_BLOCK // 2]
                 first = at
             last = at
@@ -1357,28 +1579,31 @@ def _say_enough_together(simple: dict[_OriginalRun, bytes]) -> bool:
 
 #: The whole note that the player keeps beside a copy it decrypted (#5583): the SHA-256 of the disc's file
 #: and of the copy.
-_DECRYPTED_COPY_NOTE = re.compile(rb"sha256:[0-9a-f]{64} sha256:([0-9a-f]{64})\n")
+_DECRYPTED_COPY_NOTE = re.compile(rb"sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})\n")
 _DECRYPTED_COPY_NOTE_BYTES = 144
 
 
-def _is_decrypted_copy_note(path: Path) -> bool:
-    """Whether a file is the note beside a decrypted copy, and that copy is the one it names.
+def _decrypted_copy_source(path: Path) -> str | None:
+    """The SHA-256 of the disc's file in the note beside a decrypted copy, or None when a file is no such
+    note or that copy is not the one it names.
 
     Only then is its content known without trusting its name: the copy itself is an original input.
     """
     copy = path.with_suffix("")
     if path.suffix != ".source" or any(file.is_symlink() or not file.is_file() for file in (path, copy)):
-        return False
+        return None
     with path.open("rb") as stream:
         note = _DECRYPTED_COPY_NOTE.fullmatch(stream.read(_DECRYPTED_COPY_NOTE_BYTES + 1))
-    return note is not None and note[1].decode("ascii") == sha256_file(copy)
+    if note is None or note[2].decode("ascii") != sha256_file(copy):
+        return None
+    return note[1].decode("ascii")
 
 
 def _is_project_record(path: Path) -> bool:
     """Whether a file is one of this project's own records, which a title's folder keeps beside its modules:
     a JSON record, or the note beside a decrypted copy. A release carries that copy's checksum too, in an
     enhancement declaration."""
-    if _is_decrypted_copy_note(path):
+    if _decrypted_copy_source(path) is not None:
         return True
     if path.suffix.lower() != ".json":
         return False
@@ -1389,32 +1614,40 @@ def _is_project_record(path: Path) -> bool:
     return isinstance(record, dict) and type(record.get("schema_version")) is int
 
 
-def _encrypted_module(path: Path) -> tuple[bytes, int] | None:
-    """The module name and decrypted size in the ``~PSP`` header of an encrypted module, also behind a
-    ``~SCE`` header (whose second word is its own size), or None when it has no such header."""
+def _encrypted_module(path: Path) -> tuple[bytes, set[int]] | None:
+    """The module name in the ``~PSP`` header of an encrypted module, also behind a ``~SCE`` header (whose
+    second word is its own size), and the sizes its decrypted file may have, or None without such a header.
+
+    Those are the module's size in the header and, unless the data is compressed (bit 0 at 0x06), the size of
+    the encrypted data at 0xB0: a decryptor writes that much (``finish_cmd1`` in src/core/nk_psp_prx.c)."""
     with path.open("rb") as stream:
-        header = stream.read(0x30)
+        header = stream.read(0xB4)
         if header.startswith(b"~SCE") and len(header) >= 8:
             stream.seek(int.from_bytes(header[4:8], "little"))
-            header = stream.read(0x30)
+            header = stream.read(0xB4)
     if len(header) < 0x30 or not header.startswith(b"~PSP"):
         return None
-    return header[0x0A:0x26].split(b"\0")[0], int.from_bytes(header[0x28:0x2C], "little")
+    sizes = {int.from_bytes(header[0x28:0x2C], "little")}
+    if len(header) == 0xB4 and not header[0x06] & 1:
+        sizes.add(int.from_bytes(header[0xB0:0xB4], "little"))
+    return header[0x0A:0x26].split(b"\0")[0], sizes
 
 
 def _without_decrypted(encrypted: list[Path], decrypted: list[Path]) -> list[int]:
     """The places in ``encrypted`` (from 1) of the modules that no file of ``decrypted`` is.
 
-    A decrypted module has the size that the encrypted header gives and holds the module's name.
+    A decrypted module has a size that the encrypted header gives and holds the module's name, or the
+    note beside it names the encrypted file by its checksum.
     """
-    sizes: dict[int, list[Path]] = {}
+    by_size: dict[int, list[Path]] = {}
     for path in decrypted:
-        sizes.setdefault(path.stat().st_size, []).append(path)
+        by_size.setdefault(path.stat().st_size, []).append(path)
+    noted = {_decrypted_copy_source(path.with_name(f"{path.name}.source")) for path in decrypted}
     missing = []
     for place, path in enumerate(encrypted, 1):
-        module = _encrypted_module(path)
-        if module is None or not module[0] or not any(module[0] + b"\0" in other.read_bytes()
-                                                      for other in sizes.get(module[1], ())):
+        name, sizes = _encrypted_module(path) or (b"", set())
+        if not (name and any(name + b"\0" in other.read_bytes() for size in sizes for other in by_size.get(size, ()))
+                or sha256_file(path) in noted):
             missing.append(place)
     return missing
 
@@ -2204,8 +2437,6 @@ def check_release_assets(names) -> list[str]:
 #: What this tool writes directly under ``dest`` (besides the marker). ``--uninstall`` removes
 #: these and nothing else, so a file the user put beside them survives.
 OWNED_ENTRIES = ("bin", "source", "nakagawa.ico")
-#: The file names a recorded integration path may have: the ones this tool writes.
-INTEGRATION_NAMES = frozenset({SHORTCUT_NAME, DESKTOP_ENTRY_NAME, DESKTOP_ICON_NAME})
 #: In portable mode these stay in ``bin/`` (``NK_PORTABLE_MARKER`` and ``NK_PORTABLE_DATA_LEAF``
 #: in src/core/nk_portable.h): the marker the user created and their data folder.
 PORTABLE_MARKER = "portable.txt"
@@ -2302,14 +2533,27 @@ def _check_uninstall_destination(dest: Path) -> None:
             "name the folder the install was staged into")
 
 
-def _starts_this_install(shortcut: Path, player: Path) -> bool:
-    """True for a Windows .lnk file that starts ``player``: the one proof that a recorded shortcut whose name
-    this tool does not always write (``--shortcut <path>``) is its own."""
-    if not IS_WINDOWS or shortcut.suffix.lower() != ".lnk" or not shortcut.is_file():
+def _starts_this_install(path: Path, dest: Path) -> bool:
+    """Whether a recorded shortcut or entry starts a program in ``dest/bin``: the one proof that it is
+    this copy's. Another copy installed later may have written its own under the same name (#5962)."""
+    if path.suffix.lower() == ".lnk":
+        target = read_shortcut_target(path) if IS_WINDOWS else ""
+        return bool(target) and _in_this_bin(Path(target), dest)
+    if path.suffix == ".desktop":
+        player = desktop_entry_player(path)
+        return player is not None and _in_this_bin(player, dest)
+    return False
+
+
+def _icon_of_this_install(path: Path, dest: Path) -> bool:
+    """Whether a recorded path is the icon of an entry that starts this copy, or this tool's icon with no
+    entry left to use it. Every copy's entry names the same icon file."""
+    if path.suffix != ".png" or path.parts[-5:-1] != ("icons", "hicolor", "256x256", "apps"):
         return False
-    target = read_shortcut_target(shortcut)
-    return bool(target) and os.path.normcase(os.path.realpath(target)) == os.path.normcase(
-        os.path.realpath(player))
+    entry = path.parents[4] / "applications" / f"{path.stem}.desktop"
+    if entry.exists() or entry.is_symlink():
+        return _starts_this_install(entry, dest)
+    return path.name == DESKTOP_ICON_NAME
 
 
 def plan_uninstall(dest: Path) -> dict:
@@ -2368,11 +2612,9 @@ def plan_uninstall(dest: Path) -> dict:
         path = Path(recorded)
         if not path.is_absolute() or path.is_dir() or path.is_symlink():
             skipped.append(recorded)
-        elif path.name in INTEGRATION_NAMES:
-            if path.exists():
-                integration.append(path)
-        elif _starts_this_install(path, dest / record["player"]):
-            # A --shortcut of the user's own name: removed only while it starts this install.
+        elif not path.exists():
+            continue  # deleted by hand
+        elif _starts_this_install(path, dest) or _icon_of_this_install(path, dest):
             integration.append(path)
         else:
             skipped.append(recorded)
@@ -2436,7 +2678,7 @@ def main(argv=None) -> int:
                         help="separately reconstructed pinned prerequisites for a layout reference")
     parser.add_argument("--original-bytes", action="append", type=Path, metavar="PATH", default=[],
                         help="with --portable-zip, --portable-tar or --scan-package: an uncompressed disc image, a "
-                             "decrypted module or a folder of them, on this PC only; a package file that shares "
+                             "decrypted module or a folder of them, on this device only; a package file that shares "
                              f"{ORIGINAL_RUN_BYTES} or more bytes in a row with one is refused, filler and public tables "
                              f"left out; simple data, such as masks and flat pictures, counts only when there "
                              "is enough of it (limits: docs/PREVIEW_RELEASE.md; repeat for each input)")
@@ -2601,6 +2843,7 @@ def main(argv=None) -> int:
             raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: --shortcut writes a Windows .lnk; "
                                "on Linux use --desktop-shortcut")
         shortcuts: list[Path] = []
+        player_name = args.player.resolve().name  # the staged name, which follows a link
         if IS_WINDOWS:
             if args.shortcut is not None:
                 # Absolute, as uninstall accepts only an absolute recorded path.
@@ -2614,14 +2857,12 @@ def main(argv=None) -> int:
             # nothing half done.
             for shortcut in shortcuts:
                 _check_shortcut_not_another_copys(shortcut, args.dest.resolve())
+            check_recorded_shortcuts(args.dest, player_name, shortcuts)
         elif args.desktop_shortcut or args.start_menu_shortcut:
-            # Before staging, so a name the entry cannot hold leaves nothing half done.
-            check_desktop_entry_values(**{"install folder": str(args.dest.resolve()),
-                                          # The staged name, which follows a link.
-                                          "player name": args.player.resolve().name,
-                                          "player arguments": args.arguments})
+            # Before staging, so an entry that is refused leaves nothing half done.
+            check_desktop_entry(args.dest, args.arguments, player_name)
         else:
-            check_recorded_desktop_entry(args.dest, args.player.resolve().name)
+            check_recorded_desktop_entry(args.dest, player_name)
         record = stage_install(
             args.dest, args.player, revision=args.revision,
             allow_player_source_mismatch=args.allow_player_source_mismatch,
@@ -2630,13 +2871,12 @@ def main(argv=None) -> int:
               f"into {args.dest.resolve()}")
         if not IS_WINDOWS:
             if args.desktop_shortcut or args.start_menu_shortcut:
-                entry, icon = write_desktop_entry(args.dest, args.arguments,
-                                                  Path(record["player"]).name)
+                entry, icon = write_desktop_entry(args.dest, args.arguments, player_name)
                 record_integration(args.dest, [entry, icon])
                 print(f"stage_install: desktop entry {entry}")
         else:
             for shortcut in shortcuts:
-                write_shortcut(shortcut, args.dest, args.arguments)
+                write_shortcut(shortcut, args.dest, args.arguments, player_name)
                 # Recorded as each is written, so --uninstall removes it even if a later one fails.
                 record_integration(args.dest, [shortcut])
                 print(f"stage_install: shortcut {shortcut}")

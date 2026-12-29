@@ -1034,6 +1034,68 @@ class _MapElf:
         return self.words[addr].to_bytes(4, "little")
 
 
+class FrameWalkEdgeTests(unittest.TestCase):
+    """The edges by which a body leaves for code it also holds (#5991), and the writes of $sp that
+    may bring it back to a frame it left (#5961, #5992)."""
+
+    F, J = 0x1000, 0x1018
+    _LOAD_SP, _JR_RA = 0x8C9D0000, 0x03E00008      # lw sp,0(a0); jr ra
+
+    def _join(self, *way: int) -> tuple[_MapElf, list[tuple[int, int]]]:
+        """F loads $sp and branches to J, an entry, which it also reaches by ``way``."""
+        words = [self._LOAD_SP, 0x14A00004, 0, *way]              # bne a1,zero,J
+        assert self.F + 4 * len(words) == self.J, "the fixture's labels moved"
+        words += [self._JR_RA, 0]
+        return (_MapElf({self.F + 4 * i: word for i, word in enumerate(words)}),
+                [(self.F, self.F + 4 * len(words))])
+
+    def _exits(self, elf, ranges, known, *, edges):
+        insns, labels, continuations = codegen.function_flow(elf, self.F, ranges, known)
+        self.assertIn(self.J, insns, "the branch carries F into J's code")
+        found = codegen._BodyEdges(labels, continuations, known, {}) if edges else None
+        guest, exits, _foreign = codegen._sp_exit_walk(elf, self.F, insns, labels, ranges=ranges,
+                                                       edges=found)
+        self.assertEqual(guest, exits, "every exit follows the load")
+        return exits
+
+    def test_a_transfer_to_an_entry_the_body_holds_is_an_exit(self) -> None:
+        jump = 0x08000000 | self.J >> 2
+        jal_f = 0x0C000000 | self.F >> 2
+        at = self.F + 0xC
+        for name, way, exit_ in (
+                ("j", (jump, 0, 0), at),
+                # Running on into J names the exit after J, apart from J's own exit there.
+                ("a word", (0, 0, 0), ~self.J),
+                ("a call", (0, jal_f, 0), ~self.J)):
+            with self.subTest(name):
+                elf, ranges = self._join(*way)
+                self.assertEqual(self._exits(elf, ranges, {self.F, self.J}, edges=True),
+                                 {exit_, self.J})
+                self.assertEqual(self._exits(elf, ranges, {self.F, self.J}, edges=False), {self.J})
+                body = "\n".join(codegen.emit_function(elf, self.F, ranges, {self.F, self.J}))
+                record = next(line for line in body.split("\n") if f"0x{self.J:08x}u, f_" in line)
+                self.assertIn("_sp_named, _sp_kept);", record, "the record carries the load's verdict")
+                # J is no entry here, so the body goes on inside it and only J's return leaves.
+                self.assertEqual(self._exits(elf, ranges, {self.F}, edges=True), {self.J})
+
+    def test_only_a_write_the_body_can_still_hand_on_after_may_bring_it_back(self) -> None:
+        load, move = 0x8FDD0010, 0x03C0E821                       # lw sp,16(fp); move sp,fp
+        jump = 0x08000000 | 0x1100 >> 2                           # j to another entry
+        for name, words, checked in (
+                # The epilogue of a piece of a function with an alloca, as real code has it.
+                ("returns", [load, move, self._JR_RA, 0], False),
+                ("hands on", [load, move, jump, 0], True),
+                # A context switch: the computed jump leaves the body and never comes back to L.
+                ("a switch", [0x10A00001, 0, load, 0x00C00008, 0], False)):     # L: lw sp; jr a2
+            with self.subTest(name):
+                elf = _MapElf({self.F + 4 * i: word for i, word in enumerate(words)})
+                body = "\n".join(codegen.emit_function(
+                    elf, self.F, [(self.F, self.F + 4 * len(words))], {self.F, 0x1100}))
+                self.assertIn("_sp_kept = SR_TAIL_RELEASES;", body, "the load is checked")
+                self.assertEqual("sr_sp_set_away(" in body, checked)
+                self.assertEqual("_sp_left" in body, checked)
+
+
 class FrameStoreOverlapTests(unittest.TestCase):
     """A partial VFPU store must forget every saved-SP slot it can overwrite (#3628)."""
 
@@ -1903,7 +1965,7 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
     _STATS = (codegen.PROMOTION_STATS, codegen.SV_STATS, codegen.STATE_RESUME_STATS)
 
     @classmethod
-    def _emission(cls, elf, start, span, known, options):
+    def _emission(cls, elf, start, span, known, options, regions=None):
         """What emit_function gives: its text, or the refusal or stop it raised, whether the
         entry joined GUEST_SP_ENTRIES, and what it added to the run's totals (PROMOTION_STATS,
         which the CODEGEN_PROMOTION line prints, SV_STATS and STATE_RESUME_STATS), all of
@@ -1914,7 +1976,7 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                 table[key] = 0
         try:
             result = ("text", tuple(codegen.emit_function(elf, start, span, known,
-                                                          options=options)))
+                                                          options=options, regions=regions)))
         except Exception as exc:  # every stop must match, not only Unsupported
             result = (type(exc).__name__, str(exc))
         return (result, start in codegen.GUEST_SP_ENTRIES,
@@ -1939,6 +2001,60 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         slot = _WALK_BASE + 4 * (len(words) - 1 if slot_word else len(words))
         span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
         return _WalkElf(words), entries, span, slot
+
+    def test_shared_region_walks(self):
+        """Count words read for the shared refusal in #3462, not elapsed time.
+        The slot refusal is the project's rule in _delay_slot_word_lines (spec 3.4).
+        """
+        count = 80
+        words = []
+        entries = []
+        for _ in range(count):
+            entries.append(_WALK_BASE + 4 * len(words))
+            words += [0x27BDFFF0, _beq_words(len(words) + 1, count * 4, 0, 0), 0, 0]
+        for _ in range(256):
+            words += [0x25080001, _beq_words(len(words) + 1, len(words)), 0, 0]
+        words += [0x8C9D0000, 0x03E00008, _j_word(0)]
+        image = {_WALK_BASE + 4 * i: w for i, w in enumerate(words)}
+        reads = 0
+        read = codegen.read32
+
+        def counted(elf, addr):
+            nonlocal reads
+            reads += 1
+            return read(elf, addr)
+
+        elf = analyze.Elf(_synthetic_elf(image, entries[0]))
+        check = codegen.emitter_seed_check(
+            elf, options=codegen.CodegenOptions(region_split_threshold=512))
+        with unittest.mock.patch.object(codegen, "read32", counted):
+            results = check(entries, analyze.exec_ranges(elf))
+        reason = f"control in delay slot at 0x{max(image):08x}"
+        self.assertEqual(results, dict.fromkeys(entries, reason))
+        self.assertLess(reads, 12 * len(words))
+
+    def test_shared_region_preserves_each_entry(self):
+        """Compare with separate walks of the #3462 fixture, including a different
+        frame and a word that refuses before the shared slot."""
+        options = codegen.CodegenOptions(region_split_threshold=512)
+        for refused in (False, True):
+            elf, entries, span, _ = self._module_entries()
+            if refused:
+                elf.words[8] = 0x00401082  # srl with a nonzero rs
+            else:
+                elf.words[-1] = 0
+                elf.words[8 * (len(entries) - 1)] = 0x27BDFFE0  # addiu sp,-32
+            known = set(entries)
+            regions = codegen._Regions()
+            separate = [self._emission(elf, a, span, known, options) for a in entries]
+            with unittest.mock.patch.object(codegen, "_sp_exit_walk", wraps=codegen._sp_exit_walk) as walk:
+                shared = [self._emission(elf, a, span, known, options, regions) for a in entries]
+                self.assertEqual(shared, separate)
+                self.assertEqual(walk.call_count, 0 if refused else 2)
+            if refused:
+                self.assertNotEqual(separate[0][0], separate[1][0])
+            else:
+                self.assertTrue(all(result[0][0] == "text" for result in separate))
 
     def test_entries_refused_at_one_word_are_never_walked(self):
         elf, entries, span, slot = self._module_entries()
@@ -2085,6 +2201,113 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                                          [(_WALK_BASE, _WALK_BASE + 4 * len(words))],
                                          {_WALK_BASE}, codegen.CodegenOptions())
                 self.assertEqual(outcome[:2], (("Unsupported", refusal), False))
+
+    def test_shared_region_before_calling_entries(self):
+        """The #3462 cache must keep the earlier code and check the host stack only for callers."""
+        # The branch also makes the callee a local label in the unsplit walk.
+        words = [_beq_words(0, 4), 0, 0x03E00008, 0, 0x03E00008, 0, 0, 0,
+                 _j_word(0), 0, 0, 0, _j_word(0), 0, 0, 0,
+                 _j_word(4, 3), 0, _j_word(0), 0,
+                 0x0511FFEF, 0, _j_word(0), 0]  # bgezal t0, word 4
+        elf = _WalkElf(words)
+        known = {_WALK_BASE + 4 * i for i in (4, 8, 12, 16, 20)}
+        options = codegen.CodegenOptions(region_split_threshold=None)
+        regions = codegen._Regions()
+        for start in sorted(known):
+            with self.subTest(start=hex(start)):
+                args = elf, start, _walk_span(elf), known, options
+                expected = self._emission(*args)
+                self.assertEqual(expected[0][0], "text")
+                self.assertEqual(self._emission(*args, regions), expected)
+
+    def test_shared_region_keeps_each_heads_own_sp_writes(self):
+        """The #3462 cache may not give a head the checks of an equal head elsewhere (#5992), nor
+        one that runs on into another entry the answer of one that falls off its span (#5991)."""
+        move_s1, move_fp, lw_sp, jr_ra = 0x0220E821, 0x03C0E821, 0x8C9D0000, 0x03E00008
+        above = [[move_s1, _beq_words(at + 1, 8, 0, 0), 0, 0] for at in (0, 4)]
+        ends = [[move_s1, _beq_words(at + 1, 12), 0, move_fp, *rest]
+                for at, rest in ((0, (0, 0)), (6, (jr_ra, 0)))]
+        # The branch's target loads $sp and comes back by a move, or loads it and returns.
+        for name, words, starts, gap in (
+                ("the head goes above its frame", [*above[0], *above[1], lw_sp, move_fp, _j_word(8), 0],
+                 (0, 4, 8), None),
+                ("the head runs on", [*ends[0], *ends[1], lw_sp, jr_ra, 0, 0], (0, 6, 10), (4, 6))):
+            elf = _WalkElf(words)
+            spans = _walk_span(elf)
+            if gap is not None:
+                spans = [(_WALK_BASE, _WALK_BASE + 4 * gap[0]), (_WALK_BASE + 4 * gap[1], spans[0][1])]
+            regions, options = codegen._Regions(), codegen.CodegenOptions()
+            for word in starts[:2]:
+                with self.subTest(name, entry=word):
+                    args = elf, _WALK_BASE + 4 * word, spans, {_WALK_BASE + 4 * w for w in starts}, options
+                    expected = self._emission(*args)
+                    self.assertEqual(self._emission(*args, regions), expected)
+            self.assertIn("sr_sp_set_away(", "".join(expected[0][1]), "the last head has a check")
+
+    def test_interleaved_region_preserves_address_order(self):
+        """A pseudo-direct jump can land between unaligned head words (#3462 review)."""
+        for base, slot in ((0x08900000, 0), (0x08100000, 0x00401082)):
+            with self.subTest(base=base):
+                start = base + 1
+                words = {
+                    start: 0x27BDFFF0,
+                    start + 4: 0x08000000 | ((base + 4) >> 2),
+                    start + 8: slot,
+                    base + 16: 0x03E00008,
+                    base + 20: 0,
+                }
+                elf = analyze.Elf(_synthetic_elf(words, base + 16))
+                spans = analyze.exec_ranges(elf)
+                known = {start, base + 16}
+                opts = codegen.CodegenOptions()
+                args = elf, start, spans, known, opts
+                self.assertEqual(self._emission(*args, regions=codegen._Regions()), self._emission(*args))
+
+    def test_random_shared_regions(self):
+        """The ordinary #3462 walk is the reference for flow, C and refusals."""
+        rng = random.Random(3462)
+        transfers = (0x01000008, 0x03E00008, 0x00800009, 0x0080F809)  # jr, jr ra, jalr zero, jalr ra
+        stack = (0x8C9D0000, 0x8FBD0008, 0x27BDFFF0, 0x27BD0010, 0x0080E821)
+        for case in range(320):
+            size = rng.randint(22, 36)
+            words = []
+            for i in range(size - 2):
+                target = rng.randrange(size)
+                branch = _beq_words(i, target)
+                words.append(rng.choice((
+                    *_WALK_FILLER, *stack, *transfers, 0x00401082,  # reserved srl
+                    branch, branch | (16 << 26),  # beq, beql
+                    0x05110000 | (size - 3 - i),  # bgezal to the leaf
+                    _j_word(target), _j_word(target, 3),
+                )))
+            words += [0x03E00008, 0]
+
+            # Put matching heads on opposite sides of a common target. Vary one
+            # head too, so a cached frame or refusal can be wrong for its peer.
+            last = size - 5
+            target = rng.randrange(6, last - 2)
+            if case % 2:
+                head = [rng.choice(stack), _j_word(target), 0]
+                words[:3] = words[last:last + 3] = head
+                if case % 4 == 1:
+                    words[last] = rng.choice(stack)
+            elf = _WalkElf(words)
+            spans = _walk_span(elf)
+            if case % 3 == 0:
+                gap = _WALK_BASE + 4 * rng.randrange(3, last)
+                spans = [(_WALK_BASE, gap), (gap + 4, spans[0][1])]
+            known = {_WALK_BASE + 4 * i for i in (0, last, size - 2, *rng.sample(range(size), 3))}
+            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 8, 16)))
+            for reverse in (False, True):
+                flows, emissions = codegen._Regions(), codegen._Regions()
+                for start in sorted(known, reverse=reverse):
+                    with self.subTest(case=case, reverse=reverse, start=hex(start)):
+                        args = elf, start, spans, known
+                        insns, labels, edges = codegen.function_flow(*args, options=options, regions=flows)
+                        self.assertEqual((set(insns), labels, edges),
+                                         codegen.function_flow(*args, options=options))
+                        self.assertEqual(self._emission(*args, options, emissions),
+                                         self._emission(*args, options))
 
     def test_every_body_gets_the_emitters_own_answer(self):
         """Random bodies, in the primary image and in a runtime-placed module, with and

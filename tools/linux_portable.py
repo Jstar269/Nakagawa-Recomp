@@ -346,7 +346,7 @@ per-user folders (~/.local/share/Nakagawa); create an empty bin/portable.txt to 
 them in bin/data instead. Delete this folder to remove the program.
 
 Games use Vulkan: install your distribution's Vulkan loader and driver (Ubuntu and
-Debian: libvulkan1 and mesa-vulkan-drivers). Building a game for this PC still uses
+Debian: libvulkan1 and mesa-vulkan-drivers). Building a game for this device still uses
 the system's build tools; a route without a compiler is tracked by #4057.
 
 LICENSE, NOTICE.md and CREDITS.md are the project's; bin/THIRD_PARTY_NOTICES holds

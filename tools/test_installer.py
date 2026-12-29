@@ -1418,7 +1418,7 @@ class DesktopShortcutTests(unittest.TestCase):
                     mine.write_bytes(b"the person's own")
                     code, _, err = self._check(windows)
                     self.assertEqual(code, 1)
-                    self.assertTrue(err.startswith(f"INSTALLER_VERIFY_REFUSED: already on this PC: {mine};"), err)
+                    self.assertTrue(err.startswith(f"INSTALLER_VERIFY_REFUSED: already on this device: {mine};"), err)
                     self.assertEqual((mine.read_bytes(), windows.commands), (b"the person's own", []))
                     self.assertEqual(self._left(windows), [mine])
         windows = self._stand_in("other-names")  # what Setup leaves alone is no reason to refuse
@@ -1433,7 +1433,7 @@ class DesktopShortcutTests(unittest.TestCase):
         windows.entry = installed = self.root / "Programs" / "Nakagawa"
         code, _, err = self._check(windows)
         self.assertEqual((code, windows.commands, windows.entry), (1, [], installed))
-        self.assertTrue(err.startswith("INSTALLER_VERIFY_REFUSED: already on this PC: the installer's uninstall entry;"), err)
+        self.assertTrue(err.startswith("INSTALLER_VERIFY_REFUSED: already on this device: the installer's uninstall entry;"), err)
 
     def test_a_shortcut_put_back_never_replaces_a_newer_one(self) -> None:
         place = self.root / "place"

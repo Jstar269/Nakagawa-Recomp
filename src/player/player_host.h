@@ -11,6 +11,7 @@
 #ifndef PLAYER_HOST_H
 #define PLAYER_HOST_H
 
+#include "player_state.h"
 #include "setup_staging.h"
 
 #include <SDL3/SDL.h>
@@ -31,7 +32,9 @@ typedef enum {
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
     PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
     PLAYER_HOST_PICK_APK,       /* Build for Android (#3956): the Nakagawa APK; one file */
-    PLAYER_HOST_PICK_ANDROID_FILE /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_ANDROID_FILE, /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_TEXPACK_ZIP, /* a title's texture pack as a .zip (#4081); one file */
+    PLAYER_HOST_PICK_INPUT_FILES   /* a game's own decrypted files (#4871); any number */
 } PlayerHostPick;
 
 /* Show the host's open-file picker for `what` (the folder picker for a save),
@@ -55,6 +58,12 @@ typedef enum {
  * refused it, "" when the host named none (player_app_save_copy_failed). */
 PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
                                              char *path, size_t capacity);
+
+/* Copy to a folder (#4495). OPEN shows the system folder picker and then copies copy->zip into one
+ * new folder there; RELEASE ends the copy at once. False while it goes on; true once it is over,
+ * with what happened in *result, and the host then holds nothing. */
+bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *copy,
+                           PlayerSaveCopyResult *result);
 
 /* Ask the host's file manager to show the folder at path. False when it could
  * not be asked; SDL_GetError() then says why, when it knows. Windows hands an
@@ -98,6 +107,9 @@ void player_host_set_app_identity(void);
  * could not be read or the file not written; SDL_GetError() says why. */
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path);
 
+/* Keep read access to a seekable ISO. Otherwise the worker copies it. */
+bool player_host_disc_document(const char *uri, char *path, size_t capacity);
+
 /* Open, size and stage a Storage Access Framework document on the caller's
  * worker. The digest compares the copied bytes with the stream SDL read.
  * out_name, when given, receives the document's file name for a message, also
@@ -109,20 +121,25 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                     char *out_name, size_t out_name_size,
                                     char *error, size_t error_size);
 
+/* The name player_host_import_content_uri would copy the document under, without opening it. */
+bool player_host_document_name(const char *uri, char *name, size_t name_size);
+
 /* A package build started, moved or ended (#5103; package_builder_host_state says what each
  * value is). Android keeps the build going in a foreground service, with a partial wake lock,
  * while the screen is off or another app is in front, and shows the title and percent in its
  * notification; the first start asks for notifications, and a refusal leaves the build running
  * without one. Called only when something changed. Other hosts do nothing. */
-void player_host_build_state(bool running, const char *title, int percent, int process_id);
+bool player_host_setup_notifications(bool show);
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup);
 
-/* Local play was turned on (#5103): ask the host for what Local play's sockets need. Android 17
- * and later, for an app that targets it, block TCP and UDP to the home network unless the user
- * allows Nearby devices (ACCESS_LOCAL_NETWORK); the app asks, with one sentence why, and Local
- * play stays on either way. Other hosts, and Android before 17, need nothing. */
+/* Local play, or Online play with a server on the home network, was turned on (#5103): ask the
+ * host for what the sockets need. Android 17 and later, for an app that targets it, block TCP and
+ * UDP to the home network unless the user allows Nearby devices (ACCESS_LOCAL_NETWORK); the app
+ * asks, with one sentence why, and the feature stays on either way. Other hosts, and Android
+ * before 17, need nothing. */
 void player_host_ask_local_network(void);
 
-/* Whether Local play's sockets may reach the home network. False only on Android 17 and later
+/* Whether sockets may reach the home network. False only on Android 17 and later
  * while ACCESS_LOCAL_NETWORK is refused. */
 bool player_host_local_network_allowed(void);
 

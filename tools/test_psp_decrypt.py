@@ -47,6 +47,9 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import stage_install  # noqa: E402
 
 CC = os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc")
 
@@ -897,6 +900,29 @@ class TestSyntheticEndToEnd(unittest.TestCase):
         )
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(dst.read_bytes(), self.elf)
+
+    def test_the_release_scan_takes_a_module_at_the_size_the_tool_writes(self):
+        """#5989: the size in the header is not checked against the data, so the two can differ. The scan for
+        original game bytes takes the folder as the tool leaves it, and refuses it without the copy."""
+        named = self.elf + b"synthetic\0"
+        for label, payload, compressed, elf_size in (
+                ("same", named, False, len(named)), ("padded", named + bytes(16), False, len(named)),
+                ("larger header", named, False, len(named) + 64), ("gzip", gzip_payload(named), True, len(named))):
+            with self.subTest(label):
+                container, entries, _ = self._seal(payload, compressed, elf_size)
+                folder = Path(tempfile.mkdtemp(dir=self.tmp))
+                keyfile = self.tmp / "keys_scan.json"
+                write_keyfile(keyfile, entries)
+                (folder / "module.prx").write_bytes(container)
+                with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_ENCRYPTED"):
+                    stage_install.original_input_files([folder])
+                out = run_bounded(
+                    [str(self.exe), "decrypt", "--key-file", str(keyfile),
+                     "--in", str(folder / "module.prx"), "--out", str(folder / "module.elf")],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(len(stage_install.original_input_files([folder])), 2)
 
     def _decrypt_top_level(self, name: str, data: bytes):
         src = self.tmp / f"{name}.gz"

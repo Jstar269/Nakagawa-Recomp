@@ -204,7 +204,34 @@ enum {
     SR_FLIGHT_KIND_SERVICE_WAIT_END = 34u,
     SR_FLIGHT_KIND_SERVICE_RETURN = 35u,
     SR_FLIGHT_KIND_SERVICE_THREAD_END = 36u,
-    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_SERVICE_THREAD_END
+    /* A movie caption started (media class, ace.h ace_captions_picture): arg0 is the cue's number in
+     * the user's file, from 1, arg1 the decoded picture it starts at, arg2 the decoder's guest
+     * address. Its words are never recorded. */
+    SR_FLIGHT_KIND_MEDIA_CAPTION = 37u,
+    /* "Mark a problem here" on the pause menu (gui.c pause_mark_write, #3404), recorded in the
+     * present class: the person says the frame shown, or the sound with it, is wrong. arg0 is what
+     * went wrong (SR_FLIGHT_MARK_*), arg1 the VBLANK count, arg2 the host milliseconds since the
+     * run started (its low 32 bits) and arg3 the play mode (0 Authentic, 1 Enhanced, 2 Ace). The
+     * game is paused, so the event changes nothing the guest sees. */
+    SR_FLIGHT_KIND_PROBLEM_MARK = 38u,
+    /* The graphics device was lost (present class, #5857); arg0 numbers the loss, and arg1
+     * is SR_FLIGHT_GRAPHICS_*. */
+    SR_FLIGHT_KIND_GRAPHICS_LOST = 39u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_GRAPHICS_LOST
+};
+
+enum {
+    SR_FLIGHT_MARK_AUDIO = 1u,
+    SR_FLIGHT_MARK_VIDEO = 2u,
+    SR_FLIGHT_MARK_INPUT = 3u,
+    SR_FLIGHT_MARK_OTHER = 4u
+};
+
+/* arg1 of SR_FLIGHT_KIND_GRAPHICS_LOST. */
+enum {
+    SR_FLIGHT_GRAPHICS_LOST = 0u,
+    SR_FLIGHT_GRAPHICS_RESTARTED = 1u,
+    SR_FLIGHT_GRAPHICS_GIVEN_UP = 2u
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };
@@ -383,6 +410,11 @@ int sr_watch_last_hit(SrWatchHit *out);
 /* The scheduler registers its current-thread uid query here (sched_init). */
 typedef uint32_t (*SrWatchThreadSource)(void);
 void sr_watch_set_thread_source(SrWatchThreadSource source);
+/* Moves an armed SR_WATCH to another range (SR_DEBUG_COMMANDS, #2809). Returns 1, 0 when no
+ * watch is armed, -1 when the range is empty or leaves the 32-bit address space, or -2 when the
+ * SR_FLIGHT watch class records it, because a bundle names one range for all its events. The
+ * watch stays where it was unless the result is 1. */
+int sr_watch_repoint(uint32_t addr, uint32_t length);
 
 void sr_flight_init(void);
 /* The runtime build identity this binary was compiled with (SR_BUILD_ID, the source commit),
@@ -514,6 +546,10 @@ static inline int sr_watch_covers(uint32_t addr, uint32_t width) {
     return 0;
 }
 static inline uint64_t sr_watch_match_count(void) { return 0u; }
+static inline int sr_watch_repoint(uint32_t addr, uint32_t length) {
+    (void)addr; (void)length;
+    return 0;
+}
 static inline int sr_watch_last_hit(SrWatchHit *out) { (void)out; return 0; }
 typedef uint32_t (*SrWatchThreadSource)(void);
 static inline void sr_watch_set_thread_source(SrWatchThreadSource source) { (void)source; }

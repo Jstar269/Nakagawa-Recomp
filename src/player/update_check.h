@@ -4,8 +4,8 @@
 /* Check for updates (AGENTS.md section 5).
  *
  * The player asks GitHub's public Releases API which Nakagawa versions exist,
- * only when the user presses Check for updates or has turned on the check at
- * start. The request is anonymous: no ID, no hardware or game information.
+ * only when the user presses Check for updates, has turned on the check at
+ * start, or starts a game with Online play on, whose card says so (#5839). The request is anonymous: no ID, no hardware or game information.
  * Downloading the newer Windows ZIP is a second, separate click. It first fetches
  * the release's checksum file "<zip>.sha256" and its two minisign signatures, the
  * Ed25519 "<zip>.sha256.minisig" and the post-quantum SLH-DSA "<zip>.sha256.minisig2"
@@ -225,12 +225,22 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
+/* The transport to use, with its context. For the native one that is native: the update's own
+   user agent, and the cancel of the PackageHttpOptions the caller gave, if any. */
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native);
+
+/* Whether a check can reach GitHub at all: transport is given, or this host has a native one. */
+bool nk_update_check_available(PackageHttpOpen transport);
+
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
-   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING.
-   GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and in nk_update_download;
-   UPDATE_OFFLINE is only for GitHub not reached. */
+   host's HTTPS client is missing (Linux without libcurl 7.66 or newer) it is
+   UPDATE_TRANSPORT_MISSING. GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and
+   in nk_update_download; UPDATE_OFFLINE is only for GitHub not reached.
+   With the native transport, transport_context is NULL or a PackageHttpOptions whose cancel
+   ends its requests from another thread; the user agent is always NK_UPDATE_USER_AGENT. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
@@ -249,7 +259,9 @@ typedef struct {
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
    On success out_zip_path names the verified file and out_identity, if supplied, receives
    the authenticated digest and checked size. On any failure nothing is left behind.
-   progress may cancel by returning false. */
+   progress may cancel by returning false. It is called after each part of the file, and once
+   more, with 0 received, when a request fails: false then says the user stopped it, and the
+   error is UPDATE_DOWNLOAD_CANCELLED. transport and transport_context are nk_update_check's. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
@@ -302,6 +314,30 @@ bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name
    UPDATE_INSTALL_LEFTOVER. Any host. */
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
+/* The last step of an install on Windows (#5900): takes staging's mark away and renames staging to
+   target_dir. While a program such as a virus scanner has a file in staging open, Windows refuses
+   the rename, or the mark's removal when it is the mark, so both are tried up to
+   NK_UPDATE_MOVE_TRIES times, about five seconds in all. Only an error host->held names, on a
+   staging folder that is there and a target_dir that is not, is tried again; any other fails at
+   once. The mark is back in staging during each wait, so a player
+   closed meanwhile leaves a folder the next install removes. Not for the UI thread.
+   On failure staging is marked again and removed. A NULL host is this computer. Any host. */
+#define NK_UPDATE_MOVE_TRIES 8
+typedef enum {
+    NK_UPDATE_MOVE_DONE = 0,
+    NK_UPDATE_MOVE_MARK_LEFT,   /* the mark could not be taken away */
+    NK_UPDATE_MOVE_FAILED
+} NkUpdateMoveResult;
+typedef struct {
+    int (*remove)(void *context, const char *path, int *os_error);                  /* 0: removed */
+    int (*rename)(void *context, const char *from, const char *to, int *os_error);  /* 0: moved */
+    bool (*held)(void *context, int os_error);
+    void (*pause)(void *context, unsigned milliseconds);
+    void *context;
+} NkUpdateMoveHost;
+NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
+                                          const NkUpdateMoveHost *host);
+
 /* Unpacks the verified release file into target_dir, which must not exist yet: first into
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
    release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
@@ -314,7 +350,7 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    read UPDATE_INSTALL_ARCHIVE_UNVERIFIED.
    Windows: Windows' own tar.exe (System32) unpacks the ZIP, which is held open
    so that nothing can change it meanwhile; the staging folder, its mark removed, becomes
-   target_dir.
+   target_dir (nk_update_move_staging).
    Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
    unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
    The archive's files sit under one folder named like target_dir's last

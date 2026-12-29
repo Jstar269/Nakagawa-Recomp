@@ -150,7 +150,8 @@ is the exact contract.
 
 PSP games run several threads at once. The scheduler runs each guest thread on its own coroutine
 (`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android, macOS and the New 3DS) and switches between them: the
-highest-priority ready thread runs, and equal priorities take turns. Translated code calls
+highest-priority ready thread runs, and threads of equal priority run in the order they became
+ready, as recorded on a PSP. Translated code calls
 `SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
 and lets the scheduler switch; the interpreter does the same at a taken backward jump. Threads that wait on a semaphore, an event flag or a delay block
 until the scheduler wakes them.
@@ -190,7 +191,8 @@ something on the PSP side reads them.
 
 When the game shows a finished frame it calls `sceDisplaySetFrameBuf` (`h_DisplaySetFrameBuf`
 in `hle_display.c`). The frame is presented at once or at the next vblank (`sr_vblank_tick()`); either
-way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate, then asks the
+way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate,
+or in an Enhanced or Ace run that follows a screen near 60 Hz to that screen's, then asks the
 Vulkan backend for the frame: `gegpu_present()` in `ge_gpu.c` finds the GPU image for that
 framebuffer and `sdl3vk_present_image_ex()` in `src/rt/gpu_sdl3vk/sdl3vk.c` copies it to the
 window's swapchain. A frame the CPU drew directly into memory takes the software path instead:

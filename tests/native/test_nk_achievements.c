@@ -7,6 +7,9 @@
  * user are synthetic. The route test talks to a server of its own on the loopback address
  * (127.0.0.1, a port the system picks). No test here touches the internet (AGENTS.md section 5). */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L   /* symlink and readlink with -std=c99 */
+#endif
 #ifdef _WIN32
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
@@ -537,6 +540,27 @@ static void test_url_gate(void) {
     for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
         CHECK(!nk_ach_url_allowed(refused[i]), "refuses %s", refused[i]);
     CHECK(!nk_ach_url_allowed(NULL), "refuses NULL");
+}
+
+/* #4759: the one request "Check online features" sends: a look-up that names no account, no
+ * token and no game of the user's, and what counts as an answer to it. */
+static void test_check_request(void) {
+    char url[256], post[96], type[64], small[8];
+    CHECK(nk_ach_check_request(url, sizeof url, post, sizeof post, type, sizeof type),
+          "the check's request is built");
+    CHECK(strcmp(url, "https://retroachievements.org/dorequest.php") == 0, "its URL (%s)", url);
+    CHECK(strcmp(post, "r=gameid&m=00000000000000000000000000000000") == 0, "its form (%s)", post);
+    CHECK(strcmp(type, "application/x-www-form-urlencoded") == 0, "its content type (%s)", type);
+    CHECK(!nk_ach_check_request(url, sizeof url, small, sizeof small, type, sizeof type),
+          "a form that does not fit is refused");
+    static const char none[] = "{\"Success\":true,\"GameID\":0}";
+    static const char no[] = "{\"Success\":false,\"Error\":\"Maintenance\"}";
+    static const char page[] = "<!DOCTYPE html><title>Sign in to this network</title>";
+    CHECK(nk_ach_check_answer_ok(none, sizeof none - 1u, 200), "no such game is an answer");
+    CHECK(!nk_ach_check_answer_ok(none, sizeof none - 1u, 503), "an HTTP error is not");
+    CHECK(!nk_ach_check_answer_ok(no, sizeof no - 1u, 200), "a refusal is not");
+    CHECK(!nk_ach_check_answer_ok(page, sizeof page - 1u, 200), "a web page is not");
+    CHECK(!nk_ach_check_answer_ok(NULL, 0u, 200), "nothing is not");
 }
 
 static void test_psp_disc_hash(void) {
@@ -1433,6 +1457,69 @@ static void test_unreadable_queue_file_is_kept(uint8_t *ram) {
     CHECK(!nk_ach_save_queue_file(ach, path), "saving is refused for this run");
     CHECK(read_bytes(path, read_back, sizeof read_back) == size &&
               memcmp(read_back, bytes, size) == 0, "the unread file is still there, whole");
+    nk_ach_destroy(ach);
+    remove_queue_files(path);
+}
+
+/* Review of the launcher bundle, finding 12, the same fault here: the load asked only whether a
+ * file is there, and "no" also answered a name the system would not show and one that is no
+ * file. That read as "no queue", and the next save wrote a new queue in its place: over a link
+ * the player had put there, or over unlocks nobody had read. It is left as it is, and nothing
+ * is saved over it in this run. */
+static void queue_not_shown_case(uint8_t *ram, const char *path, const char *what) {
+    char aside[NK_MAX_PATH];
+    Fake fake;
+    memset(&fake, 0, sizeof fake);
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    const NkAchPendingUnlock saved = saved_unlock(5501u);
+    NkAchQueueLoad report;
+    snprintf(aside, sizeof aside, "%s.unreadable", path);
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "%s", what);
+    if (!ach) return;
+    CHECK(!nk_ach_load_queue_file(ach, path, &report) && report.unreadable &&
+              !report.kept_aside && report.save_blocked && report.loaded == 0u,
+          "it is not read as no queue");
+    CHECK(nk_ach_restore_pending_unlock(ach, &saved, player_tag()), "a record to save");
+    CHECK(!nk_ach_save_queue_file(ach, path), "saving is refused for this run");
+    CHECK(nk_platform_path_missing(aside), "and nothing was moved aside");
+    nk_ach_destroy(ach);
+}
+
+static void test_queue_file_that_is_not_shown_is_kept(uint8_t *ram) {
+    char path[256];
+    queue_path(path, sizeof path, "ra-queue-not-shown-selftest.bin");
+    remove_queue_files(path);
+    (void)nk_platform_remove_empty_dir(path);
+
+    CHECK(nk_platform_mkdir_p(path), "a folder with the queue's name");
+    queue_not_shown_case(ram, path, "a folder has the queue's name");
+    CHECK(nk_platform_dir_exists(path) && nk_platform_remove_empty_dir(path),
+          "the folder is still there");
+#ifndef _WIN32
+    char elsewhere[NK_MAX_PATH], target[NK_MAX_PATH];
+    snprintf(elsewhere, sizeof elsewhere, "%s.not-plugged-in/unlock-queue.bin", path);
+    CHECK(symlink(elsewhere, path) == 0, "a link that leads nowhere");
+    queue_not_shown_case(ram, path, "the queue is a link that leads nowhere");
+    const ssize_t length = readlink(path, target, sizeof target - 1u);
+    CHECK(length > 0 && (size_t)length == strlen(elsewhere) &&
+              memcmp(target, elsewhere, (size_t)length) == 0, "the link is still the player's");
+    CHECK(unlink(path) == 0, "the link is removed");
+#endif
+    /* Missing: no queue is no error, and the run's unlocks are saved. */
+    Fake fake;
+    memset(&fake, 0, sizeof fake);
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    const NkAchPendingUnlock saved = saved_unlock(5501u);
+    NkAchQueueLoad report;
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "a client");
+    if (!ach) return;
+    CHECK(nk_ach_load_queue_file(ach, path, &report) && !report.unreadable &&
+              !report.save_blocked, "a missing queue is no queue");
+    CHECK(nk_ach_restore_pending_unlock(ach, &saved, player_tag()) &&
+              nk_ach_save_queue_file(ach, path) && nk_platform_file_exists(path),
+          "and the first save writes one");
     nk_ach_destroy(ach);
     remove_queue_files(path);
 }
@@ -2707,6 +2794,47 @@ static void test_unlock_is_sent_once_after_the_switch_cycles(uint8_t *ram) {
     CHECK(awards_after == 1,
           "exactly one award request for the unlock follows the sign-in (%d)", awards_after);
     CHECK(nk_ach_pending_unlock_count(ach) == 0u, "the unlock left the queue (%u queued)",
+          (unsigned)nk_ach_pending_unlock_count(ach));
+    nk_ach_destroy(ach);
+}
+
+/* Go offline (#4959) while a game runs: the player stays signed in and the game's set stays loaded.
+ * An unlock earned meanwhile is not sent, waits in the queue, and goes out exactly once when the
+ * player is online again, with no new sign-in. */
+static void test_unlock_earned_offline_is_sent_once_online(uint8_t *ram) {
+    Fake fake;
+    NkAchEvent ev[NK_ACH_EVENT_QUEUE];
+    memset(&fake, 0, sizeof fake);
+    fake.award_status = 200;
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    g_clock_ms = 1000000u;
+    use_fake_clock(ach);
+    memset(ram, 0, USER_RAM_SIZE);
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_begin_load_game(ach, HASH),
+          "signed in with the set loaded");
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    (void)take(ach, ev, NK_ACH_EVENT_QUEUE);
+    nk_ach_set_online(ach, false);
+    const int before = fake.requests;
+    ram[ACH_ADDR] = 5;
+    nk_ach_frame(ach);
+    idle_for(ach, 130000u);
+    CHECK(fake.requests == before, "offline: nothing is sent (%d requests)", fake.requests - before);
+    CHECK(nk_ach_logged_in(ach) && nk_ach_pending_unlock_count(ach) == 1u,
+          "offline: still signed in, and the unlock waits (%u)",
+          (unsigned)nk_ach_pending_unlock_count(ach));
+    const int awards = count_requests(&fake, "r=awardachievement&");
+    nk_ach_set_online(ach, true);
+    nk_ach_replay_pending_unlocks(ach, 5000000u);
+    idle_for(ach, 130000u);
+    nk_ach_replay_pending_unlocks(ach, 6000000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") - awards == 1 &&
+              nk_ach_pending_unlock_count(ach) == 0u,
+          "online again: one award request (%d), and the queue is empty (%u)",
+          count_requests(&fake, "r=awardachievement&") - awards,
           (unsigned)nk_ach_pending_unlock_count(ach));
     nk_ach_destroy(ach);
 }
@@ -4540,8 +4668,7 @@ static void lb_nonblocking(LbSock sock) {
  * as its own status and the other host is never asked; an answer that declares more than the
  * limit (4 MiB, or a badge's size) is refused as NK_ACH_HTTP_CLIENT_ERROR; a host that does not
  * answer, a connection that ends early and a body that outgrows the limit are NK_ACH_HTTP_RETRY.
- * The Content-Type of an answer is sent as a real server sends it and nothing reads it, as the
- * player's leg does not, so the bytes decide. */
+ * The bridge receives no headers. test_loopback_sign_in covers the player's header checks. */
 
 #define LB_ACH_BODY_MAX (4u * 1024u * 1024u) /* PLAYER_ACH_HTTP_BODY_MAX in src/player/main.c */
 #define LB_REQUESTS_MAX 12u
@@ -4927,13 +5054,11 @@ static size_t lb_requests_holding(const LbServer *srv, size_t first, const char 
  * is never asked. Each failure runs at the sign-in the player makes when it starts, with an
  * unlock saved by an earlier session in the queue file: the sign-in fails with a reason, and the
  * queue and its file stay byte for byte as they were. The redirect's own body is the short page a
- * server sends with one; that page, not the 302, is what fails the sign-in. An answer's
- * Content-Type label changes nothing either way: a good answer labelled text/html signs in. With
+ * server sends with one. The player also rejects a redirect carrying valid login JSON. With
  * the switch off, nothing is handed to the transport and no connection is made.
  *
  * Not here: the consent card, the sign-in page and the sentences the player shows
- * (test_next_ui_achievements_sign_in_runs_the_players_request_leg in test_player_ui.py, on file
- * answers), and the checks the player's leg makes itself (final URL, size limit, badge cache),
+ * (test_loopback_sign_in in test_player_ui.py), and the player's own HTTP checks,
  * which the transport above only restates. */
 static void test_route_over_loopback(uint8_t *ram) {
     static const char k_page[] = "<!DOCTYPE html><html><body>Not here</body></html>";
@@ -5157,19 +5282,18 @@ static void test_route_over_loopback(uint8_t *ram) {
         lb_finish(&srv);
     }
 
-    /* The label on an answer decides nothing: the same sign-in, answered well under text/html,
-     * signs in, and the saved unlock then goes to the server and leaves the file. */
-    const LbRule mislabelled[] = {
-        {"r=login2&", LB_TEXT("text/html", k_login)},
+    /* Once sign-in succeeds the saved unlock goes to the server and leaves the file. */
+    const LbRule restored[] = {
+        {"r=login2&", LB_JSON(k_login)},
         {"r=awardachievement&", LB_JSON(k_award)},
     };
-    lb_start(&srv, mislabelled, 2u);
+    lb_start(&srv, restored, 2u);
     ach = nk_ach_create(&mem, lb_ach_transport, &srv);
     CHECK(ach != NULL, "create");
     if (!ach) return;
     CHECK(nk_ach_load_queue_file(ach, path, &report) && report.loaded == 1u, "load the queue");
     CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_logged_in(ach),
-          "a good answer labelled text/html signs in");
+          "a good answer signs in");
     nk_ach_replay_pending_unlocks(ach, 1000000u);
     CHECK(nk_ach_pending_unlock_count(ach) == 0u && srv.served == 2u,
           "the saved unlock is sent once the server answers (%u requests)",
@@ -5195,6 +5319,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     RUN(test_url_gate);
+    RUN(test_check_request);
     RUN(test_psp_disc_hash);
     RUN_RAM(test_memory_map);
     RUN_RAM(test_other_host_is_refused);
@@ -5211,6 +5336,7 @@ int main(int argc, char **argv) {
     RUN_RAM(test_queue_file_names_its_account);
     RUN_RAM(test_old_queue_file_is_set_aside);
     RUN_RAM(test_unreadable_queue_file_is_kept);
+    RUN_RAM(test_queue_file_that_is_not_shown_is_kept);
     RUN_RAM(test_token_sign_in_is_tried_again_when_the_server_returns);
     RUN_RAM(test_every_entry_takes_the_lock);
     RUN_RAM(test_last_achievement_answered_as_the_game_ends);
@@ -5261,6 +5387,7 @@ int main(int argc, char **argv) {
     RUN_RAM(test_server_text_is_clean_utf8);
     RUN_RAM(test_unlock_refused_while_off_is_sent_after_sign_in);
     RUN_RAM(test_unlock_is_sent_once_after_the_switch_cycles);
+    RUN_RAM(test_unlock_earned_offline_is_sent_once_online);
     RUN_RAM(test_account_name_and_separators_are_clean);
     RUN(test_display_name_is_clean_and_fits);
     RUN_RAM(test_unlock_earned_while_its_record_is_sent_goes_once);

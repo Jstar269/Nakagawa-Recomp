@@ -170,11 +170,79 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *b,
 #define UP_BYTES (MV_OFFSET + (VkDeviceSize)RENDER_W * RENDER_H * 4u)
 #define DOWN_BYTES ((VkDeviceSize)DISPLAY_W * DISPLAY_H * 4u)
 
+#define DEVICE_MAX 8u
+
+/* The device's first queue family that computes; 0 when it has none. */
+static int compute_family(VkPhysicalDevice device, uint32_t *family) {
+    VkQueueFamilyProperties qf[16];
+    uint32_t nq = 16;
+    GetPhysicalDeviceQueueFamilyProperties(device, &nq, qf);
+    for (*family = 0; *family < nq; ++*family)
+        if (qf[*family].queueFlags & VK_QUEUE_COMPUTE_BIT) return 1;
+    return 0;
+}
+
+/* The order in which a game takes a device of this type, lowest first (sdl3vk.c, device_type_rank). */
+static int device_rank(VkPhysicalDeviceType type) {
+    switch (type) {
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return 0;
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 1;
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return 2;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU:            return 4;
+    default:                                     return 3;
+    }
+}
+
+/* The device the test uses among n: the first in a game's order, and the first listed of equal ones, that
+ * lacks nothing, or -1. lacks[i] is NULL or what device i lacks. A laptop may list the chip that can't run
+ * the passes before the card that can (#6043). */
+static int pick_device(const VkPhysicalDeviceType *types, const char *const *lacks, uint32_t n) {
+    int best = -1;
+    for (uint32_t i = 0; i < n; i++)
+        if (!lacks[i] && (best < 0 || device_rank(types[i]) < device_rank(types[best]))) best = (int)i;
+    return best;
+}
+
+/* Keeps device d's reason: the functions that give one may write it into a buffer of their own, which the
+ * next device's reason would overwrite. */
+static const char *keep_reason(char (*kept)[128], uint32_t d, const char *reason) {
+    if (!reason) return NULL;
+    snprintf(kept[d], sizeof(kept[d]), "%s", reason);
+    return kept[d];
+}
+
+/* pick_device on made-up lists; it needs no Vulkan. */
+static void check_pick_device(void) {
+    const VkPhysicalDeviceType laptop[] = { VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+                                            VK_PHYSICAL_DEVICE_TYPE_CPU, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU };
+    const char *const none[4] = { NULL, NULL, NULL, NULL }, *const chip[4] = { "x", NULL, NULL, NULL };
+    const char *const card[4] = { NULL, "x", NULL, "x" }, *const software[4] = { "x", "x", NULL, "x" };
+    const char *const all[4] = { "x", "x", "x", "x" };
+    CHECK(pick_device(laptop, none, 4u) == 1, "devices: the first discrete card goes before the chip listed first");
+    CHECK(pick_device(laptop, chip, 4u) == 1, "devices: a chip that lacks something does not end the search");
+    CHECK(pick_device(laptop, card, 4u) == 0, "devices: the chip is used when the cards lack something");
+    CHECK(pick_device(laptop, software, 4u) == 2, "devices: a software driver is used when nothing else can run the passes");
+    CHECK(pick_device(laptop, all, 4u) == -1 && pick_device(laptop, none, 0u) == -1, "devices: none is made up");
+}
+
 /* 1, or 0 with the reason for a skip. A device the pass refuses is opened too: G-R runs on it. */
 static int gpu_open(char *why, size_t cap) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (lib) g.gipa = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !lib; i++)
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
 #else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
@@ -197,8 +265,8 @@ static int gpu_open(char *why, size_t cap) {
     g.validation = has_layer(layer) && has_extension(NULL, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     const int sync = g.validation && has_extension(layer, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     const int settings = sync && has_extension(layer, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
-    const char *extensions[3] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME,
-                                  VK_EXT_LAYER_SETTINGS_EXTENSION_NAME };
+    const char *extensions[4];
+    uint32_t ext_n = 0;
     /* Without the shader-access heuristic, synchronisation validation does not see a dispatch's reads
      * and writes through its descriptors (fsr3_pass_selftest.c measured it on SDK 1.4.363). */
     const VkBool32 on = VK_TRUE;
@@ -236,7 +304,20 @@ static int gpu_open(char *why, size_t cap) {
         ici.pNext = &mci;
         ici.enabledLayerCount = 1;
         ici.ppEnabledLayerNames = &layer;
-        ici.enabledExtensionCount = settings ? 3u : sync ? 2u : 1u;
+        extensions[ext_n++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        if (sync) extensions[ext_n++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
+        if (settings) extensions[ext_n++] = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+    }
+#if defined(__APPLE__)
+    /* Only macOS asks for portability drivers (MoltenVK is one); elsewhere it could list a translation
+     * driver next to the real one (#3390). */
+    if (has_extension(NULL, "VK_KHR_portability_enumeration")) {
+        extensions[ext_n++] = "VK_KHR_portability_enumeration";
+        ici.flags |= (VkInstanceCreateFlags)0x00000001u;
+    }
+#endif
+    if (ext_n > 0) {
+        ici.enabledExtensionCount = ext_n;
         ici.ppEnabledExtensionNames = extensions;
     }
     if (CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
@@ -261,28 +342,37 @@ static int gpu_open(char *why, size_t cap) {
         snprintf(why, cap, "vkCreateDebugUtilsMessengerEXT failed");
         return -1;
     }
-    VkPhysicalDevice devs[8];
-    uint32_t nd = 8;
+    VkPhysicalDevice devs[DEVICE_MAX];
+    uint32_t nd = DEVICE_MAX;
     if (EnumeratePhysicalDevices(g.instance, &nd, devs) < VK_SUCCESS || nd == 0) {
         snprintf(why, cap, "no Vulkan device");
         return 0;
     }
-    for (uint32_t d = 0; d < nd && !g.physical; d++) {
-        VkQueueFamilyProperties qf[16];
-        uint32_t nq = 16;
-        GetPhysicalDeviceQueueFamilyProperties(devs[d], &nq, qf);
-        for (uint32_t q = 0; q < nq; q++)
-            if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                g.physical = devs[d];
-                g.family = q;
-                break;
-            }
+    VkPhysicalDeviceProperties found[DEVICE_MAX];
+    VkPhysicalDeviceType types[DEVICE_MAX];
+    const char *lacks[DEVICE_MAX], *no_queue[DEVICE_MAX];
+    char kept[DEVICE_MAX][128];
+    Fsr3FgDeviceFacts facts[DEVICE_MAX];
+    uint32_t family[DEVICE_MAX];
+    for (uint32_t d = 0; d < nd; d++) {
+        GetPhysicalDeviceProperties(devs[d], &found[d]);
+        types[d] = found[d].deviceType;
+        fsr3_fg_pass_query(g.gipa, g.instance, devs[d], COLOR_FORMAT, &facts[d]);
+        no_queue[d] = compute_family(devs[d], &family[d]) ? NULL : "no compute queue";
+        lacks[d] = keep_reason(kept, d, no_queue[d] ? no_queue[d] : fsr3_fg_pass_refusal(&facts[d]));
     }
-    if (!g.physical) { snprintf(why, cap, "no compute queue"); return 0; }
-    VkPhysicalDeviceProperties props;
-    GetPhysicalDeviceProperties(g.physical, &props);
-    fsr3_fg_pass_query(g.gipa, g.instance, g.physical, COLOR_FORMAT, &g.facts);
+    /* G-R looks at a refused device too: with none the pass accepts, the first that has the queue. */
+    int pick = pick_device(types, lacks, nd);
+    if (pick < 0) {
+        for (uint32_t d = 0; d < nd; d++) printf("device %s is refused: %s\n", found[d].deviceName, lacks[d]);
+        pick = pick_device(types, no_queue, nd);
+    }
+    if (pick < 0) { snprintf(why, cap, "no compute queue"); return 0; }
+    g.physical = devs[pick];
+    g.family = family[pick];
+    g.facts = facts[pick];
     g.refusal = fsr3_fg_pass_refusal(&g.facts);
+    const VkPhysicalDeviceProperties props = found[pick];
     printf("device: %s (driver 0x%x, Vulkan %u.%u), subgroup sizes %u to %u%s: %s%s\n", props.deviceName,
            props.driverVersion, VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
            g.facts.min_subgroup_size, g.facts.max_subgroup_size,
@@ -310,16 +400,39 @@ static int gpu_open(char *why, size_t cap) {
     f2.pNext = size_control && (sf.subgroupSizeControl || sf.computeFullSubgroups) ? &sf : NULL;
     f2.features.shaderStorageImageReadWithoutFormat = g.facts.storage_read_without_format ? VK_TRUE : VK_FALSE;
     f2.features.shaderStorageImageWriteWithoutFormat = g.facts.storage_write_without_format ? VK_TRUE : VK_FALSE;
-    const char *ext = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+    const char *dev_ext[2];
+    uint32_t dev_ext_n = 0;
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    if (g.facts.size_control_extension) {
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = &ext;
+    if (g.facts.size_control_extension)
+        dev_ext[dev_ext_n++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_dev_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)g.gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+        if (enum_dev_ext) {
+            uint32_t nx = 0;
+            VkExtensionProperties *xs = NULL;
+            if (enum_dev_ext(g.physical, NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+                (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+                if (enum_dev_ext(g.physical, NULL, &nx, xs) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < nx; i++) {
+                        if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_ext[dev_ext_n++] = "VK_KHR_portability_subset";
+                            break;
+                        }
+                    }
+                }
+                free(xs);
+            }
+        }
+    }
+    if (dev_ext_n > 0) {
+        dci.enabledExtensionCount = dev_ext_n;
+        dci.ppEnabledExtensionNames = dev_ext;
     }
     if (CreateDevice(g.physical, &dci, NULL, &g.device) != VK_SUCCESS) {
         /* A device with the queue is there, and could not be made: a failure, not a skip. */
@@ -1592,7 +1705,8 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    char why[160] = "";
+    check_pick_device();
+    char why[1024] = "";
     const int up = gpu_open(why, sizeof(why));
     if (up != 1) {
         /* G-R's table needs no device. */

@@ -18,6 +18,8 @@
 struct NkUiTheme {
     uint32_t ink;            /* #10151C text and icons on an accent fill */
     uint32_t paper;          /* #F5F7FA primary text */
+    uint32_t welcome_intro;
+    uint32_t welcome_edge;
     uint32_t surface;        /* #0B0F14 window ground (page) */
     uint32_t surface_raised; /* #121821 bars, cards, panels */
     uint32_t surface_high;   /* #18202B controls, focused rows, chips */
@@ -124,11 +126,12 @@ struct NkUiTheme {
 #define NK_UI_MOTION_MUSIC_FADE_IN 1.00
 #define NK_UI_MOTION_MUSIC_FADE_OUT 0.45
 #define NK_UI_MOTION_WAVE_FRAME (1.0 / 30.0) /* waves redraw at most at 30 Hz */
-#define NK_UI_MOTION_FRAME (1.0 / 60.0)      /* one frame at the display rate a motion draws at */
+#define NK_UI_MOTION_FRAME (1.0 / 60.0)      /* one frame where the display's rate is not known */
 
 /* ---- Fonts ----------------------------------------------------------------- */
 /* Font slots the host registers (assets/fonts/ui, all SIL OFL 1.1). Slots 4-7
-   are the extra weights the type scale needs. */
+   are the extra weights the type scale needs; slot 8 is the second fallback,
+   for the Hangul no other face has. */
 enum {
     NK_UI_FONT_BODY = 0,           /* Geist Regular */
     NK_UI_FONT_DISPLAY = 1,        /* Chakra Petch SemiBold */
@@ -138,7 +141,8 @@ enum {
     NK_UI_FONT_BODY_MEDIUM = 5,    /* Geist Medium */
     NK_UI_FONT_MONO_MEDIUM = 6,    /* Geist Mono Medium */
     NK_UI_FONT_DISPLAY_BOLD = 7,   /* Chakra Petch Bold */
-    NK_UI_FONT_COUNT = 8
+    NK_UI_FONT_KOREAN = 8,         /* Noto Sans KR Regular (fallback after NK_UI_FONT_CJK) */
+    NK_UI_FONT_COUNT = 9
 };
 
 /* Relative font-file paths for each slot, indexed by the enum above. */
@@ -164,6 +168,10 @@ typedef enum {
     NK_UI_TYPE_EYEBROW,        /* Geist Mono 500 11, caps, +0.12em: section headers */
     NK_UI_TYPE_MICRO,          /* Geist Mono 500 10, caps, +0.08em: art badges */
     NK_UI_TYPE_DATA,           /* Geist Mono 400 12/16: disc IDs, figures */
+    NK_UI_TYPE_TAB,
+    NK_UI_TYPE_TAB_WIDE,
+    NK_UI_TYPE_BRAND,
+    NK_UI_TYPE_BRAND_WIDE,
     NK_UI_TYPE_COUNT
 } NkUiTypeRole;
 

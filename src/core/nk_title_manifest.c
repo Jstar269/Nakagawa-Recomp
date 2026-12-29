@@ -13,6 +13,7 @@
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 #include <ctype.h>
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -464,13 +465,30 @@ static bool is_guest_device_path(const char *s) {
     return false;
 }
 
-static bool is_load_address_evidence(const char *s) {
-    static const char * const classes[] = {
-        "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", NULL
-    };
-    for (int i = 0; classes[i]; i++) {
-        if (strcmp(s, classes[i]) == 0) return true;
+/* How a load address was established, as in assets/title_manifest.schema.json. The last class names
+   the default load address of a main executable, so a module allows only the ones before it. */
+static const char * const k_load_address_evidence[] = {
+    "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default"
+};
+#define EXECUTABLE_EVIDENCE_COUNT (sizeof(k_load_address_evidence) / sizeof(k_load_address_evidence[0]))
+#define MODULE_EVIDENCE_COUNT (EXECUTABLE_EVIDENCE_COUNT - 1u)
+
+/* `node` is one of the first `count` classes; if not, the error names `object`'s field and them. */
+static bool check_load_address_evidence(const JsonNode *node, const char *object, size_t count,
+                                        char *error_buf, size_t error_buf_len) {
+    if (node && node->type == JSON_STRING) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(node->u.str_val, k_load_address_evidence[i]) == 0) return true;
+        }
     }
+    char allowed[128] = "";
+    for (size_t i = 0; i < count; i++) {
+        size_t used = strlen(allowed);
+        snprintf(allowed + used, sizeof(allowed) - used, "%s%s", i ? ", " : "", k_load_address_evidence[i]);
+    }
+    if (error_buf) snprintf(error_buf, error_buf_len,
+                            "%s.load_address_evidence: unsupported evidence class; allowed: %s",
+                            object, allowed);
     return false;
 }
 
@@ -793,10 +811,8 @@ static bool manifest_parse_executable(ManifestParse *mp) {
                                     "$.executable.base: must match load_address when a main executable load binding is declared");
             return false;
         }
-        if (!load_address_evidence_node || load_address_evidence_node->type != JSON_STRING ||
-            !is_load_address_evidence(load_address_evidence_node->u.str_val)) {
-            if (error_buf) snprintf(error_buf, error_buf_len,
-                                    "$.executable.load_address_evidence: unsupported evidence class");
+        if (!check_load_address_evidence(load_address_evidence_node, "$.executable",
+                                         EXECUTABLE_EVIDENCE_COUNT, error_buf, error_buf_len)) {
             return false;
         }
     } else if (load_address_evidence_node) {
@@ -972,11 +988,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             }
         }
         JsonNode *evidence_node = obj_get(m, "load_address_evidence");
-        if (evidence_node) {
-            if (evidence_node->type != JSON_STRING || !is_load_address_evidence(evidence_node->u.str_val)) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address_evidence: unsupported evidence class", i);
-                return false;
-            }
+        if (evidence_node && !check_load_address_evidence(evidence_node, mod_path, MODULE_EVIDENCE_COUNT,
+                                                          error_buf, error_buf_len)) {
+            return false;
         }
     }
     return true;
@@ -3217,7 +3231,6 @@ static void media_memo_unlock(void) { (void)pthread_mutex_unlock(&s_media_memo_l
    epoch == digest epoch) is not observable, because the epoch field alone
    already makes a mixed entry unservable. */
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 static NkPackageValidationCheckpointFn s_package_validation_checkpoint = NULL;
 static void *s_package_validation_checkpoint_ctx = NULL;
 
@@ -3301,15 +3314,10 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     identity->now = ((uint64_t)clock_now.dwHighDateTime << 32) | clock_now.dwLowDateTime;
     identity->units_per_second = 10000000ull;
 #else
-    struct stat data;
-    if (stat(path, &data) != 0 || !S_ISREG(data.st_mode)) return false;
-    identity->size = (uint64_t)data.st_size;
-    identity->modified = (uint64_t)data.st_mtime * 1000000000ull +
-                         (uint64_t)data.st_mtim.tv_nsec;
-    identity->changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
-                        (uint64_t)data.st_ctim.tv_nsec;
-    identity->volume = (uint64_t)data.st_dev;
-    identity->file = (uint64_t)data.st_ino;
+    if (!nk_shared_posix_stat_times_ns(path, true, &identity->size, &identity->modified,
+                                       &identity->changed, &identity->volume, &identity->file)) {
+        return false;
+    }
     identity->units_per_second = 1000000000ull;
     struct timespec clock_now;
     if (clock_gettime(CLOCK_REALTIME, &clock_now) == 0 && clock_now.tv_sec >= 0) {
@@ -3330,6 +3338,9 @@ typedef PackageFileIdentity MediaFileId;
    this many seconds old: a write within the file system's timestamp granularity (2 s on FAT)
    can leave the times as they were. */
 #define MEDIA_SETTLED_SECONDS 3u
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+unsigned nk_title_manifest_test_media_age_seconds;
+#endif
 
 /* The image's identity (package_file_identity), and in `settled` whether its times are old
    enough to store a digest under. False when any field cannot be read: such an image is never
@@ -3338,6 +3349,9 @@ static bool media_file_id(const char *path, MediaFileId *id, bool *settled) {
     if (!path || !*path || !id || !settled) return false;
     *settled = false;
     if (!package_file_identity(path, id) || !id->complete) return false;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    id->now += (uint64_t)nk_title_manifest_test_media_age_seconds * id->units_per_second;
+#endif
     uint64_t margin = (uint64_t)MEDIA_SETTLED_SECONDS * id->units_per_second;
     *settled = id->now >= margin && id->modified <= id->now - margin &&
                id->changed <= id->now - margin;
@@ -5890,7 +5904,7 @@ static bool package_validate_variant(const JsonNode *package,
     if (!enhancement_package_id || !enhancement_package_id[0]) {
         if (recorded || recorded_hook || declaration || hook_declaration ||
             symbol_map || hook_symbol_map || explicit_symbol_map || explicit_map_digest ||
-            obj_get(options, "enhancement_package_epoch")) {
+            obj_get(options, "cheat_stock_sha256") || obj_get(options, "enhancement_package_epoch")) {
             snprintf(error, error_size,
                      "The package in the authentic package folder is an enhanced build.");
             return false;
@@ -6395,6 +6409,11 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         json_free(package);
         return NK_RUNTIME_PACKAGE_STALE;
     }
+    {
+        const JsonNode *ad_hoc = obj_get(obj_get(report, "coverage"), "ad_hoc_play_import_count");
+        resolved_info.ad_hoc_play = ad_hoc && ad_hoc->type == JSON_NUMBER &&
+                                    ad_hoc->u.num.is_integer && ad_hoc->u.num.int_val > 0;
+    }
     bool cacheable = strlen(package_root) < sizeof(resolved_info.package_root) &&
                      strlen(resolved_executable) < sizeof(resolved_info.executable_path) &&
                      strlen(resolved_image) < sizeof(resolved_info.image_path);
@@ -6454,65 +6473,145 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     return NK_RUNTIME_PACKAGE_OK;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+int nk_title_manifest_test_import_write_error;
+static bool package_import_available(const char *path, uint64_t *available) {
+    return nk_title_manifest_test_available_bytes
+        ? nk_title_manifest_test_available_bytes(path, available)
+        : nk_platform_available_disk_bytes(path, available);
+}
+static bool package_import_write_fails(void) {
+    if (nk_title_manifest_test_import_write_error == 0) return false;
+    errno = nk_title_manifest_test_import_write_error;
+    return true;
+}
+#else
+static bool package_import_available(const char *path, uint64_t *available) {
+    return nk_platform_available_disk_bytes(path, available);
+}
+static bool package_import_write_fails(void) { return false; }
+#endif
+
+/* Whether errno says that a write failed because the volume, or the user's share of it, is full. */
+static bool package_import_volume_full(void) {
+#if defined(EDQUOT)
+    if (errno == EDQUOT) return true;
+#endif
+    return errno == ENOSPC;
+}
+
 /* Copy into a new, private staging tree. The package validator hashes the
- * copied bytes, so a concurrent edit to the inbox cannot change what Play uses. */
-static bool package_import_copy(const char *from, const char *to, const char *relative) {
+ * copied bytes, so a concurrent edit to the inbox cannot change what Play uses.
+ * On false `unreadable` holds `relative` when the file to copy is the problem; it is
+ * empty when the copy could not be written, and errno then says why. */
+static bool package_import_copy(const char *from, const char *to, const char *relative,
+                                char unreadable[NK_MAX_PATH]) {
     char source[NK_MAX_PATH * 2], destination[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
-    if (!package_direct_file(from, relative, source, sizeof(source)) ||
-        !package_join_path(destination, sizeof(destination), to, relative)) return false;
-    const char *slash = strrchr(relative, '/');
-    if (slash) {
-        char subdir[NK_MAX_PATH];
-        size_t length = (size_t)(slash - relative);
-        if (length >= sizeof(subdir)) return false;
-        memcpy(subdir, relative, length);
-        subdir[length] = '\0';
-        if (!package_join_path(parent, sizeof(parent), to, subdir) ||
-            !nk_platform_mkdir_p_private(parent)) return false;
-    } else {
-        snprintf(parent, sizeof(parent), "%s", to);
-    }
+    snprintf(unreadable, NK_MAX_PATH, "%s", relative);
+    if (!package_direct_file(from, relative, source, sizeof(source))) return false;
     int64_t size = nk_platform_get_file_size(source);
     if (size < 0) return false;
     FILE *input = nk_platform_open_regular_file(source);
     if (!input) return false;
-    FILE *output = nk_platform_fopen_private(destination, "wbx");
-    bool ok = output != NULL;
+    const char *slash = strrchr(relative, '/');
+    int written = slash ? snprintf(parent, sizeof(parent), "%s/%.*s", to, (int)(slash - relative), relative)
+                        : snprintf(parent, sizeof(parent), "%s", to);
+    errno = 0;
+    FILE *output = written > 0 && (size_t)written < sizeof(parent) &&
+                           package_join_path(destination, sizeof(destination), to, relative) &&
+                           (!slash || nk_platform_mkdir_p_private(parent))
+                       ? nk_platform_fopen_private(destination, "wbx") : NULL;
+    bool read = true, wrote = output != NULL;
     uint8_t buffer[32768];
-    while (ok && size > 0) {
+    while (read && wrote && size > 0) {
         size_t count = size < (int64_t)sizeof(buffer) ? (size_t)size : sizeof(buffer);
-        ok = !manifest_cancelled() && fread(buffer, 1, count, input) == count &&
-             fwrite(buffer, 1, count, output) == count;
+        read = !manifest_cancelled() && fread(buffer, 1, count, input) == count;
+        wrote = read && !package_import_write_fails() && fwrite(buffer, 1, count, output) == count;
         size -= (int64_t)count;
     }
-    if (ok) ok = fgetc(input) == EOF && !ferror(input) && nk_platform_sync_file(output);
-    if (output && fclose(output) != 0) ok = false;
+    if (read && wrote) read = fgetc(input) == EOF && !ferror(input);
+    if (read && wrote) wrote = nk_platform_sync_file(output);
+    int cause = errno;
+    if (output && fclose(output) != 0 && read && wrote) {
+        cause = errno;
+        wrote = false;
+    }
     fclose(input);
-    return ok && nk_platform_sync_dir(parent);
+    if (read && wrote && !nk_platform_sync_dir(parent)) {
+        cause = errno;
+        wrote = false;
+    }
+    if (read) unreadable[0] = '\0';
+    errno = cause;
+    return read && wrote;
 }
 
-static bool package_import_artifacts(const char *source, const char *destination) {
+/* The parsed completion record of the package in `package`, or NULL. The caller frees it. */
+static JsonNode *package_import_completion(const char *package) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
-    if (!nk_platform_mkdir_p_private(destination) ||
-        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST) ||
-        !package_direct_file(destination, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
-        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
-        return false;
-    }
+    /* No reason is asked for: nothing here shows one, and the callers name the record. */
+    if (!package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, NULL, 0))
+        return NULL;
     JsonNode *manifest = json_parse(text, length, error, sizeof(error));
     free(text);
-    if (!manifest) return false;
-    const JsonNode *artifacts = obj_get(manifest, "artifacts");
+    return manifest;
+}
+
+static bool package_import_artifacts(const char *source, const char *destination,
+                                     char unreadable[NK_MAX_PATH]) {
+    unreadable[0] = '\0';
+    if (!nk_platform_mkdir_p_private(destination) ||
+        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST, unreadable))
+        return false;
+    JsonNode *manifest = package_import_completion(destination);
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
     bool ok = artifacts && artifacts->type == JSON_ARRAY && artifacts->u.arr.count != 0;
+    if (!ok) snprintf(unreadable, NK_MAX_PATH, "%s", NK_AOT_COMPLETION_MANIFEST);
     for (size_t i = 0; ok && i < artifacts->u.arr.count; i++) {
         const char *relative = NULL;
         ok = package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative) &&
-             package_import_copy(source, destination, relative);
+             is_valid_artifact_path(relative);
+        /* A list with a name no package may use is itself what cannot be read. */
+        if (!ok) snprintf(unreadable, NK_MAX_PATH, "%s", NK_AOT_COMPLETION_MANIFEST);
+        else ok = package_import_copy(source, destination, relative, unreadable);
     }
-    json_free(manifest);
+    const int cause = errno;
+    if (manifest) json_free(manifest);
+    errno = cause;
     return ok && nk_platform_sync_dir(destination);
+}
+
+static void package_import_add_size(const char *root, const char *relative, uint64_t *total) {
+    char path[NK_MAX_PATH * 2];
+    if (!package_direct_file(root, relative, path, sizeof(path))) return;
+    int64_t size = nk_platform_get_file_size(path);
+    if (size > 0) *total = (uint64_t)size > UINT64_MAX - *total ? UINT64_MAX : *total + (uint64_t)size;
+}
+
+/* False only when the volume of `user_data_root` is known to have less room than the files
+ * Import copies: the package's listed files, its records and, for an experimental game, the
+ * profile. A file that is missing counts nothing, because the copy names it; free space that
+ * cannot be read decides nothing, because a full volume then fails the copy itself. */
+static bool package_import_fits(const char *source, const char *inbox, const char *identity,
+                                const char *user_data_root, const char *profile) {
+    uint64_t needed = 0u, available = 0u;
+    if (!package_import_available(user_data_root, &available)) return true;
+    package_import_add_size(source, NK_AOT_COMPLETION_MANIFEST, &needed);
+    package_import_add_size(inbox, identity, &needed);
+    if (profile) package_import_add_size(user_data_root, profile, &needed);
+    JsonNode *manifest = package_import_completion(source);
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
+    for (size_t i = 0; artifacts && artifacts->type == JSON_ARRAY && i < artifacts->u.arr.count; i++) {
+        const char *relative = NULL;
+        if (package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative))
+            package_import_add_size(source, relative, &needed);
+    }
+    if (manifest) json_free(manifest);
+    return needed <= available;
 }
 
 static bool package_import_is_arm64_library(const char *path) {
@@ -6574,10 +6673,104 @@ typedef enum {
     PACKAGE_IMPORT_IDENTITY_CONFLICT
 } PackageImportCheck;
 
+/* THE RULE for the library's identity record (#5902),
+ * title-input-identities/<DISC>/title-input-identity.json under the user data root.
+ * Written by a build on the PC (write_local_title_input_identity in
+ * tools/nk_core/package_cache.py) and by Import here. Read to check a package against the
+ * disc it was built from: by the launch validator and the inbox comparison in this file, and by
+ * tools/nk_cli.py, tools/nk_doctor_checks.py and tools/nk_core/iso_inspect.py on the PC. Each of
+ * them finds it by the disc ID, so one record serves packages/<DISC> and every
+ * packages/<DISC>-enhanced-<variant>, whichever library entry they are used by. An Android
+ * export and a staged import carry a record of their own and never read this one.
+ *
+ * So the record is needed while packages/ holds a folder of the disc. Remove from library
+ * deletes it after the last one (nk_title_manifest_remove_unused_identity), and Import may
+ * replace one that an older version left behind. Until packages/ was read to its end and
+ * holds none, the record counts as needed: it stays, and a different one is refused. */
+typedef struct {
+    const char *disc;
+    bool found;
+} PackageDiscScan;
+
+/* An entry of any kind named <DISC> or <DISC>-enhanced-..., in either case, counts. */
+static bool package_disc_scan_name(const char *name, void *ctx) {
+    PackageDiscScan *scan = (PackageDiscScan *)ctx;
+    char head[10];
+    size_t length = strlen(scan->disc);
+    if (strlen(name) < length) return true;
+    snprintf(head, sizeof(head), "%.9s", name);
+    if (nk_ascii_casecmp(head, scan->disc) != 0) return true;
+    if (name[length] == '\0') {
+        scan->found = true;
+    } else {
+        char mark[sizeof("-enhanced-")];
+        snprintf(mark, sizeof(mark), "%.10s", name + length);
+        scan->found = nk_ascii_casecmp(mark, "-enhanced-") == 0;
+    }
+    return !scan->found;
+}
+
+static bool package_disc_scan_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    return package_disc_scan_name(name, ctx);
+}
+
+/* True only when no package of the disc is installed and all of packages/ could be read. */
+static bool package_disc_has_none(const char *root, const char *disc) {
+    char packages[NK_MAX_PATH * 2];
+    PackageDiscScan scan = {disc, false};
+    if (!package_join_path(packages, sizeof(packages), root, "packages")) return false;
+    if (nk_platform_path_missing(packages)) return true;
+    return nk_platform_list_dir_report_skipped(packages, package_disc_scan_entry,
+                                               package_disc_scan_name, &scan) && !scan.found;
+}
+
+/* The record's own folder and file, reached through no link: MISSING when a folder on the way
+ * is, OTHER when one is a link or no folder, UNKNOWN when that can't be told. */
+static NkEntryKind package_identity_entry(const char *root, const char *disc,
+                                          char parent[NK_MAX_PATH * 2],
+                                          char file[NK_MAX_PATH * 2]) {
+    char identities[NK_MAX_PATH * 2];
+    uint64_t size;
+    if (!package_join_path(identities, sizeof(identities), root, "title-input-identities") ||
+        !package_join_path(parent, NK_MAX_PATH * 2, identities, disc) ||
+        !package_join_path(file, NK_MAX_PATH * 2, parent, "title-input-identity.json"))
+        return NK_ENTRY_UNKNOWN;
+    const char *const folders[] = {identities, parent};
+    for (size_t i = 0; i < 2u; ++i) {
+        NkEntryKind kind = nk_platform_inspect_entry(folders[i], &size);
+        if (kind == NK_ENTRY_FILE) return NK_ENTRY_OTHER;
+        if (kind != NK_ENTRY_DIRECTORY) return kind;
+    }
+    return nk_platform_inspect_entry(file, &size);
+}
+
+bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const char *disc_id) {
+    char disc[10], parent[NK_MAX_PATH * 2], file[NK_MAX_PATH * 2];
+    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return true;
+    NkEntryKind kind = package_identity_entry(user_data_root, disc, parent, file);
+    if (kind == NK_ENTRY_UNKNOWN) return false;
+    if (kind != NK_ENTRY_FILE) return true;
+    if (!package_disc_has_none(user_data_root, disc)) return true;
+    /* A plain file, established above. Deleted as Remove deletes a package's files, so a
+     * read-only one goes on Windows too. */
+    if (!nk_platform_remove_tree(file, NULL)) return false;
+    /* Only an empty folder goes: anything else in it is not this record. */
+    (void)nk_platform_remove_empty_dir(parent);
+    return true;
+}
+
+/* Whether Import may put its record in the place of the library's different one. */
+static bool package_identity_replaceable(const char *root, const char *disc) {
+    char parent[NK_MAX_PATH * 2], file[NK_MAX_PATH * 2];
+    return package_identity_entry(root, disc, parent, file) == NK_ENTRY_FILE &&
+           package_disc_has_none(root, disc);
+}
+
 /* What Import accepts, read-only and in one place: the package and identity under
  * source_root (Import's private staging copy, or the inbox for the title page's
  * notice), and the library's identity record under user_data_root, which Import
- * never replaces when it differs (package_import_install_identity). */
+ * replaces only when no installed package needs it (package_import_install_identity). */
 static PackageImportCheck package_import_check(
     const char *source_root, const char *user_data_root, const char *disc,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -6610,7 +6803,7 @@ static PackageImportCheck package_import_check(
         (!nk_platform_path_missing(existing) &&
          (!package_local_identity_file(user_data_root, disc, existing) ||
           !package_hash_file(identity, expected) || !package_hash_file(existing, actual) ||
-          strcmp(expected, actual) != 0))) {
+          (strcmp(expected, actual) != 0 && !package_identity_replaceable(user_data_root, disc))))) {
         snprintf(reason, reason_size,
                  "The inbox identity could not be installed or conflicts with the library identity.");
         return PACKAGE_IMPORT_IDENTITY_CONFLICT;
@@ -6753,6 +6946,23 @@ static bool android_inbox_file_unreadable(const char *base, const char *relative
     if (!file) return true;
     fclose(file);
     return false;
+}
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_folder_denied)(const char *folder);
+#endif
+
+/* True when the system won't say what `folder` holds under `name`: the folder, or one above
+ * it, can't be searched. A name that is not there, or is there, is an answer. */
+static bool android_inbox_folder_denied(const char *folder, const char *name) {
+    char path[NK_MAX_PATH * 2];
+    uint64_t size;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (nk_title_manifest_test_folder_denied && nk_title_manifest_test_folder_denied(folder))
+        return true;
+#endif
+    return package_join_path(path, sizeof(path), folder, name) &&
+           nk_platform_inspect_entry(path, &size) == NK_ENTRY_UNKNOWN;
 }
 
 /* The files of one side that the decision reads, and no other: the package's completion
@@ -6921,20 +7131,28 @@ static bool android_inbox_result_final(const NkAndroidInboxReport *report) {
  * build it has not seen. It only names a build: no check or launch reads it, and a record
  * that is missing or cannot be read names none. Remove from library deletes it with the
  * package (player_app_plan_game_removal). */
-static bool android_import_record_path(const char *root, const char *disc, const char *suffix,
-                                       char *out, size_t size) {
+#define ANDROID_IMPORT_RECORDS "imported-packages"
+/* The unpack record (#4577), in the same form: unpacked-packages/<DISC>.json in the inbox names
+ * the copy this app unpacked there from an exported file (nk_title_manifest_unpack_android_file).
+ * Import removes only such a copy; one a person put there has no record, or one that names
+ * another build, and stays. */
+#define ANDROID_UNPACK_RECORDS "unpacked-packages"
+
+static bool android_record_path(const char *root, const char *folder, const char *disc,
+                                const char *suffix, char *out, size_t size) {
     char relative[64];
-    int written = snprintf(relative, sizeof(relative), "imported-packages/%s.json%s", disc, suffix);
+    int written = snprintf(relative, sizeof(relative), "%s/%s.json%s", folder, disc, suffix);
     return written > 0 && (size_t)written < sizeof(relative) &&
            package_join_path(out, size, root, relative);
 }
 
-static bool android_import_record_write(const char *root, const char *disc, const char *digest) {
+static bool android_record_write(const char *root, const char *records, const char *disc,
+                                 const char *digest) {
     char folder[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2], temporary[NK_MAX_PATH * 2];
-    if (!package_join_path(folder, sizeof(folder), root, "imported-packages") ||
+    if (!package_join_path(folder, sizeof(folder), root, records) ||
         !nk_platform_mkdir_p_private(folder) || !package_path_is_within(root, folder) ||
-        !android_import_record_path(root, disc, "", path, sizeof(path)) ||
-        !android_import_record_path(root, disc, ".tmp", temporary, sizeof(temporary)))
+        !android_record_path(root, records, disc, "", path, sizeof(path)) ||
+        !android_record_path(root, records, disc, ".tmp", temporary, sizeof(temporary)))
         return false;
     FILE *out = nk_platform_fopen_private(temporary, "wb");
     if (!out) return false;
@@ -6946,12 +7164,13 @@ static bool android_import_record_write(const char *root, const char *disc, cons
     return ok;
 }
 
-static bool android_import_record_names(const char *root, const char *disc, const char *digest) {
+static bool android_record_names(const char *root, const char *records, const char *disc,
+                                 const char *digest) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
     const char *recorded = NULL;
-    if (!android_import_record_path(root, disc, "", path, sizeof(path)) ||
+    if (!android_record_path(root, records, disc, "", path, sizeof(path)) ||
         nk_platform_path_missing(path) ||
         !package_read_json(path, 4096u, NULL, &text, &length, error, sizeof(error))) return false;
     JsonNode *record = json_parse(text, length, error, sizeof(error));
@@ -6971,6 +7190,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
     char inbox_before[65], inbox_after[65], stamp_after[65], reason[1024];
+    char files[65], inbox_completion[65] = "";
     bool image_after = false;
     NkAndroidInboxComparison result;
     NkAndroidInboxDoubt doubt = NK_ANDROID_INBOX_DOUBT_READ;
@@ -6983,6 +7203,15 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         if (!package_join_path(paths[i], sizeof(paths[i]), roots[i], relative) ||
             nk_platform_path_missing(paths[i])) return out->result;
     }
+    /* A folder that can't be read shows no build, so it is not one still arriving (#5902). A
+       file in a folder that can be read is judged below. */
+    if (android_inbox_folder_denied(inbox, relative) ||
+        android_inbox_folder_denied(paths[1], NK_AOT_COMPLETION_MANIFEST)) {
+        out->result = NK_ANDROID_INBOX_UNREADABLE;
+        return out->result;
+    }
+    /* What a stopped removal left is no build to compare with: Import takes its place (#5924). */
+    if (nk_title_manifest_no_package(root, disc)) return out->result;
     PackageComparisonSnapshot snapshots[2] = {0};
     NkRuntimePackageInfo packages[2];
     PackageImportCheck check;
@@ -7028,8 +7257,12 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         selected_executable, disc_version, iso_path, player_abi_version,
         NK_SOURCE_MEDIA_DISPLAY, &packages[1], &snapshots[1], reason, sizeof(reason));
     if (manifest_cancelled()) goto cancelled;
-    if (check == PACKAGE_IMPORT_INVALID) result = NK_ANDROID_INBOX_UNUSABLE;
-    else if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) result = NK_ANDROID_INBOX_BLOCKED;
+    if (check == PACKAGE_IMPORT_INVALID) {
+        result = NK_ANDROID_INBOX_UNUSABLE;
+        /* The refusal may have come before the check read the completion record, so its digest
+           is taken from the record's own bytes. The stamp below covers them. */
+        if (!package_completion_identity(paths[1], files, inbox_completion)) inbox_completion[0] = '\0';
+    } else if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) result = NK_ANDROID_INBOX_BLOCKED;
     else if (out->installed_plays)
         result = package_comparison_equal(&snapshots[0], &snapshots[1])
             ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
@@ -7055,7 +7288,8 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         goto done;
     }
     if (image_after != out->stamp_ok || strcmp(stamp_after, out->stamp) != 0 ||
-        (result != NK_ANDROID_INBOX_SAME &&
+        /* SAME offers Replace and play too when the installed build does not play (#5924). */
+        ((result != NK_ANDROID_INBOX_SAME || !out->installed_plays) &&
          android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental)) ||
         (check != PACKAGE_IMPORT_INVALID &&
          !package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) ||
@@ -7063,8 +7297,16 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
          !package_comparison_still_current(&snapshots[0], root, disc, &packages[0]))) goto done;
     out->result = result;
     out->doubt = doubt;
-    out->inbox_imported = result == NK_ANDROID_INBOX_DIFFERENT && out->installed_plays &&
-                          android_import_record_names(root, disc, packages[1].completion_digest);
+    if (result == NK_ANDROID_INBOX_DIFFERENT)
+        snprintf(inbox_completion, sizeof(inbox_completion), "%s", packages[1].completion_digest);
+    /* A refused copy that the record names is the old one too, for example after an app update
+       (#5423). Its files may really be damaged under an intact completion record: it is still a
+       copy this app imported once and no longer needs, so it is not reported as a problem. The
+       record names the installed build too until another replaces it: a refused copy of that one
+       is no older build but a damaged copy, and keeps its notice. */
+    out->inbox_imported = out->installed_plays && inbox_completion[0] &&
+                          strcmp(inbox_completion, packages[0].completion_digest) != 0 &&
+                          android_record_names(root, ANDROID_IMPORT_RECORDS, disc, inbox_completion);
     goto done;
 cancelled:
 done:
@@ -7093,12 +7335,19 @@ static bool package_import_install_identity(const char *root, const char *disc,
     int moved = nk_rename_noreplace_utf8(source, target);
     if (moved < 0) return false;
     if (moved > 0) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (s_android_inbox_checkpoint) s_android_inbox_checkpoint(s_android_inbox_checkpoint_ctx);
+#endif
         /* Also handles retry after an interrupted import published the identity
-         * before its package. A differing record is never replaced. */
+         * before its package. A differing record is replaced only when no installed
+         * package needs it any more; the check is made again here, just before. */
         char existing[NK_MAX_PATH * 2], expected[65], actual[65];
         if (!package_local_identity_file(root, disc, existing) ||
-            !package_hash_file(source, expected) || !package_hash_file(existing, actual) ||
-            strcmp(expected, actual) != 0) return false;
+            !package_hash_file(source, expected) || !package_hash_file(existing, actual))
+            return false;
+        if (strcmp(expected, actual) != 0 &&
+            (!package_identity_replaceable(root, disc) || nk_rename_utf8(source, target) != 0))
+            return false;
     }
     return nk_platform_sync_dir(parent) && nk_platform_sync_dir(identities) &&
            nk_platform_sync_dir(root);
@@ -7160,6 +7409,37 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
     return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
 }
 
+bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]) {
+    char disc[10];
+    return inbox && *inbox && nk_manifest_normalize_disc_id(disc_id, disc) &&
+           android_inbox_tree_stamp(inbox, disc, out);
+}
+
+/* A real folder at `dir` that has no package.json. One that is there but unreadable counts as
+ * there. */
+static bool package_dir_leftover(const char *dir) {
+    char path[NK_MAX_PATH * 2];
+    return !package_path_is_symlink(dir) && nk_platform_dir_exists(dir) &&
+           package_join_path(path, sizeof(path), dir, "package.json") &&
+           nk_platform_path_missing(path);
+}
+
+bool nk_title_manifest_no_package(const char *root, const char *disc_id) {
+    char disc[10], relative[32], path[NK_MAX_PATH * 2];
+    if (!root || !*root || !nk_manifest_normalize_disc_id(disc_id, disc)) return false;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    return package_join_path(path, sizeof(path), root, relative) &&
+           (nk_platform_path_missing(path) || package_dir_leftover(path));
+}
+
+void nk_title_manifest_retire_package(const char *package_dir) {
+    char path[NK_MAX_PATH * 2];
+    /* A failure is left to the deletion of the whole folder, which reports it. */
+    if (!package_path_is_symlink(package_dir) && nk_platform_dir_exists(package_dir) &&
+        package_join_path(path, sizeof(path), package_dir, "package.json") &&
+        !nk_platform_path_missing(path)) (void)nk_remove_utf8(path);
+}
+
 /* ---- The single exported file (#4212): format in docs/ANDROID_DEVELOPMENT.md, "The exported
  * file". The file is hostile input: every length is checked against the file's real size with
  * overflow-safe arithmetic before it sizes an allocation or a read, nothing is written until the
@@ -7197,6 +7477,8 @@ void nk_title_manifest_test_fail_android_file_step(unsigned step) {
     s_bundle_fail_step = step;
     s_bundle_step = 0u;
 }
+void (*nk_title_manifest_test_inbox_copy_moved)(const char *stage);
+bool (*nk_title_manifest_test_inbox_copy_finish)(const char *folder, int step);
 static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bundle_step == s_bundle_fail_step; }
 bool (*nk_title_manifest_test_folder_usable)(const char *path);
 static bool bundle_folder_usable(const char *path) {
@@ -7214,6 +7496,7 @@ static bool bundle_folder_usable(const char *path) { return nk_platform_dir_usab
 #define ANDROID_REPLACE_IN 2u    /* the new one's move into place */
 #define ANDROID_REPLACE_BACK 4u  /* the old one's move back, after that fails */
 #define ANDROID_REPLACE_SYNC 8u  /* the packages folder's sync after both moves */
+#define ANDROID_REPLACE_CLEAN 16u /* the app stops as the staging folder is about to be deleted */
 
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 static unsigned s_replace_fail_steps;
@@ -7252,7 +7535,8 @@ static bool bundle_component_ok(const char *text, size_t length) {
 
 /* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
  * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
- * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. A module name may
+ * be longer (is_valid_filename); the build then says that it makes no exported file. */
 static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
     static const char *const folders[] = {"packages/", "title-input-identities/"};
     if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;
@@ -7384,22 +7668,43 @@ done:
     return result;
 }
 
+/* Why `name` or its folder could not be created under `stage`, which holds this file's entries
+ * and nothing else. A file where a folder belongs, or anything at the name itself, is an earlier
+ * entry: the file is damaged. With nothing in the way, the device could not save it. */
+static BundleResult bundle_create_failure(const char *stage, const char *name) {
+    char path[NK_MAX_PATH * 2], part[BUNDLE_MAX_NAME + 1u];
+    uint64_t size;
+    for (const char *slash = strchr(name, '/'); slash; slash = strchr(slash + 1, '/')) {
+        const size_t length = (size_t)(slash - name);
+        memcpy(part, name, length);
+        part[length] = '\0';
+        if (!package_join_path(path, sizeof(path), stage, part)) return BUNDLE_WRITE_FAILED;
+        const NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+        if (kind == NK_ENTRY_FILE || kind == NK_ENTRY_OTHER) return BUNDLE_DAMAGED;
+    }
+    if (!package_join_path(path, sizeof(path), stage, name)) return BUNDLE_WRITE_FAILED;
+    const NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+    return kind == NK_ENTRY_MISSING || kind == NK_ENTRY_UNKNOWN ? BUNDLE_WRITE_FAILED : BUNDLE_DAMAGED;
+}
+
 /* Write every entry into `stage` (created here), hashing the bytes as they are copied. */
 static BundleResult bundle_write_entries(FILE *in, const BundleEntry *entries, uint32_t count,
                                          const char *stage) {
     uint8_t buffer[32768];
     for (uint32_t i = 0u; i < count; i++) {
         char path[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+        if (manifest_cancelled()) return BUNDLE_CANCELLED; /* also with only empty entries left */
         if (!package_join_path(path, sizeof(path), stage, entries[i].name)) return BUNDLE_WRITE_FAILED;
         const char *slash = strrchr(entries[i].name, '/');
         char folder[BUNDLE_MAX_NAME + 1u];
         size_t folder_length = (size_t)(slash - entries[i].name);
         memcpy(folder, entries[i].name, folder_length);
         folder[folder_length] = '\0';
-        if (!package_join_path(parent, sizeof(parent), stage, folder) ||
-            !nk_platform_mkdir_p_private(parent)) return BUNDLE_WRITE_FAILED;
-        FILE *out = nk_platform_fopen_private(path, "wbx");
-        if (!out) return BUNDLE_DAMAGED; /* the name clashes with an earlier file or folder */
+        if (!package_join_path(parent, sizeof(parent), stage, folder)) return BUNDLE_WRITE_FAILED;
+        if (bundle_step_fails() || !nk_platform_mkdir_p_private(parent))
+            return bundle_create_failure(stage, entries[i].name);
+        FILE *out = bundle_step_fails() ? NULL : nk_platform_fopen_private(path, "wbx");
+        if (!out) return bundle_create_failure(stage, entries[i].name);
         NkSha256 ctx;
         nk_sha256_init(&ctx);
         BundleResult result = BUNDLE_OK;
@@ -7505,8 +7810,192 @@ static bool bundle_publish(const char *inbox, const char *stage, const char *dis
     return true;
 }
 
+/* A fresh name for a folder under .unpack. */
+static bool bundle_stage_name(char out[24]) {
+    uint8_t nonce[8];
+    if (!nk_platform_random_bytes(nonce, sizeof(nonce))) return false;
+    snprintf(out, 24u, "%02x%02x%02x%02x%02x%02x%02x%02x",
+             (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
+             (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    return true;
+}
+
+static bool android_unpack_record_write(const char *inbox, const char *disc) {
+    char relative[64], path[NK_MAX_PATH * 2], digest[65];
+    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
+    return package_direct_file(inbox, relative, path, sizeof(path)) &&
+           package_hash_file(path, digest) &&
+           android_record_write(inbox, ANDROID_UNPACK_RECORDS, disc, digest);
+}
+
+/* One folder of a game's inbox copy, entry by entry: `ok` ends false at the first one that is not
+ * on the package's own list (`artifacts`, with the completion record itself; NULL for the
+ * identity folder, which holds its one record), at a link and at anything else that is neither
+ * a file nor a folder. */
+typedef struct {
+    const char *folder;
+    const char *relative;
+    const JsonNode *artifacts;
+    bool ok;
+} AndroidCopyWalk;
+
+static bool android_copy_walk(AndroidCopyWalk *walk);
+
+static bool android_copy_skipped(const char *name, void *ctx) {
+    (void)name;
+    ((AndroidCopyWalk *)ctx)->ok = false;
+    return false;
+}
+
+static bool android_copy_entry(const char *name, bool is_dir, void *ctx) {
+    AndroidCopyWalk *walk = ctx;
+    char relative[NK_MAX_PATH];
+    int n = snprintf(relative, sizeof(relative), "%s%s%s", walk->relative,
+                     walk->relative[0] ? "/" : "", name);
+    walk->ok = n > 0 && (size_t)n < sizeof(relative);
+    if (walk->ok && is_dir) {
+        /* A folder is on the list when a listed file is under it. */
+        bool listed = false;
+        for (size_t i = 0u; walk->artifacts && !listed && i < walk->artifacts->u.arr.count; i++) {
+            const char *path = NULL;
+            listed = package_string(obj_get(walk->artifacts->u.arr.items[i], "path"), &path) &&
+                     strncmp(path, relative, (size_t)n) == 0 && path[n] == '/';
+        }
+        AndroidCopyWalk below = {walk->folder, relative, walk->artifacts, true};
+        walk->ok = listed && android_copy_walk(&below);
+    } else if (walk->ok) {
+        walk->ok = walk->artifacts ? strcmp(relative, NK_AOT_COMPLETION_MANIFEST) == 0 ||
+                                         package_completion_has_path(walk->artifacts, relative)
+                                   : strcmp(relative, "title-input-identity.json") == 0;
+    }
+    return walk->ok;
+}
+
+static bool android_copy_walk(AndroidCopyWalk *walk) {
+    char path[NK_MAX_PATH * 2];
+    if (walk->relative[0] ? !package_join_path(path, sizeof(path), walk->folder, walk->relative)
+                          : snprintf(path, sizeof(path), "%s", walk->folder) >= (int)sizeof(path))
+        return false;
+    return nk_platform_list_dir_report_skipped(path, android_copy_entry, android_copy_skipped, walk) &&
+           walk->ok;
+}
+
+static const char *const s_android_copy_kinds[2] = {"packages", "title-input-identities"};
+
+/* True when `base` still holds either of the disc's two folders. */
+static bool android_copy_left(const char *base, const char *disc) {
+    for (size_t i = 0u; i < 2u; i++) {
+        char relative[48], path[NK_MAX_PATH * 2];
+        snprintf(relative, sizeof(relative), "%s/%s", s_android_copy_kinds[i], disc);
+        if (!package_join_path(path, sizeof(path), base, relative) || !nk_platform_path_missing(path)) return true;
+    }
+    return false;
+}
+
+/* True when `base` holds the disc's two folders, reached through no link, with the build whose
+ * completion record has `digest` in them and nothing besides its own files. */
+static bool android_copy_is_whole(const char *base, const char *disc, const char *digest) {
+    char folders[2][NK_MAX_PATH * 2], path[NK_MAX_PATH * 2], error[128], actual[65];
+    char *text = NULL;
+    size_t length = 0u;
+    for (size_t i = 0u; i < 2u; i++) {
+        char parent[NK_MAX_PATH * 2];
+        if (!package_join_path(parent, sizeof(parent), base, s_android_copy_kinds[i]) ||
+            !package_join_path(folders[i], sizeof(folders[i]), parent, disc) ||
+            package_path_is_symlink(parent) || package_path_is_symlink(folders[i]) ||
+            !nk_platform_dir_exists(folders[i]) || !package_path_is_within(base, folders[i]))
+            return false;
+    }
+    if (!package_direct_file(folders[0], NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
+        return false;
+    package_hash_bytes(text, length, actual);
+    JsonNode *completion = json_parse(text, length, error, sizeof(error));
+    free(text);
+    const JsonNode *artifacts = completion ? obj_get(completion, "artifacts") : NULL;
+    bool ok = artifacts && artifacts->type == JSON_ARRAY && strcmp(actual, digest) == 0;
+    for (size_t i = 0u; ok && i < 2u; i++) {
+        AndroidCopyWalk walk = {folders[i], "", i == 0u ? artifacts : NULL, true};
+        ok = android_copy_walk(&walk);
+    }
+    if (completion) json_free(completion);
+    return ok;
+}
+
+/* The disc's two folders from one base to another, both or neither. */
+static bool android_copy_move(const char *from, const char *to, const char *disc) {
+    char source[2][NK_MAX_PATH * 2], target[2][NK_MAX_PATH * 2];
+    for (size_t i = 0u; i < 2u; i++) {
+        char relative[48], parent[NK_MAX_PATH * 2];
+        snprintf(relative, sizeof(relative), "%s/%s", s_android_copy_kinds[i], disc);
+        if (!package_join_path(source[i], sizeof(source[i]), from, relative) ||
+            !package_join_path(target[i], sizeof(target[i]), to, relative) ||
+            !package_join_path(parent, sizeof(parent), to, s_android_copy_kinds[i]) ||
+            !nk_platform_mkdir_p_private(parent)) return false;
+    }
+    if (nk_rename_noreplace_utf8(source[0], target[0]) != 0) return false;
+    if (nk_rename_noreplace_utf8(source[1], target[1]) == 0) return true;
+    (void)nk_rename_noreplace_utf8(target[0], source[0]);
+    return false;
+}
+
+/* After an import that verified the build `digest` names and put it in place: the inbox's copy of
+ * it goes, so the game is not stored twice (#4577), but only one this app unpacked itself (its
+ * unpack record) that holds nothing except the package's own files. Any other copy stays whole,
+ * and the title page says how much space it takes. The two folders leave the inbox before
+ * anything in them is deleted: a killed run never leaves half a copy there, and what it leaves in
+ * .unpack is cleared like an interrupted unpack's; between the two moves it leaves the small
+ * identity folder, which that clearing takes too (android_copy_finish). They are checked again after
+ * the move, so a file added meanwhile goes back with the rest. `stamp` is the copy's stamp from
+ * before the import read it: another one now means that a file was written since, so it stays. What cannot
+ * go back leaves .unpack, which the next start or file clears, for the inbox's `kept` folder,
+ * which nothing clears. */
+static void android_inbox_copy_remove(const char *inbox, const char *disc, const char *digest,
+                                      const char *stamp) {
+    char unpack[NK_MAX_PATH * 2], stage[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], leaf[24];
+    char kept[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
+    if (!android_record_names(inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return;
+    if (!android_copy_is_whole(inbox, disc, digest)) {
+        printf("[PLAYER] %s: the inbox copy holds other files too, so it stays.\n", disc);
+        return;
+    }
+    /* Asked in the inbox, before the move: shared storage may number a moved file anew. */
+    char now[65];
+    if (!stamp[0] || !android_inbox_tree_stamp(inbox, disc, now) || strcmp(now, stamp) != 0) {
+        printf("[PLAYER] %s: the inbox copy changed during the import, so it stays.\n", disc);
+        return;
+    }
+    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") || !bundle_stage_name(leaf) ||
+        !package_join_path(stage, sizeof(stage), unpack, leaf) ||
+        !nk_platform_mkdir_p_private(stage)) return;
+    bool whole = false;
+    if (android_copy_move(inbox, stage, disc)) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (nk_title_manifest_test_inbox_copy_moved) nk_title_manifest_test_inbox_copy_moved(stage);
+#endif
+        whole = android_copy_is_whole(stage, disc, digest);
+        if (whole) {
+            if (android_record_path(inbox, ANDROID_UNPACK_RECORDS, disc, "", record, sizeof(record)))
+                (void)nk_remove_utf8(record);
+            printf("[PLAYER] %s: the inbox copy was imported and is removed.\n", disc);
+        } else {
+            (void)android_copy_move(stage, inbox, disc);
+        }
+    }
+    if (!whole && android_copy_left(stage, disc)) {
+        const bool out = package_join_path(kept, sizeof(kept), inbox, "kept") &&
+                         package_join_path(target, sizeof(target), kept, leaf) &&
+                         nk_platform_mkdir_p_private(kept) && nk_rename_noreplace_utf8(stage, target) == 0;
+        fprintf(stderr, "[PLAYER] %s: the inbox copy could not be put back; it is in %s\n", disc,
+                out ? target : stage);
+    } else if (!nk_platform_remove_tree(stage, NULL))
+        fprintf(stderr, "[PLAYER] %s: the inbox copy could not be removed.\n", disc);
+    (void)nk_platform_remove_empty_dir(unpack);
+}
+
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
-                                           const char *inbox, char *error, size_t error_size) {
+                                           const char *inbox, char *stamp, char *error,
+                                           size_t error_size) {
     char disc[10], unpack[NK_MAX_PATH * 2] = "", stage[NK_MAX_PATH * 2];
     BundleEntry *entries = NULL;
     uint32_t count = 0u;
@@ -7523,14 +8012,9 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
     result = bundle_read_table(in, (uint64_t)size, disc, &entries, &count, &data_bytes);
     if (result != BUNDLE_OK) goto done;
     result = BUNDLE_WRITE_FAILED;
-    uint8_t nonce[8];
     char leaf[24];
-    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
-        !nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
-    int n = snprintf(leaf, sizeof(leaf), "%02x%02x%02x%02x%02x%02x%02x%02x",
-                     (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
-                     (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    if (n <= 0 || (size_t)n >= sizeof(leaf) || !package_join_path(stage, sizeof(stage), unpack, leaf)) goto done;
+    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") || !bundle_stage_name(leaf) ||
+        !package_join_path(stage, sizeof(stage), unpack, leaf)) goto done;
     if (!bundle_set_unusable_aside(inbox, leaf)) {
         result = BUNDLE_BLOCKED;
         goto done;
@@ -7547,8 +8031,15 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
         result = BUNDLE_DAMAGED;
         goto done;
     }
+    /* Before the move, which keeps the files' metadata: in the inbox another build may already
+       have taken this one's place. */
+    if (stamp && !android_inbox_tree_stamp(stage, disc, stamp)) stamp[0] = '\0';
     result = !bundle_clear_way(inbox, disc, leaf) ? BUNDLE_BLOCKED
              : bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
+    /* The copy is this app's own from here (#4577). Without the record it only stays in the inbox
+       after Import; a record left from an earlier file names that file's build, not this one. */
+    if (result == BUNDLE_OK && !android_unpack_record_write(inbox, disc))
+        fprintf(stderr, "[PLAYER] The exported file's unpack record could not be written.\n");
 done:
     if (in) fclose(in);
     free(entries);
@@ -7559,28 +8050,143 @@ done:
     return result == BUNDLE_OK;
 }
 
+/* The game of a staged tree: the one folder in its `packages` or `title-input-identities`. */
+static bool android_settle_disc(const char *name, bool is_dir, void *ctx) {
+    char *disc = ctx, normalized[10];
+    if (is_dir && nk_manifest_normalize_disc_id(name, normalized) && strcmp(name, normalized) == 0)
+        snprintf(disc, sizeof(normalized), "%s", normalized);
+    return disc[0] == '\0';
+}
+
+typedef struct {
+    const char *inbox, *unpack;
+    bool stopped; /* a test stopped the app here */
+} AndroidCopyFinish;
+
+static bool android_copy_finish_stops(AndroidCopyFinish *finish, const char *folder, int step) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    finish->stopped = nk_title_manifest_test_inbox_copy_finish &&
+                      nk_title_manifest_test_inbox_copy_finish(folder, step);
+#else
+    (void)folder; (void)step;
+#endif
+    return finish->stopped;
+}
+
+/* A run killed between the two moves of android_inbox_copy_remove left the package here and the
+ * identity folder in the inbox, where it is no use alone: it goes too. Only for the copy the unpack
+ * record names, and only when nothing but its own file is in the folder. The folder is never moved
+ * here, where everything is deleted: its one file goes, and then the folder if it is empty, so a
+ * run killed at any point, or a file added meanwhile, takes no one else's file along. */
+static bool android_copy_finish(const char *name, bool is_dir, void *ctx) {
+    AndroidCopyFinish *finish = ctx;
+    char stage[NK_MAX_PATH * 2], packages[NK_MAX_PATH * 2], relative[80], path[NK_MAX_PATH * 2];
+    char parent[NK_MAX_PATH * 2], left[NK_MAX_PATH * 2], disc[10] = "", digest[65];
+    if (!is_dir || !package_join_path(stage, sizeof(stage), finish->unpack, name) ||
+        !package_join_path(packages, sizeof(packages), stage, "packages") ||
+        !nk_platform_list_dir(packages, android_settle_disc, disc) || !disc[0]) return true;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(path, sizeof(path), finish->inbox, relative) ||
+        !nk_platform_path_missing(path)) return true;
+    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
+    if (!package_join_path(path, sizeof(path), stage, relative) || !package_hash_file(path, digest) ||
+        !android_record_names(finish->inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return true;
+    if (!package_join_path(parent, sizeof(parent), finish->inbox, "title-input-identities") ||
+        !package_join_path(left, sizeof(left), parent, disc) || package_path_is_symlink(parent) ||
+        package_path_is_symlink(left) || !nk_platform_dir_exists(left) ||
+        !package_path_is_within(finish->inbox, left)) return true;
+    AndroidCopyWalk walk = {left, "", NULL, true};
+    if (!android_copy_walk(&walk)) return true;
+    if (android_copy_finish_stops(finish, left, 1)) return false;
+    if (!package_join_path(path, sizeof(path), left, "title-input-identity.json")) return true;
+    (void)nk_remove_utf8(path);
+    if (android_copy_finish_stops(finish, left, 2)) return false;
+    if (nk_platform_remove_empty_dir(left) &&
+        android_record_path(finish->inbox, ANDROID_UNPACK_RECORDS, disc, "", path, sizeof(path)))
+        (void)nk_remove_utf8(path);
+    return true;
+}
+
+void nk_title_manifest_clear_android_unpack(const char *inbox) {
+    char unpack[NK_MAX_PATH * 2];
+    if (!inbox || !*inbox || !package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
+        nk_platform_path_missing(unpack)) return;
+    AndroidCopyFinish finish = {inbox, unpack, false};
+    (void)nk_platform_list_dir(unpack, android_copy_finish, &finish);
+    if (finish.stopped) return;
+    if (!nk_platform_remove_tree(unpack, NULL))
+        fprintf(stderr, "[PLAYER] An interrupted exported file's staging folder could not be removed.\n");
+}
+
 /* Import, or Replace (#4498): the inbox package is staged and checked exactly as Import checks
  * it, and the library changes only after that check passes. Replace swaps it for the installed
- * package: the old folder is moved into the staging folder, the new one into its place, and the
- * old one back if that second move fails; the staging folder, with the old build, goes last.
- * When the old build cannot be put back, staging is its only copy: it is kept, and the reason
- * names the folder. Saves and everything else in the library stay as they are. */
+ * package: the old folder is moved into the staging folder (replaced), the new one into its place,
+ * and the old one back if that second move fails; the staging folder, with the old build, goes last.
+ * When the old build cannot be put back, staging is its only copy: it is kept, and the
+ * reason names the folder. A staging folder a killed run left is settled at the next start
+ * (nk_title_manifest_settle_android_imports). Saves and everything else in the library stay as
+ * they are. */
+#define ANDROID_IMPORT_PREFIX ".android-import-"
+#define ANDROID_IMPORT_REPLACED "replaced"
+
+/* Deletes a staging folder that holds no build anyone needs. A folder's files go in no order one can
+ * rely on, and an app stopped with `replaced` still there and its game's number gone would leave up
+ * to 2 GiB that no later start can judge. So the old build loses that name first, in one step:
+ * from then on every later start deletes what is left. False when anything stays. */
+static bool android_staging_remove(const char *staging) {
+    char replaced[NK_MAX_PATH * 2], done[NK_MAX_PATH * 2];
+    if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED) ||
+        !package_join_path(done, sizeof(done), staging, "old") ||
+        (!nk_platform_path_missing(replaced) &&
+         (nk_rename_noreplace_utf8(replaced, done) != 0 || !nk_platform_sync_dir(staging))))
+        return false;
+    return !android_replace_step_fails(ANDROID_REPLACE_CLEAN) && nk_platform_remove_tree(staging, NULL);
+}
+
+/* Take this before staging becomes visible, and keep it through the last move or
+ * cleanup. A killed importer releases it even if the staging folder survives. */
+typedef struct {
+    NkFileLock file;
+    char path[NK_MAX_PATH * 2];
+    bool created;
+} AndroidImportLock;
+
+static bool android_import_lock(const char *root, AndroidImportLock *lock) {
+    if (!root || !*root ||
+        !package_join_path(lock->path, sizeof(lock->path), root, ".android-import.lock")) return false;
+    lock->created = nk_platform_path_missing(lock->path);
+    return nk_platform_file_lock_acquire(&lock->file, lock->path, 0u);
+}
+
+static void android_import_unlock(AndroidImportLock *lock) {
+    /* As in disc import, remove our file while still holding the lock. */
+    if (lock->created) (void)nk_remove_utf8(lock->path);
+    nk_platform_file_lock_release(&lock->file);
+}
+
 static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     bool replace, char *reason, size_t reason_size
 ) {
-    const char *failure = "The Android package inbox or library disc is unavailable.";
+    const char *failure = "ANDROID_IMPORT_NO_BUILD: The Android package inbox or library disc is "
+                          "unavailable.";
     char disc[10], package_relative[32], identity_parent_relative[40], identity_relative[80];
     char target[NK_MAX_PATH * 2], target_identity[NK_MAX_PATH * 2];
     char packages[NK_MAX_PATH * 2], identity_parent[NK_MAX_PATH * 2];
     char source[NK_MAX_PATH * 2], staging[NK_MAX_PATH] = "";
     char staged_package[NK_MAX_PATH * 2], staged_identity[NK_MAX_PATH * 2];
+    char inbox_stamp[65] = "";
     uint8_t nonce[8];
     char leaf[40];
     bool created = false;
+    AndroidImportLock lock;
+    bool locked = false;
     bool keep_staging = false; /* it holds the only copy of the old build */
+    bool placed = false; /* both of Replace's moves are done */
+    char unreadable[NK_MAX_PATH] = ""; /* the file to copy that is missing or cannot be read */
+    char profile[48] = "";
     if (!inbox || !*inbox || !iso_path || !*iso_path ||
         !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
     snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
@@ -7590,58 +8196,72 @@ static bool android_package_install(
     if (!package_join_path(source, sizeof(source), inbox, package_relative) ||
         !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
         !package_path_is_within(inbox, source)) goto done;
+    if (!android_inbox_tree_stamp(inbox, disc, inbox_stamp)) inbox_stamp[0] = '\0';
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
+    locked = android_import_lock(user_data_root, &lock);
+    if (!locked) goto done;
     failure = replace ? NK_UI_STR(ADAPTER_REPLACE_NOTHING_INSTALLED)
-                      : "The Android package cannot be imported over an existing library package.";
+                      : "ANDROID_IMPORT_INSTALLED: The Android package cannot be imported over an "
+                        "existing library package.";
     if (!package_join_path(target, sizeof(target), user_data_root, package_relative) ||
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
-                 : !nk_platform_path_missing(target))) goto done;
-    failure = "Could not create private staging for the Android package.";
+                 : !nk_title_manifest_no_package(user_data_root, disc))) goto done;
+    if (is_experimental) snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
+    failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
+    if (!package_import_fits(source, inbox, identity_relative, user_data_root,
+                             is_experimental ? profile : NULL)) goto done;
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
+    errno = 0; /* from here a full volume is named only by the step it stopped */
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
-    snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
+    snprintf(leaf, sizeof(leaf), ANDROID_IMPORT_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
-    failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
+    failure = "ANDROID_IMPORT_COPY: Could not stage the inbox package and its title input identity.";
     if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
-        !package_import_artifacts(source, staged_package) ||
-        !package_import_copy(inbox, staging, identity_relative)) goto done;
+        !package_import_artifacts(source, staged_package, unreadable) ||
+        !package_import_copy(inbox, staging, identity_relative, unreadable))
+        goto done;
     if (is_experimental) {
-        char profile[48];
-        snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
-        if (!package_import_copy(user_data_root, staging, profile)) goto done;
+        failure = "ANDROID_IMPORT_PROFILE: Could not stage the library disc's experimental profile.";
+        if (!package_import_copy(user_data_root, staging, profile, unreadable)) goto done;
     }
     NkRuntimePackageInfo info;
     char check_reason[1024];
     /* The title page's notice runs this same check on the inbox (#4498). */
-    if (package_import_check(staging, user_data_root, disc, title_id, is_experimental,
-            selected_executable, disc_version, iso_path, player_abi_version,
-            NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason, sizeof(check_reason))
-        != PACKAGE_IMPORT_OK) {
+    PackageImportCheck check = package_import_check(
+        staging, user_data_root, disc, title_id, is_experimental, selected_executable, disc_version,
+        iso_path, player_abi_version, NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason,
+        sizeof(check_reason));
+    if (check != PACKAGE_IMPORT_OK) {
         failure = NULL; /* The shared check supplied the exact reason. */
         if (reason && reason_size && replace)
             snprintf(reason, reason_size, NK_UI_STR(ADAPTER_REPLACE_CHECK_FAILED), check_reason);
         else if (reason && reason_size)
-            snprintf(reason, reason_size, "%s", check_reason);
+            snprintf(reason, reason_size, "%s: %s",
+                     check == PACKAGE_IMPORT_IDENTITY_CONFLICT ? "ANDROID_IMPORT_RECORD"
+                                                               : "ANDROID_IMPORT_UNUSABLE",
+                     check_reason);
         goto done;
     }
-    failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
+    failure = "ANDROID_IMPORT_SAVE: The inbox identity could not be installed.";
+    errno = 0;
     if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
                                          target_identity, identity_parent)) goto done;
-    failure = replace ? NK_UI_STR(ADAPTER_REPLACE_KEPT) : NK_UI_STR(ADAPTER_IMPORT_INSTALL);
+    failure = replace ? NK_UI_STR(ADAPTER_REPLACE_KEPT)
+                      : "ANDROID_IMPORT_SAVE: The verified Android package could not be installed.";
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
         !nk_platform_sync_dir(user_data_root)) goto done;
     if (replace) {
         char replaced[NK_MAX_PATH * 2];
-        if (!package_join_path(replaced, sizeof(replaced), staging, "replaced") ||
+        if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED) ||
             android_replace_step_fails(ANDROID_REPLACE_ASIDE) ||
             nk_rename_noreplace_utf8(target, replaced) != 0)
             goto done;
@@ -7671,26 +8291,100 @@ static bool android_package_install(
         }
         /* Both moves are done: from here the new build is in place, and a failure says so. */
         failure = NK_UI_STR(ADAPTER_REPLACE_UNCONFIRMED);
+        placed = true;
         if (android_replace_step_fails(ANDROID_REPLACE_SYNC) || !nk_platform_sync_dir(packages))
             goto done;
-    } else if (nk_rename_noreplace_utf8(staged_package, target) != 0 ||
-               !nk_platform_sync_dir(packages)) {
-        goto done;
+    } else {
+        /* What a stopped removal left moves into the staging folder, which goes whatever happens. */
+        char leftover[NK_MAX_PATH * 2];
+        if (package_dir_leftover(target) &&
+            (!package_join_path(leftover, sizeof(leftover), staging, "leftover") ||
+             nk_rename_noreplace_utf8(target, leftover) != 0)) goto done;
+        if (nk_rename_noreplace_utf8(staged_package, target) != 0 || !nk_platform_sync_dir(packages))
+            goto done;
     }
     /* The package is in place: a record that cannot be written only leaves the title page
        without it, which reads as before (#4942). */
-    if (!android_import_record_write(user_data_root, disc, info.completion_digest))
+    if (!android_record_write(user_data_root, ANDROID_IMPORT_RECORDS, disc, info.completion_digest))
         fprintf(stderr, "[PLAYER] The Android package import record could not be written.\n");
+    android_inbox_copy_remove(inbox, disc, info.completion_digest, inbox_stamp);
     if (reason && reason_size) reason[0] = '\0';
-    if (!nk_platform_remove_tree(staging, NULL))
+    if (!android_staging_remove(staging))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    android_import_unlock(&lock);
     return true;
 
 done:
-    if (created && !keep_staging && !nk_platform_remove_tree(staging, NULL))
+    if (failure && !unreadable[0] && !placed && package_import_volume_full())
+        failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
+    if (created && !keep_staging && !android_staging_remove(staging))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
-    if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
+    if (locked) android_import_unlock(&lock);
+    if (failure && reason && reason_size) {
+        if (unreadable[0]) snprintf(reason, reason_size, NK_UI_STR(ADAPTER_IMPORT_FILE_FORMAT), unreadable);
+        else snprintf(reason, reason_size, "%s", failure);
+    }
     return false;
+}
+
+typedef struct {
+    char (*names)[40];
+    size_t count, capacity;
+} AndroidSettle;
+
+static bool android_settle_name(const char *name, bool is_dir, void *ctx) {
+    AndroidSettle *settle = ctx;
+    static const char hex[] = "0123456789abcdef";
+    const size_t prefix = sizeof(ANDROID_IMPORT_PREFIX) - 1u;
+    if (!is_dir || strlen(name) != prefix + 16u || strncmp(name, ANDROID_IMPORT_PREFIX, prefix) != 0 ||
+        strspn(name + prefix, hex) != 16u) return true;
+    if (settle->count == settle->capacity) {
+        const size_t capacity = settle->capacity ? settle->capacity * 2u : 4u;
+        void *grown = realloc(settle->names, capacity * sizeof(*settle->names));
+        if (!grown) return false;
+        settle->names = grown;
+        settle->capacity = capacity;
+    }
+    snprintf(settle->names[settle->count++], sizeof(*settle->names), "%s", name);
+    return true;
+}
+
+/* The build a replace had set aside in `staging` goes back when its game has none installed. The
+ * game is the one folder in the staging's title-input-identities, which every import makes before
+ * it moves anything. False when it is the only copy left and could not be put back. */
+static bool android_settle_replaced(const char *user_data_root, const char *staging) {
+    char disc[10] = "", identities[NK_MAX_PATH * 2], replaced[NK_MAX_PATH * 2];
+    char packages[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
+    if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED)) return false;
+    if (nk_platform_path_missing(replaced)) return true;
+    if (!package_join_path(identities, sizeof(identities), staging, "title-input-identities") ||
+        !nk_platform_list_dir(identities, android_settle_disc, disc) || !disc[0] ||
+        !package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
+        !package_join_path(target, sizeof(target), packages, disc)) return false;
+    if (nk_platform_dir_exists(target)) return true;   /* a build is in: the old one goes */
+    if (!nk_platform_path_missing(target) || !nk_platform_mkdir_p_private(packages) ||
+        nk_rename_noreplace_utf8(replaced, target) != 0) return false;
+    (void)nk_platform_sync_dir(packages);
+    fprintf(stderr, "[PLAYER] %s: the build an interrupted replace had set aside is back.\n", disc);
+    return true;
+}
+
+void nk_title_manifest_settle_android_imports(const char *user_data_root) {
+    AndroidSettle settle = {NULL, 0u, 0u};
+    AndroidImportLock lock;
+    if (!android_import_lock(user_data_root, &lock)) return;
+    (void)nk_platform_list_dir(user_data_root, android_settle_name, &settle);
+    for (size_t i = 0u; i < settle.count; ++i) {
+        char staging[NK_MAX_PATH];
+        if (!package_join_path(staging, sizeof(staging), user_data_root, settle.names[i])) continue;
+        if (!android_settle_replaced(user_data_root, staging))
+            fprintf(stderr, "[PLAYER] Android package import: the old build in %s could not be put "
+                            "back; it is kept there.\n", staging);
+        else if (!android_staging_remove(staging))
+            fprintf(stderr, "[PLAYER] An interrupted import's folder could not be removed.\n");
+    }
+    free(settle.names);
+    android_import_unlock(&lock);
 }
 
 bool nk_title_manifest_import_android_package(
@@ -8002,30 +8696,37 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     return true;
 }
 
-/* analyzer_sha256 covers analyze.py and the module split out of it, the way
- * package_cache.analyzer_sources_sha256 does: SHA-256 over each source's name, NUL, the
- * lowercase hex SHA-256 of its bytes, NUL, in the order of package_cache.ANALYZER_SOURCES. */
-static bool package_analyzer_sources_digest(const char *source_root,
-                                            const char analyze_hex[65],
-                                            char out_hex[65]) {
-    char absolute[NK_MAX_PATH * 2];
-    char cfg_hex[65];
+/* Repository paths in package_cache.ANALYZER_SOURCES order, checked by test_title_manifest_parity. */
+static const char * const PACKAGE_ANALYZER_SOURCES[] = {
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py", "tools/compat_overrides.py", "tools/elf_bounds.py",
+    "tools/enhancement_package.py", "tools/entry_frame_balance.py", "tools/gen_nidnames.py",
+    "tools/host_stubs.py", "tools/imports.py", "tools/lowering_plan.py", "tools/miss_seeds.py",
+    "tools/nid_name_proof.py", "tools/prx_reloc_model.py", "tools/prxload.py",
+    "tools/psp_import_table.py", "tools/timing_package.py", "tools/title_manifest.py",
+    "tools/nid_corpus.json", "src/rt/hle_evidence.h",
+};
+
+/* The digest package_cache.analyzer_sources_sha256 gives: SHA-256 over each source's name, NUL,
+ * the lowercase hex SHA-256 of its bytes, NUL. False when a file is missing or unreadable. */
+static bool package_analyzer_sources_digest(const char *source_root, char out_hex[65]) {
     static const uint8_t nul = 0;
-    if (!package_source_absolute(source_root, "tools/analyze_cfg.py", absolute,
-                                 sizeof(absolute)) ||
-        !nk_platform_file_exists(absolute) || !package_hash_file(absolute, cfg_hex)) {
-        return false;
-    }
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze.py", 10u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)analyze_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze_cfg.py", 14u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)cfg_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
+    for (size_t i = 0;
+         i < sizeof(PACKAGE_ANALYZER_SOURCES) / sizeof(PACKAGE_ANALYZER_SOURCES[0]); i++) {
+        const char *name = PACKAGE_ANALYZER_SOURCES[i];
+        char absolute[NK_MAX_PATH * 2];
+        char file_hex[65];
+        if (!package_source_absolute(source_root, name, absolute, sizeof(absolute)) ||
+            !nk_platform_file_exists(absolute) || !package_hash_file(absolute, file_hex)) {
+            return false;
+        }
+        nk_sha256_update(&ctx, (const uint8_t *)name, strlen(name));
+        nk_sha256_update(&ctx, &nul, 1u);
+        nk_sha256_update(&ctx, (const uint8_t *)file_hex, 64u);
+        nk_sha256_update(&ctx, &nul, 1u);
+    }
     package_identity_finish(&ctx, out_hex);
     return true;
 }
@@ -8033,15 +8734,13 @@ static bool package_analyzer_sources_digest(const char *source_root,
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out) {
     static const char * const tools[] = {
-        "tools/analyze.py", "tools/codegen.py", "tools/title_codegen_plan.py"
+        "tools/codegen.py", "tools/title_codegen_plan.py"
     };
     char absolute[NK_MAX_PATH * 2];
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!source_root || !*source_root || !nk_platform_dir_exists(source_root)) return false;
-    char *const targets[] = {
-        out->analyzer_sha256, out->codegen_sha256, out->planner_sha256
-    };
+    char *const targets[] = {out->codegen_sha256, out->planner_sha256};
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (!package_source_absolute(source_root, tools[i], absolute, sizeof(absolute)) ||
             !nk_platform_file_exists(absolute) || !package_hash_file(absolute, targets[i])) {
@@ -8049,9 +8748,7 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
             return false;
         }
     }
-    char analyze_hex[65];
-    memcpy(analyze_hex, out->analyzer_sha256, sizeof(analyze_hex));
-    if (!package_analyzer_sources_digest(source_root, analyze_hex, out->analyzer_sha256) ||
+    if (!package_analyzer_sources_digest(source_root, out->analyzer_sha256) ||
         !package_runtime_source_digest(source_root, out->runtime_source_digest)) {
         memset(out, 0, sizeof(*out));
         return false;
@@ -8059,10 +8756,9 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
     return true;
 }
 
-bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
-                                                  const char *disc_id,
-                                                  const char *enhancement_package_id,
-                                                  NkPackageBuildIdentity *out) {
+/* The package.json of one package of a game, parsed; NULL when there is none to read. */
+static JsonNode *package_read_package_json(const char *user_data_root, const char *disc_id,
+                                           const char *enhancement_package_id) {
     char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char resolved_root[NK_MAX_PATH * 2];
@@ -8070,11 +8766,9 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
     char *text = NULL;
     size_t length = 0;
     char error[160] = "";
-    if (!out) return false;
-    memset(out, 0, sizeof(*out));
     if (!user_data_root || !*user_data_root ||
         !package_variant_relative(disc_id, enhancement_package_id, package_relative,
-                                  sizeof(package_relative))) return false;
+                                  sizeof(package_relative))) return NULL;
     if (!package_join_path(package_root, sizeof(package_root), user_data_root,
                            package_relative) ||
         !nk_platform_dir_exists(package_root) ||
@@ -8083,9 +8777,40 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
         !package_direct_file(resolved_root, "package.json", package_path,
                              sizeof(package_path)) ||
         !package_read_json(package_path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
-                           error, sizeof(error))) return false;
+                           error, sizeof(error))) return NULL;
     JsonNode *package = json_parse(text, length, error, sizeof(error));
     free(text);
+    return package;
+}
+
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches) {
+    char error[320] = "";
+    if (!matches) return false;
+    *matches = false;
+    if (!iso_path || !*iso_path) return false;
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
+    if (!package) return false;
+    const JsonNode *identity = obj_get(package, "title_input_identity");
+    const JsonNode *media = obj_get(identity, "source_media");
+    bool recorded = package_validate_title_input_identity(identity, error, sizeof(error)) &&
+                    media && media->type == JSON_OBJECT;
+    if (recorded) {
+        *matches = package_validate_live_source_media(iso_path, identity, NK_SOURCE_MEDIA_FULL,
+                                                      error, sizeof(error));
+    }
+    json_free(package);
+    return recorded;
+}
+
+bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
+                                                  const char *disc_id,
+                                                  const char *enhancement_package_id,
+                                                  NkPackageBuildIdentity *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
     if (!package) return false;
     const JsonNode *cache = obj_get(package, "cache");
     const JsonNode *key = obj_get(cache, "key");

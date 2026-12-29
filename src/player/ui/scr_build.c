@@ -225,8 +225,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                      finished ? NK_UI_STR(BUILD_PACKAGE_BUILT)
                      : model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
                      finished ? theme->ready : theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)), inner);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                      NK_UI_SPACE_2);
@@ -538,9 +537,7 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
         scr_flow_end(ui, "", prompts, 3u);
         return result;
     }
-    scr_flow_end(ui, !stopped ? (nk_device_is_pc(model->host, model->form)
-                                    ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
-                                    : NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING_DEVICE))
+    scr_flow_end(ui, !stopped ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
                      : model->held && model->building
                          ? NK_UI_STR(BUILD_QUEUE_FOOTER_ACTIVE_PAUSE)
                          : NK_UI_STR(BUILD_QUEUE_FOOTER_PAUSED),

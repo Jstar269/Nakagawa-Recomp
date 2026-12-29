@@ -111,6 +111,7 @@ display-smoke-run: display-smoke
 	$(MAKE) display-smoke-cheats-base0
 	$(MAKE) display-smoke-twin-refusal-run
 	$(MAKE) display-smoke-display-refusal-run
+	$(MAKE) display-smoke-glyphs-run
 
 # display-smoke-twin-refusal (#2150) links the display-smoke title's runtime objects, driver.c's
 # main included, with a C guest in place of the recompiled one (generate.py twin-refusal-title), and
@@ -179,6 +180,48 @@ display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUIL
 	$(call nk_smoke_link_objects,$(BUILD_DIR)/display-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
 		$(BUILD_DIR)/display-refusal-title.c @$(BUILD_DIR)/display-refusal-title.rsp $(LIBS)
+
+# display-smoke-glyphs (#2110) links the display-smoke title's runtime objects, driver.c's main
+# included, with a C guest that draws text through the GE (generate.py ge-scene-title), and runs it
+# on the turbo and the deterministic clock Authentic, without the glyphs key, with glyphs=off and
+# with glyphs=on: the first three must be one run byte for byte, and glyphs=on may change the picture
+# and nothing else a game can tell (its calls, its registers, the clock, main RAM, the readbacks).
+# It needs a Vulkan device (NOT_RUN without one). display-smoke-run ends with it.
+DISPLAY_SMOKE_SCENE_TITLE = $(DISPLAY_SMOKE_DIR)/ge-scene-title
+display-smoke-glyphs: display-smoke
+	$(MAKE) display-smoke-glyphs-run
+
+display-smoke-glyphs-run: display-smoke-scene-title
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) glyph-scene --build-dir $(DISPLAY_SMOKE_DIR)
+
+display-smoke-scene-title:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) ge-scene-title --out $(DISPLAY_SMOKE_SCENE_TITLE).c
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-link
+
+# display-smoke-movie (#2111) runs the same guest's movies: a picture a frame, converted by its own
+# sceMpegAvcCsc calls and shown as a GE texture, then converted into a framebuffer the GE has drawn. Each
+# runs on the deterministic clock and is recorded with SR_MOVIE_UPSCALE off, fsr1 and anime4k: the guest is
+# the same run with each, VRAM included, and every recorded movie picture is another one. Then a renderer
+# built with NK_MOVIE_MUTANT_NO_MATCH, which never matches a decoded picture, must fail each scene. It needs
+# a Vulkan device (NOT_RUN without one) and about a minute on lavapipe, so like display-smoke-anime4k it is
+# part of no aggregate gate; hosted CI checks the match itself with gpu-coherence-selftest.
+display-smoke-movie: display-smoke
+	$(MAKE) display-smoke-scene-title
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-mutant-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) movie-scene --build-dir $(DISPLAY_SMOKE_DIR)
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) movie-scene-mutant --build-dir $(DISPLAY_SMOKE_DIR)
+
+# Only display-smoke-movie calls it, after display-smoke-scene-title wrote the guest.
+display-smoke-scene-mutant-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) -DNK_MOVIE_MUTANT_NO_MATCH -c src/rt/gpu_sdl3vk/ge_gpu.c -o $(BUILD_DIR)/ge_gpu_no_movie_match.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title-no-movie-match$(EXE_EXT) \
+		$(BUILD_DIR)/ge-scene-title.c $(BUILD_DIR)/ge_gpu_no_movie_match.o $(RT_GE_O) \
+		$(filter-out $(BUILD_DIR)/ge_gpu.o,$(RT_OBJS)) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
+# Only display-smoke-scene-title calls it, with the display-smoke title's arguments.
+display-smoke-scene-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title$(EXE_EXT) \
+		$(BUILD_DIR)/ge-scene-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
@@ -273,12 +316,11 @@ display-smoke-quit:
 display-smoke-player: player display-smoke-run
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) run-player --build-dir $(DISPLAY_SMOKE_DIR)
 
-# A cheat file placed for the game, turned on in the player's Cheats panel and applied by the game
-# the player starts, with its marker in a presented frame (#4321). It needs a Windows PC (the package
-# route's tools), a Vulkan device and the UI fonts, so it is part of no aggregate gate and hosted CI
-# does not run it. Elsewhere it prints status=SKIP, which is not a pass. It reads the runtime's events
-# and stamp; display-smoke-cheats-base0 checks the guest's memory. A choice turned off is not yet run
-# through the player (#4321).
+# A cheat file placed for the game, its cheats turned on and off in the player's Cheats panel, and two
+# games the player starts (#4321): with the choice on, the guest's word holds the cheat's value and the
+# marker is in a presented frame; with it off, the word is the guest's own and no marker is shown. It
+# needs the package route's tools, a Vulkan device and a display (on Linux Xvfb works), so it is part of
+# no aggregate gate and hosted CI does not run it. Without them it prints status=SKIP, which is not a pass.
 .PHONY: display-smoke-player-cheats
 display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
 display-smoke-player-cheats:

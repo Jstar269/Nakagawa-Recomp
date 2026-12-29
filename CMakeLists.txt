@@ -15,6 +15,13 @@ else()
     add_compile_options(-Wall -Wextra -Werror)
 endif()
 
+if(APPLE)
+    # Files define _POSIX_C_SOURCE / _XOPEN_SOURCE for Linux; on macOS those macros
+    # hide BSD/Darwin declarations (flock, O_NOFOLLOW, st_mtimespec, MAP_ANONYMOUS,
+    # pthread_get_stackaddr_np, etc.) unless _DARWIN_C_SOURCE is also defined.
+    add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name"), as in the
 # Makefile: APP_NAME (the display name) and APP_ID (the application ID, such as Example.Port)
 # rename the build, so it installs and runs beside a Nakagawa Recomp install. With neither set
@@ -68,6 +75,7 @@ set(CORE_SOURCES
     src/core/nk_pgf_host.c
     src/rt/pgf_public.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_iso.c
     src/core/nk_library.c
     src/core/nk_launch.c
@@ -256,6 +264,15 @@ add_executable(test_launch_resolution
     tests/native/native_test_isolation.c
 )
 target_link_libraries(test_launch_resolution PRIVATE nakagawa_core)
+# The stop seam (nk_platform.h: a child the host does not end) is in the platform file, so this
+# test builds its own copy of that file with it, as the Makefile's native-core-tests does; the
+# static nakagawa_core's seam-free copy is then never pulled in.
+target_compile_definitions(test_launch_resolution PRIVATE NK_PLATFORM_STOP_TEST_SEAM)
+if(WIN32)
+    target_sources(test_launch_resolution PRIVATE src/core/nk_platform_win32.c)
+else()
+    target_sources(test_launch_resolution PRIVATE src/core/nk_platform_posix.c)
+endif()
 add_test(NAME launch_resolution_test COMMAND test_launch_resolution)
 # On Android the two subtests that spawn the runtime need the app's TitleActivity; the test
 # runs the rest and exits 77.
@@ -474,6 +491,7 @@ set(NK_UI_PLAYER_TITLE_SOURCES
     src/player/ui/scr_error.c
     src/player/ui/scr_about.c
     src/player/ui/scr_news.c
+    src/player/ui/scr_welcome.c
     src/player/ui/scr_wizard.c
     src/player/ui/scr_disc.c
     src/player/ui/scr_settings.c
@@ -653,7 +671,9 @@ target_compile_definitions(test_nk_ui_sdlr PRIVATE
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
 if(TARGET SDL3::SDL3 AND TARGET SDL3_ttf::SDL3_ttf)
-    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF)
+    # As in mk/native_ui_tests.mk: the test hands nk_ui_ttf.c SDL3_ttf calls that it can make fail.
+    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF
+        SDL_LoadFunction=nk_test_load_function)
     target_link_libraries(test_nk_ui_sdlr PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 endif()
 if(NOT WIN32)
@@ -722,12 +742,18 @@ target_link_libraries(test_package_builder PRIVATE nakagawa_core)
 # keeps find_python_pass off the host's own interpreters (#3924).
 target_compile_definitions(test_package_builder PRIVATE
     NK_PLAYER_UI_REGRESSION_TEST
+    NK_PLATFORM_STOP_TEST_SEAM
     PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
+# NK_PLATFORM_STOP_TEST_SEAM is the stop seam in the platform file (nk_platform.h: a child the
+# host does not end), so this test builds its own copy of that file too, as the Makefile's
+# recipe does; the static nakagawa_core's seam-free copy is then never pulled in.
 if(WIN32)
+    target_sources(test_package_builder PRIVATE src/core/nk_platform_win32.c)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 else()
+    target_sources(test_package_builder PRIVATE src/core/nk_platform_posix.c)
     # package_builder.c looks for the system's libcurl at run time (dlopen).
     target_link_libraries(test_package_builder PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -891,6 +917,7 @@ add_executable(test_cover_art
     tests/native/native_test_isolation.c
     src/player/package_builder.c
     src/player/cover_art.c
+    src/player/steam_art.c
     src/ui/nk_ui_image.c
 )
 target_include_directories(test_cover_art PRIVATE
@@ -1038,20 +1065,16 @@ endif()
 # runs them on its target too: on Android the coroutine test exercises the stack-switch backend
 # bionic needs and the FP test the AArch64 FPCR window, on the device's own CPU.
 set(NK_RUNTIME_SELFTEST_C_OPTIONS $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fno-strict-aliasing>)
-# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext) and Android (stack switch), not
-# on macOS: its stack-switch assembly is ELF-only, and its ucontext route lacks the
-# _XOPEN_SOURCE that Apple's <ucontext.h> requires. The macOS port is #329.
-if(NOT APPLE)
-    add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
-    target_include_directories(test_sr_coro PRIVATE src/rt src/core)
-    target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
-    if(WIN32)
-        target_link_libraries(test_sr_coro PRIVATE psapi)
-    else()
-        target_link_libraries(test_sr_coro PRIVATE m)
-    endif()
-    add_test(NAME sr_coro_test COMMAND test_sr_coro)
+# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext), Android and macOS (stack switch).
+add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
+target_include_directories(test_sr_coro PRIVATE src/rt src/core)
+target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
+if(WIN32)
+    target_link_libraries(test_sr_coro PRIVATE psapi)
+else()
+    target_link_libraries(test_sr_coro PRIVATE m)
 endif()
+add_test(NAME sr_coro_test COMMAND test_sr_coro)
 if(NOT WIN32 AND NOT ANDROID AND NOT APPLE
         AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
     # x86-64 and AArch64 System V (ELF) hosts, as in mk/selftests.mk. Android builds the
@@ -1154,8 +1177,10 @@ if(BUILD_PLAYER)
         src/core/nk_achievements.c
         ${NK_RCHEEVOS_PLAYER_SOURCES}
         src/player/cover_art.c
+        src/player/steam_art.c
         src/player/adhoc_servers.c
         src/core/nk_adhoc_lan_host.c
+        src/core/nk_adhoc_relay_client.c
         src/player/cheat_db.c
         src/player/news.c
         ${NK_UI_CORE_SOURCES}
@@ -1415,6 +1440,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
+    src/rt/ge_thread.c
     src/rt/vfpu_interp.c
     src/rt/hle.c
     src/rt/hle_audio.c
@@ -1457,6 +1483,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/sr_coro.c
     src/rt/iso_public.c
     src/rt/iso_dir_walk.c
+    src/rt/iso_mods.c
     src/rt/pgd.c
     src/core/nk_psp_crypto.c
     src/core/nk_psp_keystore.c
@@ -1487,6 +1514,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/tex_scale.c
     src/rt/gpu_sdl3vk/glyph_recon.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_zip.c
     src/core/nk_psp_inflate.c
     third_party/xbrz/xbrz.c
@@ -1494,6 +1522,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/ace_smooth.c
     src/rt/gpu_sdl3vk/ace_hud.c
     src/rt/gpu_sdl3vk/fsr1_pass.c
+    src/rt/gpu_sdl3vk/hdr_pass.c
     src/rt/gpu_sdl3vk/anime4k_pass.c
     src/core/nk_input_profile.c
     src/core/nk_font.c

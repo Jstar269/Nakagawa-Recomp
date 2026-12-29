@@ -740,9 +740,7 @@ static int check_overlap_diff(void) {
             /* The second active lane is the aliased sine source. At 0.25,
              * sin(angle) and cos(angle) differ, so index 0 cannot stand in. */
             s0.v[20] = 0.25f;
-        } else if (strcmp(name, "vmscl-p-last-row-prefix") == 0 ||
-                   strcmp(name, "vmmov-p-last-row-prefix") == 0 ||
-                   strcmp(name, "vzero-q-masked") == 0 || strcmp(name, "vone-q-masked") == 0) {
+        } else if (strcmp(name, "vzero-q-masked") == 0 || strcmp(name, "vone-q-masked") == 0) {
             s0.vfpuCtrl[2] = 0x200u;  /* mask lane 1, with all other lanes writable */
         } else if (strstr(name, "-s-scale7-positive") != NULL) {
             s0.v[32] = 0.02734375f;  /* 128 * 0.02734375 = 3.5 */
@@ -1110,21 +1108,38 @@ static int check_vf2i_conversions(void) {
     return 0;
 }
 
-static int check_reserved_cmov_form(void) {
-    /* vcmov is VFPU4 (jump 21); imm3 7 is its reserved selector and must fail closed.
-     * Major 0x1b sub-ops 6 and 7 are not vcmov forms (see check_vfpu3_compare_forms). */
-    CpuState s;
-    const uint32_t word = (0x34u << 26) | (21u << 21) | (7u << 16);
+static int check_vcmov_condition_seven(void) {
+    /* vcmov is VFPU4 (jump 21); its condition 7 is always clear. PSP-VFPU-UNMODELED-001 (PSP-3000,
+     * 2026-11-08): vcmovt at .s, .p and .q changed no register at VFPU_CC 0x00, 0x3f and 0x15, and
+     * vcmovf.t moved its three lanes at all three. pspautotests 49ed32cd undefined.expected
+     * (recorded on a PSP): vcmovt.q changes nothing and vcmovf.q, bit 20 set or not, moves all four
+     * lanes at VFPU_CC 0x25 and 0x1a. Major 0x1b sub-ops 6 and 7 are not vcmov forms (see
+     * check_vfpu3_compare_forms). */
+    static const struct { const char *form; int moves; } rows[] = {
+        {"vcmovt-s-cc7", 0}, {"vcmovt-p-cc7", 0}, {"vcmovt-q-cc7", 0},
+        {"vcmovf-q-cc7", 4}, {"vcmovf-q-cc7-bit20", 4}, {"vcmovf-t-cc7-bit20", 3},
+    };
+    static const uint32_t cc[5] = {0x00u, 0x3fu, 0x15u, 0x25u, 0x1au};
     int bad = 0;
-    setup_state(&s);
-    const CpuState before = s;
-    int kind = sr_vfpu_interp(&s, word);
-    if (kind != SR_VFPU_OTHER) {
-        fprintf(stderr, "reserved vcmov word=0x%08x imm=%u kind=%d\n",
-                word, (word >> 16) & 7, kind);
-    }
-    CHECK(kind == SR_VFPU_OTHER, "reserved vcmov imm3 fails closed");
-    CHECK(memcmp(&s, &before, sizeof(s)) == 0, "reserved vcmov imm3 leaves state unchanged");
+    for (size_t r = 0; r < sizeof(rows) / sizeof(rows[0]); r++)
+        for (int k = 0; k < 5; k++) {
+            const int c = find_overlap_diff_case(rows[r].form);
+            CpuState before, expect, aot, interp;
+            uint8_t si[4], di[4];
+            setup_identity_compute(&before);
+            for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+            before.vfpuCtrl[3] = cc[k];
+            expect = before;
+            vreg_idx(0x04, 4, si);
+            vreg_idx(0x00, 4, di);
+            for (int i = 0; i < rows[r].moves; i++) expect.vi[di[i]] = before.vi[si[i]];
+            aot = interp = before;
+            const int kind = c >= 0 ? sr_vfpu_interp(&interp, overlap_diff_cases[c].w) : -1;
+            if (c >= 0) overlap_diff_run_codegen(&aot, c);
+            CHECKB(bad, kind == SR_VFPU_COMPUTE && memcmp(&interp, &expect, sizeof(expect)) == 0 &&
+                            memcmp(&aot, &expect, sizeof(expect)) == 0,
+                   "vcmov with condition 7 reads it as clear in both lanes");
+        }
     return bad;
 }
 
@@ -1657,13 +1672,10 @@ static int check_psp_measured_sort(void) {
             }
         }
     }
-    /* Other sizes, abs and constant S lanes, and T or D prefixes are unmeasured: refused. */
+    /* The other sizes are unmeasured: refused. */
     static const struct { uint32_t w, ctrl0, ctrl1, ctrl2; } refuse[] = {
         {0xd0400088u, 0xe4u, 0xe4u, 0u},      /* vsrt1.p */
-        {0xd0408088u, 0x001e4u, 0xe4u, 0u},   /* abs on lane 0 */
-        {0xd0408088u, 0x010e4u, 0xe4u, 0u},   /* constant lane 0 */
-        {0xd0498088u, 0xe4u, 0x1bu, 0u},      /* T prefix */
-        {0xd0498088u, 0xe4u, 0xe4u, 0x1u},    /* D prefix */
+        {0xd0498008u, 0xe4u, 0xe4u, 0u},      /* vsrt4.t */
     };
     for (unsigned r = 0; r < sizeof(refuse) / sizeof(refuse[0]); r++) {
         CpuState s, before;
@@ -2069,11 +2081,6 @@ static int check_psp_measured_forms2(void) {
     }
     /* Unmeasured prefixes and widths refuse with no state change. */
     static const struct { uint32_t word, spfx, dpfx; } refuse[] = {
-        {0xd0200000u, 0x0f00e4u, 0u},     /* vrnds.s under negate-all */
-        {0xd0218080u, 0xe4u, 0x3u},       /* vrndi.q under a D prefix */
-        {0xd0320088u, 0x1e4u, 0u},        /* vf2h.p, abs on lane 0 */
-        {0xd0320088u, 0x10e4u, 0u},       /* vf2h.p, constant lane 0 */
-        {0xd0320088u, 0xe4u, 0x3u},       /* vf2h.p under a D prefix */
         {0xd0320008u, 0xe4u, 0u},         /* vf2h.s */
         {0xd0328008u, 0xe4u, 0u},         /* vf2h.t */
         {0xd0390088u, 0xe4u, 0u},         /* vc2i.p */
@@ -2095,8 +2102,8 @@ static int check_psp_measured_forms2(void) {
  * cell of the measured stream, whose second pass was identical. Each cell is the
  * production interpreter on vfad/vavg S200, C000 with the operand set in C000, the S
  * prefix in force and a VFPU_CC preset; only S200 may change, the prefix is consumed and
- * CC is untouched. wzyx at .p and .t swizzles past the width, which the measurement does
- * not fix in general, so those cells must be refused with no state change. */
+ * CC is untouched. wzyx at .p and .t swizzles past the width: a lane that reads outside adds
+ * nothing, and a lane past the width that reads inside joins the sum (PSP-VFPU-PREFIX-002). */
 static int check_psp_measured_funnel(void) {
     static const uint32_t ops[26][4] = {
         {0x4b800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u},
@@ -2126,8 +2133,7 @@ static int check_psp_measured_funnel(void) {
         {0x3fc00000u, 0x40100000u, 0xbe000000u, 0x322bcc77u},
         {0x7149f2cau, 0x40400000u, 0xf149f2cau, 0x00000000u},
     };
-    /* want[form][size][prefix][set]: form vfad/vavg, size .p/.t/.q, prefix none/negate-all/wzyx
-     * (wzyx at .q only: at .p and .t it swizzles past the width and is refused). */
+    /* want[form][size][prefix][set]: form vfad/vavg, size .p/.t/.q, prefix none/negate-all/wzyx. */
     static const uint32_t want[2][3][3][26] = {
         {
             {
@@ -2141,11 +2147,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0xc0000000u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0xc0000001u,
                  0xc0700000u, 0xf149f2cau},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4b7ffffeu, 0x00000000u, 0x3f7ffffeu, 0x00000000u, 0x71c9f2cau, 0xf149f2cau,
+                 0x40a00000u, 0x40e00000u, 0x3f800000u, 0x42c80000u, 0x00000000u, 0xbf800000u,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x00000000u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                 0xbf400000u, 0x7149f2cau},
             },
             {
                 {0x4b800001u, 0x40400000u, 0x3f800001u, 0x3f800001u, 0x00000000u, 0x00000000u,
@@ -2158,11 +2164,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0x7f800001u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0xc0400002u,
                  0xc0680000u, 0x00000000u},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4b800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x71c9f2cau, 0xf1c9f2cau,
+                 0x40a00000u, 0x40e00000u, 0x3f800000u, 0x42c80000u, 0x3f800000u, 0x40000000u,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x7f800001u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x3f800001u,
+                 0xbf600000u, 0x00000000u},
             },
             {
                 {0x4b800001u, 0x4b800001u, 0x3f800001u, 0x3f800001u, 0x00000000u, 0x00000000u,
@@ -2194,11 +2200,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0xbf800000u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff7fffffu, 0x7f7fffffu, 0xbf800001u,
                  0xbff00000u, 0xf0c9f2cau},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4afffffeu, 0x00000000u, 0x3efffffeu, 0x00000000u, 0x7149f2cau, 0xf0c9f2cau,
+                 0x40200000u, 0x40600000u, 0x3f000000u, 0x42480000u, 0x00000000u, 0xbf000000u,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x00000000u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                 0xbec00000u, 0x70c9f2cau},
             },
             {
                 {0x4aaaaaacu, 0x3f800000u, 0x3eaaaaacu, 0x3eaaaaacu, 0x00000000u, 0x00000000u,
@@ -2211,11 +2217,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0x7f800001u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff2aaaaau, 0x7f2aaaaau, 0xbf800001u,
                  0xbf9aaaabu, 0x00000000u},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4aaaaaabu, 0x3eaaaaabu, 0x3eaaaaabu, 0x3eaaaaabu, 0x7106a1dcu, 0xf106a1dcu,
+                 0x3fd55555u, 0x40155556u, 0x3eaaaaabu, 0x42055556u, 0x3eaaaaabu, 0x3f2aaaabu,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x7f800001u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x3eaaaaacu,
+                 0xbe955554u, 0x00000000u},
             },
             {
                 {0x4a800001u, 0x4a800001u, 0x3e800001u, 0x3e800001u, 0x00000000u, 0x00000000u,
@@ -2258,25 +2264,17 @@ static int check_psp_measured_funnel(void) {
                     s.vfpuCtrl[3] = 0x15u;
                     before = s;
                     const int kind = sr_vfpu_interp(&s, words[f][z]);
-                    const int refused = p == 2 && z < 2;
-                    int ok;
-                    if (refused) {
-                        ok = kind == SR_VFPU_OTHER && memcmp(&s, &before, sizeof(s)) == 0;
-                    } else {
-                        before.vi[di[0]] = want[f][z][p][i];
-                        before.vfpuCtrl[0] = 0xe4u;
-                        ok = kind == SR_VFPU_COMPUTE &&
-                             memcmp(s.vi, before.vi, sizeof(s.vi)) == 0 &&
-                             memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
-                    }
+                    before.vi[di[0]] = want[f][z][p][i];
+                    before.vfpuCtrl[0] = 0xe4u;
+                    const int ok = kind == SR_VFPU_COMPUTE && memcmp(s.vi, before.vi, sizeof(s.vi)) == 0 &&
+                                   memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
                     g_checks++;
                     if (!ok) {
                         g_failures++;
                         bad = 1;
                         fprintf(stderr, "FAIL: PSP-VFPU-FUNNEL-001 %s.%c set %d prefix 0x%05x: "
-                                "psp=0x%08x interp=0x%08x kind=%d%s\n", forms[f], sizes[z], i,
-                                prefixes[p], refused ? 0u : want[f][z][p][i], s.vi[di[0]], kind,
-                                refused ? " (want refused)" : "");
+                                "psp=0x%08x interp=0x%08x kind=%d\n", forms[f], sizes[z], i,
+                                prefixes[p], want[f][z][p][i], s.vi[di[0]], kind);
                     }
                 }
             }
@@ -2313,12 +2311,10 @@ static int check_psp_measured_funnel(void) {
                     read_stage[r].want, s.vi[di[0]], kind);
         }
     }
-    /* .s, a swizzle past the width, and T or D prefixes are unmeasured: refused. */
+    /* .s is unmeasured: refused. */
     static const struct { uint32_t w, ctrl0, ctrl1, ctrl2; } refuse[] = {
         {0xd0460008u, 0xe4u, 0xe4u, 0u},      /* vfad.s */
-        {0xd0468008u, 0xe7u, 0xe4u, 0u},      /* vfad.t, lane 0 swizzled from lane 3 */
-        {0xd0478088u, 0xe4u, 0x1bu, 0u},      /* T prefix */
-        {0xd0478088u, 0xe4u, 0xe4u, 0x1u},    /* D prefix */
+        {0xd0470008u, 0xe4u, 0xe4u, 0u},      /* vavg.s */
     };
     for (unsigned r = 0; r < sizeof(refuse) / sizeof(refuse[0]); r++) {
         CpuState s, before;
@@ -3332,28 +3328,28 @@ static int check_vrndi_rule_cells(void) {
         if (c >= 0) seq_ok &= memcmp(&aot, &interp, sizeof(aot)) == 0;
         CHECKB(bad, seq_ok, "six vrndi.s draws from the thread-entry RCX follow the rule in both lanes");
     }
-    /* Outside the measured domain the interpreter refuses with no state change (the AOT
-     * body stops the run on the same prefix test; tools/test_codegen_vfpu_fallback.py
-     * executes that branch): a pending S, T or D prefix, the .p/.t/.q widths, and the
-     * form with no recorded rule (vrnds.s), and vrndf1.s/vrndf2.s under a prefix
-     * (their identity-prefix draws are check_vfpu_forms_measured's). */
-    static const struct { uint32_t w, pfx[3]; } refused[] = {
-        {0xd0210000u, {0xf00e4u, 0xe4u, 0u}},    /* vrndi.s, S prefix pending */
-        {0xd0210000u, {0xe4u, 0x1bu, 0u}},       /* vrndi.s, T prefix pending */
-        {0xd0210000u, {0xe4u, 0xe4u, 0x100u}},   /* vrndi.s, D write mask on lane 0 */
-        {0xd0210000u, {0xe4u, 0xe4u, 0x1u}},     /* vrndi.s, D saturation [0, 1] */
-        {0xd0220000u, {0xf00e4u, 0xe4u, 0u}},    /* vrndf1.s, S prefix pending */
-        {0xd0230000u, {0xe4u, 0x1bu, 0u}},       /* vrndf2.s, T prefix pending */
+    /* PSP-VFPU-PREFIX-002: an S or T prefix changes no draw; D's mask bit keeps the register and the draw is
+     * still taken; D's saturation acts on vrndf1/vrndf2 and not on vrndi. */
+    static const struct { uint32_t w, pfx[3], kept; } prefixed[] = {
+        {0xd0210000u, {0xf00e4u, 0xe4u, 0u}, 0u},    /* vrndi.s, S prefix pending */
+        {0xd0210000u, {0xe4u, 0x1bu, 0u}, 0u},       /* vrndi.s, T prefix pending */
+        {0xd0210000u, {0xe4u, 0xe4u, 0x100u}, 1u},   /* vrndi.s, D write mask on lane 0 */
+        {0xd0210000u, {0xe4u, 0xe4u, 0x1u}, 0u},     /* vrndi.s, D saturation [0, 1] */
+        {0xd0220000u, {0xf00e4u, 0xe4u, 0u}, 0u},    /* vrndf1.s, S prefix pending */
+        {0xd0230000u, {0xe4u, 0x1bu, 0u}, 0u},       /* vrndf2.s, T prefix pending */
     };
-    for (size_t r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
-        CpuState s;
+    for (size_t r = 0; r < sizeof(prefixed) / sizeof(prefixed[0]); r++) {
+        CpuState s, plain;
         setup_identity_compute(&s);
         sr_vfpu_thread_ctrl_init(&s);
-        for (int i = 0; i < 3; i++) s.vfpuCtrl[i] = refused[r].pfx[i];
-        const CpuState before = s;
-        const int kind = sr_vfpu_interp(&s, refused[r].w);
-        CHECKB(bad, kind == SR_VFPU_OTHER && memcmp(&s, &before, sizeof(s)) == 0,
-               "unmeasured vrnd form or prefix fails closed with no state change");
+        plain = s;
+        for (int i = 0; i < 3; i++) s.vfpuCtrl[i] = prefixed[r].pfx[i];
+        const uint32_t before = s.vi[0];
+        CHECKB(bad, sr_vfpu_interp(&plain, prefixed[r].w) == SR_VFPU_COMPUTE &&
+                        sr_vfpu_interp(&s, prefixed[r].w) == SR_VFPU_COMPUTE && plain.vi[0] != before,
+               "a vrnd form under a prefix draws");
+        if (prefixed[r].kept) plain.vi[0] = before;
+        CHECKB(bad, memcmp(&s, &plain, sizeof(s)) == 0, "a vrnd form under a prefix follows the recorded rule");
     }
     return bad;
 }
@@ -3738,21 +3734,16 @@ static int check_vfpu_forms_measured(void) {
     }
     /* Outside the measured domain the interpreter refuses with no state change (the AOT
      * body stops the run on the same prefix test; tools/test_codegen_vfpu_fallback.py
-     * executes that branch): a pending S, T or D prefix, and the widths no cell covered. */
+     * executes that branch): a prefix no record covers, and the widths no cell covered. The
+     * prefixes that are recorded are in check_pspautotests_prefixes() and prefixed[] below. */
     static const struct { uint32_t w, pfx[3]; } refused[] = {
-        {0xd0330088u, {0xf00e4u, 0xe4u, 0u}},   /* vh2f.p, S prefix (negate-all) pending */
-        {0xd0330088u, {0xe4u, 0x1bu, 0u}},      /* vh2f.p, T prefix pending */
-        {0xd0330088u, {0xe4u, 0xe4u, 0x1u}},    /* vh2f.p, D saturation */
         {0xd0338008u, {0xe4u, 0xe4u, 0u}},      /* vh2f.t */
         {0xd0338088u, {0xe4u, 0xe4u, 0u}},      /* vh2f.q */
-        {0xd0380008u, {0x5001bu, 0xe4u, 0u}}, /* vuc2i.s, S prefix pending */
+        {0xd0380008u, {0x5001bu, 0xe4u, 0u}},   /* vuc2i.s, swizzle off lane 0 */
         {0xd0380088u, {0xe4u, 0xe4u, 0u}},      /* vuc2i.p */
-        {0xd0450008u, {0xe4u, 0xe4u, 0x100u}},  /* vsocp.s, D write mask */
         {0xd0458008u, {0xe4u, 0xe4u, 0u}},      /* vsocp.t */
-        {0xd37f0008u, {0xf00e4u, 0xe4u, 0u}},   /* vwbn.s, S prefix pending */
         {0xd37f0088u, {0xe4u, 0xe4u, 0u}},      /* vwbn.p */
         {0xd3e08080u, {0xe4u, 0xe4u, 0u}},      /* vwbn.q */
-        {0xd0220000u, {0xe4u, 0xe4u, 0x3u}},    /* vrndf1.s, D saturation */
     };
     for (size_t r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
         CpuState s;
@@ -3764,6 +3755,34 @@ static int check_vfpu_forms_measured(void) {
         const int kind = sr_vfpu_interp(&s, refused[r].w);
         CHECKB(bad, kind == SR_VFPU_OTHER && memcmp(&s, &before, sizeof(s)) == 0,
                "unmeasured vfpu-forms width or prefix fails closed with no state change");
+    }
+    /* The prefix cells of PSP-VFPU-FORMS-001 (docs/HARDWARE_ORACLE.md): negate-all flips the raw
+     * sign bit of each source word of vh2f, vuc2i and vwbn; vh2f under w,z,y,x with lanes 0 and 2
+     * negated reads +0, then negated, for a lane outside the width; vsocp ignores both. */
+    static const struct { const char *form; uint32_t sp, src[2], want[4]; int n; } prefixed[] = {
+        {"h2f-p-forms", 0xf00e4u, {0x3c00c000u, 0x7c010000u}, {0xc0000000u, 0xbf800000u, 0x00000000u, 0xff800001u}, 4},
+        {"h2f-p-forms", 0x5001bu, {0x3c00c000u, 0x7c010000u}, {0x00000000u, 0x80000000u, 0x00000000u, 0x00000000u}, 4},
+        {"uc2i-s-forms", 0xf00e4u, {0x80402010u, 0u}, {0x08080808u, 0x10101010u, 0x20202020u, 0x00000000u}, 4},
+        {"wbn-s-7f", 0xf00e4u, {0x40b00000u, 0u}, {0xbfc00000u, 0u, 0u, 0u}, 1},
+        {"socp-p-forms", 0xf00e4u, {0x3e800000u, 0xbf000000u}, {0x3f400000u, 0x3e800000u, 0x3f800000u, 0x00000000u}, 4},
+        {"socp-p-forms", 0x5001bu, {0x3e800000u, 0xbf000000u}, {0x3f400000u, 0x3e800000u, 0x3f800000u, 0x00000000u}, 4},
+    };
+    for (size_t r = 0; r < sizeof(prefixed) / sizeof(prefixed[0]); r++) {
+        const int c = find_overlap_diff_case(prefixed[r].form);
+        CpuState before, expect, aot, interp;
+        setup_identity_compute(&before);
+        for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+        before.vi[0] = prefixed[r].src[0];
+        before.vi[1] = prefixed[r].src[1];
+        expect = before;
+        for (int i = 0; i < prefixed[r].n; i++) expect.vi[32 + i] = prefixed[r].want[i];
+        before.vfpuCtrl[0] = prefixed[r].sp;
+        aot = interp = before;
+        const int kind = c >= 0 ? sr_vfpu_interp(&interp, overlap_diff_cases[c].w) : -1;
+        if (c >= 0) overlap_diff_run_codegen(&aot, c);
+        CHECKB(bad, kind == SR_VFPU_COMPUTE && memcmp(&interp, &expect, sizeof(expect)) == 0 &&
+                        memcmp(&aot, &expect, sizeof(expect)) == 0,
+               "a vfpu-forms word under a recorded S prefix writes the recorded rule's words");
     }
     return bad;
 }
@@ -3916,13 +3935,32 @@ static int check_pspautotests_vdet(void) {
         expect.vi[di[0]] = undefined_rows[k].want;
         bad |= psp_autotest_cell("vdet undefined.expected", undefined_rows[k].form, 0u, &before, &expect);
     }
-    /* vdet.s (undefined.expected records +0 for one input, too little to fix a rule) and any
-     * pending prefix (prefix_lanes.expected records constants in the lanes past .p taking
-     * part in the sum, which no lane models) stay refused. */
+    /* vdet.s (undefined.expected records +0 for one input, too little to fix a rule) stays refused. */
     bad |= psp_autotest_refused("vdet.s", 0x67080400u, 0xe4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vdet.p under an S prefix", 0x67080480u, 0xf00e4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vdet.p under a T prefix", 0x67080480u, 0xe4u, 0x1bu, 0u);
-    bad |= psp_autotest_refused("vdet.q under a D prefix", 0x67088480u, 0xe4u, 0xe4u, 0x1u);
+    /* The matrix forms with a prefix that neither PSP-VFPU-PREFIX-002 nor -003 records, each under an S, a
+     * T and a D prefix: a destination on an operand of vmscl or on the source of vmmov, vmscl's second encoding,
+     * and the sizes no assembler writes. */
+    static const struct { const char *label; uint32_t w; } matrix[] = {
+        {"vmscl.q in place", 0xf2048080u}, {"vmscl.q, scalar in the destination", 0xf2088088u},
+        {"vmscl.q, second encoding", 0xf3818088u}, {"vmscl.s", 0xf2040008u},
+        {"vmmov.p onto its source", 0xf38000a0u}, {"vmmov.t onto its source", 0xf3808020u},
+        {"vmmov.q onto its source", 0xf38080a0u}, {"vmmov.s", 0xf3800008u},
+        {"vtfm2 of size .t", 0xf0848008u}, {"vtfm2 of size .q", 0xf0848088u}, {"vtfm3 of size .s", 0xf1040008u},
+        {"vtfm3 of size .q", 0xf1048088u}, {"vtfm4 of size .s", 0xf1840008u}, {"vtfm4 of size .p", 0xf1840088u},
+    };
+    for (unsigned i = 0; i < sizeof(matrix) / sizeof(matrix[0]); i++) {
+        bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xf00e4u, 0xe4u, 0u);
+        bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xe4u, 0x1bu, 0u);
+        bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xe4u, 0xe4u, 0x1u);
+        CpuState plain;
+        setup_identity_compute(&plain);
+        g_checks++;
+        if (sr_vfpu_interp(&plain, matrix[i].w) == SR_VFPU_OTHER) {
+            g_failures++;
+            bad = 1;
+            fprintf(stderr, "FAIL: %s was refused without a prefix\n", matrix[i].label);
+        }
+    }
     return bad;
 }
 
@@ -3969,12 +4007,9 @@ static int check_pspautotests_vsbn(void) {
             expect.vi[di[0]] = rows[k].want[j];
             bad |= psp_autotest_cell("vsbn.s vector.expected", "vsbn-s-recorded", 0u, &before, &expect);
         }
-    /* No width but .s and no pending prefix was recorded. */
+    /* No width but .s was recorded. */
     bad |= psp_autotest_refused("vsbn.p", 0x61040081u, 0xe4u, 0xe4u, 0u);
     bad |= psp_autotest_refused("vsbn.q", 0x61048081u, 0xe4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vsbn.s under an S prefix", 0x61040001u, 0xf00e4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vsbn.s under a T prefix", 0x61040001u, 0xe4u, 0xf00e4u, 0u);
-    bad |= psp_autotest_refused("vsbn.s under a D prefix", 0x61040001u, 0xe4u, 0xe4u, 0x100u);
     return bad;
 }
 
@@ -4005,11 +4040,9 @@ static int check_pspautotests_vt5551_vt5650(void) {
         expect.vi[di[1]] = rows[k].want[1];
         bad |= psp_autotest_cell(rows[k].label, NULL, rows[k].w, &before, &expect);
     }
-    /* The other widths and every prefix are unrecorded. */
+    /* The other widths are unrecorded. */
     bad |= psp_autotest_refused("vt5551.p", 0xd05a0080u, 0xe4u, 0xe4u, 0u);
     bad |= psp_autotest_refused("vt5650.t", 0xd05b8000u, 0xe4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vt5551.q under negate-all", 0xd05a8081u, 0xf00e4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vt5650.q under a D write mask", 0xd05b8081u, 0xe4u, 0xe4u, 0x100u);
     return bad;
 }
 
@@ -4056,12 +4089,1078 @@ static int check_pspautotests_byte_unpack_sizes(void) {
     return bad;
 }
 
+/* Prefixes on every form pspautotests 49ed32cd tests/cpu/vfpu records with one (issue #5706):
+ * prefix_consume, prefix_sat, prefix_ctrl, prefix_lanes and prefix_unpack .expected, with rows of
+ * vrot, overlap_vcrsp and fcr31 .expected for two operand overlaps and one product, all recorded
+ * on a PSP. A row is one instruction with the prefix words in force before it, the operands in
+ * C000, C100, C110 and C200, and the C000 the PSP printed. A PR_STOP row keeps the recorded word of a form
+ * with no known rule, which the interpreter refuses with no state change; the
+ * generated body's stop on the same prefixes is compared in check_alias_edge_sweep(). */
+enum { PR_BOTH, PR_ROUTED, PR_STOP };
+typedef struct {
+    const char *label;
+    uint32_t w, sp, tp, dp;
+    int in, how;
+    uint32_t want[4];
+} PrefixRow;
+
+/* Two results extended by rule: vsat1.q keeps the D prefix's write mask, and a constant lane of vabs.q takes
+ * the constant that the abs bit selects, 3 for 0 and 1/3 for 1 (PSP-VFPU-PREFIX-003 records both at .t).
+ * C000 before, C100 = S, C000 after. */
+/* Run one word through sr_vfpu_interp and, where the generated code emits it, through its body. Both must end in
+ * `expect`, prefixes consumed. */
+static int prefix_rule_cell(const char *label, uint32_t w, const CpuState *before, const CpuState *expect) {
+    CpuState interp = *before, aot = *before;
+    int body = -1;
+    for (int i = 0; i < OVERLAP_DIFF_NCASES && body < 0; i++)
+        if (overlap_diff_cases[i].w == w) body = i;
+    const int kind = sr_vfpu_interp(&interp, w);
+    int ok = kind == SR_VFPU_COMPUTE && memcmp(&interp, expect, sizeof(*expect)) == 0 && body >= 0;
+    if (body >= 0) {
+        overlap_diff_run_codegen(&aot, body);
+        aot.pc = interp.pc;     /* a routed body names its address before it calls the interpreter */
+        ok &= memcmp(&aot, expect, sizeof(*expect)) == 0;
+    }
+    g_checks++;
+    if (ok) return 0;
+    g_failures++;
+    fprintf(stderr, "FAIL: %s word 0x%08x S=0x%05x T=0x%05x D=0x%03x kind=%d", label, w, before->vfpuCtrl[0],
+            before->vfpuCtrl[1], before->vfpuCtrl[2], kind);
+    for (int i = 32; i < 48; i++)
+        if (interp.vi[i] != expect->vi[i] || aot.vi[i] != expect->vi[i])
+            fprintf(stderr, " v%d want=%08x interp=%08x aot=%08x", i, expect->vi[i], interp.vi[i], aot.vi[i]);
+    fprintf(stderr, "\n");
+    return 1;
+}
+
+static const uint32_t prefix_rule_size[4] = {0u, 0x80u, 0x8000u, 0x8080u};     /* .s, .p, .t, .q */
+
+/* The +0 lane where no record holds it: PSP-VFPU-PREFIX-003 has the forms below at .t only, of vcmov only vcmovt
+ * with conditions 1 and 6, a negated lane only in vneg.t, and a positive finite scalar in vscl and vmscl. Each lane
+ * in turn names a register past the width, in S and in T, with its negate bit clear and set. It must be +0, and
+ * every other lane what the form gives without a prefix. D is C200 or M200, S C000 or M000, T C100; vcmov reads D
+ * as T. */
+static int check_lane_past_width_is_zero(void) {
+    enum { S_ONLY = 1, S_AND_T = 2 };
+    static const struct { const char *name; uint32_t w; int operands, matrix; } forms[] = {
+        {"vsub", 0x60840008u, S_AND_T, 0}, {"vmul", 0x64040008u, S_AND_T, 0}, {"vscl", 0x65040008u, S_ONLY, 0},
+        {"vmov", 0xd0000008u, S_ONLY, 0}, {"vabs", 0xd0010008u, S_ONLY, 0}, {"vneg", 0xd0020008u, S_ONLY, 0},
+        {"vsat0", 0xd0040008u, S_ONLY, 0}, {"vsat1", 0xd0050008u, S_ONLY, 0},
+        {"vmin", 0x6d040008u, S_AND_T, 0}, {"vmax", 0x6d840008u, S_AND_T, 0}, {"vscmp", 0x6e840008u, S_AND_T, 0},
+        {"vsge", 0x6f040008u, S_AND_T, 0}, {"vslt", 0x6f840008u, S_AND_T, 0},
+        {"vcmovt, condition 1", 0xd2a10008u, S_AND_T, 0}, {"vcmovf, condition 1", 0xd2a90008u, S_AND_T, 0},
+        {"vcmovt, condition 6", 0xd2a60008u, S_AND_T, 0}, {"vcmovf, condition 6", 0xd2ae0008u, S_AND_T, 0},
+        {"vmscl", 0xf2040008u, S_ONLY, 1}, {"vmmov", 0xf3800008u, S_ONLY, 1},
+    };
+    static const float s_lanes[4] = {2.5f, -1.5f, 3.25f, -4.75f}, t_lanes[4] = {-2.0f, 6.0f, 1.25f, -8.0f};
+    static const uint32_t conditions[3] = {0x00u, 0x3fu, 0x15u};
+    int bad = 0;
+    for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++)
+        for (int n = 1 + forms[f].matrix; n <= 3; n++) {
+            const uint32_t w = forms[f].w | prefix_rule_size[n - 1];
+            const int last = forms[f].matrix ? 32 + 4 * (n - 1) : 32;
+            for (int set = 0; set < 9; set++) {       /* two signs and an infinite T, under three VFPU_CC */
+                CpuState start, plain;
+                setup_identity_compute(&start);
+                for (int i = 0; i < 16; i++) {
+                    start.v[i] = set % 3 == 1 ? -s_lanes[i & 3] : s_lanes[i & 3];
+                    start.v[16 + i] = set % 3 == 1 ? -t_lanes[i & 3] : t_lanes[i & 3];
+                    if (set % 3 == 2) start.vi[16 + i] = 0x7f800000u;
+                    start.v[32 + i] = 7.0f;
+                }
+                start.vfpuCtrl[3] = conditions[set / 3];
+                plain = start;
+                bad |= sr_vfpu_interp(&plain, w) != SR_VFPU_COMPUTE;
+                for (int operand = 0; operand < forms[f].operands; operand++)
+                    for (int lane = 0; lane < n; lane++)
+                        for (uint32_t past = (uint32_t)n; past < 4u; past++)
+                            for (uint32_t negate = 0; negate < 2u; negate++) {
+                                CpuState before = start, expect = plain;
+                                before.vfpuCtrl[operand] = (0xe4u & ~(3u << (2 * lane))) | (past << (2 * lane)) |
+                                                           (negate << (16 + lane));
+                                expect.vi[last + lane] = 0u;
+                                bad |= prefix_rule_cell(forms[f].name, w, &before, &expect);
+                            }
+            }
+        }
+    return bad;
+}
+
+/* A constant lane where a form chooses the constant itself. vabs takes the one its abs bit selects, 3 for 0 to 1/6 for
+ * 1/2, under the prefix's negate (PSP-VFPU-PREFIX-003 at .t; the other widths by the same rule, as PPSSPP has it).
+ * vscl and the last column of vmscl read T by the scalar's own row, so a constant there is entry `row` of the table
+ * whatever the swizzle says: row 0 is recorded (prefix_consume.expected, prefixes.expected, PSP-VFPU-PREFIX-002 and
+ * -003), rows 1 to 3 are PPSSPP-derived, not PSP-measured. */
+static int check_prefix_constants_a_form_selects(void) {
+    static const uint32_t constants[8] = {0x00000000u, 0x3f800000u, 0x40000000u, 0x3f000000u,
+                                          0x40400000u, 0x3eaaaaabu, 0x3e800000u, 0x3e2aaaabu};
+    int bad = 0;
+    for (int n = 1; n <= 4; n++)
+        for (int lane = 0; lane < n; lane++)
+            for (uint32_t fields = 0; fields < 16u; fields++) {
+                const uint32_t swizzle = fields & 3u, absolute = (fields >> 2) & 1u, negate = fields >> 3;
+                const uint32_t prefix = (0xe4u & ~(3u << (2 * lane))) | (swizzle << (2 * lane)) |
+                                        (absolute << (8 + lane)) | (0x1000u << lane) | (negate << (16 + lane));
+                CpuState before, expect;
+                setup_identity_compute(&before);
+                for (int i = 0; i < 16; i++) {
+                    before.v[i] = 1.0f;
+                    before.v[16 + i] = 5.0f + (float)i;
+                    before.v[32 + i] = 7.0f;
+                }
+                before.vfpuCtrl[0] = prefix;
+                expect = before;
+                expect.vfpuCtrl[0] = 0xe4u;
+                for (int i = 0; i < n; i++) expect.v[32 + i] = 1.0f;
+                expect.vi[32 + lane] = constants[4u + swizzle] ^ (negate << 31);
+                bad |= prefix_rule_cell("vabs of a constant", 0xd0010008u | prefix_rule_size[n - 1], &before, &expect);
+                before.vfpuCtrl[0] = 0xe4u;
+                before.vfpuCtrl[1] = prefix;
+                for (int row = 0; row < 4; row++)
+                    for (int matrix = 0; matrix < (n > 1 ? 2 : 1); matrix++) {
+                        const uint32_t w = (matrix ? 0xf2040008u : 0x65040008u) | ((uint32_t)row << 21) |
+                                           prefix_rule_size[n - 1];
+                        const int columns = matrix ? n : 1, last = 32 + 4 * (columns - 1);
+                        expect = before;
+                        expect.vfpuCtrl[1] = 0xe4u;
+                        for (int c = 0; c < columns; c++)
+                            for (int i = 0; i < n; i++) expect.v[32 + 4 * c + i] = 5.0f + (float)row;
+                        expect.vi[last + lane] = constants[(uint32_t)row + 4u * absolute] ^ (negate << 31);
+                        bad |= prefix_rule_cell(matrix ? "vmscl, constant in T" : "vscl, constant in T", w, &before,
+                                                &expect);
+                    }
+            }
+    return bad;
+}
+
+/* vtfm3.t with S and T as [x, y, z, 1]: the lane past the width joins the sum, as recorded for vdot.t, vhdp.t and
+ * vdet.p (prefix_lanes.expected). No record shows it for a transform. PPSSPP wires T's lane there to the constant 0,
+ * which gives a NaN in PSP-VFPU-PREFIX-003's vtfm2.p row s1, where a PSP has 0. */
+static int check_transform_lane_past_width(void) {
+    CpuState before, expect;
+    setup_identity_compute(&before);
+    for (int i = 0; i < 48; i++) before.v[i] = 1.0f + (float)(i % 4);
+    before.vfpuCtrl[0] = before.vfpuCtrl[1] = 0x08064u;     /* [x, y, z, 1] */
+    expect = before;
+    expect.vfpuCtrl[0] = expect.vfpuCtrl[1] = 0xe4u;
+    expect.v[32] = expect.v[33] = 14.0f;            /* 1 + 4 + 9 */
+    expect.v[34] = 15.0f;                           /* and 1 * 1 */
+    return prefix_rule_cell("vtfm3.t, a constant past the width", 0xf1048008u, &before, &expect);
+}
+
+static int check_prefixes_extended_by_rule(void) {
+    static const uint32_t src[4] = {0x40200000u, 0xc0200000u, 0xbf000000u, 0xc0900000u};
+    static const struct { const char *form; uint32_t sp, dp, want[4]; } rows[2] = {
+        {"prefix-d0058480", 0xe4u, 0xa00u, {0x3f800000u, 0x42000000u, 0xbf000000u, 0x42000000u}}, /* vsat1.q */
+        {"prefix-d0018480", 0x32e4u, 0u, {0x40400000u, 0x3eaaaaabu, 0x3f000000u, 0x40900000u}},   /* vabs.q */
+    };
+    int bad = 0;
+    for (int r = 0; r < 2; r++) {
+        uint8_t di[4], si[4];
+        CpuState before, expect;
+        setup_identity_compute(&before);
+        vreg_idx(0x00, 4, di);
+        vreg_idx(0x04, 4, si);
+        for (int i = 0; i < 4; i++) {
+            before.vi[di[i]] = 0x42000000u;
+            before.vi[si[i]] = src[i];
+        }
+        expect = before;
+        for (int i = 0; i < 4; i++) expect.vi[di[i]] = rows[r].want[i];
+        before.vfpuCtrl[0] = rows[r].sp;
+        before.vfpuCtrl[2] = rows[r].dp;
+        bad |= psp_autotest_cell("prefix rule, not recorded", rows[r].form, 0u, &before, &expect);
+    }
+    return bad;
+}
+
+static int check_pspautotests_prefixes(void) {
+    /* C000, C100, C110, C200 before the instruction. */
+    static const uint32_t in[17][4][4] = {
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x41200000u, 0x41a00000u, 0x41f00000u, 0x42200000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x42280000u, 0x422c0000u, 0x42300000u, 0x42340000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x80000000u, 0x000116c2u, 0x800116c2u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3f800000u, 0xbf800000u, 0x3f800001u, 0xbf800001u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u},
+         {0x41200000u, 0x41a00000u, 0x41f00000u, 0x42200000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3f800000u, 0x40000000u, 0x40400000u, 0x41100000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x40a00000u}},
+        {{0x42280000u, 0x422c0000u, 0x42300000u, 0x42340000u},
+         {0x3fc00000u, 0x8040c0ffu, 0x00010203u, 0x7f80ff01u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x3e99999au, 0x3f800000u, 0x40000000u, 0x40400000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x7f800001u, 0x3e99999au, 0x40000000u, 0x40400000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x7f800001u, 0x3f800000u, 0x3e99999au, 0x40400000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x7f800001u, 0x3f800000u, 0x40000000u, 0x3e99999au},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u},
+         {0x42ca0000u, 0x42cc0000u, 0x42ce0000u, 0x42d00000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+         {0x00800000u, 0x80ffffffu, 0x00400000u, 0x80000001u},
+         {0x3f000000u, 0x3f000000u, 0x3f800000u, 0x3f800000u},
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+    };
+    /* prefix_consume.c fills the rest of M100 too, which its matrix rows (operand set 0) read. */
+    static const uint32_t m100_rest[2][4] = {
+        {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3fa00000u},
+        {0x42c80000u, 0x43480000u, 0x43960000u, 0x43c80000u}};
+    static const PrefixRow rows[] = {
+        /* prefix_consume.expected */
+        {"vadd.q", 0x60058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vadd.s", 0x60050400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.p", 0x60050480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vsub.q", 0x60858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vmul.q", 0x64058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vdiv.q", 0x63858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3e19999au, 0xbe000000u, 0x3deeeeefu, 0x00000000u}},
+        {"vmin.q", 0x6d058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vmax.q", 0x6d858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x3f000000u, 0x3f800000u, 0x00000000u}},
+        {"vscl.q", 0x65058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vdot.q", 0x64858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vhdp.q", 0x66058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vcrs.t", 0x66858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vcrsp.t", 0xf2858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xc3110000u, 0xc1200000u, 0x00000000u, 0x00000000u}},
+        {"vqmul.q", 0xf2858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xc3020000u, 0xc3480000u, 0x42700000u, 0x00000000u}},
+        {"vmov.q", 0xd0008480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vneg.q", 0xd0028480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vabs.q", 0xd0018480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vsat0.q", 0xd0048480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vsat1.q", 0xd0058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0xbf800000u, 0x3f800000u, 0xbf800000u}},
+        {"vzero.q", 0xd0068080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vone.q", 0xd0078080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vidt.q", 0xd0038080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vcst.q", 0xd0698080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}},
+        {"vrcp.q", 0xd0108480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x00000000u}},
+        {"vrsq.q", 0xd0118480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f5105ecu, 0xff800001u, 0x3f08d674u, 0x00000000u}},
+        {"vsin.q", 0xd0128480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f3504f0u, 0x3f3504f0u, 0xbf3504f0u, 0x00000000u}},
+        {"vcos.q", 0xd0138480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xbf3504f0u, 0xbf3504f0u, 0x3f3504f0u, 0x00000000u}},
+        {"vexp2.q", 0xd0148480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x403504f0u, 0x3e3504f0u, 0x413504f0u, 0x00000000u}},
+        {"vlog2.q", 0xd0158480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f15c018u, 0x7f800001u, 0x3fe75768u, 0x00000000u}},
+        {"vsqrt.q", 0xd0168480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f9cc470u, 0x7f800001u, 0x3fef7750u, 0x00000000u}},
+        {"vasin.q", 0xd0178480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x7f800001u, 0xff800001u, 0x7f800001u, 0x00000000u}},
+        {"vnrcp.q", 0xd0188480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xbf2aaaa8u, 0x3eccccccu, 0xbe924924u, 0x00000000u}},
+        {"vnsin.q", 0xd01a8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xbf3504f0u, 0xbf3504f0u, 0x3f3504f0u, 0x00000000u}},
+        {"vrexp2.q", 0xd01c8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3eb504f0u, 0x40b504f0u, 0x3db504f0u, 0x00000000u}},
+        {"vsgn.q", 0xd04a8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vocp.q", 0xd0448480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vsocp.p", 0xd0450480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x3f800000u, 0x3f800000u, 0x00000000u}},
+        {"vbfy1.q", 0xd0428480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vbfy2.q", 0xd0438480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vavg.q", 0xd0478480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
+         {0x3f000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vfad.q", 0xd0468480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vf2iz.q", 0xd2208480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000002u, 0xffffffffu, 0x00000004u, 0xfffffffdu}},
+        {"vf2in.q 2", 0xd2028480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x0000000au, 0xfffffffau, 0x00000012u, 0xfffffff2u}},
+        {"vi2f.q", 0xd2808480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vf2h.q", 0xd0328480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vh2f.p", 0xd0330480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x3f800000u, 0x00000000u, 0x00000000u}},
+        {"vi2c.q", 0xd03d8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vi2s.q", 0xd03f8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vc2i.s", 0xd0390400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vs2i.p", 0xd03b0480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x3f800000u, 0x00000000u, 0x00000000u}},
+        {"vi2uc.q", 0xd03c8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00810080u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vi2us.q", 0xd03e8480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00008040u, 0x00008120u, 0x00000000u, 0x00000000u}},
+        {"vuc2ifs.s", 0xd0380400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vus2i.p", 0xd03a0480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x20100000u, 0x00000000u, 0x3f800000u}},
+        {"vsge.q", 0x6f058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vslt.q", 0x6f858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u}},
+        {"vcmp.q", 0x6c058482u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vrot.q", 0xf3a08480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xbf3504f0u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vmmov.q", 0xf3808480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u}},
+        {"vmzero.q", 0xf3868080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vmidt.q", 0xf3838080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vmscl.q", 0xf2058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x41700000u, 0xc1c80000u, 0x420c0000u, 0xc2340000u}},
+        {"vmmul.q", 0xf004a480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xc3ebf000u, 0xc46e0000u, 0xc4b12400u, 0xc4edcc00u}},
+        {"vtfm4.q", 0xf1858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0xc2dc0000u, 0x453b8000u, 0x42aa0000u, 0x00000000u}},
+        {"vhtfm4.q", 0xf1858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x42830000u, 0x44b40000u, 0x42110000u, 0x00000000u}},
+        {"vtfm3.t", 0xf1058400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x428c0000u, 0x44af0000u, 0x00000000u, 0x00000000u}},
+        {"vwbn.s", 0xd30a0400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vsbn.s", 0x61050400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vsbz.s", 0xd0360400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vlgb.s", 0xd0370400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        /* prefix_sat.expected */
+        {"vrcp.q plain", 0xd0108480u, 0x000e4u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,w]", 0xd0108480u, 0x000e4u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,x]", 0xd0108480u, 0x00024u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,-z]", 0xd0108480u, 0x800a4u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,|y|]", 0xd0108480u, 0x00864u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,0]", 0xd0108480u, 0x08024u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,1]", 0xd0108480u, 0x08064u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,-1]", 0xd0108480u, 0x88064u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[.,.,.,2]", 0xd0108480u, 0x080a4u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q s[-y,-x,-w,-z]", 0xd0108480u, 0xf00b1u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x00000000u}},
+        {"vrcp.q t[0,0,0,0]", 0xd0108480u, 0x000e4u, 0x0f000u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q t[1,1,1,1]", 0xd0108480u, 0x000e4u, 0x0f055u, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q t[1,1/2,3,0]", 0xd0108480u, 0x000e4u, 0x0f40du, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q t[w,z,y,x]", 0xd0108480u, 0x000e4u, 0x0001bu, 0x000u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q d[0:1 x4]", 0xd0108480u, 0x000e4u, 0x000e4u, 0x055u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x00000000u}},
+        {"vrcp.q d[-1:1 x4]", 0xd0108480u, 0x000e4u, 0x000e4u, 0x0ffu, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q d[.,.,.,m]", 0xd0108480u, 0x000e4u, 0x000e4u, 0x800u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xbe638e38u}},
+        {"vrcp.q d[0:1,.,.,.]", 0xd0108480u, 0x000e4u, 0x000e4u, 0x001u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x00000000u}},
+        {"vrcp.q s[-y,-x,-w,-z] t[1,1/2,3,0] d[0:1]", 0xd0108480u, 0xf00b1u, 0x0f40du, 0x055u, 1, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x00000000u}},
+        {"vsin.q s[.,.,.,|y|]", 0xd0128480u, 0x00864u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f3504f0u, 0x3f3504f0u, 0xbf3504f0u, 0xbf3504f0u}},
+        {"vsin.q d[0:1 x4]", 0xd0128480u, 0x000e4u, 0x000e4u, 0x055u, 1, PR_BOTH,
+         {0x3f3504f0u, 0x3f3504f0u, 0xbf3504f0u, 0x00000000u}},
+        {"vsqrt.q s[-y,-x,-w,-z]", 0xd0168480u, 0xf00b1u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f9cc470u, 0x7f800001u, 0x3fef7750u, 0x00000000u}},
+        {"vsqrt.q d[0:1 x4]", 0xd0168480u, 0x000e4u, 0x000e4u, 0x055u, 1, PR_BOTH,
+         {0x3f9cc470u, 0x7f800001u, 0x3fef7750u, 0x7f800001u}},
+        {"vsqrt.q s[-y,-x,-w,-z] t[1,1/2,3,0] d[0:1]", 0xd0168480u, 0xf00b1u, 0x0f40du, 0x055u, 1, PR_BOTH,
+         {0x3f9cc470u, 0x7f800001u, 0x3fef7750u, 0x00000000u}},
+        {"vlog2.q s[-y,-x,-w,-z]", 0xd0158480u, 0xf00b1u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x3f15c018u, 0x7f800001u, 0x3fe75768u, 0x00000000u}},
+        {"vlog2.q d[0:1 x4]", 0xd0158480u, 0x000e4u, 0x000e4u, 0x055u, 1, PR_BOTH,
+         {0x3f15c018u, 0x7f800001u, 0x3fe75768u, 0x7f800001u}},
+        {"vlog2.q s[-y,-x,-w,-z] t[1,1/2,3,0] d[0:1]", 0xd0158480u, 0xf00b1u, 0x0f40du, 0x055u, 1, PR_BOTH,
+         {0x3f15c018u, 0x7f800001u, 0x3fe75768u, 0x00000000u}},
+        {"vexp2.q s[-y,-x,-w,-z]", 0xd0148480u, 0xf00b1u, 0x000e4u, 0x000u, 1, PR_BOTH,
+         {0x403504f0u, 0x3e3504f0u, 0x413504f0u, 0x00000000u}},
+        {"vexp2.q d[0:1 x4]", 0xd0148480u, 0x000e4u, 0x000e4u, 0x055u, 1, PR_BOTH,
+         {0x403504f0u, 0x3e3504f0u, 0x413504f0u, 0x3d3504f0u}},
+        {"vexp2.q s[-y,-x,-w,-z] t[1,1/2,3,0] d[0:1]", 0xd0148480u, 0xf00b1u, 0x0f40du, 0x055u, 1, PR_BOTH,
+         {0x403504f0u, 0x3e3504f0u, 0x413504f0u, 0x00000000u}},
+        {"vsin.q d[0:1 x4] [special]", 0xd0128480u, 0x000e4u, 0x000e4u, 0x055u, 2, PR_BOTH,
+         {0x7f800001u, 0xff800001u, 0x7f800001u, 0xff800001u}},
+        {"vsin.q d[-1:1 x4] [special]", 0xd0128480u, 0x000e4u, 0x000e4u, 0x0ffu, 2, PR_BOTH,
+         {0x7f800001u, 0xff800001u, 0x7f800001u, 0xff800001u}},
+        {"vsin.q d[.,.,.,m] [special]", 0xd0128480u, 0x000e4u, 0x000e4u, 0x800u, 2, PR_BOTH,
+         {0x7f800001u, 0xff800001u, 0x7f800001u, 0xff800001u}},
+        {"vsin.q d[0:1,.,.,.] [special]", 0xd0128480u, 0x000e4u, 0x000e4u, 0x001u, 2, PR_BOTH,
+         {0x7f800001u, 0xff800001u, 0x7f800001u, 0xff800001u}},
+        {"vdiv.q plain", 0x63858480u, 0x000e4u, 0x000e4u, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}},
+        {"vdiv.q s[.,.,.,x]", 0x63858480u, 0x00024u, 0x000e4u, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}},
+        {"vdiv.q s[.,.,.,2]", 0x63858480u, 0x080a4u, 0x000e4u, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}},
+        {"vdiv.q s[-y,-x,-w,-z]", 0x63858480u, 0xf00b1u, 0x000e4u, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x00000000u}},
+        {"vdiv.q t[0,0,0,0]", 0x63858480u, 0x000e4u, 0x0f000u, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0xff800000u}},
+        {"vdiv.q t[1,1,1,1]", 0x63858480u, 0x000e4u, 0x0f055u, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0xc0900000u}},
+        {"vdiv.q t[1,1/2,3,0]", 0x63858480u, 0x000e4u, 0x0f40du, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0xc0900000u}},
+        {"vdiv.q t[w,z,y,x]", 0x63858480u, 0x000e4u, 0x0001bu, 0x000u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x00000000u}},
+        {"vdiv.q d[0:1 x4]", 0x63858480u, 0x000e4u, 0x000e4u, 0x055u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}},
+        {"vdiv.q d[.,.,.,m]", 0x63858480u, 0x000e4u, 0x000e4u, 0x800u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}},
+        {"vdiv.q s[-y,-x,-w,-z] t[1,1/2,3,0] d[0:1]", 0x63858480u, 0xf00b1u, 0x0f40du, 0x055u, 3, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x00000000u}},
+        {"vdiv.q t[0,0,0,0] [special]", 0x63858480u, 0x000e4u, 0x0f000u, 0x000u, 4, PR_BOTH,
+         {0x7f800001u, 0x7f800001u, 0x7f800000u, 0xff800000u}},
+        {"vrcp.q s[-y,-x,-w,-z] marked", 0xd0108480u, 0xf00b1u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x00000000u}},
+        {"vsin.q s[-y,-x,-w,-z] marked", 0xd0128480u, 0xf00b1u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f3504f0u, 0x3f3504f0u, 0xbf3504f0u, 0x00000000u}},
+        {"vrcp.s s[y,y,y,y] marked", 0xd0100400u, 0x00055u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x00000000u, 0x422c0000u, 0x42300000u, 0x42340000u}},
+        {"vrcp.p s[z,w,x,y] marked", 0xd0100480u, 0x0004eu, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0x00000000u, 0x42300000u, 0x42340000u}},
+        {"vrcp.t s[x,y,w,z] marked", 0xd0108400u, 0x000b4u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x42340000u}},
+        {"vadd.s s[y,y,y,y] marked", 0x60050400u, 0x00055u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x00000000u, 0x422c0000u, 0x42300000u, 0x42340000u}},
+        {"vadd.p s[z,w,x,y] marked", 0x60050480u, 0x0004eu, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x42300000u, 0x42340000u}},
+        {"vadd.p s[x,w,x,y] marked", 0x60050480u, 0x0004cu, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x40400000u, 0x00000000u, 0x42300000u, 0x42340000u}},
+        {"vadd.t s[w,y,z,x] marked", 0x60058400u, 0x00027u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x00000000u, 0xc0a00000u, 0x40e00000u, 0x42340000u}},
+        {"vdiv.q s[-y,-x,-w,-z] marked", 0x63858480u, 0xf00b1u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x00000000u}},
+        {"vmul.q s[-y,-x,-w,-z] marked", 0x64058480u, 0xf00b1u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x40700000u, 0x40700000u, 0x417c0000u, 0x417c0000u}},
+        {"vrcp.q s[-x,y,z,w] marked", 0xd0108480u, 0x100e4u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x3e638e38u}},
+        {"vrcp.q s[|x|,y,z,w] marked", 0xd0108480u, 0x001e4u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x3e638e38u}},
+        {"vrcp.q s[2,y,z,w] marked", 0xd0108480u, 0x010e6u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0x3f000000u}},
+        {"vrcp.q s[-1/2,y,z,w] marked", 0xd0108480u, 0x110e7u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f2aaaa8u, 0xbeccccccu, 0x3e924924u, 0xc0000000u}},
+        {"vdiv.q s[-x,y,z,w] marked", 0x63858480u, 0x100e4u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0xbf800000u}},
+        {"vdiv.q s[2,y,z,w] marked", 0x63858480u, 0x010e6u, 0x000e4u, 0x000u, 5, PR_BOTH,
+         {0x3f800000u, 0x3f800000u, 0x3f800000u, 0xbee38e39u}},
+        {"vadd.q ith d[0:1] nan,-nan,inf,-inf", 0x60058480u, 0x000e4u, 0x000e4u, 0x055u, 2, PR_BOTH,
+         {0x7f800001u, 0x7f800001u, 0x3f800000u, 0x00000000u}},
+        {"vadd.q ith d[0:1] 0,-0,denorm,-denorm", 0x60058480u, 0x000e4u, 0x000e4u, 0x055u, 6, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.q ith d[0:1] 1,-1,1+,-1-", 0x60058480u, 0x000e4u, 0x000e4u, 0x055u, 7, PR_BOTH,
+         {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vadd.q ith d[-1:1] nan,-nan,inf,-inf", 0x60058480u, 0x000e4u, 0x000e4u, 0x0ffu, 2, PR_BOTH,
+         {0x7f800001u, 0x7f800001u, 0x3f800000u, 0xbf800000u}},
+        {"vadd.q ith d[-1:1] 0,-0,denorm,-denorm", 0x60058480u, 0x000e4u, 0x000e4u, 0x0ffu, 6, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.q ith d[-1:1] 1,-1,1+,-1-", 0x60058480u, 0x000e4u, 0x000e4u, 0x0ffu, 7, PR_BOTH,
+         {0x3f800000u, 0xbf800000u, 0x3f800000u, 0xbf800000u}},
+        /* prefix_ctrl.expected */
+        {"vadd.s [y,y,y,y]", 0x60050400u, 0x00055u, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.s [w,w,w,w]", 0x60050400u, 0x000ffu, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.s [-|w|,x,x,x]", 0x60050400u, 0x10103u, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.p [z,w,x,y]", 0x60050480u, 0x0004eu, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.p [w,z,y,x]", 0x60050480u, 0x0001bu, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.t [w,w,w,x]", 0x60058400u, 0x0003fu, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vadd.t [x,y,z,-w]", 0x60058400u, 0x800e4u, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x41380000u, 0x418c0000u, 0x42060000u, 0x00000000u}},
+        {"vadd.p [x,y,-z,|w|]", 0x60050480u, 0x408e4u, 0x000e4u, 0x000u, 8, PR_BOTH,
+         {0x41380000u, 0x418c0000u, 0x00000000u, 0x00000000u}},
+        /* prefix_lanes.expected */
+        {"vdot.t", 0x64888400u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0x40c00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.q", 0x64888480u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0x424c0000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.t s=[x,y,z,3] t=[x,y,z,1/2]", 0x64888400u, 0x08824u, 0x080e4u, 0x000u, 9, PR_BOTH,
+         {0x40f00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.t s=[x,y,z,1] t=[x,y,z,1]", 0x64888400u, 0x08064u, 0x08064u, 0x000u, 9, PR_BOTH,
+         {0x40e00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.t s=[x,y,z,3]", 0x64888400u, 0x08824u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0x40c00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.t t=[x,y,z,1/2]", 0x64888400u, 0x000e4u, 0x080e4u, 0x000u, 9, PR_BOTH,
+         {0x40c00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.t s=[x,y,z,w] t=[x,y,z,w]", 0x64888400u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0x40c00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.t s=[-x,y,z,w]", 0x64888400u, 0x100e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0x40800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.p s=[x,y,3,1/2] t=[x,y,2,1]", 0x64880480u, 0x0c4c4u, 0x0c064u, 0x000u, 9, PR_BOTH,
+         {0x41180000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdot.s s=[x,3,1/2,2] t=[x,1/2,1,1]", 0x64880400u, 0x0e2b0u, 0x0e05cu, 0x000u, 9, PR_BOTH,
+         {0x40a00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vhdp.t", 0x66088400u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0x40800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vhdp.t s=[x,y,z,3] t=[x,y,z,1/2]", 0x66088400u, 0x08824u, 0x080e4u, 0x000u, 9, PR_BOTH,
+         {0x40b00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vfad.t", 0xd0468400u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_ROUTED,
+         {0x40c00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vfad.t s=[x,y,z,3]", 0xd0468400u, 0x08824u, 0x000e4u, 0x000u, 9, PR_ROUTED,
+         {0x41100000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vavg.t s=[x,y,z,3]", 0xd0478400u, 0x08824u, 0x000e4u, 0x000u, 9, PR_ROUTED,
+         {0x40400000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdet.p", 0x67080480u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
+         {0xbf800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {"vdet.p s=[x,y,3,1/2] t=[x,y,2,1]", 0x67080480u, 0x0c4c4u, 0x0c064u, 0x000u, 9, PR_BOTH,
+         {0x40b00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        /* prefix_unpack.expected */
+        {"vuc2ifs.s", 0xd0380400u, 0x000e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x60606060u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s s[x]", 0xd0380400u, 0x000e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x60606060u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s s[-x]", 0xd0380400u, 0x100e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x60606060u, 0x5fdfdfdfu}},
+        {"vuc2ifs.s s[|x|]", 0xd0380400u, 0x001e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x60606060u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s s[1]", 0xd0380400u, 0x010e5u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x40404040u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s s[2]", 0xd0380400u, 0x010e6u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x20202020u}},
+        {"vuc2ifs.s s[y]", 0xd0380400u, 0x000e5u, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x20202020u}},
+        {"vuc2ifs.s s[-y,-x,-w,-z]", 0xd0380400u, 0xf00b1u, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x20202020u}},
+        {"vuc2ifs.s s[w]", 0xd0380400u, 0x000e7u, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x20202020u}},
+        {"vuc2ifs.s t[1,1/2,3,0]", 0xd0380400u, 0x000e4u, 0x0f40du, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x60606060u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s d[0:1 x4]", 0xd0380400u, 0x000e4u, 0x000e4u, 0x055u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x3f800000u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s d[-1:1 x4]", 0xd0380400u, 0x000e4u, 0x000e4u, 0x0ffu, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x3f800000u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s d[m,,m,]", 0xd0380400u, 0x000e4u, 0x000e4u, 0x500u, 10, PR_BOTH,
+         {0x42280000u, 0x00000000u, 0x42300000u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s d[0:1,,,]", 0xd0380400u, 0x000e4u, 0x000e4u, 0x001u, 10, PR_BOTH,
+         {0x00000000u, 0x00000000u, 0x60606060u, 0x1f9f9f9fu}},
+        {"vuc2ifs.s s[-y..] t[..] d[0:1]", 0xd0380400u, 0xf00b1u, 0x0f40du, 0x055u, 10, PR_STOP,
+         {0x00000000u, 0x00000000u, 0x3f800000u, 0x1f9f9f9fu}},
+        {"vc2i.s", 0xd0390400u, 0x000e4u, 0x000e4u, 0x000u, 10, PR_ROUTED,
+         {0x00000000u, 0x00000000u, 0xc0000000u, 0x3f000000u}},
+        {"vc2i.s s[-x]", 0xd0390400u, 0x100e4u, 0x000e4u, 0x000u, 10, PR_ROUTED,
+         {0x00000000u, 0x00000000u, 0xc0000000u, 0xbf000000u}},
+        {"vc2i.s s[y]", 0xd0390400u, 0x000e5u, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x00000000u, 0x00000000u, 0xc0000000u, 0xbf000000u}},
+        {"vc2i.s d[0:1 x4]", 0xd0390400u, 0x000e4u, 0x000e4u, 0x055u, 10, PR_ROUTED,
+         {0x00000000u, 0x00000000u, 0x00000000u, 0x3f000000u}},
+        {"vus2i.p", 0xd03a0480u, 0x000e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x1fe00000u, 0x607f8000u, 0x40200000u}},
+        {"vus2i.p s[-x,y]", 0xd03a0480u, 0x100e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x5fe00000u, 0x607f8000u, 0x40200000u}},
+        {"vus2i.p s[y,x]", 0xd03a0480u, 0x000e1u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x607f8000u, 0x40200000u, 0x00000000u, 0x1fe00000u}},
+        {"vus2i.p s[z,w]", 0xd03a0480u, 0x000eeu, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x607f8000u, 0x40200000u, 0x00000000u, 0x1fe00000u}},
+        {"vus2i.p s[x,z]", 0xd03a0480u, 0x000e8u, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x00000000u, 0x1fe00000u, 0x00000000u, 0x1fe00000u}},
+        {"vus2i.p d[0:1 x4]", 0xd03a0480u, 0x000e4u, 0x000e4u, 0x055u, 10, PR_BOTH,
+         {0x00000000u, 0x1fe00000u, 0x3f800000u, 0x3f800000u}},
+        {"vs2i.p", 0xd03b0480u, 0x000e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0x3fc00000u, 0xc0ff0000u, 0x80400000u}},
+        {"vs2i.p s[-x,y]", 0xd03b0480u, 0x100e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
+         {0x00000000u, 0xbfc00000u, 0xc0ff0000u, 0x80400000u}},
+        {"vs2i.p s[z,w]", 0xd03b0480u, 0x000eeu, 0x000e4u, 0x000u, 10, PR_STOP,
+         {0x00000000u, 0xbfc00000u, 0xc0ff0000u, 0x80400000u}},
+        {"vs2i.p d[0:1 x4]", 0xd03b0480u, 0x000e4u, 0x000e4u, 0x055u, 10, PR_BOTH,
+         {0x00000000u, 0x3f800000u, 0x00000000u, 0x00000000u}},
+        /* vrot.expected */
+        {"vrot.p C000, S000, angle 0.3 == imm 0", 0xf3a00080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S000, angle 0.3 == imm 4", 0xf3a40080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3f800000u, 0x3ee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S000, angle 0.3 == imm 5", 0xf3a50080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S000, angle 0.3 == imm 10", 0xf3aa0080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S000, angle 0.3 == imm 18", 0xf3b20080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S000, angle 0.3 == imm 23", 0xf3b70080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S001, angle 0.3 == imm 0", 0xf3a02080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S001, angle 0.3 == imm 4", 0xf3a42080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S001, angle 0.3 == imm 5", 0xf3a52080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S001, angle 0.3 == imm 10", 0xf3aa2080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S001, angle 0.3 == imm 18", 0xf3b22080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x40000000u, 0x40400000u}},
+        {"vrot.p C000, S001, angle 0.3 == imm 23", 0xf3b72080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x40000000u, 0x40400000u}},
+        {"vrot.t C000, S000, angle 0.3 == imm 0", 0xf3a08000u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x40400000u}},
+        {"vrot.t C000, S000, angle 0.3 == imm 4", 0xf3a48000u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3f800000u, 0x3ee8716cu, 0x00000000u, 0x40400000u}},
+        {"vrot.t C000, S000, angle 0.3 == imm 5", 0xf3a58000u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x40400000u}},
+        {"vrot.t C000, S000, angle 0.3 == imm 10", 0xf3aa8000u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x40400000u}},
+        {"vrot.t C000, S000, angle 0.3 == imm 18", 0xf3b28000u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f419e34u, 0x40400000u}},
+        {"vrot.t C000, S000, angle 0.3 == imm 23", 0xf3b78000u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x40400000u}},
+        {"vrot.t C000, S001, angle 0.3 == imm 0", 0xf3a0a000u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x40400000u}},
+        {"vrot.t C000, S001, angle 0.3 == imm 4", 0xf3a4a000u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x00000000u, 0x40400000u}},
+        {"vrot.t C000, S001, angle 0.3 == imm 5", 0xf3a5a000u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x40400000u}},
+        {"vrot.t C000, S001, angle 0.3 == imm 10", 0xf3aaa000u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x40400000u}},
+        {"vrot.t C000, S001, angle 0.3 == imm 18", 0xf3b2a000u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f800000u, 0x40400000u}},
+        {"vrot.t C000, S001, angle 0.3 == imm 23", 0xf3b7a000u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x40400000u}},
+        {"vrot.t C000, S002, angle 0.3 == imm 0", 0xf3a0c000u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x40400000u}},
+        {"vrot.t C000, S002, angle 0.3 == imm 4", 0xf3a4c000u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3f800000u, 0x3ee8716cu, 0x00000000u, 0x40400000u}},
+        {"vrot.t C000, S002, angle 0.3 == imm 5", 0xf3a5c000u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x40400000u}},
+        {"vrot.t C000, S002, angle 0.3 == imm 10", 0xf3aac000u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x40400000u}},
+        {"vrot.t C000, S002, angle 0.3 == imm 18", 0xf3b2c000u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f800000u, 0x40400000u}},
+        {"vrot.t C000, S002, angle 0.3 == imm 23", 0xf3b7c000u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x40400000u}},
+        {"vrot.q C000, S000, angle 0.3 == imm 0", 0xf3a08080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S000, angle 0.3 == imm 4", 0xf3a48080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3f800000u, 0x3ee8716cu, 0x00000000u, 0x00000000u}},
+        {"vrot.q C000, S000, angle 0.3 == imm 5", 0xf3a58080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S000, angle 0.3 == imm 10", 0xf3aa8080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu}},
+        {"vrot.q C000, S000, angle 0.3 == imm 18", 0xf3b28080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f419e34u, 0x00000000u}},
+        {"vrot.q C000, S000, angle 0.3 == imm 23", 0xf3b78080u, 0x000e4u, 0x000e4u, 0x000u, 11, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x3f800000u}},
+        {"vrot.q C000, S001, angle 0.3 == imm 0", 0xf3a0a080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S001, angle 0.3 == imm 4", 0xf3a4a080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x00000000u, 0x00000000u}},
+        {"vrot.q C000, S001, angle 0.3 == imm 5", 0xf3a5a080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S001, angle 0.3 == imm 10", 0xf3aaa080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu}},
+        {"vrot.q C000, S001, angle 0.3 == imm 18", 0xf3b2a080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vrot.q C000, S001, angle 0.3 == imm 23", 0xf3b7a080u, 0x000e4u, 0x000e4u, 0x000u, 12, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x3f419e34u}},
+        {"vrot.q C000, S002, angle 0.3 == imm 0", 0xf3a0c080u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S002, angle 0.3 == imm 4", 0xf3a4c080u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3f800000u, 0x3ee8716cu, 0x00000000u, 0x00000000u}},
+        {"vrot.q C000, S002, angle 0.3 == imm 5", 0xf3a5c080u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S002, angle 0.3 == imm 10", 0xf3aac080u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu}},
+        {"vrot.q C000, S002, angle 0.3 == imm 18", 0xf3b2c080u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vrot.q C000, S002, angle 0.3 == imm 23", 0xf3b7c080u, 0x000e4u, 0x000e4u, 0x000u, 13, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x3f800000u}},
+        {"vrot.q C000, S003, angle 0.3 == imm 0", 0xf3a0e080u, 0x000e4u, 0x000e4u, 0x000u, 14, PR_BOTH,
+         {0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S003, angle 0.3 == imm 4", 0xf3a4e080u, 0x000e4u, 0x000e4u, 0x000u, 14, PR_BOTH,
+         {0x3f800000u, 0x3ee8716cu, 0x00000000u, 0x00000000u}},
+        {"vrot.q C000, S003, angle 0.3 == imm 5", 0xf3a5e080u, 0x000e4u, 0x000e4u, 0x000u, 14, PR_BOTH,
+         {0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu, 0x3ee8716cu}},
+        {"vrot.q C000, S003, angle 0.3 == imm 10", 0xf3aae080u, 0x000e4u, 0x000e4u, 0x000u, 14, PR_BOTH,
+         {0x3ee8716cu, 0x3ee8716cu, 0x3f419e34u, 0x3ee8716cu}},
+        {"vrot.q C000, S003, angle 0.3 == imm 18", 0xf3b2e080u, 0x000e4u, 0x000e4u, 0x000u, 14, PR_BOTH,
+         {0xbee8716cu, 0x00000000u, 0x3f800000u, 0x00000000u}},
+        {"vrot.q C000, S003, angle 0.3 == imm 23", 0xf3b7e080u, 0x000e4u, 0x000e4u, 0x000u, 14, PR_BOTH,
+         {0x00000000u, 0xbee8716cu, 0x00000000u, 0x3f800000u}},
+        /* overlap_vcrsp.expected */
+        {"vcrsp.t C000, C000, C100", 0xf2848000u, 0x000e4u, 0x000e4u, 0x000u, 15, PR_BOTH,
+         {0xc97e1450u, 0xc61f6c00u, 0xc2c80000u, 0x40800000u}},
+        /* named vcrsp.t there, but bit 15 of its word is clear: a cross product of size .s */
+        {"vcrsp.s S000, S100, S000", 0xf2800400u, 0x000e4u, 0x000e4u, 0x000u, 15, PR_STOP,
+         {0x00000000u, 0x40000000u, 0x40400000u, 0x40800000u}},
+        {"vcrsp.t C001, C000, C100", 0xf2848040u, 0x000e4u, 0x000e4u, 0x000u, 15, PR_BOTH,
+         {0x3f800000u, 0xc69dc400u, 0x43480000u, 0xc2c80000u}},
+        {"vcrsp.t C000, C001, C100", 0xf284c000u, 0x000e4u, 0x000e4u, 0x000u, 15, PR_BOTH,
+         {0xc625b400u, 0x43460000u, 0xc2c60000u, 0x40800000u}},
+        /* fcr31.expected */
+        {"vmul denorm", 0x64058480u, 0x000e4u, 0x000e4u, 0x000u, 16, PR_BOTH,
+         {0x00000000u, 0x80000000u, 0x00000000u, 0x80000000u}},
+    };
+    int bad = 0;
+    for (size_t k = 0; k < sizeof(rows) / sizeof(rows[0]); k++) {
+        static const int reg[4] = {0x00, 0x04, 0x05, 0x08};
+        const PrefixRow *row = &rows[k];
+        CpuState before, aot, interp;
+        uint8_t lane[4];
+        int c = -1;
+        setup_identity_compute(&before);
+        for (int v = 0; v < 4; v++) {
+            vreg_idx(reg[v], 4, lane);
+            for (int i = 0; i < 4; i++) before.vi[lane[i]] = in[row->in][v][i];
+        }
+        for (int v = 0; v < 2 && row->in == 0; v++) {
+            vreg_idx(0x06 + v, 4, lane);
+            for (int i = 0; i < 4; i++) before.vi[lane[i]] = m100_rest[v][i];
+        }
+        before.vfpuCtrl[0] = row->sp;
+        before.vfpuCtrl[1] = row->tp;
+        before.vfpuCtrl[2] = row->dp;
+        aot = interp = before;
+        for (int i = 0; i < OVERLAP_DIFF_NCASES && row->how == PR_BOTH && c < 0; i++)
+            if (overlap_diff_cases[i].w == row->w) c = i;
+        const int kind = sr_vfpu_interp(&interp, row->w);
+        int ok;
+        if (row->how == PR_STOP) {
+            ok = kind == SR_VFPU_OTHER && memcmp(&interp, &before, sizeof(before)) == 0;
+        } else {
+            vreg_idx(0x00, 4, lane);
+            ok = kind == SR_VFPU_COMPUTE || kind == SR_VFPU_STATE;
+            for (int i = 0; i < 4; i++) ok &= interp.vi[lane[i]] == row->want[i];
+            ok &= interp.vfpuCtrl[0] == 0xe4u && interp.vfpuCtrl[1] == 0xe4u && interp.vfpuCtrl[2] == 0u;
+            if (row->how == PR_BOTH) {
+                if (c >= 0) overlap_diff_run_codegen(&aot, c);
+                aot.pc = interp.pc;     /* a generated body names its address before it calls the interpreter */
+                ok &= c >= 0 && memcmp(&aot, &interp, sizeof(aot)) == 0;
+            }
+        }
+        g_checks++;
+        if (ok) continue;
+        g_failures++;
+        bad = 1;
+        vreg_idx(0x00, 4, lane);
+        fprintf(stderr, "FAIL: pspautotests %s word 0x%08x kind=%d psp=%08x,%08x,%08x,%08x interp=%08x,%08x,%08x,%08x "
+                "aot=%08x,%08x,%08x,%08x\n", row->label, row->w, kind, row->want[0], row->want[1], row->want[2],
+                row->want[3], interp.vi[lane[0]], interp.vi[lane[1]], interp.vi[lane[2]], interp.vi[lane[3]],
+                aot.vi[lane[0]], aot.vi[lane[1]], aot.vi[lane[2]], aot.vi[lane[3]]);
+    }
+    bad |= check_prefixes_extended_by_rule();
+    bad |= check_lane_past_width_is_zero();
+    bad |= check_prefix_constants_a_form_selects();
+    bad |= check_transform_lane_past_width();
+    return bad;
+}
+
+/* PSP-VFPU-PREFIX-002 and, from vdiv.t on, -003 (PSP-3000, 2026-12-27 and 28, probe cases vfpu-prefix-forms and
+ * vfpu-prefix-widths, issues #326 and #5706; vsbz.s and vlgb.s of -003 still stop by name): 69 and 64 forms, each
+ * without a prefix over three operand sets (row n) and under eight vpfxs, eight vpfxt and eight vpfxd or combined
+ * words over two of them (rows s0 to d1). A digest is the FNV-1a hash of one recorded row: for each cell a word of
+ * flags (another register changed, VFPU_CC changed, a prefix is left; against the same set without a prefix: the
+ * matrix's other columns, the random unit), then the destination's four words. stop_s and stop_d are the cells
+ * that both lanes refuse, left out of the digest: their swizzle leaves the width of an unpack or a pair pack, and the
+ * PSP then gives an earlier word of its prefix unit. */
+static uint32_t prefix_forms_hash(uint32_t h, uint32_t w) {
+    for (int b = 0; b < 4; b++) h = (h ^ ((w >> (8 * b)) & 0xffu)) * 0x01000193u;
+    return h;
+}
+
+static int check_vfpu_prefix_forms_measured(void) {
+    enum { PLAIN, SEED, MATRIX, ON_S, ON_T };           /* where the result is */
+    static const uint32_t source[8] = {0xf00e4u, 0x00fe4u, 0x000b1u, 0x0001bu, 0x00000u, 0x0f0e4u, 0x0ffe4u, 0x440d0u};
+    static const uint32_t dest[8][3] = {
+        {0xe4u, 0xe4u, 0x055u}, {0xe4u, 0xe4u, 0x0ffu}, {0xe4u, 0xe4u, 0xa00u}, {0xe4u, 0xe4u, 0x500u},
+        {0xe4u, 0xe4u, 0x231u}, {0xf00e4u, 0xf00e4u, 0u}, {0x00fe4u, 0x0f0e4u, 0u}, {0x0001bu, 0x000b1u, 0x0ffu},
+    };
+    static const uint32_t sets[3][3][8] = {             /* C000, then C010 */
+        {{0x3fc00000u, 0xc0100000u, 0x40400000u, 0x3f200000u, 0x3f400000u, 0x40800000u, 0xbfc00000u, 0x40200000u},
+         {0xffc00022u, 0x7f800000u, 0x00000001u, 0x80000000u, 0x3f800000u, 0xff800000u, 0x80000001u, 0x00000000u},
+         {0x00000000u, 0x7f800033u, 0x807fffffu, 0xbf800000u, 0x80000000u, 0x40000000u, 0x7f800000u, 0x7fc00011u}},
+        {{0x00000001u, 0x80000001u, 0x00000000u, 0x007fffffu, 0x00000000u, 0x00000000u, 0x00000001u, 0x00800000u},
+         {0x807fffffu, 0x00800000u, 0x80000000u, 0x3fc00000u, 0x80000000u, 0x007fffffu, 0x80000001u, 0x3fc00000u},
+         {0x7fc00000u, 0x00000001u, 0xff800000u, 0x80800000u, 0x00000001u, 0x7fc00000u, 0x80000001u, 0x807fffffu}},
+        {{0x82404120u, 0x7f80ff01u, 0x01020304u, 0x60dcba98u, 0x3c00c000u, 0x7bff0400u, 0x41204280u, 0xc120c0a0u},
+         {0x41208480u, 0xc0a0c0a0u, 0x42c83e00u, 0x7c01fe00u, 0x80402010u, 0x00ff00ffu, 0x7fffffffu, 0x80000000u},
+         {0x00000000u, 0xffffffffu, 0x3f800000u, 0xbf800000u, 0x00000001u, 0x00018000u, 0x7fff8000u, 0x12345678u}},
+    };
+    static const uint32_t rcx[8] = {
+        0x2468ace0u, 0x13579bdfu, 0x907f6e50u, 0xc4d5e6d8u, 0x3f800001u, 0x55555555u, 0x0f1e2d3cu, 0x7fc00000u,
+    };
+    static const uint8_t seed[4] = {8, 12, 11, 15};     /* RCX0, RCX4, RCX3, RCX7 */
+    static const char *const rows[7] = {"n", "s0", "s1", "t0", "t1", "d0", "d1"};
+    static const struct {
+        const char *name;
+        uint32_t w;
+        uint8_t operands, result, stop_s, stop_d;
+        uint32_t digest[7];
+    } forms[] = {
+        {"vsgn.q", 0xd04a8088u, 0, 0, 0x00, 0x00, {0x7a8e51e5u, 0x1de39cb8u, 0xa801e4b5u, 0x9f701f35u, 0x5c67c025u, 0xbaa02a65u, 0x8a79e438u}},
+        {"vbfy1.p", 0xd0420088u, 0, 0, 0x00, 0x00, {0xf2fbc688u, 0x9c19c3bbu, 0x64243234u, 0x0de947c2u, 0xcf56d565u, 0xccd66ec5u, 0x86ea3288u}},
+        {"vbfy1.q", 0xd0428088u, 0, 0, 0x00, 0x00, {0x2c5202f8u, 0xaf335963u, 0x43ca0713u, 0x0e05219eu, 0x3a9dc4e2u, 0x91cf73edu, 0x4e6e2ec5u}},
+        {"vbfy2.q", 0xd0438088u, 0, 0, 0x00, 0x00, {0xbcb708cdu, 0x2bb7ec7au, 0x8b252f6cu, 0x4dc0355du, 0x99ef7159u, 0x8d1a34e2u, 0x51870f2cu}},
+        {"vsrt1.q", 0xd0408088u, 0, 0, 0x00, 0x00, {0xa3520a6du, 0x56bf608bu, 0xe4e27bc0u, 0x03a45aedu, 0xe48cd7bbu, 0x0aacf15du, 0x101a63afu}},
+        {"vsrt2.q", 0xd0418088u, 0, 0, 0x00, 0x00, {0x61065a64u, 0xf9aa0ca2u, 0x34cc671eu, 0xbdab51f0u, 0x9ccb998fu, 0x247cc8f5u, 0x35e90e74u}},
+        {"vsrt3.q", 0xd0488088u, 0, 0, 0x00, 0x00, {0xae628f59u, 0xdde6be15u, 0x63eb5c6bu, 0x5daa7fcbu, 0x65da9dd4u, 0x8c7a14f5u, 0xac21a40au}},
+        {"vsrt4.q", 0xd0498088u, 0, 0, 0x00, 0x00, {0x150e87b8u, 0x62c34140u, 0xa26c8169u, 0x90e2020fu, 0x69236cbdu, 0xe38bc405u, 0x1d73ad73u}},
+        {"vfad.p", 0xd0460088u, 0, 0, 0x00, 0x00, {0xd147ca10u, 0x063d2e01u, 0x2f348294u, 0xd7f0270du, 0x69a3e345u, 0xb1bf25cdu, 0xfebf0829u}},
+        {"vfad.t", 0xd0468008u, 0, 0, 0x00, 0x00, {0x14a87b35u, 0xd5933354u, 0x2f348294u, 0x9bd3601du, 0x69a3e345u, 0xf4155dddu, 0xfebf0829u}},
+        {"vfad.q", 0xd0468088u, 0, 0, 0x00, 0x00, {0x639c798du, 0x6bb96ad8u, 0x2f348294u, 0x9bdd009du, 0x69a3e345u, 0x69bbd869u, 0xfebf0829u}},
+        {"vavg.p", 0xd0470088u, 0, 0, 0x00, 0x00, {0xd0f1449bu, 0x7a4560ceu, 0x4a359e94u, 0xc7115845u, 0x69a3e345u, 0xedbf1208u, 0xfebf0829u}},
+        {"vavg.t", 0xd0478008u, 0, 0, 0x00, 0x00, {0x4a64c990u, 0xca0fbcf2u, 0x323dbd01u, 0x4e66d1c5u, 0x69a3e345u, 0x66465015u, 0xfebf0829u}},
+        {"vavg.q", 0xd0478088u, 0, 0, 0x00, 0x00, {0x37465988u, 0xfc7c2fb8u, 0x70d31394u, 0xbf1ba6b5u, 0x69a3e345u, 0x07804ec4u, 0xfebf0829u}},
+        {"vocp.p", 0xd0440088u, 0, 0, 0x00, 0x00, {0x8c098a18u, 0xe84a4f3fu, 0x986fcf22u, 0xed9a68a5u, 0x9c1568c5u, 0x40653088u, 0xf8089785u}},
+        {"vocp.q", 0xd0448088u, 0, 0, 0x00, 0x00, {0x0d42440bu, 0x95318a7fu, 0x97f5cdd1u, 0x60692a7eu, 0x8d8126b5u, 0xeed7d980u, 0x34dea7f4u}},
+        {"vsocp.s", 0xd0450008u, 0, 0, 0x00, 0x00, {0x24eb24e5u, 0xd5264a15u, 0x57527755u, 0xaf08b5c5u, 0xd23e1945u, 0x1b66f64du, 0x5798a089u}},
+        {"vsocp.p", 0xd0450088u, 0, 0, 0x00, 0x00, {0xad112d45u, 0x1336394bu, 0x2fee0bc2u, 0xa3862815u, 0x10511485u, 0x38bd2a28u, 0xa6a2c17cu}},
+        {"vwbn.s", 0xd3800008u, 0, 0, 0x00, 0x00, {0xe2fccd16u, 0x1d014c05u, 0xc6db574du, 0x7d2a3fc5u, 0xb546bc75u, 0x793187c0u, 0xd531edf9u}},
+        {"vrcp.q", 0xd0108088u, 0, 0, 0x00, 0x00, {0xa9505985u, 0x0d1da866u, 0xfd693852u, 0x644e8c55u, 0xb63b94c5u, 0x783e2899u, 0x461464d5u}},
+        {"vnrcp.q", 0xd0188088u, 0, 0, 0x00, 0x00, {0x2df25d85u, 0x444f59e6u, 0xa2d742d2u, 0xe6218455u, 0x3ab014c5u, 0x1368d249u, 0x185f156du}},
+        {"vrexp2.q", 0xd01c8088u, 0, 0, 0x00, 0x00, {0x45a0d780u, 0x7e9088c5u, 0x536a4685u, 0x5b2990b5u, 0x8833f4c5u, 0x08204739u, 0x2f814a2du}},
+        {"vf2h.p", 0xd0320088u, 0, 0, 0x00, 0x00, {0x6494c486u, 0x4c714207u, 0x167223dbu, 0x014019c5u, 0xcede8a45u, 0x0ab1e292u, 0x7faddb6eu}},
+        {"vf2h.q", 0xd0328088u, 0, 0, 0x00, 0x00, {0x23c0789fu, 0x1dfb1730u, 0x3455deebu, 0xe023cc85u, 0xea566ec5u, 0xe09f1c54u, 0x432c9d2fu}},
+        {"vf2iz.q", 0xd2258088u, 0, 0, 0x00, 0x00, {0xbcf1403du, 0xe36c692eu, 0x0be06cb5u, 0xfcbb36a5u, 0x23b25005u, 0x7e231432u, 0x962febc5u}},
+        {"vdet.p", 0x67010088u, 0, 0, 0x00, 0x00, {0x2ba64d23u, 0xe3a22e46u, 0xbd193748u, 0xa773e078u, 0x69a3e345u, 0xa8d5dad5u, 0x916f9ef5u}},
+        {"vsbn.s", 0x61010008u, 0, 0, 0x00, 0x00, {0xaad36fbbu, 0x631b8428u, 0x562bc0a4u, 0xb1d3c165u, 0xb546bc75u, 0x0a3be2cdu, 0xd531edf9u}},
+        {"vcrs.t", 0x66818008u, 0, 0, 0x00, 0x00, {0x053845c1u, 0x5423c8f5u, 0x964d52f6u, 0x55814b82u, 0x3d2ba8ddu, 0x34878a5du, 0xe25de584u}},
+        {"vhdp.q", 0x66018088u, 0, 0, 0x00, 0x00, {0x52c2e9b0u, 0xa6f11ec1u, 0x83ac18edu, 0x855406edu, 0x69a3e345u, 0xac92165cu, 0xfebf0829u}},
+        {"vscl.q", 0x65018088u, 0, 0, 0x00, 0x00, {0x314f06eau, 0xdf0ad002u, 0xa32ae716u, 0x46e4f363u, 0x215a38d4u, 0x02531bddu, 0x7f9f1838u}},
+        {"vdiv.q", 0x63818088u, 0, 0, 0x00, 0x00, {0x0f80b22au, 0xddb8eed0u, 0x7ad90d44u, 0x12628ff5u, 0x01d7d479u, 0xb4cbce12u, 0xbbe04e75u}},
+        {"vcmovt.q-1", 0xd2a18088u, 0, 0, 0x00, 0x00, {0x396258b5u, 0x04f2d045u, 0x04f2d045u, 0x25e042eeu, 0x25e042eeu, 0xe5a953bdu, 0xe5a953bdu}},
+        {"vcmovt.q-6", 0xd2a68088u, 0, 0, 0x00, 0x00, {0xa1a8140fu, 0x22ced953u, 0x9916f3f9u, 0xe86cd84du, 0xba4407f5u, 0xf7b0fe70u, 0x60fbb374u}},
+        {"vqmul.q", 0xf2818088u, 0, 0, 0x00, 0x00, {0xc6cb453eu, 0x482c9a8au, 0x24c72c35u, 0x38814ff7u, 0x2c1be245u, 0xcafa13d3u, 0xa5897389u}},
+        {"vcrsp.t", 0xf2818008u, 0, 0, 0x00, 0x00, {0x83d3b7e2u, 0xf8204726u, 0xf3dd88f4u, 0x41cba32fu, 0x60666b45u, 0xca2f8b8du, 0x9b7eea29u}},
+        {"vrot.q", 0xf3a48088u, 0, 0, 0x00, 0x00, {0x32d1bb98u, 0xb3c4c138u, 0x8d676cb8u, 0xb1604dc5u, 0xba366b45u, 0x1029cc79u, 0xb036b179u}},
+        {"vtfm4.q", 0xf1848088u, 0, 0, 0x00, 0x00, {0x6ad52584u, 0x354d7074u, 0xd8c3a5acu, 0x363587d1u, 0x36858c29u, 0x681d0995u, 0xec61fd85u}},
+        {"vhtfm4.q", 0xf1848008u, 0, 0, 0x00, 0x00, {0x13733a7cu, 0x511b82d9u, 0x91241f31u, 0x879eaf69u, 0xce6562d1u, 0xdafe2bffu, 0x2077bb97u}},
+        {"vsge.q", 0x6f018088u, 1, 0, 0x00, 0x00, {0xf07d95d8u, 0x4b77a748u, 0x14d31205u, 0x365b9ee8u, 0xcd7a9ab8u, 0x089fec28u, 0x7affad20u}},
+        {"vslt.q", 0x6f818088u, 1, 0, 0x00, 0x00, {0xc634eb08u, 0x2a8f2568u, 0x5a237a45u, 0x1ae11a88u, 0x8d7cc9d8u, 0x5f95fcfdu, 0x1c04d855u}},
+        {"vscmp.q", 0x6e818088u, 1, 0, 0x00, 0x00, {0xbe2bc465u, 0xd8b99bf5u, 0x53d21265u, 0xa7580668u, 0x753af355u, 0x9b49a895u, 0xc1e99478u}},
+        {"vt4444.q", 0xd0598088u, 2, 0, 0x00, 0x00, {0x101057d5u, 0x991bddc3u, 0xec4dde19u, 0x17a9e5e5u, 0x86f5c1c5u, 0x31728e98u, 0x1257cb16u}},
+        {"vt5551.q", 0xd05a8088u, 2, 0, 0x00, 0x00, {0x305a3bcau, 0x354cc5b4u, 0x4fa55950u, 0x4a2e1165u, 0x279ba205u, 0xc5f5f450u, 0x49810ca0u}},
+        {"vt5650.q", 0xd05b8088u, 2, 0, 0x00, 0x00, {0xb4efc8c8u, 0x016c1bd9u, 0x5c830614u, 0x1e1d5645u, 0xb8dcab45u, 0x06a767bdu, 0x386b4b28u}},
+        {"vh2f.s", 0xd0330008u, 2, 0, 0x00, 0x00, {0x5f20c87du, 0x244dd17du, 0x83e9035du, 0xa0101845u, 0x98974c05u, 0x99627e64u, 0xf32ef9c1u}},
+        {"vh2f.p", 0xd0330088u, 2, 0, 0x00, 0x00, {0x25a5624cu, 0xc4b5468bu, 0xfba369beu, 0xb35cf185u, 0xe1d21585u, 0x7b97f764u, 0x9193a398u}},
+        {"vc2i.s", 0xd0390008u, 2, 0, 0x0c, 0x80, {0x5558f6b3u, 0x400e3ba5u, 0x35aa20a5u, 0xc8338a85u, 0x4f7bb285u, 0x0a4af4a1u, 0xf3a2f83du}},
+        {"vuc2i.s", 0xd0380008u, 2, 0, 0x0c, 0x80, {0x0bdb9b29u, 0x348fb375u, 0x65ae5165u, 0xeff646e5u, 0x96a80dc5u, 0x3c4d6605u, 0xf296f900u}},
+        {"vus2i.s", 0xd03a0008u, 2, 0, 0x0c, 0x80, {0x5972004cu, 0x257178a5u, 0x3f5505a5u, 0x2622a445u, 0xc182acc5u, 0x23597c2au, 0x6cfae4e6u}},
+        {"vus2i.p", 0xd03a0088u, 2, 0, 0x08, 0x80, {0xb6083ef8u, 0x783041d5u, 0x9c99f12cu, 0xee0e9585u, 0xac56b2c5u, 0xdfad538au, 0xd9762347u}},
+        {"vs2i.s", 0xd03b0008u, 2, 0, 0x0c, 0x80, {0x46a59013u, 0xd217c4e5u, 0x57510d25u, 0x026d1d45u, 0x8dd552c5u, 0x8082938bu, 0xf6b659aau}},
+        {"vs2i.p", 0xd03b0088u, 2, 0, 0x08, 0x80, {0x6d57d432u, 0x7706cc8du, 0xaf53f812u, 0xcfe36d45u, 0x96c04e05u, 0x4beac827u, 0xb4b0835bu}},
+        {"vi2uc.q", 0xd03c8088u, 2, 0, 0x00, 0x00, {0xd08e0c4du, 0xf10320bfu, 0x7a389f6bu, 0xe7158bc5u, 0x73aa03a5u, 0xfe26d364u, 0xc5d7ddf9u}},
+        {"vi2c.q", 0xd03d8088u, 2, 0, 0x00, 0x00, {0x3c15e2a3u, 0x80a8d8c4u, 0xbb988412u, 0x3d9946d5u, 0xdacd5c45u, 0x7ebf012cu, 0x3ac28b7au}},
+        {"vi2us.p", 0xd03e0088u, 2, 0, 0x08, 0x80, {0x10b2db86u, 0xe6be9fa6u, 0x956452a6u, 0x718e4a45u, 0x9c4c5715u, 0x63e5ce00u, 0x79b074aeu}},
+        {"vi2us.q", 0xd03e8088u, 2, 0, 0x00, 0x00, {0xd4d68bb7u, 0xeba2ba18u, 0x6a5cc856u, 0xb1b423a5u, 0xfbd84655u, 0xb7779c05u, 0x277f1f5cu}},
+        {"vi2s.p", 0xd03f0088u, 2, 0, 0x08, 0x80, {0x0a43eb87u, 0xce47402bu, 0xa3a34667u, 0x98de7925u, 0xffaaad65u, 0xf563606du, 0xbb880333u}},
+        {"vi2s.q", 0xd03f8088u, 2, 0, 0x00, 0x00, {0x76f21b11u, 0xfbf36082u, 0xfe1b3dd3u, 0x0228ab05u, 0xa767c885u, 0x794455c6u, 0xa490b5a4u}},
+        {"vi2f.q", 0xd2838088u, 2, 0, 0x00, 0x00, {0x3e270643u, 0xc988ec77u, 0x3eec8cbau, 0x33e95e85u, 0xc1ab0be5u, 0xa833ff37u, 0xd396b7ebu}},
+        {"vrndi.s", 0xd0210008u, 2, 0, 0x00, 0x00, {0xd2a8d3f5u, 0xfbd2b645u, 0xfbd2b645u, 0xfbd2b645u, 0xfbd2b645u, 0xf30a8005u, 0xf30a8005u}},
+        {"vrndi.q", 0xd0218088u, 2, 0, 0x00, 0x00, {0x361d3c24u, 0x7bf46285u, 0x7bf46285u, 0x7bf46285u, 0x7bf46285u, 0xab8db485u, 0xab8db485u}},
+        {"vrndf1.s", 0xd0220008u, 2, 0, 0x00, 0x00, {0xe3532f71u, 0x0da8d845u, 0x0da8d845u, 0x0da8d845u, 0x0da8d845u, 0x714e38c1u, 0x714e38c1u}},
+        {"vrndf1.q", 0xd0228088u, 2, 0, 0x00, 0x00, {0x0b854533u, 0x76c73ca5u, 0x76c73ca5u, 0x76c73ca5u, 0x76c73ca5u, 0x32a56c81u, 0x32a56c81u}},
+        {"vrndf2.q", 0xd0238088u, 2, 0, 0x00, 0x00, {0xdb4c4293u, 0x97976a45u, 0x97976a45u, 0x97976a45u, 0x97976a45u, 0xe32504fcu, 0xe32504fcu}},
+        {"vrnds.s", 0xd0200000u, 2, 1, 0x00, 0x00, {0xebf57c55u, 0xd12f2201u, 0x7f0a6569u, 0x04e55a45u, 0xc101a685u, 0x1a48ab99u, 0x26ba79c1u}},
+        {"vmmov.q", 0xf3808088u, 0, 2, 0x00, 0x00, {0x3313b469u, 0xc80b7bb4u, 0xc80b7bb4u, 0x12a6ce65u, 0x12a6ce65u, 0xbf8f5693u, 0xbf8f5693u}},
+        {"vmidt.q", 0xf3838088u, 0, 2, 0x00, 0x00, {0x8e2caf48u, 0xe36fe8bdu, 0xe36fe8bdu, 0x372b7605u, 0x372b7605u, 0x902ce538u, 0x902ce538u}},
+        {"vmscl.q", 0xf2048088u, 0, 2, 0x00, 0x00, {0xe6278d6du, 0xbcc757f3u, 0xbcc757f3u, 0xffa3709du, 0xffa3709du, 0x97f05ddcu, 0x97f05ddcu}},
+        {"vmmul.q", 0xf004a088u, 0, 2, 0x00, 0x00, {0xdcdb57f1u, 0xd4fad825u, 0xb331aaf6u, 0xdfa2e77eu, 0x44a6bdbcu, 0xca6be944u, 0x58a08111u}},
+        {"vdiv.t", 0x63818008u, 0, 0, 0x00, 0x00, {0xae8a1c0cu, 0xb95b4625u, 0x736855d4u, 0x86ed098du, 0x77398bd9u, 0x9b5ec815u, 0xbf5f0475u}},
+        {"vscl.t", 0x65018008u, 0, 0, 0x00, 0x00, {0xfbe4af70u, 0x90be1e58u, 0xddb71dd2u, 0x5aa4f15au, 0x4ae5041cu, 0x4937e250u, 0x43527624u}},
+        {"vhdp.p", 0x66010088u, 0, 0, 0x00, 0x00, {0xb654f73du, 0xe2f8caedu, 0xb9451814u, 0x9951b2feu, 0xf7ad9b19u, 0x9e740e28u, 0x623d81c0u}},
+        {"vhdp.t", 0x66018008u, 0, 0, 0x00, 0x00, {0x5dbfaff8u, 0xa6fc0dd7u, 0x83ac18edu, 0x570371b3u, 0x69a3e345u, 0x7f02064au, 0xfebf0829u}},
+        {"vdet.t", 0x67018008u, 0, 0, 0x00, 0x00, {0x16356479u, 0x61169946u, 0x77bd9d74u, 0xda40fdb2u, 0x69a3e345u, 0xa12b9af7u, 0xfebf0829u}},
+        {"vdet.q", 0x67018088u, 0, 0, 0x00, 0x00, {0x1189d7adu, 0x383b0019u, 0x77bd9d74u, 0x0cd885bbu, 0x69a3e345u, 0x3227985eu, 0xfebf0829u}},
+        {"vdot.p", 0x64810088u, 0, 0, 0x00, 0x00, {0x3330f889u, 0x6c8c8d66u, 0x9bc2a521u, 0x96c92e17u, 0xf7ad9b19u, 0xb66904e8u, 0x916f9ef5u}},
+        {"vdot.t", 0x64818008u, 0, 0, 0x00, 0x00, {0xa7da2708u, 0x2c324893u, 0x83ac18edu, 0x88b91d32u, 0x69a3e345u, 0xf980cac3u, 0xfebf0829u}},
+        {"vsge.t", 0x6f018008u, 1, 0, 0x00, 0x00, {0xf46730edu, 0x82a11d68u, 0xbb177515u, 0x84180c90u, 0x84180c90u, 0xa3a52a45u, 0xcb7c2a10u}},
+        {"vslt.t", 0x6f818008u, 1, 0, 0x00, 0x00, {0xfcc664c0u, 0x7b6f3480u, 0xb3001ecdu, 0x82e5bf38u, 0x82e5bf38u, 0x6fecc2f5u, 0x1376efb0u}},
+        {"vscmp.t", 0x6e818008u, 1, 0, 0x00, 0x00, {0x94275c6du, 0x0d6a6a4du, 0xfd5e9d7du, 0x6132394du, 0xaa740de5u, 0xb255e1f5u, 0xf26eca1du}},
+        {"vmin.t", 0x6d018008u, 1, 0, 0x00, 0x00, {0xc0b1a2e1u, 0xc648c2b8u, 0x54c31bf1u, 0x3fe87dc8u, 0x316b35c8u, 0x6a20342du, 0x5d1aa7e4u}},
+        {"vmax.t", 0x6d818008u, 1, 0, 0x00, 0x00, {0x00c26394u, 0xee4941dau, 0xf0672c8au, 0x839004a6u, 0x7dff0603u, 0x450c6931u, 0xd5d64961u}},
+        {"vsbn.s-word", 0x61010008u, 2, 0, 0x00, 0x00, {0xa2fa20b6u, 0xc1c799e8u, 0x36934c60u, 0xc1f6a0c5u, 0x9eecbd15u, 0xe222ebaau, 0xbf72cff1u}},
+        {"vmov.t", 0xd0008008u, 0, 0, 0x00, 0x00, {0x2536acccu, 0xffd888fau, 0xb2792b0fu, 0x1057ad65u, 0x94882225u, 0x6e6583ddu, 0x3fa4082cu}},
+        {"vabs.t", 0xd0018008u, 0, 0, 0x00, 0x00, {0x57c2454cu, 0xd9835444u, 0xfbdb80edu, 0xca610665u, 0xa26ced25u, 0xe61eced0u, 0x068f1facu}},
+        {"vneg.t", 0xd0028008u, 0, 0, 0x00, 0x00, {0x3f2ce14cu, 0x830042fau, 0xfc98140fu, 0x6f633965u, 0xbc6fed25u, 0xaad0ffc5u, 0x5c897b8cu}},
+        {"vsat0.t", 0xd0048008u, 0, 0, 0x00, 0x00, {0x4b814fa8u, 0x4963d0fau, 0xf8bf93aeu, 0x57a685c5u, 0x909e35a5u, 0x5d4ef378u, 0x3b8208a4u}},
+        {"vsat1.t", 0xd0058008u, 0, 0, 0x00, 0x00, {0xdbe6ddecu, 0x1dd032e3u, 0x02087ef7u, 0x3839e7e5u, 0x909e35a5u, 0xe39392b0u, 0xbaadc46cu}},
+        {"vidt.p", 0xd0030088u, 0, 0, 0x00, 0x00, {0x717a16b8u, 0x2ad52c3du, 0x2ad52c3du, 0xdfaeb5c5u, 0xdfaeb5c5u, 0xce63c168u, 0xce63c168u}},
+        {"vidt.q", 0xd0038088u, 0, 0, 0x00, 0x00, {0x7730e938u, 0x1541c4bdu, 0x1541c4bdu, 0x719a6a05u, 0x719a6a05u, 0x6ee2ab08u, 0x6ee2ab08u}},
+        {"vzero.q", 0xd0068088u, 0, 0, 0x00, 0x00, {0xf1fc1875u, 0xfb8554c5u, 0xfb8554c5u, 0x02187e45u, 0x02187e45u, 0x3e31cd75u, 0x3e31cd75u}},
+        {"vone.q", 0xd0078088u, 0, 0, 0x00, 0x00, {0x8aa7a695u, 0xbc53eba5u, 0xbc53eba5u, 0xaef42945u, 0xaef42945u, 0x14ef2890u, 0x14ef2890u}},
+        {"vrcp.p", 0xd0100088u, 0, 0, 0x00, 0x00, {0x81a85d8eu, 0x88a1c546u, 0x999c11a2u, 0x154ca195u, 0xd4fc84c5u, 0x62587215u, 0xe9c2daf5u}},
+        {"vrcp.t", 0xd0108008u, 0, 0, 0x00, 0x00, {0x243704acu, 0x95fcfcfeu, 0xefa6791eu, 0xcc639ba5u, 0x4a2f30e5u, 0xd42e2b65u, 0x9ece432du}},
+        {"vnrcp.t", 0xd0188008u, 0, 0, 0x00, 0x00, {0x08f9af2cu, 0x76c8977eu, 0xe4d2539eu, 0x6be8f7a5u, 0x39b475e5u, 0x8e6b18bdu, 0xa60e2a45u}},
+        {"vnsin.q", 0xd01a8088u, 0, 0, 0x00, 0x00, {0x058cf131u, 0x7068692cu, 0xe1afadd8u, 0x7f6485d5u, 0xe1903d45u, 0x5ef30ec5u, 0xf15b1f75u}},
+        {"vrexp2.t", 0xd01c8008u, 0, 0, 0x00, 0x00, {0x307457e7u, 0xc2a72fe5u, 0xf2d27b79u, 0xb3553a95u, 0xeb7a8965u, 0x01937d91u, 0x9b22e4edu}},
+        {"vsgn.p", 0xd04a0088u, 0, 0, 0x00, 0x00, {0xad5f53a8u, 0x3df5aab8u, 0x01b4d6b8u, 0xecd4f3c5u, 0x40a724c5u, 0x6aefc035u, 0x59c30890u}},
+        {"vsgn.t", 0xd04a8008u, 0, 0, 0x00, 0x00, {0xe41903e5u, 0x44da87e8u, 0x951bcbe5u, 0x2ade652du, 0x4c45316du, 0x58de5dbdu, 0x7b977815u}},
+        {"vocp.t", 0xd0448008u, 0, 0, 0x00, 0x00, {0xca174940u, 0x112c2f8eu, 0x9550bfeeu, 0x01de8e09u, 0xa3519725u, 0xbe9c5b98u, 0x17592a75u}},
+        {"vf2iz.t", 0xd2258008u, 0, 0, 0x00, 0x00, {0x3f70a8eau, 0x46c9c144u, 0x59ebbb28u, 0xc22634e5u, 0x6b87e685u, 0xecc19fddu, 0x23096079u}},
+        {"vi2f.t", 0xd2838008u, 2, 0, 0x00, 0x00, {0x54c6ec73u, 0xd008320cu, 0xfa12b134u, 0xb82afe65u, 0x3fd282d5u, 0x9e5b78cfu, 0x501b48acu}},
+        {"vcmovt.t-1", 0xd2a18008u, 0, 0, 0x00, 0x00, {0x396258b5u, 0xe490ef25u, 0xe490ef25u, 0x446c9b92u, 0x446c9b92u, 0xa2669b4du, 0xa2669b4du}},
+        {"vcmovt.t-6", 0xd2a68008u, 0, 0, 0x00, 0x00, {0xa1a8140fu, 0xf1f1283bu, 0xdf643bf9u, 0xa155ed48u, 0x4c675497u, 0xb27c7c20u, 0x67d8fd05u}},
+        {"vrndi.p", 0xd0210088u, 2, 0, 0x00, 0x00, {0x39907344u, 0x2e859495u, 0x2e859495u, 0x2e859495u, 0x2e859495u, 0x078af6d5u, 0x078af6d5u}},
+        {"vrndi.t", 0xd0218008u, 2, 0, 0x00, 0x00, {0xd44ba8afu, 0x3ea79cc5u, 0x3ea79cc5u, 0x3ea79cc5u, 0x3ea79cc5u, 0x0d01bc85u, 0x0d01bc85u}},
+        {"vrndf1.p", 0xd0220088u, 2, 0, 0x00, 0x00, {0x4bea1026u, 0x1be4f945u, 0x1be4f945u, 0x1be4f945u, 0x1be4f945u, 0x5d2432b9u, 0x5d2432b9u}},
+        {"vrndf1.t", 0xd0228008u, 2, 0, 0x00, 0x00, {0x3242ab2eu, 0x444ce8d5u, 0x444ce8d5u, 0x444ce8d5u, 0x444ce8d5u, 0xe40be959u, 0xe40be959u}},
+        {"vrndf2.s", 0xd0230008u, 2, 0, 0x00, 0x00, {0x5cfc074cu, 0x03d2b3a5u, 0x03d2b3a5u, 0x03d2b3a5u, 0x03d2b3a5u, 0xfadc321cu, 0xfadc321cu}},
+        {"vcst.t", 0xd0628008u, 0, 0, 0x00, 0x00, {0x5b9c6f8eu, 0x73432015u, 0x73432015u, 0x73432015u, 0x73432015u, 0xa6b65c4fu, 0xa6b65c4fu}},
+        {"vcst.q", 0xd0628088u, 0, 0, 0x00, 0x00, {0xa974462du, 0xaa8a8285u, 0xaa8a8285u, 0xaa8a8285u, 0xaa8a8285u, 0x27c7cbfeu, 0x27c7cbfeu}},
+        {"vrot.p", 0xf3a10088u, 0, 0, 0x00, 0x00, {0xc39135f8u, 0x8d749b08u, 0x46b42b88u, 0x30ce7cc5u, 0x4c695b45u, 0xbd84d625u, 0x6a050b75u}},
+        {"vrot.t", 0xf3a68008u, 0, 0, 0x00, 0x00, {0x41f7ddf0u, 0x46e0cea8u, 0x14f958e8u, 0xd8428145u, 0xddf3d3c5u, 0x707aa429u, 0x1103a3a9u}},
+        {"vtfm2.p", 0xf0840088u, 0, 0, 0x00, 0x00, {0x80bbe79cu, 0x44054b16u, 0x74676fb0u, 0xef9f4236u, 0x70624918u, 0xf27c4c08u, 0xe107ca35u}},
+        {"vhtfm2.p", 0xf0840008u, 0, 0, 0x00, 0x00, {0x2da5c4e2u, 0x064651a7u, 0xb393609eu, 0x6e7d036fu, 0x4d1aa945u, 0x536bb450u, 0xe107ca35u}},
+        {"vtfm3.t", 0xf1048008u, 0, 0, 0x00, 0x00, {0x878a9277u, 0xab72f8f5u, 0x5ee56305u, 0x582136a4u, 0x7a958374u, 0x172fb49bu, 0x9b58aa5bu}},
+        {"vhtfm3.t", 0xf1040088u, 0, 0, 0x00, 0x00, {0x7893e291u, 0x4cc658a2u, 0xb5998d8au, 0xc3f9ba51u, 0x3505f529u, 0x68b4c870u, 0xa3834714u}},
+        {"vcrsp.t-ds", 0xf2818000u, 0, 3, 0x00, 0x00, {0x4d69d3fdu, 0xcc458163u, 0xd4b68654u, 0x395da336u, 0x626b18c5u, 0xd6c9cc63u, 0xe2504678u}},
+        {"vcrsp.t-dt", 0xf2818001u, 0, 4, 0x00, 0x00, {0x8aba9217u, 0x57c615f8u, 0x7c7c6854u, 0xe833c458u, 0xe837d8c5u, 0xd0b07c3fu, 0x6bcfdff8u}},
+        {"vqmul.q-ds", 0xf2818080u, 0, 3, 0x00, 0x00, {0x94d2db22u, 0xbe936b2cu, 0x24c72c35u, 0xc95defecu, 0x2c1be245u, 0x0449e258u, 0x4a7cff39u}},
+        {"vqmul.q-dt", 0xf2818081u, 0, 4, 0x00, 0x00, {0x3405e10eu, 0xb8ac0fbeu, 0x24c72c35u, 0xec72a36eu, 0x2c1be245u, 0xe617ead9u, 0x1982a3b9u}},
+        {"vmmov.p", 0xf3800088u, 0, 2, 0x00, 0x00, {0x34c86a15u, 0x7163dc40u, 0xba80fe5du, 0xdb225dc5u, 0xad0fe9e5u, 0x501da564u, 0xc9c22684u}},
+        {"vmmov.t", 0xf3808008u, 0, 2, 0x00, 0x00, {0x75a08bc1u, 0x8172b4adu, 0x8172b4adu, 0x4e3c9465u, 0x4e3c9465u, 0x27fe08bdu, 0x27fe08bdu}},
+        {"vmidt.p", 0xf3830088u, 0, 2, 0x00, 0x00, {0xed08221du, 0xdb5cb9c5u, 0xdb5cb9c5u, 0x78fb34c5u, 0x78fb34c5u, 0xf5585f4cu, 0xf5585f4cu}},
+        {"vmidt.t", 0xf3838008u, 0, 2, 0x00, 0x00, {0x700bc842u, 0x5c981779u, 0x5c981779u, 0x883b0385u, 0x883b0385u, 0x12b978d6u, 0x12b978d6u}},
+        {"vmzero.t", 0xf3868008u, 0, 2, 0x00, 0x00, {0x5965c143u, 0xf1fbe915u, 0xf1fbe915u, 0x01908315u, 0x01908315u, 0x4b4ff853u, 0x4b4ff853u}},
+        {"vmzero.q", 0xf3868088u, 0, 2, 0x00, 0x00, {0xf1fc1875u, 0xfb8554c5u, 0xfb8554c5u, 0x02187e45u, 0x02187e45u, 0xe6e3b955u, 0xe6e3b955u}},
+        {"vmone.p", 0xf3870088u, 0, 2, 0x00, 0x00, {0xe76d9d20u, 0xab049fd5u, 0xab049fd5u, 0xe66aece5u, 0xe66aece5u, 0xffff54f1u, 0xffff54f1u}},
+        {"vmone.q", 0xf3878088u, 0, 2, 0x00, 0x00, {0x8aa7a695u, 0xbc53eba5u, 0xbc53eba5u, 0xaef42945u, 0xaef42945u, 0x3b1bfde4u, 0x3b1bfde4u}},
+        {"vmscl.p", 0xf2040088u, 0, 2, 0x00, 0x00, {0x7ce95fddu, 0x4c9ccffbu, 0xd3f4c362u, 0x59890afau, 0x68ebf38cu, 0x87ab2271u, 0x9efb3318u}},
+        {"vmscl.t", 0xf2048008u, 0, 2, 0x00, 0x00, {0x81c63d66u, 0xa3b2e417u, 0xa3b2e417u, 0x889031f1u, 0x889031f1u, 0x6141c32bu, 0x6141c32bu}},
+        {"vmmul.p", 0xf0042088u, 0, 2, 0x00, 0x00, {0x88a39c91u, 0x63c3634eu, 0xf17e630cu, 0xec7e4af2u, 0x5bc4cdd1u, 0xa97dca18u, 0x9bc87d15u}},
+        {"vmmul.t", 0xf004a008u, 0, 2, 0x00, 0x00, {0x02dbab35u, 0xd5c0b31bu, 0x89098ee5u, 0x211abfeeu, 0xa3caac27u, 0xc5c515c8u, 0x402f01a0u}},
+    };
+    int bad = 0;
+    for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+        const uint32_t w = forms[f].w;
+        const unsigned at = forms[f].result == ON_S ? 0u : forms[f].result == ON_T ? 4u : 32u;
+        const unsigned end = at + (forms[f].result == MATRIX ? 4u + ((w >> 5) & 4u) + ((w >> 12) & 8u) : 4u);
+        for (int r = 0; r < 7; r++) {
+            uint32_t h = 0x811c9dc5u;
+            int ok = 1;
+            for (int c = 0; c < (r ? 8 : 3); c++) {
+                const int set = r ? (r - 1) % 2 : c, kind = r ? (r - 1) / 2 : 3;        /* 0 s, 1 t, 2 d */
+                CpuState before, plain, interp;
+                setup_identity_compute(&before);
+                for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+                memcpy(before.vi, sets[forms[f].operands][set], sizeof(sets[0][0]));
+                for (int i = 0; i < 4; i++) before.vi[32 + i] = 0x7a5a5a5au;
+                before.vfpuCtrl[3] = 0x15u;
+                for (int i = 0; i < 8; i++) before.vfpuCtrl[8 + i] = (rcx[i] & 0xfffffu) | 0x3f800000u;
+                plain = before;
+                const int done = sr_vfpu_interp(&plain, w);
+                ok &= done == (forms[f].result == SEED ? SR_VFPU_STATE : SR_VFPU_COMPUTE);
+                if (kind == 0) before.vfpuCtrl[0] = source[c];
+                if (kind == 1) before.vfpuCtrl[1] = source[c];
+                if (kind == 2) memcpy(before.vfpuCtrl, dest[c], sizeof(dest[c]));
+                interp = before;
+                const int rc = sr_vfpu_interp(&interp, w);
+                CpuState aot = before;
+                prefix_form_run(&aot, w);
+                ok &= sweep_stopped == (rc == SR_VFPU_OTHER);
+                aot.pc = interp.pc;
+                ok &= memcmp(&aot, &interp, sizeof(aot)) == 0;
+                if (((kind == 0 ? forms[f].stop_s : kind == 2 ? forms[f].stop_d : 0u) >> c) & 1u) {
+                    ok &= rc == SR_VFPU_OTHER && memcmp(&interp, &before, sizeof(before)) == 0;
+                    continue;
+                }
+                ok &= rc == done;
+                uint32_t flags = 0;
+                for (unsigned i = 0; i < 128u; i++) {
+                    flags |= (uint32_t)((i < at || i >= end) && interp.vi[i] != before.vi[i]);
+                    flags |= (uint32_t)(i >= at && i + 4u < end && interp.vi[i] != plain.vi[i]) << 3;
+                }
+                flags |= (uint32_t)(interp.vfpuCtrl[3] != 0x15u) << 1;
+                flags |= (uint32_t)(interp.vfpuCtrl[0] != 0xe4u || interp.vfpuCtrl[1] != 0xe4u ||
+                                    interp.vfpuCtrl[2] != 0u) << 2;
+                flags |= (uint32_t)(memcmp(&interp.vfpuCtrl[8], &plain.vfpuCtrl[8], 8 * sizeof(uint32_t)) != 0) << 4;
+                h = prefix_forms_hash(h, flags);
+                for (unsigned i = 0; i < 4u; i++)
+                    h = prefix_forms_hash(h, forms[f].result == SEED ? interp.vfpuCtrl[seed[i]] : interp.vi[end - 4u + i]);
+            }
+            g_checks++;
+            if (ok && h == forms[f].digest[r]) continue;
+            g_failures++;
+            bad = 1;
+            fprintf(stderr, "FAIL: PSP-VFPU-PREFIX-002/-003 %s row %s: digest %08x, recorded %08x%s\n", forms[f].name,
+                    rows[r], h, forms[f].digest[r], ok ? "" : "; a stop or the generated code is wrong");
+        }
+    }
+    return bad;
+}
+
 /* Alias and edge-value sweep (issue #326): every census form the AOT emits directly, at every
  * register-overlap signature its encoding allows (tools/vfpu_overlap_diff_gen.py), runs through
  * the generated body and sr_vfpu_interp from the same seeded state. About 30% of the lanes come
  * from an edge list (signed zeros, denormals, infinities, NaNs, FLT_MAX, saturation bounds,
  * large integers), the rest are small values or random bits, and the S, T and D prefixes are
- * drawn per state: identity, one prefix at a time, then all three. Both lanes must leave the
+ * drawn per state: identity, one prefix at a time, then all three; a state both lanes refuse runs
+ * again with no prefix. Both lanes must leave the
  * GPRs, every v[] lane and vfpuCtrl[] identical. This is an AOT/interpreter cross-check, not PSP
  * evidence: where no hardware cell backs a form, its PSP result stays unmeasured. */
 #ifndef SWEEP_STATES
@@ -4879,7 +5978,13 @@ static int check_alias_edge_sweep(void) {
             char where[96];
             sweep_state(&s0, &rng, k);
             case_bad = sweep_one(c, -1, &s0, where, sizeof(where));
-            if (!case_bad && sweep_stopped) stopped++;
+            if (!case_bad && sweep_stopped) {
+                /* A prefix without a recorded rule: compare the same lanes with none pending. */
+                stopped++;
+                s0.vfpuCtrl[0] = s0.vfpuCtrl[1] = 0xe4u;
+                s0.vfpuCtrl[2] = 0u;
+                case_bad = sweep_one(c, -1, &s0, where, sizeof(where));
+            }
             if (case_bad && !form_bad[sweep_cases[c].form] && reported++ < 60)
                 fprintf(stderr, "MISMATCH alias-edge sweep %s op=0x%08x %s state=%d S=0x%05x T=0x%05x D=0x%03x: %s\n",
                         sweep_forms[sweep_cases[c].form], sweep_cases[c].w, sweep_cases[c].alias, k,
@@ -4947,6 +6052,8 @@ int main(void) {
     bad |= check_pspautotests_vsbn();
     bad |= check_pspautotests_vt5551_vt5650();
     bad |= check_pspautotests_byte_unpack_sizes();
+    bad |= check_pspautotests_prefixes();
+    bad |= check_vfpu_prefix_forms_measured();
     bad |= check_cop2_control_transfers();
     bad |= check_vfpu_cc_write_mask();
     bad |= check_vcmp_denormal_operands();
@@ -4960,7 +6067,7 @@ int main(void) {
     bad |= check_vfpu_compare_measured_words();
     bad |= check_vscmp_hle_issues_cells();
     bad |= check_vrexp2_measured_words();
-    bad |= check_reserved_cmov_form();
+    bad |= check_vcmov_condition_seven();
     bad |= check_vfpu3_compare_forms();
     bad |= check_mfvc_zero_is_noop();
     bad |= check_vrot_overlap();

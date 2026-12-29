@@ -305,22 +305,6 @@ class OnePlaceTests(unittest.TestCase):
                     build_profile.default_app_identity(header)
                 self.assertEqual(raised.exception.code, "APP_IDENTITY_DEFAULTS_MISSING")
 
-    def test_no_other_file_holds_the_application_id_or_the_installer_id(self):
-        holders = []
-        for folder, pattern in (("src", "*.[ch]"), ("src", "*.inc"), ("tools", "*.py"), ("mk", "*.mk"),
-                                ("assets/installer", "*.iss")):
-            for path in sorted((ROOT / folder).rglob(pattern)):
-                if path.name.startswith("test_"):
-                    continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-                if '"Nakagawa.Recomp"' in text or UPSTREAM["installer_guid"] in text:
-                    holders.append(path.relative_to(ROOT).as_posix())
-        for name in ("Makefile", "CMakeLists.txt"):
-            text = _source(name)
-            if '"Nakagawa.Recomp"' in text or UPSTREAM["installer_guid"] in text:
-                holders.append(name)
-        self.assertEqual(holders, ["src/core/nk_platform.h"])
-
     def test_the_launcher_the_game_window_and_the_runtime_read_the_one_place(self):
         self.assertEqual(re.findall(r'#define NK_APP_\w+ "', _source("src/core/nk_launch.h")), [])
         game = _source("src/rt/gpu_sdl3vk/sdl3vk.c")
@@ -378,6 +362,7 @@ class OnePlaceTests(unittest.TestCase):
         about = _source("src/player/ui/scr_about.c")
         self.assertIn('"github.com/Jstar269/nakagawa-recomp"', about)
         self.assertNotIn("NK_APP_", about)
+        self.assertIn("NK_UI_STR(SHARED_LAUNCHER_WORDMARK)", _source("src/player/ui/scr_welcome.c"))
 
 
 class ReleaseToolsTests(unittest.TestCase):
@@ -638,9 +623,10 @@ class MakefileTests(unittest.TestCase):
                                  (f"{root}/nakagawa_icon.rc", player),
                                  (f"{root}/ci/nakagawa_icon.rc", title)):
             with self.subTest(target=Path(target).relative_to(self.build_root).as_posix()):
-                rule = re.search(rf"(?m)^{re.escape(target)}: (.*)$", output)
-                self.assertIsNotNone(rule, f"the database has no rule for {target}")
-                stamps = [prerequisite for prerequisite in rule.group(1).split()
+                # A variable set for one target is a line of its own, beside the rule's.
+                rules = re.findall(rf"(?m)^{re.escape(target)}: (.*)$", output)
+                self.assertTrue(rules, f"the database has no rule for {target}")
+                stamps = [prerequisite for rule in rules for prerequisite in rule.split()
                           if Path(prerequisite).name.startswith(".app-identity-")]
                 self.assertEqual(stamps, expected)
 

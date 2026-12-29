@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,45 @@ import hle_sources  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
+
+
+def _code(path: str) -> str:
+    """The file's C code without comments and string literals."""
+    text = (ROOT / path).read_text(encoding="utf-8")
+    return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+
+
+class LiteLinkTests(unittest.TestCase):
+    def test_presenter_defines_every_gui_function_the_driver_uses(self) -> None:
+        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c, and no hosted
+        job builds that link."""
+        recipe = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("src/platform/n3ds/lite_present.c", recipe)
+        self.assertNotIn("src/rt/gui.c", recipe)
+        driver = _code("src/rt/driver.c")
+        variables = set(re.findall(r"\b(gui_\w+)\s*=[^=]", driver))
+        used = set(re.findall(r"\bgui_\w+", driver)) - variables
+        defined = set(re.findall(r"^(?!static\b)[A-Za-z_][\w \t*]*?\b(gui_\w+)\([^;{}]*\)\s*\{",
+                                 _code("src/platform/n3ds/lite_present.c"), flags=re.M))
+        self.assertIn("gui_init", used)
+        self.assertEqual(sorted(used - defined), [], "undefined in the New 3DS link")
+
+
+class LiteDialogContractTests(unittest.TestCase):
+    def test_an_unseen_question_on_the_device_is_answered_no(self) -> None:
+        """A person holds the 3DS and Lite draws no dialogs, so its dialog host goes through the
+        shared rule that gives an unseen question No (dialog-ui-selftest runs the rule; this file
+        cannot be compiled without libctru)."""
+        presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+        self.assertIn("int gui_dialog_host(void) { return sr_dialog_ui_host_undrawn(s_ready); }", presenter)
+        self.assertEqual(len(re.findall(r"\bint gui_dialog_host\(void\)", presenter)), 1)
+        build = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("src/rt/dialog_ui.c", build)
+        rule = (ROOT / "src/rt/dialog_ui.c").read_text(encoding="utf-8")
+        body = rule.split("int sr_dialog_ui_host_undrawn(int person) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("== DIALOG_UI_UNSHOWN)", body)
+        self.assertIn("sr_dialog_ui_abandon(", body)
+        self.assertTrue(body.rstrip().endswith("return 0;"))
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
@@ -371,13 +411,13 @@ int main(void) {
         code = (ROOT / "src/rt/sched.c").read_text(encoding="utf-8")
         start = code.index("static int32_t s_sched_thread_priority;")
         timer = code[start:code.index("\n}\n", start) + 3]
-        body = code[code.index("static int SDLCALL sched_preempt_timer_main("):]
+        body = code[code.index("static int NK_THREAD_CALL sched_preempt_timer_main("):]
         self.assertIn("sched_preempt_timer_above_scheduler();", body[:body.index("while (!s_preempt_timer_quit)")])
         # The scheduler's priority must be read after it was raised: before that it is the program's
         # own, and the timer would end up weaker than the scheduler. The start's lines as written.
-        begin = code.index("#if SCHED_HOST_SDL3\n", code.index("void sched_preempt_timer_start(void) {"))
+        begin = code.index("#if NK_HOST_THREADS\n", code.index("void sched_preempt_timer_start(void) {"))
         begin = code.index("\n", begin) + 1
-        read = code[begin:code.index("    s_preempt_timer_mutex = SDL_CreateMutex();", begin)]
+        read = code[begin:code.index("    s_preempt_timer_mutex = nk_mutex_create();", begin)]
         harness = r"""
 #define __3DS__ 1
 #include <assert.h>
@@ -392,7 +432,8 @@ static s32 asked;
 static Handle asked_for;
 static Result svcSetThreadPriority(Handle thread, s32 priority) { asked_for = thread; asked = priority; return 0; }
 static s32 scheduler_priority = 0x30;   /* as the program starts */
-static void sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; }
+static int s_host_long_sleep;
+static int sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; return 0; }
 static Result svcGetThreadPriority(s32 *out, Handle thread) { (void)thread; *out = scheduler_priority; return 0; }
 """ + timer + "static void scheduler_starts(void) {\n" + read + r"""}
 int main(void) {
@@ -419,8 +460,6 @@ int main(void) {
         self.assertIn("lite_show_stop(reason);", body("static int fail_start("))
         self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap_exit("))
         self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap__Exit("))
-        # An immediate exit runs no exit handler, so it ends the scheduler's timer thread itself.
-        self.assertIn("sched_preempt_timer_stop();", body("_Noreturn void __wrap__Exit("))
         main = body("int main(void)")
         self.assertIn('lite_show_stop("LITE_SD_LOG_UNAVAILABLE");', main)
         self.assertIn('fail_start("LITE_NEW_3DS_REQUIRED")', main)
@@ -431,6 +470,18 @@ int main(void) {
         self.assertIn("aptMainLoop()", screen)
         # The title log device records the last named line for codes the screen does not know.
         self.assertIn("nk_lite_track_named(&named_line, bytes, size);", body("static ssize_t lite_log_write("))
+
+    def test_immediate_exit_stops_host_threads_before_releasing_memory(self) -> None:
+        code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
+        start = code.index("_Noreturn void __wrap__Exit(")
+        body = code[start:code.index("\n}\n", start)]
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", " ", body, flags=re.S)   # a call in a comment is no call
+        # _Exit skips atexit. A disc read must also end before finish_log unmounts RomFS.
+        self.assertLess(body.index("finish_log();"), body.index("__real__Exit(result);"))
+        for call in ("sched_preempt_timer_stop();", "sched_host_work_stop();", "sr_audio_cleanup();"):
+            with self.subTest(call=call):
+                self.assertIn(call, body)
+                self.assertLess(body.index(call), body.index("finish_log();"))
 
     def test_stop_screen_shows_the_code_and_waits_for_start(self) -> None:
         # lite_show_stop and lite_stop_if_failed as written, over libctru stand-ins that record

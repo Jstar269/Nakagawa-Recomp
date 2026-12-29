@@ -21,14 +21,18 @@ job already uses, which is where the POSIX half actually means something.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
 import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from typing import ClassVar, cast
 from unittest import mock
@@ -92,6 +96,7 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        *(("-D_DARWIN_C_SOURCE",) if sys.platform == "darwin" else ()),
         # As the make and CMake builds of test_player_state set them, for every object it links:
         # without all three the test leaves cases out and reports a skip (#5236, #5852).
         "-DNK_TITLE_MANIFEST_TEST_SEAMS", "-DNK_SAVES_TEST_SEAMS", "-DNK_PLAYER_STATE_TEST_SEAMS",
@@ -113,6 +118,7 @@ def _build_and_run(
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
     passed_marker: str | None = None,
+    args: tuple[str, ...] = (),
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -170,7 +176,7 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    return _run_harness([str(out)], env, test_case, test_source, profile, extra_runs,
+    return _run_harness([str(out), *args], env, test_case, test_source, profile, extra_runs,
                         passed_marker)
 
 
@@ -189,7 +195,9 @@ def _run_harness(
     so a test that drives this with a real command covers the delegation that carries the
     contract to the real harnesses.
     """
-    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    # The limit ends a hang only: test_player_state, with every saves case, took 397 s on a busy
+    # Windows 11 PC (2026-12-27).
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1200)
     return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
                                passed_marker)
 
@@ -261,6 +269,7 @@ def _function_body(source: str, head: str) -> str:
 #: gui.c's GDI window functions, run hidden and read back (test_gdi_window_shows_the_whole_title).
 _GDI_CAPTION_HARNESS = r'''
 #include "recomp.h"
+#include "dialog_ui.h"
 #include <windows.h>
 #include <wchar.h>
 static void gui_render_notice_dismiss(void) {}
@@ -295,6 +304,16 @@ int main(void) {
     failed += check("Ast\xe9rix", L"Nakagawa Recomp");
     return failed != 0;
 }
+'''
+
+
+#: What gui.c takes from SDL3 in a build without Vulkan, so that the question test needs no SDL3.
+_SDL_CLOCK = r'''
+#include <stdint.h>
+#include <windows.h>
+static inline uint64_t SDL_GetTicksNS(void) { return GetTickCount64() * 1000000ull; }
+static inline void SDL_DelayPrecise(uint64_t ns) { Sleep((DWORD)(ns / 1000000u)); }
+static inline const char *SDL_GetCurrentVideoDriver(void) { return NULL; }
 '''
 
 
@@ -412,6 +431,205 @@ class HarnessExitContractTests(unittest.TestCase):
         self.assertNotIn("subprocess.run([str(out)]", body)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux")
+@unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: no gcc on PATH")
+class ConsoleHostTests(unittest.TestCase):
+    def test_latency(self) -> None:
+        """#3406 host reserve with the PSP-HLE-AUDIO-REST-002 regular channel offset."""
+        with tempfile.TemporaryDirectory() as scratch:
+            exe = Path(scratch) / "latency"
+            subprocess.run(["gcc", "-std=gnu11", "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
+                            "-include", hle_sources.defining_file("audio_host_hold_frames"), "-ffunction-sections",
+                            "-fdata-sections", "-Wl,--gc-sections", "-x", "c", "-", "-o", str(exe)],
+                           input=r"""
+#include <assert.h>
+int sr_audio_host_pull_frames(void) { return 441; }
+int main(void) {
+    assert(audio_host_hold_frames(0, 256) == 441 + 736 - 256 - 64);
+    sr_audio_set_latency_frames(4410);
+    assert(audio_host_hold_frames(0, 256) == 441 + 4410 - 256 - 64);
+    sr_audio_set_latency_frames(441);
+    assert(audio_host_hold_frames(0, 256) == 441 + 441 - 256 - 64);
+}
+""", cwd=ROOT, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_software_runtime(self) -> None:
+        """Host contract #3406. No title, device, SDL, Vulkan or process launcher."""
+        sources = subprocess.check_output(
+            [sys.executable, "tools/hle_sources.py", "--software"], cwd=ROOT, text=True).splitlines()
+        with tempfile.TemporaryDirectory() as scratch:
+            exe = Path(scratch) / "host"
+            (Path(scratch) / "host_threads.h").write_text(r"""
+#include <pthread.h>
+#include <time.h>
+#include <threads.h>
+typedef pthread_mutex_t NkHostMutex;
+typedef pthread_cond_t NkHostCondition;
+typedef thrd_t NkHostThread;
+typedef thrd_t NkHostThreadID;
+#define NK_THREAD_CALL
+#define nk_lock pthread_mutex_lock
+#define nk_unlock pthread_mutex_unlock
+#define nk_wait pthread_cond_wait
+#define nk_signal pthread_cond_signal
+#define nk_broadcast pthread_cond_broadcast
+#define nk_thread_id thrd_current
+#define nk_thread_join(t) thrd_join(*(t), NULL)
+#define nk_mutex_destroy pthread_mutex_destroy
+#define nk_condition_destroy pthread_cond_destroy
+#define nk_high_priority() 0
+#define nk_thread_error() "no priority change"
+#define nk_video_driver() NULL
+static NkHostMutex *nk_mutex_create(void) {
+    static NkHostMutex m = PTHREAD_MUTEX_INITIALIZER;
+    return &m;
+}
+static NkHostCondition *nk_condition_create(void) {
+    static NkHostCondition c = PTHREAD_COND_INITIALIZER;
+    return &c;
+}
+static NkHostThread *nk_thread_create(thrd_start_t fn, const char *name, void *arg) {
+    static NkHostThread t;
+    return thrd_create(&t, fn, arg) == thrd_success ? &t : NULL;
+}
+static void nk_delay_ns(uint64_t ns) {
+    struct timespec t = {ns / 1000000000, ns % 1000000000};
+    thrd_sleep(&t, NULL);
+}
+#define nk_delay_precise nk_delay_ns
+static void nk_wait_ms(NkHostCondition *c, NkHostMutex *m, int ms) {
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    t.tv_nsec += ms * 1000000L;
+    t.tv_sec += t.tv_nsec / 1000000000;
+    t.tv_nsec %= 1000000000;
+    pthread_cond_timedwait(c, m, &t);
+}
+""", encoding="ascii")
+            subprocess.run([sys.executable, "tools/title_runtime_config.py", "--output",
+                            f"{scratch}/sr_title_config.h"], cwd=ROOT, check=True)
+            subprocess.run(["gcc", "-std=gnu11", "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
+                            f"-I{scratch}", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                            '-DNK_SCHED_HOST_HEADER="host_threads.h"', "-DSR_HOST_CLOCK=test_clock",
+                            "-DSR_CORO_HOST_STACK", "-DSR_RUNTIME_LIBRARY", "-DSR_SOFTWARE_ONLY",
+                            "-DSR_NULL_HOST", "-DSR_OFFLINE_ONLY", "-DSR_CD_FAT", "-DSR_CD_TEST_FAT",
+                            "-DNK_NEWLIB_MEMALIGN",
+                            "-DSR_GUEST_CORO_STACK_SIZE=4194304", "-DSR_PUBLIC_SAFE",
+                            *sources, "src/rt/harness_stubs.c", "src/core/nk_platform_n3ds.c",
+                            f'-DNK_NEWLIB_DATA="{scratch}/app"', "-x", "c", "-", "-lm", "-o", str(exe)],
+                           input=r"""
+#define _GNU_SOURCE
+#include "hle_internal.h"
+#include "sr_coro.h"
+#include <assert.h>
+#include <sys/mman.h>
+#include <pthread.h>
+static int allocated, deny;
+uint64_t test_clock(void) { return 123456789; }
+static void mark(void *p) { *(int *)p = 1; }
+void *sr_coro_host_alloc(size_t bytes, size_t guard) {
+    if (deny) return NULL;
+    assert(guard >= 65536 && bytes - guard == 4194304);
+    void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(map != MAP_FAILED && !mprotect(map, guard, PROT_NONE));
+    ++allocated;
+    return map;
+}
+void sr_coro_host_free(void *map, size_t bytes) {
+    assert(!munmap(map, bytes));
+    --allocated;
+}
+int sr_coro_host_bounds(void **low, size_t *size) {
+    pthread_attr_t attr;
+    assert(!pthread_getattr_np(pthread_self(), &attr));
+    assert(!pthread_attr_getstack(&attr, low, size));
+    pthread_attr_destroy(&attr);
+    return 1;
+}
+static void child(void *arg) {
+    size_t left;
+    assert(allocated == 1 && sr_coro_stack_remaining(&left) && left && left < 4194304);
+    sr_coro_switch(arg);
+}
+int sr_cd_fat_commit(const char *dir) { return strcmp(dir, getenv("SR_MEMSTICK")); }
+static int entered;
+static void entry(CpuState *cpu) {
+    assert(cpu->pc == 0x08800000 && MEM_R8(cpu->pc) == 42);
+    entered = 1;
+}
+void sr_register_all(void) {
+    assert(sr_exec_span_register(0x08800000, 0x08800004));
+    sr_register(0x08800000, entry);
+}
+int main(int argc, char **argv) {
+    char dir[4096];
+    assert(!NK_HAS_SPAWN && nk_platform_get_path(NK_PATH_LOGS, dir, sizeof dir));
+    assert(nk_platform_dir_exists(dir) && !nk_platform_mkdir_p(NK_NEWLIB_DATA "/../escape"));
+    assert(sched_host_now_ns() == test_clock());
+    int ran = 0;
+    SrHostWork *work = sched_host_work_submit(mark, NULL, &ran);
+    assert(work);
+    while (!sched_host_work_done(work)) sched_yield();
+    sched_host_work_finish(work);
+    sched_host_work_stop();
+    assert(ran);
+    assert(SR_GUEST_CORO_STACK_SIZE == 4194304);
+    SrCoro *parent = sr_coro_main();
+    assert(parent);
+    deny = 1;
+    assert(!sr_coro_create(child, parent, SR_GUEST_CORO_STACK_SIZE));
+    deny = 0;
+    SrCoro *c = sr_coro_create(child, parent, SR_GUEST_CORO_STACK_SIZE);
+    assert(c);
+    sr_coro_switch(c);
+    sr_coro_destroy(c);
+    assert(!allocated);
+    assert(sr_audio_init() < 0 && sr_audio_queued(0) < 0 && !sr_audio_host_pull_frames());
+    uint8_t x, y;
+    gui_analog(&x, &y);
+    assert(x == 128 && y == 128 && !gui_on() && !gui_present(0, 0, 0));
+    assert(!gui_headless_acceptance_ready() && !gui_pause_presenter());
+    assert(sr_host_data_prepare() == SR_DATA_STATE_READY && sr_host_data_entry_count() == 1);
+    FILE *f;
+    uint32_t size;
+    assert(data_loose_file_open("one.bin", &f, &size) == 1 && size == 4 && fgetc(f) == 42);
+    fclose(f);
+    sr_cd_root root;
+    assert(!strcmp(sr_cd_backend_name(), "newlib-fat"));
+    assert(sr_cd_root_open(sr_ms0_root(), &root) == SR_CD_OK);
+    assert(sr_cd_mkdir_leaf(&root, "..") == SR_CD_INVALID_PATH);
+    assert(sr_cd_open_file(&root, "", "one", SR_CD_FILE_READ_WRITE_NEW, &f) == SR_CD_OK);
+    assert(fputc(42, f) == 42 && !fclose(f));
+    assert(sr_cd_rename_file(&root, "one", "two") == SR_CD_OK);
+    assert(sr_cd_open_file(&root, "", "two", SR_CD_FILE_READ, &f) == SR_CD_OK);
+    assert(fgetc(f) == 42 && !fclose(f));
+    assert(sr_cd_sync_dir(&root, "") == SR_CD_OK);
+    assert(sr_cd_mkdir_leaf(&root, "PSP") == SR_CD_OK);
+    assert(sr_cd_sync_dir(&root, "PSP") == SR_CD_IO_ERROR);
+    SrRuntimeArgs args = {argc, argv, SR_GUEST_CORO_STACK_SIZE};
+    assert(sr_runtime_run(&args) == 2 && !entered);
+    args.stack_required = 0;
+    assert(sr_runtime_run(&args) == 2 && !entered);
+    args.stack_required = 1024;
+    assert(sr_runtime_run(&args) == 0 && entered);
+    return 0;
+}
+""", cwd=ROOT, text=True, check=True)
+            data = Path(scratch) / "data"
+            data.mkdir()
+            (data / "one.bin").write_bytes(b"*\0\0\0")
+            symbols = subprocess.check_output(["nm", "-u", str(exe)], text=True)
+            self.assertNotRegex(symbols, r"SDL_|gegpu_|posix_spawn|openat|fstatat|socket@")
+            run = subprocess.run([str(exe), "--image", "data/one.bin", "08800000", "08800000", "none", "none"],
+                                 cwd=scratch, text=True, capture_output=True,
+                                 env={"SR_MEMSTICK": f"{scratch}/stick", "SR_DATAROOT": str(data)})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("HOST_STACK_TOO_SMALL", run.stderr)
+            self.assertIn("HOST_STACK_BUDGET_UNAVAILABLE", run.stderr)
+            self.assertIn("done (hit_hle=0)", run.stderr)
+
+
 class NativeHostBackendTests(unittest.TestCase):
     _object_dir: ClassVar[Path]
     _objects: ClassVar[dict[str, Path]]
@@ -489,6 +707,9 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/rt/texrepl.c"] = _compile_object(
             cls, "src/rt/texrepl.c", "texrepl.o"
         )
+        cls._objects["src/rt/texrepl_dds.c"] = _compile_object(
+            cls, "src/rt/texrepl_dds.c", "texrepl_dds.o"
+        )
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
             "tests/native/test_player_state.c": ("-Isrc/player",),
@@ -552,6 +773,7 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/core/nk_cheats.c",
                 "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
+                "src/rt/texrepl_dds.c",
             ),
             extra_runs=(
                 ("--fonts-disc-action", str(disc)),
@@ -568,6 +790,72 @@ class NativeHostBackendTests(unittest.TestCase):
             extra_sources=("src/player/package_builder.c",),
         )
         self.assertIn("ALL PACKAGE BUILDER TESTS PASSED", stdout)
+
+    def test_native_transport_builds(self) -> None:
+        """Only the regression object contains the port switch and plain HTTP route."""
+        source = "src/player/package_builder.c"
+        normal = _compile_object(type(self), source, "normal.o", (
+            "-Isrc/player", "-DNK_UI_WITH_SDL3", "-UNK_PLAYER_STATE_TEST_SEAMS",
+            "-UNK_TITLE_MANIFEST_TEST_SEAMS", "-UNK_SAVES_TEST_SEAMS")).read_bytes()
+        test = self._objects[source].read_bytes()
+        for name in (b"package_builder_test_http_loopback", b"s_http_test_port"):
+            self.assertIn(name, test)
+            self.assertNotIn(name, normal)
+        for name in (b"NK_UI_TEST_HTTP_PORT", b"NK_UI_TEST_NATIVE_HTTP", b"package_http_test_loopback",
+                     b"127.0.0.1", "127.0.0.1".encode("utf-16le")):
+            self.assertNotIn(name, normal)
+
+    @unittest.skipUnless(_WINDOWS or sys.platform == "linux", "needs WinHTTP or libcurl")
+    def test_native_http(self) -> None:
+        """#4760. Only the native client can end the two stalled requests."""
+        requests: list[tuple[str, str, str]] = []
+        stalls: dict[str, float] = {}
+
+        class Server(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                requests.append((self.headers["Host"], self.path, self.headers["User-Agent"]))
+                start = time.monotonic()
+                if self.path == "/file":
+                    self.send_response(302)
+                    self.send_header("Location", "https://two.invalid/answer")
+                    self.end_headers()
+                    return
+                if self.path != "/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1" if self.path == "/answer" else "2")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                if self.path in ("/slow", "/cancel"):
+                    self.connection.settimeout(60)
+                    try:
+                        if self.connection.recv(1):
+                            return
+                    except ConnectionResetError:
+                        pass
+                    stalls[self.path] = time.monotonic() - start
+
+        with HTTPServer(("127.0.0.1", 0), Server) as server, socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                _build_and_run(self, "tests/native/test_package_builder.c", "test_package_builder",
+                               extra_sources=("src/player/package_builder.c",),
+                               args=("--native-http", str(server.server_port), str(closed.getsockname()[1])))
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, [(host + ".invalid", "/" + path, "NakagawaRecomp/Test")
+                                    for host, path in (("one", "file"), ("one", "file"), ("two", "answer"),
+                                                       ("one", "file"), ("one", "short"), ("one", "slow"),
+                                                       ("one", "cancel"))])
+        # The client gives up after 30 seconds. Its clock starts before the server's, by more on a busy computer.
+        self.assertGreaterEqual(stalls["/slow"], 25)
+        self.assertLess(stalls["/slow"], 45)
+        self.assertLess(stalls["/cancel"], 5)
 
     def test_public_pgf_reader(self) -> None:
         """Synthetic PGF reader contract on the current host compiler."""
@@ -854,7 +1142,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                              "thread that owns the perf counters")
         # The quit paths themselves end nothing; a deliberate fail-closed stop elsewhere in gui.c
         # would still be allowed (AGENTS.md section 6).
-        heads = ("void gui_pump(void) {",
+        heads = ("void gui_init(const char *title) {",
+                 "void gui_pump(void) {",
                  "static void gui_pump_sdl3(void) {",
                  "void gui_ace_vblank(uint32_t vcount) {",
                  "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {",
@@ -864,6 +1153,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
                  "static void gui_quit_request(void) {",
                  "static SrPauseFrame gui_pause_quit(void) {",
                  "int gui_stop_requested(void) {",
+                 "static void gui_graphics_restart(void) {",
                  "static void gui_renderer_lost_check(void) {")
         # A quit site that moves to another function takes this check with it.
         definition = ""
@@ -885,17 +1175,20 @@ class NativeHostExitSourceTests(unittest.TestCase):
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
         # quit helper, and the named stop of a renderer that turned terminal (#3741), after
-        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545); and a
+        # start the player closed while it waited for the window's surface (#5500).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
                  "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
+                 "if (back == 0) gui_quit_request();": 1,
                  "if (result == 0) gui_quit_request();": 1,
                  "if (!sdl3vk_poll()) return gui_pause_quit();": 1,
                  "if (presented == 0) return gui_pause_quit();": 1,
                  "gui_quit_request();\n        if (!gui_stop_requested()) s_pause_resume = 1;": 1,
-                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1}
+                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1,
+                 "gui_quit_request();\n                return;": 1}
         for site, count in sites.items():
             self.assertEqual(gui.count(site), count, f"quit site missing: {site}")
         self.assertEqual(gui.count("gui_quit_request();"),
@@ -968,8 +1261,9 @@ class NativeHostExitSourceTests(unittest.TestCase):
         create = gdi[gdi.index("s_hwnd = gdi_window_create(title,"):]
         self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
         self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
+        production = gui.split("/* A gate, not a debug aid: keep the assertions under release CFLAGS. */", 1)[0]
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
-            self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+            self.assertNotIn(call, production, f"{call} could show a window made hidden")
 
     def test_gdi_window_uses_no_ansi_window_function(self) -> None:
         """#5636: gui_init's title is UTF-8. One ANSI call among the class, the window, its default
@@ -981,7 +1275,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(ansi.findall(gui), [])
         for call in ("RegisterClassW(", "CreateWindowW(", "DefWindowProcW(", "PeekMessageW(",
                      "DispatchMessageW("):
-            self.assertEqual(gui.count(call), 1, call)
+            # HEAD added the GDI dialog's key drain and the selftest's quit drain.
+            self.assertEqual(gui.count(call), 3 if call == "PeekMessageW(" else 1, call)
 
     @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
     def test_gdi_window_shows_the_whole_title(self) -> None:
@@ -990,6 +1285,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         name for no title or one that is not UTF-8."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         functions = "\n".join(_function_body(gui, head) for head in (
+            "static int gdi_dialog_key(WPARAM key, LPARAM state) {",
+            "static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) {",
             "static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {",
             "static DWORD gdi_window_class_register(void) {",
             "static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {"))
@@ -1000,11 +1297,43 @@ class NativeHostExitSourceTests(unittest.TestCase):
         if cc is None:
             self.skipTest("TOOLCHAIN_MISSING: no C compiler")
         build = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "rt"),
-                                str(source), "-o", str(exe), "-luser32", "-lgdi32"],
+                                str(source), str(ROOT / "src/rt/dialog_ui.c"), str(ROOT / "src/rt/msgdialog_overlay.c"),
+                                "-o", str(exe), "-luser32", "-lgdi32"],
                                capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
+    def test_gdi_window_shows_a_question_before_the_first_picture(self) -> None:
+        """#5899: a build without Vulkan, its window hidden. The question of a game that has shown
+        no picture yet is drawn, early Enter does not answer it, and Right and Enter answer No.
+        A hidden run that does not ask for the dialogs keeps its answer at once."""
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc is None:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler")
+        tmp = Path(self.enterContext(scratch_dir.TemporaryDirectory(prefix="nk_backend_gdi_question_")))
+        (tmp / "SDL3").mkdir()
+        (tmp / "SDL3" / "SDL_timer.h").write_text(_SDL_CLOCK, encoding="ascii")
+        (tmp / "SDL3" / "SDL_video.h").write_text("", encoding="ascii")
+        exe = tmp / "gdi_question.exe"
+        # -flto, as in the manual's command: it drops the calls into the runtime this test never makes.
+        build = subprocess.run([cc, "-O2", "-flto", "-Wall", "-Wextra", "-DSR_DIALOG_UI_SELFTEST",
+                                "-DSR_GDI_DIALOG_SELFTEST", "-I", str(tmp), "-Isrc/rt", "-Isrc/core", "-Isrc/ui",
+                                "tests/native/dialog_ui_selftest.c",
+                                "src/rt/gui.c", "src/rt/dialog_ui.c", "src/rt/msgdialog_overlay.c",
+                                "src/core/nk_shared_helpers.c", "-o", str(exe), "-luser32", "-lgdi32"],
+                               cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        for show in ("1", None):
+            with self.subTest(SR_DIALOG_UI=show):
+                env = {name: value for name, value in os.environ.items() if not name.startswith("SR_")}
+                env["SR_WINDOW_HIDDEN"] = "1"
+                if show:
+                    env["SR_DIALOG_UI"] = show
+                run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("window_ready backend=gdi", run.stderr)
 
     def test_a_launch_that_needs_a_window_stops_when_none_opens(self) -> None:
         """#5083: gui_init is outside every native harness, so its wiring is pinned here (the
@@ -1110,6 +1439,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(frame.count("s_pause_base_upload = 0;"), 1,
                          "the base upload flag is cleared in more than one place")
         after_present = frame[frame.index("sdl3vk_present_overlay_layers("):]
+        self.assertIn("SDL3VK_OVERLAY_BUSY", after_present)
+        self.assertIn("gui_pause_settings_changed()", frame)
+        backend = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8")
+        for name in ("scaled", "layers"):
+            present = backend.split(f"int sdl3vk_present_overlay_{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertNotIn("UINT64_MAX", present)
+            self.assertNotIn("wait_present_frame(", present)
+            self.assertIn("overlay_acquire(", present)
         self.assertLess(after_present.index("if (presented == 1) {"),
                         after_present.index("s_pause_base_upload = 0;"))
         self.assertLess(after_present.index("s_pause_base_upload = 0;"),
@@ -1187,14 +1524,127 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
                       "notice failure fallback does not clear the menu layer to transparent and go on")
 
-        enter = _function_body(gui, "void gui_pause_enter(void) {")
-        create = enter.index("nk_overlay_host_create(")
-        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+        # Both menus load the pages in one place: the pause, and the menu over a running game (#5853).
+        load = _function_body(gui, "static void gui_pause_pages_load(void) {")
+        create = load.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", load[create:load.index(";", create)])
+        self.assertIn("gui_pause_pages_load();", _function_body(gui, "void gui_pause_enter(void) {"))
+        self.assertEqual(gui.count("    gui_pause_pages_load();\n"), 2)
 
         route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
         opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
         after_host = route.index("        return;\n    }\n", opened)
-        self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
+        self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
+                      route[after_host:])
+
+    def test_a_lost_graphics_device_takes_the_running_menus_drawing_with_it(self) -> None:
+        """#5857 with #5853: what draws the menu over a running game outlives the menu, so the
+        recovery must give it back before the device goes, and make it again for an open menu."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        release = _function_body(gui, "static void gui_graphics_release(void) {")
+        self.assertLess(release.index("ace_ui_destroy(s_running_ui);\n    s_running_ui = NULL;"),
+                        release.index("gegpu_shutdown();"))
+        self.assertIn("if (s_running_menu) (void)gui_running_menu_make();",
+                      _function_body(gui, "static int gui_graphics_make(void) {"))
+
+    def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
+        """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
+
+        No self-test builds that function, and a row whose lines a merge of gui.c drops is gone from
+        both menus without an error. So every field of NkOverlayModel is set there, once, but for those
+        the page host sets itself, and both menus take the model from there.
+        MUTANT: drop one model.render_scale line -- the first check names the field.
+        """
+        rt = ROOT / "src" / "rt"
+
+        def code(*parts: str) -> str:
+            text = rt.joinpath(*parts).read_text(encoding="utf-8")
+            return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+        header, host, gui = code("overlay", "nk_overlay.h"), code("overlay", "overlay_host.c"), code("gui.c")
+        end = header.index("} NkOverlayModel;")
+        members = header[header.rindex("typedef struct", 0, end):end].partition("{")[2]
+        # A plain field, an array, or a function pointer: bool (*cheat_info)(size_t index, ...);
+        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*|\)\s*\([^;]*\)\s*)?;", members)
+        self.assertLessEqual({"render_scale", "cheat_info"}, set(fields))
+        self.assertEqual(len(fields), members.count(";"), "a field of NkOverlayModel is not read here")
+
+        model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")
+        for field in fields:
+            if re.search(rf"\bmodel->{field} = ", host):
+                continue   # the page host's own: the layout's size, and whether a pad is connected
+            with self.subTest(field=field):
+                given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
+                self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")
+        # What says that the game runs on (#5853), and the Render scale row (#3391): the scale in force, a
+        # refused change's note, and who keeps it.
+        for line in ("model.running = s_running_menu != 0;",
+                     "model.render_scale = gui_pause_render_scale_row();",
+                     "model.render_scale_note = s_pause_render_scale_note;",
+                     "model.render_scale_saved = gui_pause_render_scale_saved();"):
+            self.assertIn(line, model)
+
+        for menu, head, show in (
+            ("the pause", "static int gui_pause_compose(int w, int h, int rgba) {", "nk_overlay_host_draw("),
+            ("the menu over a running game", "static const NkUiDrawList *gui_running_pages_build(float *density) {",
+             "nk_overlay_host_build("),
+        ):
+            with self.subTest(menu=menu):
+                pages = gui[gui.index(head):]
+                pages = pages[:pages.index("\n}\n")]
+                shown = pages.index(show)
+                self.assertIn("model = gui_pause_model();", pages[:shown])
+                self.assertIn("&model", pages[shown:pages.index(";", shown)])
+
+
+class VulkanPortabilitySourceTests(unittest.TestCase):
+    """#3390: only macOS may ask the Vulkan loader for portability drivers (MoltenVK). On another
+    system the loader could list a translation driver next to the real one. The lifecycle selftest
+    checks the presenter's own instance; the standalone Vulkan tests make instances nothing reads
+    back, so every request in the C sources is pinned to an __APPLE__ branch here."""
+
+    _REQUEST = re.compile(r'"VK_KHR_portability_enumeration"|\(VkInstanceCreateFlags\)\s*0x0*1u?\b|'
+                          r"VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME|"
+                          r"VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR")
+
+    @classmethod
+    def _requests(cls, source: str) -> list[tuple[int, bool]]:
+        """Each line that names the extension or its flag, and whether only Apple compiles it."""
+        found: list[tuple[int, bool]] = []
+        branches: list[bool] = []
+        for number, line in enumerate(source.splitlines(), 1):
+            directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)", line)
+            if directive is None:
+                if cls._REQUEST.search(line):
+                    found.append((number, any(branches)))
+                continue
+            word, condition = directive.group(1), directive.group(2).split("/*")[0].strip()
+            if word in ("elif", "else", "endif"):
+                branches.pop()
+            if word != "endif":
+                branches.append(condition == "defined(__APPLE__)" or
+                                (word == "ifdef" and condition == "__APPLE__"))
+        return found
+
+    def test_the_scan_tells_an_apple_branch_from_the_others(self) -> None:
+        use = 'ext = "VK_KHR_portability_enumeration";'
+        source = "\n".join((use, "#if defined(__APPLE__)", "#if 1", use, "#endif", "#else", use,
+                            "#endif", "#ifndef __APPLE__", use, "#elif defined(__APPLE__)", use, "#endif", use))
+        self.assertEqual([apple for _, apple in self._requests(source)],
+                         [False, True, False, False, True, False])
+
+    def test_only_apple_builds_ask_for_portability_drivers(self) -> None:
+        asking: set[str] = set()
+        for folder in ("src", "tests/native"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".h", ".inc", ".m", ".mm", ".cpp"):
+                    continue
+                name = path.relative_to(ROOT).as_posix()
+                for number, apple in self._requests(path.read_text(encoding="utf-8", errors="replace")):
+                    asking.add(name)
+                    self.assertTrue(apple, f"{name}:{number} asks for portability drivers outside __APPLE__")
+        self.assertIn("src/rt/gpu_sdl3vk/sdl3vk.c", asking, "the presenter no longer asks on macOS (MoltenVK)")
+        self.assertIn("tests/native/test_nk_ui_vk.c", asking, "the UI Vulkan test no longer asks on macOS")
 
 
 class NativeHostSetupGuardTests(unittest.TestCase):

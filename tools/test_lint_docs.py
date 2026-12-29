@@ -260,6 +260,41 @@ class TestDocFreshnessLinter(unittest.TestCase):
             self.assertTrue(any(error.endswith(f"missing repository-relative link target: {name}")
                                 for error in errors), (name, errors))
 
+    def test_a_linked_badge_whose_alt_text_ends_in_a_bracket_is_relocated_once(self) -> None:
+        """#5553: the packaged README got source/source/... for an image after "(Experimental)]"."""
+        badge = "[![Platform: A (Experimental)](docs/a.svg)](docs/B.md) ![C (d)](docs/c.svg)"
+        self.assertEqual(
+            lint_docs.relocate_doc_links(badge, "source"),
+            "[![Platform: A (Experimental)](source/docs/a.svg)](source/docs/B.md) ![C (d)](source/docs/c.svg)")
+
+    def test_parentheses_in_a_badge_do_not_hide_its_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            remote = 'https://example.org/a.svg "Release (beta)"'
+            for image, staged in ((remote, remote), ("a(v2).svg", "source/a(v2).svg"),
+                                  ("<a (v2).svg> (title)", "<source/a (v2).svg> (title)")):
+                with self.subTest(image=image):
+                    badge = f"[![A]({image})](missing(v2).md)"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing(v2).md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A]({staged})](source/missing(v2).md)")
+
+    def test_an_escaped_quote_in_a_title_does_not_hide_the_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            for title in (r'"a \"quote\""', r"'it\'s'", r"(a \) b)", '"plain"'):
+                with self.subTest(title=title):
+                    badge = f"[![A](https://example.org/a.svg)](missing.md {title})"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing.md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A](https://example.org/a.svg)](source/missing.md {title})")
+
     def test_a_link_differing_only_in_letter_case_is_rejected(self) -> None:
         """Failing-before on a case-insensitive file system: docs/setup.md found docs/SETUP.md."""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2191,6 +2226,25 @@ class TestDigestInventory(unittest.TestCase):
                              [f"{DIGEST_DOC}: missing; it holds the digest inventory"])
 
 
+class TestPpssppComparisons(unittest.TestCase):
+    def test_texture_pack_differences(self) -> None:
+        # PPSSPP v2.0 (30ac244e), IniFile.cpp, TextureReplacer.cpp and ReplacedTexture.cpp.
+        page = (ROOT / "docs/ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        pack = " ".join(page.split("**The pack.**", 1)[1].split("**How it draws.**", 1)[0].split())
+        for rule in ("first identical key", "skips a line containing `|`", "zero or over 8192",
+                     "separate 32-bit field", "no password for encrypted entries", "bundled libpng17"):
+            with self.subTest(rule=rule):
+                self.assertTrue(rule in pack, f"Missing texture pack rule: {rule}")
+        self.assertNotIn("PPSSPP uploads them", pack)
+
+    def test_sas_gain_scope(self) -> None:
+        # PSP-SAS-003 and PPSSPP v2.0 Core/HLE/sceSas.cpp, _sceSasCoreWithMix.
+        page = (ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8")
+        audio = next(line for line in page.splitlines() if line.startswith("| Audio output (SAS"))
+        self.assertIn("PSP-SAS-003", audio)
+        self.assertNotIn("mix gain follow PPSSPP", audio)
+
+
 class RecompListingMetadataTests(unittest.TestCase):
     """.recomp.json is published metadata recomp.fyi consumes; its notes must say what
     README.md's Legal section says, not deny what the player does with the user's own disc."""
@@ -2210,6 +2264,7 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertIn("decrypts your own disc locally", notes)
         self.assertIn("it is built to refuse PSP system software", notes)
         for text in (readme, notes):
+            self.assertIn("refuse PSP system software when opening a game", text)
             self.assertNotIn("never decrypts firmware", text)
         # The key claim names the console-bound keys the project never ships, not the public
         # game key tables src/core/nk_psp_builtin_keys.c does ship.

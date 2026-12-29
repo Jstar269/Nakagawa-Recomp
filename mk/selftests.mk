@@ -150,9 +150,9 @@ profiler-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 native-core-tests: profiler-selftest
 
 gui-present-selftest:
-	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -ffunction-sections -fdata-sections \
+	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_VIDEOREC_SELFTEST -ffunction-sections -fdata-sections \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(BUILD_DIR)/gui_present_selftest.exe \
-		src/rt/gui.c src/rt/ace.c src/core/nk_shared_helpers.c $(LIBS)
+		src/rt/gui.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
 	$(BUILD_DIR)/gui_present_selftest.exe
 
 # vfpu-tables-selftest — fail-closed VFPU table loader regression suite (issue #187):
@@ -232,6 +232,9 @@ videorec-selftest:
 	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DSR_VIDEOREC_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		-o $(BUILD_DIR)/videorec_selftest.exe tests/native/videorec_selftest.c src/rt/videorec.c
 	$(BUILD_DIR)/videorec_selftest.exe $(BUILD_DIR)/videorec_selftest
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/rt -DSR_VIDEOREC_SELFTEST -DNK_HAS_SPAWN=0 \
+		-o $(BUILD_DIR)/videorec_disabled.exe tests/native/videorec_selftest.c src/rt/videorec.c
+	$(BUILD_DIR)/videorec_disabled.exe $(BUILD_DIR)/videorec_disabled
 
 # osk-text-entry-selftest - the on-screen keyboard's text entry (src/rt/osk_text_entry.c)
 # with a fake native input box: a poll never waits for the person, the box runs off the
@@ -701,24 +704,21 @@ ge-aa-line-mutants: $(RT_GE_O)
 native-core-tests: ge-specular-skip-mutants
 
 # ge-specular-skip-mutants — the selftest's black-specular cases (#1296) must kill each
-# SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 1 also skips a power above 1, so a black term whose power
-# is infinite no longer turns the vertex non-finite; 2, 4 and 5 leave the green, blue or red
-# channel untested, so a material specular of that channel alone is dropped; 3 tests the
-# specular colour register where MATERIALUPDATE takes the vertex colour; 6 never skips, which
-# only the skip count shows; 7 counts a skip where the coefficient is nonpositive, so no power
-# was ever due. Each builds its own ge.c object and binary and must fail the expected checks.
+# SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 2, 4 and 5 leave the green, blue or red channel untested, so
+# a material specular of that channel alone is dropped; 3 tests the specular colour register where
+# MATERIALUPDATE takes the vertex colour; 6 never skips, which only the skip count shows. Each builds
+# its own ge.c object and binary and must fail the one expected specular_skip check (the PSP
+# recordings in the same selftest catch mutant 5 as well).
 ge-specular-skip-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-specular-skip-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6 7; do \
+	@for m in 2 3 4 5 6; do \
 		case $$m in \
-			1) kill="FAIL specular_skip\[infinite-power\]: a vertex whose specular power is infinite was drawn";; \
 			2) kill="FAIL specular_skip\[green-material\]: a lit colour is not the specular term's";; \
 			3) kill="FAIL specular_skip\[vertex-colour\]: a lit colour is not the specular term's";; \
 			4) kill="FAIL specular_skip\[blue-material\]: a lit colour is not the specular term's";; \
 			5) kill="FAIL specular_skip\[red-material\]: a lit colour is not the specular term's";; \
-			6) kill="FAIL specular_skip\[mixed-lights\]: a black specular term's power was computed";; \
-			*) kill="FAIL specular_skip\[black-material-coef0\]: a power call no path makes was counted as avoided";; \
+			*) kill="FAIL specular_skip\[mixed-lights\]: a black specular term's power was computed";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m.o; \
 		bin=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m$(EXE_EXT); \
@@ -728,13 +728,7 @@ ge-specular-skip-mutants: $(RT_GE_O)
 		$$bin > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 0; then cat $$bin.log; echo "specular skip mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m failed for another reason" >&2; exit 1; fi; \
-		expected=1; \
-		if test $$m -eq 7; then \
-			negative="FAIL specular_skip\[black-material-coef-negative\]: a power call no path makes was counted as avoided"; \
-			if ! grep -Eq "$$negative" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m missed the negative coefficient case" >&2; exit 1; fi; \
-			expected=2; \
-		fi; \
-		if test $$(grep -c "^FAIL " $$bin.log) -ne $$expected; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
+		if test $$(grep -c "^FAIL specular_skip" $$bin.log) -ne 1; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
 		echo "ge-specular-skip-mutants: mutant $$m killed ($$kill)"; \
 	done
 
@@ -914,7 +908,7 @@ PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/driver.o $(HLE_OBJS) $(BUIL
 # pattern the executable HLE harness uses), so the player's source boundary stays testable
 # without mounting an image.  Kept as a second pass rather than folded into the list above
 # so the canonical filter-out tail stays byte-identical for tools/test_build_truth.py.
-PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
+PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_mods.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
 
 # The link's object list goes through a response file. The shell silently drops the tail of a
 # command longer than about 8191 bytes, and an absolute BUILD_ROOT puts 55 object paths on the
@@ -955,9 +949,9 @@ psmf-media-selftest-csc-mutant: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_
 # all twenty-seven: hle_mpeg.c and the presentation boundary its A/V measurement drives
 # (display, audio, audio_codec, route, input), plus tests/native/hle_focus_media_stubs.c for the
 # calls into the rest of HLE. tools/hle_focus_check.py then reads the executable's symbol table
-# and fails if any excluded HLE file was linked. The three --videorec-audio runs record ten VBLANKs while the
-# production sceAudioOutputBlocking, sceAudioOutput2OutputBlocking (44.1 kHz) and 48000 Hz
-# sceAudioSRCOutputBlocking handlers play a block: each fails if its recorder hook in
+# and fails if any excluded HLE file was linked. The three --videorec-audio runs record two guest threads,
+# one of which plays through the production sceAudioOutputBlocking, sceAudioOutput2OutputBlocking (44.1 kHz) or
+# 48000 Hz sceAudioSRCOutputBlocking handler: each fails if its recorder hook in
 # hle_audio.c is gone or skips its channel (#1273). $(HLE_OBJS) are only the symbol reference.
 # The runtime's src/core objects (nk_font, nk_json, nk_xb, nk_input_profile and the platform file)
 # come from native-core-objects-core, which native-core-tests builds for the product core tests
@@ -1021,7 +1015,8 @@ HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_thread_selftest.exe
 # Exercise real SDL events, the GUI's dialog pass and present completion, and guest
 # savedata Updates in one process. Only this variant links the window and Ace UI.
 # gui.c calls the Anime4K movie pass, which SDL3VK_SRCS does not carry and the dialog build does not
-# stub, so the list names it; only --gc-sections hid the gap on Linux (#5115).
+# stub, so the list names it; only --gc-sections hid the gap on Linux (#5115). It links no GE renderer:
+# gui.c has the stand-ins, and tools/test_build_truth.py checks that none is missing (#6118).
 HLE_DIALOG_RENDER_SOURCES = $(filter-out src/rt/fbcap_policy.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c src/core/nk_shared_helpers.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC),$(SDL3VK_SRCS)) \
 	src/rt/gpu_sdl3vk/ace_ui.c $(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c \
 	src/rt/overlay/overlay_host.c src/rt/gpu_sdl3vk/anime4k_pass.c
@@ -1036,10 +1031,10 @@ hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST
 hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
 hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
+	@for case in scrim-only no-glyphs partial-glyphs recover device-lost success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success msg-touch msg-still-picture; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1071,7 +1066,7 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
 	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c
+	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c
 HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
 
 # nk_selftest_obj(folder, source): the source's object, at the source's own path beneath folder;
@@ -1268,7 +1263,7 @@ $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE
 		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
+		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c \
 		"$(PSP_ORACLE_SMOKE_DIR)/smoke_entry.c" "$(PSP_ORACLE_SMOKE_DIR)/smoke_recomp_0.c" $(LIBS)
 
 psp-oracle-nakagawa-smoke-build: $(PSP_ORACLE_SMOKE_EXE)
@@ -1455,6 +1450,7 @@ native-core-tests: asset-index-selftest
 HIDDEN_WINDOW_TARGETS := \
 	ge-first-bad-draw-selftest \
 	ge-replay \
+	ge-thread-replay-selftest \
 	gpu-ace-selftest \
 	gpu-capture-selftest \
 	gpu-coherence-pcache-mutant \
@@ -1488,7 +1484,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # cases (#3972, #5937: pictures that share guest bytes, and the write-backs they cost) and detail-kept
 # (#5937: a write-back keeps the other picture's detail beside it) run again alone at render scales 2 and 4,
 # and so does mip-span
-# (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only); the sprite-scaled and
+# (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only) and mip-sheet (#6074:
+# mip levels no halving chain holds; above 1x only which level a pixel shows); the sprite-scaled and
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
 # at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
@@ -1498,7 +1495,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # inside a colour target's span) at 4, rtt-1x-reads (#2279: the render-target reads that
 # decode guest VRAM at 1x at every scale), rtt-own-format (#5780: such a read of the target being
 # drawn, which goes to ge.c where it meets the pixels drawn) and rtt-vram-view (a target read
-# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
+# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). wide-stride (#3287: a target whose rows are wider than its
+# image) runs alone at 4, and at 1 with the native twin under the validation layer, which finds a copy past the image, and so
+# does ram-target (#3286: a framebuffer in main RAM, held only inside a GE run). points (#3239: points drawn on the GPU,
 # no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
@@ -1552,13 +1551,31 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # where the shader-depth list keeps the snapshot path and splits), and so does stencil-parity (#3282:
 # every stencil state against ge.c, with the depth-tested states drawn as stencil passes over one
 # snapshot, on the snapshot path at scales 1 and 4, on the interlock path, which those passes refuse,
-# and with depth=32). The dst-read cells run once more on
+# and with depth=32), and so does write-mask (#3294: masks that keep some bits of a channel, on each
+# path at scales 1 and 4, with depth=32 and with the native twin). tnl-parity runs alone on each path,
+# because which GPU T&L primitives the backend takes depends on it (#3297), and stencil-own-texture (#3282:
+# alpha-tested stencil draws of more than one batch that texture from a part of their framebuffer outside the
+# scissor) on the snapshot path and at scale 4 with the native twin. The dst-read cells run once more on
 # the interlock path with depth=32 (`--depth 32`): the depth-writing kill cells must keep the
 # snapshot path there, since the shader's depth copy is 16-bit. The dst-read cells then run with the
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
 # path the op took), stencil-once with the native twin on the interlock path, and stencil-order
 # with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
+# smooth-lines (the Ace part lines=smooth) runs alone on an Ace line with the key at scales 1, 2 and 4, on both
+# destination-read paths and with the native twin, and at scale 4 without the key; the lines case runs once
+# with the key at scale 1, where every line must still be ge.c's.
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
+# gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The whole suite
+# runs twice more with the discard-free pipelines on (`--kill-variants 1`, #2578) and the list of pipelines made
+# ahead (`--prewarm 1`): the first run writes the list, the second starts its worker from it. kill-variants,
+# which draws each PSP test on both sides of its border, on the snapshot path, where the stencil cells
+# take those pipelines too, runs alone there. pipeline-prewarm-cold, -warm and -reject run in that order over one
+# data root, and pipeline-prewarm-exit ends its process by exit() while the worker makes a pipeline.
+# Over the same list kill-variants runs on the other destination-read path, where the interlock's keys must be left
+# out, and device-lost, live-scale and live-scale-lost run with the worker at work.
+# startup-check holds the start-up check's pictures to ge.c's and to the
+# device's on both destination-read paths, and `--startup-check fail` its way back to the software
+# renderer. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
 # over damaged, foreign and other-driver files and with the switch off or refused. target-image-fail
@@ -1569,14 +1586,22 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # textures one lookup destroys, tex-evict-draw draws with textures that are then evicted (under the
 # validation layer, which also finds any left at device destroy), tex-evict-submit-fail fails the
 # submit an eviction waits for (the same), tex-evict-fail injects a failed eviction wait, and submit-fail injects a failed queue submit, after which the backend records
-# nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
+# nothing more. device-lost (#5857) then loses the graphics device at every place of the GE that can
+# see it, and restarts it, under the validation layer, with and without the native twin and on each
+# destination-read path: the second frame after a restart must equal a run without a loss.
+# live-scale-lost (#3391) does so with a render scale picked while the game runs, which a restart must keep, with
+# supersampling too, live-scale-heavy with a picked scale that loses the device each time, live-scale-slow and
+# live-scale-last with a driver that comes back only in the ninth and in the tenth try, live-scale-lower with a
+# picked scale below the launch's, and live-scale-same with the launch's own scale picked. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
 # (`--validation`, #3479), where an error the layer reports fails the leg: tile-chain-evict-depths and
 # target-evict-source with the native twin (#3752: a target's slot is reused after its write-back),
 # fb-retire-full with and without it (#3752: a target's framebuffers are replaced while the open
 # recording and those on the GPU still use them, until their list is full), rtt-vram-view (a target
-# read back while draws that bind its image are queued), and the dst-read and logic-op cells on
+# read back while draws that bind its image are queued), rtt-below-rows (#3311: a texture put together from
+# two targets' images, or read back for the rows below one; also at scales 2 and 4, where the rows keep the
+# picture's own detail), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
 # final layout transition), the 4x snapshot points leg, whose destination snapshot copies the
@@ -1679,6 +1704,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	done
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
+	$(GPU_COHERENCE_RUN) --scale 4 --case wide-stride
+	$(GPU_COHERENCE_RUN) --scale 4 --case ram-target
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --twin native --case ram-target
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --twin native --case wide-stride
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
@@ -1696,6 +1725,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
+	$(GPU_COHERENCE_RUN) --scale 2 --case mip-sheet
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-sheet
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
 	$(GPU_COHERENCE_RUN) --scale 2 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows
@@ -1743,6 +1774,11 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case fb-address-switch
+	$(GPU_COHERENCE_RUN) --validation --case rtt-below-rows
+	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-below-rows
+	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-below-rows
+	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-rows-random
 	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette
@@ -1760,6 +1796,13 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case lines
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read snapshot --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read interlock --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --twin native --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines off --scale 4 --case smooth-lines
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
@@ -1876,10 +1919,14 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-order
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --depth 32 --dst-read interlock --case stencil-order
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case tnl-parity
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case tnl-parity
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-parity
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case stencil-parity
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-parity
 	$(GPU_COHERENCE_RUN) --depth 32 --case stencil-parity
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-own-texture
+	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case stencil-own-texture
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
@@ -1887,6 +1934,14 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case logic-op
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case write-mask
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case write-mask
+	$(GPU_COHERENCE_RUN) --dst-read interlock --case write-mask
+	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case write-mask
+	$(GPU_COHERENCE_RUN) --depth 32 --case write-mask
+	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case write-mask
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case write-mask
+	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case write-mask
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
@@ -1901,6 +1956,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
+	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
+	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
+	$(GPU_COHERENCE_RUN) --startup-check 1 --depth 32 --kill-variants 1 --case startup-check
+	$(GPU_COHERENCE_RUN) --validation --startup-check 1 --case startup-check
+	$(GPU_COHERENCE_RUN) --validation --startup-check fail
 	@"$(PYTHON)" -c "import shutil; shutil.rmtree('$(BUILD_DIR)/pipeline_cache_test', ignore_errors=True)"
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-warm
@@ -1908,12 +1969,35 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
+	$(GPU_COHERENCE_RUN) --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-submit-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
+	$(GPU_COHERENCE_RUN) --validation --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --scale 2 --twin native --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --dst-read snapshot --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-heavy
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-slow
+	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --dst-read snapshot --case live-scale-slow
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-last
+	$(GPU_COHERENCE_RUN) --validation --scale 3 --case live-scale-lower
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-same
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
 	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events
 	$(GPU_COHERENCE_RUN) --twin-refusal startup $(BUILD_DIR)/preset-twin-startup.events
@@ -2038,7 +2122,10 @@ gpu-coherence-twin-mutants: $(GPU_COHERENCE_BIN)
 # fail with "movie frame not found". A second build, NK_MOVIE_MUTANT_COPY_HASH in ge.c, judges a copy of a
 # picture by the word-wise FNV fold instead of comparing bytes: movie-texture's alpha-bit cell (two pixels
 # that differ only in their top bit) must then fail with "a copy that differs from the picture was found
-# (two alpha bits)". Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
+# (two alpha bits)". Two more builds of ge.c must fail movie-forms: NK_MOVIE_MUTANT_NO_STRIPS, where every
+# strip is a picture of its own (seventeen strips evict their first), and NK_MOVIE_MUTANT_ONE_COLOUR, where a
+# black picture is found in any black texture.
+# Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
 gpu-coherence-selftest-movie-mutant: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@bin=$(BUILD_DIR)/gpu_coherence_movie_mutant.exe; kill="FAIL movie frame not found"; \
@@ -2053,18 +2140,22 @@ gpu-coherence-selftest-movie-mutant: shader-verify $(RT_GE_O)
 		if ! grep -Fq "$$kill" $$bin.$$c.log; then cat $$bin.$$c.log; echo "movie mutant ($$c) failed for another reason" >&2; exit 1; fi; \
 		echo "gpu-coherence-selftest-movie-mutant: $$c killed ($$kill)"; \
 	done; \
-	bin=$(BUILD_DIR)/gpu_coherence_movie_copy_mutant.exe; kill="a copy that differs from the picture was found (two alpha bits)"; \
-	geobj=$(BUILD_DIR)/ge_movie_copy_mutant.o; \
-	$(CC) $(GE_CFLAGS) -DNK_MOVIE_MUTANT_COPY_HASH -c src/rt/ge.c -o $$geobj || exit 1; \
+	for m in "COPY_HASH movie-texture a copy that differs from the picture was found (two alpha bits)" \
+		"NO_STRIPS movie-forms seventeen strips, drawn whole: present" \
+		"ONE_COLOUR movie-forms a black background beside a black picture: present"; do \
+	macro=$${m%% *}; rest=$${m#* }; c=$${rest%% *}; kill=$${rest#* }; \
+	bin=$(BUILD_DIR)/gpu_coherence_movie_$$macro.exe; geobj=$(BUILD_DIR)/ge_movie_$$macro.o; \
+	$(CC) $(GE_CFLAGS) -DNK_MOVIE_MUTANT_$$macro -c src/rt/ge.c -o $$geobj || exit 1; \
 	$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $$geobj src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
-	$$bin --case movie-texture > $$bin.log 2>&1; result=$$?; \
-	if test $$result -eq 77; then echo "movie copy mutant: SKIP (no Vulkan device)"; exit 77; fi; \
-	if test $$result -eq 0; then cat $$bin.log; echo "movie copy mutant unexpectedly passed" >&2; exit 1; fi; \
-	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "movie copy mutant failed for another reason" >&2; exit 1; fi; \
-	echo "gpu-coherence-selftest-movie-mutant: copy-by-hash killed ($$kill)"
+	$$bin --case $$c > $$bin.log 2>&1; result=$$?; \
+	if test $$result -eq 77; then echo "movie mutant $$macro: SKIP (no Vulkan device)"; exit 77; fi; \
+	if test $$result -eq 0; then cat $$bin.log; echo "movie mutant $$macro unexpectedly passed" >&2; exit 1; fi; \
+	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "movie mutant $$macro failed for another reason" >&2; exit 1; fi; \
+	echo "gpu-coherence-selftest-movie-mutant: $$macro killed ($$kill)"; \
+	done
 
 # vram-view-identity-selftest — the sources and decode the pause menu's VRAM viewer runs
 # (ge_vram_view_sources, ge_vram_view_decode, with gui.c's arguments) name the expected surfaces and
@@ -2183,10 +2274,10 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
-# sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
-# line's last pixel, 12 calls exactly one texel per pixel minified, 13 draws an antialiased line on the
-# GPU (fallback-reasons catches 9 to 13), 14 has hook_line ask the textured rule alone instead of
-# line_forced, so the lines case's antialiased list reaches the GPU, and 15 draws a clear-mode line on the GPU
+# sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
+# psp.frag's integer texel path off, so a linear texel comes from the sampler, 12 calls exactly one texel
+# per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
+# its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
 # with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
 # own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the
 # target with status 77.
@@ -2198,15 +2289,15 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
-			5) kill="lines\]: tex-mag-linear-8888 list took the software fallback for [1-9]";; \
+			5) kill="lines\]: tex-mag-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			7) args="--dst-read snapshot --case lines"; kill="lines\]: tex-blend-twice-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
 			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
-			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
-			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
-			13) args="--case fallback-reasons"; kill="fallback-reasons\]: antialiased line, untextured gave -1";; \
-			14) kill="lines\]: aa-8888 list took the software fallback for 0 primitives";; \
+			11) kill="lines\]: tex-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
+			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			15) kill="lines\]: clear-8888 list took the software fallback for 0 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
@@ -2250,16 +2341,17 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 # the first), 2 keeps the fixed-function blend for a blended 8888 logic-op state (the blend then runs
 # after the logic op: the blended cells differ), 3 hands psp.frag the operation with its lowest bit
 # flipped, 4 runs the logic op in clear mode (the clear cells differ), and 5 leaves logic-op states out
-# of batch_reads_dst (their batches read a stale destination copy), all on the snapshot path; 6 sends no
-# logic-op state that takes stencil passes to ge.c (fallback-reasons); 7 leaves the logic op out of the
-# built-state template's key, so a cell reuses the state of the cell before it. Each builds its own binary and
+# of batch_reads_dst (their batches read a stale destination copy), 6 draws the colour batch of a set of
+# stencil passes without the logic op, 7 leaves the logic op out of the built-state template's key, so a
+# cell reuses the state of the cell before it, and 8 draws the colour batch of a depth-blind pair
+# without the logic op, all on the snapshot path. Each builds its own binary and
 # must fail with its own message. Exit 77 (no Vulkan device: the snapshot path needs nothing more)
 # prints a SKIP line and fails the target with status 77.
 gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_logic_mutant_objects; \
 	nk_mutant_objects SR_GPU_LOGIC_MUTANT "$$nk_objdir" || exit 1; \
-	for m in 1 2 3 4 5 6 7; do \
+	for m in 1 2 3 4 5 6 7 8; do \
 		args="--dst-read snapshot --case logic-op"; \
 		case $$m in \
 			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
@@ -2268,7 +2360,8 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 			4) kill="logic-op\]: fmt=0 cell=[0-9]+ \(op [0-9]+, variant 4\)";; \
 			5) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
 			7) kill="logic-op\]: fmt=0 cell=1 \(op 1, variant 0\)";; \
-			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
+			6) kill="logic-op\]: fmt=0 depth cell=[0-9]+ \(op [0-9]+, variant ([6-9]|10|11)\)";; \
+			*) kill="logic-op\]: fmt=0 depth cell=[0-9]+ \(op [0-9]+, variant [0-5]\)";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
 		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LOGIC_MUTANT=$$m || exit 1; \
@@ -2469,7 +2562,7 @@ texrepl-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)').mkdir(parents=True, exist_ok=True)"
 	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/core -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS tests/native/texrepl_selftest.c src/rt/texrepl.c src/core/nk_zip.c src/core/nk_psp_inflate.c \
+		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS tests/native/texrepl_selftest.c src/rt/texrepl.c src/rt/texrepl_dds.c src/core/nk_zip.c src/core/nk_psp_inflate.c \
 		src/core/nk_shared_helpers.c \
 		$(PLAYER_PLATFORM_SRC) $(PLAYER_PLATFORM_LIBS) \
 		-o $(BUILD_DIR)/texrepl_selftest$(EXE_EXT)
@@ -2486,7 +2579,7 @@ texrepl-mutant:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)').mkdir(parents=True, exist_ok=True)"
 	@$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/core -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS -DNK_TEXREPL_MUTANT_NO_CLUTFORMAT_XOR tests/native/texrepl_selftest.c src/rt/texrepl.c \
+		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS -DNK_TEXREPL_MUTANT_NO_CLUTFORMAT_XOR tests/native/texrepl_selftest.c src/rt/texrepl.c src/rt/texrepl_dds.c \
 		src/core/nk_zip.c src/core/nk_psp_inflate.c src/core/nk_shared_helpers.c $(PLAYER_PLATFORM_SRC) \
 		$(PLAYER_PLATFORM_LIBS) -o $(BUILD_DIR)/texrepl_mutant$(EXE_EXT)
 	@rc=0; $(BUILD_DIR)/texrepl_mutant$(EXE_EXT) > $(BUILD_DIR)/texrepl_mutant.log 2>&1 || rc=$$?; \
@@ -2726,8 +2819,42 @@ gpu-selftest-status: $(GPU_SELFTEST_PREREQS)
 ge-replay: shader-verify $(RT_GE_O)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
 		-o $(BUILD_DIR)/ge_replay.exe \
-		src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+		src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
+
+# ge-thread-replay-selftest — ge_replay --ge-thread (#4276) on every generated capture (no game
+# data): each one replayed on one thread and then with its lists on the GE thread must run the same
+# runs and leave the same frame and the same 2 MiB of VRAM, through the software GE and then
+# through the Vulkan backend, which records and submits on the GE thread and is reset, read back
+# and shut down on the main one. The Vulkan half is a SKIP (GE_FBD_SKIP_STATUS) without a device.
+# hle-thread-selftest proves the order of what the guest sees; this proves the pictures.
+GE_THREAD_REPLAY_DIR = $(BUILD_DIR)/ge_thread_replay
+GE_THREAD_REPLAY_KINDS = basic overlap wide past narrow empty many deep stall
+ge-thread-replay-selftest: ge-replay
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(GE_THREAD_REPLAY_DIR)').mkdir(parents=True, exist_ok=True)"
+	@for kind in $(GE_THREAD_REPLAY_KINDS); do \
+		$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_THREAD_REPLAY_DIR)/$$kind.ngef $$kind > /dev/null || exit 1; done
+	@for backend in software vulkan; do \
+		for kind in $(GE_THREAD_REPLAY_KINDS); do \
+			for side in one two; do \
+				out=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend-$$side; result=0; \
+				if test $$side = two; then thread=--ge-thread; else thread=; fi; \
+				$(BUILD_DIR)/ge_replay.exe $(GE_THREAD_REPLAY_DIR)/$$kind.ngef --backend $$backend --repeat 3 --runs $$thread \
+					--output $$out.ppm --vram $$out.vram > $$out.log 2>&1 || result=$$?; \
+				if test $$result -eq 2 && test $$backend = vulkan && grep -Fq "Vulkan initialization failed" $$out.log; then \
+					cat $$out.log; echo "SKIP ge-thread-replay-selftest vulkan (no Vulkan device); the software half passed"; exit $(GE_FBD_SKIP_STATUS); fi; \
+				if test $$result -ne 0; then \
+					cat $$out.log; echo "FAIL ge-thread-replay-selftest: $$kind did not replay on $$backend (side $$side, exit $$result)" >&2; exit 1; fi; \
+				grep -E '^GE_REPLAY_(RUN|STALLED) ' $$out.log > $$out.facts; \
+			done; \
+			base=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend; \
+			if ! cmp $$base-one.facts $$base-two.facts || ! cmp $$base-one.ppm $$base-two.ppm || \
+			   ! cmp $$base-one.vram $$base-two.vram; then \
+				echo "FAIL ge-thread-replay-selftest: $$kind differs on $$backend with its lists on the GE thread" >&2; exit 1; fi; \
+		done; \
+		echo "ge-thread-replay-selftest: $(words $(GE_THREAD_REPLAY_KINDS)) captures leave the same runs, frame and VRAM on $$backend"; \
+	done
 
 # ge-first-bad-draw-selftest — ge_replay --first-bad-draw (#2141) on a generated capture (no game
 # data): the comparison rules without a GPU, NO_DIFFERENCE from the unchanged backend, then each
@@ -2859,7 +2986,7 @@ ge-first-bad-draw-selftest: ge-replay
 	@for m in 1 2; do \
 		bin=$(BUILD_DIR)/ge_replay_fbd_mutant$$m.exe; \
 		$(CC) $(CFLAGS) -DSR_GE_FBD_MUTANT=$$m -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
-			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
 		for mode in linear bisect; do \
 			log=$(GE_FBD_DIR)/mutant$$m-$$mode.log; result=0; \

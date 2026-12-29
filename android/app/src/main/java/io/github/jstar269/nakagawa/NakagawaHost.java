@@ -13,7 +13,14 @@ import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.hardware.Sensor;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.ParcelFileDescriptor;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.DocumentsContract;
+import android.system.OsConstants;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -111,6 +118,16 @@ final class NakagawaHost {
             DisplayCutout cutout = insets.getDisplayCutout();
             sCutoutInsets = cutout == null ? 0 : packInsets(cutout.getSafeInsetLeft(),
                     cutout.getSafeInsetTop(), cutout.getSafeInsetRight(), cutout.getSafeInsetBottom());
+            // SDL counts the gesture area even with the bars hidden. Keep the cutout.
+            if (getContext() instanceof LauncherActivity
+                    && !insets.isVisible(WindowInsets.Type.statusBars())
+                    && !insets.isVisible(WindowInsets.Type.navigationBars())) {
+                insets = new WindowInsets.Builder(insets)
+                        .setInsets(WindowInsets.Type.systemGestures()
+                                | WindowInsets.Type.mandatorySystemGestures()
+                                | WindowInsets.Type.tappableElement(), android.graphics.Insets.NONE)
+                        .build();
+            }
             return super.onApplyWindowInsets(v, insets);
         }
 
@@ -203,7 +220,7 @@ final class NakagawaHost {
 
     /**
      * Asks for the handheld's own landscape and returns true, or returns false where the activity
-     * keeps the orientation it asks for today. Decided once in each process, so a controller
+     * follows the user's rotation setting, including portrait. Decided once per process so a controller
      * connected or removed later never turns the screen. Each activity calls it before SDL starts
      * and again in place of SDL's own request, which would let the sensor turn the window.
      */
@@ -306,6 +323,52 @@ final class NakagawaHost {
         return context.getFilesDir();
     }
 
+    private static volatile Context sContext;
+
+    // Both processes open a fresh descriptor. Only the picker worker supplies an address.
+    static int openDisc(String key, String picked, long expected) {
+        try {
+            var discs = sContext.getSharedPreferences("discs", Context.MODE_PRIVATE);
+            String address = picked != null ? picked : discs.getString(key, null);
+            if (address == null) return -2;
+            Uri uri = Uri.parse(address);
+            if ("com.android.externalstorage.documents".equals(uri.getAuthority())) {
+                String volume = DocumentsContract.getDocumentId(uri).split(":", 2)[0];
+                if (!"primary".equalsIgnoreCase(volume) && !"home".equalsIgnoreCase(volume)) {
+                    boolean mounted = false;
+                    for (StorageVolume v : sContext.getSystemService(StorageManager.class).getStorageVolumes()) {
+                        if (volume.equalsIgnoreCase(v.getUuid())) {
+                            mounted = Environment.MEDIA_MOUNTED.equals(v.getState())
+                                    || Environment.MEDIA_MOUNTED_READ_ONLY.equals(v.getState());
+                        }
+                    }
+                    if (!mounted) return -4;
+                }
+            }
+            var resolver = sContext.getContentResolver();
+            try (ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "r")) {
+                if (file == null) return -1;
+                var fd = file.getFileDescriptor();
+                long size = Os.lseek(fd, 0, OsConstants.SEEK_END);
+                if (size <= 0 || size > (2L << 30) || file.getStatSize() != size
+                        || (expected >= 0 && expected != size)
+                        || Os.lseek(fd, 0, OsConstants.SEEK_SET) != 0) return -1;
+                if (picked != null) {
+                    if (Os.pread(fd, new byte[1], 0, 1, size - 1) != 1) return -1;
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (!discs.edit().putString(key, address).commit()) return -1;
+                }
+                return file.detachFd();
+            }
+        } catch (SecurityException denied) {
+            return -3;
+        } catch (java.io.FileNotFoundException missing) {
+            return -2;
+        } catch (IOException | ErrnoException | RuntimeException unavailable) {
+            return -1;
+        }
+    }
+
     /** Every variable set here, for {@link #nativeEnvironment}. */
     private static final java.util.LinkedHashMap<String, String> sEnvironment =
         new java.util.LinkedHashMap<>();
@@ -341,6 +404,7 @@ final class NakagawaHost {
      * ({@link #startToolchain}) and its variables are set once it is complete.
      */
     static void prepare(Context context) {
+        sContext = context.getApplicationContext();
         File data = dataDir(context);
         File app = appDir(context);
         if (!data.isDirectory()) {

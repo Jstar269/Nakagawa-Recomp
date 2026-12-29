@@ -44,21 +44,8 @@
 
 #include "fbcap.h" /* sr_cap_order */
 
-#ifdef __3DS__
-/* Lite does not produce host recordings. The HLE audio and VBLANK notifications
- * compile away; they must not buffer frames or change guest timing. */
-void sr_videorec_set_clock(int (*deterministic)(void));
-int sr_videorec_active(void);
-int sr_videorec_finish_status(const char *run_end, int exit_status);
-static inline void sr_videorec_guest_flip(void) {}
-static inline void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us) {
-    (void)vcount; (void)guest_us;
-}
-static inline void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int volR,
-                                     uint64_t guest_us) {
-    (void)ch; (void)lr; (void)nframes; (void)volL; (void)volR; (void)guest_us;
-}
-#else
+#include "../core/nk_platform.h"
+
 #define SR_VIDEOREC_AUDIO_RATE 44100u
 #define SR_VIDEOREC_FPS_NUM 60000u
 #define SR_VIDEOREC_FPS_DEN 1001u
@@ -114,7 +101,18 @@ void sr_videorec_frame_filtered(const void *px, uint32_t w, uint32_t h, uint32_t
 /* The guest flipped to a new frame (sceDisplaySetFrameBuf). Counted per written frame in
  * frames.csv and per second in logic.srt, the game's own frame rate beside a picture that carries
  * no host readout. */
+#if NK_HAS_SPAWN
 void sr_videorec_guest_flip(void);
+#else
+static inline void sr_videorec_guest_flip(void) {}
+static inline void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us) {
+    (void)vcount; (void)guest_us;
+}
+static inline void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int volR,
+                                     uint64_t guest_us) {
+    (void)ch; (void)lr; (void)nframes; (void)volL; (void)volR; (void)guest_us;
+}
+#endif
 
 /* A presenter whose readback is still on the GPU registers how to finish it: the callback waits
  * for it and calls sr_videorec_frame (returns 1), or reports that it could not (0). The recorder
@@ -137,12 +135,14 @@ void sr_videorec_frame_keep(void);
 
 /* One serviced VBLANK at guest time guest_us: write this VBLANK's frame and the audio before it.
  * VCOUNT steps the guest skipped (a late host) are written as gap frames and counted. */
+#if NK_HAS_SPAWN
 void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us);
 
 /* A guest audio hand-off of nframes stereo frames on channel ch at volumes volL, volR (0x8000 is
  * unity), made at guest time guest_us. */
 void sr_videorec_audio(int ch, const int16_t *lr, int nframes, int volL, int volR,
                        uint64_t guest_us);
+#endif
 
 /* Close the files and the encoder, mux, and write record.json. Safe to call more than once;
  * also registered with atexit. Returns 1 when the recording is complete and consistent.
@@ -159,7 +159,7 @@ int sr_videorec_finish_status(const char *run_end, int exit_status);
 /* Audio sample index of video frame k: floor(k * 44100 * 1001 / 60000). */
 uint64_t sr_videorec_frame_sample(uint64_t k);
 
-#ifdef SR_VIDEOREC_SELFTEST
+#if defined(SR_VIDEOREC_SELFTEST) && NK_HAS_SPAWN
 /* Selftest seams: start a recording into dir with the given encoder ("raw" writes no process)
  * without reading the environment, and read the counters back. */
 int sr_videorec_test_start(const char *dir, const char *codec);
@@ -190,5 +190,4 @@ void sr_videorec_test_fail_clear_at(const char *name);
 void sr_videorec_test_plant_after_clear(const char *name);
 #endif
 
-#endif /* host recording */
 #endif /* SR_VIDEOREC_H */

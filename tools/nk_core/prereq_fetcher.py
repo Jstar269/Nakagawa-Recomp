@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import io
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -16,7 +18,8 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Generator, IO
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -29,6 +32,8 @@ ProgressCallback = Callable[[str, int, int], None]
 CancelCheck = Callable[[], bool]
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHUNK_SIZE = 64 * 1024
+MERGE_BACKUP_PREFIX = ".prereq-merge-backup-"
+CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes to see a cancel
 
 
 # The data folder layout of a Linux or macOS install (#324). src/core/nk_data_migrate.h has the rule,
@@ -193,7 +198,8 @@ def _validated_item(item: dict, *, allow_http: bool) -> tuple[str, int, str, set
     return url, size, digest, hosts
 
 
-def _allow_listed_opener(hosts: set[str], *, allow_http: bool):
+def _allow_listed_opener(hosts: set[str], *, allow_http: bool,
+                         cancelled: CancelCheck | None = None):
     # urllib.request pulls in http.client and the email parser, about 0.7 s of
     # interpreter start-up on every CLI invocation. Only a real download needs
     # it, so the import is deferred to here and never runs on the cached path.
@@ -206,6 +212,8 @@ def _allow_listed_opener(hosts: set[str], *, allow_http: bool):
             self.allow_http = allow_http
 
         def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _check_download_cancel(cancelled)
+            _refuse_when_offline()
             old = urlsplit(req.full_url)
             target = urlsplit(urljoin(req.full_url, newurl))
             host = (target.hostname or "").lower().rstrip(".")
@@ -216,7 +224,18 @@ def _allow_listed_opener(hosts: set[str], *, allow_http: bool):
                 )
             if old.scheme == "https" and target.scheme != "https":
                 raise PrerequisiteFetchError("REDIRECT_REJECTED: HTTPS downgrade redirects are not allowed.")
-            return super().redirect_request(req, fp, code, msg, headers, target.geturl())
+            next_request = super().redirect_request(req, fp, code, msg, headers, target.geturl())
+            _check_download_cancel(cancelled)
+            _refuse_when_offline()
+            return next_request
+
+        def https_request(self, req):
+            # urllib can consume a redirect response body after redirect_request returns.
+            _check_download_cancel(cancelled)
+            _refuse_when_offline()
+            return req
+
+        http_request = https_request
 
     return build_opener(_AllowListedRedirects(hosts, allow_http=allow_http))
 
@@ -239,6 +258,89 @@ def _install_write_error(error: OSError) -> PrerequisiteFetchError:
     )
 
 
+def _refuse_when_offline() -> None:
+    """The launcher's Go offline (#4959): its file is there, as nk_offline() looks for it in the games."""
+    name = os.environ.get("SR_OFFLINE_FILE", "")
+    if not name:
+        return
+    try:
+        os.lstat(name)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except (OSError, ValueError):
+        pass
+    raise PrerequisiteFetchError("OFFLINE_OR_NETWORK_ERROR: Go offline is on")
+
+
+def _check_download_cancel(cancelled: CancelCheck | None) -> None:
+    if cancelled and cancelled():
+        raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
+
+
+def _response_blocks(opener, request, cancelled: CancelCheck | None) -> Generator[Any, None, None]:
+    """One request: yields the answer's headers, then its body in blocks.
+
+    The network calls run on a daemon thread, because a name lookup, a connection or a read can
+    wait its whole 30 seconds with nothing to interrupt it (#5665). This side asks for a cancel
+    every CANCEL_POLL_SECONDS and leaves the thread behind: it holds no file, passes nothing on
+    once ``abandoned`` is set, and does not keep the process from ending. What the thread raises
+    is raised here.
+    """
+    import queue
+    import threading
+
+    # Bounded, so a fast server never gets far ahead of the disk.
+    ready: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=4)
+    abandoned = threading.Event()
+
+    def hand_over(kind: str, value: Any) -> bool:
+        while not abandoned.is_set():
+            try:
+                ready.put((kind, value), timeout=CANCEL_POLL_SECONDS)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def transfer() -> None:
+        try:
+            # Go offline (#4959) is asked before the connection and before every read, so no more
+            # is read once it is on.
+            _check_download_cancel(cancelled)
+            _refuse_when_offline()
+            with opener.open(request, timeout=30) as response:
+                if not hand_over("data", response.headers):
+                    return
+                while True:
+                    _check_download_cancel(cancelled)
+                    _refuse_when_offline()
+                    block = response.read(CHUNK_SIZE)
+                    if not block:
+                        break
+                    if not hand_over("data", block):
+                        return
+            hand_over("end", None)
+        except BaseException as exc:  # raised again by the reader, whatever it is
+            hand_over("error", exc)
+
+    threading.Thread(target=transfer, name="prerequisite-download", daemon=True).start()
+    try:
+        while True:
+            _check_download_cancel(cancelled)
+            _refuse_when_offline()  # a read that waits ends for the caller too
+            try:
+                kind, value = ready.get(timeout=CANCEL_POLL_SECONDS)
+            except queue.Empty:
+                continue
+            if kind == "error":
+                raise value
+            if kind == "end":
+                return
+            yield value
+    finally:
+        abandoned.set()
+
+
 def download_verified_item(
     item: dict,
     destination: Path,
@@ -246,14 +348,20 @@ def download_verified_item(
     progress: ProgressCallback | None = None,
     retries: int = 3,
     allow_http: bool = False,
+    cancelled: CancelCheck | None = None,
 ) -> Path:
-    """Download an item to a same-directory .part, verify it, then atomically keep it."""
+    """Download an item to a same-directory .part, verify it, then atomically keep it.
+
+    ``cancelled`` is asked before each try and while one waits on the network; a cancel raises
+    INSTALL_CANCELLED and removes only this download's .part. An interrupted process may
+    leave its private partial; a later download never touches another download's partial.
+    """
     url, expected_size, expected_hash, hosts = _validated_item(item, allow_http=allow_http)
     if retries < 1:
         raise ValueError("retries must be positive")
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_name(destination.name + ".part")
+    partial = destination.with_name(f".{os.urandom(16).hex()}.part")
     host = urlsplit(url).hostname or "unknown host"
 
     if destination.is_file():
@@ -263,20 +371,25 @@ def download_verified_item(
             return destination
         destination.unlink()
 
+    _refuse_when_offline()
+
     from http.client import HTTPException
     from urllib.error import HTTPError, URLError
     from urllib.request import Request
 
-    opener = _allow_listed_opener(hosts, allow_http=allow_http)
+    opener = _allow_listed_opener(hosts, allow_http=allow_http, cancelled=cancelled)
     last_error: Exception | None = None
     for attempt in range(1, retries + 1):
+        _check_download_cancel(cancelled)
         partial.unlink(missing_ok=True)
         digest = hashlib.sha256()
         received = 0
         request = Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "NakagawaRecomp/PrerequisiteFetcher"})
+        # Closed on every way out, so no try leaves its thread working for nobody.
+        blocks = _response_blocks(opener, request, cancelled)
         try:
-            with opener.open(request, timeout=30) as response:
-                response_length = response.headers.get("Content-Length")
+            with contextlib.closing(blocks):
+                response_length = next(blocks).get("Content-Length")
                 if response_length is not None:
                     try:
                         declared_size = int(response_length)
@@ -289,14 +402,11 @@ def download_verified_item(
                             f"SIZE_MISMATCH: {item['id']} declared {declared_size} bytes, expected {expected_size}."
                         )
                 try:
-                    output = partial.open("wb")
+                    output = partial.open("xb")
                 except OSError as exc:
                     raise _install_write_error(exc) from exc
                 try:
-                    while True:
-                        block = response.read(CHUNK_SIZE)
-                        if not block:
-                            break
+                    for block in blocks:
                         received += len(block)
                         if received > expected_size:
                             raise PrerequisiteFetchError(
@@ -632,7 +742,7 @@ def _merge_staged_tree(source: Path, target: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         created_directories.extend(missing)
 
-    with tempfile.TemporaryDirectory(prefix=".prereq-merge-backup-", dir=target.parent) as backup_name:
+    with tempfile.TemporaryDirectory(prefix=MERGE_BACKUP_PREFIX, dir=target.parent) as backup_name:
         backup_root = Path(backup_name)
         try:
             for path in paths:
@@ -694,6 +804,55 @@ def _outside_repository(path: Path, what: str) -> Path:
     return path
 
 
+@contextlib.contextmanager
+def _install_root_lock(install_root: Path, cancelled: Callable[[], bool] | None = None):
+    """Keep staging cleanup, merging and record writes in order across programs.
+
+    A wait for another program's install ends as INSTALL_CANCELLED once *cancelled* says so."""
+    install_root.mkdir(parents=True, exist_ok=True)
+    lock_path = install_root / ".install.lock"
+    if lock_path.is_symlink() or getattr(lock_path, "is_junction", lambda: False)():
+        raise PrerequisiteFetchError("INSTALL_WRITE_FAILED: install lock is a link.")
+    with lock_path.open("a+b") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+
+            def take() -> None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release() -> None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def take() -> None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release() -> None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+        while True:
+            _check_download_cancel(cancelled)
+            try:
+                take()
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                time.sleep(CANCEL_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            release()
+
+
 def install_items(
     manifest: dict,
     data_root: Path,
@@ -707,11 +866,12 @@ def install_items(
     if not isinstance(manifest, dict) or not isinstance(manifest.get("artifacts"), list):
         raise PrerequisiteFetchError("MANIFEST_INVALID: artifacts must be a list.")
     install_root = _outside_repository(data_root, "prerequisites") / "prerequisites"
-    return _install_artifacts(
-        manifest, install_root, install_root / "downloads",
-        progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
-        record_each=True,
-    )
+    with _install_root_lock(install_root, cancelled):
+        return _install_artifacts(
+            manifest, install_root, install_root / "downloads",
+            progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
+            record_each=True,
+        )
 
 
 # The files pacman keeps in its own database rather than installing: an MSYS2 package
@@ -805,24 +965,27 @@ def _install_artifacts(
     staging_root = install_root / ".staging"
     records: dict[str, dict] = {}
 
-    def report_progress(item_id: str, received: int, expected: int) -> None:
-        if cancelled and cancelled():
-            raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
-        if progress:
-            progress(item_id, received, expected)
+    # What an install that was killed had unpacked. Every file is unpacked again below, from the
+    # archives that were already checked, so nothing here is needed.
+    for leftover in (staging_root, *install_root.glob(MERGE_BACKUP_PREFIX + "*")):
+        shutil.rmtree(leftover, ignore_errors=True)
+    if record_each:
+        # Earlier fetchers used filename.part. Current downloads own hidden random names,
+        # so this removes only abandoned legacy partials while the install lock is held.
+        for leftover in downloads_root.glob("*/*.part"):
+            if not leftover.name.startswith("."):
+                leftover.unlink(missing_ok=True)
 
     for item in manifest["artifacts"]:
         if item.get("status", "ready") != "ready":
             continue
-        if cancelled and cancelled():
-            raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
+        _check_download_cancel(cancelled)
         filename = item.get("filename")
         if not isinstance(filename, str) or Path(filename).name != filename or filename in {".", ".."}:
             raise PrerequisiteFetchError("MANIFEST_INVALID: artifact filename must be a simple file name.")
         archive = download_verified_item(
             item, downloads_root / item["id"] / filename,
-            progress=report_progress if progress or cancelled else None,
-            retries=retries, allow_http=allow_http,
+            progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
         )
         format_name = item.get("archive_format", "none")
         install_subdir = item.get("install_subdir", "msys64")
@@ -1208,7 +1371,9 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
 # leaves a source behind is refused.
 
 SOURCE_ARCHIVE_NOTICE = "SOURCES.txt"
-# Fixed member metadata, so the archive's bytes depend only on the pinned files.
+_MINGW_ARCHIVE = "mingw-w64.tar.xz"
+_MINGW_SOURCES = {"mingw-w64-crt", "mingw-w64-headers", "mingw-w64-winpthreads"}
+# Fixed member metadata for reproducible archives.
 _SOURCE_ARCHIVE_TIME = (1980, 1, 1, 0, 0, 0)
 
 
@@ -1288,7 +1453,7 @@ def _pinned_sources(manifest: dict, *, allow_http: bool) -> list[dict]:
         _validated_item(source, allow_http=allow_http)
         filename = source.get("filename")
         if (not isinstance(filename, str) or PurePosixPath(filename).name != filename or "\\" in filename
-                or filename in {".", "..", SOURCE_ARCHIVE_NOTICE}):
+                or filename in {".", "..", SOURCE_ARCHIVE_NOTICE, _MINGW_ARCHIVE}):
             raise PrerequisiteFetchError(f"MANIFEST_INVALID: source {source['id']} needs a simple file name.")
         if not isinstance(source.get("version"), str) or not source["version"]:
             raise PrerequisiteFetchError(f"MANIFEST_INVALID: source {source['id']} has no version.")
@@ -1333,9 +1498,10 @@ def _source_notice(manifest_bytes: bytes, manifest: dict, sources: list[dict]) -
         f"Manifest SHA-256: {hashlib.sha256(manifest_bytes).hexdigest()}",
     ]
     for source in sources:
+        lines += ["", source["filename"]]
+        if source["id"] in _MINGW_SOURCES:
+            lines.append(f"  In: {_MINGW_ARCHIVE}")
         lines += [
-            "",
-            source["filename"],
             f"  SHA-256: {source['sha256'].lower()}",
             f"  Size: {source['size_bytes']} bytes",
             f"  From: {source['url']}",
@@ -1460,6 +1626,18 @@ def _source_archive_info(name: str, size: int) -> zipfile.ZipInfo:
     return info
 
 
+def _pack_mingw(output: IO[bytes], files: list[tuple[dict, Path]]) -> None:
+    # The first and third copies of the Git pack are about 123 MiB apart (#5994).
+    filters = [{"id": lzma.FILTER_LZMA2, "preset": 1, "dict_size": 128 << 20}]
+    with lzma.open(output, "wb", filters=filters) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as archive:
+            for source, path in files:
+                info = tarfile.TarInfo(source["filename"])
+                info.size = source["size_bytes"]
+                with path.open("rb") as stream:
+                    archive.addfile(info, stream)
+
+
 def stage_sources(
     manifest_path: Path,
     archive_path: Path,
@@ -1473,8 +1651,9 @@ def stage_sources(
 
     Every pinned source file is downloaded into download_cache/sources (or reused
     from it) and checked against its pinned size and SHA-256, then stored unchanged
-    in one zip under a single folder named after the archive, with SOURCES.txt. The
-    archive is verified again, contents included, before returning.
+    in one zip under a single folder named after the archive, with SOURCES.txt; the
+    MinGW-w64 packages go together into _MINGW_ARCHIVE in that folder. The archive is
+    verified again, contents included, before returning.
     """
     manifest_path = Path(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
@@ -1502,7 +1681,13 @@ def stage_sources(
     try:
         with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
             archive.writestr(_source_archive_info(f"{root}/{SOURCE_ARCHIVE_NOTICE}", len(notice)), notice)
+            mingw = [(source, path) for source, path in files if source["id"] in _MINGW_SOURCES]
+            if mingw:
+                with archive.open(_source_archive_info(f"{root}/{_MINGW_ARCHIVE}", 0), "w") as output:
+                    _pack_mingw(output, mingw)
             for source, path in files:
+                if source["id"] in _MINGW_SOURCES:
+                    continue
                 info = _source_archive_info(f"{root}/{source['filename']}", path.stat().st_size)
                 with path.open("rb") as stream, archive.open(info, "w") as output:
                     shutil.copyfileobj(stream, output, CHUNK_SIZE)
@@ -1512,11 +1697,44 @@ def stage_sources(
     return verify_source_archive(manifest_path, archive_path)
 
 
+def _verify_source_file(source: dict, stream: IO[bytes]) -> None:
+    digest = hashlib.sha256()
+    size = 0
+    while block := stream.read(CHUNK_SIZE):
+        digest.update(block)
+        size += len(block)
+    if size != source["size_bytes"] or digest.hexdigest() != source["sha256"].lower():
+        raise PrerequisiteFetchError(
+            f"SOURCE_ARCHIVE_INVALID: {source['filename']} does not match its pinned size and SHA-256.")
+
+
+def _verify_mingw(stream: IO[bytes], sources: list[dict]) -> None:
+    remaining = {source["filename"]: source for source in sources}
+    with lzma.open(stream, "rb", format=lzma.FORMAT_XZ) as decoded:
+        with tarfile.open(fileobj=decoded, mode="r:") as archive:
+            for member in archive:
+                source = remaining.pop(member.name, None)
+                if source is None or not member.isfile() or member.size != source["size_bytes"]:
+                    raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: unexpected member {member.name}.")
+                body = archive.extractfile(member)
+                if body is None:
+                    raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: cannot read {member.name}.")
+                with body:
+                    _verify_source_file(source, body)
+        if remaining:
+            raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: {min(remaining)} is missing.")
+        # Read through the XZ checksum. Only tar padding may follow the end marker.
+        tail = decoded.read(tarfile.RECORDSIZE + 1)
+        if len(tail) > tarfile.RECORDSIZE or any(tail):
+            raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: extra data in {_MINGW_ARCHIVE}.")
+
+
 def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
     """Check a corresponding-source archive against the manifest's source pins.
 
     The archive must hold one top-level folder with exactly SOURCES.txt, matching the
-    manifest, and every pinned source file with its pinned size and SHA-256.
+    manifest, and every pinned source file with its pinned size and SHA-256, the
+    MinGW-w64 packages in _MINGW_ARCHIVE.
     """
     manifest_bytes = Path(manifest_path).read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -1535,7 +1753,11 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
         if len(roots) != 1 or len(set(names)) != len(names) or any(name.count("/") != 1 for name in names):
             raise PrerequisiteFetchError("SOURCE_ARCHIVE_INVALID: the archive must hold its files in one folder.")
         root = roots.pop()
-        expected = {f"{root}/{SOURCE_ARCHIVE_NOTICE}"} | {f"{root}/{source['filename']}" for source in sources}
+        mingw = [source for source in sources if source["id"] in _MINGW_SOURCES]
+        direct = [source for source in sources if source["id"] not in _MINGW_SOURCES]
+        expected = {f"{root}/{SOURCE_ARCHIVE_NOTICE}"} | {f"{root}/{source['filename']}" for source in direct}
+        if mingw:
+            expected.add(f"{root}/{_MINGW_ARCHIVE}")
         missing = sorted(expected - set(names))
         if missing:
             raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: {missing[0]} is missing.")
@@ -1547,17 +1769,13 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
                     manifest_bytes, manifest, sources).encode("utf-8"):
                 raise PrerequisiteFetchError(
                     f"SOURCE_ARCHIVE_INVALID: {SOURCE_ARCHIVE_NOTICE} does not match the manifest.")
-            for source in sources:
-                digest = hashlib.sha256()
-                size = 0
+            if mingw:
+                with package.open(f"{root}/{_MINGW_ARCHIVE}") as stream:
+                    _verify_mingw(stream, mingw)
+            for source in direct:
                 with package.open(f"{root}/{source['filename']}") as stream:
-                    while block := stream.read(CHUNK_SIZE):
-                        digest.update(block)
-                        size += len(block)
-                if size != source["size_bytes"] or digest.hexdigest() != source["sha256"].lower():
-                    raise PrerequisiteFetchError(
-                        f"SOURCE_ARCHIVE_INVALID: {source['filename']} does not match its pinned size and SHA-256.")
-        except (OSError, zipfile.BadZipFile) as exc:
+                    _verify_source_file(source, stream)
+        except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, zipfile.BadZipFile) as exc:
             raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: the archive cannot be read: {exc}") from exc
     return {
         "schema_version": 1,

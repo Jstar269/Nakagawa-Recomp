@@ -68,6 +68,25 @@
 #endif
 #include "videorec.h"
 
+#if defined(NK_HAS_SPAWN) && !NK_HAS_SPAWN
+/* Host contract #3406. Even raw recording must leave the output folder alone. */
+int main(int argc, char **argv) {
+    struct stat info;
+    if (argc != 2 || stat(argv[1], &info) == 0) return 1;
+#ifdef _WIN32
+    if (_putenv_s("SR_VIDEOREC_DIR", argv[1]) || _putenv_s("SR_DETERMINISTIC_CLOCK", "1") ||
+        _putenv_s("SR_VIDEOREC_CODEC", "raw")) return 1;
+#else
+    if (setenv("SR_VIDEOREC_DIR", argv[1], 1) || setenv("SR_DETERMINISTIC_CLOCK", "1", 1) ||
+        setenv("SR_VIDEOREC_CODEC", "raw", 1)) return 1;
+#endif
+    if (sr_videorec_active() || sr_videorec_wants_frames() || sr_videorec_finish() ||
+        stat(argv[1], &info) == 0) return 1;
+    puts("videorec_selftest: PASS without spawn");
+    return 0;
+}
+#else
+
 /* Scratch files go beneath the BUILD_ROOT the Makefile passes as -DSR_SELFTEST_BUILD_ROOT, so a
  * scratch run never writes the checkout's build/ tree. */
 #ifndef SR_SELFTEST_BUILD_ROOT
@@ -1709,3 +1728,4 @@ int main(int argc, char **argv) {
         printf("videorec_selftest: PASS\n");
     return 0;
 }
+#endif

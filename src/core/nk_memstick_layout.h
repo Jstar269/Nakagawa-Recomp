@@ -90,7 +90,8 @@
  *   and a write that succeeded. A name the game only read, listed or sized is never recorded,
  *   so a game never owns another game's save by reading it (#3375 review finding 11).
  * - "paths" are the files the game created on ms0: outside PSP/SAVEDATA, relative to the stick,
- *   with '/'. Opening a file that already exists adds nothing.
+ *   with '/'. Opening a file that already exists adds nothing. When the game renames one of
+ *   them, or a folder above it, the new name replaces the old one.
  * - "save_folders", which only a record that needs it has, are whole PSP/SAVEDATA names, never
  *   beginnings of one. A restore of the game's own backup adds each save it put back that no rule
  *   gives to any library game, and the path of any other such unit to "paths" (#5918). A Nakagawa
@@ -132,6 +133,12 @@ extern "C" {
 
 #define NK_MEMSTICK_LAYOUT_SCHEMA_VERSION 1
 #define NK_MEMSTICK_LAYOUT_KIND "shared-memory-stick"
+
+/* What the shared stick holds, for all games together: the limit the runtime refuses a write past
+   (src/rt/hle_io.c, "The Memory Stick card") and the Saves page shows (#5716). Each file takes
+   whole clusters. */
+#define NK_MEMSTICK_CLUSTERS 1048576u   /* 32 GiB (#5615) */
+#define NK_MEMSTICK_CLUSTER_BYTES 32768u
 
 /* The names in <saves> that belong to the layout. */
 #define NK_MEMSTICK_STICK_NAME "Memory Stick"
@@ -190,7 +197,10 @@ typedef enum {
     NK_MEMSTICK_COLLISION_PATH_TOO_LONG,
     /* nk_memstick_savedata_bring_in only: the stick's lock file cannot be opened or locked, and
      * nobody holds it. Its code is the one a start gives, SAVES_LAYOUT_IO. */
-    NK_MEMSTICK_COLLISION_LOCK_IO
+    NK_MEMSTICK_COLLISION_LOCK_IO,
+    /* nk_memstick_savedata_bring_in_watched only: its step callback stopped it, and nothing was
+     * brought in. */
+    NK_MEMSTICK_COLLISION_STOPPED
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -332,6 +342,26 @@ NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_roo
                                                            size_t max_groups,
                                                            bool *complete);
 
+/* Resume in steps, for progress and Cancel between groups, with one full check for the whole
+ * run instead of one a step (#3511). The caller holds the stick lock from open to close, and
+ * promotes with nk_memstick_prepare_shared, which reads every old folder and copy again.
+ * open loads the frozen plan and its log and verifies nothing. The first step verifies all old
+ * folders and all copies the log counts as done, so a run trusts nothing an earlier one left.
+ * Later steps compare the names, sizes and times of the old folders with those seen before that
+ * check, and read the folders again when any differs: every step of a move with a few dozen
+ * saves, about 32 times over a larger one, and always after the last group. Each save is still
+ * verified before and after its copy, and each copy is read back. A step that fails makes the
+ * next one verify everything again. */
+typedef struct NkMemstickMoveRun NkMemstickMoveRun;
+NkMemstickCollisionResult nk_memstick_savedata_move_run_open(const char *saves_root,
+                                                             NkMemstickMoveRun **out);
+/* The groups done and all of them, as nk_memstick_savedata_move_progress counts them. */
+void nk_memstick_savedata_move_run_progress(const NkMemstickMoveRun *run, size_t *groups_done,
+                                            size_t *groups_total);
+NkMemstickCollisionResult nk_memstick_savedata_move_run_step(NkMemstickMoveRun *run,
+                                                             size_t max_groups, bool *complete);
+void nk_memstick_savedata_move_run_close(NkMemstickMoveRun *run);
+
 /* Inspect one title's legacy PSP/SAVEDATA folders in a READY layout. This only
  * reads. COPIED with an empty unit name means there is nothing to bring in.
  * A present unit is the next offer, or the last confirmed offer if interrupted.
@@ -357,6 +387,22 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
+/* The same on a worker that is shown and can be stopped. It reads whole save folders several
+ * times, and at its end it can wait up to three seconds for a program that has a new file open
+ * (nk_rename_wait_utf8), so it never belongs on a UI thread. `step` is asked before each entry and
+ * each block of a file: `done` of `total` bytes, with total 0 while the old folder is looked
+ * through before the copy. False stops it: STOPPED, with nothing left at the save's place. Once
+ * the whole copy is at its place it is not asked again, and the Bring In ends. After a stop, a
+ * full disk or a source that goes away or changes in the middle, no part of the save, no intent
+ * and no empty folder made for it stays. */
+typedef struct {
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    void *context;
+} NkMemstickBringWatch;
+NkMemstickCollisionResult nk_memstick_savedata_bring_in_watched(const char *saves_root,
+                                                               const char *slot,
+                                                               const NkMemstickPlanUnit *offer,
+                                                               const NkMemstickBringWatch *watch);
 const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
 
 /* When the offered save and the shared stick's save of the same name were last written, in
@@ -365,6 +411,18 @@ const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
 NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
                                                      const NkMemstickPlanUnit *offer,
                                                      int64_t *offered_at, int64_t *stick_at);
+/* The offer and its two dates in one look, which reads every byte of the old folder's saves: for a
+ * worker. `watch` (NULL for none) is asked before each entry and each block, with a total of 0;
+ * once it says false the look is STOPPED and holds no answer. */
+typedef struct {
+    NkMemstickCollisionResult result; /* as nk_memstick_savedata_bring_in_offer, or STOPPED */
+    NkMemstickPlanUnit offer;
+    bool dated;                       /* offered_at and stick_at were read */
+    int64_t offered_at, stick_at;
+} NkMemstickBringLook;
+NkMemstickCollisionResult nk_memstick_bring_in_look(const char *saves_root, const char *slot,
+                                                    const NkMemstickBringWatch *watch,
+                                                    NkMemstickBringLook *look);
 
 /* An old per-game folder that an older Nakagawa (v0.0.1 to v0.0.4, which still save there)
  * wrote to after the first move (#4585). */
@@ -398,11 +456,14 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
  * so never pass the finding to nk_memstick_mark_changed_after_move. `stop`, when not NULL, is
  * asked before each folder, each entry and each block of a file: once it says true the look ends
  * with a refusal and nothing in *out, and the caller, which stopped it, knows that this is no
- * answer. A NULL look is nk_memstick_find_changed_after_move. */
+ * answer. A single-slot look reports an unreadable folder even when made after the move.
+ * For a full look, `passed_over` receives the number of such folders skipped, if requested.
+ * A NULL look is nk_memstick_find_changed_after_move. */
 typedef struct {
     const char *slot;
     bool (*stop)(void *context);
     void *context;
+    size_t *passed_over;
 } NkMemstickChangedLook;
 NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_root,
                                                               const NkMemstickChangedLook *look,
@@ -442,7 +503,7 @@ NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
                                                    const char *written_by,
                                                    char *err, size_t err_size);
 /* The step-wise first move: nk_memstick_prepare_shared up to the frozen plan, without copying.
- * MOVING then means the caller copies with nk_memstick_savedata_move_resume in bounded steps
+ * MOVING then means the caller copies in bounded steps (nk_memstick_savedata_move_run_step)
  * and calls nk_memstick_prepare_shared once the copy is complete, which verifies and promotes
  * the stick. A stick already renamed into place is promoted here, so READY needs no copy. */
 NkMemstickSharedResult nk_memstick_open_shared(const char *saves_root,
@@ -502,6 +563,9 @@ bool nk_memstick_savedata_move_set_aside_pending(const char *saves_root);
 /* Test builds only: the next set-aside stops, as a process ended there would, once `renames`
  * of its renames are done (3: after the last, before the marker is removed). -1 turns it off. */
 void nk_memstick_test_stop_set_aside_after(int renames);
+/* Test builds only: the bytes of save files read since the last call, for every hash and copy
+   of a unit (#3511). */
+uint64_t nk_memstick_test_take_payload_bytes(void);
 #endif
 
 /* The frozen first-move plan, and the same old folders scanned again now, as the copy's own
@@ -572,6 +636,21 @@ typedef struct {
     char owner[NK_MAX_PATH];
     char claims[NK_MAX_PATH];
 } NkMemstickPaths;
+
+typedef struct {
+    char hash[65];
+    size_t groups, folders, skipped, kept, choices, index;
+    char slot[NK_MAX_PATH], name[NK_MAX_PATH];
+} NkMemstickMoveReview;
+
+typedef struct {
+    char live[NK_MAX_PATH], scratch[NK_MAX_PATH], copy[NK_MAX_PATH];
+} NkMemstickReplacement;
+
+/* Under the stick lock, read the promoted plan. With a previous review, remove
+   verified originals or stage the selected save for the player's recorded swap. */
+bool nk_memstick_review_move(const NkMemstickPaths *paths, NkMemstickMoveReview *review,
+                             bool remove_old, NkMemstickReplacement *swap);
 
 /* The named code of a result ("SAVES_LAYOUT_NEWER", ...), never NULL. */
 const char *nk_memstick_layout_result_code(NkMemstickLayoutResult result);
@@ -703,6 +782,14 @@ NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, con
                                                    bool *added);
 NkMemstickClaimsResult nk_memstick_claims_add_save_folder(NkMemstickClaims *claims,
                                                           const char *name, bool *added);
+/* What the stick had at `from`, a file or a folder, is now at `to`. A listed path at or below
+   `from` becomes the one at or below `to`; one that `to` already lists, or that now lies under
+   PSP/SAVEDATA (it belongs to a save there), only leaves. A path that is not listed adds nothing,
+   and a listed `to` stays. INVALID when a new path is one the record cannot hold: the old one
+   leaves all the same. IO when memory runs out. *changed says whether the record changed,
+   whatever the result. */
+NkMemstickClaimsResult nk_memstick_claims_rename_path(NkMemstickClaims *claims, const char *from,
+                                                      const char *to, bool *changed);
 /* Parse a record's text into *out (left empty unless OK): NEWER for an integer schema_version
    above this build's, DAMAGED for anything else that is not a valid version-1 record. */
 NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
@@ -818,6 +905,14 @@ const char *nk_memstick_ownership_result_code(NkMemstickOwnershipResult result);
 NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       const NkMemstickOwnerGame *games,
                                                       size_t game_count, size_t game,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size);
+/* The same, asking `look` (NULL for none; its slot is not used) before each game's record, each receipt
+   and each entry it lists. Once it says true the reading ends with a refusal that is no answer. */
+NkMemstickOwnershipResult nk_memstick_look_game_units(const char *saves_root,
+                                                      const NkMemstickOwnerGame *games,
+                                                      size_t game_count, size_t game,
+                                                      const NkMemstickChangedLook *look,
                                                       NkMemstickGameUnits *out, char *err,
                                                       size_t err_size);
 void nk_memstick_game_units_free(NkMemstickGameUnits *units);

@@ -1051,23 +1051,29 @@ class TestParserSafetyInventory(unittest.TestCase):
         self.assertIn("src/core/nk_font.c:font_load_manifest", max_input)
 
     def test_player_settings_row_matches_the_native_selftest_cases(self) -> None:
-        """The settings selftest writes a corrupt document and a wrong schema.
-
-        No megabyte-scale constant appears anywhere in the native selftest and it
-        never writes an empty settings file, so the row cannot list an oversized
-        or empty document as covered.
-        """
+        """The native selftest covers both sides of the reader and writer limit."""
         test_c = "\n".join(self.source_lines("tests/native/test_player_state.c"))
         self.assertIn("{ invalid_json: [1, 2, ", test_c)
         self.assertIn('\\"schema_version\\": 999', test_c)
-        for absent in ("1024 * 1024", "1 << 20", "(1<<20)"):
-            self.assertNotIn(absent, test_c, f"the selftest now builds {absent}; revisit the row")
+        case = test_c.split("static void test_large_settings_round_trip(", 1)[1].split("\n}", 1)[0]
+        for count in (2503, 4096):
+            self.assertIn(f"test_large_settings_round_trip({count});", test_c)
+        for check in ("const int limit = 4 * 1024 * 1024", "strlen(full) == (size_t)limit",
+                      "player_app_load_settings(app, path) == NK_OK", "g_player_state_test_settings_padding++",
+                      "strcmp(full, kept) == 0", "player_app_load_settings(app, path) != NK_OK",
+                      "strlen(kept) == (size_t)limit + 1", "!memcmp(kept, full, limit)"):
+            self.assertIn(check, case)
+        self.assertEqual(case.count("player_app_persist_settings(app) == NK_ERROR_IO"), 2)
         self.assertNotIn('write_text_file(test_settings_path, "")', test_c)
         row = self.row("player-settings-json")
         covered = " ".join(row["malformed_input_coverage"]).lower()
-        for untested in ("oversize", "truncated", "empty"):
+        self.assertIn("4 MiB", row["max_input"])
+        self.assertIn("oversized", covered)
+        for untested in ("truncated", "empty"):
             self.assertNotIn(untested, covered)
-        self.assertIn("oversized", " ".join(row["resource_gaps"]).lower())
+        gaps = " ".join(row["resource_gaps"]).lower()
+        self.assertIn("zero-length", gaps)
+        self.assertNotIn("oversized", gaps)
 
     def test_inventory_does_not_claim_unrun_campaign_evidence(self) -> None:
         """The inventory must not imply sanitizer, coverage-guided, or kill coverage."""

@@ -35,19 +35,19 @@ unsigned g_ui_test_wait_package_failure_target;
 
 /* A view's name is the one the frame record prints (player_ui_test_view_name),
    so every view a record can report can be waited for or asserted. */
-static bool player_ui_test_parse_views(char *names, uint32_t *mask) {
+static bool player_ui_test_parse_views(char *names, uint64_t *mask) {
     if (!names || !names[0] || !mask) return false;
-    uint32_t parsed_mask = 0;
+    uint64_t parsed_mask = 0;
     char *name = names;
     while (name) {
         char *next = strchr(name, '|');
         if (next) *next++ = '\0';
         if (!name[0]) return false;
         bool found = false;
-        for (int view = VIEW_LIBRARY; view <= VIEW_CHEAT_DB_BUSY; view++) {
+        for (int view = VIEW_LIBRARY; view <= VIEW_ONLINE_CHECK; view++) {
             if (strcmp(name, player_ui_test_view_name((PlayerView)view)) == 0) {
-                if ((unsigned)view >= 32) return false;
-                parsed_mask |= UINT32_C(1) << (unsigned)view;
+                if ((unsigned)view >= 64) return false;
+                parsed_mask |= UINT64_C(1) << (unsigned)view;
                 found = true;
                 break;
             }
@@ -57,6 +57,21 @@ static bool player_ui_test_parse_views(char *names, uint32_t *mask) {
     }
     *mask = parsed_mask;
     return parsed_mask != 0;
+}
+
+/* A scripted event's view mask: the low half in windowID, the high half in data1. */
+static void player_ui_test_put_views(SDL_Event *event, uint64_t mask) {
+    event->user.windowID = (Uint32)mask;
+    event->user.data1 = (void *)(uintptr_t)(Uint32)(mask >> 32);
+}
+
+static uint64_t player_ui_test_get_views(const SDL_Event *event) {
+    return (uint64_t)event->user.windowID |
+           (uint64_t)(Uint32)(uintptr_t)event->user.data1 << 32;
+}
+
+static uint64_t player_ui_test_view_bit(PlayerView view) {
+    return (unsigned)view < 64u ? UINT64_C(1) << (unsigned)view : 0u;
 }
 
 bool player_ui_test_parse_positive_u64(const char *text, uint64_t *value) {
@@ -230,6 +245,11 @@ static int s_ui_test_held_pick_count;
 static bool s_ui_test_pick_hold;
 static char s_ui_test_held_answers[1024];
 static bool player_ui_test_answer_held_picks(bool at_once);
+/* The picker on screen, from player_ui_test_open_picker until the script answers it. */
+static UiTestPickCall s_ui_test_open_picker;
+static bool s_ui_test_open_picker_is_disc;
+/* CONTENT_RELEASE=<document>: the one to release, or empty for the hold on all of them. */
+static char s_ui_test_release[64];
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_AtomicInt s_ui_test_ach_form;   /* sign-in form: +1 when it shows, +1 when it is left */
 static SDL_ThreadID s_ui_test_main_thread;
@@ -239,6 +259,11 @@ static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
 static SDL_AtomicInt s_ui_test_enhancement_arrived;
 /* Frames ended while a game starts (player_ui_test_slow_start). */
 static SDL_AtomicInt s_ui_test_start_frames;
+/* The library frames that showed a disc check running, which NK_UI_TEST_DISC_CHECK_HOLD_MS=shown
+   waits for, and whether that wait ran out. */
+static SDL_AtomicInt s_ui_test_disc_check_frames;
+static SDL_AtomicInt s_ui_test_disc_check_unseen;
+static SDL_AtomicInt s_ui_test_removal_released;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -254,11 +279,311 @@ char *player_ui_test_clipboard_text(void) {
     return s_ui_test_clipboard_set ? SDL_strdup(s_ui_test_clipboard) : NULL;
 }
 
+/* VIRTUAL_PAD=1 connects SDL's own virtual controller, which the launcher opens as it does a
+   real one, and VIRTUAL_PAD=0 unplugs it. While it is connected the script's PAD_ steps are
+   its own: its sticks and triggers really move, so the live input the Controls page reads is
+   theirs too. */
+static SDL_JoystickID s_ui_test_pad;
+
+static bool player_ui_test_virtual_pad(bool connect) {
+    if (!connect) {
+        SDL_JoystickID id = s_ui_test_pad;
+        s_ui_test_pad = 0;
+        return id != 0 && SDL_DetachVirtualJoystick(id);
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+    desc.name = "UI test controller";
+    /* The run's hidden window never has the focus SDL wants for a controller's input. */
+    (void)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (s_ui_test_pad == 0) s_ui_test_pad = SDL_AttachVirtualJoystick(&desc);
+    return s_ui_test_pad != 0;
+}
+
+/* Makes a scripted pad event the virtual controller's, when one is connected. */
+static void player_ui_test_from_virtual_pad(SDL_Event *event) {
+    if (s_ui_test_pad == 0) return;
+    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        event->gbutton.which = s_ui_test_pad;
+    } else if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+        const bool trigger = event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
+                             event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.which = s_ui_test_pad;
+        /* A trigger rests at its axis's lowest value. */
+        (void)SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(s_ui_test_pad), event->gaxis.axis,
+                                         (Sint16)(trigger ? event->gaxis.value * 2 - 32768
+                                                          : event->gaxis.value));
+    }
+}
+
 static int player_ui_test_hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+/* A joystick SDL has no layout for (#2576): JOY_PLUG=1 plugs it in, JOY_PLUG=0 pulls it out,
+   JOY_DOWN=<button>, JOY_UP=<button>, JOY_HAT=<value> and JOY_AXIS=<axis>:<value> move it. Its
+   shape is an old USB pad's: 6 axes, 12 buttons, a hat. False for a bad step. */
+static bool player_ui_test_joystick_step(const char *step) {
+    static SDL_JoystickID id;
+    static SDL_Joystick *joystick;
+    int index = 0;
+    int value = 0;
+    if (strcmp(step, "PLUG=1") == 0) {
+        SDL_VirtualJoystickDesc desc;
+        if (joystick) return false;
+        /* A headless test window never has the focus. */
+        (void)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+        desc.vendor_id = 0x1234;
+        desc.product_id = 0x5678;
+        desc.naxes = 6;
+        desc.nbuttons = 12;
+        desc.nhats = 1;
+        desc.name = "Player UI test joystick";
+        id = SDL_AttachVirtualJoystick(&desc);
+        joystick = id ? SDL_OpenJoystick(id) : NULL;
+        return joystick != NULL;
+    }
+    if (!joystick) return false;
+    if (strcmp(step, "PLUG=0") == 0) {
+        SDL_CloseJoystick(joystick);
+        joystick = NULL;
+        return SDL_DetachVirtualJoystick(id);
+    }
+    if (sscanf(step, "DOWN=%d", &index) == 1) return SDL_SetJoystickVirtualButton(joystick, index, true);
+    if (sscanf(step, "UP=%d", &index) == 1) return SDL_SetJoystickVirtualButton(joystick, index, false);
+    if (sscanf(step, "HAT=%d", &value) == 1) return SDL_SetJoystickVirtualHat(joystick, 0, (Uint8)value);
+    if (sscanf(step, "AXIS=%d:%d", &index, &value) == 2) {
+        return SDL_SetJoystickVirtualAxis(joystick, index, (Sint16)value);
+    }
+    return false;
+}
+
+/* SDL virtual gamepads a script attaches (#4980, #4982), in slots 1 to UI_TEST_VPAD_SLOTS: a
+   DualSense, an Xbox pad, a TV remote or an Xbox Elite pad, told apart by SDL by their USB IDs
+   and, for the remote, by having no stick. NK_UI_TEST_VPADS=<kind>[,<kind>...] attaches some
+   before the launcher chooses its pad, as pads connected when the player starts. In a UI-test
+   run the player opens only a script's own devices, which are SDL's virtual ones (these,
+   VIRTUAL_PAD's and JOY_PLUG's: player_ui_test_pad_allowed), so a real controller plugged into
+   the PC never reaches a test. */
+#define UI_TEST_VPAD_SLOTS 4
+enum {
+    UI_TEST_VPAD_ATTACH = 1,
+    UI_TEST_VPAD_DETACH,
+    UI_TEST_VPAD_DOWN,
+    UI_TEST_VPAD_UP,
+    UI_TEST_VPAD_AXIS
+};
+static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite"};
+static SDL_JoystickID s_ui_test_vpad_id[UI_TEST_VPAD_SLOTS + 1];
+static SDL_Joystick *s_ui_test_vpad_joy[UI_TEST_VPAD_SLOTS + 1];
+static bool s_ui_test_vpads_used;
+
+bool player_ui_test_pad_allowed(SDL_JoystickID id) {
+    return id != 0 && SDL_IsJoystickVirtual(id);
+}
+
+static int player_ui_test_vpad_kind(const char *name) {
+    for (size_t i = 0; i < sizeof(k_ui_test_vpad_kinds) / sizeof(k_ui_test_vpad_kinds[0]); ++i) {
+        if (strcmp(name, k_ui_test_vpad_kinds[i]) == 0) return (int)i;
+    }
+    return -1;
+}
+
+/* The pad actions of one VPAD_ step, run together before SDL's next event pump: so a press and
+   a pad's arrival can be queued in the order a test needs (player_ui_test_run_vpad). */
+#define UI_TEST_VPAD_STEP_OPS 4
+typedef struct { int op; int slot; int arg; int value; } PlayerUiTestVpadOp;
+static PlayerUiTestVpadOp s_ui_test_vpad_ops[UI_TEST_VPAD_STEP_OPS];
+static int s_ui_test_vpad_op_count;
+
+/* One action: <op>=<slot>, <op>=<slot>:<word> or AXIS=<slot>:<axis>:<value>, the slot one digit
+   from 1 to UI_TEST_VPAD_SLOTS. */
+static bool player_ui_test_parse_vpad_op(const char *spec, PlayerUiTestVpadOp *out) {
+    static const struct { const char *name; int op; bool word; } ops[] = {
+        {"ATTACH=", UI_TEST_VPAD_ATTACH, true}, {"DETACH=", UI_TEST_VPAD_DETACH, false},
+        {"DOWN=", UI_TEST_VPAD_DOWN, true}, {"UP=", UI_TEST_VPAD_UP, true},
+        {"AXIS=", UI_TEST_VPAD_AXIS, true},
+    };
+    memset(out, 0, sizeof(*out));
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        size_t length = strlen(ops[i].name);
+        const char *value = spec + length;
+        if (strncmp(spec, ops[i].name, length) != 0) continue;
+        if (value[0] < '1' || value[0] > '0' + UI_TEST_VPAD_SLOTS) return false;
+        out->op = ops[i].op;
+        out->slot = value[0] - '0';
+        if (!ops[i].word) return value[1] == '\0';
+        if (value[1] != ':') return false;
+        if (ops[i].op == UI_TEST_VPAD_ATTACH) {
+            out->arg = player_ui_test_vpad_kind(value + 2);
+            return out->arg >= 0;
+        }
+        if (ops[i].op == UI_TEST_VPAD_AXIS) {
+            /* SDL's own axis names (leftx, lefty, rightx, ...) and a value from -32768 to
+               32767. */
+            char axis[32];
+            const char *colon = strchr(value + 2, ':');
+            char *end = NULL;
+            long level;
+            if (colon == NULL || (size_t)(colon - (value + 2)) >= sizeof(axis)) return false;
+            memcpy(axis, value + 2, (size_t)(colon - (value + 2)));
+            axis[colon - (value + 2)] = '\0';
+            out->arg = (int)SDL_GetGamepadAxisFromString(axis);
+            level = strtol(colon + 1, &end, 10);
+            out->value = (int)level;
+            return out->arg != (int)SDL_GAMEPAD_AXIS_INVALID && end != colon + 1 && *end == '\0' &&
+                   level >= -32768 && level <= 32767;
+        }
+        /* SDL's own button names: a (south), b, x, y, start, dpup and the rest. */
+        out->arg = (int)SDL_GetGamepadButtonFromString(value + 2);
+        return out->arg != (int)SDL_GAMEPAD_BUTTON_INVALID;
+    }
+    return false;
+}
+
+/* VPAD_<action>[+<action>...]: up to UI_TEST_VPAD_STEP_OPS actions in one step. */
+static int player_ui_test_parse_vpad(char *spec, SDL_Event *event) {
+    int count = 0;
+    for (char *action = spec; action != NULL; ++count) {
+        char *next = strchr(action, '+');
+        if (next != NULL) *next++ = '\0';
+        if (count == UI_TEST_VPAD_STEP_OPS ||
+            !player_ui_test_parse_vpad_op(action, &s_ui_test_vpad_ops[count])) return -1;
+        action = next;
+    }
+    s_ui_test_vpad_op_count = count;
+    event->type = SDL_EVENT_USER;
+    event->user.code = PLAYER_UI_TEST_ACTION_VPAD;
+    return 1;
+}
+
+static bool player_ui_test_vpad_attach(int slot, int kind) {
+    static const struct { const char *name; Uint16 vendor; Uint16 product; bool stick; } pads[] = {
+        {"Nakagawa test DualSense", 0x054c, 0x0ce6, true},
+        {"Nakagawa test Xbox pad", 0x045e, 0x0b12, true},
+        {"Nakagawa test remote", 0x0000, 0x0000, false},
+        /* SDL's family name for an Elite Series 2 on Bluetooth LE (#4481). */
+        {"Xbox Elite Wireless Controller", 0x045e, 0x0b22, true},
+    };
+    SDL_VirtualJoystickDesc desc;
+    if (s_ui_test_vpad_id[slot] != 0 || kind < 0 || kind >= (int)(sizeof(pads) / sizeof(pads[0])))
+        return false;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.vendor_id = pads[kind].vendor;
+    desc.product_id = pads[kind].product;
+    desc.naxes = pads[kind].stick ? SDL_GAMEPAD_AXIS_COUNT : 0;
+    desc.axis_mask = pads[kind].stick ? (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u : 0u;
+    /* Physical button i is SDL_GamepadButton i under this mask. */
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+    desc.name = pads[kind].name;
+    /* SDL drops joystick input while no window of the app has focus, and a headless test
+       window never has it: the test's pads play as they would in a focused window. */
+    if (!s_ui_test_vpads_used) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    s_ui_test_vpads_used = true;
+    s_ui_test_vpad_id[slot] = SDL_AttachVirtualJoystick(&desc);
+    if (s_ui_test_vpad_id[slot] == 0) return false;
+    s_ui_test_vpad_joy[slot] = SDL_OpenJoystick(s_ui_test_vpad_id[slot]);
+    return s_ui_test_vpad_joy[slot] != NULL;
+}
+
+/* The pads as the launcher sees them, each time that changes: which slots it has open, the
+   controller Settings names (spaces as underscores), and the prompt glyphs it draws. */
+static void player_ui_test_report_pads(int frame_number, const PlayerApp *app) {
+    static const char *const styles[NK_UI_PROMPT_STYLE_COUNT] = {
+        "neutral", "letters_a_south", "letters_a_east", "keycaps", "shapes"};
+    static char last[256];
+    char line[sizeof(last)];
+    char open[UI_TEST_VPAD_SLOTS + 2];
+    char name[sizeof(app->settings.controller_name)];
+    size_t used = 0;
+    int style = g_ui_test_next_ui != NULL ? player_ui_nk_test_prompt_style(g_ui_test_next_ui) : -1;
+    if (!s_ui_test_vpads_used) return;
+    for (int slot = 1; slot <= UI_TEST_VPAD_SLOTS; ++slot) {
+        if (s_ui_test_vpad_id[slot] != 0 && SDL_GetGamepadFromID(s_ui_test_vpad_id[slot]) != NULL)
+            open[used++] = (char)('0' + slot);
+    }
+    if (used == 0) open[used++] = '-';
+    open[used] = '\0';
+    snprintf(name, sizeof(name), "%s",
+             app->settings.controller_name[0] ? app->settings.controller_name : "none");
+    for (char *c = name; *c; ++c) {
+        if (*c == ' ') *c = '_';
+    }
+    snprintf(line, sizeof(line), "open=%s connected=%d controller=%s prompts=%s", open,
+             app->settings.controller_connected ? 1 : 0, name,
+             style >= 0 && style < NK_UI_PROMPT_STYLE_COUNT ? styles[style] : "none");
+    if (strcmp(line, last) != 0) {
+        memcpy(last, line, strlen(line) + 1u);
+        printf("[PLAYER_UI_TEST] pads frame=%d %s\n", frame_number, line);
+    }
+}
+
+/* One VPAD_ step's actions, in order. A button set down here reaches the launcher at SDL's next
+   event pump, as a press does: a press and its release are separate steps so the press is not
+   lost between them. */
+static bool player_ui_test_run_vpad(void) {
+    for (int i = 0; i < s_ui_test_vpad_op_count; ++i) {
+        const PlayerUiTestVpadOp *step = &s_ui_test_vpad_ops[i];
+        bool ok = true;
+        switch (step->op) {
+        case UI_TEST_VPAD_ATTACH:
+            ok = player_ui_test_vpad_attach(step->slot, step->arg);
+            break;
+        case UI_TEST_VPAD_DETACH:
+            ok = s_ui_test_vpad_id[step->slot] != 0;
+            if (s_ui_test_vpad_joy[step->slot] != NULL) SDL_CloseJoystick(s_ui_test_vpad_joy[step->slot]);
+            if (ok) ok = SDL_DetachVirtualJoystick(s_ui_test_vpad_id[step->slot]);
+            s_ui_test_vpad_joy[step->slot] = NULL;
+            s_ui_test_vpad_id[step->slot] = 0;
+            break;
+        case UI_TEST_VPAD_DOWN:
+        case UI_TEST_VPAD_UP:
+            ok = s_ui_test_vpad_joy[step->slot] != NULL &&
+                 SDL_SetJoystickVirtualButton(s_ui_test_vpad_joy[step->slot], step->arg,
+                                              step->op == UI_TEST_VPAD_DOWN);
+            break;
+        case UI_TEST_VPAD_AXIS:
+            ok = s_ui_test_vpad_joy[step->slot] != NULL &&
+                 SDL_SetJoystickVirtualAxis(s_ui_test_vpad_joy[step->slot], step->arg,
+                                            (Sint16)step->value);
+            break;
+        default:
+            ok = false;
+            break;
+        }
+        if (!ok) {
+            fprintf(stderr, "[PLAYER_UI_TEST] vpad action %d slot %d failed: %s\n", step->op,
+                    step->slot, SDL_GetError());
+            return false;
+        }
+    }
+    return true;
+}
+
+void player_ui_test_attach_start_pads(const PlayerUiTest *t) {
+    char kinds[64];
+    const char *list = getenv("NK_UI_TEST_VPADS");
+    int slot = 1;
+    if (!t->mode || list == NULL || strlen(list) >= sizeof(kinds)) return;
+    memcpy(kinds, list, strlen(list) + 1u);
+    for (char *kind = strtok(kinds, ","); kind != NULL && slot <= UI_TEST_VPAD_SLOTS;
+         kind = strtok(NULL, ","), ++slot) {
+        if (!player_ui_test_vpad_attach(slot, player_ui_test_vpad_kind(kind)))
+            fprintf(stderr, "[PLAYER_UI_TEST] start pad %s in slot %d failed: %s\n", kind, slot,
+                    SDL_GetError());
+    }
 }
 
 int player_ui_test_next_event(const char *script, size_t *cursor,
@@ -286,13 +611,31 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
         return 1;
     }
-    if (strncmp(token, "WAIT_MS=", 8) == 0) {
+    if (strcmp(token, "RELEASE_REMOVAL") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
+        return 1;
+    }
+    /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
+       caught up (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is
+       for a step that must come while such work runs, or before something that time ends. */
+    const bool only_time = strncmp(token, "WAIT_ONLY_MS=", 13) == 0;
+    if (only_time || strncmp(token, "WAIT_MS=", 8) == 0) {
         uint64_t duration = 0;
-        if (!player_ui_test_parse_positive_u64(token + 8, &duration) ||
+        if (!player_ui_test_parse_positive_u64(token + (only_time ? 13 : 8), &duration) ||
             duration > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
         event->user.windowID = (Uint32)duration;
+        event->user.timestamp = only_time;
+        return 1;
+    }
+    if (strncmp(token, "JOY_", 4) == 0) {
+        /* SDL reports the change at its next pump: the step ends after it. */
+        if (!player_ui_test_joystick_step(token + 4)) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
+        event->user.windowID = 60u;
         return 1;
     }
     /* WAIT_LAID_OUT=<timeout ms>: until a frame drawn after this step leaves the
@@ -307,18 +650,25 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
-    /* KEY_DOWN_TO=<control id>,<most presses>: Down, one press a laid-out frame, until that
-       control has the focus. It names the control a test needs, so a control the page gains
-       above it does not change the test; without it in reach the run fails by name. */
-    if (strncmp(token, "KEY_DOWN_TO=", 12) == 0) {
-        char *comma = strchr(token + 12, ',');
+    /* KEY_DOWN_TO/PAD_DOWN_TO/KEY_UP_TO=<control id>,<most presses>: one press a
+       laid-out frame until that control has the focus. A new row does not change
+       the test; without the control in reach the run fails by name. */
+    if (strncmp(token, "KEY_DOWN_TO=", 12) == 0 ||
+        strncmp(token, "PAD_DOWN_TO=", 12) == 0 ||
+        strncmp(token, "KEY_UP_TO=", 10) == 0) {
+        bool pad = token[0] == 'P';
+        bool up = token[4] == 'U';
+        size_t prefix = up ? 10u : 12u;
+        char *comma = strchr(token + prefix, ',');
         uint64_t id = 0, most = 0;
         if (!comma) return -1;
         *comma = '\0';
-        if (!player_ui_test_parse_positive_u64(token + 12, &id) || id > UINT32_MAX ||
+        if (!player_ui_test_parse_positive_u64(token + prefix, &id) || id > UINT32_MAX ||
             !player_ui_test_parse_positive_u64(comma + 1, &most) || most > 64u) return -1;
         event->type = SDL_EVENT_USER;
-        event->user.code = PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
+        event->user.code = up ? PLAYER_UI_TEST_ACTION_KEY_UP_TO
+                           : pad ? PLAYER_UI_TEST_ACTION_PAD_DOWN_TO
+                                 : PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
         event->user.windowID = (Uint32)id;
         event->user.timestamp = most;
         return 1;
@@ -332,6 +682,31 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             timeout > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* WAIT_COVER_ART=<timeout ms>: until the disc checks have ended and what follows them for
+       covers has too: any download, the icons and covers of the discs on screen, a refresh of the
+       cache and its size on Build tools and cache (#6028). Then a cover that should be there is
+       drawn, and one that must not be fetched was not. */
+    if (strncmp(token, "WAIT_COVER_ART=", 15) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 15, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_COVER_ART;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* WAIT_ONLINE_CHECK=<timeout ms>: after CHECK NOW, until every line of Check online features
+       has its answer and a frame drawn after the last one is laid out. How long a server takes
+       to refuse differs by system: Windows needs two seconds for a closed port on this PC. */
+    if (strncmp(token, "WAIT_ONLINE_CHECK=", 18) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 18, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK;
         event->user.timestamp = timeout;
         return 1;
     }
@@ -422,14 +797,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         char *comma = strchr(token + 10, ',');
         if (!comma) return -1;
         *comma = '\0';
-        uint32_t target_mask = 0;
+        uint64_t target_mask = 0;
         uint64_t timeout = 0;
         if (!player_ui_test_parse_views(token + 10, &target_mask) ||
             !player_ui_test_parse_positive_u64(comma + 1, &timeout) ||
             timeout > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_VIEW;
-        event->user.windowID = target_mask;
+        player_ui_test_put_views(event, target_mask);
         event->user.timestamp = timeout;
         return 1;
     }
@@ -573,6 +948,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0;
         return 1;
     }
+    if (strcmp(token, "FINISH_ORIGINAL_BUILD") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD;
+        return 1;
+    }
     if (strcmp(token, "QUEUE_BEHIND_BUILD_CHECK") == 0 ||
         strcmp(token, "SYNC_DURING_BUILD_CHECK") == 0) {
         event->type = SDL_EVENT_USER;
@@ -621,12 +1001,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         return 1;
     }
     if (strncmp(token, "ASSERT_VIEW=", 12) == 0) {
-        uint32_t target_mask = 0;
+        uint64_t target_mask = 0;
         if (!player_ui_test_parse_views(token + 12, &target_mask) ||
             (target_mask & (target_mask - 1)) != 0) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_ASSERT_VIEW;
-        event->user.windowID = target_mask;
+        player_ui_test_put_views(event, target_mask);
         return 1;
     }
     if (strncmp(token, "GAME_EXIT=", 10) == 0) {
@@ -657,6 +1037,10 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_RENDER_DEVICE_RESET;
         return 1;
     }
+    /* VPAD_ATTACH=<slot>:<kind>, VPAD_DOWN=<slot>:<button>, VPAD_UP=<slot>:<button>,
+       VPAD_AXIS=<slot>:<axis>:<value> and VPAD_DETACH=<slot> drive SDL virtual gamepads
+       (player_ui_test_run_vpad). */
+    if (strncmp(token, "VPAD_", 5) == 0) return player_ui_test_parse_vpad(token + 5, event);
     /* ASSERT_DEVICE_RESETS=<n>: the next UI's backend has taken n device resets. */
     if (strncmp(token, "ASSERT_DEVICE_RESETS=", 21) == 0) {
         uint64_t count = 0;
@@ -729,6 +1113,23 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
     }
+    if (strcmp(token, "PICK_CANCEL") == 0) {
+        /* The next host picker is closed with nothing chosen: its file list is empty. */
+        s_ui_test_pick_count = 0;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    if (strcmp(token, "CONTENT_RELEASE") == 0 || strncmp(token, "CONTENT_RELEASE=", 16) == 0) {
+        /* The slow document provider answers from here on (NK_UI_TEST_CONTENT_HOLD), or with
+           =<document> that one does (its .hold file in NK_UI_TEST_CONTENT_DIR). */
+        const char *document = token[15] ? token + 16 : "";
+        if ((token[15] && !*document) || strlen(document) >= sizeof(s_ui_test_release)) return -1;
+        snprintf(s_ui_test_release, sizeof(s_ui_test_release), "%s", document);
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CONTENT_RELEASE;
+        return 1;
+    }
     if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
         /* The harness's clipboard (player_ui_test_clipboard_text). A NUL byte, an odd
            count or more than the buffer holds is a script error. */
@@ -769,6 +1170,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
     }
+    /* SETTINGS_WRITABLE: the folder a test put in the place of settings.json's temporary file
+       goes at this step, so the next save of the settings works (#5585). */
+    if (strcmp(token, "SETTINGS_WRITABLE") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE;
+        return 1;
+    }
     /* ENHANCEMENT_ARRIVES=<disc ID>: the title's own Ace declaration appears in the user's
        enhancements folder at this step, as one copied in while the player runs. The player
        reads it at its next library synchronization, not here. */
@@ -777,6 +1185,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         snprintf(s_ui_test_arrival_disc, sizeof(s_ui_test_arrival_disc), "%s", token + 20);
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES;
+        return 1;
+    }
+    /* OTHER_LAUNCHER_OFFLINE=1|0: another launcher turns Go offline on or off (#4959), here by the
+       switch's file alone. */
+    if (strcmp(token, "OTHER_LAUNCHER_OFFLINE=1") == 0 || strcmp(token, "OTHER_LAUNCHER_OFFLINE=0") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE;
+        event->user.data1 = token[23] == '1' ? (void *)(uintptr_t)1u : NULL;
         return 1;
     }
     if (strncmp(token, "DROP_FILE=", 10) == 0) {
@@ -854,18 +1270,32 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->button.y = s_ui_test_mouse_y;
         return 1;
     }
-    if (strncmp(token, "PAD_RIGHT_Y=", 12) == 0) {
-        /* The right stick's push in percent, down positive; it stays there until the next. */
-        int percent = 0;
-        char trailing = '\0';
-        if (sscanf(token + 12, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
-            percent > 100) {
-            return -1;
-        }
-        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
-        event->gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
-        event->gaxis.value = (Sint16)(percent * 32767 / 100);
+    if (strcmp(token, "VIRTUAL_PAD=1") == 0 || strcmp(token, "VIRTUAL_PAD=0") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_VIRTUAL_PAD;
+        event->user.windowID = token[12] == '1' ? 1u : 0u;
         return 1;
+    }
+    {
+        /* A stick's push in percent, right and down positive; it stays there until the next. */
+        static const struct { const char *name; SDL_GamepadAxis axis; } sticks[] = {
+            { "PAD_LEFT_X=", SDL_GAMEPAD_AXIS_LEFTX }, { "PAD_LEFT_Y=", SDL_GAMEPAD_AXIS_LEFTY },
+            { "PAD_RIGHT_X=", SDL_GAMEPAD_AXIS_RIGHTX }, { "PAD_RIGHT_Y=", SDL_GAMEPAD_AXIS_RIGHTY }
+        };
+        for (size_t i = 0; i < sizeof(sticks) / sizeof(sticks[0]); i++) {
+            size_t length = strlen(sticks[i].name);
+            int percent = 0;
+            char trailing = '\0';
+            if (strncmp(token, sticks[i].name, length) != 0) continue;
+            if (sscanf(token + length, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
+                percent > 100) {
+                return -1;
+            }
+            event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+            event->gaxis.axis = (Uint8)sticks[i].axis;
+            event->gaxis.value = (Sint16)(percent * 32767 / 100);
+            return 1;
+        }
     }
     if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
         strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
@@ -1086,6 +1516,7 @@ const char *player_ui_test_view_name(PlayerView view) {
     case VIEW_CHEAT_DB: return "cheat_db";
     case VIEW_CHEAT_DB_CONFIRM: return "cheat_db_confirm";
     case VIEW_CHEAT_DB_BUSY: return "cheat_db_busy";
+    case VIEW_ONLINE_CHECK: return "online_check";
     case VIEW_UPDATES: return "updates";
     case VIEW_CONFIRM_FACTORY_RESET: return "confirm_factory_reset";
     case VIEW_ACCESSIBILITY_SETTINGS: return "accessibility_settings";
@@ -1098,12 +1529,13 @@ const char *player_ui_test_view_name(PlayerView view) {
 
 static const char *player_ui_test_wizard_step_name(WizardStep step) {
     switch (step) {
-    case WIZARD_STEP_WELCOME: return "welcome";
     case WIZARD_STEP_SELECT_GAME: return "select_game";
     case WIZARD_STEP_INSPECT_VERIFY: return "inspect_verify";
-    case WIZARD_STEP_SYSTEM_FONTS: return "system_fonts";
-    case WIZARD_STEP_ONLINE_OPTIONS: return "online_options";
-    case WIZARD_STEP_READY_LAUNCH: return "ready_launch";
+    case WIZARD_STEP_LOOK: return "look";
+    case WIZARD_STEP_CONTROLS: return "controls";
+    case WIZARD_STEP_NAME: return "name";
+    case WIZARD_STEP_UPDATES: return "updates";
+    case WIZARD_STEP_PLAY: return "play";
     default: return "unknown";
     }
 }
@@ -1247,19 +1679,24 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     /* Where the focused control is drawn, so a mouse walk clicks it there. */
     NkUiRect focus_rect = {0.0f, 0.0f, 0.0f, 0.0f};
     if (g_ui_test_next_ui != NULL) (void)player_ui_nk_test_focus_rect(g_ui_test_next_ui, &focus_rect);
+    if (app->disc_check.running && app->active_view == VIEW_LIBRARY) {
+        (void)SDL_AtomicIncRef(&s_ui_test_disc_check_frames);
+    }
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
-           "font_confirmed=%d extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
+           "extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
            "bad_disc_notice=%d "
            "picker=%d package_building=%d package_cancelled=%d download_cancel=%d profile_fallback=%d "
            "controller_capturing=%d controller_conflicts=%d calibrating=%d "
            "calib_stage=%d calib_samples=%d calib_elapsed=%d "
+           "pad_setup=%d:%d pad_setup_offer=%d pad_connected=%d "
            "error_details_available=%d "
            "select_binding=%d start_binding=%d circle_binding=%d profile_save_notice=%d "
            "input_scope=%s input_titles=%d input_notice=%d "
            "input_device=%s start_key=%d key_note=%d "
            "aim_open=%d aim_mouse=%d aim_speed=%d aim_smoothing=%d aim_invert=%d%d "
+           "aim_buttons=%d second_open=%d second_stick=%d,%d,%d,%d second_points=%d,%d "
            "selected_experimental=%d selected_prepared=%d selected_staged=%d "
            "selected_runtime=%d selected_package_status=%d "
            "selected_package_check_failed=%d games=%d "
@@ -1290,12 +1727,12 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            selected ? selected->disc_id : "NONE",
            selected ? selected->title_id : "NONE",
            player_ui_test_wizard_step_name(app->wizard.step),
-           app->wizard.font_confirmed ? 1 : 0,
            app->wizard.is_extracting ? 1 : 0, app->wizard.extraction_percent,
            player_app_wizard_cancel_requested(app) ? 1 : 0,
            app->last_error.error_code[0] ? app->last_error.error_code : "NONE",
            bad_disc_notice ? 1 : 0,
-           app->request_file_picker ? 1 : 0,
+           app->request_file_picker ||
+                   (s_ui_test_open_picker.callback && s_ui_test_open_picker_is_disc) ? 1 : 0,
            app->build_session.is_building ? 1 : 0,
            app->build_session.is_cancelled ? 1 : 0,
            app->prerequisites.cancel_requested ? 1 : 0,
@@ -1305,6 +1742,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            input_settings_is_calibrating(&app->input_settings) ? 1 : 0,
            (int)app->input_settings.calib.stage, app->input_settings.calib.sample_count,
            app->input_settings.calib.elapsed_ms,
+           (int)app->input_settings.pad_setup.stage, app->input_settings.pad_setup.step,
+           (int)app->input_settings.pad_setup_offer, app->settings.controller_connected ? 1 : 0,
            app->last_error.details[0] ? 1 : 0,
            app->input_settings.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.index,
            app->input_settings.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index,
@@ -1323,6 +1762,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            (int)app->input_settings.profile.aim.smoothing,
            app->input_settings.profile.aim.invert_x ? 1 : 0,
            app->input_settings.profile.aim.invert_y ? 1 : 0,
+           app->input_settings.profile.aim.second_stick ? 1 : 0,
+           input_settings_second_stick_is_open(&app->input_settings) ? 1 : 0,
+           (int)app->input_settings.profile.second_stick.control[0],
+           (int)app->input_settings.profile.second_stick.control[1],
+           (int)app->input_settings.profile.second_stick.control[2],
+           (int)app->input_settings.profile.second_stick.control[3],
+           (int)app->input_settings.profile.second_stick.deadzone,
+           (int)app->input_settings.profile.second_stick.threshold,
            selected && selected->is_experimental ? 1 : 0,
            selected && selected->is_prepared ? 1 : 0,
            selected && selected->assets_staged ? 1 : 0,
@@ -1405,6 +1852,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                app->settings.achievements_enabled ? 1 : 0, status_hex);
     }
 
+    /* Sign out's question while it is open: how many unlocks it says are not sent yet (#5595). */
+    static size_t last_unsent = SIZE_MAX;
+    const size_t unsent = app->achievements_sign_out_asked ? app->achievements_unsent : SIZE_MAX;
+    if (unsent != last_unsent) {
+        if (unsent != SIZE_MAX) printf("[PLAYER_UI_TEST] sign_out_question unsent=%zu\n", unsent);
+        last_unsent = unsent;
+    }
+
     if (g_ui_test_next_ui != NULL) {
         /* The nickname editor (#2197) while it is open: what it holds, in hex so a
            space or any byte reads back exactly, and the count it shows. */
@@ -1431,6 +1886,21 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
         if (touch != last_touch) {
             printf("[PLAYER_UI_TEST] touch frame=%d active=%d\n", frame_number, touch);
             last_touch = touch;
+        }
+        /* SDL's text input, which opens a phone's keyboard, each time it changes. */
+        static int last_text_input = -1;
+        int text_input = SDL_TextInputActive(SDL_GetRenderWindow(renderer)) ? 1 : 0;
+        if (text_input != last_text_input) {
+            printf("[PLAYER_UI_TEST] text_input frame=%d active=%d\n", frame_number, text_input);
+            last_text_input = text_input;
+        }
+        /* What SDL is told about the system's own keyboard: 0 keeps it away, 1 brings it. */
+        static char last_keyboard[8] = "auto";
+        const char *keyboard_hint = SDL_GetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
+        const char *keyboard = keyboard_hint != NULL ? keyboard_hint : "auto";
+        if (strcmp(keyboard, last_keyboard) != 0) {
+            printf("[PLAYER_UI_TEST] system_keyboard frame=%d shown=%s\n", frame_number, keyboard);
+            (void)snprintf(last_keyboard, sizeof(last_keyboard), "%s", keyboard);
         }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
@@ -1511,12 +1981,15 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     } else if (app->active_view != VIEW_PREREQ_CONSENT) {
         consent_items_reported = false;
     }
+    player_ui_test_report_pads(frame_number, app);
 }
 
 /* ---- The seam main.c calls (player_ui_test.h). Each moved here from main.c unchanged. ---- */
 
+#include "nk_adhoc_lan_host.h"
 #include "nk_platform.h"
 #include "nk_psp_keystore.h"
+#include "nk_shared_helpers.h"
 #include "nk_title_manifest.h"
 #include "update_check.h"
 #include "cover_art.h"
@@ -1566,10 +2039,17 @@ static bool player_ui_test_write_enhancement(const PlayerApp *app, const char *d
 
 void player_ui_test_init(PlayerUiTest *t) {
     memset(t, 0, sizeof(*t));
+    const char *port = getenv("NK_UI_TEST_HTTP_PORT");
+    if (port && getenv("NK_UI_TEST_NATIVE_HTTP")) {
+        char *end;
+        long number = strtol(port, &end, 10);
+        if (*end == '\0' && number > 0 && number <= 65535)
+            package_builder_test_http_loopback((unsigned short)number);
+    }
     s_ui_test_main_thread = SDL_GetCurrentThreadID();
     t->events = "";
     t->wait_package_status_target = NK_RUNTIME_PACKAGE_UNKNOWN;
-    t->wait_view_mask = UINT32_C(1) << VIEW_LIBRARY;
+    t->wait_view_mask = player_ui_test_view_bit(VIEW_LIBRARY);
 }
 
 bool player_ui_test_parse_arg(PlayerUiTest *t, const char *arg) {
@@ -1642,6 +2122,17 @@ void player_ui_test_check_environment(PlayerUiTest *t) {
            reclaim path is exercised by the same harness that drives the real
            event loop. */
         s_ui_test_drop_worker_event = true;
+    }
+    /* NK_UI_TEST_STICK_ROOM=<size>,<free>: the bytes the shared stick holds and its drive has
+       free, which the Saves page then shows (#5716). */
+    const char *stick_room = t->mode ? getenv("NK_UI_TEST_STICK_ROOM") : NULL;
+    if (stick_room) {
+        unsigned long long stick_size = 0u, drive_free = 0u;
+        if (sscanf(stick_room, "%llu,%llu", &stick_size, &drive_free) != 2 || stick_size == 0u) {
+            fprintf(stderr, "[PLAYER_UI_TEST] NK_UI_TEST_STICK_ROOM is not <size>,<free>.\n");
+            t->failed = true;
+        }
+        player_saves_test_stick_room(stick_size, drive_free);
     }
     /* NK_UI_TEST_OPEN_FOLDER=<path>: the host's Open folder on that path, once,
        and what it reported (a missing folder must not read as opened). */
@@ -1829,6 +2320,8 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                 snprintf(app->launch_session.game_title,
                          sizeof(app->launch_session.game_title), "%s",
                          app->games[running_index].title_name);
+                snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s",
+                         app->games[running_index].iso_path);
             }
             app->child_window_ready = !starting && !stopping;
             app->child_first_frame = !starting && !stopping;
@@ -1837,6 +2330,18 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     /* A running game or a bound executable has completed library discovery. */
     if (t->fake_game_running || (t->mode && bind_test_eboot && strcmp(bind_test_eboot, "1") == 0)) {
         player_app_refresh_title_enhancements(app);
+    }
+    /* NK_UI_TEST_RECORDING=<disc ID>: that game's last recorded session was cut short (#4969), so
+       its page shows the result, the file and what the file holds. The path is made up and as
+       long as a real one; no file is read. */
+    const char *recording = t->mode ? getenv("NK_UI_TEST_RECORDING") : NULL;
+    if (recording && recording[0]) {
+        const int recorded = player_app_find_game_by_disc_id(app, recording);
+        if (recorded >= 0) app->recording_game = player_game_identity(&app->games[recorded]);
+        snprintf(app->recording_path, sizeof(app->recording_path),
+                 "/games/nakagawa/data/logs/recordings/%s-20261223-120000.nkrec", recording);
+        app->recording_state = PLAYER_RECORDING_CUT_SHORT;
+        app->recording_bytes = 12u * 1024u * 1024u;
     }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
        (#1316). A UI regression run reaches no server, so the state is set here: "signed-in"
@@ -1850,6 +2355,11 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                  "SampleAccount");
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Signed in.");
+        /* The synthetic game starts with the account already signed in (#5729). */
+        if (t->fake_game_running && app->settings.achievements_enabled) {
+            int index = player_app_find_game_by_disc_id(app, app->launch_session.disc_id);
+            player_app_set_achievements_start_status(app, player_app_achievements_block(app, index));
+        }
         if (strncmp(achievements, "list:", 5) == 0) {
             /* Twelve, three unlocked, listed as the player lists a set: the unlocked first.
                The longest title is 60 characters. */
@@ -1927,6 +2437,9 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Sign in to connect.");
     }
+    /* One line of a session's event file, as if a game had just written it. */
+    const char *event_line = getenv("NK_UI_TEST_SESSION_EVENT");
+    if (t->mode && event_line) player_app_consume_render_path_line(app, event_line);
     const char *tools = getenv("NK_UI_TEST_TOOLS");
     if (t->mode && tools && strcmp(tools, "progress-after-library") != 0 &&
         player_app_prereq_begin(app, 0, false, true) &&
@@ -2005,9 +2518,12 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                      "TEST80009");
             (void)player_app_prereq_resume_build(app);
         } else {
+            /* Raised over PSP fonts, the card goes back there (#5556). */
+            bool fonts = app->active_view == VIEW_PSP_FONTS;
             player_app_set_error(app, t->error_code, t->error_code,
                                  "Synthetic UI regression error state.",
-                                 "Back to library", VIEW_LIBRARY);
+                                 fonts ? "Back" : "Back to library",
+                                 fonts ? VIEW_PSP_FONTS : VIEW_LIBRARY);
         }
     }
 }
@@ -2040,7 +2556,7 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
         player_ui_nk_test_report_compatibility();
     }
     if (t->mode && getenv("NK_UI_TEST_REPORT_VIEWS") != NULL) {
-        for (int view = (int)VIEW_LIBRARY; view <= (int)VIEW_CHEAT_DB_BUSY; ++view) {
+        for (int view = (int)VIEW_LIBRARY; view <= (int)VIEW_ONLINE_CHECK; ++view) {
             printf("[PLAYER_UI_TEST] view_coverage value=%d name=%s nk=%d\n", view,
                    player_ui_test_view_name((PlayerView)view),
                    player_ui_nk_draws_view(view) ? 1 : 0);
@@ -2076,6 +2592,12 @@ void player_ui_test_begin_first_frame(PlayerUiTest *t) {
     t->first_frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->first_frame_validation_count = t->mode
         ? player_app_ui_test_validation_calls() : 0;
+    if (t->mode) {
+        /* Whether this machine could host Local play at all: a page says less where it can't. */
+        NkLanHostAddress mine[NK_LAN_HOST_MAX_ADDRESSES];
+        printf("[PLAYER_UI_TEST] hosting_addresses=%zu\n",
+               nk_lan_host_local_addresses(mine, NK_LAN_HOST_MAX_ADDRESSES));
+    }
 }
 
 void player_ui_test_end_first_frame(PlayerUiTest *t, const PlayerApp *app,
@@ -2098,6 +2620,11 @@ const char *player_ui_test_report_data_root(void) {
     static char root[NK_MAX_PATH];
     return nk_platform_env_utf8("NK_UI_TEST_REPORT_DATA_ROOT", root, sizeof(root)) == 1 &&
            root[0] != '\0' ? root : NULL;
+}
+
+bool player_ui_test_fail_remove_thread_create(void) {
+    const char *flag = getenv("NK_UI_TEST_FAIL_REMOVE_THREAD_CREATE");
+    return flag != NULL && flag[0] == '1';
 }
 
 bool player_ui_test_fail_report_thread_create(void) {
@@ -2181,6 +2708,36 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
 }
 
+void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs) {
+    t->build_check_runs = build_check_runs;
+    t->player_count_runs = player_count_runs;
+}
+
+/* How much longer than its time a WAIT_MS lets late work take before the run fails. A test of the
+   limit sets NK_UI_TEST_WAIT_LATE_LIMIT_MS. */
+static uint64_t player_ui_test_late_limit_ms(void) {
+    const char *text = getenv("NK_UI_TEST_WAIT_LATE_LIMIT_MS");
+    uint64_t limit = 0;
+    return text && player_ui_test_parse_positive_u64(text, &limit) ? limit : 30000u;
+}
+
+/* What a WAIT_MS whose time is over still waits for: PLAYER_UI_TEST_LATE_* bits, or 0. On a busy
+   computer the time alone does not mean that the launcher has caught up: a build check, a size or a
+   player count can still be on its way. */
+enum {
+    PLAYER_UI_TEST_LATE_BUILD_CHECK = 1u,
+    PLAYER_UI_TEST_LATE_PLAYER_COUNT = 2u,
+    PLAYER_UI_TEST_LATE_SIZE = 4u
+};
+static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
+    unsigned late = 0;
+    if (t->build_check_runs) late |= PLAYER_UI_TEST_LATE_BUILD_CHECK;
+    if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
+    if (app->active_view == VIEW_BUILD_CACHE &&
+        (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
+    return late;
+}
+
 static void player_ui_test_push_modal_expose(SDL_Window *window) {
     /* SDL calls the event watch synchronously, outside the frame's event pump. */
     uint32_t before = player_ui_nk_presented_count(g_ui_test_next_ui);
@@ -2194,6 +2751,20 @@ static void player_ui_test_push_modal_expose(SDL_Window *window) {
     (void)SDL_PushEvent(&expose);
     printf("[PLAYER_UI_TEST] modal_expose presents_before=%u presents_after=%u\n",
            before, player_ui_nk_presented_count(g_ui_test_next_ui));
+}
+
+/* What WAIT_COVER_ART still waits for, or NULL. */
+static const char *player_ui_test_cover_art_busy(const PlayerApp *app) {
+    if (app->disc_check.running || app->disc_check.count != 0) return "disc_check";
+    /* A refresh downloads a cover that is shown without marking its game. */
+    if (app->request_cover_art_refresh || app->cover_art_refresh.active) return "refresh";
+    for (int i = 0; i < app->game_count; i++) {
+        if (app->cover_art_state[i] == PLAYER_COVER_FETCHING) return "download";
+    }
+    if (g_ui_test_next_ui != NULL && player_ui_nk_test_art_busy(g_ui_test_next_ui)) return "read";
+    /* Only that page measures. */
+    if (app->active_view == VIEW_BUILD_CACHE && app->cover_storage_measuring) return "size";
+    return NULL;
 }
 
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
@@ -2245,9 +2816,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_view) {
-        uint32_t current_view_mask = (unsigned)app->active_view < 32
-            ? UINT32_C(1) << (unsigned)app->active_view : 0;
-        if (t->wait_view_mask & current_view_mask) {
+        if (t->wait_view_mask & player_ui_test_view_bit(app->active_view)) {
             printf("[PLAYER_UI_TEST] wait_view actual=%s result=PASS\n",
                    player_ui_test_view_name(app->active_view));
             t->waiting_for_view = false;
@@ -2316,6 +2885,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     }
     if (t->waiting_for_layout) {
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
+            !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&
             player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
             printf("[PLAYER_UI_TEST] wait_laid_out result=PASS frame=%d\n", t->frame);
             t->waiting_for_layout = false;
@@ -2329,6 +2900,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             ui_test_block_script = true;
         }
     }
+    if (SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 0) != 0) {
+        fprintf(stderr, "[PLAYER_UI_TEST] disc_check_shown result=FAIL library_frames=%d frame=%d\n",
+                SDL_GetAtomicInt(&s_ui_test_disc_check_frames), t->frame);
+        t->failed = true;
+        t->quit_queued = true;
+        *running = false;
+    }
     if (t->waiting_for_disc_check) {
         const bool idle = !app->disc_check.running && app->disc_check.count == 0;
         if (!idle) t->wait_layout_frame = t->frame;
@@ -2340,6 +2918,44 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
                     "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
                     app->disc_check.count, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_cover_art) {
+        const char *busy = player_ui_test_cover_art_busy(app);
+        if (busy) t->wait_layout_frame = t->frame;
+        /* Two frames on, so whatever the last work led to has begun and shows as busy. */
+        if (!busy && t->frame > t->wait_layout_frame + 1 && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_cover_art result=PASS frame=%d\n", t->frame);
+            t->waiting_for_cover_art = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_cover_art result=FAIL busy=%s frame=%d\n",
+                    busy ? busy : "layout", t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_online_check) {
+        bool idle = !app->online_check.running && !app->online_check.start_requested;
+        for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+            if (app->online_check.lines[i].state == PLAYER_ONLINE_CHECK_READY) idle = false;
+        }
+        if (!idle) t->wait_layout_frame = t->frame;
+        if (idle && t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_online_check result=PASS frame=%d\n", t->frame);
+            t->waiting_for_online_check = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_online_check result=FAIL running=%d frame=%d\n",
+                    app->online_check.running ? 1 : 0, t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -2413,9 +3029,22 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_time) {
-        if (ui_test_now >= t->wait_deadline) {
+        const unsigned late = t->waiting_for_time_only ? 0u : player_ui_test_wait_ms_late(t, app);
+        if (late) t->wait_late_frame = t->frame;
+        /* The result can come at the start of this frame, before its picture is drawn, so the wait
+           ends with the next one. */
+        if (ui_test_now >= t->wait_deadline &&
+            (t->wait_late_frame < 0 || t->frame > t->wait_late_frame + 1)) {
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
+        } else if (late && ui_test_now >= t->wait_deadline + player_ui_test_late_limit_ms()) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s frame=%d\n",
+                    late & PLAYER_UI_TEST_LATE_BUILD_CHECK ? "build_check," : "",
+                    late & PLAYER_UI_TEST_LATE_PLAYER_COUNT ? "player_count," : "",
+                    late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "", t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
         } else {
             ui_test_block_script = true;
         }
@@ -2428,7 +3057,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_DOWN_TO) {
+            (scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_DOWN_TO ||
+             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PAD_DOWN_TO ||
+             scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_UP_TO)) {
+            bool pad = scripted_event.user.code == PLAYER_UI_TEST_ACTION_PAD_DOWN_TO;
+            bool up = scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_UP_TO;
             uint32_t wanted = scripted_event.user.windowID;
             uint32_t focus = g_ui_test_next_ui != NULL
                 ? player_ui_nk_test_focus(g_ui_test_next_ui) : 0u;
@@ -2440,11 +3073,16 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 t->wait_layout_frame = t->frame;
                 t->wait_deadline = ui_test_now + 5000u;
                 t->waiting_for_layout = true;
-                (void)player_ui_test_next_event("KEY_DOWN", &cursor, &scripted_event);
+                (void)player_ui_test_next_event(pad ? "PAD_DPAD_DOWN" :
+                                                up ? "KEY_UP" : "KEY_DOWN",
+                                                &cursor, &scripted_event);
             } else {
                 if (focus != wanted) {
-                    fprintf(stderr, "[PLAYER_UI_TEST] key_down_to result=FAIL wanted=%u "
-                                    "focus=%u presses=%u\n", wanted, focus, t->down_presses);
+                    fprintf(stderr, "[PLAYER_UI_TEST] %s result=FAIL wanted=%u "
+                                    "focus=%u presses=%u\n",
+                            pad ? "pad_down_to" : up ? "key_up_to" : "key_down_to",
+                            wanted, focus,
+                            t->down_presses);
                     t->failed = true;
                     t->quit_queued = true;
                     *running = false;
@@ -2520,9 +3158,26 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CONTENT_RELEASE) {
+            const char *hold = getenv("NK_UI_TEST_CONTENT_HOLD");
+            const char *dir = getenv("NK_UI_TEST_CONTENT_DIR");
+            char path[NK_MAX_PATH];
+            if (s_ui_test_release[0]) {
+                (void)snprintf(path, sizeof(path), "%s/%s.hold", dir ? dir : "", s_ui_test_release);
+                hold = path;
+            }
+            printf("[PLAYER_UI_TEST] content_release ok=%d\n", hold && nk_remove_utf8(hold) == 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_CLIPBOARD) {
             /* Its length only: what it holds may stand for a password. */
             printf("[PLAYER_UI_TEST] clipboard bytes=%u\n", scripted_event.user.windowID);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_VIRTUAL_PAD) {
+            if (!player_ui_test_virtual_pad(scripted_event.user.windowID != 0u)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] VIRTUAL_PAD failed: %s\n", SDL_GetError());
+                t->failed = true;
+                *running = false;
+            }
         } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE) {
             g_ui_test_waiting_for_package_failure = true;
@@ -2591,6 +3246,26 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                             sizeof(session->enhancement_package_id));
             }
             session->is_building = start;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD) {
+            /* Play online's build of the original game's package has just ended while PLAY starts
+               the Ace package. Only the finished session is supplied: the player's own check of
+               the package on disk decides where it goes. */
+            PackageBuildSession *session = &app->build_session;
+            int index = app->selected_game_index;
+            if (index < 0 || index >= app->game_count || session->is_building ||
+                !app->games[index].enhancement_package_id[0]) {
+                fprintf(stderr, "[PLAYER_UI_TEST] unexpected original package build state\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
+            const GameRecord *game = &app->games[index];
+            package_builder_init_session(session, game->disc_id, game->title_name);
+            SDL_strlcpy(session->iso_path, game->iso_path, sizeof(session->iso_path));
+            session->is_complete = true;
+            app->pinned_build_generation = session->session_generation;
+            player_app_set_view(app, VIEW_BUILDING_PACKAGE);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK) {
             /* Slot 0 is the startup worker. Slot 1 is a completed manual build.
@@ -2675,9 +3350,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
+            t->waiting_for_time_only = scripted_event.user.timestamp != 0;
+            t->wait_late_frame = -1;
             printf("[PLAYER_UI_TEST] wait_ms=%u started\n",
                    scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
@@ -2686,10 +3363,28 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
+            if (!player_app_removal_running(app)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] removal ended before the last press\n");
+                t->failed = true;
+                *running = false;
+            }
+            SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_COVER_ART) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_cover_art = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_online_check = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
             player_ui_nk_test_fail_presents(scripted_event.user.windowID);
@@ -2708,7 +3403,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->waiting_for_music = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_VIEW) {
-            t->wait_view_mask = scripted_event.user.windowID;
+            t->wait_view_mask = player_ui_test_get_views(&scripted_event);
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_view = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
@@ -2754,9 +3449,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_VIEW) {
-            uint32_t current_view_mask = (unsigned)app->active_view < 32
-                ? UINT32_C(1) << (unsigned)app->active_view : 0;
-            bool matches = (scripted_event.user.windowID & current_view_mask) != 0;
+            bool matches = (player_ui_test_get_views(&scripted_event) &
+                            player_ui_test_view_bit(app->active_view)) != 0;
             printf("[PLAYER_UI_TEST] assert_view result=%s actual=%s\n",
                    matches ? "PASS" : "FAIL",
                    player_ui_test_view_name(app->active_view));
@@ -2769,6 +3463,25 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
             t->window_minimized = scripted_event.user.windowID != 0u;
             printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE) {
+            char blocker[NK_MAX_PATH + 8];
+            snprintf(blocker, sizeof(blocker), "%s.tmp", app->settings_path);
+            bool cleared = nk_platform_dir_exists(blocker) &&
+                           nk_platform_remove_tree(blocker, NULL);
+            printf("[PLAYER_UI_TEST] settings_writable result=%s\n", cleared ? "PASS" : "FAIL");
+            if (!cleared) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE) {
+            const char *file = nk_offline_file();
+            FILE *f = scripted_event.user.data1 ? nk_platform_fopen_private(file, "wb") : NULL;
+            bool ok = scripted_event.user.data1 ? f && fclose(f) == 0 : nk_remove_utf8(file) == 0;
+            printf("[PLAYER_UI_TEST] other_launcher_offline=%d result=%s\n",
+                   scripted_event.user.data1 ? 1 : 0, ok ? "PASS" : "FAIL");
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
             bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);
@@ -2812,6 +3525,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_VPAD) {
+            if (!player_ui_test_run_vpad()) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS) {
             int resets = g_ui_test_next_ui != NULL
                 ? player_ui_nk_test_device_resets(g_ui_test_next_ui) : -1;
@@ -2827,6 +3547,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (scripted_event.type == SDL_EVENT_DROP_FILE) {
                 t->drop_data = (char *)scripted_event.drop.data;
             }
+            player_ui_test_from_virtual_pad(&scripted_event);
             if (!SDL_PushEvent(&scripted_event)) {
                 if (t->drop_data) {
                     SDL_free(t->drop_data);
@@ -3218,6 +3939,13 @@ void player_ui_test_package_gate_wait(const GameRecord *game) {
     }
 }
 
+void player_ui_test_package_handoff(const GameRecord *game, bool removing, bool joined) {
+    if (!s_ui_test_package_gate || strcmp(s_ui_test_package_gate_disc, game->disc_id) != 0) return;
+    printf("[PLAYER_UI_TEST] package_handoff disc=%s removing=%d joined=%d\n",
+           game->disc_id, removing, joined);
+    if (removing) SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+}
+
 void player_ui_test_package_gate_release(void) {
     if (s_ui_test_package_gate) SDL_SignalSemaphore(s_ui_test_package_gate);
 }
@@ -3475,6 +4203,23 @@ bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdat
     return true;
 }
 
+void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata, bool disc) {
+    if (s_ui_test_open_picker.callback) {
+        (void)SDL_SetError("Only one file dialog can be run at a time.");
+        callback(userdata, NULL, -1);
+        return;
+    }
+    s_ui_test_open_picker = (UiTestPickCall){ callback, userdata, NULL };
+    s_ui_test_open_picker_is_disc = disc;
+}
+
+void player_ui_test_answer_open_picker(void) {
+    if (player_ui_test_answer_picker(s_ui_test_open_picker.callback,
+                                     s_ui_test_open_picker.userdata)) {
+        s_ui_test_open_picker = (UiTestPickCall){ NULL, NULL, NULL };
+    }
+}
+
 void player_ui_test_report_pick_taken(const char *what) {
     printf("[PLAYER_UI_TEST] pick_taken what=%s main_thread=%d\n", what ? what : "none",
            SDL_GetCurrentThreadID() == s_ui_test_main_thread ? 1 : 0);
@@ -3493,14 +4238,40 @@ void player_ui_test_hold_disc_check(void) {
         }
         return;
     }
+    if (hold && strcmp(hold, "shown") == 0) {
+        /* Until two library frames have shown the check, however long a busy computer takes to
+           draw them. When they don't come, the script fails (player_ui_test_step_script). */
+        const uint64_t expired = SDL_GetTicks() + 15000u;
+        while (SDL_GetAtomicInt(&s_ui_test_disc_check_frames) < 2) {
+            if (SDL_GetTicks() >= expired) {
+                (void)SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 1);
+                return;
+            }
+            SDL_Delay(1u);
+        }
+        return;
+    }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
+}
+
+/* A package can hand off after the removal before this one was let go: that release is not this one's. */
+void player_ui_test_begin_removal(void) {
+    SDL_SetAtomicInt(&s_ui_test_removal_released, 0);
+}
+
+void player_ui_test_removal_ended(bool stopped) {
+    printf("[PLAYER_UI_TEST] removal_ended stopped=%d\n", stopped);
 }
 
 void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
+    const bool scripted = strcmp(hold, "until-release") == 0;
+    player_ui_test_package_gate_release();
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
+    while (!SDL_GetAtomicInt(stop) && !SDL_GetAtomicInt(&s_ui_test_removal_released) &&
+           (scripted || SDL_GetTicks() < end))
+        SDL_Delay(1u);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can
@@ -3544,6 +4315,20 @@ void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     fflush(stdout);
 }
 
+bool player_ui_test_disc_fails_slowly(void) {
+    static unsigned long failed;
+    const char *count = getenv("NK_UI_TEST_ACH_SLOW_DISCS");
+    if (!count || failed >= strtoul(count, NULL, 10)) return false;
+    failed++;
+    SDL_Delay(1100u);
+    return true;
+}
+
+void player_ui_test_report_unsupported_look(uint32_t wait_ms) {
+    printf("[PLAYER_UI_TEST] unsupported_look wait_ms=%u\n", (unsigned)wait_ms);
+    fflush(stdout);
+}
+
 void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id) {
     const size_t lines = player_dev_log_count(app);
     printf("[PLAYER_UI_TEST] held_action_dropped disc=%s log=%s\n",
@@ -3558,6 +4343,15 @@ void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_music_decoding(g_ui_test_next_ui) ? "running" : "idle",
            player_ui_nk_ui_sounds_hold_audio(g_ui_test_next_ui) ? "open" : "closed");
+}
+
+void player_ui_test_report_launch_work(const PlayerLaunchWork *work) {
+    PlayerPlayResolved play;
+    player_play_resolve(&work->settings, work->game.disc_id, &play);
+    printf("[PLAYER_UI_TEST] launch_work disc=%s variant=%s mode=%s cheats=%d\n",
+           work->game.disc_id,
+           work->game.enhancement_package_id[0] ? work->game.enhancement_package_id : "none",
+           player_play_mode_name(play.mode), work->settings.cheats || work->cheats_session ? 1 : 0);
 }
 
 /* The headless regression cannot open a modal box, so it reads the dialog
@@ -3587,6 +4381,19 @@ bool player_ui_test_messagebox_fails(void) {
     return getenv("NK_UI_TEST_MESSAGEBOX_FAIL") != NULL;
 }
 
+SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags) {
+    const char *state = getenv("NK_UI_TEST_WINDOW_STATE");
+    if (state == NULL) return flags;
+    return strcmp(state, "minimized") == 0 ? SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "maximized") == 0 ? SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "full-screen") == 0 ? SDL_WINDOW_FULLSCREEN : flags;
+}
+
+void player_ui_test_report_window_front(bool restored) {
+    printf("[PLAYER_UI_TEST] window_front restored=%d\n", restored ? 1 : 0);
+    fflush(stdout);
+}
+
 bool player_ui_test_window_fails(void) {
     if (getenv("NK_UI_TEST_WINDOW_FAIL") == NULL) return false;
     SDL_SetError("Window creation failed for the UI test");
@@ -3614,11 +4421,39 @@ void player_ui_test_report_copied_details(bool copied, const char *report) {
 typedef struct {
     FILE *file;
     char final_url[512];
+    bool stalled;                /* NK_UI_TEST_UPDATE_STALL: no byte ever arrives */
+    PackageHttpCancel *cancel;   /* the job's, which ends a stalled read */
 } PlayerUpdateTestResponse;
+
+/* How long a stalled read waits before it fails, as a transport's own limit does. Longer than
+   the test waits for the page, so only the cancel ends the read in time. */
+#define PLAYER_UPDATE_TEST_STALL_MS 60000u
+
+static void player_update_test_stall_close(void *handle) {
+    (void)handle;   /* nothing to close: the call below sees the cancel by itself */
+}
+
+/* A read on a connection that sends nothing: it returns only when the cancel comes, as a
+   blocked call of the native transports does, or when the limit passes. */
+static void player_update_test_stall(PlayerUpdateTestResponse *response) {
+    PackageHttpCallSlot slot = {response, player_update_test_stall_close, false};
+    const Uint64 end = SDL_GetTicks() + PLAYER_UPDATE_TEST_STALL_MS;
+    printf("[PLAYER_UI_TEST] update_stalled\n");
+    fflush(stdout);
+    while (SDL_GetTicks() < end && package_http_call_begin(response->cancel, &slot)) {
+        SDL_Delay(5);
+        if (!package_http_call_end(response->cancel, &slot)) break;
+    }
+}
 
 static bool player_update_test_read(void *context, unsigned char *buffer, size_t capacity,
                                     size_t *bytes_read) {
     PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)context;
+    if (response->stalled) {
+        *bytes_read = 0;
+        player_update_test_stall(response);
+        return false;
+    }
     *bytes_read = fread(buffer, 1, capacity, response->file);
     /* A slow link, so the progress and Cancel can be seen. */
     if (getenv("NK_UI_TEST_UPDATE_SLOW") != NULL) SDL_Delay(40);
@@ -3633,9 +4468,38 @@ static void player_update_test_close(void *context) {
 
 /* A response that streams the file at path as the answer to url (the update and
    cover-art transports both answer from files); false, nothing open, when the
-   file cannot be read. */
+   file cannot be read. NK_UI_TEST_HTTP_FAILURE makes every one of these answers fail one way,
+   as a native transport reports it: "unreachable" (no answer), "cut" (the body ends a byte
+   before its declared length), "wrong-content" (a web page in the file's place), "too-large"
+   (1 GiB announced) and "other-host" (the bytes come from another address); "stall" answers
+   only after 30 seconds, "stall-long" after two minutes, and both then say stall_over, and "http-404" and the like answer with that HTTP error. An unknown
+   name is an unreachable host, and is reported. */
 static bool player_ui_test_file_response(const char *path, const char *url,
                                          PackageHttpResponse *out) {
+    const char *failure = getenv("NK_UI_TEST_HTTP_FAILURE");
+    if (failure && !failure[0]) failure = NULL;
+    const bool cut = failure && strcmp(failure, "cut") == 0;
+    const bool wrong = failure && strcmp(failure, "wrong-content") == 0;
+    const bool large = failure && strcmp(failure, "too-large") == 0;
+    const bool other = failure && strcmp(failure, "other-host") == 0;
+    const bool long_stall = failure && strcmp(failure, "stall-long") == 0;
+    if (long_stall || (failure && strcmp(failure, "stall") == 0)) {
+        SDL_Delay(long_stall ? 120000u : 30000u);
+        printf("[PLAYER_UI_TEST] stall_over\n");
+        fflush(stdout);
+        return false;
+    }
+    if (failure && strncmp(failure, "http-", 5) == 0) {
+        memset(out, 0, sizeof(*out));
+        out->http_status = atoi(failure + 5);
+        return false;
+    }
+    if (failure && !cut && !wrong && !large && !other) {
+        if (strcmp(failure, "unreachable") != 0) {
+            fprintf(stderr, "[PLAYER_UI_TEST] unknown NK_UI_TEST_HTTP_FAILURE=%s\n", failure);
+        }
+        return false;
+    }
     int64_t size = nk_platform_get_file_size(path);
     PlayerUpdateTestResponse *response =
         (PlayerUpdateTestResponse *)calloc(1u, sizeof(*response));
@@ -3643,11 +4507,25 @@ static bool player_ui_test_file_response(const char *path, const char *url,
         free(response);
         return false;
     }
-    snprintf(response->final_url, sizeof(response->final_url), "%s", url);
+    if (wrong) {
+        static const char k_page[] = "<!DOCTYPE html><title>Sign in to this network</title>";
+        fclose(response->file);
+        response->file = tmpfile();
+        if (!response->file || fwrite(k_page, 1, sizeof(k_page) - 1u, response->file) !=
+                                   sizeof(k_page) - 1u) {
+            if (response->file) fclose(response->file);
+            free(response);
+            return false;
+        }
+        rewind(response->file);
+        size = (int64_t)(sizeof(k_page) - 1u);
+    }
+    snprintf(response->final_url, sizeof(response->final_url), "%s",
+             other ? "https://elsewhere.example/answer" : url);
     memset(out, 0, sizeof(*out));
     out->final_url = response->final_url;
     out->has_content_length = true;
-    out->content_length = (uint64_t)size;
+    out->content_length = large ? UINT64_C(1) << 30 : (uint64_t)size + (cut ? 1u : 0u);
     out->context = response;
     out->read = player_update_test_read;
     out->close = player_update_test_close;
@@ -3661,15 +4539,21 @@ static bool player_update_test_open(void *context, const char *url, const char *
        NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD from the first finished download on. */
     const char *next = s_ui_test_update_next ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
     const char *name = strrchr(url, '/');
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     char path[NK_MAX_PATH];
-    (void)context;
     (void)allowed_hosts;
     if (next) dir = next;
     if (!dir || !name) return false;
     /* A busy machine: each download request (not the release list) answers only
        after NK_UI_TEST_UPDATE_REQUEST_DELAY_MS, so a script that waits a fixed
        time instead of for the update phase presses on before the step ends. */
-    if (strcmp(url, NK_UPDATE_RELEASES_URL) != 0) {
+    if (strcmp(url, NK_UPDATE_RELEASES_URL) == 0) {
+        /* A check GitHub answers late (#5839). */
+        uint64_t check_ms = 0;
+        const char *check_text = getenv("NK_UI_TEST_UPDATE_CHECK_DELAY_MS");
+        if (check_text && player_ui_test_parse_positive_u64(check_text, &check_ms) &&
+            check_ms <= 60000u) SDL_Delay((Uint32)check_ms);
+    } else {
         const char *delay_text = getenv("NK_UI_TEST_UPDATE_REQUEST_DELAY_MS");
         uint64_t delay_ms = 0;
         if (delay_text && player_ui_test_parse_positive_u64(delay_text, &delay_ms) &&
@@ -3687,7 +4571,16 @@ static bool player_update_test_open(void *context, const char *url, const char *
     }
     printf("[PLAYER_UI_TEST] update_request=%s\n", url);
     fflush(stdout);
-    return player_ui_test_file_response(path, url, out);
+    if (!player_ui_test_file_response(path, url, out)) return false;
+    /* A connection that stalls once the release file itself is asked for: its checksum and
+       signature files, whose names go on after the file's, arrive. */
+    if (getenv("NK_UI_TEST_UPDATE_STALL") != NULL && strstr(name, ".sha256") == NULL &&
+        strcmp(name, "releases.json") != 0) {
+        PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)out->context;
+        response->stalled = true;
+        response->cancel = options ? options->cancel : NULL;
+    }
+    return true;
 }
 
 PackageHttpOpen player_ui_test_update_transport(void) {
@@ -3728,17 +4621,44 @@ static bool player_cover_art_test_decode_name(const char *encoded, char *out, si
     return strcmp(out, ".") != 0 && strcmp(out, "..") != 0 && strstr(out, "..") == NULL;
 }
 
+/* NK_UI_TEST_COVER_ART_STALL: a server that takes the request and never answers (#5665). Only the
+   request's own cancel ends the wait before the 45 seconds WinHTTP would take, seen as the native
+   transport sees it, between two calls on the request's handle. */
+static bool player_cover_art_test_stall(const PackageHttpOptions *options) {
+    int handle = 0;
+    PackageHttpCallSlot slot = {&handle, NULL, false};
+    PackageHttpCancel *cancel = options ? options->cancel : NULL;
+    const uint64_t gives_up = SDL_GetTicks() + 45000u;
+    while (SDL_GetTicks() < gives_up) {
+        if (!package_http_call_begin(cancel, &slot) || !package_http_call_end(cancel, &slot)) {
+            printf("[PLAYER_UI_TEST] cover_art_stall=canceled\n");
+            fflush(stdout);
+            return false;
+        }
+        SDL_Delay(10);
+    }
+    printf("[PLAYER_UI_TEST] cover_art_stall=timed_out\n");
+    fflush(stdout);
+    return false;
+}
+
 static bool player_cover_art_test_open(void *context, const char *url, const char *allowed_hosts,
                                        PackageHttpResponse *out) {
     static const char kPrefix[] = NK_COVER_ART_BOXARTS_URL_PREFIX;
     const char *dir = getenv("NK_UI_TEST_COVER_ART_DIR");
     char decoded_name[512];
     char path[NK_MAX_PATH];
-    (void)context;
     if (!url || strncmp(url, kPrefix, sizeof(kPrefix) - 1u) != 0) return false;
     if (!allowed_hosts || strcmp(allowed_hosts, NK_COVER_ART_HOST) != 0) return false;
+    if (player_ui_test_cover_art_no_client()) {
+        out->refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+        return false;
+    }
     printf("[PLAYER_UI_TEST] cover_art_request=%s\n", url);
     fflush(stdout);
+    if (getenv("NK_UI_TEST_HTTP_PORT"))
+        return package_http_test_loopback(context, url, allowed_hosts, NULL, NULL, NULL, 0, out);
+    if (getenv("NK_UI_TEST_COVER_ART_STALL")) return player_cover_art_test_stall(context);
     if (!dir || !dir[0]) return false;
     if (!player_cover_art_test_decode_name(url + (sizeof(kPrefix) - 1u),
                                            decoded_name, sizeof(decoded_name))) {
@@ -3748,11 +4668,118 @@ static bool player_cover_art_test_open(void *context, const char *url, const cha
                  decoded_name) >= (int)sizeof(path)) {
         return false;
     }
+    /* A folder is a server that answers: a name it does not have is a 404. No folder is no
+       connection, and so is a picture named "<name>.down" there. */
+    if (nk_platform_dir_exists(dir) && !nk_platform_file_exists(path)) {
+        char down[NK_MAX_PATH + 8];
+        snprintf(down, sizeof(down), "%s.down", path);
+        if (!nk_platform_file_exists(down)) out->http_status = 404;
+        return false;
+    }
     return player_ui_test_file_response(path, url, out);
 }
 
 PackageHttpOpen player_ui_test_cover_art_transport(void) {
     return player_cover_art_test_open;
+}
+
+/* NK_UI_TEST_COVER_ART_NO_CLIENT: a Linux device with no libcurl the player can use (#5663). The
+   build has its transport, which refuses every request with nothing sent. */
+bool player_ui_test_cover_art_no_client(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_CLIENT") != NULL;
+}
+
+/* NK_UI_TEST_COVER_ART_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
+   (#5663), on any host. A request it still made would print cover_art_request above. */
+bool player_ui_test_cover_art_no_transport(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_TRANSPORT") != NULL;
+}
+
+/* Steam artwork (#2810): a search is answered by search.json, a list by <kind>.json (grids,
+   heroes, logos, icons) and a picture by the file its address ends in, all in
+   NK_UI_TEST_STEAM_ART_DIR. Each request prints its address, its host and whether it carried a
+   key, never the key. */
+static bool player_steam_art_test_get(void *context, const char *url, const char *allowed_host,
+                                      const char *key, PackageHttpResponse *out) {
+    static const char k_api[] = NK_STEAM_ART_API_URL_PREFIX;
+    const char *dir = getenv("NK_UI_TEST_STEAM_ART_DIR");
+    char name[96];
+    char path[NK_MAX_PATH];
+    const char *from;
+    size_t length;
+    (void)context;
+    if (!url || !allowed_host) return false;
+    printf("[PLAYER_UI_TEST] steam_art_request=%s allow=%s key=%d\n", url, allowed_host,
+           key != NULL ? 1 : 0);
+    fflush(stdout);
+    if (!dir || !dir[0]) return false;
+    if (strncmp(url, k_api, sizeof(k_api) - 1u) == 0) {
+        from = url + sizeof(k_api) - 1u;
+        length = strcspn(from, "/");
+        if (snprintf(name, sizeof(name), "%.*s.json", (int)length, from) >= (int)sizeof(name)) {
+            return false;
+        }
+    } else {
+        from = strrchr(url, '/');
+        if (!from || from[1] == '.' || snprintf(name, sizeof(name), "%s", from + 1) >=
+                                           (int)sizeof(name)) return false;
+    }
+    if (snprintf(path, sizeof(path), "%s%c%s", dir, nk_platform_path_separator(), name) >=
+            (int)sizeof(path) ||
+        !player_ui_test_file_response(path, url, out)) return false;
+    out->http_status = 200;
+    return true;
+}
+
+NkSteamArtGet player_ui_test_steam_art_get(void) {
+    return player_steam_art_test_get;
+}
+
+static const char *steam_art_test_store(void) {
+    const char *path = getenv("NK_UI_TEST_STEAM_ART_STORE");
+    return path && path[0] ? path : NULL;
+}
+
+bool player_ui_test_steam_art_store_available(void) {
+    return steam_art_test_store() != NULL;
+}
+
+bool player_ui_test_steam_art_store_read(char *key, size_t key_size) {
+    const char *path = steam_art_test_store();
+    FILE *file = path ? nk_fopen_utf8(path, "rb") : NULL;
+    size_t length;
+    if (!file) return false;
+    length = key && key_size ? fread(key, 1u, key_size, file) : 0u;
+    fclose(file);
+    if (length == 0u || length >= key_size) return false;
+    key[length] = '\0';
+    return true;
+}
+
+/* NK_UI_TEST_STEAM_ART_STORE_REFUSES=1: a store that gives its key back but takes no new one. */
+bool player_ui_test_steam_art_store_write(const char *key) {
+    const char *path = steam_art_test_store();
+    const char *refuses = getenv("NK_UI_TEST_STEAM_ART_STORE_REFUSES");
+    FILE *file;
+    bool ok;
+    if (!path || !key || !key[0] || (refuses && refuses[0] == '1')) return false;
+    file = nk_fopen_utf8(path, "wb");
+    if (!file) return false;
+    ok = fwrite(key, 1u, strlen(key), file) == strlen(key);
+    return fclose(file) == 0 && ok;
+}
+
+bool player_ui_test_steam_art_store_delete(void) {
+    const char *path = steam_art_test_store();
+    return path && nk_remove_utf8(path) == 0;
+}
+
+/* NK_UI_TEST_ONLINE_ROWS_ALL: Settings > Online and developer lays out the rows a Windows build
+   offers, Discord status and Achievements both available, on any host. Only the page's model
+   says so: nothing connects and no credential is read. */
+bool player_ui_test_online_rows_all(void);
+bool player_ui_test_online_rows_all(void) {
+    return getenv("NK_UI_TEST_ONLINE_ROWS_ALL") != NULL;
 }
 
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list
@@ -3765,6 +4792,10 @@ static bool player_adhoc_list_test_open(void *context, const char *url, const ch
     if (!allowed_hosts || strcmp(allowed_hosts, NK_ADHOC_LIST_HOST) != 0) return false;
     printf("[PLAYER_UI_TEST] adhoc_list_request=%s\n", url);
     fflush(stdout);
+    if (getenv("NK_UI_TEST_HTTP_PORT")) {
+        const PackageHttpOptions options = {NK_ADHOC_LIST_USER_AGENT, NULL};
+        return package_http_test_loopback(&options, url, allowed_hosts, NULL, NULL, NULL, 0, out);
+    }
     if (!path || !path[0]) return false;
     return player_ui_test_file_response(path, url, out);
 }
@@ -3845,6 +4876,8 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
     fflush(stdout);
     if (!url || !allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
         strcmp(user_agent, NK_CHEAT_DB_USER_AGENT) != 0) return false;
+    if (getenv("NK_UI_TEST_HTTP_PORT"))
+        return package_http_test_loopback(options, url, allowed_host, NULL, NULL, NULL, 0, out);
     if (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0) {
         const char *wait = getenv("NK_UI_TEST_CHEAT_DB_LIST_WAIT");
         if (wait && !player_cheat_db_test_wait(strcmp(wait, "back") == 0 ? 2 : 1)) return false;
@@ -3859,13 +4892,30 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
     return path && path[0] && player_ui_test_file_response(path, url, out);
 }
 
+/* "Check online features" (#4759) opens its one plain-TCP connection only to this PC: a test's
+   own relay on 127.0.0.1. Any other server is reported and refused. */
+bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port) {
+    const bool allowed = host && strcmp(host, "127.0.0.1") == 0;
+    printf("[PLAYER_UI_TEST] relay_check host=%s port=%u allowed=%d\n", host ? host : "(none)",
+           lobby_port, allowed ? 1 : 0);
+    fflush(stdout);
+    return allowed;
+}
+
+uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms) {
+    uint64_t value = 0;
+    return player_ui_test_parse_positive_u64(getenv("NK_UI_TEST_ONLINE_CHECK_LIMIT_MS"), &value) &&
+                   value < limit_ms ? (uint32_t)value : limit_ms;
+}
+
 PackageHttpOpen player_ui_test_cheat_db_transport(void) {
     return player_cheat_db_test_open;
 }
 
 /* Every news request in a regression build stays in this file-backed transport.
    NK_UI_TEST_NEWS_ANSWERS=n answers only the first n requests, so a later Refresh fails as an
-   unreachable host does (#5061). */
+   unreachable host does (#5061). NK_UI_TEST_NEWS_DELAY_MS answers each only after that long, so
+   the card is drawn while it loads (#5914). */
 static SDL_AtomicInt s_ui_test_news_requests;
 
 static bool player_news_test_open(void *context, const char *url, const char *allowed_host,
@@ -3874,11 +4924,16 @@ static bool player_news_test_open(void *context, const char *url, const char *al
     const char *user_agent = options && options->user_agent ? options->user_agent : "(none)";
     const char *path = getenv("NK_UI_TEST_NEWS_FILE");
     const char *answers = getenv("NK_UI_TEST_NEWS_ANSWERS");
+    const char *delay = getenv("NK_UI_TEST_NEWS_DELAY_MS");
     const int request = SDL_AtomicIncRef(&s_ui_test_news_requests);
     uint64_t limit = 0;
+    uint64_t delay_ms = 0;
     printf("[PLAYER_UI_TEST] news_get url=%s allow=%s user_agent=%s\n",
            url ? url : "(none)", allowed_host ? allowed_host : "(none)", user_agent);
     fflush(stdout);
+    if (delay && player_ui_test_parse_positive_u64(delay, &delay_ms) && delay_ms <= 60000u) {
+        SDL_Delay((Uint32)delay_ms);
+    }
     if (!url || strcmp(url, NK_NEWS_URL) != 0 || !allowed_host ||
         strcmp(allowed_host, NK_NEWS_HOST) != 0 ||
         strcmp(user_agent, NK_NEWS_USER_AGENT) != 0 ||
@@ -3896,7 +4951,7 @@ PackageHttpOpen player_ui_test_news_transport(void) {
 }
 
 /* RetroAchievements in a UI regression run (#4760). The player's own leg
-   (player_ach_http_thread_main) sends every request here, and nothing leaves the PC: a POST is
+   (player_ach_http_thread_main) sends every request here. Without NK_UI_TEST_HTTP_PORT a POST is
    answered by NK_UI_TEST_ACH_DIR/<r>.json, r being the request's name in its "r" field, a GET by
    the file named as the URL's last part. Each request prints one line: its method, the URL
    without its query, the allowed host, the content type, the user agent and the names of its
@@ -3977,13 +5032,19 @@ static bool player_ach_test_request(void *options, const char *url, const char *
     if (post && hold != NULL && SDL_AddAtomicInt(&posts, 1) + 1 == atoi(hold)) {
         /* NK_UI_TEST_ACH_HOLD_FOR_FORM=n holds only the n-th POST's fake answer, until the sign-in
            form was really shown and left n times. */
-        const uint64_t expired = SDL_GetTicks() + 10000u;
+        const uint64_t expired = SDL_GetTicks() + 60000u;
         while (SDL_GetAtomicInt(&s_ui_test_ach_form) < 2 * atoi(hold)) {
             if (SDL_GetTicks() >= expired) return false;
             SDL_Delay(1u);
         }
     }
     if (!dir || !dir[0] || !name[0]) return false;
+    if (getenv("NK_UI_TEST_HTTP_PORT")) {
+        if (!package_http_test_loopback(options, url, allowed_hosts, method, content_type,
+                                        body, body_size, out)) return false;
+        if (!post && final_url && final_url[0]) out->final_url = final_url;
+        return true;
+    }
     const int written = snprintf(path, sizeof(path), "%s%c%s%s", dir,
                                  nk_platform_path_separator(), name, post ? ".json" : "");
     if (written <= 0 || (size_t)written >= sizeof(path) ||

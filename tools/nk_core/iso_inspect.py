@@ -12,8 +12,10 @@ import dataclasses
 from dataclasses import dataclass
 import functools
 import io
-from pathlib import Path
+import os
+from pathlib import Path, PosixPath
 import re
+import stat
 import struct
 import sys
 import threading
@@ -91,8 +93,7 @@ PBP_UNSUPPORTED_SENTENCE = (
     "The player converts PSN UMD games."
 )
 PBP_HEADER_TRUNCATED_SENTENCE = (
-    "This file starts like a PlayStation Store package (PBP) but ends "
-    "before the 40-byte package header is complete."
+    "This PlayStation Store package (PBP) is not complete. Use a complete copy of the file."
 )
 PBP_OFFSETS_INVALID_SENTENCE = (
     "This PlayStation Store package (PBP) has a section table that is not "
@@ -464,7 +465,7 @@ def _program_refusal(name: str, path: Path | str) -> str | None:
         with contextlib.redirect_stderr(said):
             translated = codegen.translate_runtime_module(0, str(path))
     except MemoryError:
-        return "translating it took more memory than this computer has"
+        return "translating it took more memory than this device has"
     except (IndexError, OSError, RuntimeError, ValueError, struct.error) as exc:
         return str(exc) or type(exc).__name__
     if isinstance(translated, int):
@@ -1250,11 +1251,68 @@ def _reject_pbp_package(stream, size_bytes: int, header: bytes) -> None:
     )
 
 
+class _DiscStream(io.RawIOBase):
+    """Each reader has its own position, even with nested reads of one provider descriptor."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.offset = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence not in (0, 1, 2):
+            raise ValueError("Invalid seek mode")
+        base = os.fstat(self.fd).st_size if whence == 2 else self.offset if whence == 1 else 0
+        if base + offset < 0:
+            raise OSError("Invalid disc offset")
+        self.offset = base + offset
+        return self.offset
+
+    def readinto(self, buffer: Any) -> int:
+        data = os.pread(self.fd, len(buffer), self.offset)
+        buffer[:len(data)] = data
+        self.offset += len(data)
+        return len(data)
+
+
+class _AndroidDisc(PosixPath):
+    fd: int
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return stat.S_ISREG(self.stat().st_mode)
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        return os.fstat(self.fd)
+
+    def open(self, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode != "rb":
+            raise OSError("The disc is read-only")
+        return io.BufferedReader(_DiscStream(self.fd))
+
+
+def disc_path(image: Path | str) -> Path:
+    """Only the exact library entry passed by the Android launcher has a descriptor."""
+    path = Path(image)
+    number, _, key = os.environ.get("NK_ANDROID_DISC", "").partition(":")
+    if (os.name == "posix" and key.startswith("/nk-disc/") and str(path) == key
+            and number.isdecimal() and int(number) >= 3):
+        disc = _AndroidDisc(path)
+        disc.fd = int(number)
+        os.set_inheritable(disc.fd, False)
+        return disc
+    return path
+
+
 def _plain_iso_path(
     iso_path: Path | str, user_data_root: Path | str | None = None
 ) -> Path:
     """Resolve a compressed image to the same bounded plain-ISO import used by inspection."""
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     if disc_expand_tool.compressed_format(path) is None:
         return path
     from .prereq_fetcher import PrerequisiteFetchError, default_data_root
@@ -1282,7 +1340,7 @@ def inspect_iso(
     user_data_root: Path | str | None = None,
 ) -> IsoMetadata:
     """Inspect a PSP ISO image and match it against supported title profiles."""
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     if not path.is_file():
         raise IsoInspectionError(f"ISO file does not exist: {path}")
 
@@ -1314,7 +1372,7 @@ def inspect_iso(
 
     reg = registry or get_default_registry()
 
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         f.seek(PVD_SECTOR * SECTOR_SIZE)
         pvd_data = f.read(SECTOR_SIZE)
         if len(pvd_data) < SECTOR_SIZE or pvd_data[0:7] != ISO_MAGIC:
@@ -1421,7 +1479,7 @@ def write_experimental_profile(
     contains no title bindings. Executable hashes and the selected ISO path are
     stored only below the caller's per-user data directory.
     """
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     user_root = Path(user_data_dir).expanduser()
     try:
         user_root = user_root.resolve(strict=False)
@@ -1637,6 +1695,83 @@ def _iso_name_without_version(name: str | bytes) -> str | bytes:
     return name
 
 
+# The longest file name NTFS, APFS and the Linux file systems hold.
+_STAGE_HOST_NAME_LENGTH = 255
+
+
+def _sjis_pair_at(name: bytes, index: int) -> bool:
+    """Whether a two-byte Shift-JIS character starts there (sr_vfs_sjis_pair)."""
+    if index + 1 >= len(name):
+        return False
+    lead, trail = name[index], name[index + 1]
+    return (0x81 <= lead <= 0x9F or 0xE0 <= lead <= 0xFC) and (
+        0x40 <= trail <= 0x7E or 0x80 <= trail <= 0xFC)
+
+
+def _unescape_stage_name(name: bytes) -> bytes | None:
+    """``name`` with every escape turned back once, or None for a '%' the rule never writes."""
+    out = bytearray()
+    index = 0
+    after_lead = False
+    while index < len(name):
+        if name[index] != 0x25:
+            out.append(name[index])
+            index += 1
+            after_lead = False
+            continue
+        digits = name[index + 1:index + 3]
+        if len(digits) != 2 or any(digit not in b"0123456789ABCDEFabcdef" for digit in digits):
+            return None
+        value = int(digits, 16)
+        trail = after_lead and 0x40 <= value <= 0xFC and value != 0x7F
+        if value != 0x25 and value < 0x80 and not trail:
+            return None
+        after_lead = not trail and (0x81 <= value <= 0x9F or 0xE0 <= value <= 0xFC)
+        out.append(value)
+        index += 3
+    return bytes(out)
+
+
+def stage_host_name(name: bytes) -> str | None:
+    """The host file name setup stores a disc file under, or None when no host can hold it.
+
+    A plain ASCII name is stored as it is. A name with a byte outside ASCII, or one that reads
+    as a stored form itself, has those bytes, a Shift-JIS character's second byte and each '%'
+    written as '%' and two upper-case hex digits. Mirrors sr_vfs_host_name_from_disc in
+    src/rt/asset_index.h, where the rule is described.
+    """
+    escape = False
+    layer: bytes | None = name
+    while layer is not None and not escape:
+        escape = any(byte >= 0x80 for byte in layer)
+        if b"%" not in layer:
+            break
+        layer = _unescape_stage_name(layer)
+    out = []
+    trail = False
+    for index, byte in enumerate(name):
+        if escape and (trail or byte >= 0x80 or byte == 0x25):
+            trail = not trail and _sjis_pair_at(name, index)
+            out.append(f"%{byte:02X}")
+        else:
+            out.append(chr(byte))
+    stored = "".join(out)
+    return stored if len(stored) <= _STAGE_HOST_NAME_LENGTH else None
+
+
+def disc_name_from_stage(stored: str) -> bytes:
+    """The disc's own name of a staged file: the inverse of :func:`stage_host_name`.
+
+    A name the rule did not write is the file's own name. Mirrors sr_vfs_disc_name_from_host.
+    """
+    raw = stored.encode("utf-8", "surrogateescape")
+    if b"%" in raw:
+        name = _unescape_stage_name(raw)
+        if name is not None and stage_host_name(name) == stored:
+            return name
+    return raw
+
+
 def _extent_from_record(record: bytes, file_size: int) -> tuple[int, int, bool]:
     if len(record) < 34 or record[0] < 34 or record[0] > len(record):
         raise IsoInspectionError("malformed ISO directory record")
@@ -1768,7 +1903,7 @@ def list_iso_directory(
         for component in path
     ):
         raise IsoInspectionError("ISO directory path is invalid")
-    image = Path(iso_path)
+    image = disc_path(iso_path)
     try:
         file_size = image.stat().st_size
         with image.open("rb") as stream:

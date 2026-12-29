@@ -1218,7 +1218,8 @@ static void test_chd_huff_allocation_failures(void) {
                     s_malloc_failed_size, status.code, status.message);
             CHECK(false);
         }
-        CHECK(strstr(status.message, "not enough memory") != NULL);
+        CHECK(strstr(status.message, "not enough memory") != NULL &&
+              strstr(status.message, "Close other apps and try again.") != NULL);
     }
     CHECK(lookup_failed); /* the HUFF decoder's lookup table was among them */
     printf("PASS CHD huff codec under a failing allocator (%ld allocations, each failed once)\n", n);
@@ -1738,8 +1739,31 @@ static void test_refusals_name_a_step(void) {
     CHECK(nk_platform_path_missing(dst));
     path_in(dst, sizeof(dst), "step-create.iso.part");
     CHECK(nk_platform_remove_tree(dst, NULL));
-    free(image.data);
     printf("PASS a failed create names a step\n");
+    {
+        /* An import whose folder can't be made, as a file has its place, and one whose data
+           folder is too deep for the paths under it (#4886). */
+        NkDiscImport result;
+        char root[NATIVE_TEST_PATH_MAX];
+        char in_the_way[NATIVE_TEST_PATH_MAX + 16];
+        char deep[NK_MAX_PATH];
+        path_in(root, sizeof(root), "step-root");
+        CHECK(nk_platform_mkdir_p(root));
+        snprintf(in_the_way, sizeof(in_the_way), "%s%cdiscs", root, nk_platform_path_separator());
+        write_bytes(in_the_way, (const uint8_t *)"file", 4u);
+        CHECK(!nk_disc_import(src, root, NULL, &result, &status));
+        CHECK(strcmp(status.code, NK_DISC_WRITE_FAILED) == 0);
+        CHECK(strstr(status.message, nk_disc_folder_step(nk_platform_host_kind())) != NULL);
+        memset(deep, 'a', sizeof(deep));
+        deep[sizeof(deep) - 8u] = '\0';
+        CHECK(!nk_disc_import(src, deep, NULL, &result, &status));
+        CHECK(strcmp(status.message, NK_DATA_FOLDER_PATH_LONG_TEXT) == 0);
+        /* A phone has no folder to make writable. */
+        CHECK(strstr(nk_disc_folder_step(NK_HOST_ANDROID), "folder") == NULL);
+        CHECK(strstr(nk_disc_folder_step(NK_HOST_ANDROID), "free space") != NULL);
+        printf("PASS a failed import folder names a step\n");
+    }
+    free(image.data);
 }
 
 /* Two different images of one disc ID (say a retail dump and a fan
@@ -2873,6 +2897,66 @@ static void test_import_access_denied(void) {
     printf("PASS a source this account may not read is refused as access denied\n");
 }
 
+/* The clock this system stamps a file's change with, in the stamp's own units. */
+static uint64_t file_clock_now(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+#else
+    struct timespec now;
+#if defined(CLOCK_REALTIME_COARSE)
+    assert(clock_gettime(CLOCK_REALTIME_COARSE, &now) == 0);
+#else
+    assert(clock_gettime(CLOCK_REALTIME, &now) == 0);
+#endif
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+#endif
+}
+
+/* #5967: change times move with the clock's tick. A stamp taken in the tick of the file's last
+   change was the same after another change in that tick, so a file rewritten and put back while
+   it was added passed as unchanged. The stamp of a file changed just now is past its tick. */
+static void test_source_stamp_is_past_its_tick(void) {
+    TwinImages t;
+    NkDiscSourceStamp stamp;
+    NkDiscExpandStatus status;
+    int early = 0;
+    int missed = 0;
+    make_twins(&t, "stamp-tick");
+    for (int i = 0; i < 20; i++) {
+        write_bytes(t.first, t.first_bytes, t.len);
+        stamp_write_time(t.first);
+        CHECK(nk_disc_source_stamp(t.first, &stamp));
+        if (stamp.changed == 0) {
+            free_twins(&t);
+            printf("SKIP stamp past its tick: this file system reports no change time\n");
+            return;
+        }
+        if (file_clock_now() <= stamp.changed) early++;
+        write_bytes(t.first, t.second_bytes, t.len);
+        write_bytes(t.first, t.first_bytes, t.len);
+        stamp_write_time(t.first);
+        if (nk_disc_source_unchanged(t.first, &stamp, &status)) missed++;
+    }
+    if (early != 0 || missed != 0) {
+        fprintf(stderr, "stamp: %d of 20 taken within the tick of the last change, %d changes "
+                        "missed\n", early, missed);
+        CHECK(false);
+    }
+    free_twins(&t);
+
+    /* The tick of the change itself is not past it. */
+    for (int i = 0; i < 5; i++) {
+        const uint64_t now = file_clock_now();
+        CHECK(nk_platform_file_clock_past(now) && file_clock_now() > now);
+    }
+    /* A time from another clock, far ahead, is not waited for; none at all is past. */
+    CHECK(nk_platform_file_clock_past(0u));
+    CHECK(!nk_platform_file_clock_past(file_clock_now() * 2u));
+    printf("PASS a stamp is past the clock tick of the file's last change\n");
+}
+
 /* A stamp field read the first time and 0 the next (or the other way round)
    is a change; a field 0 both times is one the file system does not keep. */
 static void test_source_stamp_field_lost(void) {
@@ -3853,6 +3937,7 @@ int main(void) {
     test_import_cancel_during_comparison();
     test_import_stored_image_short_or_unreadable();
     test_import_access_denied();
+    test_source_stamp_is_past_its_tick();
     test_source_stamp_field_lost();
     test_import_damaged_records();
     test_import_name_collision();

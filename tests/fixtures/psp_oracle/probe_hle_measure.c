@@ -48,6 +48,11 @@
 // host0 round trip that probe.c's teardown runs (hle_host0_roundtrip). COMPLETE
 // reports FAIL when that round trip fails, and the runner verifies the file it leaves.
 
+#define HLE_CASE_FONT_FAULTS 251
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
+#error "Never build hle-font-faults (251). It hung a PSP-3000 until a power cycle."
+#endif
+
 #include <pspkernel.h>
 #include <pspthreadman.h>
 #include <pspiofilemgr.h>
@@ -108,6 +113,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_IO_SEEK 162
 #define HLE_CASE_IO_SEEK_EDGES 186
 #define HLE_CASE_IO_OPEN_CELLS 208
+#define HLE_CASE_IO_NAMES 212
 #define HLE_CASE_NICKNAME_LIMIT 164
 #define HLE_CASE_MPEG_LIFECYCLE 260
 #define HLE_CASE_PSMF_PLAYER 261
@@ -118,8 +124,8 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_IMPOSE_LANGUAGE 233
 #define HLE_CASE_UTILITY_BUSY 234
 #define HLE_CASE_LIBC_POINTERS 236
+#define HLE_CASE_ASYNC_POOLS 291
 #define HLE_CASE_FONT_CALLS 250
-#define HLE_CASE_FONT_FAULTS 251
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -257,6 +263,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-io-open-cells"
 #define HLE_TEST_ID "PSP-HLE-IO-OPEN-001"
 #define HLE_LOG "host0:/hle_io_open_cells_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_IO_NAMES
+#define HLE_CAMPAIGN_ID "hle-io-names"
+#define HLE_TEST_ID "PSP-HLE-IO-NAMES-001"
+#define HLE_LOG "host0:/hle_io_names_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
 #define HLE_CAMPAIGN_ID "hle-font-calls"
 #define HLE_TEST_ID "PSP-HLE-FONT-CALLS-001"
@@ -305,6 +315,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-libc-pointers"
 #define HLE_TEST_ID "PSP-HLE-LIBC-PTR-001"
 #define HLE_LOG "host0:/hle_libc_pointers_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS
+#define HLE_CAMPAIGN_ID "hle-async-pools"
+#define HLE_TEST_ID "PSP-HLE-ASYNC-POOLS-001"
+#define HLE_LOG "host0:/hle_async_pools_log.txt"
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -7973,6 +7987,406 @@ static int hle_run(void)
 #endif /* HLE_CASE_IO_OPEN_CELLS */
 
 /* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_IO_NAMES
+
+/* PSP-HLE-IO-NAMES-001 (#5619, #5620, #5621, #5622): what sceIoRename does with the folder of its
+   new name and with a name that is taken, when sceIoOpenAsync reports a missing file, which dates,
+   modes and entries a Memory Stick folder shows, what sceIoChstat changes, and how "..", "." and
+   doubled slashes in a path are read.
+
+   Writes touch only ms0:/NKIOSK04, a directory the probe creates and removes (every later row is
+   left out when it already exists): two synthetic files, A.TXT and B.TXT, and the folders D1 and
+   D2 below it. The current directory is set below it before any bare name is used, so no bare name
+   can reach another folder. On flash0: nothing is named; no disc0:, UMD, registry or dialog call is
+   made. The top folder of the Memory Stick is opened only to see whether its first two entries are
+   "." and ".."; no entry of the owner's is recorded.
+
+   Every row is emitted with a fixed word count; a word that does not apply is HLE_SENTINEL. The
+   only waiting loop is the sceIoPollAsync poll, bounded to HLE_ION_POLL_CAP polls HLE_ION_POLL_US
+   apart; sceIoWaitAsync is called only on a descriptor whose request a poll reported complete, or
+   that a poll refused. */
+
+#define HLE_ION_DIR "ms0:/NKIOSK04"
+#define HLE_ION_A HLE_ION_DIR "/A.TXT"
+#define HLE_ION_B HLE_ION_DIR "/B.TXT"
+#define HLE_ION_POLL_CAP 200u
+#define HLE_ION_POLL_US 10000u
+#define HLE_ION_NONE 0xffffffffu        /* no such file */
+
+/* Every name a rename row can leave a file under; the cleanup removes them all. */
+static const char *const k_hle_ion_files[] = {
+    HLE_ION_A, HLE_ION_B, HLE_ION_DIR "/C.TXT", HLE_ION_DIR "/D1/A.TXT", HLE_ION_DIR "/D1/B.TXT",
+    HLE_ION_DIR "/D1/C.TXT", HLE_ION_DIR "/D2/C.TXT",
+};
+#define HLE_ION_FILES (sizeof(k_hle_ion_files) / sizeof(k_hle_ion_files[0]))
+
+/* The size of a file, HLE_ION_NONE when sceIoGetstat finds none. A.TXT is made 5 bytes long and
+   B.TXT 9, so a size names the content. */
+static uint32_t hle_ion_size(const char *path)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    return sceIoGetstat(path, &st) < 0 ? HLE_ION_NONE : (uint32_t)st.st_size;
+}
+
+static int hle_ion_make(const char *path, uint32_t size)
+{
+    static const char text[] = "nakagawa";
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) return 0;
+    const int wrote = sceIoWrite(fd, text, size);
+    return sceIoClose(fd) >= 0 && wrote == (int)size;
+}
+
+/* A.TXT (5 bytes) and B.TXT (9) in the probe's folder and no other file: 1 when so. */
+static int hle_ion_reset(void)
+{
+    for (unsigned i = 0; i < HLE_ION_FILES; i++) {
+        if (hle_ion_size(k_hle_ion_files[i]) != HLE_ION_NONE) (void)sceIoRemove(k_hle_ion_files[i]);
+    }
+    return hle_ion_make(HLE_ION_A, 5u) && hle_ion_make(HLE_ION_B, 9u);
+}
+
+struct hle_ion_rename_row {
+    const char *row;
+    const char *from;
+    const char *to;
+    int open;           /* a read-only descriptor on A.TXT is held across the call */
+};
+static const struct hle_ion_rename_row k_hle_ion_renames[] = {
+    {"io-rename-bare", HLE_ION_A, "C.TXT", 0},          /* the current directory is D1 */
+    {"io-rename-path", HLE_ION_A, HLE_ION_DIR "/C.TXT", 0},
+    {"io-rename-other-dir", HLE_ION_A, HLE_ION_DIR "/D1/C.TXT", 0},
+    {"io-rename-missing-dir", HLE_ION_A, HLE_ION_DIR "/NONE/C.TXT", 0},
+    {"io-rename-taken", HLE_ION_A, HLE_ION_B, 0},
+    {"io-rename-taken-by-dir", HLE_ION_A, HLE_ION_DIR "/D1", 0},
+    {"io-rename-taken-here-only", HLE_ION_A, HLE_ION_DIR "/D1/B.TXT", 0},
+    {"io-rename-self", HLE_ION_A, HLE_ION_A, 0},
+    {"io-rename-self-lower", HLE_ION_A, HLE_ION_DIR "/a.txt", 0},
+    {"io-rename-missing", HLE_ION_DIR "/NONE.TXT", HLE_ION_DIR "/C.TXT", 0},
+    {"io-rename-open", HLE_ION_A, HLE_ION_DIR "/C.TXT", 1},
+    {"io-rename-device", HLE_ION_A, "host0:/nk_io_names.txt", 0},
+    {"io-rename-fatms", HLE_ION_A, "fatms0:/NKIOSK04/C.TXT", 0},
+};
+#define HLE_ION_RENAMES (sizeof(k_hle_ion_renames) / sizeof(k_hle_ion_renames[0]))
+
+/* One rename, 8 words: the return, then the sizes at A.TXT, B.TXT, C.TXT, D1/A.TXT, D1/B.TXT,
+   D1/C.TXT and D2/C.TXT afterwards. */
+static void hle_ion_rename(const struct hle_ion_rename_row *r)
+{
+    uint32_t w[8];
+    hle_step(r->row);
+    const int ready = hle_ion_reset();
+    const SceUID fd = r->open ? sceIoOpen(HLE_ION_A, PSP_O_RDONLY, 0) : -1;
+    w[0] = ready ? (uint32_t)sceIoRename(r->from, r->to) : HLE_SENTINEL;
+    if (fd >= 0) (void)sceIoClose(fd);
+    for (unsigned i = 0; i < HLE_ION_FILES; i++) w[1u + i] = hle_ion_size(k_hle_ion_files[i]);
+    hle_record(r->row, ready ? "PASS" : "FAIL", w[0], w, 8u);
+}
+
+/* Renaming a folder, 4 words each: the return and whether D1, D2 and D1/D2 exist after it. */
+static void hle_ion_rename_dirs(void)
+{
+    static const char *const rows[3][3] = {
+        {"io-rename-dir", HLE_ION_DIR "/D1", "D2"},
+        {"io-rename-dir-back", HLE_ION_DIR "/D2", HLE_ION_DIR "/D1"},
+        {"io-rename-dir-self", HLE_ION_DIR "/D1", HLE_ION_DIR "/D1"},
+    };
+    for (unsigned i = 0; i < 3u; i++) {
+        uint32_t w[4];
+        hle_step(rows[i][0]);
+        w[0] = (uint32_t)sceIoRename(rows[i][1], rows[i][2]);
+        w[1] = hle_ion_size(HLE_ION_DIR "/D1") != HLE_ION_NONE;
+        w[2] = hle_ion_size(HLE_ION_DIR "/D2") != HLE_ION_NONE;
+        w[3] = hle_ion_size(HLE_ION_DIR "/D1/D2") != HLE_ION_NONE;
+        hle_record(rows[i][0], "PASS", w[0], w, 4u);
+    }
+}
+
+struct hle_ion_async_row {
+    const char *row;
+    const char *path;
+    int flags;
+};
+static const struct hle_ion_async_row k_hle_ion_asyncs[] = {
+    {"io-openasync-existing", HLE_ION_A, PSP_O_RDONLY},
+    {"io-openasync-missing", HLE_ION_DIR "/NONE.TXT", PSP_O_RDONLY},
+    {"io-openasync-missing-dir", HLE_ION_DIR "/NONE/A.TXT", PSP_O_RDONLY},
+    {"io-openasync-dir", HLE_ION_DIR "/D1", PSP_O_RDONLY},
+    {"io-openasync-excl", HLE_ION_A, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL},
+    {"io-openasync-device", "nknone0:/A.TXT", PSP_O_RDONLY},
+};
+#define HLE_ION_ASYNCS (sizeof(k_hle_ion_asyncs) / sizeof(k_hle_ion_asyncs[0]))
+
+/* One asynchronous open, 9 words: 1 when the call returned a descriptor, else its error; the polls
+   made; the last poll's return and its result (low, high; HLE_ION_NONE - 1 when the result is the
+   descriptor itself); a second poll's return; a sceIoWaitAsync's; a 4-byte read's; the close's. */
+static void hle_ion_async(const struct hle_ion_async_row *r)
+{
+    uint32_t w[9];
+    SceInt64 result = 0;
+    for (unsigned i = 0; i < 9u; i++) w[i] = HLE_SENTINEL;
+    hle_step(r->row);
+    const SceUID fd = sceIoOpenAsync(r->path, r->flags, 0777);
+    w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) {
+        int poll = 1;
+        w[1] = 0u;
+        while (poll == 1 && w[1] < HLE_ION_POLL_CAP) {
+            sceKernelDelayThread(HLE_ION_POLL_US);
+            poll = sceIoPollAsync(fd, &result);
+            w[1]++;
+        }
+        w[2] = (uint32_t)poll;
+        w[3] = result == (SceInt64)fd ? HLE_ION_NONE - 1u : (uint32_t)((uint64_t)result & 0xffffffffu);
+        w[4] = (uint32_t)((uint64_t)result >> 32);
+        if (poll != 1) {
+            uint8_t got[4];
+            const int again = sceIoPollAsync(fd, &result);
+            w[5] = (uint32_t)again;
+            if (again != 1) w[6] = (uint32_t)sceIoWaitAsync(fd, &result);
+            w[7] = (uint32_t)sceIoRead(fd, got, 4);
+            w[8] = (uint32_t)sceIoClose(fd);
+        }
+    }
+    hle_record(r->row, w[2] == 1u ? "TIMEOUT" : "PASS", w[0], w, 9u);
+}
+
+/* A date and time as two words: year << 16 | month << 8 | day, and hour << 24 | minute << 16 |
+   second << 8 | whether the microseconds are not 0. */
+static void hle_ion_time(uint32_t *w, const ScePspDateTime *t)
+{
+    w[0] = ((uint32_t)t->year << 16) | ((uint32_t)t->month << 8) | t->day;
+    w[1] = ((uint32_t)t->hour << 24) | ((uint32_t)t->minute << 16) | ((uint32_t)t->second << 8) |
+           (t->microsecond != 0u);
+}
+
+/* sceIoGetstat, 10 words: the return, mode, attributes, size, and the created, last used and
+   changed times. */
+static void hle_ion_stat(const char *row, const char *path)
+{
+    uint32_t w[10];
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    hle_step(row);
+    w[0] = (uint32_t)sceIoGetstat(path, &st);
+    w[1] = (uint32_t)st.st_mode;
+    w[2] = st.st_attr;
+    w[3] = (uint32_t)st.st_size;
+    hle_ion_time(&w[4], &st.sce_st_ctime);
+    hle_ion_time(&w[6], &st.sce_st_atime);
+    hle_ion_time(&w[8], &st.sce_st_mtime);
+    hle_record(row, "PASS", w[0], w, 10u);
+}
+
+/* sceIoChstat with one set of bits, 4 words: the return, then mode, attributes and size read back. */
+static void hle_ion_chstat(const char *row, const char *path, SceIoStat *set, int bits)
+{
+    uint32_t w[4];
+    SceIoStat st;
+    hle_step(row);
+    w[0] = (uint32_t)sceIoChstat(path, set, bits);
+    memset(&st, 0, sizeof(st));
+    (void)sceIoGetstat(path, &st);
+    w[1] = (uint32_t)st.st_mode;
+    w[2] = st.st_attr;
+    w[3] = (uint32_t)st.st_size;
+    hle_record(row, "PASS", w[0], w, 4u);
+}
+
+static void hle_ion_chstats(void)
+{
+    SceIoStat set;
+    uint32_t w[4];
+    memset(&set, 0, sizeof(set));
+    set.st_mode = 0444;
+    hle_ion_chstat("io-chstat-mode-0444", HLE_ION_A, &set, 1);
+    /* On the read-only file: an open for writing, one for reading, a rename and a remove. */
+    hle_step("io-readonly-use");
+    const SceUID wr = sceIoOpen(HLE_ION_A, PSP_O_WRONLY, 0777);
+    w[0] = wr >= 0 ? 1u : (uint32_t)wr;
+    if (wr >= 0) (void)sceIoClose(wr);
+    const SceUID rd = sceIoOpen(HLE_ION_A, PSP_O_RDONLY, 0777);
+    w[1] = rd >= 0 ? 1u : (uint32_t)rd;
+    if (rd >= 0) (void)sceIoClose(rd);
+    w[2] = (uint32_t)sceIoRemove(HLE_ION_A);
+    w[3] = hle_ion_size(HLE_ION_A);
+    hle_record("io-readonly-use", "PASS", w[0], w, 4u);
+    if (w[3] == HLE_ION_NONE) (void)hle_ion_make(HLE_ION_A, 5u);
+    set.st_mode = 0777;
+    hle_ion_chstat("io-chstat-mode-0777", HLE_ION_A, &set, 1);
+    set.st_mode = 0x2000 | 0444;
+    hle_ion_chstat("io-chstat-mode-typed", HLE_ION_A, &set, 1);
+    set.st_attr = 0x20;
+    hle_ion_chstat("io-chstat-attr-20", HLE_ION_A, &set, 2);
+    set.st_attr = 0x23;
+    hle_ion_chstat("io-chstat-attr-23", HLE_ION_A, &set, 2);
+    set.st_attr = 0x20;
+    hle_ion_chstat("io-chstat-attr-back", HLE_ION_A, &set, 2);
+    set.st_size = 2;
+    hle_ion_chstat("io-chstat-size", HLE_ION_A, &set, 4);
+    hle_ion_chstat("io-chstat-none", HLE_ION_A, &set, 0);
+    hle_ion_chstat("io-chstat-missing", HLE_ION_DIR "/NONE.TXT", &set, 1);
+    /* Three different times, an odd second in each: created, last used, changed. */
+    const ScePspDateTime times[3] = {{2012, 3, 4, 5, 6, 7, 890000}, {2013, 4, 5, 6, 7, 9, 0},
+                                     {2014, 5, 6, 7, 8, 11, 0}};
+    set.sce_st_ctime = times[0];
+    set.sce_st_atime = times[1];
+    set.sce_st_mtime = times[2];
+    hle_ion_chstat("io-chstat-times", HLE_ION_A, &set, 0x08 | 0x10 | 0x20);
+    hle_ion_stat("io-stat-times-set", HLE_ION_A);
+}
+
+/* A folder's entries in order, one row per slot, 6 words: sceIoDread's return, the first four and
+   the next four bytes of the name, the attributes, the mode and the changed date. The folder D1
+   holds A.TXT, so slots 0 to 3 cover ".", "..", the file and the end. */
+static void hle_ion_list(void)
+{
+    static const char *const rows[4] = {"io-list-0", "io-list-1", "io-list-2", "io-list-3"};
+    SceIoDirent d;
+    (void)hle_ion_make(HLE_ION_DIR "/D1/A.TXT", 5u);
+    const SceUID dir = sceIoDopen(HLE_ION_DIR "/D1");
+    for (unsigned i = 0; i < 4u; i++) {
+        uint32_t w[6], t[2];
+        hle_step(rows[i]);
+        memset(&d, 0, sizeof(d));
+        w[0] = dir >= 0 ? (uint32_t)sceIoDread(dir, &d) : (uint32_t)dir;
+        memcpy(&w[1], d.d_name, 8u);
+        w[3] = d.d_stat.st_attr;
+        w[4] = (uint32_t)d.d_stat.st_mode;
+        hle_ion_time(t, &d.d_stat.sce_st_mtime);
+        w[5] = t[0];
+        hle_record(rows[i], "PASS", w[0], w, 6u);
+    }
+    if (dir >= 0) (void)sceIoDclose(dir);
+    /* The top folder: the open's outcome and whether each of the first two names is "." or "..". */
+    uint32_t w[3] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    hle_step("io-list-top");
+    const SceUID top = sceIoDopen("ms0:/");
+    w[0] = top >= 0 ? 1u : (uint32_t)top;
+    for (unsigned i = 0; i < 2u && top >= 0; i++) {
+        memset(&d, 0, sizeof(d));
+        const int got = sceIoDread(top, &d);
+        w[1u + i] = got > 0 && (strcmp(d.d_name, ".") == 0 || strcmp(d.d_name, "..") == 0);
+    }
+    if (top >= 0) (void)sceIoDclose(top);
+    hle_record("io-list-top", "PASS", w[0], w, 3u);
+}
+
+struct hle_ion_path_row {
+    const char *row;
+    const char *path;
+};
+/* A.TXT through other spellings; the current directory is D1. */
+static const struct hle_ion_path_row k_hle_ion_paths[] = {
+    {"io-path-plain", HLE_ION_A},
+    {"io-path-dir-up", HLE_ION_DIR "/D1/../A.TXT"},
+    {"io-path-missing-up", HLE_ION_DIR "/NONE/../A.TXT"},
+    {"io-path-file-up", HLE_ION_DIR "/B.TXT/../A.TXT"},
+    {"io-path-top-up", "ms0:/../NKIOSK04/A.TXT"},
+    {"io-path-top-up-twice", "ms0:/../../NKIOSK04/D1/../../NKIOSK04/A.TXT"},
+    {"io-path-dot", HLE_ION_DIR "/./A.TXT"},
+    {"io-path-slashes", "ms0://NKIOSK04///A.TXT"},
+    {"io-path-no-slash", "ms0:NKIOSK04/A.TXT"},
+    {"io-path-lower", "ms0:/nkiosk04/a.txt"},
+    {"io-path-relative-up", "../A.TXT"},
+    {"io-path-relative-dot-up", "./../A.TXT"},
+    {"io-path-rooted", "/NKIOSK04/A.TXT"},
+    {"io-path-trailing-slash", HLE_ION_DIR "/A.TXT/"},
+    {"io-path-fatms-up", "fatms0:/NKIOSK04/D1/../A.TXT"},
+};
+#define HLE_ION_PATHS (sizeof(k_hle_ion_paths) / sizeof(k_hle_ion_paths[0]))
+
+/* One spelling, 3 words: sceIoOpen's outcome (1 or the error), the bytes a 16-byte read got and
+   sceIoGetstat's return. */
+static void hle_ion_path(const struct hle_ion_path_row *r)
+{
+    uint32_t w[3] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    SceIoStat st;
+    uint8_t got[16];
+    hle_step(r->row);
+    const SceUID fd = sceIoOpen(r->path, PSP_O_RDONLY, 0);
+    w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) {
+        w[1] = (uint32_t)sceIoRead(fd, got, sizeof(got));
+        (void)sceIoClose(fd);
+    }
+    memset(&st, 0, sizeof(st));
+    w[2] = (uint32_t)sceIoGetstat(r->path, &st);
+    hle_record(r->row, "PASS", w[0], w, 3u);
+}
+
+/* sceIoChdir, 2 words: its return, then the outcome of opening the bare name A.TXT, which exists in
+   the probe's folder and not in D1. */
+static void hle_ion_chdir(const char *row, const char *path)
+{
+    uint32_t w[2];
+    hle_step(row);
+    w[0] = (uint32_t)sceIoChdir(path);
+    const SceUID fd = sceIoOpen("A.TXT", PSP_O_RDONLY, 0);
+    w[1] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) (void)sceIoClose(fd);
+    hle_record(row, "PASS", w[0], w, 2u);
+}
+
+static int hle_run(void)
+{
+    uint32_t w[4];
+    /* If the directory exists it is not the probe's, so nothing below may touch it. */
+    hle_step("io-names-setup");
+    const SceUID pre = sceIoDopen(HLE_ION_DIR);
+    if (pre >= 0) (void)sceIoDclose(pre);
+    const int made = pre >= 0 ? -1 : sceIoMkdir(HLE_ION_DIR, 0777);
+    const int sub = made >= 0 ? sceIoMkdir(HLE_ION_DIR "/D1", 0777) : -1;
+    const int cwd = sub >= 0 ? sceIoChdir(HLE_ION_DIR "/D1") : -1;
+    w[0] = (uint32_t)pre;
+    w[1] = (uint32_t)made;
+    w[2] = (uint32_t)sub;
+    w[3] = (uint32_t)cwd;
+    const int ready = cwd >= 0 && hle_ion_reset();
+    hle_record("io-names-setup", ready ? "PASS" : "FAIL", (uint32_t)made, w, 4u);
+    if (ready) {
+        for (unsigned i = 0; i < HLE_ION_RENAMES; i++) hle_ion_rename(&k_hle_ion_renames[i]);
+        (void)hle_ion_reset();
+        for (unsigned i = 0; i < HLE_ION_ASYNCS; i++) hle_ion_async(&k_hle_ion_asyncs[i]);
+        for (unsigned i = 0; i < HLE_ION_PATHS; i++) hle_ion_path(&k_hle_ion_paths[i]);
+        hle_ion_chdir("io-chdir-up", "..");
+        hle_ion_chdir("io-chdir-missing", "NONE");
+        hle_ion_chdir("io-chdir-down", "D1");
+        hle_ion_chdir("io-chdir-missing-up", HLE_ION_DIR "/NONE/..");
+        hle_ion_chdir("io-chdir-file", HLE_ION_A);
+        hle_ion_chdir("io-chdir-back", HLE_ION_DIR "/D1");
+        hle_ion_stat("io-stat-file", HLE_ION_A);
+        hle_ion_stat("io-stat-dir", HLE_ION_DIR "/D1");
+        hle_ion_stat("io-stat-dir-slash", HLE_ION_DIR "/D1/");
+        hle_ion_stat("io-stat-top", "ms0:/");
+        hle_ion_stat("io-stat-top-no-slash", "ms0:");
+        hle_ion_list();
+        hle_ion_chstats();
+        /* Leave D1 before it is renamed. */
+        (void)sceIoChdir(HLE_ION_DIR);
+        (void)hle_ion_reset();
+        hle_ion_rename_dirs();
+    }
+    if (made >= 0) {
+        hle_step("io-names-cleanup");
+        (void)sceIoChdir("host0:/");
+        for (unsigned i = 0; i < HLE_ION_FILES; i++) (void)sceIoRemove(k_hle_ion_files[i]);
+        w[0] = (uint32_t)sceIoRmdir(HLE_ION_DIR "/D1");
+        w[1] = (uint32_t)sceIoRmdir(HLE_ION_DIR "/D2");
+        w[2] = (uint32_t)sceIoRmdir(HLE_ION_DIR);
+        const SceUID post = sceIoDopen(HLE_ION_DIR);
+        w[3] = (uint32_t)post;
+        if (post >= 0) (void)sceIoDclose(post);
+        /* A directory that is still there after the cleanup is left on the Memory Stick: FAIL. */
+        hle_record("io-names-cleanup", post >= 0 ? "FAIL" : "PASS", w[2], w, 4u);
+    }
+    return 1;
+}
+
+#endif /* HLE_CASE_IO_NAMES */
+
+/* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS || PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
 
 /* PSP-HLE-FONT-CALLS-001 and -002 (#6094): the eight sceLibFont calls Hot Shots Tennis makes, asked of
@@ -7980,8 +8394,8 @@ static int hle_run(void)
    private input). hle-font-calls (250) asks for return values, error codes, what the library
    allocates and frees, which bytes the outputs change, the characters a font lacks and images whose
    buffer is too small. hle-font-faults (251) passed handles and buffers the library may use unchecked.
-   IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN: the Makefile refuses to build it,
-   and its source is here for the record only.
+   IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN.
+   The compiler rejects this case. Its source is here for the record only.
 
    Every group of rows runs in a thread of its own with a fresh arena. A group that makes no progress
    for FNT_STALL_US (a fault under PSPLink parks its thread) is recorded: the row it was in as HANG, or
@@ -10066,7 +10480,8 @@ static uint8_t s_yc_ring_data[YC_RING_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
-static uint32_t s_yc_to[YC_PIXELS] __attribute__((aligned(64)));
+/* Allow every row of yc-csc-tall. Keep the recorded window at 272 rows. */
+static uint32_t s_yc_to[YC_STRIDE * 288] __attribute__((aligned(64)));
 static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
 static uint32_t s_yc_au[16] __attribute__((aligned(64)));
 static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
@@ -10325,7 +10740,7 @@ static void yc_convert(const char *case_id, int made, int x, int y, int w, int h
                 out[2] = i;
             }
         }
-        out[3] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        out[3] = yc_hash(s_yc_to, YC_PIXELS * sizeof(s_yc_to[0]));
         out[4] = s_yc_to[0];
         out[5] = s_yc_to[16 * YC_STRIDE + 16];
         out[6] = s_yc_to[20 * YC_STRIDE + 20];
@@ -10485,7 +10900,7 @@ static void yc_mode_one(void)
     direct = yc_decode("yc-direct-2", yc_decode_direct) && direct;
     uint32_t seen[5] = {0, 0, 0, 0, 0};
     if (direct) {
-        seen[0] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        seen[0] = yc_hash(s_yc_to, YC_PIXELS * sizeof(s_yc_to[0]));
         seen[1] = s_yc_to[0];
         seen[2] = s_yc_to[16 * YC_STRIDE + 16];
         seen[3] = s_yc_to[20 * YC_STRIDE + 20];
@@ -10925,9 +11340,10 @@ static int hle_run(void)
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
-    PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
+    PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS
 
-/* #6094: six cases that share one way to run. The calls run on a worker thread, and the main
+/* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
    last step marker. Every row is written as soon as its calls are done. Rows that were not reached are
    written as SKIP by the main thread, so the shape is fixed. Rows hold raw return words. */
@@ -11493,7 +11909,9 @@ static void hle_misc_rename(void)
     w[8] = hle_misc_stat("misc-rename-stat-old", HLE_MISC_C);
     hle_arg_row(k_misc_rows, w[3], w);
     hle_step("misc-rename-cleanup");
-    if ((int)w[7] >= 0) {
+    if ((int)w[3] < 0) {
+        w[0] = (uint32_t)sceIoRemove(HLE_MISC_A);
+    } else if ((int)w[7] >= 0) {
         w[0] = (uint32_t)sceIoRemove(HLE_MISC_D);
     } else {
         w[0] = (uint32_t)sceIoRemove(HLE_MISC_C);
@@ -12166,6 +12584,658 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_LIBC_POINTERS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS
+
+/* #5868: what a descriptor answers when the result of its background request was already collected, and what it
+   lets a program do before that. #2397: the pool details that the runtime chose without a measurement.
+
+   The file is flash0:/font/ltn0.pgf, opened for reading only; no byte of it is recorded. Every call that could
+   wait runs on a thread of its own, which is ended after a second (HLE_AP_BLOCKED in its place).
+   Rows, async (a "result" is the low word of the 64-bit result, HLE_SENTINEL when the call left it alone):
+   - as-idle (10): the five ways to ask (k_ap_ask_names' order), on a descriptor that never had a request: the return
+     and the result of each.
+   - as-wait, as-poll, as-stat1, as-stat0, as-waitcb (14): a 2048-byte sceIoReadAsync collected in this way: its own
+     return, then the return, the result and the high word of the way; then each of the five ways asks once more, on
+     a descriptor of its own: return and result.
+   - as-held (18): a request that ended 50 ms ago and was not collected. sceIoRead, sceIoLseek32, sceIoReadAsync,
+     sceIoLseek32Async, sceIoCloseAsync and sceIoClose, each on a descriptor of its own: the return, then what
+     sceIoPollAsync answers: return and result.
+   - as-running (18): the same six right after a 64 KiB sceIoReadAsync.
+   - as-open (8): sceIoOpenAsync: 1 for a descriptor; the poll that ends it: return, 1 when the result is that
+     descriptor, high word; one more poll: return, result; a 16-byte sceIoRead; sceIoClose.
+   - as-missing (10): sceIoOpenAsync of a name that does not exist: the same first six (the result as it is), then
+     sceIoWaitAsync, sceIoRead, sceIoClose and sceIoClose again.
+   - as-close (9): sceIoCloseAsync, the poll that ends it: return, result, high word; one more poll: return, result;
+     sceIoGetAsyncStat(1), sceIoWaitAsync, sceIoClose.
+   Rows, pools (a create is 1 or its error; a pool is deleted with its blocks held, PSP-B1-01):
+   - fpl-stride (12), fpl-option (12), fpl-align (10): the create and how far block 1 lies behind block 0, for block
+     sizes with no option; for the option's size word, alignment 0x40, blocks of 0x10; for small alignments, blocks of 5.
+   - fpl-order (8): blocks 2, 0, 3, 1 of four freed, then the four allocations' blocks; 3 and 1 freed, one allocation,
+     0 freed, two allocations, and the return of one more.
+   - fpl-free (7): sceKernelFreeFpl of a block + 1, + 4, of another pool's block, of the block, of it again, of NULL;
+     the free blocks after that.
+   - fpl-create (3): block size 0 and count 0; size 64 and count 0; an option pointer in the kernel's half.
+   - vpl-create (12), vpl-odd (12): the create and the pool size of small sizes; the pool size and the largest
+     request of sizes around 0x400.
+   - vpl-place (16): a pool of 0x400 between two fixed pools: the second one's distance from its start (0x400 when
+     they touch), the first and second 1-byte block, then 8-byte blocks until it is full: the lowest, how many,
+     the bytes left; if they touch, the two words before the first block and the pool's first 8 words as they were
+     after the first two allocations. A word that points into the pool is given as 0x0B000000 + its offset.
+   - vpl-holes (9), vpl-fit (9): how far below the first block the others lie: five more of 0x40, then with 1 and 3 freed
+     0x20, 0x40, 0x100, and with 2 freed 0x80; blocks of 0x80, 8, 0x40, 8, 0xC0, 8, then with the 0x80, the
+     0x40 and the 0xC0 block freed three times 0x30, and 8.
+   - vpl-size (9): sceKernelTryAllocateVpl of 0x401, 0x400, 0x3E0, 0x3D9 and 0x3D8 in a pool of 0x400; sceKernelAllocateVpl
+     of 0x3E0 and 0x3D9 with a timeout of 10 ms: return and time left.
+   - vpl-free (5): sceKernelFreeVpl of a block + 4, of it, of it again, of NULL; the bytes left.
+   - pool-alarm (7): in an alarm's handler, sceKernelAllocateFpl, sceKernelTryAllocateFpl, sceKernelAllocateVpl and
+     sceKernelTryAllocateVpl with room, sceKernelFreeFpl and sceKernelFreeVpl of a held block; 1 when the handler ran.
+     It comes last, because a handler that waited would stop the console. */
+
+#define HLE_AP_WAIT_US 60000000u
+#define HLE_AP_ASK_US 1000000u
+#define HLE_AP_BLOCKED 0xB10CED00u
+#define HLE_AP_FILE "flash0:/font/ltn0.pgf"
+#define HLE_AP_MISSING "flash0:/font/nkprobe0.pgf"
+
+static const HleArgRow k_ap_rows[] = {
+    {"as-idle", 10u}, {"as-wait", 14u}, {"as-poll", 14u}, {"as-stat1", 14u}, {"as-stat0", 14u}, {"as-waitcb", 14u},
+    {"as-held", 18u}, {"as-running", 18u}, {"as-open", 8u}, {"as-missing", 10u}, {"as-close", 9u},
+    {"fpl-stride", 12u}, {"fpl-option", 12u}, {"fpl-align", 10u}, {"fpl-order", 8u}, {"fpl-free", 7u},
+    {"fpl-create", 3u}, {"vpl-create", 12u}, {"vpl-odd", 12u}, {"vpl-place", 16u}, {"vpl-holes", 9u},
+    {"vpl-fit", 9u}, {"vpl-size", 9u}, {"vpl-free", 5u}, {"pool-alarm", 7u},
+};
+#define HLE_AP_ROWS ((uint32_t)(sizeof(k_ap_rows) / sizeof(k_ap_rows[0])))
+
+enum { AP_WAIT, AP_POLL, AP_STAT1, AP_STAT0, AP_WAITCB, AP_ASKS,
+       AP_READ = AP_ASKS, AP_LSEEK, AP_READ_ASYNC, AP_LSEEK_ASYNC, AP_CLOSE_ASYNC, AP_CLOSE, AP_ENDS };
+
+static uint8_t s_ap_bytes[0x10000] __attribute__((aligned(64)));
+static struct { SceUID fd; uint32_t call; SceInt64 result; } s_ap;
+static volatile uint32_t s_ap_rc;
+
+/* The row being measured. */
+static const char *hle_ap_row(void)
+{
+    return k_ap_rows[s_arg_next].case_id;
+}
+
+static void hle_ap_pause(uint32_t us)
+{
+    hle_step(hle_ap_row());
+    (void)sceKernelDelayThread(us);
+}
+
+static int hle_ap_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    const SceUID fd = s_ap.fd;
+    int rc = -1;
+    switch (s_ap.call) {
+    case AP_WAIT: rc = sceIoWaitAsync(fd, &s_ap.result); break;
+    case AP_POLL: rc = sceIoPollAsync(fd, &s_ap.result); break;
+    case AP_STAT1: rc = sceIoGetAsyncStat(fd, 1, &s_ap.result); break;
+    case AP_STAT0: rc = sceIoGetAsyncStat(fd, 0, &s_ap.result); break;
+    case AP_WAITCB: rc = sceIoWaitAsyncCB(fd, &s_ap.result); break;
+    case AP_READ: rc = sceIoRead(fd, s_ap_bytes, 16u); break;
+    case AP_LSEEK: rc = sceIoLseek32(fd, 0, PSP_SEEK_SET); break;
+    case AP_READ_ASYNC: rc = sceIoReadAsync(fd, s_ap_bytes, 16u); break;
+    case AP_LSEEK_ASYNC: rc = sceIoLseek32Async(fd, 0, PSP_SEEK_SET); break;
+    case AP_CLOSE_ASYNC: rc = sceIoCloseAsync(fd); break;
+    default: rc = sceIoClose(fd); break;
+    }
+    s_ap_rc = (uint32_t)rc;
+    return 0;
+}
+
+/* One call on its own thread, one step above this one. s_ap.result: what it left in the 64-bit result. */
+static uint32_t hle_ap_call(uint32_t call, SceUID fd)
+{
+    s_ap.fd = fd;
+    s_ap.call = call;
+    s_ap.result = (SceInt64)(((uint64_t)HLE_SENTINEL << 32) | HLE_SENTINEL);
+    s_ap_rc = HLE_AP_BLOCKED;
+    const SceUID thread = sceKernelCreateThread("nk_ap_call", hle_ap_thread, 0x1F, 0x2000, THREAD_ATTR_USER, NULL);
+    if (thread < 0) {
+        return (uint32_t)thread;
+    }
+    SceUInt timeout = HLE_AP_ASK_US;
+    if (sceKernelStartThread(thread, 0, NULL) < 0 || sceKernelWaitThreadEnd(thread, &timeout) < 0) {
+        (void)sceKernelTerminateThread(thread);
+    }
+    (void)sceKernelDeleteThread(thread);
+    return s_ap_rc;
+}
+
+/* Ask in one way until the request is no longer running. */
+static uint32_t hle_ap_collect(uint32_t how, SceUID fd)
+{
+    uint32_t rc = 1u;
+    for (uint32_t i = 0; i < 500u && rc == 1u; i++) {
+        if (i != 0u) {
+            hle_ap_pause(1000u);
+        }
+        rc = hle_ap_call(how, fd);
+    }
+    return rc;
+}
+
+static SceUID hle_ap_open(void)
+{
+    return sceIoOpen(HLE_AP_FILE, PSP_O_RDONLY, 0);
+}
+
+static void hle_ap_close(SceUID fd)
+{
+    (void)hle_ap_collect(AP_POLL, fd);
+    (void)sceIoClose(fd);
+}
+
+static uint32_t hle_ap_high(void)
+{
+    return (uint32_t)((uint64_t)s_ap.result >> 32);
+}
+
+static void hle_ap_asks(void)
+{
+    uint32_t w[14];
+    hle_step("as-idle");
+    const SceUID idle = hle_ap_open();
+    for (uint32_t ask = 0; ask < AP_ASKS; ask++) {
+        w[ask * 2u] = hle_ap_call(ask, idle);
+        w[ask * 2u + 1u] = (uint32_t)s_ap.result;
+    }
+    (void)sceIoClose(idle);
+    hle_arg_row(k_ap_rows, w[0], w);
+    for (uint32_t way = 0; way < AP_ASKS; way++) {
+        hle_step(hle_ap_row());
+        for (uint32_t ask = 0; ask < AP_ASKS; ask++) {
+            const SceUID fd = hle_ap_open();
+            const uint32_t queued = (uint32_t)sceIoReadAsync(fd, s_ap_bytes, 2048u);
+            const uint32_t rc = hle_ap_collect(way, fd);
+            if (ask == 0u) {
+                w[0] = queued;
+                w[1] = rc;
+                w[2] = (uint32_t)s_ap.result;
+                w[3] = hle_ap_high();
+            }
+            w[4u + ask * 2u] = hle_ap_call(ask, fd);
+            w[5u + ask * 2u] = (uint32_t)s_ap.result;
+            hle_ap_close(fd);
+        }
+        hle_arg_row(k_ap_rows, w[1], w);
+    }
+}
+
+/* The six other calls on a descriptor whose request ended or still runs. */
+static void hle_ap_before(uint32_t bytes, uint32_t delay_us)
+{
+    uint32_t w[18];
+    hle_step(hle_ap_row());
+    for (uint32_t i = 0; i < 6u; i++) {
+        const SceUID fd = hle_ap_open();
+        (void)sceIoReadAsync(fd, s_ap_bytes, bytes);
+        if (delay_us != 0u) {
+            hle_ap_pause(delay_us);
+        }
+        w[i * 3u] = hle_ap_call(AP_READ + i, fd);
+        w[i * 3u + 1u] = hle_ap_call(AP_POLL, fd);
+        w[i * 3u + 2u] = (uint32_t)s_ap.result;
+        hle_ap_close(fd);
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+static void hle_ap_open_close(void)
+{
+    uint32_t w[10];
+    for (uint32_t missing = 0; missing < 2u; missing++) {
+        hle_step(missing ? "as-missing" : "as-open");
+        const SceUID fd = sceIoOpenAsync(missing ? HLE_AP_MISSING : HLE_AP_FILE, PSP_O_RDONLY, 0);
+        w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+        w[1] = hle_ap_collect(AP_POLL, fd);
+        w[2] = !missing && (SceUID)s_ap.result == fd ? 1u : (uint32_t)s_ap.result;
+        w[3] = hle_ap_high();
+        w[4] = hle_ap_call(AP_POLL, fd);
+        w[5] = (uint32_t)s_ap.result;
+        uint32_t n = 6u;
+        if (missing) {
+            w[n++] = hle_ap_call(AP_WAIT, fd);
+        }
+        w[n++] = hle_ap_call(AP_READ, fd);
+        w[n++] = hle_ap_call(AP_CLOSE, fd);
+        if (missing) {
+            w[n++] = hle_ap_call(AP_CLOSE, fd);
+        }
+        hle_arg_row(k_ap_rows, w[0], w);
+    }
+    hle_step("as-close");
+    const SceUID fd = hle_ap_open();
+    w[0] = hle_ap_call(AP_CLOSE_ASYNC, fd);
+    w[1] = hle_ap_collect(AP_POLL, fd);
+    w[2] = (uint32_t)s_ap.result;
+    w[3] = hle_ap_high();
+    w[4] = hle_ap_call(AP_POLL, fd);
+    w[5] = (uint32_t)s_ap.result;
+    w[6] = hle_ap_call(AP_STAT1, fd);
+    w[7] = hle_ap_call(AP_WAIT, fd);
+    w[8] = hle_ap_call(AP_CLOSE, fd);
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+/* ---- pools ---- */
+static uint32_t s_ap_error;     /* what the last allocation returned */
+
+static SceUID hle_ap_fpl(uint32_t block, uint32_t blocks, void *option)
+{
+    hle_step(hle_ap_row());
+    return sceKernelCreateFpl("nk_ap_fpl", 2, 0, block, blocks, (struct SceKernelFplOptParam *)option);
+}
+
+static void *hle_ap_fpl_take(SceUID pool)
+{
+    void *block = NULL;
+    hle_step(hle_ap_row());
+    s_ap_error = (uint32_t)sceKernelTryAllocateFpl(pool, &block);
+    return block;
+}
+
+static uint32_t hle_ap_fpl_give(SceUID pool, void *block)
+{
+    hle_step(hle_ap_row());
+    return (uint32_t)sceKernelFreeFpl(pool, block);
+}
+
+static void hle_ap_fpl_drop(SceUID pool)
+{
+    hle_step(hle_ap_row());
+    (void)sceKernelDeleteFpl(pool);
+}
+
+static SceUID hle_ap_vpl(uint32_t bytes)
+{
+    hle_step(hle_ap_row());
+    return sceKernelCreateVpl("nk_ap_vpl", 2, 0, bytes, NULL);
+}
+
+/* A block of the pool, 0 when it has none. */
+static uint32_t hle_ap_take(SceUID pool, uint32_t bytes)
+{
+    void *block = NULL;
+    hle_step(hle_ap_row());
+    s_ap_error = (uint32_t)sceKernelTryAllocateVpl(pool, bytes, &block);
+    return (int32_t)s_ap_error >= 0 ? (uint32_t)(uintptr_t)block : 0u;
+}
+
+static uint32_t hle_ap_give(SceUID pool, uint32_t block)
+{
+    hle_step(hle_ap_row());
+    return (uint32_t)sceKernelFreeVpl(pool, (void *)(uintptr_t)block);
+}
+
+static void hle_ap_vpl_drop(SceUID pool)
+{
+    hle_step(hle_ap_row());
+    (void)sceKernelDeleteVpl(pool);
+}
+
+static SceKernelVplInfo hle_ap_vpl_info(SceUID pool)
+{
+    SceKernelVplInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    (void)sceKernelReferVplStatus(pool, &info);
+    return info;
+}
+
+/* How far below `first` the pool puts the next block, HLE_SENTINEL when it has none. */
+static uint32_t hle_ap_below(SceUID pool, uint32_t first, uint32_t bytes)
+{
+    const uint32_t block = hle_ap_take(pool, bytes);
+    return block != 0u ? first - block : HLE_SENTINEL;
+}
+
+static uint32_t hle_ap_made(SceUID uid)
+{
+    return uid >= 0 ? 1u : (uint32_t)uid;
+}
+
+/* The create, and how far block 1 lies behind block 0. */
+static void hle_ap_stride(uint32_t block, void *option, uint32_t *w)
+{
+    const SceUID pool = hle_ap_fpl(block, 3u, option);
+    w[0] = hle_ap_made(pool);
+    w[1] = HLE_SENTINEL;
+    if (pool < 0) {
+        return;
+    }
+    const uintptr_t first = (uintptr_t)hle_ap_fpl_take(pool);
+    const uintptr_t second = (uintptr_t)hle_ap_fpl_take(pool);
+    if (second != 0u) {
+        w[1] = (uint32_t)(second - first);
+    }
+    hle_ap_fpl_drop(pool);
+}
+
+static void hle_ap_strides(void)
+{
+    static const uint32_t blocks[6] = {1u, 4u, 5u, 9u, 0x11u, 0x42u};
+    static const uint32_t words[6] = {0u, 4u, 7u, 8u, 12u, 0x100u};
+    static const uint32_t aligns[5] = {0u, 1u, 2u, 4u, 8u};
+    static uint32_t option[64];
+    uint32_t w[12];
+    for (uint32_t i = 0; i < 6u; i++) {
+        hle_ap_stride(blocks[i], NULL, &w[i * 2u]);
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+    for (uint32_t i = 0; i < 6u; i++) {
+        option[0] = words[i];
+        option[1] = 0x40u;
+        hle_ap_stride(0x10u, option, &w[i * 2u]);
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+    for (uint32_t i = 0; i < 5u; i++) {
+        option[0] = 8u;
+        option[1] = aligns[i];
+        hle_ap_stride(5u, option, &w[i * 2u]);
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+/* The number of the block that the pool gives next: its place among `held`, 9 for none. */
+static uint32_t hle_ap_next(SceUID pool, void *const *held)
+{
+    const void *block = hle_ap_fpl_take(pool);
+    for (uint32_t i = 0; i < 4u; i++) {
+        if ((int32_t)s_ap_error >= 0 && held[i] == block) {
+            return i;
+        }
+    }
+    return 9u;
+}
+
+static void hle_ap_fpl_blocks(void)
+{
+    static const uint8_t freed[4] = {2u, 0u, 3u, 1u};
+    uint32_t w[8];
+    void *held[4];
+    SceUID pool = hle_ap_fpl(0x40u, 4u, NULL);
+    for (uint32_t i = 0; i < 4u; i++) {
+        held[i] = hle_ap_fpl_take(pool);
+    }
+    for (uint32_t i = 0; i < 4u; i++) {
+        (void)hle_ap_fpl_give(pool, held[freed[i]]);
+    }
+    for (uint32_t i = 0; i < 4u; i++) {
+        w[i] = hle_ap_next(pool, held);
+    }
+    (void)hle_ap_fpl_give(pool, held[3]);
+    (void)hle_ap_fpl_give(pool, held[1]);
+    w[4] = hle_ap_next(pool, held);
+    (void)hle_ap_fpl_give(pool, held[0]);
+    w[5] = hle_ap_next(pool, held);
+    w[6] = hle_ap_next(pool, held);
+    (void)hle_ap_next(pool, held);
+    w[7] = s_ap_error;
+    hle_ap_fpl_drop(pool);
+    hle_arg_row(k_ap_rows, w[0], w);
+
+    pool = hle_ap_fpl(0x40u, 2u, NULL);
+    const SceUID other = hle_ap_fpl(0x40u, 2u, NULL);
+    held[0] = hle_ap_fpl_take(pool);
+    held[1] = hle_ap_fpl_take(other);
+    w[0] = hle_ap_fpl_give(pool, (char *)held[0] + 1);
+    w[1] = hle_ap_fpl_give(pool, (char *)held[0] + 4);
+    w[2] = hle_ap_fpl_give(pool, held[1]);
+    w[3] = hle_ap_fpl_give(pool, held[0]);
+    w[4] = hle_ap_fpl_give(pool, held[0]);
+    w[5] = hle_ap_fpl_give(pool, NULL);
+    SceKernelFplInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    hle_step(hle_ap_row());
+    (void)sceKernelReferFplStatus(pool, &info);
+    w[6] = (uint32_t)info.freeBlocks;
+    hle_ap_fpl_drop(pool);
+    hle_ap_fpl_drop(other);
+    hle_arg_row(k_ap_rows, w[0], w);
+
+    for (uint32_t i = 0; i < 3u; i++) {
+        pool = hle_ap_fpl(i == 0u ? 0u : 64u, i < 2u ? 0u : 2u, i < 2u ? NULL : (void *)0x88000000u);
+        w[i] = hle_ap_made(pool);
+        if (pool >= 0) {
+            hle_ap_fpl_drop(pool);
+        }
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+static void hle_ap_vpl_sizes(void)
+{
+    static const uint32_t small[6] = {0u, 8u, 0x20u, 0x28u, 0x30u, 0x37u};
+    static const uint32_t odd[6] = {0x3F9u, 0x3FCu, 0x400u, 0x401u, 0x404u, 0x407u};
+    uint32_t w[12];
+    for (uint32_t i = 0; i < 6u; i++) {
+        const SceUID pool = hle_ap_vpl(small[i]);
+        w[i * 2u] = hle_ap_made(pool);
+        w[i * 2u + 1u] = pool >= 0 ? (uint32_t)hle_ap_vpl_info(pool).poolSize : HLE_SENTINEL;
+        if (pool >= 0) {
+            hle_ap_vpl_drop(pool);
+        }
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+    for (uint32_t i = 0; i < 6u; i++) {
+        const SceUID pool = hle_ap_vpl(odd[i]);
+        const uint32_t most = (uint32_t)hle_ap_vpl_info(pool).poolSize;
+        uint32_t block = 0u, bytes = most;
+        for (uint32_t tries = 0; tries < 64u && block == 0u && bytes != 0u; tries++) {
+            block = hle_ap_take(pool, bytes);
+            bytes -= block == 0u;
+        }
+        w[i * 2u] = most;
+        w[i * 2u + 1u] = block != 0u ? bytes : 0u;
+        hle_ap_vpl_drop(pool);
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+/* A word of the pool: one that points into it as 0x0B000000 + the offset. */
+static uint32_t hle_ap_word(uint32_t base, uint32_t address)
+{
+    const uint32_t v = *(const volatile uint32_t *)(uintptr_t)address;
+    return v - base <= 0x400u ? 0x0B000000u + (v - base) : v;
+}
+
+static void hle_ap_vpl_place(void)
+{
+    uint32_t w[16], at[18];
+    SceUID hold[18];
+    hle_arg_fill(w, 16u);
+    /* A fixed pool's first block starts its partition block, so a fixed pool of 0x100 bytes on each side of the
+       pool shows where that one starts and ends. Sixteen more fill the lowest holes of the partition first. */
+    SceUID pool = -1;
+    for (uint32_t i = 0; i < 18u; i++) {
+        if (i == 17u) {
+            pool = hle_ap_vpl(0x400u);
+        }
+        hold[i] = hle_ap_fpl(0x100u, 1u, NULL);
+        at[i] = (uint32_t)(uintptr_t)hle_ap_fpl_take(hold[i]);
+    }
+    if (at[16] != 0u && at[17] != 0u && pool >= 0) {
+        const uint32_t base = at[16] + 0x100u;
+        const uint32_t first = hle_ap_take(pool, 1u), second = hle_ap_take(pool, 1u);
+        w[0] = at[17] - base;
+        w[1] = first - base;
+        w[2] = second - base;
+        if (w[0] == 0x400u && first != 0u) {
+            w[6] = hle_ap_word(base, first - 8u);
+            w[7] = hle_ap_word(base, first - 4u);
+            for (uint32_t i = 0; i < 8u; i++) {
+                w[8u + i] = hle_ap_word(base, base + 4u * i);
+            }
+        }
+        uint32_t lowest = second, count = 0u;
+        for (; count < 128u; count++) {
+            const uint32_t block = hle_ap_take(pool, 8u);
+            if (block == 0u) {
+                break;
+            }
+            lowest = block < lowest ? block : lowest;
+        }
+        w[3] = lowest - base;
+        w[4] = count;
+        w[5] = (uint32_t)hle_ap_vpl_info(pool).freeSize;
+    }
+    hle_ap_vpl_drop(pool);
+    for (uint32_t i = 0; i < 18u; i++) {
+        hle_ap_fpl_drop(hold[i]);
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+static void hle_ap_vpl_spans(void)
+{
+    static const uint32_t fit[6] = {0x80u, 8u, 0x40u, 8u, 0xC0u, 8u};
+    uint32_t w[9], block[6];
+    SceUID pool = hle_ap_vpl(0x400u);
+    for (uint32_t i = 0; i < 6u; i++) {
+        block[i] = hle_ap_take(pool, 0x40u);
+    }
+    for (uint32_t i = 1u; i < 6u; i++) {
+        w[i - 1u] = block[0] - block[i];
+    }
+    (void)hle_ap_give(pool, block[1]);
+    (void)hle_ap_give(pool, block[3]);
+    w[5] = hle_ap_below(pool, block[0], 0x20u);
+    w[6] = hle_ap_below(pool, block[0], 0x40u);
+    w[7] = hle_ap_below(pool, block[0], 0x100u);
+    (void)hle_ap_give(pool, block[2]);
+    w[8] = hle_ap_below(pool, block[0], 0x80u);
+    hle_ap_vpl_drop(pool);
+    hle_arg_row(k_ap_rows, w[0], w);
+
+    pool = hle_ap_vpl(0x400u);
+    for (uint32_t i = 0; i < 6u; i++) {
+        block[i] = hle_ap_take(pool, fit[i]);
+    }
+    for (uint32_t i = 1u; i < 6u; i++) {
+        w[i - 1u] = block[0] - block[i];
+    }
+    for (uint32_t i = 0; i < 6u; i += 2u) {
+        (void)hle_ap_give(pool, block[i]);
+    }
+    for (uint32_t i = 0; i < 4u; i++) {
+        w[5u + i] = hle_ap_below(pool, block[0], i < 3u ? 0x30u : 8u);
+    }
+    hle_ap_vpl_drop(pool);
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+static void hle_ap_vpl_codes(void)
+{
+    static const uint32_t request[5] = {0x401u, 0x400u, 0x3E0u, 0x3D9u, 0x3D8u};
+    uint32_t w[9];
+    const SceUID pool = hle_ap_vpl(0x400u);
+    for (uint32_t i = 0; i < 5u; i++) {
+        const uint32_t block = hle_ap_take(pool, request[i]);
+        w[i] = s_ap_error;
+        if (block != 0u) {
+            (void)hle_ap_give(pool, block);
+        }
+    }
+    for (uint32_t i = 0; i < 2u; i++) {
+        void *block = NULL;
+        SceUInt timeout = 10000u;
+        hle_step(hle_ap_row());
+        w[5u + i * 2u] = (uint32_t)sceKernelAllocateVpl(pool, request[2u + i], &block, &timeout);
+        w[6u + i * 2u] = timeout;
+        if ((int32_t)w[5u + i * 2u] >= 0) {
+            (void)hle_ap_give(pool, (uint32_t)(uintptr_t)block);
+        }
+    }
+    hle_arg_row(k_ap_rows, w[0], w);
+
+    const uint32_t block = hle_ap_take(pool, 0x40u);
+    w[0] = hle_ap_give(pool, block + 4u);
+    w[1] = hle_ap_give(pool, block);
+    w[2] = hle_ap_give(pool, block);
+    w[3] = hle_ap_give(pool, 0u);
+    w[4] = (uint32_t)hle_ap_vpl_info(pool).freeSize;
+    hle_ap_vpl_drop(pool);
+    hle_arg_row(k_ap_rows, w[0], w);
+}
+
+/* A fixed and a variable pool with room, one block of each held. */
+static struct { SceUID fpl, vpl; void *fpl_block, *vpl_block; } s_ap_pools;
+static void *s_ap_out;
+static uint32_t s_ap_alarm[7];
+static volatile uint32_t s_ap_alarm_ran;
+
+/* A step cannot be written here; the caller writes it before it sets the alarm. */
+static SceUInt hle_ap_alarm(void *common)
+{
+    (void)common;
+    s_ap_alarm[0] = (uint32_t)sceKernelAllocateFpl(s_ap_pools.fpl, &s_ap_out, NULL);
+    s_ap_alarm[1] = (uint32_t)sceKernelTryAllocateFpl(s_ap_pools.fpl, &s_ap_out);
+    s_ap_alarm[2] = (uint32_t)sceKernelAllocateVpl(s_ap_pools.vpl, 0x40u, &s_ap_out, NULL);
+    s_ap_alarm[3] = (uint32_t)sceKernelTryAllocateVpl(s_ap_pools.vpl, 0x40u, &s_ap_out);
+    s_ap_alarm[4] = (uint32_t)sceKernelFreeFpl(s_ap_pools.fpl, s_ap_pools.fpl_block);
+    s_ap_alarm[5] = (uint32_t)sceKernelFreeVpl(s_ap_pools.vpl, s_ap_pools.vpl_block);
+    s_ap_alarm_ran = 1u;
+    return 0;
+}
+
+static void hle_ap_outside(void)
+{
+    s_ap_pools.fpl = hle_ap_fpl(0x40u, 3u, NULL);
+    s_ap_pools.vpl = hle_ap_vpl(0x400u);
+    s_ap_pools.fpl_block = hle_ap_fpl_take(s_ap_pools.fpl);
+    s_ap_pools.vpl_block = (void *)(uintptr_t)hle_ap_take(s_ap_pools.vpl, 0x40u);
+    hle_arg_fill(s_ap_alarm, 7u);
+    hle_step(hle_ap_row());
+    const SceUID alarm = sceKernelSetAlarm(20000u, hle_ap_alarm, NULL);
+    hle_ap_pause(100000u);
+    s_ap_alarm[6] = s_ap_alarm_ran;
+    if (s_ap_alarm_ran == 0u && alarm >= 0) {
+        hle_step(hle_ap_row());
+        (void)sceKernelCancelAlarm(alarm);
+    }
+    hle_ap_fpl_drop(s_ap_pools.fpl);
+    hle_ap_vpl_drop(s_ap_pools.vpl);
+    hle_arg_row(k_ap_rows, s_ap_alarm[0], s_ap_alarm);
+}
+
+static int hle_ap_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    hle_ap_asks();
+    hle_ap_before(2048u, 50000u);
+    hle_ap_before(sizeof(s_ap_bytes), 0u);
+    hle_ap_open_close();
+    hle_ap_strides();
+    hle_ap_fpl_blocks();
+    hle_ap_vpl_sizes();
+    hle_ap_vpl_place();
+    hle_ap_vpl_spans();
+    hle_ap_vpl_codes();
+    hle_ap_outside();
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_ap", hle_ap_measure, HLE_AP_WAIT_US);
+    hle_arg_skip_to(k_ap_rows, HLE_AP_ROWS);
+    if (measured < 0) {
+        hle_arg_unsafe("ap-unsafe-worker-still-runs");
+    }
+    return measured == 1;
+}
+
+#endif /* HLE_CASE_ASYNC_POOLS */
 
 /* ------------------------------------------------------------------------- */
 

@@ -39,8 +39,8 @@
  *                         (guest-I/O extension)
  *   sr_cd_rename_file    rename one regular file between root-relative paths
  *                         (POSIX guest-I/O extension)
- *   sr_cd_rename_dir     give one directory another name inside its own parent
- *                         (POSIX guest-I/O extension)
+ *   sr_cd_rename_leaf    give one file or directory another name inside its own
+ *                         parent, never over a name (POSIX guest-I/O extension)
  *   sr_cd_delete_file    delete one regular file; reject directories, links,
  *                         and special files (POSIX guest-I/O extension)
  *   sr_cd_spell          how the host spells an existing object (POSIX extension)
@@ -147,7 +147,8 @@
  * evidence rather than a claim; production builds never define it. */
 #if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND)
 #define SR_CD_BACKEND_NONE 1
-#elif defined(__3DS__) || defined(SR_CD_TEST_FAT)
+#elif defined(__3DS__) || defined(SR_CD_TEST_FAT) || defined(SR_CD_FAT)
+/* Share the link-free FAT operations with single-process newlib ports. */
 #define SR_CD_BACKEND_3DS 1
 #include <dirent.h>
 #include <errno.h>
@@ -156,7 +157,9 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#ifndef SR_CD_TEST_FAT
+#if defined(SR_CD_FAT)
+int sr_cd_fat_commit(const char *directory);
+#elif !defined(SR_CD_TEST_FAT)
 #include <3ds.h>
 #endif
 #elif defined(_WIN32)
@@ -177,6 +180,11 @@
 #if defined(O_DIRECTORY) && defined(O_NOFOLLOW) && defined(AT_REMOVEDIR) && \
     defined(AT_SYMLINK_NOFOLLOW)
 #define SR_CD_BACKEND_POSIX_AT 1
+#if defined(__linux__)
+#include <sys/xattr.h>
+#define SR_CD_CREATED "user.nakagawa.created"
+#define SR_CD_HIDDEN "user.nakagawa.hidden"
+#endif
 #else
 #define SR_CD_BACKEND_NONE 1
 #endif
@@ -243,8 +251,19 @@ typedef enum sr_cd_status {
     SR_CD_ALREADY_EXISTS,   /* a directory creation target already exists */
     SR_CD_NOT_EMPTY,        /* the tree still held entries this seam may not remove */
     SR_CD_IDENTITY_CHANGED, /* the name stopped resolving to the bound object; nothing removed */
-    SR_CD_IO_ERROR          /* the host refused the operation */
+    SR_CD_IO_ERROR,         /* the host refused the operation */
+    SR_CD_READ_ONLY         /* the guest may not write or remove this file */
 } sr_cd_status;
+
+/* sceIoChstat changes are made through one verified handle. Times are UTC seconds. */
+enum {
+    SR_CD_MODE = 1, SR_CD_ATTR = 2, SR_CD_CREATED_TIME = 8,
+    SR_CD_ACCESS_TIME = 16, SR_CD_MODIFIED_TIME = 32,
+};
+typedef struct {
+    uint32_t fields, mode, attr;
+    int64_t created, modified;
+} sr_cd_changes;
 
 typedef enum sr_cd_file_mode {
     SR_CD_FILE_READ = 0,
@@ -295,7 +314,11 @@ static inline const char *sr_cd_backend_name(void) {
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     return "posix-descriptor-relative";
 #elif defined(SR_CD_BACKEND_3DS)
+#ifdef SR_CD_FAT
+    return "newlib-fat";
+#else
     return "3ds-fat-sdmc";
+#endif
 #else
     return "unsupported";
 #endif
@@ -341,6 +364,7 @@ static inline const char *sr_cd_status_name(sr_cd_status s) {
         case SR_CD_NOT_EMPTY: return "not-empty";
         case SR_CD_IDENTITY_CHANGED: return "identity-changed";
         case SR_CD_IO_ERROR: return "io-error";
+        case SR_CD_READ_ONLY: return "read-only";
     }
     return "unknown";
 }
@@ -352,6 +376,7 @@ static inline uint32_t sr_cd_psp_error(sr_cd_status status) {
     switch (status) {
         case SR_CD_OK: return 0u;
         case SR_CD_NOT_FOUND: return 0x80010002u;
+        case SR_CD_READ_ONLY: return 0x8001000du;
         case SR_CD_ALREADY_EXISTS: return 0x80010011u;
         case SR_CD_IS_DIRECTORY: return 0x80010015u;
         case SR_CD_NOT_A_DIRECTORY: return 0x80010014u;
@@ -459,6 +484,17 @@ static inline int sr_cd_rel_split(const char *rel, char *parent, size_t pcap,
 
 /* ---- Layer C hook: declared here, defined by each backend --------------- */
 static inline int sr_cd_component_is_host_ok(const char *c, size_t len);
+
+/* ASCII letters only, whatever the process locale: no PSP record covers other letters. */
+static inline int sr_cd__ascii_ci_equal(const char *a, const char *b) {
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + ('a' - 'A'));
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + ('a' - 'A'));
+        if (x != y) return 0;
+        if (x == '\0') return 1;
+    }
+}
 
 /* A caller-supplied NAME (a leaf to erase, or one component of rel): the
  * generic grammar and then this host's grammar. Both must pass. */
@@ -677,25 +713,38 @@ static inline sr_cd_status sr_cd_remove_dir_empty(const sr_cd_root *root,
     return SR_CD_IO_ERROR;
 }
 
-static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *rel,
-                                          uint32_t mode) {
+static inline sr_cd_status sr_cd_chstat(const sr_cd_root *root, const char *rel,
+                                        const sr_cd_changes *change) {
+    uint32_t mode = change->mode;
     char path[SR_CD_HOST_PATH_MAX];
     if (!root) return SR_CD_NOT_CONTAINED;
     if (!sr_cd_rel_is_acceptable(rel)) return SR_CD_INVALID_PATH;
     if (!sr_cd__win_dir_path(root, rel, path, sizeof(path))) return SR_CD_INVALID_PATH;
-    HANDLE handle;
-    if (!sr_vfs_open_contained_utf8(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                                    OPEN_EXISTING, root->canonical, &handle))
-        return SR_CD_NOT_CONTAINED;
+    wchar_t *wide = sr_vfs_utf8_to_wide_slashes(path, NULL);
+    if (!wide) return SR_CD_INVALID_PATH;
+    DWORD error;
+    HANDLE handle = sr_vfs_open_verified_wide(
+        wide, FILE_READ_ATTRIBUTES | (change->fields ? FILE_WRITE_ATTRIBUTES : 0),
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        OPEN_EXISTING, root->canonical, &error);
+    free(wide);
+    if (handle == INVALID_HANDLE_VALUE)
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+            ? SR_CD_NOT_FOUND : SR_CD_NOT_CONTAINED;
     BY_HANDLE_FILE_INFORMATION basic;
     if (!GetFileInformationByHandle(handle, &basic)) {
         CloseHandle(handle);
         return SR_CD_IO_ERROR;
     }
-    if (basic.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+    if ((basic.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (!(basic.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && basic.nNumberOfLinks != 1)) {
         CloseHandle(handle);
         return SR_CD_NOT_CONTAINED;
+    }
+    if (!change->fields) {
+        CloseHandle(handle);
+        return SR_CD_OK;
     }
     uint32_t type = mode & 0x0000f000u;
     int is_dir = (basic.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -709,9 +758,18 @@ static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *re
         CloseHandle(handle);
         return SR_CD_IO_ERROR;
     }
-    const uint32_t write_bits = 0x0080u | 0x0010u | 0x0002u;
-    if (mode & write_bits) info.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
-    else info.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+    if (change->fields & SR_CD_CREATED_TIME)
+        info.CreationTime.QuadPart = (change->created + 11644473600LL) * 10000000LL;
+    if (change->fields & SR_CD_MODIFIED_TIME)
+        info.LastWriteTime.QuadPart = (change->modified + 11644473600LL) * 10000000LL;
+    if (change->fields & SR_CD_ATTR) {
+        info.FileAttributes &= ~(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL);
+        if (change->attr & 2u) info.FileAttributes |= FILE_ATTRIBUTE_HIDDEN;
+    }
+    if (change->fields & (SR_CD_MODE | SR_CD_ATTR)) {
+        if (mode & 0222u) info.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
+        else info.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+    }
     /* FileBasicInfo reads FileAttributes 0 as "leave unchanged"; a file whose only
      * attribute was READONLY needs FILE_ATTRIBUTE_NORMAL to end up with none. */
     if (info.FileAttributes == 0) info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
@@ -852,17 +910,6 @@ static inline int sr_cd_component_is_host_ok(const char *c, size_t len) {
  * ELOOP, not a redirect. */
 static inline int sr_cd__at_open_dir(int parent, const char *comp) {
     return openat(parent, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-}
-
-/* ASCII letters only, whatever the process locale: no PSP record covers other letters. */
-static inline int sr_cd__ascii_ci_equal(const char *a, const char *b) {
-    for (;; a++, b++) {
-        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
-        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + ('a' - 'A'));
-        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + ('a' - 'A'));
-        if (x != y) return 0;
-        if (x == '\0') return 1;
-    }
 }
 
 /* The Memory Stick's case rule: list the directory `dir_fd` already names and put into `name`
@@ -1167,6 +1214,11 @@ static inline sr_cd_status sr_cd_open_file(const sr_cd_root *root, const char *r
         close(fd);
         return SR_CD_NOT_CONTAINED;
     }
+    /* A privileged host can open a FAT read-only file for writing. Refuse before truncation. */
+    if (mode != SR_CD_FILE_READ && !(info.st_mode & 0222)) {
+        close(fd);
+        return SR_CD_READ_ONLY;
+    }
     if (mode == SR_CD_FILE_WRITE_TRUNCATE && ftruncate(fd, 0) != 0) {
         close(fd);
         return SR_CD_IO_ERROR;
@@ -1333,8 +1385,7 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
         goto done;
     }
 
-    /* A destination that exists in other case is that same destination. The source itself in other
-     * case is not one: the rename then only changes its case, so the new spelling is kept. */
+    /* Only a replacing rename can change the spelling of the source itself. */
     char taken[SR_CD_NAME_MAX];
     struct stat old_dir, new_dir;
     if (fstat(old_dir_fd, &old_dir) != 0 || fstat(new_dir_fd, &new_dir) != 0) {
@@ -1347,7 +1398,7 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
             st = SR_CD_IO_ERROR;
             goto done;
         }
-    } else if (strcmp(taken, old_leaf) != 0 || old_dir.st_dev != new_dir.st_dev ||
+    } else if (!replace || strcmp(taken, old_leaf) != 0 || old_dir.st_dev != new_dir.st_dev ||
                old_dir.st_ino != new_dir.st_ino) {
         memcpy(new_leaf, taken, strlen(taken) + 1u);
     }
@@ -1398,13 +1449,13 @@ static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root,
     return sr_cd_rename_file_ex(root, old_rel, new_rel, 1);
 }
 
-/* Give one directory another name inside the parent it is in, open files and all. This is what a
- * PSP's sceIoRename does with a folder (PSP-HLE-IO-NAMES-001 io-rename-dir, -dir-back and
- * -dir-self): only the last part of a new name counts, so there is no destination directory and no
- * way to move a folder into itself. A name an entry of that parent already has, in any case and
- * its own name included, is SR_CD_ALREADY_EXISTS. Checked and then renamed, as above. */
-static inline sr_cd_status sr_cd_rename_dir(const sr_cd_root *root, const char *rel,
-                                            const char *new_name) {
+/* Give one file or directory another name inside the parent it is in, open files and all. This is
+ * what a PSP's sceIoRename does (PSP-HLE-IO-NAMES-001 io-rename-*): only the last part of a new name
+ * counts, so there is no destination directory and no way to move a folder into itself. A name an
+ * entry of that parent already has, in any case and its own name included, is SR_CD_ALREADY_EXISTS;
+ * a source that is not there is SR_CD_NOT_FOUND first. Checked and then renamed, as above. */
+static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char *rel,
+                                             const char *new_name) {
     char parent_rel[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX], taken[SR_CD_NAME_MAX];
     if (!root || root->fd < 0) return SR_CD_NOT_CONTAINED;
     if (!sr_cd_rel_split(rel, parent_rel, sizeof(parent_rel), leaf, sizeof(leaf)) ||
@@ -1413,16 +1464,18 @@ static inline sr_cd_status sr_cd_rename_dir(const sr_cd_root *root, const char *
     int parent_fd = -1;
     sr_cd_status st = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
     if (st != SR_CD_OK) return st;
-    int dir_fd = sr_cd__at_enter_dir(parent_fd, leaf); /* a directory, and never through a link */
-    if (dir_fd < 0) {
-        st = sr_cd__at_open_fail();
-        close(parent_fd);
-        return st;
-    }
-    close(dir_fd);
+    struct stat info;
     memcpy(taken, new_name, strlen(new_name) + 1u);
-    if (sr_cd__at_find(parent_fd, taken)) st = SR_CD_ALREADY_EXISTS;
+    if (fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0 &&
+        !(sr_cd__at_respell(parent_fd, leaf) &&
+          fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0))
+        st = sr_cd__at_open_fail();
+    else if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) st = SR_CD_NOT_CONTAINED; /* a link too */
+    else if (sr_cd__at_find(parent_fd, taken)) st = SR_CD_ALREADY_EXISTS;
     else if (errno != ENOENT) st = SR_CD_IO_ERROR;
+    /* The host's own rule too: a drive that ignores case beyond ASCII would replace that file. */
+    else if (fstatat(parent_fd, new_name, &info, AT_SYMLINK_NOFOLLOW) == 0) st = SR_CD_ALREADY_EXISTS;
+    else if (errno != ENOENT) st = sr_cd__at_open_fail();
     else if (renameat(parent_fd, leaf, parent_fd, new_name) != 0) st = sr_cd__at_open_fail();
     close(parent_fd);
     return st;
@@ -1477,8 +1530,8 @@ static inline void sr_cd_unlock_dir(int fd) {
  * contract, a guest-planted symlink is refused and left in place. The no-follow
  * type check ensures its target is never opened; unlinkat remains relative to
  * the verified parent descriptor. */
-static inline sr_cd_status sr_cd_delete_file(const sr_cd_root *root,
-                                              const char *rel) {
+static inline sr_cd_status sr_cd_delete_file_ex(const sr_cd_root *root, const char *rel,
+                                                 int respect_read_only) {
     char parent_rel[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX];
     if (!root || root->fd < 0) return SR_CD_NOT_CONTAINED;
     if (!sr_cd_rel_split(rel, parent_rel, sizeof(parent_rel), leaf, sizeof(leaf)))
@@ -1494,11 +1547,17 @@ static inline sr_cd_status sr_cd_delete_file(const sr_cd_root *root,
         st = sr_cd__at_open_fail();
     } else if (S_ISLNK(info.st_mode) || !S_ISREG(info.st_mode)) {
         st = S_ISDIR(info.st_mode) ? SR_CD_IS_DIRECTORY : SR_CD_NOT_CONTAINED;
+    } else if (respect_read_only && !(info.st_mode & 0222)) {
+        st = SR_CD_READ_ONLY;
     } else if (unlinkat(parent_fd, leaf, 0) != 0) {
         st = sr_cd__at_unlink_fail(parent_fd, leaf);
     }
     close(parent_fd);
     return st;
+}
+
+static inline sr_cd_status sr_cd_delete_file(const sr_cd_root *root, const char *rel) {
+    return sr_cd_delete_file_ex(root, rel, 0);
 }
 
 /* ROOT BINDING and OBJECT IDENTITY on this backend.
@@ -1685,8 +1744,9 @@ static inline sr_cd_status sr_cd_remove_dir_empty(const sr_cd_root *root,
     return status;
 }
 
-static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *rel,
-                                           uint32_t mode) {
+static inline sr_cd_status sr_cd_chstat(const sr_cd_root *root, const char *rel,
+                                        const sr_cd_changes *change) {
+    uint32_t mode = change->mode;
     char parent_rel[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX];
     if (!root || root->fd < 0) return SR_CD_NOT_CONTAINED;
     if (!sr_cd_rel_is_acceptable(rel) ||
@@ -1721,28 +1781,59 @@ static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *re
     }
     int is_reg = S_ISREG(info.st_mode);
     int is_dir = (info.st_mode & S_IFMT) == S_IFDIR;
-    if (!is_reg && !is_dir) {
+    if ((!is_reg && !is_dir) || (is_reg && info.st_nlink != 1)) {
         status = SR_CD_NOT_CONTAINED;
     } else {
+        mode_t original = info.st_mode & 07777;
+        mode_t next = original;
         uint32_t type = mode & 0x0000f000u;
         if ((type == 0x00002000u && !is_reg) ||
             (type == 0x00001000u && !is_dir) ||
             (type != 0u && type != 0x00002000u && type != 0x00001000u)) {
             status = SR_CD_INVALID_PATH;
-        } else {
+        } else if (change->fields & (SR_CD_MODE | SR_CD_ATTR)) {
             /* A Memory Stick (FAT) entry has one permission: the read-only
              * attribute. Model only that, as the Windows backend does: any guest
              * write bit (0222) makes the entry owner-writable, none clears every
              * host write bit. The owner keeps read, and search on a directory,
              * so a guest mode such as 0444 cannot lock the host out of a save
              * folder or file the PSP itself would still read. */
-            mode_t next = info.st_mode & 07777;
             if (mode & 0222u) next |= S_IWUSR;
             else next &= (mode_t)~(S_IWUSR | S_IWGRP | S_IWOTH);
             next |= S_IRUSR;
             if (is_dir) next |= S_IXUSR;
-            status = fchmod(fd, next) != 0 ? SR_CD_IO_ERROR : SR_CD_OK;
         }
+        mode_t active = original;
+#if defined(__linux__)
+        /* User attributes need owner write access even when the file stays read-only. */
+        if (status == SR_CD_OK && !(original & S_IWUSR) &&
+            (change->fields & (SR_CD_ATTR | SR_CD_CREATED_TIME))) {
+            if (fchmod(fd, original | S_IWUSR) != 0) status = SR_CD_IO_ERROR;
+            else active |= S_IWUSR;
+        }
+        if (status == SR_CD_OK && (change->fields & SR_CD_ATTR)) {
+            const uint8_t hidden = 1;
+            if (change->attr & 2u) {
+                if (fsetxattr(fd, SR_CD_HIDDEN, &hidden, sizeof(hidden), 0)) status = SR_CD_IO_ERROR;
+            } else if (fremovexattr(fd, SR_CD_HIDDEN) && errno != ENODATA && errno != ENOTSUP) {
+                status = SR_CD_IO_ERROR;
+            }
+        }
+        if (status == SR_CD_OK && (change->fields & SR_CD_CREATED_TIME) &&
+            fsetxattr(fd, SR_CD_CREATED, &change->created, sizeof(change->created), 0))
+            status = SR_CD_IO_ERROR;
+#else
+        if (status == SR_CD_OK && ((change->fields & SR_CD_CREATED_TIME) || (change->attr & 2u)))
+            status = SR_CD_UNSUPPORTED_HOST;
+#endif
+        if (status == SR_CD_OK && (change->fields & SR_CD_MODIFIED_TIME)) {
+            struct timespec times[2] = {{0, UTIME_OMIT}, {(time_t)change->modified, 0}};
+            if ((int64_t)times[1].tv_sec != change->modified || futimens(fd, times) != 0)
+                status = SR_CD_IO_ERROR;
+        }
+        mode_t final_mode = status == SR_CD_OK ? next : original;
+        if (active != final_mode && fchmod(fd, final_mode) != 0)
+            status = SR_CD_IO_ERROR;
     }
     close(fd);
     close(parent_fd);
@@ -1823,7 +1914,11 @@ static inline sr_cd_status sr_cd__fat_mkdir(const char *path) {
  * missing components of its stand-in root. */
 static inline sr_cd_status sr_cd_fat_ensure_root(const char *path) {
     if (!path || !*path || strlen(path) >= SR_CD_HOST_PATH_MAX) return SR_CD_INVALID_PATH;
-#ifndef SR_CD_TEST_FAT
+#ifdef SR_CD_FAT
+    if (strcmp(path, sr_ms0_root()) || *path != '/' || !sr_cd_rel_is_acceptable(path + 1))
+        return SR_CD_INVALID_PATH;
+    const size_t first = 1u;
+#elif !defined(SR_CD_TEST_FAT)
     if (strcmp(path, sr_ms0_root()) != 0 || !sr_cd_rel_is_acceptable(path + sizeof("sdmc:/") - 1u))
         return SR_CD_INVALID_PATH;
     const size_t first = sizeof("sdmc:/") - 1u;
@@ -1873,6 +1968,17 @@ static inline sr_cd_status sr_cd_dir_is_contained(const sr_cd_root *root, const 
     if (st != SR_CD_OK) return st;
     return S_ISDIR(info.st_mode) ? SR_CD_OK : SR_CD_NOT_A_DIRECTORY;
 }
+
+#ifdef SR_CD_FAT
+static inline sr_cd_status sr_cd_sync_dir(const sr_cd_root *root, const char *rel) {
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd_dir_is_contained(root, rel);
+    if (st != SR_CD_OK) return st;
+    st = sr_cd__fat_path(root, rel, path);
+    if (st != SR_CD_OK) return st;
+    return sr_cd_fat_commit(path) == 0 ? SR_CD_OK : SR_CD_IO_ERROR;
+}
+#endif
 
 static inline sr_cd_status sr_cd_fat_opendir(const sr_cd_root *root, const char *rel, DIR **out) {
     *out = NULL;
@@ -2039,15 +2145,18 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
         if (!replace) return SR_CD_ALREADY_EXISTS;
         if (S_ISDIR(info.st_mode)) return SR_CD_IS_DIRECTORY;
         if (info.st_nlink != 1) return SR_CD_NOT_CONTAINED;
+#ifndef SR_CD_FAT
         /* FAT has no atomic replacing rename. The destination is removed and
          * then `from` is renamed. A stop between the two leaves `from` whole
          * at its own name and nothing at `to`: only the content the caller
          * asked to replace is gone, never the content moving there. */
         if (unlink(dst) != 0) return sr_cd__fat_errno();
+#endif
     } else if (st != SR_CD_NOT_FOUND) {
         return st;
     }
-#ifdef SR_CD_TEST_FAT
+#if defined(SR_CD_TEST_FAT) || defined(SR_CD_FAT)
+    /* A port without replacing rename must refuse it, leaving the old file intact. */
     return rename(src, dst) == 0 ? SR_CD_OK : sr_cd__fat_errno();
 #else
     uint16_t src16[SR_CD_HOST_PATH_MAX], dst16[SR_CD_HOST_PATH_MAX];
@@ -2067,6 +2176,23 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
 
 static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root, const char *src, const char *dst) {
     return sr_cd_rename_file_ex(root, src, dst, 0);
+}
+
+/* As the descriptor backend's, for a file; a folder is SR_CD_IS_DIRECTORY here. */
+static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char *rel, const char *new_name) {
+    char to[SR_CD_REL_MAX], src[SR_CD_HOST_PATH_MAX];
+    if (!rel || !*rel || !new_name || !sr_cd_name_is_acceptable(new_name, strlen(new_name)))
+        return SR_CD_INVALID_PATH;
+    const char *slash = strrchr(rel, '/');
+    const int parent = slash ? (int)(slash - rel) + 1 : 0;
+    const int length = snprintf(to, sizeof(to), "%.*s%s", parent, rel, new_name);
+    if (length <= 0 || (size_t)length >= sizeof(to)) return SR_CD_INVALID_PATH;
+    struct stat info;
+    sr_cd_status st = sr_cd__fat_path(root, rel, src);
+    if (st == SR_CD_OK) st = sr_cd__fat_inspect(src, &info);
+    if (st != SR_CD_OK) return st;
+    if (sr_cd__ascii_ci_equal(rel, to)) return SR_CD_ALREADY_EXISTS;   /* its own name, in any case */
+    return sr_cd_rename_file_ex(root, rel, to, 0);
 }
 
 static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, const char *rel) {
@@ -2103,9 +2229,9 @@ static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, cons
     return nested ? SR_CD_IS_DIRECTORY : sr_cd_remove_dir_empty(root, rel);
 }
 
-static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *rel,
-                                         uint32_t mode) {
-    (void)root; (void)rel; (void)mode;
+static inline sr_cd_status sr_cd_chstat(const sr_cd_root *root, const char *rel,
+                                        const sr_cd_changes *change) {
+    (void)root; (void)rel; (void)change;
     return SR_CD_UNSUPPORTED_HOST;
 }
 /* ======================================================================== */
@@ -2149,6 +2275,12 @@ static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root,
     return SR_CD_UNSUPPORTED_HOST;
 }
 
+static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char *rel,
+                                             const char *new_name) {
+    (void)root; (void)rel; (void)new_name;
+    return SR_CD_UNSUPPORTED_HOST;
+}
+
 static inline sr_cd_status sr_cd_delete_file(const sr_cd_root *root, const char *rel) {
     (void)root; (void)rel;
     return SR_CD_UNSUPPORTED_HOST;
@@ -2171,12 +2303,18 @@ static inline sr_cd_status sr_cd_remove_dir_empty(const sr_cd_root *root,
     return SR_CD_UNSUPPORTED_HOST;
 }
 
-static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *rel,
-                                          uint32_t mode) {
-    (void)root; (void)rel; (void)mode;
+static inline sr_cd_status sr_cd_chstat(const sr_cd_root *root, const char *rel,
+                                        const sr_cd_changes *change) {
+    (void)root; (void)rel; (void)change;
     return SR_CD_UNSUPPORTED_HOST;
 }
 
 #endif
+
+static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *rel,
+                                          uint32_t mode) {
+    sr_cd_changes change = {SR_CD_MODE, mode, 0u, 0, 0};
+    return sr_cd_chstat(root, rel, &change);
+}
 
 #endif /* SR_VFS_CONTAINED_H */
