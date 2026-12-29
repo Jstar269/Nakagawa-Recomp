@@ -31380,17 +31380,30 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
 }
 
 /* The pause marker follows the queue: there while a queue is paused, gone
-   otherwise. Its presence is the whole record. */
+   otherwise. With this text the queue paused by itself (the user refused the
+   build tools, or they could not start) and the next start doesn't ask again;
+   with any other text the user paused it. */
+#define PLAYER_REBUILD_QUEUE_NOT_STARTED "not started\n"
+
+static bool player_rebuild_queue_not_started(const char *marker) {
+    char text[sizeof(PLAYER_REBUILD_QUEUE_NOT_STARTED)] = "";
+    FILE *f = nk_fopen_utf8(marker, "rb");
+    if (!f) return false;
+    (void)fread(text, 1, sizeof(text) - 1u, f);
+    fclose(f);
+    return strcmp(text, PLAYER_REBUILD_QUEUE_NOT_STARTED) == 0;
+}
+
 static bool player_rebuild_queue_sync_paused(const PlayerApp *app) {
     char marker[MAX_PATH_LEN];
     if (!player_app_rebuild_queue_paused_path(app, marker, sizeof(marker))) return false;
-    if (!(app->rebuild_queue.active && app->rebuild_queue.held)) {
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    if (!queue->active || (!queue->held && !queue->paused)) {
         return !nk_platform_file_exists(marker) || nk_remove_utf8(marker) == 0;
     }
-    if (nk_platform_file_exists(marker)) return true;
     FILE *f = nk_fopen_utf8(marker, "wb");
     if (!f) return false;
-    bool ok = fputs("paused\n", f) >= 0;
+    bool ok = fputs(queue->held ? "paused\n" : PLAYER_REBUILD_QUEUE_NOT_STARTED, f) >= 0;
     ok = fclose(f) == 0 && ok;
     if (!ok) nk_remove_utf8(marker);
     return ok;
@@ -31565,7 +31578,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     for (int i = 0; i < count; i++) {
         if (queue->entries[i].state == PLAYER_REBUILD_PENDING) queue->active = true;
     }
-    queue->held = queue->active && marked;
+    const bool not_started = marked && player_rebuild_queue_not_started(marker);
+    queue->paused = queue->active && not_started;
+    queue->held = queue->active && marked && !not_started;
     player_dev_log_add(app, "rebuild", "build queue %s with %d titles%s",
                        queue->held ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");

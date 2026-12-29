@@ -17058,6 +17058,10 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_prereq_cancel(app);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    /* Refused once, it is not asked again at the next start. */
+    assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_LIBRARY && queue->paused);
     assert(player_app_build_queue_remove(app, app->games[0].disc_id));
     player_app_start_setup_wizard(app);
     app->inspecting_game = app->games[0];
