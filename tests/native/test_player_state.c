@@ -16817,6 +16817,19 @@ static void test_queue_case_built_when_added(const char *root) {
     }
     player_app_rebuild_queue_step(app);                            /* the check still runs */
     assert(!queue->active);
+    /* Review 2026-12-29: the check could not run, so it is made again, and the game still waits
+       for it. Failing before: it was forgotten, and its build never started. */
+    {
+        static bool requested[MAX_LIBRARY_GAMES];
+        static bool forced[MAX_LIBRARY_GAMES];
+        const int game = queue_case_game(app, 0);
+        player_app_runtime_package_cache_mark_failed(app, game, 1u);
+        player_app_rebuild_queue_step(app);
+        assert(!queue->active && player_app_added_game_waits(app, game));
+        player_app_package_status_requests_rebuild(app, true, 0, 60000u, requested, forced);
+        assert(player_app_package_status_pick(app, true, NULL, 0, requested, forced) == game);
+        player_app_runtime_package_worker_start_failed_clear(app, &app->games[game]);
+    }
     queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
     player_app_rebuild_queue_step(app);
     assert(queue->active && queue->count == 1 && queue->entries[0].kind == PLAYER_QUEUE_BUILD);

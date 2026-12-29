@@ -31791,9 +31791,8 @@ static void player_added_games_step(PlayerApp *app) {
         if (index < 0 || !app->settings.build_when_added) continue;
         const GameRecord *game = &app->games[index];
         const PlayerRuntimePackageCacheEntry *check = player_runtime_cache_for_game(app, game);
-        if (player_app_runtime_package_check_failed(app, game)) continue;
         if (!check || !check->status_valid || check->validation_pending) {
-            app->added_games[left++] = added;
+            app->added_games[left++] = added;   /* a check that failed is tried again */
             continue;
         }
         if (check->status != NK_RUNTIME_PACKAGE_MISSING) continue;
