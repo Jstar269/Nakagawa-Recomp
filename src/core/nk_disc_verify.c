@@ -400,6 +400,7 @@ void nk_disc_dat_free(NkDiscDat *dat) {
     if (!dat) return;
     free(dat->roms);
     free(dat->rows);
+    free(dat->row_serials);
     free(dat->serials);
     free(dat->names);
     memset(dat, 0, sizeof(*dat));
@@ -997,6 +998,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
                 }
                 NkDiscDatGame *row = &out->rows[out->row_count++];
                 row->name_offset = current_game_offset;
+                row->first_serial = (uint32_t)out->serial_count;
+                row->serial_count = (uint32_t)id_count;
                 snprintf(row->category, sizeof(row->category), "%s", category);
             }
             current_game_name[0] = '\0';
@@ -1077,6 +1080,13 @@ bool nk_disc_dat_parse_counted(const char *text, size_t length, NkDiscDat *out,
     }
     out->rom_count = kept;
     if (out->serial_count > 0) {
+        size_t bytes = out->serial_count * sizeof(out->serials[0]);
+        out->row_serials = malloc(bytes);
+        if (!out->row_serials) {
+            nk_disc_dat_free(out);
+            return no_memory(status);
+        }
+        memcpy(out->row_serials, out->serials, bytes);
         qsort(out->serials, out->serial_count, sizeof(out->serials[0]), serial_compare);
         size_t unique = 0;
         for (size_t i = 0; i < out->serial_count; i++) {
@@ -1515,6 +1525,24 @@ NkDiscTier nk_disc_classify(const NkDiscDat *dat, const char *disc_id,
         return NK_DISC_TIER_MODIFIED;
     }
     return NK_DISC_TIER_UNKNOWN;
+}
+
+bool nk_disc_dat_has_hash(const NkDiscDat *dat, const char *sha1_hex, const char *crc32_hex) {
+    if (!dat || !sha1_hex) return false;
+    NkDiscDatRom key = {0};
+    Span sha1 = {sha1_hex, sha1_hex + strlen(sha1_hex)};
+    if (parse_hex_bytes(&sha1, key.sha1, 20u) &&
+        bsearch(&key, dat->roms, dat->rom_count, sizeof(*dat->roms), rom_compare)) return true;
+    if (!crc32_hex || !*crc32_hex) return false;
+    Span crc = {crc32_hex, crc32_hex + strlen(crc32_hex)};
+    uint8_t bytes[4];
+    if (!parse_hex_bytes(&crc, bytes, 4u)) return false;
+    uint32_t value = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+                     ((uint32_t)bytes[2] << 8) | bytes[3];
+    for (size_t i = 0; i < dat->rom_count; i++) {
+        if (dat->roms[i].crc32 == value) return true;
+    }
+    return false;
 }
 
 const char *nk_disc_dat_find_game_name(const NkDiscDat *dat, const char *sha1_hex,

@@ -4,8 +4,8 @@
 /* Opt-in cover art from the libretro thumbnails set (issue #2632).
  *
  * Disabled by default: the player makes no connection unless the user explicitly
- * enables "Download cover art". When enabled, only Redump-verified discs are
- * matched by exact Redump <game name="..."> against Named_Boxarts for
+ * enables "Download cover art". Only names from Redump's list are
+ * matched against Named_Boxarts for
  * "Sony - PlayStation Portable" over HTTPS on thumbnails.libretro.com, using
  * the shared transport (package_builder.h). A clean fallback seam
  * (NkCoverArtProviders) allows RetroAchievements (#1316) to supply box art when
@@ -153,7 +153,7 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
                                         NkCoverArtCancelFn should_cancel, void *cancel_ctx,
                                         const NkCoverArtCacheLock *cache_lock);
 
-/* Resolve a Redump-verified disc by sha1/crc32 in `dat`, fetch its box art from
+/* Match the hashes first, then an unambiguous disc ID. Fetch up to four names from
    thumbnails.libretro.com (or `providers->fallback` when absent), validate and
    save to `<data_root>/cache/cover-art/<sha1>.png`. */
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,

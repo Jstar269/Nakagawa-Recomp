@@ -61602,6 +61602,60 @@ static bool stop_when_asked_out(void *user) {
     return (*left)-- <= 0;
 }
 
+/* #6219: a cover lookup does not change the disc check (nk_disc_verify.h). */
+static void test_cover_art_eligible(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    GameRecord *game = &app->games[0];
+    memcpy(game->disc_id, "TEST00001", 10);
+    memcpy(game->content_sha1, "0123456789abcdef0123456789abcdef01234567", 41);
+    game->disc_verification = NK_DISC_TIER_VERIFIED_RETAIL;
+    assert(player_app_cover_art_eligible(app, 0));
+    game->disc_verification = NK_DISC_TIER_MODIFIED;
+    assert(player_app_cover_art_eligible(app, 0));
+    game->disc_verification = NK_DISC_TIER_UNKNOWN;
+    assert(player_app_cover_art_eligible(app, 0));
+    app->disc_check.count = 1;
+    app->disc_check.running = true;
+    memcpy(app->disc_check.queue[0].disc_id, game->disc_id, 10);
+    assert(!player_app_cover_art_eligible(app, 0));
+    app->disc_check.count = 0;
+    app->disc_check.running = false;
+    app->cover_art_available = true;
+    app->settings.download_cover_art = true;
+    player_app_refresh_cover_art(app);
+    app->cover_art_state[0] = PLAYER_COVER_FETCHING;
+    player_app_cover_art_result(app, game->content_sha1, NK_COVER_ART_NOT_FOUND, false);
+    assert(app->cover_art_refresh.missing == 1 && app->cover_art_state[0] == PLAYER_COVER_UNAVAILABLE);
+    assert(nk_cover_art_misses_contains(&app->cover_art_misses, game->content_sha1));
+    assert(dev_log_count(app, "TEST00001: NOT_FOUND") == 1);
+    player_app_finish_cover_art_refresh(app);
+    player_app_refresh_cover_art(app);
+    assert(!nk_cover_art_misses_contains(&app->cover_art_misses, game->content_sha1));
+    player_app_cover_art_result(app, game->content_sha1, NK_COVER_ART_UNCHANGED, true);
+    assert(app->cover_art_state[0] == PLAYER_COVER_CACHED && app->cover_art_refresh.unchanged == 1);
+    player_app_finish_cover_art_refresh(app);
+    player_app_refresh_cover_art(app);
+    player_app_cover_art_result(app, game->content_sha1, NK_COVER_ART_OWN_PICTURE, true);
+    assert(app->cover_art_state[0] == PLAYER_COVER_CACHED && app->cover_art_refresh.kept == 1);
+    assert(game->disc_verification == NK_DISC_TIER_UNKNOWN);
+    game->is_sample = true;
+    assert(!player_app_cover_art_eligible(app, 0));
+    game->is_sample = false;
+    game->is_showcase_package = true;
+    assert(!player_app_cover_art_eligible(app, 0));
+    game->is_showcase_package = false;
+    game->disc_id[0] = 'X';
+    assert(!player_app_cover_art_eligible(app, 0));
+    game->disc_id[0] = '\0';
+    assert(!player_app_cover_art_eligible(app, 0));
+    game->disc_id[0] = 'T';
+    game->content_sha1[0] = '\0';
+    assert(!player_app_cover_art_eligible(app, 0));
+    free(app);
+}
+
 static int run_player_state_test(int argc, char **argv) {
     /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
     (void)nk_platform_init_utf8_main(&argc, &argv);
@@ -61615,6 +61669,12 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_create_root("showcase");
         native_test_isolate_user_data_roots();
         test_showcase_disc_in_library();
+        return focused_run_status();
+    }
+    if (argc == 2 && strcmp(argv[1], "--cover-art") == 0) {
+        native_test_create_root("cover-art");
+        native_test_isolate_user_data_roots();
+        test_cover_art_eligible();
         return focused_run_status();
     }
     if (argc == 2 && strcmp(argv[1], "--online-review") == 0) {
@@ -62038,6 +62098,7 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_set_env("NAKAGAWA_PSP_KEY_FILE", g_decoy_key_path);
     }
     native_test_isolate_user_data_roots();
+    test_cover_art_eligible();
     test_runtime_manifest();
     {
         const char *key_override = getenv("NAKAGAWA_PSP_KEY_FILE");

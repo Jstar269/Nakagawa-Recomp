@@ -507,23 +507,33 @@ static void add_name(const char **names, size_t *count, const char *name) {
     names[(*count)++] = name;
 }
 
-static size_t cover_names(const NkDiscDat *dat, const char *exact, const char **names) {
-    if (!exact) return 0;
+static bool has_serial(const NkDiscDat *dat, const NkDiscDatGame *row, const char *id) {
+    for (size_t i = 0; i < row->serial_count; i++) {
+        if (!nk_ascii_casecmp(dat->row_serials[row->first_serial + i], id)) return true;
+    }
+    return false;
+}
+
+static size_t cover_names(const NkDiscDat *dat, const char *exact, const char *id, const char **names) {
+    if (!dat || !dat->names || (!exact && !nk_disc_dat_has_serial(dat, id))) return 0;
     const NkDiscDatGame *game = NULL;
     size_t count = 0;
-    add_name(names, &count, exact);
+    /* Check every row for ambiguity, even after filling all four slots. */
     for (size_t i = 0; i < dat->row_count; i++) {
-        if (dat->names + dat->rows[i].name_offset == exact) {
-            game = &dat->rows[i];
-            break;
-        }
+        const NkDiscDatGame *row = &dat->rows[i];
+        const char *name = dat->names + row->name_offset;
+        if (exact ? name != exact : !has_serial(dat, row, id)) continue;
+        if (!*name || (game && !same_game(dat, game, row))) return 0;
+        if (!game) game = row;
+        add_name(names, &count, name);
+        if (exact) break;
     }
-    if (!game) return count;
+    if (!game) return 0;
     for (int local = 1; local >= 0; local--) {
         for (size_t i = 0; i < dat->row_count && count < COVER_LIMIT; i++) {
             const NkDiscDatGame *row = &dat->rows[i];
             const char *name = dat->names + row->name_offset;
-            if (same_game(dat, game, row) && same_region(exact, name) == local)
+            if (same_game(dat, game, row) && same_region(names[0], name) == local)
                 add_name(names, &count, name);
         }
     }
@@ -552,7 +562,9 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
     }
 
     const char *exact = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
-    size_t count = cover_names(dat, exact, names);
+    /* A disc with one of its two hashes in the list is no unlisted copy: ask for nothing. */
+    const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
+    size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
     for (size_t i = 0; i < count; i++) {
         if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;
         primary_status = nk_cover_art_fetch_url(transport, transport_context, url,

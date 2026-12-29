@@ -1133,20 +1133,21 @@ static bool cancel_after_request(void *context) {
 static void test_route_over_loopback(void) {
     /* Redump's PSP list uses the first parentheses for region. Put the other
        regions first and keep the ROM hashes out of name order (#6220). */
-#define ROUTE_ROW(suffix, category, digit) \
+#define ROUTE_ROW(suffix, category, digit, ids) \
     "<game name=\"Route Test &amp; Friends: The Sequel" suffix "\">" \
+    "<serial>" ids "</serial>" \
     "<category>" category "</category><rom size=\"1\" crc=\"12345678\" " \
     "sha1=\"" digit "000000000000000000000000000000000000000\"/></game>"
     static const char kDatXml[] =
         "<?xml version=\"1.0\"?>\n<datafile>\n"
         "  <header><name>Synthetic Redump</name><version>1</version></header>\n"
-        ROUTE_ROW(" 2 (USA)", "Games", "1")
-        ROUTE_ROW(" (USA) (Demo)", "Games", "2")
-        ROUTE_ROW(" (USA) (En)", "Video", "3")
-        ROUTE_ROW(" (Japan)", "Games", "7")
-        ROUTE_ROW(" (Europe)", "Games", "6")
-        ROUTE_ROW(" (Asia)", "Games", "5")
-        ROUTE_ROW(" (USA) (v2)", "Games", "4")
+        ROUTE_ROW(" 2 (USA)", "Games", "1", "TEST-00001")
+        ROUTE_ROW(" (USA) (Demo)", "Games", "2", "")
+        ROUTE_ROW(" (USA) (En)", "Video", "3", "")
+        ROUTE_ROW(" (Japan)", "Games", "7", "TEST-00001, TEST-00002")
+        ROUTE_ROW(" (Europe)", "Games", "6", "TEST-00003")
+        ROUTE_ROW(" (Asia)", "Games", "5", "")
+        ROUTE_ROW(" (USA) (v2)", "Games", "4", "ULUS-10001, ULUS-10000")
         "  <game name=\"Route Test &amp; Friends: The Sequel (USA)\">\n"
         "    <category>Games</category>\n"
         "    <serial>ULUS-10000</serial>\n"
@@ -1195,6 +1196,43 @@ static void test_route_over_loopback(void) {
         assert(srv.served == 0u);
         assert(!file_exists(cache_path));
         lb_finish(&srv);
+    }
+
+    /* #6219: <serial> in Redump's PSP list can name several rows and vice versa. */
+    {
+        const char *copy = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        const LbReply replies[] = {{404, NULL, NULL, NULL, 0u, -1},
+                                   {200, NULL, "image/png", png, png_size, -1}};
+        char path[NK_MAX_PATH];
+        assert(nk_cover_art_cache_path(data_root, copy, path, sizeof(path)));
+#define COPY_ART(id, sha, crc) nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, \
+                            id, sha, crc, NULL, NULL, NULL, NULL, &source)
+        lb_start(&srv, replies, 2);
+        assert(COPY_ART("TEST00001", copy, "deadbeef") == NK_COVER_ART_NO_MATCH);
+        assert(COPY_ART("", copy, "deadbeef") == NK_COVER_ART_NO_MATCH);
+        assert(COPY_ART("TEST00003", copy, "0badf00d") == NK_COVER_ART_NO_MATCH);
+        assert(COPY_ART("TEST00003", kSha1, "deadbeef") == NK_COVER_ART_NO_MATCH);
+        assert(!srv.attempts);
+        assert(COPY_ART("ulus10000", copy, "deadbeef") == NK_COVER_ART_OK);
+        assert(srv.served == 2 && strstr(srv.requests[0], "%28USA%29%20%28v2%29.png "));
+        assert(!strcmp(srv.requests[1], expected_request));
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == png_size && !memcmp(got, png, size) && !file_exists(cache_path));
+        remove_picture(path);
+        lb_finish(&srv);
+
+        lb_start(&srv, replies + 1, 1);
+        assert(COPY_ART("TEST00003", kSha1, "0badf00d") == NK_COVER_ART_OK);
+        assert(srv.served == 1 && !strcmp(srv.requests[0], expected_request));
+        remove_picture(cache_path);
+        lb_finish(&srv);
+
+        lb_start(&srv, NULL, 0);
+        assert(COPY_ART("TEST00002", copy, "deadbeef") == NK_COVER_ART_NOT_FOUND);
+        assert(srv.served == 4 && strstr(srv.requests[0], "%28Japan%29.png "));
+        assert(strstr(srv.requests[1], "%28Europe%29.png "));
+        lb_finish(&srv);
+#undef COPY_ART
     }
 
     /* A good answer: the request names the host, the sanitized path and the player's client name

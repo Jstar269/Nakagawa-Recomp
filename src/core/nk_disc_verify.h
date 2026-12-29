@@ -181,6 +181,8 @@ typedef struct {
 typedef struct {
     uint32_t name_offset;
     char category[64];
+    uint32_t first_serial;
+    uint32_t serial_count;
 } NkDiscDatGame;
 
 /* The parts of one datafile verification uses. roms is sorted by SHA-1 and
@@ -191,6 +193,7 @@ typedef struct {
     size_t rom_count;
     NkDiscDatGame *rows;
     size_t row_count;
+    char (*row_serials)[10]; /* file order, before sorting and removing repeats */
     char (*serials)[10];
     size_t serial_count;
     char *names;
@@ -261,6 +264,8 @@ bool nk_disc_dat_load_active(const char *data_root, const char *bundled_path, Nk
 /* Whether the list names this disc ID in a <serial>, compared after ASCII
    upper-casing (rule 9). */
 bool nk_disc_dat_has_serial(const NkDiscDat *dat, const char *disc_id);
+/* A partial hash match must not be mistaken for an unlisted image. */
+bool nk_disc_dat_has_hash(const NkDiscDat *dat, const char *sha1_hex, const char *crc32_hex);
 
 /* The tier of one image. dat or digest NULL (or an empty digest) is
    NOT_CHECKED. disc_id_verified_elsewhere says a verified image in the same
