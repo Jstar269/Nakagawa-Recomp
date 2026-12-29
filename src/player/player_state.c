@@ -9036,7 +9036,8 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
         }
     }
     /* Before anything goes, every save is tried: one that can't be moved now stops the removal
-       with nothing removed (#4947). Then the saves go last (#5921): a build folder another program
+       with nothing removed (#4947). A drive too full for the moves' record has no such try: pass 0
+       can free the room (#5807). Then the saves go last (#5921): a build folder another program
        holds open stops the removal with every save in place. Pass 0 deletes what Nakagawa made and
        keeps the Memory Stick folder inside the extracted files; pass 1 is the saves, all or none,
        on the shared stick only the game's own units; pass 2 is what the kept folder
