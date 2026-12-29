@@ -3009,13 +3009,32 @@ void sr_hle_refresh(void) {
     scheduler_latch_due_events();
 }
 
+/* Keep one host deadline. Recomputing a timed wait in whole microseconds
+ * after each refresh would change the guest's wake time. */
+static void pace_wait_ns(uint64_t ns) {
+    if (!ace_match_pump) {
+        sched_host_delay_ns(ns);
+        return;
+    }
+    uint64_t now = host_now_ns();
+    const uint64_t end = now + ns;
+    while (now < end) {
+        uint64_t next = ace_match_pump ? ace_match_pump(now) : 0;
+        if (!next || next >= end) next = end;
+        now = host_now_ns();
+        if (now < next) sched_host_delay_ns(next - now);
+        if (next == end) break;
+        now = host_now_ns();
+    }
+}
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        sched_host_delay_ns(pace_to_host_ns((target_us - now) * 1000u));
+        pace_wait_ns(pace_to_host_ns((target_us - now) * 1000u));
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -3051,7 +3070,7 @@ static void vblank_pace(void) {
         /* Round up: at 3x, one nanosecond short on the host can leave
          * the source unlatched while the pacer advances a whole frame. */
         const uint64_t left = s_vbl_next_ns - now;
-        sched_host_delay_ns(1u + pace_to_host_ns(left - 1u));
+        pace_wait_ns(1u + pace_to_host_ns(left - 1u));
         sr_perf_guest_idle_wait(wait_started);
         sr_exec_idle(exec_wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
@@ -3140,6 +3159,7 @@ static int s_host_pump_valid;
 static void sched_pump_host_window(void) {
     if (!gui_on()) return;
     uint64_t now = host_now_ns();
+    if (ace_match_pump) ace_match_pump(now);
     if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) {
 #if defined(__ANDROID__) && defined(SR_SDL3VK)
         if (!sdl3vk_touch_pending()) return;

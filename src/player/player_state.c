@@ -1766,7 +1766,9 @@ static const char *const k_part_af_words[] = {"16", "8", "4", "2", "0"};
 static const int k_part_switch_values[] = {1, 0};
 static const char *const k_part_switch_labels[] = {"On", "Off"};
 static const char *const k_part_switch_words[] = {"on", "off"};
-static const char *const k_part_smooth_words[] = {"x2", "off"};
+static const int k_part_smooth_values[] = {1, 2, 0};
+static const char *const k_part_smooth_labels[] = {"On", "Match display", "Off"};
+static const char *const k_part_smooth_words[] = {"x2", "match", "off"};
 static const char *const k_part_sas_words[] = {"sinc", "off"};
 static const int k_part_tess_values[] = {2, 3, 4, 0};
 static const char *const k_part_tess_labels[] = {"2x", "3x", "4x", "Off"};
@@ -1833,8 +1835,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      "it.",
      2, k_part_switch_values, k_part_switch_labels, k_part_wide_words, 0, false},
     {"smooth", "Smooth motion",
-     "Smooths steady 30 FPS scenes only where it can follow the motion. Adds about 17 ms of delay.",
-     2, k_part_switch_values, k_part_switch_labels, k_part_smooth_words, 0, false},
+     "On doubles steady 30 FPS. Match display smooths 30 or 60 FPS up to 360 Hz. Adds up to 31 ms of delay.",
+     3, k_part_smooth_values, k_part_smooth_labels, k_part_smooth_words, 0, false},
     /* A guest-visible item (contract 11.3.1): off by default until its "nothing worse" runs
        exist (11.2 item 4), with its own off switch in the library and each title (item 2). */
     {"sas", "Clean pitched sound",
@@ -5557,8 +5559,7 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
 void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60) {
     if (!play || !logic_60 || !play->on) return;
     /* A run with its 60 FPS game logic is Ace, also when the session flag turned it on for a
-       title on Enhanced. Smooth motion is off for it (docs/ENHANCEMENT_CONTRACT.md 10.5): this
-       build interpolates only a 30 Hz source, and a 60 Hz one is #5196. */
+       title on Enhanced. Smooth motion is off for timing packages (contract 10.5). */
     play->mode = PLAYER_PLAY_ACE;
     play->logic_60 = true;
     play->part[PLAYER_PART_SMOOTH] = 0;

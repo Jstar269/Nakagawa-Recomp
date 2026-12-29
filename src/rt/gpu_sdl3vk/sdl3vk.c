@@ -6350,6 +6350,8 @@ static int64_t android_thread_cpu_ns(void) {
  * counted (ace_display_rate_hz). */
 static float android_title_rate_hz(void) {
     const AceConfig *cfg = ace_effective();
+    /* ANativeWindow_setFrameRate: zero clears the fixed-rate request. */
+    if (cfg && cfg->smooth == ACE_SMOOTH_MATCH) return 0.0f;
     return ace_display_rate_hz(ace_rate_stable(), cfg && cfg->smooth != ACE_SMOOTH_OFF);
 }
 
@@ -6461,7 +6463,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
     int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
-    poll_input(&quit);
+    /* Extra refreshes must not consume input before the next guest poll. */
+    if (src || upload || ace_effective()->smooth != ACE_SMOOTH_MATCH) poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing

@@ -33,6 +33,7 @@
 #endif
 #endif
 
+#include <assert.h>
 #include <SDL3/SDL.h>
 #include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
@@ -339,7 +340,16 @@ void sr_enhancement_update_waits(void) {
 }
 static unsigned g_test_vblank_delivered;
 static int g_test_readout_flip_on_vblank;
+/* Synthetic pad at the sample point in hle_display.c:sr_vblank_tick. */
+static uint64_t (*match_trace)[6];
 void sr_vblank_tick(void) {
+    if (match_trace) {
+        unsigned i = g_test_vblank_delivered;
+        assert(i < 12);
+        match_trace[i][0] = s_vtime_us;
+        match_trace[i][1] = sr_display_vcount();
+        match_trace[i][2] = (g_test_host_ns / 7000000u) & 1u;
+    }
     g_test_vblank_delivered++;
     if (g_test_readout_flip_on_vblank) {
         g_test_readout_flip_on_vblank = 0;
@@ -11601,6 +11611,63 @@ static void test_compact_display_math(void) {
     expect(1, "compact display arithmetic matches wide time, deadlines and phase");
 }
 
+static uint64_t match_test_due;
+static unsigned match_test_pictures;
+
+static uint64_t match_test_pump(uint64_t now) {
+    if (now >= match_test_due) {
+        match_test_pictures++;
+        match_test_due += 1000000000u / 360u;
+        g_test_host_ns += 500000u;  /* half a millisecond to present */
+    }
+    return match_test_due;
+}
+
+static void match_guest(CpuState *cpu) {
+    (void)cpu;
+    for (unsigned i = 0; i < 12; i++) {
+        g_test_readout_flip_on_vblank = 1;
+        sched_wait_vblank_start();
+        AceCounters c;
+        ace_counters(&c);
+        match_trace[i][3] = c.new_frames;
+        sched_delay_current(5000u);
+        match_trace[i][4] = s_vtime_us;
+        match_trace[i][5] = g_test_host_ns;
+    }
+}
+
+/* Replay the same waits on sched.c's 60000/1001 clock with and without 360 Hz presents. */
+static void test_match_pacing(void) {
+    uint64_t trace[2][12][6] = {0};
+    for (int on = 0; on <= 1; on++) {
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(1, 0);
+        s_vbl_next_ns = 16683333u;
+        s_vbl_next_us = 16683u;
+        s_vbl_event_period_rem = s_vbl_period_rem = 20000u;
+        expect(ace_init_spec(on ?
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=match;sas=off;tess=off;twin=off" :
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off", NULL),
+            "match clock setup");
+        ace_note_display_vblank(1, 1);
+        match_test_due = 1000000u;
+        match_test_pictures = g_test_update_waits = 0;
+        ace_match_pump = on ? match_test_pump : NULL;
+        match_trace = trace[on];
+        g_test_body = match_guest;
+        expect(sched_run(END_ENTRY, 0, 0) == 0 && g_test_vblank_delivered == 12 &&
+               g_test_update_waits == 12 && trace[on][11][3] == 12,
+               "twelve guest waits, input samples and frames");
+        expect(match_test_pictures == (on ? 74u : 0u), "only Match display runs host refreshes");
+        match_trace = NULL;
+    }
+    expect(!memcmp(trace[0], trace[1], sizeof trace[0]), "host refreshes leave every guest event unchanged");
+    ace_init_spec("off", NULL);
+    s_host_ns_fn = NULL;
+}
+
 /* ---- frame pacing bench (the player's frame limiter) ------------------------------------
  * vblank_pace() is the limiter: it sleeps the guest to the next 60000/1001 Hz edge and
  * advances the grid by exactly one period, skipping the edges a stall covered. The host clock
@@ -11847,6 +11914,7 @@ int main(int argc, char **argv) {
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
+    test_match_pacing();
     test_paced_vtime_is_host_anchored();
     test_idle_edge_order();
     test_idle_edge_cadence();

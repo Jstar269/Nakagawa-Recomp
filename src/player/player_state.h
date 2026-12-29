@@ -501,7 +501,7 @@ typedef enum {
     PLAYER_PART_READOUT,       /* the speed readout: 0 or 1 */
     PLAYER_PART_NOTICE,        /* the in-game badge at start: 0 or 1 */
     PLAYER_PART_WIDE,          /* widescreen Fill (#1881): 0 off, 1 fill */
-    PLAYER_PART_SMOOTH,        /* smooth motion (#1272): 0 off, 1 x2 */
+    PLAYER_PART_SMOOTH,        /* smooth motion (#1272): 0 off, 1 x2, 2 match */
     PLAYER_PART_SAS,           /* band-limited SAS resampling (#2054, section 11.3.1): 0 off, 1 sinc */
     PLAYER_PART_TESS,          /* finer Bezier and spline patches (#2053, section 11.3.7): 0 off, or the
                                   factor 2, 3 or 4. Off in a fresh file; alters GE timing */
@@ -4079,12 +4079,11 @@ const char *player_display_part_sentence(const PlayerApp *app, int part);
 /* A title that launches its enhanced 60 FPS build (GameRecord.enhancement_package_id set) calls
  * this with logic_60 true. An Enhanced or Ace launch then runs as Ace with its 60 FPS game logic
  * (the session flag on a title on Enhanced included), and smooth motion is off for it whatever
- * the settings say (docs/ENHANCEMENT_CONTRACT.md section 10.5): this build's smooth motion
- * interpolates only a 30 Hz source (section 10.6), and the item that interpolates a 60 Hz one is
- * #5196. The other parts are untouched, and an Authentic resolution stays off. */
+ * the settings say (docs/ENHANCEMENT_CONTRACT.md section 10.5).
+ * The other parts are untouched, and an Authentic resolution stays off. */
 void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
 /* The resolved Ace line for a session: "off", or "v1;tier=enhanced;af=16;text=on;readout=off;
- * notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off" (tier=ace for Ace; smooth=match is never written).
+ * notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off" (tier=ace for Ace).
  * ";mips=on" follows twin only with the Smooth far textures part on; a missing mips is off.
  * ";stick=<counts>" follows only for Ace with the Stick dead zone part on and a title whose
  * catalog entry declares a dead zone (stick_counts > 0); a missing stick is off.

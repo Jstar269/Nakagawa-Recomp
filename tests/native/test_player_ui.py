@@ -21637,6 +21637,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("smooth motion", lines[-1], "smooth motion is among the parts on")
         self.assertNotIn("Smooth motion is off", lines[-1])
         self.assertEqual(page["smooth"], "Library (On)")
+        _, page = self.smooth_at_60_run(
+            {"mode": "ace", "logic_60": "off", "smooth": "match"},
+            (*self.DOWN_TO_ANDROID, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
+        self.assertEqual(page["smooth"], "Match display")
 
     EVERY_PART_ON = {"default": "enhanced", "af": "16", "text": "on", "readout": "on",
                      "notice": "on", "wide": "fill", "smooth": "x2", "sas": "sinc", "tess": "2",
@@ -21670,8 +21674,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})
         self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: 60 FPS game logic, "), ace)
-        self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS: this build "
-                                     "smooths only 30 FPS games."), ace)
+        self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS."), ace)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, ace)
 

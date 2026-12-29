@@ -1803,9 +1803,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 row->on = false;
                 row->sentence = missing;
             }
-            /* The launch line carries smooth=off while the game runs its 60 FPS game logic:
-               this build interpolates only a 30 Hz source (docs/ENHANCEMENT_CONTRACT.md 10.5).
-               The row says so, and keeps the choice it holds for when that logic is off. */
+            /* A timing package turns smooth motion off but keeps the saved choice (contract 10.5). */
             if (p == PLAYER_PART_SMOOTH && logic_60) {
                 snprintf(player->enhanced_smooth_sentence,
                          sizeof(player->enhanced_smooth_sentence),
