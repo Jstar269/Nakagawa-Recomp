@@ -127,7 +127,7 @@ public final class PickerTest extends Instrumentation {
         File inbox = app.getExternalFilesDir("package-import");
         check(inbox != null, "No inbox");
         byte[] library = Files.readAllBytes(new File(root, "library.json").toPath());
-        sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER);
+        press("10000"); // The only game. The start screen is up for a second first and takes no key.
         await("[PLAYER] ANDROID_GAME_PAGE disc_id=ULUS99998 build=none");
         await("[PLAYER] ANDROID_FOCUS 2003\n"); // Saves
         sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
