@@ -301,7 +301,7 @@ below omits that prefix.
 `test_fixed_library_modules` checks that guest Create calls the guest reader and leaves the
 host player free. This synthetic test does not play a movie. The Hot Shots Tennis run reported
 on [the draft](https://github.com/Jstar269/Nakagawa-Recomp/pull/5851) froze during the first
-movie. Before changing the default, run Hot Shots Tennis and LittleBigPlanet with `own`.
+movie. Before changing the default, run Hot Shots Tennis and Dead or Alive Paradise with `own`.
 In each, play the first movie to the end with sound, test a skip and play a second movie.
 Check the `PRX link` lines to confirm the guest handled the calls.
 Use `SR_SYSLOG=1` and `SR_WAKELOG=1` to trace calls and wakes, and `SR_MPEGLOG=1` for decoder
