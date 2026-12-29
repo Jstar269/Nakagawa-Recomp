@@ -2551,7 +2551,7 @@ class TestGoOffline(unittest.TestCase):
         follow = main.split("static void player_follow_go_offline(PlayerRun *run) {\n", 1)[1].split("\n}\n", 1)[0]
         turned_on = follow.split("        return;\n    }\n", 1)[1]
         for call in ("package_http_end_all();", "player_online_check_shutdown();", "player_counts_stop();",
-                     "SDL_SetAtomicInt(&s_update_job->cancel, 1);", "player_cheat_db_cancel_job(s_cheat_db_job);",
+                     "player_update_cancel(s_update_job);", "player_cheat_db_cancel_job(s_cheat_db_job);",
                      "player_app_prereq_cancel(app);", "nk_ach_set_online(run->achievements, false);"):
             self.assertIn(call, turned_on)
 

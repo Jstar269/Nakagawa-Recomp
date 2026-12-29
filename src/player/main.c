@@ -10752,7 +10752,7 @@ static void player_follow_go_offline(PlayerRun *run) {
     app->online_check.running = false;
     player_app_online_check_reset(app);
     if (s_update_job && s_update_job->kind != PLAYER_UPDATE_JOB_INSTALL)
-        SDL_SetAtomicInt(&s_update_job->cancel, 1);
+        player_update_cancel(s_update_job);
     if (app->news_state == NK_NEWS_LOADING) player_news_clear(app);
     if (s_cheat_db_job && s_cheat_db_job->kind != PLAYER_CHEAT_DB_IMPORT)
         player_cheat_db_cancel_job(s_cheat_db_job);
