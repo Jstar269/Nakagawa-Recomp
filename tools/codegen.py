@@ -6842,6 +6842,9 @@ _STATE_RESUME_DISPATCH = re.compile(
 #: every local those blocks declare, so nothing after the label may read one.
 _STATE_RESUME_CALL_TAIL = re.compile(r"^[\s}]*$")
 _STATE_RESUME_LABEL = re.compile(r"^\s*L_([0-9a-f]{8}): ;$")
+#: The local that keeps a condition for the branch right after a compare (_condition_delays). No jump
+#: or call lies between the write and the read, which clears it: at every point it has its first value.
+_STATE_RESUME_KEPT = re.compile(r"    int (_(?:old|cmp)_[0-9a-f]{8} = (?:-1|0);)")
 #: Comments and literals, whose braces and words are not code.
 _STATE_RESUME_NOT_CODE = re.compile(
     r"/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.S)
@@ -7013,8 +7016,9 @@ def state_resume_pass(out, start):
       rest of the dispatch (``dispatch_call_resumed``) before it goes on behind the call.
 
     A point's label is entered from the resume switch with only the entry ``$sp`` restored
-    (_StateResumeScan). A body that declares any other function-scope local, or that the scan
-    cannot read, is returned as it is. A loop edge whose target label is inside a block is
+    (_StateResumeScan) and the kept conditions (``_STATE_RESUME_KEPT``) at their first value. A
+    body that declares any other function-scope local, or that the scan cannot read, is
+    returned as it is. A loop edge whose target label is inside a block is
     left alone, and so is a call unless its line closes every block it sits in and none of
     them belongs to a loop or switch: an enhancement site that reads a local of its own after
     the call keeps its text.
@@ -7037,7 +7041,8 @@ def state_resume_pass(out, start):
         return out
     if not any(line.startswith("    uint32_t _sp_entry = s->r[29];") for line in out):
         return out
-    scan = _StateResumeScan(out)
+    kept = [_STATE_RESUME_KEPT.fullmatch(line) for line in out]
+    scan = _StateResumeScan(["" if match else line for match, line in zip(kept, out, strict=True)])
     if not scan.readable or scan.locals != {"_sp_entry"} or scan.depth[entry_at] != 1:
         return out
     # Loop targets whose label is at function scope, before and after its own line.
@@ -7113,6 +7118,7 @@ def state_resume_pass(out, start):
         f"    const SrResumeEntry _nk_e = sr_resume_take(s, {body});",
         *([f"    if (!_nk_e.probe) {{ {stack_check.strip()} }}"] if checks_stack else []),
         "    _sp_entry = _nk_e.sp;",
+        *(f"    {match.group(1)}" for match in kept if match),
         f"    switch (SR_RESUME_KEY(_nk_e.kind, {at})) {{",
         *cases,
         f"      default: sr_resume_no_point(s, {body}, &_nk_e); return;",

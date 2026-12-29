@@ -1652,6 +1652,35 @@ class StateResumeTests(unittest.TestCase):
         self.assertIn("    return;\n  _nk_resume: {", text)
         self.assertEqual(text.count("R_0000100c:"), 1)
 
+    def test_a_condition_kept_for_the_next_branch_costs_no_point(self):
+        # A branch right after a compare reads the condition from before it, out of a local (#5706).
+        # That local is at its first value at every point, and the switch puts it there.
+        # The proof on a running body is the cosimulation's `fpu_interp` cell.
+        bc1f = 0x45000000 | (0x1004 - 0x100C >> 2 & 0xFFFF)
+        bvf = 0x49000000 | (0x1004 - 0x1010 >> 2 & 0xFFFF)
+        for name, loop, kept in (
+            ("c.eq.s", (0x46010032, bc1f), ["_old_00001008 = -1;"]),
+            ("vcmp.s, mtvc", (0x6C000000, 0x48E00083, bvf), ["_cmp_00001004 = 0;", "_old_0000100c = -1;"]),
+        ):
+            with self.subTest(loop=name):
+                code = (addiu(16, 0, 3), *loop, NOP, jal(0x1040), NOP, JR_RA, NOP)
+                words = {0x1000 + 4 * i: w for i, w in enumerate(code)} | {0x1040: JR_RA, 0x1044: NOP}
+                text = self.emit(words)
+                self.assertIn("void f_00001000(CpuState *s) {\n    SR_STATE_RESUME_TEST();\n", text)
+                for point in ("ENTRY, 0x00001000u", "YIELD, 0x00001004u"):
+                    self.assertIn(f"case SR_RESUME_KEY(SR_RESUME_POINT_{point}):", text)
+                self.assertIn("case SR_RESUME_KEY(SR_RESUME_POINT_CALL, ", text)
+                block = text[text.index("  _nk_resume: {"):]
+                switch = block[:block.index("    switch (")]
+                self.assertEqual(sorted(line.strip() for line in switch.split("\n") if "= -1;" in line or "= 0;" in line), kept)
+                # The read empties the local before the loop's edge can park the thread.
+                self.assertLess(text.index(kept[-1], text.index("  L_00001004: ;")), text.index("SR_YIELD_PARK("))
+                # Any other local still costs the body its points.
+                plain = self.emit(words, state_resume=False)
+                other = plain.replace(f"    int {kept[0]}\n", "    int _other = -1;\n").split("\n")
+                self.assertNotEqual("\n".join(other), plain)
+                self.assertIs(codegen.state_resume_pass(other, 0x1000), other)
+
     def test_pass_only_rewrites_its_three_shapes(self):
         plain = self.emit(state_resume=False).split("\n")
         resumed = self.emit().split("\n")
