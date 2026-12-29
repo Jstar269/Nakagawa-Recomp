@@ -39,8 +39,8 @@ import stage_runtime_dlls  # noqa: E402
 import verify_offline_rebuild as rebuild  # noqa: E402
 from ci_test_shards import nightly_tier  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
-from nk_core.prereq_fetcher import stage_bundle, stage_sources  # noqa: E402
-from test_package_notices import synthetic_elf  # noqa: E402
+from nk_core.prereq_fetcher import BUNDLE_REQUIRED_FILES, stage_bundle, stage_sources  # noqa: E402
+from test_package_notices import synthetic_elf, synthetic_pe  # noqa: E402
 
 
 def _windows_path(path: Path) -> str:
@@ -2827,6 +2827,10 @@ class OfflineRebuildTests(unittest.TestCase):
             (self.source / "assets").mkdir()
             shutil.copyfile(stage_install.ROOT / "docs/LINUX_DEVELOPMENT.md", self.source / "docs/LINUX_DEVELOPMENT.md")
             (self.source / "Makefile").write_text(recipe, encoding="utf-8")
+            # A packed ZIP names the build of its tree (#4266).
+            for name in ("tools/codegen.py", "tools/title_codegen_plan.py", *package_cache.ANALYZER_SOURCES):
+                (self.source / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.source / name).write_text("# synthetic\n", encoding="utf-8")
 
         # Fill the download cache with synthetic inputs. None of these tools can run.
         cache = self.root / "cache"
@@ -2840,14 +2844,23 @@ class OfflineRebuildTests(unittest.TestCase):
         cached.parent.mkdir(parents=True)
         cached.write_bytes(prerequisite or b"/* synthetic prerequisite */\n")
         artifacts = []
-        for tree, files in (("python", ["python.exe"]),
-                            ("msys64", ["ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe"])):
-            path = cache / tree / f"{tree}.zip"
-            path.parent.mkdir()
-            with zipfile.ZipFile(path, "w") as archive:
-                for name in files:
-                    archive.writestr(name, b"synthetic tool\n")
-            artifacts.append({**pin(path), "install_subdir": tree, "archive_format": "zip",
+        path = cache / "python/python.zip"
+        path.parent.mkdir()
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("python.exe", b"synthetic tool\n")
+        # Every build tool that a bundle must hold (#4266), as one package.
+        package = cache / "msys64/msys64.tar.gz"
+        package.parent.mkdir()
+        with tarfile.open(package, "w:gz") as archive:
+            tools = {name.removeprefix("msys64/").replace("*", "1.0"):
+                     (synthetic_pe() if name.endswith((".exe", ".dll")) else b"") + b"synthetic tool\n"
+                     for name in BUNDLE_REQUIRED_FILES if name.startswith("msys64/")}
+            for name, data in {".PKGINFO": b"pkgname = msys64\npkgver = 1\n", **tools}.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        for packed, kind in ((path, "zip"), (package, "tar.gz")):
+            artifacts.append({**pin(packed), "install_subdir": packed.parent.name, "archive_format": kind,
                               "license": "GPL-3.0-or-later", "source": "example"})
         manifest = self.source / "assets/prereq_manifest.json"
         manifest.write_text(json.dumps({"sources": [pin(cached)], "artifacts": artifacts}), encoding="utf-8")
@@ -2931,8 +2944,17 @@ class OfflineRebuildTests(unittest.TestCase):
                 date_time = stage_install._zip_date_time(_EPOCH + 2)
             return zip_info(name, date_time, **kwargs)
 
-        with mock.patch.object(stage_install, "_zip_info", dated):
+        # The packer's own audit refuses it, inside a packed archive too (#4266).
+        with mock.patch.object(stage_install, "_zip_info", dated), \
+                self.assertRaisesRegex(stage_install.InstallError, "ARTIFACT_ZIP_BYTES"):
             self._stage()
+
+    def test_a_zip_date_other_than_the_records(self):
+        self._stage()
+        path = self.root / "record.json"
+        record = json.loads(path.read_bytes())
+        record["source_date_epoch"] += 2
+        path.write_text(json.dumps(record), encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "REBUILD_RECORD_MISMATCH: wrong ZIP date"):
             self._verify()
 
@@ -3027,10 +3049,10 @@ class OfflineRebuildTests(unittest.TestCase):
             files = [(info, archive.read(info)) for info in archive.infolist()]
         with zipfile.ZipFile(path, "w") as archive:
             for info, data in files:
-                if info.filename == "source/Makefile":
+                if info.filename == "source/assets/prereq_manifest.json":  # one that the ZIP doesn't hold packed
                     data = b"~PSP" + data[4:]
                 archive.writestr(info, data)
-        self._check(commit, "ARTIFACT_GUEST_CONTENT: source/Makefile")
+        self._check(commit, "ARTIFACT_GUEST_CONTENT: source/assets/prereq_manifest.json")
 
     def test_archived_build_output_is_refused(self):
         (self.source / "build").mkdir(parents=True)

@@ -83,6 +83,15 @@ def _build(source: Path, work: Path, commit: str) -> None:
     print(result.stdout, end="")
 
 
+def _unpack(layout: Path) -> None:
+    """Put the packed source tree and build tools where the launcher unpacks them (#4266). The audit read them all."""
+    for name in publish_audit.ARTIFACT_PACKS:
+        with zipfile.ZipFile(layout / name) as archive:
+            archive.extractall(layout)
+        (layout / name).unlink()
+    (layout / publish_audit.ARTIFACT_UNPACK_LIST).unlink()
+
+
 def _verify(args: argparse.Namespace, work: Path) -> None:
     reference = publish_audit.load_artifact_reference(args.artifact_reference)
     if args.revision != reference.source_commit:
@@ -109,11 +118,13 @@ def _verify(args: argparse.Namespace, work: Path) -> None:
             raise RuntimeError("REBUILD_RECORD_MISMATCH: wrong ZIP date")
         archive.extractall(layout)
     files, empty = stage_install._stage_tree(layout)
-    total = sum(p.size for p in reference.files.values())
-    summary = stage_install._portable_summary(layout, package, files, empty, total, epoch, args.revision)
+    total = sum(path.stat().st_size for _name, path in files)
+    summary = stage_install._portable_summary(layout / publish_audit.ARTIFACT_SUMS, package, len(files), empty, total, epoch,
+                                              args.revision)
     summary.update(zip=str(args.package), zip_bytes=package.stat().st_size)
     if record != json.loads(stage_install.portable_zip_record(summary)):
         raise RuntimeError("REBUILD_RECORD_MISMATCH: check the portable ZIP record")
+    _unpack(layout)
     binary = layout / "bin"
     stage_runtime_dlls.verify_runtime_manifest(binary)
     index = json.loads((binary / "THIRD_PARTY_NOTICES/index.json").read_bytes())
