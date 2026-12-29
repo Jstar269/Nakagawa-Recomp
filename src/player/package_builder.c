@@ -6036,19 +6036,34 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
     session->prerequisite_install_complete = false;
 }
 
-/* Make and the compiler run in their own processes. Include the package cache
-   folder (nk_core/package_cache.py, 16 hex digits) before any tool starts. The longest
-   name in it is the stamp of the title's settings (mk/title_config.mk), which Python copies
-   into a folder of its own there first (_promote_package in title_codegen_plan.py). */
+/* Whether Make builds in this folder itself. For a path with a space or a special character, and
+   for a long one, title_codegen_plan.py uses another folder (_make_unsafe, _too_long_for_make). */
+static bool package_folder_suits_make(const char *path) {
+    if (strlen(path) + 85u >= 260u) return false;
+    for (const unsigned char *c = (const unsigned char *)path; *c; c++)
+        if (*c <= ' ' || *c >= 0x80u || strchr("$%#&|<>^',;`()=[]{}*?", *c)) return false;
+    return true;
+}
+
+/* Make, the compiler and Python run in their own processes, so check the longest names they use
+   before any of them starts. In the package cache (nk_core/package_cache.py, 16 hex digits) that is
+   the stamp of the title's settings (mk/title_config.mk). A package that was built in another folder
+   is first copied to a new one beside its own (_promote_package in title_codegen_plan.py).
+   The longest name of a tool download has 145 characters below the data folder. */
 const char *package_builder_path_problem(const char *root, const char *disc_id) {
-    char build[NK_MAX_PATH * 2], name[NK_MAX_PATH * 2];
+    char build[NK_MAX_PATH * 2], stamp[NK_MAX_PATH * 2], tool[NK_MAX_PATH * 2];
     int n = snprintf(build, sizeof(build), "%s/cache/packages/%s/entries/0000000000000000/package",
                      root, disc_id);
-    int longest = snprintf(name, sizeof(name), "%s/cache/packages/%s/entries/0000000000000000/"
-                           ".package.staging-00000000/.title-config-%064d", root, disc_id, 0);
-    if (n < 0 || longest < 0 || (size_t)longest >= sizeof(name) ||
+    const char *folder = package_folder_suits_make(build) ? "package" : ".package.staging-00000000";
+    int longest = snprintf(stamp, sizeof(stamp),
+                           "%s/cache/packages/%s/entries/0000000000000000/%s/.title-config-%064d",
+                           root, disc_id, folder, 0);
+    int download = snprintf(tool, sizeof(tool), "%s/%0144d", root, 0);
+    if (n < 0 || longest < 0 || (size_t)longest >= sizeof(stamp) ||
+        download < 0 || (size_t)download >= sizeof(tool) ||
         nk_platform_external_path_too_long(build, true) ||
-        nk_platform_external_path_too_long(name, false))
+        nk_platform_external_path_too_long(stamp, false) ||
+        nk_platform_external_path_too_long(tool, false))
         return "The path to your data folder is too long to build a game. "
                "Use a shorter one, such as C:\\Nakagawa.";
     return NULL;

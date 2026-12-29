@@ -759,6 +759,27 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         for path in leftovers:
             self.assertFalse(path.exists(), path)
 
+    def test_the_launcher_checks_the_longest_name_of_a_tool_download(self) -> None:
+        """#6050: without Windows' long paths a longer name stops the download half way, so
+        package_builder_path_problem (src/player/package_builder.c) counts it before a build starts."""
+        from nk_core import prereq_fetcher
+
+        with patch.object(prereq_fetcher, "_extract_zip", side_effect=InterruptedError) as unpack, \
+                self.assertRaises(InterruptedError):
+            install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        folders = [Path(folder).relative_to(self.root).as_posix() for folder in unpack.call_args.args[2:4]]
+        self.assertEqual({len(folder) for folder in folders}, {len("prerequisites/.staging/12345678")})
+        # GCC 16.2's longest header, and the longest archive of the pinned tools.
+        names = [folders[0] + "/ucrt64/include/c++/16.2.0/ext/pb_ds/detail/cc_hash_table_map_/"
+                 "constructor_destructor_no_store_hash_fn_imps.hpp"]
+        manifest = json.loads((REPO_ROOT / "assets" / "prereq_manifest.json").read_text(encoding="utf-8"))
+        names += [f"prerequisites/downloads/{item['id']}/{item['filename']}" for item in manifest["artifacts"]]
+        check = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8").split(
+            "const char *package_builder_path_problem(", 1)[1].split("\n}\n", 1)[0]
+        counted = re.search(r'"%s/%0(\d+)d"', check)
+        assert counted is not None
+        self.assertEqual(max(map(len, names)), int(counted[1]), max(names, key=len))
+
     def test_cancel_before_install_leaves_no_component_files(self) -> None:
         item = self.item()
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
@@ -778,7 +799,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
 
         def cancel_during_copy() -> bool:
             # Once the program itself is being unpacked, however often the download asked.
-            return any(self.root.glob("prerequisites/.staging/*/payload/python314/python.exe"))
+            return any(self.root.glob("prerequisites/.staging/*/python314/python.exe"))
 
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
             install_items({"artifacts": [item]}, self.root, allow_http=True,

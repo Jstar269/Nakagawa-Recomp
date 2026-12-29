@@ -999,12 +999,10 @@ def _install_artifacts(
             and _is_running_executable(python_root / "python.exe")
         )
         staging_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f"{item['id']}-", dir=staging_root) as temporary:
-            item_stage = Path(temporary)
-            staged_payload = item_stage / "payload"
-            staged_notices = item_stage / "notices"
-            staged_payload.mkdir()
-            staged_notices.mkdir()
+        # Short names: Windows may allow only 259 characters, and one of GCC's headers has 110 below here.
+        with tempfile.TemporaryDirectory(prefix="", dir=staging_root) as payload, \
+                tempfile.TemporaryDirectory(prefix="", dir=staging_root) as notices:
+            staged_payload, staged_notices = Path(payload), Path(notices)
             if format_name == "zip":
                 notice_paths = _extract_zip(item, archive, staged_payload,
                                             staged_notices, cancelled)

@@ -3180,6 +3180,7 @@ The player and game use long Windows paths for saves even when **Enable Win32 lo
 Leave room for save names and backups within the player's 511-byte UTF-8 path limit.
 For example, a backup can add 71 characters to the data folder path.
 With long paths off, building a game needs a data folder path of at most 104 characters.
+A path without spaces, accents or special characters may have 114.
 A game's program needs a path of at most 259 characters then.
 Choose a data folder near the top of a drive to leave more room.
 

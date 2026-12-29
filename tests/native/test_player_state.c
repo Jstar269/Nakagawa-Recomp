@@ -31414,13 +31414,20 @@ static void test_long_player_paths(void) {
     assert(session->is_failed && !session->is_building && nk_platform_path_missing(dir));
     assert(!strcmp(session->failure_boundary, "The path to your data folder is too long to build a game. "
                    "Use a shorter one, such as C:\\Nakagawa."));
-    /* The longest name that a build makes counts, not only its folder. */
-    char data[106] = "C:/";
-    memset(data + 3, 'd', sizeof(data) - 4u);
-    data[sizeof(data) - 1u] = '\0';
-    assert(package_builder_path_problem(data, "TEST00001") != NULL);
-    data[104] = '\0';
-    assert(package_builder_path_problem(data, "TEST00001") == NULL);
+    /* The longest name that a build makes counts, not only its folder. A path that Make can't take
+       gets a longer folder name there, so it has less room. */
+    static const struct { size_t length; const char *tail; bool fits; } folders[] = {
+        {115u, "", false}, {114u, "", true}, {110u, "", true}, {110u, " d", false},
+        {105u, " d", false}, {104u, " d", true}, {105u, "#", false}, {106u, "\xC3\xA9", false},
+    };
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        char data[128];
+        size_t tail = strlen(folders[i].tail);
+        memset(data, 'd', sizeof(data));
+        memcpy(data, "C:/", 3u);
+        memcpy(data + folders[i].length - tail, folders[i].tail, tail + 1u);
+        assert((package_builder_path_problem(data, "TEST00001") == NULL) == folders[i].fits);
+    }
     /* A log folder of 511 bytes leaves no room for a log's name. The example is a Windows folder. */
     char logs[NK_MAX_PATH];
     memset(logs, 'l', sizeof(logs) - 1u);

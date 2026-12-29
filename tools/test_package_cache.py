@@ -3283,11 +3283,11 @@ class PackageCacheTests(unittest.TestCase):
         self.assertNotEqual(package_cache.cache_entry_key(other), entry.name)
 
     def test_the_launcher_checks_the_longest_name_of_a_build(self) -> None:
-        """#6040: package_builder_path_problem (src/player/package_builder.c) refuses a data folder before any
-        tool starts. It spells the longest name itself: the settings stamp in the folder that
-        _promote_package fills beside the package."""
-        check = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8").split(
-            "const char *package_builder_path_problem(", 1)[1].split("int longest = ", 1)[1].split(";", 1)[0]
+        """#6040, #6050: package_builder_path_problem (src/player/package_builder.c) refuses a data folder
+        before any tool starts. It spells the longest name itself: the settings stamp in the package's folder, or
+        in the one that _promote_package fills beside it when Make could not build in the package's folder."""
+        source = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+        check = source.split("const char *package_builder_path_problem(", 1)[1].split("\n}\n", 1)[0]
         with mock.patch.object(tempfile, "mkdtemp", side_effect=InterruptedError) as made, \
                 self.assertRaises(InterruptedError):
             title_codegen_plan._promote_package(self.root / "work", self.root / "package")
@@ -3296,10 +3296,29 @@ class PackageCacheTests(unittest.TestCase):
         key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
         root = self.root.resolve()
         entry = package_cache.cache_entry_root(package_cache.cache_root(root, "TEST00001"), key)
-        longest = entry.parent / ("0" * len(entry.name)) / (made.call_args.kwargs["prefix"] + "0" * 8) / (
-            ".title-config-" + "0" * hashlib.sha256().digest_size * 2)
-        self.assertEqual("".join(re.findall(r'"([^"]*)"', check)) % (root.as_posix(), "TEST00001", 0),
-                         longest.as_posix())
+        folders = re.search(r'package_folder_suits_make\(build\) \? "([^"]*)" : "([^"]*)";', check)
+        spelled = re.search(r'int longest = snprintf\(stamp, sizeof\(stamp\),\s*"([^"]*)"', check)
+        assert folders is not None and spelled is not None
+        self.assertEqual(folders.groups(), ("package", made.call_args.kwargs["prefix"] + "0" * 8))
+        for folder in folders.groups():
+            longest = entry.parent / ("0" * len(entry.name)) / folder / (
+                ".title-config-" + "0" * hashlib.sha256().digest_size * 2)
+            self.assertEqual(spelled[1] % (root.as_posix(), "TEST00001", folder, 0), longest.as_posix())
+
+        # The launcher and the planner agree on the paths that Make can build in.
+        suits = source.split("static bool package_folder_suits_make(", 1)[1].split("\n}\n", 1)[0]
+        special = re.search(r'strchr\("([^"]*)", \*c\)', suits)
+        room = re.search(r"strlen\(path\) \+ (\d+)u >= (\d+)u", suits)
+        assert special is not None and room is not None
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(sys, "platform", "win32"):
+            unsafe = {chr(code) for code in range(0x21, 0x7f)
+                      if title_codegen_plan._make_unsafe("C:/d" + chr(code))}
+            others = [title_codegen_plan._make_unsafe("C:/d" + char) for char in (" ", "\t", "\u00e9")]
+            last = int(room[2]) - int(room[1]) - 1
+            long = [title_codegen_plan._too_long_for_make("d" * length) for length in (last, last + 1)]
+        self.assertEqual(set(special[1]), unsafe)
+        self.assertEqual(others, [True] * 3)
+        self.assertEqual(long, [False, True])
 
     def test_cache_cleanup_is_bounded_and_preserves_protected_entry(self) -> None:
         cache_root = package_cache.cache_root(self.root / "user-data", "TEST00001")
