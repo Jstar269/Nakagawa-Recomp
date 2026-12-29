@@ -65,20 +65,39 @@ Beside the host kind, `nk_platform_device_form()` says what kind of device the p
 phone or tablet, TV, or unknown. A Steam Deck is a Linux PC to the host kind, and a phone and a TV box are both
 Android. The answer is decided once, from what the system reports locally: on Linux the DMI board vendor and
 product name in `/sys/devices/virtual/dmi/id/` (Valve's `Jupiter` and `Galileo` are the Steam Deck), and Steam's
-own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM`, which the app sets to `tv` when
-`UiModeManager` reports a TV or the device has a TV home screen (leanback), else a phone or tablet. Nothing is sent
-anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and is tested on every host
+own `SteamDeck=1` on any desktop system. Nothing is sent anywhere.
+
+On Android the app sets `NK_ANDROID_DEVICE_FORM` before the first screen. TV mode or a TV home screen (leanback)
+wins (`tv`). `handheld` has two signs, and either is enough:
+
+- The player is held in the device's one landscape: the rule for the screen's direction (`handheldLandscape`, #5470).
+- A touch screen comes with a built-in gamepad. The same input device must be real, internal and report gamepad
+  buttons, a stick or D-pad, and at least one of A, B, X or Y.
+
+Everything else keeps the phone or tablet default (`touch`).
+
+Android's [InputDevice.isExternal()](https://developer.android.com/reference/android/view/InputDevice#isExternal())
+works even for a pad connected before launch. AOSP's
+[EventHub](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/reader/EventHub.cpp)
+reads [device.internal](https://source.android.com/docs/core/interaction/input/input-device-configuration-files)
+from the device configuration. Without that setting, USB and Bluetooth count as external and other buses as
+internal. A built-in USB pad needs `device.internal = 1` from the maker to count as internal.
+Android [reported the Retroid Pocket Duo's own pad as external](https://github.com/Jstar269/Nakagawa-Recomp/pull/5479):
+there the first sign decides. A small tablet with a landscape home screen and a pad attached at the start passes it
+too, and then has both a fixed direction and larger text.
+
+The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and is tested on every host
 (`shared-helpers-selftest`). Unknown keeps today's behaviour.
 
 Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
 launcher's layout, and lets a handheld's own buttons lead the launcher's prompts until a key is pressed. The words are
 the same everywhere: the launcher and the game call the machine "this device" (#4319). A first start on a handheld or
 a TV uses Large text (125), and a TV starts with the on-screen touch pad off; Settings and the Controls page change
-both. What the host can do, such as build a game, never goes by the form. The plan, one small change at a time:
+both. An existing settings file keeps its text size, or Standard if it has no size.
+What the host can do, such as build a game, never goes by the form. The plan, one small change at a time:
 
 1. Windows handhelds from their SMBIOS strings, read by the Windows backend;
-2. Android gaming handhelds, which count as a phone today;
-3. the updater's choice of release file, where a form needs its own.
+2. the updater's choice of release file, where a form needs its own.
 
 ## Port steps and status
 

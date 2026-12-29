@@ -224,9 +224,9 @@ final class NakagawaHost {
      * This device's {@link #handheldLandscape(int[], boolean, boolean, int)}. Decided once in each
      * process, so a controller connected or removed later never turns the screen.
      */
-    static synchronized int deviceLandscape(Activity activity) {
+    static synchronized int deviceLandscape(Context context) {
         if (sHandheldLandscape == null) {
-            PackageManager packages = activity.getPackageManager();
+            PackageManager packages = context.getPackageManager();
             sHandheldLandscape = handheldLandscape(systemHomes(packages), hasGamepad(),
                     packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY),
                     Resources.getSystem().getConfiguration().smallestScreenWidthDp);
@@ -409,11 +409,27 @@ final class NakagawaHost {
     }
 
     /**
-     * What nk_platform_device_form() is told (#5109): "tv" on a TV, by the mode it runs in or, for
-     * a box that doesn't report the mode, by its TV home screen, else "touch".
+     * What nk_platform_device_form() is told (#5109): "tv" on a TV, by the mode it runs in or, for a
+     * box that doesn't report the mode, by its TV home screen. "handheld" where the player is held in
+     * the device's one landscape ({@link #handheldLandscape}) or a touch screen comes with a pad the
+     * system calls built in. Else "touch": a pad that is only connected doesn't make a handheld.
      */
-    static String deviceForm(int uiMode, boolean leanback) {
-        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION || leanback ? "tv" : "touch";
+    static String deviceForm(int uiMode, boolean leanback, boolean oneLandscape, boolean touchscreen) {
+        if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION || leanback) return "tv";
+        if (oneLandscape) return "handheld";
+        if (!touchscreen) return "touch";
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device == null || device.isVirtual() || device.isExternal()) continue;
+            if (!device.supportsSource(InputDevice.SOURCE_GAMEPAD)) continue;
+            if (!device.supportsSource(InputDevice.SOURCE_JOYSTICK)
+                    && !device.supportsSource(InputDevice.SOURCE_DPAD)) continue;
+            for (boolean present : device.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y)) {
+                if (present) return "handheld";
+            }
+        }
+        return "touch";
     }
 
     /**
@@ -439,7 +455,9 @@ final class NakagawaHost {
         UiModeManager modes = context.getSystemService(UiModeManager.class);
         setenv("NK_ANDROID_DEVICE_FORM", deviceForm(
                 modes == null ? Configuration.UI_MODE_TYPE_UNDEFINED : modes.getCurrentModeType(),
-                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)));
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK),
+                deviceLandscape(context) != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)));
         String apk = apkStamp(context);
         String stamp = apk != null ? apk : "unknown";
         File stampFile = new File(app, ".unpacked");

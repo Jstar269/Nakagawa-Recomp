@@ -1392,7 +1392,7 @@ typedef struct {
     const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
     const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
     const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
-    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
+    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv", "handheld" or "touch" */
 } NkDeviceFacts;
 
 /* True when fact, its trailing whitespace ignored, is exactly word. */
@@ -1408,7 +1408,7 @@ static inline bool nk_device_fact_is(const char *fact, const char *word) {
 
 /* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
    Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
-   Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
+   Android device a TV or handheld when the launcher says so, else a phone or tablet; anything else unknown.
    Trailing whitespace in a fact is ignored, as /sys files end with a newline. Inline, so a
    harness that builds one platform file alone links nothing more. */
 static inline int nk_device_form_from(const NkDeviceFacts *facts) {
@@ -1425,7 +1425,9 @@ static inline int nk_device_form_from(const NkDeviceFacts *facts) {
             }
             return NK_DEVICE_DESKTOP;
         case NK_HOST_ANDROID:
-            return nk_device_fact_is(facts->android_form, "tv") ? NK_DEVICE_TV : NK_DEVICE_PHONE_OR_TABLET;
+            if (nk_device_fact_is(facts->android_form, "tv")) return NK_DEVICE_TV;
+            if (nk_device_fact_is(facts->android_form, "handheld")) return NK_DEVICE_HANDHELD;
+            return NK_DEVICE_PHONE_OR_TABLET;
         default:
             return NK_DEVICE_UNKNOWN;
     }
