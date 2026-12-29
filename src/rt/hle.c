@@ -4107,7 +4107,7 @@ unsigned sr_hle_test_module_count(void) { return (unsigned)s_nloaded_modules; }
 /* -1 when no live record has the UID; else whether host HLE serves its exports. */
 int sr_hle_test_module_host_served(uint32_t uid) {
     LoadedModule *mod = find_loaded_module(uid);
-    return mod ? mod->host_served : -1;
+    return mod ? mod->exports == MODULE_EXPORTS_HOST : -1;
 }
 int sr_hle_test_started_image_count(void) {
     return atomic_load_explicit(&s_prx_started_count, memory_order_acquire);
