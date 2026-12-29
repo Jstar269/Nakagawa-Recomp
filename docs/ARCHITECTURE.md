@@ -936,7 +936,10 @@ in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the bou
 meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
 frame further out (#4301). When the continuation ends, the call's end check looks at the record
 again; a second landing in the same frame is another turn of that loop, so a guest that throws
-and catches in a loop uses no more host stack. The exception is an `_Unwind_Resume` that runs in the
+and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
+a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
+throw or a longjmp out of the handler stops the run by name. The exception to the loop is an
+`_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
 for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word

@@ -1588,6 +1588,10 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
     (void)s; (void)target; (void)sp;
     return 0;
 }
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp) {
+    (void)s; (void)entry_sp; (void)sp;
+    return 0;
+}
 int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc) {
     (void)s; (void)target; (void)resume_pc;
     return 0;

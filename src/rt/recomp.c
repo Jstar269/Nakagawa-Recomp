@@ -2871,6 +2871,21 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
     return 0;
 }
 
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp) {
+    const size_t floor = sr_aot_return_boundary_floor;
+    /* The interrupted code's outermost call bounds its stack: a handler may switch to another. */
+    if (floor == 0u || sr_aot_return_boundaries[0].state != s ||
+        sr_aot_return_boundaries[0].call_sp < sp) {
+        return 0;
+    }
+    if (sr_aot_return_boundary_depth > floor) {
+        /* The handler's own record, or, when the interpreter runs it, that of a call out of its frame. */
+        const SrAotReturnBoundary *first = &sr_aot_return_boundaries[floor];
+        entry_sp = first->resume_pc == SR_HOST_RETURN_PC ? first->call_sp : first->call_sp + 4u;
+    }
+    return sp >= entry_sp;
+}
+
 int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const uint32_t *resume_pc) {
     SrAotReturnBoundary *top = sr_aot_return_boundary_top;
     if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor || top == NULL ||

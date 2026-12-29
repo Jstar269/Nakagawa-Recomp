@@ -3789,7 +3789,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self.assertEqual(fields.get("v1"), _PROBE_SP, output)
 
     def _assert_mutant_fails(self, name, words, iterations, mutate, check, codegen_args=(),
-                             vector=None, timeout=120, may_end=frozenset()):
+                             vector=None, timeout=120, may_end=frozenset(), mode=()):
         """Build and run a mutant; it is killed only when ``check`` holds on runs that ended
         for a semantic reason: the probe finished (rc 0) or the runtime stopped by name
         (rc 1). A hang (rc -1, PROBE_NO_STOP), any other signal or abort, or a probe setup
@@ -3805,7 +3805,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             exe, output = _build_depth_probe(words, work, mutate=mutate, codegen_args=codegen_args,
                                              vector=vector)
             self.assertIsNotNone(exe, f"{name}: MUTANT_BUILD_FAILED (not a semantic kill)\n{output}")
-            results = [_run_depth_probe(exe, n, timeout=timeout) for n in iterations]
+            results = [_run_depth_probe(exe, n, *mode, timeout=timeout) for n in iterations]
         self._judge_mutant(name, results, check, may_end)
 
     def _assert_mutants_fail_at_once(self, *mutants):
@@ -4031,11 +4031,13 @@ class GeneratedCallDepthTests(unittest.TestCase):
             return _run_depth_probe(exe, n, *(hex(labels[m]) if m in labels else m for m in mode),
                                     timeout=60)
 
-    def _assert_caught(self, result, v0):
+    def _assert_caught(self, result, v0, *, by_host=False):
         rc, output, fields = result
         self.assertEqual(rc, 0, output)
         self.assertEqual(fields.get("v0"), v0, output)
         self.assertEqual(fields.get("sp"), _PROBE_SP, output)
+        if not by_host:   # the $sp that F's caller got back, before the caller's own exit hides it
+            self.assertEqual(fields.get("v1"), _PROBE_SP, output)
         self.assertGreater(fields.get("unwinds", 0), 0, output)
 
     def test_a_rethrow_from_a_cleanup_pad_lands_in_the_outer_frame(self):
@@ -4076,7 +4078,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 with self.subTest(loops=loops, interpreted=omitted):
                     self._assert_caught(
                         self._run_throw(_throw_through_cleanups(loops=loops), *omitted,
-                                        mode=("host-entry", "F"), n=n), v0)
+                                        mode=("host-entry", "F"), n=n), v0, by_host=True)
         # An interpreted F that the host enters has no call record to land on: a named stop.
         rc, output, _fields = self._run_throw(_throw_through_cleanups(), "F",
                                               mode=("host-entry", "F"))
@@ -4095,10 +4097,22 @@ class GeneratedCallDepthTests(unittest.TestCase):
 
     def test_a_rethrow_never_leaves_a_callback(self):
         # The kernel runs M as a callback over a thread whose frame is F's size. The pad's
-        # rethrow aims at that interrupted frame, below the callback's floor.
-        rc, output, _fields = self._run_throw(_throw_through_cleanups(), mode=("callback", "M1"))
-        self.assertEqual(rc, 1, output)
-        self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001058", output)
+        # rethrow aims at that interrupted frame, below the callback's floor. An interpreted R
+        # ran the thread's landing pad inside the callback, and the thread ran it again.
+        program = _throw_through_cleanups()
+        site, host = "linked call at 0x00001058", "a host-entered guest body returned to 0x00001028"
+        for omitted, stop in (((), site), (("R1",), site), (("LC1", "R1"), host),
+                              (("M1", "LC1", "T", "U", "R1", "L"), host)):
+            with self.subTest(interpreted=omitted):
+                rc, output, _fields = self._run_throw(program, *omitted, mode=("callback", "M1"))
+                self.assertEqual(rc, 1, output)
+                self.assertIn(f"AOT_RETURN_TARGET_MISMATCH: {stop}", output)
+                self.assertIn("0x00001028", output)
+        # A callback that catches what it throws goes on, whichever tier runs it.
+        for omitted in ((), ("R1",), ("LC1", "R1"), ("F", "M1", "LC1", "T", "U", "R1", "L")):
+            with self.subTest("caught in the callback", interpreted=omitted):
+                rc, output, fields = self._run_throw(program, *omitted, mode=("callback", "F"))
+                self.assertEqual((rc, fields.get("v0")), (0, 0x117), output)
 
     def test_throwing_in_a_loop_needs_no_more_host_stack(self):
         # Every landing ends the one before it, so 100,000 throws need the stack of three. An
@@ -4136,15 +4150,32 @@ class GeneratedCallDepthTests(unittest.TestCase):
             {"recomp.c": ("    while (boundary->unwinding == 3u &&", "    if (boundary->unwinding == 3u &&")},
             lambda r: r[0][0] != 0 or r[0][2].get("v0") != 0x130,
         )
-        # R3: the end check keeps its old pointer to the record, which moved meanwhile: the
-        # second unwind is not seen and M's call returns as if nothing was thrown.
+        # R3: the end check reads the record as it was before the frame ran, as through a pointer
+        # to where the records were (whether growing moves them is up to the C library): the
+        # second unwind is not seen, and M's call returns as if nothing was thrown.
+        call = "    const int result = dispatch_run_interp(s, target, &call, SR_DRAIN_CHAIN);\n"
         self._assert_mutant_fails(
             "R3-the-record-is-not-looked-up-again", _throw_through_cleanups(pad_recurses=4000)[1],
             (0,),
-            {"recomp.c": ("        sr_aot_return_boundary_run_live_frame(s, boundary);\n"
-                          "        boundary = sr_aot_return_boundary_ending(s);\n",
-                          "        sr_aot_return_boundary_run_live_frame(s, boundary);\n")},
-            lambda r: r[0][0] != 0 or r[0][2].get("v0") != 0x117,
+            {"recomp.c": (call, "    const SrAotReturnBoundary before = *boundary;\n" + call +
+                          "    *sr_aot_return_boundary_top = before;\n")},
+            lambda r: r[0][0] == 0 and r[0][2].get("v0") == 0x0DE0,
+        )
+        # R4: the continued call does not owe its $sp, so F's caller gets back another one.
+        owed = " " * 45 + ".owes_entry_sp = 1u,\n"
+        self._assert_mutant_fails(
+            "R4-the-continued-call-owes-no-sp", _throw_through_cleanups()[1], (0,),
+            {"recomp.c": (owed, owed.replace("1u", "0u"))},
+            lambda r: r[0][0] == 0 and r[0][2].get("v0") == 0x117 and r[0][2].get("v1") != _PROBE_SP,
+        )
+        # R5: the interpreter lets a throw out of a callback, which then runs the interrupted pad.
+        labels, words = _throw_through_cleanups()
+        self._assert_mutant_fails(
+            "R5-an-interpreted-throw-leaves-the-callback", words, (0,),
+            {"guest_interp.c": ("(left_frame && sr_aot_return_boundary_in_interrupted_code(",
+                                "(0 && sr_aot_return_boundary_in_interrupted_code(")},
+            lambda r: "guest jr $ra target was 0x00001028" not in r[0][1],
+            codegen_args=(f"--omit-aot=0x{labels['R1']:08x}",), mode=("callback", hex(labels["M1"])),
         )
 
     def test_an_interpreted_longjmp_reaches_the_setjmp_frame(self):
@@ -4173,8 +4204,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
             dict(name="L1-interpreted-return-past-its-call-runs-on",
                  words=_longjmp_into_live_frame(), iterations=(0,),
                  mutate={"guest_interp.c": (
-                     "    return sr_aot_return_boundary_encloses_resume(s, target, sp);",
-                     "    return 0;")},
+                     "    return sr_aot_return_boundary_encloses_resume(s, target, sp) ||",
+                     "    return 0 ||")},
                  check=lambda r: r[0][0] == -1 and r[0][1].startswith("PROBE_NO_STOP"),
                  codegen_args=interpreted_longjmp, timeout=30, may_end={"hang"}),
             # L2: only the innermost live call counts. The entry's call to F lies below the site

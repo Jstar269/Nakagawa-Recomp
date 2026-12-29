@@ -2343,6 +2343,11 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target);
  * interpreter runs for, to that call's caller (#2016). */
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp);
 
+/* 1 when a callback or interrupt handler runs and `sp` is in a frame of the code it interrupted.
+ * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
+ * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301). */
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
+
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as
  * SR_AOT_RETURN_CAPTURE does for a native one, so that call's end check resolves it as it
  * does for native code (#2016). With `resume_pc`, only on a call that resumes there. Returns 0

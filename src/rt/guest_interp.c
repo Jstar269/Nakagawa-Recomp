@@ -2162,13 +2162,17 @@ static void note_step_return(int tail_step, int loaded_sp, uint32_t release_sp) 
  * enclosing live native linked call, with $sp back at or above that call's entry $sp, so the
  * callee of that call has released its frame. A longjmp into a native frame ends this way:
  * the interpreter runs the rest of that frame, then returns from it to its caller, a call
- * the interpreter's own boundary does not name. Any other target is ordinary guest control
+ * the interpreter's own boundary does not name. So does one out of a callback or an interrupt
+ * handler, into the code it interrupted, by a run that left its frame (`left_frame`): a throw or
+ * a longjmp, whose target no resume PC names (#4301). Any other target is ordinary guest control
  * flow, which the interpreter follows: a callee that points $ra at a trampoline, or the
  * return of a call the interpreter ran inline. */
 static int interp_returns_past_its_call(CpuState *s, const SrGuestInterpCallBoundary *boundary,
-                                        uint32_t target, uint32_t sp) {
+                                        uint32_t target, uint32_t sp, int left_frame) {
     if (boundary != NULL && target == boundary->resume_pc) return 0;
-    return sr_aot_return_boundary_encloses_resume(s, target, sp);
+    return sr_aot_return_boundary_encloses_resume(s, target, sp) ||
+           (left_frame && sr_aot_return_boundary_in_interrupted_code(
+                              s, boundary != NULL ? boundary->entry_sp : UINT32_MAX, sp));
 }
 
 /* SR_DISPLOG, read once: the interpreter is entered on every interpreted dispatch, so it
@@ -2526,7 +2530,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * its own continuation. Under any other call boundary that caller is this run's
              * own, so it is the named mismatch stop a native callee of that call gets. */
             if ((opcode >> 21) == 31u && (opcode & 0x3fu) == 0x08u &&
-                interp_returns_past_its_call(s, boundary, transfer.target, s->r[29])) {
+                interp_returns_past_its_call(s, boundary, transfer.target, s->r[29], loaded_sp)) {
                 if (log_dispatch) {
                     fprintf(stderr,
                             "GUEST_INTERP_RETURN_ELSEWHERE pc=0x%08" PRIx32 " target=0x%08" PRIx32
