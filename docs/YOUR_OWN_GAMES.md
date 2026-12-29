@@ -301,8 +301,10 @@ Experimental entries require the manifest from their saved profile.
 
 ## Authentic limits
 
-At the start of an Authentic run, the log lists these limits under `AUTHENTIC:`.
-In the tests below, a Vulkan colour can differ from the PSP by one or two steps per channel.
+Authentic comes close to a PSP, but a few things still differ. The log lists them at the start of each run, in lines
+that begin with `AUTHENTIC:`.
+
+**Colours.** With Vulkan, a colour can be one or two steps off in these tests:
 
 - Blending colours — `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`.
 - Mixing a texture with a colour — `tf-mod-rgb`, `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`,
@@ -311,11 +313,11 @@ In the tests below, a Vulkan colour can differ from the PSP by one or two steps 
 - Highlights on a texture — `sp-one`.
 - Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
 
-The processor and graphics chip (GE) follow the host clock by default.
-`SR_GE_TIMING=1` turns on the PSP timing model for the GE alone.
-Memory Stick reads have no added delay. Disc read times are estimates.
-When Vulkan hands a draw to the software renderer, the log names each reason the first time it occurs.
-Enhanced and Ace skip these notes.
+**Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
+graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.
+
+When Vulkan can't draw something and the software renderer takes over, the log gives each reason once. Enhanced and
+Ace don't write these lines.
 
 ## Graphics presets
 

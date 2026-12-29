@@ -2657,10 +2657,10 @@ def _stage_runtime_assets(package_dir: Path, *, target: str = "host") -> None:
         except stager.StagingCollisionError as exc:
             raise PackageBuildError(str(exc)) from exc
         except stager.StageError as exc:
-            print(f"warning: the readable UI font runtime was not staged: {exc}. "
-                  "This package runs without its in-game UI (Ace text, readout and "
-                  "notices). Install the MSYS2 UCRT64 sdl3-ttf package, then build "
-                  "again.", file=sys.stderr)
+            print(f"warning: SDL3_ttf.dll couldn't be added to this package: {exc}. "
+                  "Without it, the game either won't start or runs without Nakagawa's "
+                  "menus and messages. Install the MSYS2 UCRT64 sdl3-ttf package, then "
+                  "build again.", file=sys.stderr)
 
 
 def _installed_package_cache_references(

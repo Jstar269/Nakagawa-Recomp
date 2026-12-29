@@ -35,8 +35,8 @@ toward v0.1.1, and its builds call themselves `0.1.1-dev`.
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
 - PGD-protected files on a disc image you added are read in memory, automatically, with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
   every runtime build links the disc PGD reader `src/rt/pgd.c`, which takes the per-file key from the
-  game at run time and writes no decrypted file. Console-bound PGD files also need
-  [your PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id).
+  game at run time and writes no decrypted file. Game files locked to one PSP also need
+  [that PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id).
   The decrypt-only subset of amctrl in `src/core/nk_psp_amctrl.c` checks the PGD MACs and
   turns the PSN release of a UMD game (NPUMDIMG) into its disc image
   ([`docs/SETUP.md`](SETUP.md#encrypted-executables)). The derived PGF reader `src/rt/pgf.c` was retired on

@@ -780,20 +780,20 @@ fullscreen; an **Open folder** button; **Add to Steam**; the desktop entry start
 
 ### Steam Deck and Steam Input
 
-Nobody has tried the Linux archive on a Steam Deck in Desktop Mode or Game Mode.
-To try it, [build the game in a container](#build-games-on-a-read-only-system) in Desktop Mode.
-Leave the container, quit Steam and choose **Add to Steam** on the game's page in Nakagawa.
-Restart Steam and open the shortcut in Game Mode with a gamepad layout.
+Nobody has tried Nakagawa's Linux version on a Steam Deck yet. If you want to be the first:
 
+1. In Desktop Mode, [build the game in a container](#build-games-on-a-read-only-system).
+2. Leave the container, quit Steam and choose **Add to Steam** on the game's page in Nakagawa.
+3. Start Steam again and open the game in Game Mode with a gamepad layout.
+
+The back buttons may need a key of their own.
 [Yakumo's Deck notes](https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/README.md#steam-deck)
-describe a Steam Input virtual gamepad that lacks the back buttons.
-To try a back button, set L4, L5, R4 or R5 to a keyboard key in Steam's layout.
-For example, `X` on the keyboard sends Cross with Nakagawa's default controls.
-Nobody has tested this mapping in Nakagawa.
+say that Steam's virtual gamepad doesn't have them. In Steam's layout, set L4, L5, R4 or R5 to a keyboard key.
+`X`, for example, is Cross in Nakagawa. Nobody has tested this yet.
 
-In [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166), give your SteamOS version and report the build
-and launch separately. In both modes, check controller focus, entering and leaving fullscreen, suspend and resume,
-and loading a save after you quit and restart.
+Then tell us in [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166) how it went. Give your SteamOS
+version, and say whether the build worked and whether the game started. In both modes, please try the controller,
+fullscreen on and off, suspend and resume, and loading a save after a restart.
 
 ### Build games on a read-only system
 
@@ -2849,12 +2849,16 @@ one; on any mismatch the file is deleted. A release without both signatures or a
 gets no download from the player: the Updates page offers the release page instead. A signature that doesn't match
 or that was made with another key gets no download either, and the page then doesn't offer the release page.
 
-**Android (Experimental).** Choose **Check for updates**, **Download**, then **Install**. On a connection that
-may cost money, Nakagawa asks before it downloads. The first time, Android asks you to allow Nakagawa to install
-apps: turn it on, go back and choose **Install** again. Then Android asks you to confirm the update. If you say
-no, nothing changes and **Install** stays. If Android closed Nakagawa meanwhile, open it, check and download
-again. Android takes an update only if it is signed with the same key as your copy. If it refuses for that
-reason, don't uninstall your copy to get past it: you can lose your library and saves.
+**Android (Experimental).** Choose **Check for updates**, **Download**, then **Install**, and confirm when Android
+asks. On a connection that may cost money, Nakagawa asks before it downloads.
+
+The first time, Android asks you to allow Nakagawa to install apps. Turn it on, go back and choose **Install**
+again. If Android closed Nakagawa, open it, check and download again.
+
+If you say no to the update, nothing changes and **Install** stays.
+
+Android takes an update only if it is signed with the same key as your copy. If it refuses for that reason, don't
+uninstall your copy. You can lose your library and saves.
 
 **Windows and Linux.** **INSTALL** unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
@@ -3194,13 +3198,17 @@ newest log lines, and **Copy details** puts them on the clipboard with the versi
 
 ### Windows host pitfalls
 
-The player and game use long Windows paths for saves even when **Enable Win32 long paths** is off.
-Leave room for save names and backups within the player's 511-byte UTF-8 path limit.
-For example, a backup can add 71 characters to the data folder path.
-With long paths off, building a game needs a data folder path of at most 104 characters.
-A path without spaces, accents or special characters may have 114.
-A game's program needs a path of at most 259 characters then.
-Choose a data folder near the top of a drive to leave more room.
+Windows limits how long a folder path can be. Choose a data folder near the top of a drive, such as
+`C:\Nakagawa`, to leave room for saves and builds.
+
+If **Enable Win32 long paths** is off in Windows:
+
+- To build games, the path of your data folder can have at most 104 characters, or 114 if it has no spaces,
+  accents or special characters.
+- The path of a game's program can have at most 259 characters.
+
+Saves work with longer paths either way. The limit there is 511 bytes, and a backup can add 71 characters to the
+path of your data folder.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |

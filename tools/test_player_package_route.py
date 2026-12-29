@@ -5050,7 +5050,7 @@ class TestRuntimeDllStaging(unittest.TestCase):
             self.assertTrue((package / "vulkan-1.dll").is_file())
             self.assertIn("SDL3_ttf.dll could not be resolved", stderr.getvalue())
             self.assertNotIn("bitmap fallback", stderr.getvalue())
-            self.assertIn("runs without its in-game UI", stderr.getvalue())
+            self.assertIn("SDL3_ttf.dll couldn't be added to this package", stderr.getvalue())
             self.assertIn("sdl3-ttf", stderr.getvalue())
 
     def test_stage_runtime_dlls_file_vs_directory_collision_raises_stage_error(self) -> None:

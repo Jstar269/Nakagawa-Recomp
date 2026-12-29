@@ -135,11 +135,11 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 ## Try the free showcase demo
 
-F-Droid reviewers can try the [3D showcase](SHOWCASE.md) without a commercial game or firmware.
-On a Linux PC with [PSPDEV](SETUP.md#linux-headless-showcase), the desktop player and the
-[Android build tools](#build-the-package-on-the-pc-experimental), run this from the checkout.
-Use a separate test disc ID because the app reserves `TEST00007` for the bundled demo and
-doesn't accept an imported package for it.
+F-Droid reviewers can try the app with our free [3D demo](SHOWCASE.md). You need no commercial game and no firmware.
+
+You need a Linux computer with [PSPDEV](SETUP.md#linux-headless-showcase), the desktop version of Nakagawa and the
+[Android build tools](#build-the-package-on-the-pc-experimental). Run this in the source folder. The demo gets the
+test ID `TEST80006`, because the app keeps `TEST00007` for the demo that comes with it.
 
 ```bash
 python tests/fixtures/showcase/showcase.py build-prx --out-dir build/review
@@ -155,16 +155,17 @@ showcase.write_iso(out / "TEST80006.iso", "TEST80006", scene["display_name"],
 PY
 ```
 
-1. Add `build/review/TEST80006.iso` to the PC player's library. Expect **Not tested yet** for this test ID.
-   Replace `app.apk` with the path to the arm64 APK you installed on the device and run
-   `python tools/nk_cli.py build-package TEST80006 --target android --android-apk app.apk`.
-2. Find `exports/android/TEST80006/TEST80006.nkandroid` in the PC's Nakagawa data folder.
-   Copy that file and the ISO from step 1 to Downloads on the device over USB. In the app, select
-   **Choose a disc image**, pick the ISO and choose **Add to library**.
-3. On the game's page, select **Choose exported file**, pick the `.nkandroid` file you built, confirm
-   **Add** and choose **Import and play**.
-4. Look for a lit, checkered cube turning on a dark background. Move the stick to turn it, press
-   **Cross** for a tone and **Start** to exit. This import route still needs a device check.
+1. Add `build/review/TEST80006.iso` to the library on the computer. It shows **Not tested yet**, which is normal for
+   a test ID. Then run `python tools/nk_cli.py build-package TEST80006 --target android --android-apk app.apk`, with
+   the path of the APK you installed in place of `app.apk`.
+2. Copy the ISO and `exports/android/TEST80006/TEST80006.nkandroid` from Nakagawa's data folder to Downloads on the
+   device. In the app, select **Choose a disc image**, pick the ISO and choose **Add to library**.
+3. On the game's page, select **Choose exported file**, pick the `.nkandroid` file, confirm with **Add** and choose
+   **Import and play**.
+4. You should see a lit, checkered cube that turns on a dark background. The stick turns it, **Cross** plays a tone
+   and **Start** ends the demo.
+
+We haven't tried these steps on a real device yet.
 
 ## What runs where
 

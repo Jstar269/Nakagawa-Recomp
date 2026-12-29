@@ -10609,8 +10609,8 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
             entries = [(rule.tag, rule.get("domain"), rule.get("path")) for rule in sections[0]]
             self.assertCountEqual(entries, [("exclude", domain, ".") for domain in domains], section)
         # The store text promises exactly this.
-        self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
-                      (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+        self.assertIn("The app never uploads your games, packages or saves. Android's own backup and device "
+                      "transfer leave them out too", (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
 
     def test_game_mode_allows_no_system_intervention(self) -> None:
         application = self._manifest().find("application")
@@ -10688,8 +10688,12 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertIsNone(denial.search(text))
                 if path.name in ("full_description.txt", "100999.txt"):
-                    self.assertIn("Offline by default", text)
                     self.assertRegex(text, r"Online play and Local play\b.*\boff until you turn them on")
+                if path.name == "100999.txt":
+                    self.assertIn("Offline by default", text)
+                if path.name == "full_description.txt":
+                    self.assertIn("Update checks, news and cover art also use the network. Each is off until you turn "
+                                  "it on. The app downloads an update or the cheat database only when you ask.", text)
 
     def test_the_store_images_have_the_stores_sizes(self) -> None:
         for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
