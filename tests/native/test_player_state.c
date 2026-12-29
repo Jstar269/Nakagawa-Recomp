@@ -90,8 +90,8 @@
 #include <fcntl.h>
 #include <process.h>
 #include <windows.h>
-#include <aclapi.h>
 #include <winioctl.h>
+#include <aclapi.h>
 #include <wchar.h>
 #define test_rmdir _rmdir
 #define test_dup _dup
@@ -27694,10 +27694,10 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
    and the next Play started without the saves. With the stick there, or with no sign of one yet (a
    first start), the folder is still made. */
 static void test_saves_folder_refuses_when_the_stick_is_gone(void) {
-    static const char unverified[] = "Nakagawa couldn't verify the shared Memory Stick or its save "
-                                     "record. Leave your save folders in place and use Copy "
-                                     "details for help.";
-    char said[NK_MAX_PATH + 256];
+    static const char said[] = "Nakagawa couldn't verify the shared Memory Stick or its save "
+                               "record. Leave your save folders in place and use Copy details for "
+                               "help.";
+    char gone[NK_MAX_PATH + 256];
     StickFixture s;
     char savedata[NK_MAX_PATH * 2];
     char moved[NK_MAX_PATH * 2];
@@ -27710,24 +27710,24 @@ static void test_saves_folder_refuses_when_the_stick_is_gone(void) {
     snprintf(moved, sizeof(moved), "%s moved", s.paths.stick);
     snprintf(record, sizeof(record), "%s.aside", s.paths.record);
     snprintf(journal, sizeof(journal), "%s.aside", s.paths.migration);
-    snprintf(said, sizeof(said), NK_UI_STR(REMOVE_SAVES_STICK_MISSING_FORMAT), s.f.saves_root);
+    snprintf(gone, sizeof(gone), NK_UI_STR(REMOVE_SAVES_STICK_MISSING_FORMAT), s.f.saves_root);
     assert(nk_rename_utf8(s.paths.stick, moved) == 0);
     assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
                                              sizeof(error)));
     assert(opened[0] == '\0' && nk_platform_path_missing(s.paths.stick));
-    assert(strstr(error, "SAVES_LAYOUT_STICK_MISSING: ") == error && strstr(error, said) != NULL);
+    assert(strstr(error, "SAVES_LAYOUT_STICK_MISSING: ") == error && strstr(error, gone) != NULL);
     snprintf(error, sizeof(error), NK_UI_STR(ERROR_SAVES_STICK_MISSING_MESSAGE_FORMAT),
              s.f.saves_root);
-    assert(strstr(error, said) != NULL);
+    assert(strstr(error, gone) != NULL);
 
     /* A file where the stick belongs is not a missing one: Play's words for a record that does not
        fit, and the file stays. */
     write_text_file(s.paths.stick, "no folder");
     assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
                                              sizeof(error)));
-    assert(strstr(error, "SAVES_LAYOUT_DAMAGED: ") == error && strstr(error, unverified) != NULL);
-    assert(strstr(NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE), unverified) != NULL);
     assert(opened[0] == '\0' && nk_remove_utf8(s.paths.stick) == 0);
+    assert(strstr(error, "SAVES_LAYOUT_DAMAGED: ") == error && strstr(error, said) != NULL);
+    assert(strstr(NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE), said) != NULL);
 
     /* Nothing tells of a stick: the game's folder is made as on a first start. */
     assert(nk_rename_utf8(s.paths.record, record) == 0);
@@ -34069,11 +34069,12 @@ static void test_packed_tools_build(const char *self_executable) {
 
     /* A game that has a package: its disc is checked first (#6154), then the tools are unpacked, and the
        build that goes on checks the disc again. A file that is gone by then is named, as without that
-       check, and nothing is unpacked a second time. */
+       check, and nothing is unpacked a second time. From the page, from the queue, and from the queue
+       with the build screen open when the check ends. */
     assert(native_test_remove_tree(packed->folder));
     packed_recorded_package(packed, game);
     player_app_runtime_package_cache_invalidate(app);
-    for (int queued = 0; queued < 2; queued++) {
+    for (int queued = 0; queued < 3; queued++) {
         app->last_error.error_code[0] = '\0';
         packed_queue(app);
         queue->active = queued != 0;
@@ -34089,12 +34090,14 @@ static void test_packed_tools_build(const char *self_executable) {
         assert(nk_remove_utf8(path) == 0);
         assert(player_app_prereq_take_resume(app) && (player_app_prereq_resume_build)(app));
         assert(app->build_session.checking_disc);
+        if (queued == 2) player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+        assert(queued != 2 || app->active_view == VIEW_BUILDING_PACKAGE);
         player_app_build_disc_check_run(app);
         assert(app->prerequisites.phase != PLAYER_PREREQ_UNPACK && !app->build_session.is_building);
-        if (queued) {
+        assert(!queued || (queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING));
+        if (queued == 1) {
             /* Behind Settings: the card waits for the library. */
             assert(app->active_view == VIEW_SETTINGS && !app->last_error.error_code[0]);
-            assert(queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING);
             player_app_set_view(app, VIEW_LIBRARY);
             player_app_rebuild_queue_step(app);
         }
@@ -57446,14 +57449,14 @@ static void test_memstick_stock_restart(const char *self) {
     MemstickOldFile old[3], added;
     NkLaunchSession session;
 
+#if defined(_WIN32) || defined(_WIN64)
+    memstick_move_waits_for_an_open_record(&game, root, saves, &paths);
+    memstick_move_waits_for_an_open_file(&game, root, saves, &paths);
+#endif
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     memstick_move_waits_for_a_held_folder(&game, root, saves, &paths);
 #else
     note_case_left_out("a folder of the first move held open", "NK_PLAYER_STATE_TEST_SEAMS");
-#endif
-#if defined(_WIN32) || defined(_WIN64)
-    memstick_move_waits_for_an_open_record(&game, root, saves, &paths);
-    memstick_move_waits_for_an_open_file(&game, root, saves, &paths);
 #endif
 
     /* A lock file that cannot be opened is the saves folder's failure, never another game. */

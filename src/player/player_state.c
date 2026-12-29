@@ -33955,7 +33955,7 @@ static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscA
     if (card_open) player_app_defer_background_result(app, &open_card);
 }
 
-bool player_app_build_disc_check_finish(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
+static bool player_build_disc_check_end(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
     if (!app || !answer) return false;
     const PlayerBuildDiscCheck check = app->build_disc_check;
     PackageBuildSession *build = &app->build_session;
@@ -33973,21 +33973,26 @@ bool player_app_build_disc_check_finish(PlayerApp *app, const PlayerBuildDiscAns
     }
     package_builder_end_disc_check(build);
     const bool stands = player_build_disc_answer_stands(app, &check, answer);
-    /* The build goes on as player_app_prereq_resume_build would have: a file of the tools that is
-       gone again is named, and a card for the queue's build waits for the library. */
-    app->prerequisites.unpacked = check.after_unpack;
-    bool done = true;
-    if (check.from_queue) {
-        const bool card_open = app->active_view == VIEW_ERROR;
-        const bool setup = player_build_is_setups(app, player_app_find_named_game(app, build->disc_id,
-                                                                                  answer->iso_path));
-        PlayerOpenPage page = player_open_page_keep(app, check.after_unpack && !setup && !card_open);
-        done = player_build_disc_answer_queued(app, answer, check.choose, stands);
-        player_open_page_restore(app, &page, app->active_view == VIEW_ERROR);
-    } else {
-        player_build_disc_answer_page(app, answer, stands);
+    if (check.from_queue) return player_build_disc_answer_queued(app, answer, check.choose, stands);
+    player_build_disc_answer_page(app, answer, stands);
+    return true;
+}
+
+/* After an unpacking (#4266) the build goes on as player_app_prereq_resume_build would have: a file
+   of the tools that is gone again is named, and a card for the queue's build waits for the library,
+   unless that build's own screen is open. */
+bool player_app_build_disc_check_finish(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
+    if (!app || !answer || !app->build_disc_check.after_unpack) {
+        return player_build_disc_check_end(app, answer);
     }
+    const int game = player_app_find_named_game(app, app->build_session.disc_id, answer->iso_path);
+    PlayerOpenPage page = player_open_page_keep(
+        app, app->build_disc_check.from_queue && app->active_view != VIEW_ERROR &&
+             app->active_view != VIEW_BUILDING_PACKAGE && !player_build_is_setups(app, game));
+    app->prerequisites.unpacked = true;
+    const bool done = player_build_disc_check_end(app, answer);
     app->prerequisites.unpacked = false;
+    player_open_page_restore(app, &page, app->active_view == VIEW_ERROR);
     return done;
 }
 
