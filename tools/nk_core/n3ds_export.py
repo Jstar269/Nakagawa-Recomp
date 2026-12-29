@@ -533,6 +533,9 @@ def write_sd_folder(content: SdContent, destination: Path,
             continue
         # One that a program still has open waits for the next build.
         with contextlib.suppress(OSError):
+            if _is_link(leftover):  # the export folder the user made a link: only the link goes
+                leftover.unlink()
+                continue
             _make_deletable(leftover)
             shutil.rmtree(leftover)
     for mark in parent.glob(f".{destination.name}.replaced-*"):
@@ -581,7 +584,10 @@ def write_sd_folder(content: SdContent, destination: Path,
     if not mark.exists():
         return size
     with contextlib.suppress(OSError):
-        _make_deletable(previous)
+        if _is_link(previous):
+            previous.unlink()
+        else:
+            _make_deletable(previous)
     shutil.rmtree(previous, ignore_errors=True)
     if not previous.exists():
         with contextlib.suppress(OSError):
