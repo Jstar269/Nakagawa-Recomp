@@ -10762,7 +10762,7 @@ static int te_run(void)
             }
         }
         const uint32_t length = s_gq_n;
-        snprintf(name, sizeof(name), "te-%s", te_kinds[kind]);
+        snprintf(name, sizeof(name), "te-%.7s", te_kinds[kind]);
         const int go_on = gp_draw(name, GP_WORDS, te_black, 0u);
         s_gq_out[7] = length;
         hle_record(name, go_on && !s_gp_agree ? "FAIL" : gq_status(), kind, s_gq_out, 8);
