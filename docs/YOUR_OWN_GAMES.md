@@ -414,8 +414,9 @@ the most speed:
 The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
 time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
 when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
-60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
-much faster a game gets has not been measured yet.
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. On
+one Android handheld, a tennis match at 2x with the extras on took 11 ms of graphics time per picture. With Performance
+mode it took 4.5 ms.
 
 ## Texture packs
 
