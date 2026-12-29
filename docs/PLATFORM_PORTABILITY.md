@@ -617,7 +617,15 @@ presentation and emulated software cube exercise a different rendering path.
 | 2. Initial GPU primitives | Admit only qualified 8888 clear, untextured/textured triangles and sprites, nearest/linear filtering, alpha test and selected blends. Support ordered coherent handoff before admitting GPU drawing. Add hardware depth only with the qualified D16 round trip and alternating GPU/CPU depth fixtures. |
 | 3. Packed colour and destination access | Add 5650/5551/4444 lattice conversion, GE dither, shader blends, stencil-in-alpha and logic through snapshots. Prove overlap ordering and every claimed operation against the software and PSP cells. |
 | 4. Transfer and scale | Add admitted RTT, block transfers, aliased targets and scales above 1x. Verify top-left readback and retain a bounded capability/refusal reason for each unproved state. Add optional ordered fetch only after destination/depth/discard cases qualify. |
-| 5. Enhancements and platforms | Certify each Ace part separately. Texture scaling, packs and host mip chains have reusable CPU parts and cache integration work. AF needs measured API capability. Twin/SSAA, depth32, wings, GPU T&L, upscalers, UI and motion smoothing have independent render, format, memory or synchronization gates. Reuse front-end software features where they already apply. Report unavailable requested parts without changing the authentic guest contract. |
+| 5. Enhancements and platforms | [Qualify each part](#enhanced-and-ace-on-opengl) on each host. Keep Authentic unchanged. |
+
+Stage 2 is the first target for a real game's menu on Windows and Linux. Check a private
+menu run against the software GE, counting GPU draws and named fallbacks. For indexed
+textures, reuse the GE's CPU palette (CLUT) decode and pay for a new upload when the palette
+changes. Stage 3 keeps stencil in the stored alpha field and computes doubled blend factors
+in the shader. Both can need a destination copy. In stage 4 blit only compatible, disjoint
+block transfers. Otherwise sync the source rows and use the checked CPU copy. A guest read
+can stall for readback. Above 1x select the top-left sample before the transfer.
 
 The initial GL destination-read route copies an immutable rectangle into a separate texture.
 This costs a copy and may split a batch. Sampling an image level while rendering to that level
@@ -681,6 +689,80 @@ Windows PC: `python -m unittest tools.test_gl_present.GeShaderOnGlTests`, with a
 `pkg-config` that finds SDL3. It opens a hidden window through SDL's normal video driver there. The
 presenter's own test still asks for SDL's offscreen driver and skips on Windows; a skip is not a pass.
 
+### Enhanced and Ace on OpenGL
+
+There is no playable GL renderer. GL runs the frame uploader and the shader tests above.
+This plan covers desktop GL 3.3 and ES 3.0 separately. **Shared** means the work already
+happens outside the graphics API. **Port** needs new GL code or integration. **Vulkan**
+means unavailable on both GL profiles in this plan. Neither profile guarantees compute
+shaders, Vulkan presentation timing or HDR output.
+The cost column describes work each part adds.
+
+The list follows `k_feature_key` in `src/rt/ace.c`, the [enhancement contract](ENHANCEMENT_CONTRACT.md)
+(sections 2.2 and 9–11), `gui.c` and `gpu_sdl3vk/sdl3vk.c`. Keep the same mode, package and
+online restrictions. For each row force the missing capability too. Name an unavailable
+part with `ace_feature_unavailable` or the presenter's own report. Check the effective settings
+and keep unrelated parts running. A bad launch line or a required package that fails validation
+still follows its existing refusal rules. Compare each part off with the same run without it.
+Check guest reads as well as the shown frame. A display-only change must leave guest bytes alone.
+The tests below are acceptance criteria for GL. Named Vulkan cells need to run against GL too.
+
+| Part | GL plan | Host needs | Cost | Without it | Acceptance test |
+| --- | --- | --- | --- | --- | --- |
+| Render scale | Port | Larger colour and depth targets | Scale squared in pixels | 1x | Check top-left colour and depth on readback at 2x and 4x |
+| Live scale change | Port | Drain, sync and recreate targets | Stall and allocation | Keep last working scale | Change with pending writes and lose the device during restart |
+| Finer filtering above 1x | Port | Fractional texel weights | Shader arithmetic | PSP sixteenths at 1x | Repeat `exact-modes` including the colour test |
+| Smooth vertex colour above 1x | Port | Keep fractions through texture combine | Shader precision | Cut to whole steps at 1x | Repeat `colour-modes` with colour doubling |
+| Scaled render targets as textures | Port | Compatible target texture or snapshot | Resident images and copies | Sync and decode at 1x | Check detail, offsets and depth alias in `rtt-scale` and related cells |
+| Texture filtering (`af`) | Port | Anisotropic filtering extension and measured limit | Extra samples | Clamp to supported level or use game filter | Minify a tilted surface and leave through-mode pixels alone |
+| Crisp system text (`text`) | Port | Window font pass | Glyph draws | Original keyboard | Check keyboard at two sizes and unchanged capture |
+| Speed readout (`readout`) | Port | Flip, VBLANK and fence counters plus overlay | Timing and text | No readout | Separate low FPS from slow guest time and measured GPU waits |
+| Game badge (`notice`) | Port | Timed window overlay | Text at launch | No badge | Check tier, expiry and absence from capture |
+| Widescreen Fill (`wide`) | Port | Compose software or GPU side images | Extra draws and buffers | Centre picture only | Check side geometry, centred HUD and identical VRAM |
+| Widescreen shape (`wideshape`) | Port | Size wings for window or fixed ratio | Wider images | Adaptive with Fill | Resize and check 16:9, 21:9 and 32:9 crops |
+| Smooth motion (`smooth`) | Vulkan | Compute, history, depth and HUD mask | Motion search and extra presents | Real frames only | Check x2 on motion and cuts, with no extra guest flips |
+| Clean pitched sound (`sas`) | Shared | SAS sinc resampler | CPU filter taps | Stock resampling | Compare pitched voice samples in guest RAM |
+| Finer patches (`tess`) | Shared | GE subdivision and vertex space | More triangles | Guest divisions | Compare patch edges, triangle count and GE clocks |
+| Stick dead zone (`stick`) | Shared | Live analogue samples | Remap per sample | Raw stick | Check rest, first movement, limits and unchanged latch time |
+| Automatic loads (`load` auto) | Shared | Disc and silence detector, paced clock | Faster guest work | Normal pacing | Start on an eligible load and stop on sound |
+| Short waits (`load` fast) | Shared | Verified title wait sites | Site checks | Stock waits | Compare declared and unrelated VBLANK waits |
+| Wider culling (`cull`) | Shared | Verified matrix hook and Fill | Track matrix uses | Stock culling | Check side objects and matrix reuse with Fill on and off |
+| 32-bit depth (`depth`) | Vulkan | Renderable, transferable float depth and tested bias | Twice the D16 storage | D16 | Check ties, write masks and guest D16 conversion in `host-depth` |
+| Full 32-bit colour (`twin`) | Port | Separate colour and depth, mirrored writes | Second draw and surfaces | Show guest target | Check packed colour through feedback and exact guest readback |
+| Supersampling (`ssaa`) | Port | Larger display twin and box resolve | 4 or 16 samples per pixel | Lower factor or off | Compare edge averages and unchanged guest pixels at both factors |
+| Unclipped sound (`peak`) | Shared | Wide mix and true-peak limiter | Buffer and filter | Saturated mix | Overdrive voices and check host peaks and unchanged guest bytes |
+| Sharp game text (`glyphs`) | Port | CPU tile rebuild and cache upload | Analysis and tile storage | Original atlas | Rewrite a glyph and reject hard-edged art and 1x |
+| Smooth far textures (`mips`) | Port | Upload CPU chain and sample trilinearly | Chain build and storage | Game levels | Check distant single-level texture and untouched game chain |
+| Texture pack (`texpack`) | Port | Match, decode and cache replacement | I/O and image memory | Original texture | Check hit, changed palette, wrong title and budget miss |
+| Late pad sampling (`pad`) | Shared | Timed 60 FPS package update boundary | Wait within period | Normal update time | Check input on both sides of deadline and update count |
+| Soft shadows (`shadow`) | Port | Match declared texture and upload softened copy | CPU filter and cache | Stock alpha | Check declared edge and an undeclared lookalike |
+| Texture scaling (`texscale`) | Port | xBRZ worker and upload budget | CPU and larger images | Original until ready | Compare scaled pixels and invalidate on rewrite |
+| Smart 2D (`smart2d`) | Port | Detect aligned 1:1 draws and select nearest | Per-draw checks | Game filter | Check a flipped sprite and reject a subpixel drift |
+| Smooth lines (`lines`) | Port | Joined triangle strips above 1x | Geometry and coverage | PSP pixel steps | Check sloped joins for double blending and unchanged 1x |
+| File patches (`files`) | Shared | Verified disc ranges | Check and merge reads | Original files | Read across both patch edges and check untouched bytes |
+| Movie captions (`captions`) | Port | Picture identity, cue tracking and overlay | Matching and text | No cue | Pause, resume and reject ambiguous copies, check clean recording |
+| 60 FPS game logic | Shared | Verified timing package and clock | More updates | Stock when off, refuse missing selected package | Replay inputs and compare update counts and elapsed guest time |
+| Fast forward | Shared | Scheduler and hotkey input | More work per second | Paced clock | Hold and release at each speed and check online lockout |
+| Sharper enlarging (FSR 1) | Vulkan | Compute and intermediate image | Upscale and sharpen passes | Normal scaling | Compare window edges and unchanged source capture |
+| Sharper movies (FSR 1) | Vulkan | Movie detection and FSR 1 | Extra passes at output size | Normal presentation | Check CPU and GE movie frames and reject a partial match |
+| Sharper movies (Anime4K) | Vulkan | Compute and temporary images | 2x passes then FSR 1 if needed | Normal presentation | Compare 2x stages and output at a separate recording size |
+| Low latency | Vulkan | Present IDs and nonblocking display completion queries | Poll queue per frame | Normal present order | Drain a persistent FIFO delay and leave transient stalls alone |
+| HDR output | Vulkan | HDR10 surface and PQ conversion | Final full-frame pass | SDR | Measure black and selected white including UI, check SDR recording |
+| Window scaling | Port | Upload filter exists, sharp scaling needs an intermediate | Blit or two passes | Direct fit | Compare integer, sharp and bilinear corners on both APIs |
+| VSync | Port | Selectable swap interval | Possible queue delay | Report actual interval | Toggle and measure swaps without blocking guest progress |
+| Fullscreen | Port | SDL window mode switch | Resize buffers | Windowed | Toggle twice and check aspect and input |
+| Frame pacing | Shared | Monotonic clock and nonblocking present | Per-frame scheduling | Native cap | Change cap and check first slot and guest ticks |
+| GPU transform and lighting | Vulkan | Preserve float subnormals and operation order | Vertex shader and buffers | CPU transform | Compare clipping and near-zero inputs against `ge.c` |
+| Pause menu and dialogs | Port | Window UI pass and input | Overlay draws | Require working UI before play | Navigate, dismiss and resume without leaking presses |
+| Render notice | Port | Dismissible overlay in every mode | Text draw | Name fallback in log | Force software, dismiss and check capture stays clean |
+| Performance HUD | Port | Timing counters and overlay | Sampling and draws | Omit missing metrics | Check unavailable queue timing and overlay bounds |
+| Frame capture | Port | Source readback with correct pitch | Copy and possible stall | Report failure | Compare exact CPU and GPU bytes before overlays |
+| Video recording | Port | Ordered readback at recording size | Transfers and encoding | Report failure | Check frame order, scaling and exclusion of captions |
+
+Window controls and diagnostics also serve Authentic. The render notice is independent
+of the game badge. `tier` labels the run. Presets and Performance mode
+select settings before rendering. No build offers `smooth=match`.
+
 ### Collision and admission boundaries
 
 Keep R0, R1 and the R2 extraction slices independently reviewable from fresh `origin/main`.
@@ -699,7 +781,7 @@ source project-authored and derived evidence in local ignored storage.
 | --- | --- |
 | Vulkan seam parity | On an unchanged base and the candidate use the same host, SDL build, device/ICD, settings and synthetic inputs. Run `gpu-coherence-selftest`, `gpu-capture-selftest`, `gpu-texscale-selftest`, `ge-first-bad-draw-selftest` and display smoke. Record per-leg outcomes and compare deterministic P6 RGB bytes or hashes with dimensions and row order. Include unchanged replay colour/depth, present source, and snapshot/VRAM view cases where touched. Compare each host to itself. |
 | Scope of capture goldens | Vulkan capture selftest compares CPU/GPU source images byte for byte, including pitch/format, at 480×272 and 960×544. It captures the original source, so the new presenter needs a final host-framebuffer test too. Display-smoke's logged generated image SHA identifies the guest image. The separate offscreen frame check compares exact synthetic RGB pixels and the VRAM sidecar. These three observations have different boundaries. |
-| Portable raster | Reset synthetic guest state between a hook-free `ge.c` run and each backend run. Require list termination, successful sync and proof the intended hardware or named fallback path ran. Compare exact bytes or the declared native-field tolerance. The current Vulkan `psp-raster` cell compares its actual 1x output with an embedded mirror of 189 measured PSP digests. It requires 166 exact GPU rows, permits up to two native units per field on 20 enumerated GPU rows against separately digest-verified `ge.c`, and requires exact expected fallback on three rows. Reuse the fixture/digests, and qualify a new backend's own classes. |
+| Portable raster | Reset guest state between software and backend runs. Check list completion, sync and the draw path. At 1x, `coherence_run_psp_raster` in `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` checks `ge.c` against all 189 PSP-GE-RASTER-001 digests. Vulkan must draw all 189 with no software GE fallback. It requires 169 exact matches. The 20 names in `k_gr_vk_divergent` may differ from `ge.c` by at most two units per native colour field. On Mesa 25.0.7 lavapipe, `--case psp-raster` matched 170 exactly (including one of the 20) and 19 within that bound. Reuse the fixtures and qualify each new backend's own limits. |
 | Guest coherence and depth | Exercise hardware → software → hardware on the same surfaces. Check colour and D16 bytes, changed ZBP/stride, partial CPU store, aliased read, delayed readback and failed handoff. Keep Vulkan's resource faults and slot/barrier assertions. Prove a missing destination snapshot, stale commit, skipped depth handover and swapped packed depth bytes fail their intended cells. |
 | Final present and new GL routes | Check actual GL profile, renderer and pixel results in the test process. Mutants should independently fail row orientation, winding, host dithering/guest quantization, clip-depth mapping, top-left scale sampling, logic operation and precision admission. A desktop context run proves the desktop route. ES requires its own draw, read and present. Physical qualification of the fixed-function target requires its own run and measurements. |
 

@@ -80,8 +80,8 @@ gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`), every `ge-weigh
 (`test_ge_weight_cells_match_psp`) and six of the nine `ge-rtt` cells (`test_ge_rtt_cells_match_psp`). The other
 three, `warm-noflush`, `warm-texsync` and `565-warm-noflush`, read old texels from a PSP's texture cache; the
 software GE has no such cache and shows the drawn colour there, which the test names as a known gap. On Vulkan at
-render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
-colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
+render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 169 `ge-raster` cells equal the PSP and 20 stay within 2 per
+colour field of it (most differ by 1 or 2, depending on the driver); none is drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
 and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs:
@@ -99,9 +99,8 @@ and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs:
   PSP-GE-FAMILY-002 and the [public recordings below](#public-psp-recordings);
 - lighting, shade mapping and patches outside PSP-GE-LIGHT-001, PSP-GE-FAMILY-001 and those
   recordings, and other texture projection and texture-coordinate generation;
-- on Vulkan: render scales above 1, the 23 fallback cells (no Vulkan claim), the 20 rounding cells
-  (a known gap, tracked on #343), and the `ge-weight` and `ge-rtt` cells, which no Vulkan case
-  draws.
+- on Vulkan: render scales above 1, the 20 rounding cells (a known gap, tracked on #343), and the
+  `ge-weight` and `ge-rtt` cells, which no Vulkan case draws.
 
 ## Public PSP recordings
 
