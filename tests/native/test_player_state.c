@@ -50286,8 +50286,8 @@ static void test_live_ace_declarations(void) {
     assert(!player_read_title_enhancement(root, sources.shipped_root, &game, &selection));
     assert(!selection.available && !selection.package_id[0]);
     assert(!selection.cull_available && !selection.cull_package_id[0]);
-    assert(strstr(selection.problem, "Experimental lane"));
-    assert(strstr(selection.cull_problem, "Experimental lane"));
+    assert(strstr(selection.problem, "This part is Experimental and can't be turned on here."));
+    assert(strstr(selection.cull_problem, "This part is Experimental and can't be turned on here."));
     assert(strstr(selection.cull_problem, "Camera site is still raw."));
     assert(nk_platform_remove_tree(root, NULL));
     printf("[PLAYER_STATE_TEST] live Ace declarations: warm reuse, long numeric spelling, "
