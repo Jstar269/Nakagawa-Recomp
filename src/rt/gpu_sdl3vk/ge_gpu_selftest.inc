@@ -7753,8 +7753,8 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * black: those few are counted apart. The random meshes hold triangles of every shape, slivers included, whose
  * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex; the
  * huge triangle nearly fills the GE's 4096-pixel grid, where psp.frag's edge functions pass 2^31.
- * Where a span's 1/w lies on a step of the level to a float's last bits, the two may round apart. The seed of
- * the depths (g) keeps every span at least 2^-19 of its 1/w away; the first one had a span within 2^-25.
+ * Where a span's 1/w lies on a step of the level to a float's last bits, the two may round apart. With this seed of the
+ * depths (g) no span of a mesh that would show it is within 2^-20 of its 1/w; the huge triangle has one 2^-22 away.
  * Above 1x a device pixel by an edge can belong to a triangle that does not hold the guest pixel's
  * centre, so only the wall runs there: one triangle whose 1/w changes along x alone, compared inside
  * its left part, where the device pixel read back must show the 1x level. Software/Vulkan agreement
