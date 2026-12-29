@@ -58293,56 +58293,84 @@ static void test_launch_line_fits_an_older_game(void) {
 }
 #endif
 
-/* Closes a file or folder to this account, as somebody else's is, or gives it back. On Windows an
-   empty, protected DACL, which what is in a folder takes over; elsewhere mode 0. */
-static bool saves_test_close(const char *path, bool closed) {
+/* What this account may do with a file or folder: all, nothing, as with somebody else's, or see
+   which names are in it and no more. */
+typedef enum { SAVES_TEST_OPEN, SAVES_TEST_CLOSED, SAVES_TEST_SEEN } SavesTestAccess;
+
+/* On Windows a closed one has a protected DACL, which what is in a folder takes over. An account
+   with the backup right can still see the names in it: an administrator's program that MSYS2
+   started, such as this test on a hosted runner. */
+static bool saves_test_access(const char *path, SavesTestAccess access) {
 #if defined(_WIN32) || defined(_WIN64)
     wchar_t wide[NK_MAX_PATH * 3];
-    ACL empty;
+    union { ACL list; BYTE room[64]; } dacl;
+    BYTE everyone[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(everyone);
     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof(wide) / sizeof(wide[0]))) ||
-        !InitializeAcl(&empty, sizeof(empty), ACL_REVISION)) return false;
+        !InitializeAcl(&dacl.list, sizeof(dacl), ACL_REVISION)) return false;
+    if (access == SAVES_TEST_SEEN &&
+        (!CreateWellKnownSid(WinWorldSid, NULL, everyone, &size) ||
+         !AddAccessAllowedAce(&dacl.list, ACL_REVISION, FILE_GENERIC_READ | FILE_TRAVERSE,
+                              everyone))) return false;
     return SetNamedSecurityInfoW(wide, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
-                                     (closed ? PROTECTED_DACL_SECURITY_INFORMATION
-                                             : UNPROTECTED_DACL_SECURITY_INFORMATION),
-                                 NULL, NULL, &empty, NULL) == ERROR_SUCCESS;
+                                     (access == SAVES_TEST_OPEN
+                                          ? UNPROTECTED_DACL_SECURITY_INFORMATION
+                                          : PROTECTED_DACL_SECURITY_INFORMATION),
+                                 NULL, NULL, &dacl.list, NULL) == ERROR_SUCCESS;
 #else
-    return chmod(path, closed ? 0 : 0755) == 0;
+    return chmod(path, access == SAVES_TEST_OPEN ? 0755 : access == SAVES_TEST_SEEN ? 0555 : 0) == 0;
 #endif
+}
+
+static bool saves_test_any_entry(const char *name, bool is_dir, void *any) {
+    (void)name;
+    (void)is_dir;
+    *(bool *)any = true;
+    return false;
 }
 
 /* Whether a closed folder keeps this account out: not root on POSIX, nor any account under Wine. */
 static bool saves_test_can_close(const char *folder) {
     char probe[NK_MAX_PATH + 32];
     snprintf(probe, sizeof(probe), "%s%cclosed-probe", folder, nk_platform_path_separator());
-    assert(nk_platform_mkdir_p(folder) && saves_test_close(folder, true));
+    assert(nk_platform_mkdir_p(folder) && saves_test_access(folder, SAVES_TEST_CLOSED));
     FILE *made = nk_fopen_utf8(probe, "wb");
     if (made) assert(fclose(made) == 0);
-    assert(saves_test_close(folder, false));
+    assert(saves_test_access(folder, SAVES_TEST_OPEN));
     if (made) assert(nk_remove_utf8(probe) == 0);
     return made == NULL;
 }
 
 /* A start while `closed`, a part of the saves folder, belongs to somebody else (#5988): the card
    names the saves folder as the player's settings do and opens it, nobody is said to hold the
-   stick, and nothing is made. */
+   stick, and nothing is made. The list of its saves says the same, unless this account sees that
+   nothing is in the folder yet. */
 static void memstick_start_with_closed(PlayerApp *app, const NkMemstickPaths *paths,
-                                       const char *closed) {
+                                       const char *closed, SavesTestAccess access) {
     char card[NK_MAX_PATH + 512], sentence[NK_MAX_PATH + 256];
     PlayerSaveUnitSummary summary;
     snprintf(card, sizeof(card), NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_MESSAGE_FORMAT), paths->saves);
     snprintf(sentence, sizeof(sentence), NK_UI_STR(REMOVE_SAVES_NOT_WRITABLE_FORMAT), paths->saves);
-    assert(saves_test_close(closed, true));
+    bool any = false;
+    assert(saves_test_access(closed, access));
+    const bool seen_empty = nk_platform_list_dir(paths->saves, saves_test_any_entry, &any) && !any;
     const bool started = player_app_launch_game(app, 0);
     (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
-    assert(saves_test_close(closed, false));
+    assert(saves_test_access(closed, SAVES_TEST_OPEN));
     assert(!started);
     memstick_refusal_card_is(app, "SAVES_FOLDER_NOT_WRITABLE",
                              NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE), card);
     assert(!strstr(app->last_error.boundary_text, paths->saves));
     assert(!app->launch_session.shared_stick_lock.held && nk_platform_path_missing(paths->owner));
-    assert(!strstr(summary.problem, "STICK_IN_USE"));
-    assert(strstr(summary.problem, "SAVES_FOLDER_NOT_WRITABLE"));
-    assert(strstr(summary.problem, sentence));
+    assert(access != SAVES_TEST_SEEN || seen_empty);
+    if (seen_empty ? summary.place != PLAYER_SAVES_OLD_FOLDER || summary.problem[0]
+                   : strstr(summary.problem, "STICK_IN_USE") || !strstr(summary.problem, sentence) ||
+                         !strstr(summary.problem, "SAVES_FOLDER_NOT_WRITABLE")) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] with %s closed (%d), its saves are at place %d and the "
+                "list says \"%s\"; this account sees an empty folder: %d\n", closed, (int)access,
+                (int)summary.place, summary.problem, (int)seen_empty);
+        assert(!"the list of the saves of another account");
+    }
 
 #if !defined(__ANDROID__)
     /* "Open save folder" asks for that folder, and the card stays to be read. */
@@ -58364,9 +58392,9 @@ static void test_saves_of_another_account(PlayerApp *app, const NkMemstickPaths 
         note_case_not_run("a start with the saves of another account: this user may use every folder");
         return;
     }
-    memstick_start_with_closed(app, paths, paths->saves);
-    memstick_start_with_closed(app, paths, paths->record);
-    memstick_start_with_closed(app, paths, paths->lock);
+    memstick_start_with_closed(app, paths, paths->saves, SAVES_TEST_CLOSED);
+    memstick_start_with_closed(app, paths, paths->record, SAVES_TEST_CLOSED);
+    memstick_start_with_closed(app, paths, paths->lock, SAVES_TEST_CLOSED);
 #if !defined(_WIN32) && !defined(_WIN64)
     /* A folder that can be read and takes no file, such as one a backup brought back. */
     assert(nk_remove_utf8(paths->lock) == 0 && chmod(paths->saves, 0555) == 0);
@@ -58387,7 +58415,7 @@ static void test_saves_of_another_account(PlayerApp *app, const NkMemstickPaths 
     const bool linked = symlink(elsewhere, paths->saves) == 0;
 #endif
     if (linked) {
-        memstick_start_with_closed(app, paths, elsewhere);
+        memstick_start_with_closed(app, paths, elsewhere, SAVES_TEST_CLOSED);
         assert(!strstr(app->last_error.message, elsewhere));
         assert(!strstr(app->last_error.boundary_text, elsewhere));
 #if defined(_WIN32) || defined(_WIN64)
@@ -58476,9 +58504,11 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
     }
 
-    /* #5988, on a first start: nothing is in the saves folder yet, and it is somebody else's. */
+    /* #5988, on a first start: nothing is in the saves folder yet, and it is somebody else's, or
+       takes no file from this account, which sees that it is empty. */
     if (saves_test_can_close(saves)) {
-        memstick_start_with_closed(app, &paths, saves);
+        memstick_start_with_closed(app, &paths, saves, SAVES_TEST_CLOSED);
+        memstick_start_with_closed(app, &paths, saves, SAVES_TEST_SEEN);
         assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.lock));
     } else {
         note_case_not_run("a first start in a saves folder of another account: this user may use "
