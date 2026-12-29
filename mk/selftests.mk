@@ -1476,6 +1476,12 @@ HIDDEN_WINDOW_TARGETS := \
 	vram-view-identity-selftest
 $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 
+# Mesa's software Vulkan driver compiles every pipeline with LLVM, which is nearly all of a run's time there. Without LLVM's
+# optimization passes (GALLIVM_PERF=nopt) gpu-coherence-selftest's write-mask leg took a fifth of the time and drew the same
+# pixels. No other driver reads the variable, and one set in the shell stays. Hosted CI runs the two targets named here on
+# that driver as well.
+$(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export GALLIVM_PERF ?= nopt
+
 # gpu-coherence-selftest — Vulkan-backed production-path regression for CPU writes that
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
 # acquire, dirty notification, reacquire, and readback all execute ge_gpu.c's real path.
@@ -1686,10 +1692,6 @@ GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(print
 		done; \
 		$(CC) $(CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o "$$1" $$nk_linked $(LIBS); }
 
-# Mesa's software Vulkan driver compiles every pipeline with LLVM, which is nearly all of a leg's time there. Without LLVM's
-# optimization passes (GALLIVM_PERF=nopt) the write-mask leg took a fifth of the time and drew the same pixels. No other
-# driver reads the variable, and one set in the shell stays.
-gpu-coherence-selftest vram-view-identity-selftest: export GALLIVM_PERF ?= nopt
 gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"

@@ -1288,11 +1288,14 @@ def ge_harness_env(environ: Mapping[str, str], windows: bool) -> dict[str, str]:
 
     ge.c reads SR_* settings that change what it draws, so none of the caller's reach it. SDL's
     offscreen driver needs EGL device support and gave no OpenGL context on Windows: there the harness
-    opens its hidden window through SDL's normal driver. The caller's own choice wins.
+    opens its hidden window through SDL's normal driver. Mesa's software driver compiles each shader with
+    LLVM, and without LLVM's optimization passes (GALLIVM_PERF=nopt) the whole test takes a minute instead
+    of over ten; no other driver reads the variable. The caller's own choice wins.
     """
     env = {key: value for key, value in environ.items() if not key.startswith("SR_")}
     if not windows:
         env.setdefault("SDL_VIDEO_DRIVER", "offscreen")
+        env.setdefault("GALLIVM_PERF", "nopt")
     return env
 
 
@@ -1300,8 +1303,10 @@ class GeHarnessEnvTests(unittest.TestCase):
     def test_windows_keeps_sdls_normal_video_driver(self) -> None:
         caller = {"PATH": "p", "SR_PIXWHO": "1,1"}
         self.assertEqual(ge_harness_env(caller, windows=True), {"PATH": "p"})
-        self.assertEqual(ge_harness_env(caller, windows=False), {"PATH": "p", "SDL_VIDEO_DRIVER": "offscreen"})
-        self.assertEqual(ge_harness_env({"SDL_VIDEO_DRIVER": "x11"}, windows=False), {"SDL_VIDEO_DRIVER": "x11"})
+        self.assertEqual(ge_harness_env(caller, windows=False),
+                         {"PATH": "p", "SDL_VIDEO_DRIVER": "offscreen", "GALLIVM_PERF": "nopt"})
+        chosen = {"SDL_VIDEO_DRIVER": "x11", "GALLIVM_PERF": "no_filter_hacks"}
+        self.assertEqual(ge_harness_env(chosen, windows=False), chosen)
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
