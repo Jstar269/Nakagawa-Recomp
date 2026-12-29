@@ -162,6 +162,9 @@ PSP_HEAP_SIZE_KB(64);
 /* The cases that share the exact cases' lists and draw pictures of their own. */
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
                 PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W)
+/* All of them: the exact cases and these. */
+#define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
+                 PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -314,6 +317,9 @@ static volatile int s_tc_pending;
 #else
 #error probe_ge_sample.c has no case for this PSP_ORACLE_CASE
 #endif
+#if GQ_CASE
+static volatile int s_gq_pending;
+#endif
 #define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"
 
 #include "probe_hle_harness.h"   /* writer, round trip and module lifecycle */
@@ -332,6 +338,9 @@ int module_stop(SceSize args, void *argp)
 #endif
 #if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
     if (s_tc_pending) return 1;   /* the same for its lists */
+#endif
+#if GQ_CASE
+    if (s_gq_pending) return 1;   /* and for the lists of the exact cases */
 #endif
     const SceUID main_thread = s_hle_main_thread;
     if (main_thread < 0) {
@@ -353,6 +362,9 @@ int module_stop(SceSize args, void *argp)
 #endif
 #if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
     if (s_tc_pending) return 1;
+#endif
+#if GQ_CASE
+    if (s_gq_pending) return 1;
 #endif
     if (sceKernelDeleteThread(main_thread) < 0) {
         return 1;
@@ -8455,8 +8467,7 @@ static int hle_run(void)
 #endif /* GE_CASE_TEX_CACHE, GE_CASE_TEX_CACHE_2 */
 
 /* ------------------------------------------------------------------------- */
-#if (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
-    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN
+#if GQ_CASE
 
 /* ==== Exact pixel arithmetic (PSP-GE-EXACT-001 to -005, #2808, #6092) ====
  * PSP-GE-RASTER-001 samples each rounding rule with 64 pixels. These cases take every input of a rule: a
@@ -8866,6 +8877,7 @@ static int gq_submit(const char *name)
     args.size = sizeof(args);
     args.context = &s_gq_ctx;
     sceKernelDcacheWritebackAll();
+    s_gq_pending = 1;       /* module_stop refuses while the GE may read a list of this program */
     const uint32_t t0 = sceKernelGetSystemTimeLow();
     const int qid = sceGeListEnQueue(s_gq.list, NULL, -1, &args);
     uint32_t wait = qid < 0 ? GQ_WAIT_REJECTED : GQ_WAIT_DEADLINE;
@@ -8891,6 +8903,7 @@ static int gq_submit(const char *name)
         for (uint32_t i = 0; i < GQ_POLLS && (draw = sceGeDrawSync(1)) != PSP_GE_LIST_DONE; i++) sceKernelDelayThread(100);
         idle = draw == PSP_GE_LIST_DONE;
     }
+    s_gq_pending = qid >= 0 && draw != PSP_GE_LIST_DONE;
     const uint32_t out[6] = {(uint32_t)qid, (uint32_t)state, (uint32_t)draw, elapsed, wait, s_gq_n};
     memset(s_gq_out, 0, sizeof(s_gq_out));
     memcpy(s_gq_out, out, sizeof(out));
