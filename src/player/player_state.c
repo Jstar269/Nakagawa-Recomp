@@ -31389,9 +31389,9 @@ static bool player_rebuild_queue_not_started(const char *marker) {
     char text[sizeof(PLAYER_REBUILD_QUEUE_NOT_STARTED)] = "";
     FILE *f = nk_fopen_utf8(marker, "rb");
     if (!f) return false;
-    (void)fread(text, 1, sizeof(text) - 1u, f);
+    const size_t length = fread(text, 1, sizeof(text) - 1u, f);
     fclose(f);
-    return strcmp(text, PLAYER_REBUILD_QUEUE_NOT_STARTED) == 0;
+    return length == sizeof(text) - 1u && strcmp(text, PLAYER_REBUILD_QUEUE_NOT_STARTED) == 0;
 }
 
 static bool player_rebuild_queue_sync_paused(const PlayerApp *app) {
