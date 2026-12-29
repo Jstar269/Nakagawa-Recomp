@@ -1329,7 +1329,7 @@ images, the device enables that extension and those two features, unless `SR_GPU
 snapshot path, so primitives of one batch blend in drawing order, as on the PSP and in `ge.c`. The second changes no
 pixel: a device with `VK_EXT_extended_dynamic_state` and `VK_EXT_extended_dynamic_state3` gets blend, culling and
 depth state while the draws are recorded (#4076), so a state the game uses for the first time waits for no new
-pipeline. That is on for the drivers it was tested with; `SR_GPU_DYNAMIC_STATE=0` or `1` sets it for any. On the
+pipeline. A device with the first of them alone gets culling and depth so. That is on for the drivers it was tested with; `SR_GPU_DYNAMIC_STATE=0` or `1` sets it for any. On the
 snapshot path the device is created with no other feature outside Ace. Every run says which way it takes
 (`gegpu: pipelines:`).
 

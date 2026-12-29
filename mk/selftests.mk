@@ -1583,7 +1583,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # (README.md, Special pipelines): three whole suites run so, plain, with supersampling, and with the discard-free pipelines.
 # special-mixed holds the keys of batches that mix kinds of primitives and plants a fault for most of what a key holds, on both
 # destination-read paths. special-worker and special-exit hold the worker that makes these pipelines beside a game, and device-lost
-# runs with it at work.
+# runs with it at work. special-first draws a new state on a device that keeps the blending in its pipelines (`--dynamic-state 0`, and
+# `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, never for a general one.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1976,6 +1977,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
 	$(GPU_COHERENCE_RUN) --dynamic-state 1 --case pipe-shared
+	$(GPU_COHERENCE_RUN) --dynamic-state depth --case pipe-shared
 	$(GPU_COHERENCE_RUN) --special 2
 	$(GPU_COHERENCE_RUN) --special 2 --case special-mixed
 	$(GPU_COHERENCE_RUN) --special 2 --dst-read snapshot --case special-mixed
@@ -1984,6 +1986,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --special 2 --twin 1 --case twin-scene
 	$(GPU_COHERENCE_RUN) --special 1 --case special-worker
 	$(GPU_COHERENCE_RUN) --validation --special 1 --case special-worker
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --special 1 --case special-first
+	$(GPU_COHERENCE_RUN) --validation --dynamic-state depth --dst-read snapshot --special 1 --case special-first
 	$(GPU_COHERENCE_RUN) --case special-exit
 	$(GPU_COHERENCE_RUN) --validation --special 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants

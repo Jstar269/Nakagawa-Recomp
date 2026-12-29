@@ -197,8 +197,8 @@ static int validation_clean(void) {
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
  * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
- * `--dynamic-state 0|1` sets SR_GPU_DYNAMIC_STATE: with 0 a pipeline per PSP state, as on a device without the
- * extensions of the shared ones (#4076).
+ * `--dynamic-state 0|1|depth` sets SR_GPU_DYNAMIC_STATE: with 0 a pipeline per PSP state, as on a device without the
+ * extensions of the shared ones (#4076), with depth culling and depth alone, as on one that has only the first of them.
  * `--special 0|1|2` sets SR_GPU_SPECIAL_PIPELINES: 2 draws every state with a pipeline of psp.frag made for it at once,
  * 1 has a worker make them, as a game does. Without it the harness turns them off, so that no picture depends on when
  * the worker was done. With `--special 2`, `--special-fault N` plants a fault in what such a pipeline is made for (gpu-special-faults).

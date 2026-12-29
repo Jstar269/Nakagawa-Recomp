@@ -711,8 +711,12 @@ Nothing waits for one. The first draw of a state goes on with the general pipeli
 state first, and the draws after that take it. The pixels are the same, so the change shows nowhere. The pipeline cache keeps them for the
 next start. At most 1,024 states of a run get one.
 
+On a device that keeps the blending in its pipelines, a state may have no general pipeline yet (#4076). The game must wait for a
+pipeline then, and waits for the special one, which takes the driver about a fifth of the time; the worker makes the
+general one, and later states that blend alike start with it (`special_first`).
+
 The self-test draws whole suites with them (`--special 2`: each made at its first draw), and `gpu-special-faults` leaves one thing after the other out of
-the keys and wants a picture to change each time. `special-worker` and `special-exit` hold the worker.
+the keys and wants a picture to change each time. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws yet.
 
 ## Render scale and render targets read as textures (#2052)
 
@@ -1033,19 +1037,21 @@ totals by reason and cause.
   device is made. Unset, the interlock is taken where the device has it; an unknown value says
   so once and gets the same default. A forced path the device lacks is refused with its reason,
   and the snapshot path runs.
-- `SR_GPU_DYNAMIC_STATE=0|1` — one pipeline for each PSP state, or one that all of them share (#4076); read
+- `SR_GPU_DYNAMIC_STATE=0|1|depth` — one pipeline for each PSP state, or one that all of them share (#4076); read
   before the device is made. With `1`, a device with `VK_EXT_extended_dynamic_state`,
   `VK_EXT_extended_dynamic_state3` and their features for the blend enable, the blend equation and the write
   mask gets blend, culling and depth while the batches are recorded. A game then needs three pipelines at
   most, one for ordinary draws and two for the interlock's (depth tested by the pipeline or by the shader),
-  and the renderer makes them at its start, so the first draw of a new state has nothing to compile. Unset,
-  it is on for NVIDIA's driver and Mesa's software driver, where the self-test draws the same pictures both
+  and the renderer makes them at its start, so the first draw of a new state has nothing to compile. A device
+  with the first extension alone (Intel's Windows driver, phones) gets culling and depth so, and needs a pipeline for
+  each way to blend and each write mask; `depth` takes that way on any device. Unset, it is on for NVIDIA's, Intel's and
+  Mesa's software driver, where the self-test draws the same pictures both
   ways (`gpu-coherence-selftest`, `pipe-shared`; the legs over a pipeline cache or a list of pipelines run
   with one for each state). To add a driver, run `gpu_coherence_selftest --dynamic-state 1` on it and name it
   in `sdl3vk.c`, `dynamic_state_wanted`. `gegpu: pipelines:` says at the start which way the run takes.
 - `SR_GPU_SPECIAL_PIPELINES=0|1|2` — [special pipelines](#special-pipelines): 0 makes none, 1 (as unset) has the worker make them, 2 makes
   each at the first draw that needs it, which waits for it (the self-tests). `gegpu: special pipelines: exit` says how many states got one,
-  how long that took, and how many batches came before theirs was ready.
+  how long that took, how long the game waited for first ones, and how many batches came before theirs was ready.
 - `SR_GPU_READBACK_FULL=1` — copy the whole scaled target on a readback to guest memory, the
   reference path for the default copy of the rows guest memory keeps (#323).
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`

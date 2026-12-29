@@ -15483,7 +15483,8 @@ static int pipe_state_differs(uint32_t a[PSS_ROWS][FB_W], uint32_t b[PSS_ROWS][F
     return -1;
 }
 
-/* pipe-shared (#4076): on a device that sets blend, culling and depth while recording, every PSP state
+/* pipe-shared (#4076), on a device that sets culling and depth alone while recording (s_dyn_state 1): a pipeline for each way to
+ * blend and each write mask, whatever the culling and the depth test, and the same pictures. On one that sets the blending too, every PSP state
  * draws with a pipeline gegpu_init made: one for ordinary draws, two for the interlock's. No state has a
  * pipeline of its own to wait for: not 256 keys of culling, write mask and depth test, not the about 970
  * draws of every blend state, and not draws that each change one state. The blend states give the same
@@ -15512,13 +15513,17 @@ static int coherence_pipe_shared(void) {
     const int modes = s_dst_interlock ? (s_depth32 ? 1 : 2) : 0;   /* shader-depth runs need the 16-bit depth */
     const VkPipeline one = pipe_get(&clear), lock[2] = { modes > 0 ? pipe_get_rmw(&clear, 0) : VK_NULL_HANDLE,
                                                          modes > 1 ? pipe_get_rmw(&clear, 1) : VK_NULL_HANDLE };
+    const int level = s_dyn_state;
+    VkPipeline mask[16] = { VK_NULL_HANDLE };
     unsigned other = 0;
     for (unsigned i = 0; i < 256u; i++) {
         PipeKey key;
         memset(&key, 0, sizeof key);
         key.cull = (uint8_t)(i & 3u); key.cmask = (uint8_t)((i >> 2) & 15u);
         key.ztest = key.zwrite = 1u; key.zfunc = (uint8_t)(i >> 6);
-        other += pipe_get(&key) != one;
+        const VkPipeline p = pipe_get(&key);
+        if (!mask[key.cmask]) mask[key.cmask] = p;
+        other += p != (level == 2 ? one : mask[key.cmask]);
         for (int m = 0; m < modes; m++) other += !lock[m] || pipe_get_rmw(&key, m) != lock[m];
     }
     VkPhysicalDeviceProperties device = { 0 };
@@ -15541,18 +15546,18 @@ static int coherence_pipe_shared(void) {
     const unsigned long shared_made = s_pcache_creates - creates0;
     s_dyn_state = 0;
     drew = pcache_scene(8u, step, &apart) && drew;
-    s_dyn_state = 1;
+    s_dyn_state = level;
     const unsigned long apart_made = s_pcache_creates - creates0 - shared_made;
-    if (!one || other || !drew || shared_made || apart_made < 2u || together != apart) {
+    if (!one || other || !drew || (level == 2 && shared_made) || apart_made < 2u || together != apart) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u look-ups of 256 keys got another pipeline than the one "
-                        "made at the start; drew %d; keys and draws made %lu pipelines (want 0), with one per state %lu; "
-                        "frames %016llx against %016llx\n", name, other, drew, shared_made, apart_made,
+                        "made for it; drew %d; keys and draws made %lu pipelines (want 0 where the blending is set too: %d), with one "
+                        "per state %lu; frames %016llx against %016llx\n", name, other, drew, shared_made, level, apart_made,
                 (unsigned long long)together, (unsigned long long)apart);
         return 0;
     }
     printf("gpu coherence selftest: PASS %s %d pipeline(s) for 256 keys, %s and %d single changes of state, "
            "frames as with one per state (%lu)\n",
-           name, 1 + modes, few ? "each blend equation and factor" : "every blend state", changes, apart_made);
+           name, (level == 2 ? 1 : 16) + modes, few ? "each blend equation and factor" : "every blend state", changes, apart_made);
     return 1;
 }
 
@@ -22932,15 +22937,15 @@ static int prewarm_ranges_ok(void) {
     r.key.blend_on = 0; r.key.nokill = 1u;     ok = ok && !prewarm_rec_valid(&r);
     r.key.nokill = 0; r.rmw = 3u;              ok = ok && !prewarm_rec_valid(&r);
     /* A pipeline's key holds nothing that the draw or the command buffer brings (#4076, pipe_shared_key). */
-    for (unsigned i = 0; i < 6u; i++) {
+    for (unsigned i = 0; i < 9u; i++) {
         const PipeKey full = { 0, 0, 0, 0, 2, 1, 1, 6, 7, 0, 1, 0, 0, 0 };
-        const int was = s_dyn_state, rmw = (int)(i >> 1);
-        s_dyn_state = (int)(i & 1u);
+        const int was = s_dyn_state, rmw = (int)(i / 3u);
+        s_dyn_state = (int)(i % 3u);
         const PrewarmRec key = { .key = pipe_shared_key(&full, rmw), .rmw = (uint8_t)rmw };
         ok = ok && prewarm_rec_valid(&key);
         r = key; r.key.cull = 1u;  ok = ok && prewarm_rec_valid(&r) == !s_dyn_state;
         r = key; r.key.zfunc = 3u; ok = ok && prewarm_rec_valid(&r) == (!s_dyn_state && rmw != 2);
-        r = key; r.key.cmask = 3u; ok = ok && prewarm_rec_valid(&r) == (!s_dyn_state && !rmw);
+        r = key; r.key.cmask = 3u; ok = ok && prewarm_rec_valid(&r) == (s_dyn_state != 2 && !rmw);
         s_dyn_state = was;
     }
     return ok;
@@ -23080,6 +23085,9 @@ static int coherence_run_prewarm_exit(void) {
  *   special-worker   (`--special 1`) while the worker stands, every draw takes the general pipeline. Then the worker makes one
  *                    pipeline at a time, the most drawn state first, and after that every draw takes its own. One that cannot be
  *                    made is asked for once. A state that finds the table full keeps the general pipeline. No picture changes.
+ *   special-first    (`--special 1` with `--dynamic-state 0`, or with `depth` and the snapshot, whose pipelines gegpu_init doesn't make) a
+ *                    state that no pipeline draws yet: the game makes its own and waits for that, never for a general one, which the
+ *                    worker makes. A later new state starts with that one, without waiting.
  *   special-exit     exit() while the worker stands before a pipeline: it is joined before older exit handlers run. */
 enum { SPT_FIRST = 605, SPT_STEP = 7, SPT_STATES = 8, SPT_END = SPT_FIRST + SPT_STEP * SPT_STATES };   /* |s - d|, which only psp.frag blends */
 
@@ -23087,7 +23095,7 @@ enum { SPT_FIRST = 605, SPT_STEP = 7, SPT_STATES = 8, SPT_END = SPT_FIRST + SPT_
 static int special_wait(int want) {
     for (int ms = 0; ms < 120000; ms += 2, SDL_Delay(2)) {
         int left = 0;
-        for (int i = 0; i < atomic_load(&s_special_n); i++) left += atomic_load(&s_special[i].state) == SPECIAL_QUEUED;
+        for (int i = 0; i < atomic_load(&s_special_n); i++) left += atomic_load(&s_special[i].state) <= SPECIAL_MAKING;
         if (want ? atomic_load(&s_selftest_special_hold) == want : !left) return 1;
     }
     return 0;
@@ -23183,8 +23191,8 @@ static uint32_t spm_list(const struct SpmCell *c, int linear) {
     return 0x08040000u;
 }
 
-/* What drawing one cell on both renderers gave. */
-typedef struct { int sync; unsigned long long fell; uint32_t need; unsigned drawn, differ, first; uint32_t got, want; } SpmResult;
+/* What drawing one cell on both renderers gave. `edge`: pixels that only one of them drew; all others that differ are in `differ`. */
+typedef struct { int sync; unsigned long long fell; uint32_t need; unsigned drawn, edge, differ, first; uint32_t got, want; } SpmResult;
 static SpmResult spm_draw(const struct SpmCell *c, int linear, uint32_t *gpu) {
     const size_t bytes = (size_t)FB_W * FB_H * 4u;
     uint32_t *fb = (uint32_t *)SR_HOST(MSP_FB);
@@ -23206,8 +23214,11 @@ static SpmResult spm_draw(const struct SpmCell *c, int linear, uint32_t *gpu) {
     ge_run_list(list, 0);
     ge_set_gpu_hooks(&k_hooks);
     for (uint32_t p = 0; p < FB_W * FB_H; p++) {
-        r.drawn += fb[p] != wrap_hash(p);
-        if (fb[p] != gpu[p] && !r.differ++) { r.first = p; r.got = gpu[p]; r.want = fb[p]; }
+        const uint32_t before = wrap_hash(p);
+        r.drawn += fb[p] != before;
+        if (fb[p] == gpu[p]) continue;
+        if (!(r.edge + r.differ)) { r.first = p; r.got = gpu[p]; r.want = fb[p]; }
+        if (fb[p] == before || gpu[p] == before) r.edge++; else r.differ++;
     }
     return r;
 }
@@ -23229,10 +23240,13 @@ static int coherence_run_special_mixed(void) {
     for (size_t i = 0; i < 2u * cells; i++) {
         const struct SpmCell *c = &k_spm_cells[i / 2u];
         const SpmResult r = spm_draw(c, (int)(i & 1u), gpu);
-        if (r.sync && !r.fell && r.need == c->need && !r.differ && r.drawn > 8000u) continue;
+        /* A GPU that clips a triangle at the target's end may leave out a pixel on its sloping edge (mip-span). */
+        const unsigned edge = c->need & NEED_CUT_OFF ? 8u : 0u;
+        if (r.sync && !r.fell && r.need == c->need && !r.differ && r.edge <= edge && r.drawn > 8000u) continue;
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s, %s: readback %d, fallback %llu, the key names %03x (want %03x), %u of %u "
-                "pixels are not ge.c's, the first at %u,%u: %08x, want %08x\n", name, c->name, i & 1u ? "linear" : "nearest", r.sync,
-                r.fell, (unsigned)r.need, (unsigned)c->need, r.differ, r.drawn, r.first % FB_W, r.first / FB_W, r.got, r.want);
+                "pixels are not ge.c's and %u only one renderer drew, the first at %u,%u: %08x, want %08x\n", name, c->name,
+                i & 1u ? "linear" : "nearest", r.sync, r.fell, (unsigned)r.need, (unsigned)c->need, r.differ, r.drawn, r.edge,
+                r.first % FB_W, r.first / FB_W, r.got, r.want);
         ok = 0;
     }
     for (size_t i = 0; ok && i < faults; i++) {
@@ -23243,7 +23257,7 @@ static int coherence_run_special_mixed(void) {
         s_selftest_special_fault = fault;
         const SpmResult r = at < cells ? spm_draw(&k_spm_cells[at], 0, gpu) : (SpmResult){ 0 };
         s_selftest_special_fault = planted;
-        if (r.sync && (fault == 7 ? r.need != k_spm_cells[at].need : r.differ > 0u)) { noticed++; continue; }
+        if (r.sync && (fault == 7 ? r.need != k_spm_cells[at].need : r.differ + r.edge > 0u)) { noticed++; continue; }
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL planted fault %d doesn't show in %s\n", name, fault, k_spm_faults[i].cell);
         ok = 0;
     }
@@ -23347,6 +23361,46 @@ static int coherence_run_special_worker(void) {
     printf("gpu coherence selftest: PASS %-22s %d states drew while the worker stood, the most drawn came first, all took theirs "
            "after it; one that failed and one past %d entries kept the general pipeline\n", name, states, SPECIAL_MAX);
     return 1;   /* the worker stands: gegpu_shutdown has to join it */
+}
+
+static int coherence_run_special_first(void) {
+    const char *name = "special-first";
+    if (s_special_mode != 1 || !s_special_thread || s_dyn_state == 2) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL mode %d, shared state %d (run with --special 1 and --dynamic-state 0, or "
+                "depth and --dst-read snapshot)\n", name, s_special_mode, s_dyn_state);
+        return 0;
+    }
+    uint64_t got = 0, more = 0, want = 0, want_more = 0;
+    const int general = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1];
+    atomic_store(&s_selftest_special_hold, 1);
+    int ok = blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &got) && special_wait(2);
+    const int made = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1] - general;
+    const unsigned long waits = s_special_waits;
+    if (!ok || made || waits < SPT_STATES || s_special_early || s_special_draws < SPT_STATES) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d new states while the worker stands: the game made %d general pipelines and "
+                "waited %lu times, %lu batches took theirs and %lu did not\n", name, SPT_STATES, made, waits, s_special_draws,
+                s_special_early);
+        return 0;
+    }
+    atomic_store(&s_selftest_special_hold, 0);
+    ok = special_wait(0);
+    atomic_store(&s_selftest_special_hold, 1);   /* so that the new state cannot have its own yet */
+    ok = ok && blend_frames(SPT_FIRST + 1u, SPT_FIRST + 2u, 1u, &more);
+    const int taken = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1] - general;
+    const unsigned long early = s_special_early, creates = s_pcache_creates;
+    s_special_mode = 0;
+    ok = ok && blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &want) && blend_frames(SPT_FIRST + 1u, SPT_FIRST + 2u, 1u, &want_more);
+    s_special_mode = 1;
+    if (!ok || got != want || more != want_more || s_special_waits != waits || !early || !taken || s_pcache_creates != creates) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the next new state: waited %lu times more, %lu batches took the worker's "
+                "general pipeline (%d of them), and drawing it all without special ones made %lu more; frames %016llx and %016llx, want "
+                "%016llx and %016llx\n", name, s_special_waits - waits, early, taken, s_pcache_creates - creates,
+                (unsigned long long)got, (unsigned long long)more, (unsigned long long)want, (unsigned long long)want_more);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s %lu states made their own pipeline first, in %.1f ms; the worker made the general one, and "
+           "the next new state drew with it at once\n", name, waits, (double)s_special_wait_ns / 1e6);
+    return 1;
 }
 
 static int s_special_exit_armed;
@@ -32841,6 +32895,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipe-shared") == 0) return coherence_run_pipe_shared();
         if (strcmp(only, "special-mixed") == 0) return coherence_run_special_mixed();
         if (strcmp(only, "special-worker") == 0) return coherence_run_special_worker();
+        if (strcmp(only, "special-first") == 0) return coherence_run_special_first();
         if (strcmp(only, "special-exit") == 0) return coherence_run_special_exit();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
         return 0;

@@ -306,8 +306,8 @@ typedef struct {
                                               passing, 1 up (GEQUAL), 2 down (LEQUAL); 0 otherwise */
     uint8_t nokill;                        /* 1: the fragment module without a discard (#2578); set as the
                                               batch is recorded (kill_variant_key), never in Batch.key */
-    uint8_t dyn;                           /* 1: a pipeline that leaves its blend, culling and depth state to the
-                                              command buffer (#4076); only in pipe_shared_key's keys */
+    uint8_t dyn;                           /* what the pipeline leaves to the command buffer (#4076): 1 culling and depth, 2 blending
+                                              and the write mask too; only in pipe_shared_key's keys */
 } PipeKey;
 
 typedef struct {
@@ -3094,7 +3094,8 @@ static VkPipelineColorBlendAttachmentState key_blend(const PipeKey *k) {
  * the device has them on) most of a key is no part of the pipeline: every batch that takes one shader pair
  * shares one pipeline, gegpu_init makes the ones a game can need before it starts, and dyn_state_record
  * gives each batch its state. What stays in the key: the shader modules (tnl, nokill) and whether depth is
- * biased. SR_GPU_DYNAMIC_STATE=0 keeps a pipeline per state. */
+ * biased. A device with the first extension alone (s_dyn_state 1) keeps the blending and the write mask in the key too, and what
+ * such a pipeline costs at a state's first draw is special_first's business. SR_GPU_DYNAMIC_STATE=0 keeps a pipeline per state. */
 static int s_dyn_state = 0;
 static PFN_vkCmdSetCullModeEXT s_set_cull;
 static PFN_vkCmdSetDepthTestEnableEXT s_set_ztest;
@@ -3104,7 +3105,7 @@ static PFN_vkCmdSetColorBlendEnableEXT s_set_blend_on;
 static PFN_vkCmdSetColorBlendEquationEXT s_set_blend;
 static PFN_vkCmdSetColorWriteMaskEXT s_set_cmask;
 
-static void dyn_state_init(int device_has) {
+static void dyn_state_init(int device_sets) {
     s_set_cull     = (PFN_vkCmdSetCullModeEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetCullModeEXT");
     s_set_ztest    = (PFN_vkCmdSetDepthTestEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthTestEnableEXT");
     s_set_zwrite   = (PFN_vkCmdSetDepthWriteEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthWriteEnableEXT");
@@ -3112,20 +3113,26 @@ static void dyn_state_init(int device_has) {
     s_set_blend_on = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorBlendEnableEXT");
     s_set_blend    = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorBlendEquationEXT");
     s_set_cmask    = (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorWriteMaskEXT");
-    s_dyn_state = device_has && s_set_cull && s_set_ztest && s_set_zwrite && s_set_zfunc && s_set_blend_on &&
-                  s_set_blend && s_set_cmask;
-    fprintf(stderr, "gegpu: pipelines: %s\n", s_dyn_state ? "one per shader (blend, culling and depth are set while "
-                    "recording)" : "one per PSP state");
+    s_dyn_state = !(s_set_cull && s_set_ztest && s_set_zwrite && s_set_zfunc) ? 0
+                  : device_sets == 2 && !(s_set_blend_on && s_set_blend && s_set_cmask) ? 1 : device_sets;
+    fprintf(stderr, "gegpu: pipelines: %s\n", s_dyn_state == 2 ? "one per shader (blend, culling and depth are set while recording)"
+                    : s_dyn_state ? "one per way to blend (culling and depth are set while recording)" : "one per PSP state");
 }
 
 /* The key of the pipeline that draws `k`. `rmw` is pipe_make's. What rmw_pc hands over is in none of them. Fixed-function
  * MIN and MAX ignore both RGB factors, so those draws share a pipeline; alpha still uses the separate ADD state. */
 static PipeKey pipe_shared_key(const PipeKey *k, int rmw) {
-    if (s_dyn_state) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = k->nokill, .dyn = 1 };
+    if (s_dyn_state == 2) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = k->nokill, .dyn = 2 };
     PipeKey d = *k;
     if (d.blend_on && (d.eq == VK_BLEND_OP_MIN || d.eq == VK_BLEND_OP_MAX)) d.srcf = d.dstf = VK_BLEND_FACTOR_ONE;
     if (rmw) d.cmask = 0;
-    if (rmw == 2) d.ztest = d.zwrite = d.zfunc = 0;
+    if (rmw == 2 || s_dyn_state) d.ztest = d.zwrite = d.zfunc = 0;
+    if (s_dyn_state) {
+        if (!d.blend_on) d.srcf = d.dstf = d.eq = 0;
+        d.cull = 0;
+        d.zbias = k->zbias != 0;
+        d.dyn = 1;
+    }
     return d;
 }
 
@@ -3144,7 +3151,7 @@ static void dyn_state_record(VkCommandBuffer cmd, DynState *s, const PipeKey *k,
         if (all || o->zwrite != k->zwrite) s_set_zwrite(cmd, ds.depthWriteEnable);
         if (all || o->zfunc != k->zfunc) s_set_zfunc(cmd, ds.depthCompareOp);
     }
-    if (!rmw) {
+    if (!rmw && s_dyn_state == 2) {
         const VkPipelineColorBlendAttachmentState ba = key_blend(k);
         if (all || o->blend_on != k->blend_on) s_set_blend_on(cmd, 0, 1, &ba.blendEnable);
         if (all || o->srcf != k->srcf || o->dstf != k->dstf || o->eq != k->eq || o->azero != k->azero) {
@@ -3246,7 +3253,7 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
         dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
         dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
     }
-    if (k->dyn && !rmw) {
+    if (k->dyn == 2 && !rmw) {
         dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
         dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
         dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
@@ -3401,9 +3408,9 @@ static int prewarm_rec_valid(const PrewarmRec *r) {
     if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u) return 0;
     if (k->srcf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || k->dstf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return 0;
     if (k->eq > VK_BLEND_OP_MAX || k->zfunc > VK_COMPARE_OP_ALWAYS || k->cull > VK_CULL_MODE_FRONT_AND_BACK) return 0;
-    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u || k->dyn > 1u) return 0;
-    if (k->dyn && (k->blend_on || k->srcf || k->dstf || k->eq || k->cull || k->ztest || k->zwrite || k->zfunc ||
-                   k->cmask || k->azero || k->zbias > 1u)) return 0;                                /* pipe_shared_key */
+    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u || k->dyn > 2u) return 0;
+    if (k->dyn && (k->cull || k->ztest || k->zwrite || k->zfunc || k->zbias > 1u)) return 0;        /* pipe_shared_key */
+    if (k->dyn == 2u && (k->blend_on || k->srcf || k->dstf || k->eq || k->cmask || k->azero)) return 0;
     if (r->rmw && (k->cmask || (r->rmw == 2u && (k->ztest || k->zwrite || k->zfunc)))) return 0;    /* the same */
     return !r->rmw || (!k->blend_on && !k->nokill);     /* rmw_refuses, kill_variant_key */
 }
@@ -3608,19 +3615,24 @@ static void prewarm_close(int save) {
  * Nothing waits for one. The first draw of a state enters it here and goes on with the general pipeline. A worker makes the
  * special one, the most drawn state first, and the draws after that take it.
  *
+ * Where the device doesn't set the blending while recording, a state may have no general pipeline yet, and then the game has to wait for one,
+ * whichever (#4076). Its own takes the driver a fraction of the general one's time, so it is made there and then
+ * (special_first). The worker makes the general one, which later states that blend alike start with.
+ *
  *   SR_GPU_SPECIAL_PIPELINES  0: none. Unset or 1: as above. 2: the first draw makes it and waits (the self-tests, so that a
  *                             run doesn't depend on the worker's speed).
  *
- * The hand-over: the recording thread fills an entry, publishes it by the count (release) and posts the semaphore once for it. The
- * worker writes the pipeline and then the state (release), and never touches the entry again. A state whose pipeline cannot be made
- * keeps the general one. What the worker reads of the driver's objects, and why it is joined before they go: prewarm_worker. */
+ * The hand-over: the recording thread fills an entry, publishes it by the count (release) and posts the semaphore once for it. Whoever
+ * takes the entry from QUEUED to MAKING makes its pipeline, writes it and then the state (release). A state whose pipeline cannot be
+ * made keeps the general one. What the worker reads of the driver's objects, and why it is joined before they go: prewarm_worker. */
 typedef struct {
     PipeKey key;                           /* pipe_shared_key's */
-    uint8_t rmw, zero;                     /* pipe_make's rmw */
+    uint8_t rmw;                           /* pipe_make's rmw */
+    uint8_t general;                       /* 1: the general pipeline for `key`; its words are 0 */
     int32_t word[SPECIAL_WORDS];
 } SpecialKey;
 _Static_assert(sizeof(SpecialKey) == 16u + SPECIAL_WORDS * 4u, "no padding: keys are compared and hashed as bytes");
-enum { SPECIAL_QUEUED, SPECIAL_READY, SPECIAL_FAILED };
+enum { SPECIAL_QUEUED, SPECIAL_MAKING, SPECIAL_READY, SPECIAL_FAILED, SPECIAL_TAKEN };   /* TAKEN: a general one, now in s_pipes */
 typedef struct { SpecialKey key; atomic_uint draws; atomic_int state; VkPipeline pipe; } SpecialPipe;
 #define SPECIAL_MAX 1024                   /* states in one run; the ones after them keep the general pipeline */
 static SpecialPipe s_special[SPECIAL_MAX];
@@ -3632,9 +3644,10 @@ static int s_special_full = 0;
 static SDL_Thread *s_special_thread = NULL;
 static SDL_Semaphore *s_special_wake = NULL;   /* one post for each queued entry, and one to stop */
 static atomic_int s_special_stop;
-static int s_special_made = 0;             /* with s_special_ns the worker's: read after the join */
-static uint64_t s_special_ns = 0;
+static uint64_t s_special_ns = 0;          /* the worker's: read after the join */
 static unsigned long s_special_draws = 0, s_special_early = 0;   /* batches that took theirs, and that came before it */
+static unsigned long s_special_waits = 0;  /* states the game waited for (special_first), */
+static uint64_t s_special_wait_ns = 0;     /* and how long */
 #ifdef SR_GPU_COHERENCE_SELFTEST
 static atomic_int s_selftest_special_hold; /* 1: the worker stands before its next pipeline; it answers with 2 */
 static int s_selftest_special_fail;        /* the next one cannot be made */
@@ -3719,19 +3732,20 @@ static uint32_t special_hash(const SpecialKey *k) {
     return (uint32_t)h;
 }
 
-/* Makes the pipeline of entry `s` and hands it over. */
-static void special_make(SpecialPipe *s) {
+/* Makes the pipeline of entry `s` and hands it over, unless somebody else has. Returns the time it took. */
+static uint64_t special_make(SpecialPipe *s) {
+    int want = SPECIAL_QUEUED;
+    if (!atomic_compare_exchange_strong(&s->state, &want, SPECIAL_MAKING)) return 0;
     const uint64_t started = SDL_GetTicksNS();
     VkPipeline p = VK_NULL_HANDLE;
     int ok = 1;
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_special_fail) ok = s_selftest_special_fail = 0;
 #endif
-    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.word, s_pcache, &p) == VK_SUCCESS;
-    s_special_ns += SDL_GetTicksNS() - started;
-    s_special_made += ok;
+    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.general ? NULL : s->key.word, s_pcache, &p) == VK_SUCCESS;
     s->pipe = ok ? p : VK_NULL_HANDLE;
     atomic_store_explicit(&s->state, ok ? SPECIAL_READY : SPECIAL_FAILED, memory_order_release);
+    return SDL_GetTicksNS() - started;
 }
 
 static int SDLCALL special_worker(void *unused) {
@@ -3753,19 +3767,23 @@ static int SDLCALL special_worker(void *unused) {
             if (atomic_load_explicit(&s_special[i].state, memory_order_relaxed) != SPECIAL_QUEUED) continue;
             if (!most || draws > most_draws) { most = &s_special[i]; most_draws = draws; }
         }
-        if (most) special_make(most);
+        if (most) s_special_ns += special_make(most);
     }
+}
+
+/* The slot that names the entry of `k`, or the free one where it belongs. */
+static uint32_t special_slot(const SpecialKey *k) {
+    uint32_t at = special_hash(k) % (2u * SPECIAL_MAX);
+    while (s_special_slot[at] && memcmp(&s_special[s_special_slot[at] - 1].key, k, sizeof *k) != 0) at = (at + 1u) % (2u * SPECIAL_MAX);
+    return at;
 }
 
 /* The entry of `k`, entered when it is new; NULL when the table is full. */
 static SpecialPipe *special_entry(const SpecialKey *k) {
     const int n = atomic_load_explicit(&s_special_n, memory_order_relaxed);   /* this thread's own count */
     if (s_special_last < n && !memcmp(&s_special[s_special_last].key, k, sizeof *k)) return &s_special[s_special_last];
-    uint32_t at = special_hash(k) % (2u * SPECIAL_MAX);
-    for (; s_special_slot[at]; at = (at + 1u) % (2u * SPECIAL_MAX)) {
-        const int e = s_special_slot[at] - 1;
-        if (!memcmp(&s_special[e].key, k, sizeof *k)) return &s_special[s_special_last = e];
-    }
+    const uint32_t at = special_slot(k);
+    if (s_special_slot[at]) return &s_special[s_special_last = s_special_slot[at] - 1];
     if (n == SPECIAL_MAX) {
         if (!s_special_full++)
             fprintf(stderr, "gegpu: special pipelines: %d states have one, the states after them keep the general pipeline\n", n);
@@ -3778,9 +3796,57 @@ static SpecialPipe *special_entry(const SpecialKey *k) {
     atomic_store_explicit(&s->state, SPECIAL_QUEUED, memory_order_relaxed);
     s_special_slot[at] = (uint16_t)(n + 1);
     atomic_store_explicit(&s_special_n, n + 1, memory_order_release);
-    if (s_special_mode == 2) special_make(s);
+    if (s_special_mode == 2) s_special_ns += special_make(s);
     else SDL_SignalSemaphore(s_special_wake);
     return s;
+}
+
+static int special_state(const SpecialPipe *s) { return atomic_load_explicit(&s->state, memory_order_acquire); }
+static void special_drawn(SpecialPipe *s) {
+    atomic_store_explicit(&s->draws, atomic_load_explicit(&s->draws, memory_order_relaxed) + 1u, memory_order_relaxed);
+}
+static SpecialKey special_general_key(const PipeKey *key, int rmw) {
+    SpecialKey k;
+    memset(&k, 0, sizeof k);
+    k.key = *key;
+    k.rmw = (uint8_t)rmw;
+    k.general = 1;
+    return k;
+}
+
+/* The general pipeline that the worker made for `key` (pipe_shared_key's), now the caller's, or VK_NULL_HANDLE. */
+static VkPipeline special_take_general(const PipeKey *key, int rmw) {
+    const SpecialKey k = special_general_key(key, rmw);
+    const uint32_t at = special_slot(&k);
+    SpecialPipe *s = s_special_slot[at] ? &s_special[s_special_slot[at] - 1] : NULL;
+    if (!s || special_state(s) != SPECIAL_READY) return VK_NULL_HANDLE;
+    const VkPipeline p = s->pipe;
+    s->pipe = VK_NULL_HANDLE;
+    atomic_store_explicit(&s->state, SPECIAL_TAKEN, memory_order_relaxed);
+    return p;
+}
+
+/* Is there a general pipeline for `key`? One the worker still owes is asked for. */
+static int special_general_ready(const PipeKey *key, int rmw) {
+    if (rmw ? pipe_index_find(&s_rmw_pipe_idx[rmw - 1], s_rmw_pipes[rmw - 1], s_rmw_pipe_n[rmw - 1], key) >= 0
+            : pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, key) >= 0) return 1;
+    const SpecialKey k = special_general_key(key, rmw);
+    SpecialPipe *s = special_entry(&k);
+    if (!s) return 1;   /* the table is full: pipe_get makes it */
+    special_drawn(s);
+    return special_state(s) != SPECIAL_QUEUED && special_state(s) != SPECIAL_MAKING;
+}
+
+/* No pipeline draws this state yet, so the game waits for its own, or for the worker who is making it. Returns its state. */
+static int special_first(SpecialPipe *s) {
+    const uint64_t started = SDL_GetTicksNS();
+    (void)special_make(s);
+    while (special_state(s) == SPECIAL_MAKING) SDL_Delay(1);
+    const uint64_t ns = SDL_GetTicksNS() - started;
+    s_special_waits++;
+    s_special_wait_ns += ns;
+    pipe_note_create(&s->key.key, s->key.rmw, ns);
+    return special_state(s);
 }
 
 /* The special pipeline for a batch, or VK_NULL_HANDLE where it has none (yet): the general one draws it then. The arguments
@@ -3791,8 +3857,10 @@ static VkPipeline special_get(const Batch *b, const PushPC *pc, const PipeKey *k
     special_key(&k, b, pc, key, rmw, verts);
     SpecialPipe *s = special_entry(&k);
     if (!s) return VK_NULL_HANDLE;
-    atomic_store_explicit(&s->draws, atomic_load_explicit(&s->draws, memory_order_relaxed) + 1u, memory_order_relaxed);
-    if (atomic_load_explicit(&s->state, memory_order_acquire) != SPECIAL_READY) {
+    special_drawn(s);
+    int state = special_state(s);
+    if ((state == SPECIAL_QUEUED || state == SPECIAL_MAKING) && !special_general_ready(&k.key, rmw)) state = special_first(s);
+    if (state != SPECIAL_READY) {
         s_special_early++;
         return VK_NULL_HANDLE;
     }
@@ -3815,9 +3883,9 @@ static void special_stop(void) {
 static void special_open(void) {
     const char *mode = getenv("SR_GPU_SPECIAL_PIPELINES");
     s_special_mode = mode && strcmp(mode, "0") == 0 ? 0 : mode && strcmp(mode, "2") == 0 ? 2 : 1;
-    s_special_last = s_special_full = s_special_made = 0;
-    s_special_ns = 0;
-    s_special_draws = s_special_early = 0;
+    s_special_last = s_special_full = 0;
+    s_special_ns = s_special_wait_ns = 0;
+    s_special_draws = s_special_early = s_special_waits = 0;
     if (s_special_mode != 1) return;
     /* exit() without gegpu_shutdown: see prewarm_open. */
     static int s_exit_joins;
@@ -3836,11 +3904,16 @@ static void special_close(void) {
     if (s_special_wake) SDL_DestroySemaphore(s_special_wake);
     s_special_wake = NULL;
     const int n = atomic_load(&s_special_n);
-    if (s_special_mode)
-        fprintf(stderr, "gegpu: special pipelines: exit (%d of %d states got one in %.1f ms; %lu batches took theirs, %lu came "
-                "before it)\n", s_special_made, n, (double)s_special_ns / 1e6, s_special_draws, s_special_early);
-    for (int i = 0; i < n; i++)
+    int states = 0, made = 0;
+    for (int i = 0; i < n; i++) {
+        states += !s_special[i].key.general;
+        made += !s_special[i].key.general && s_special[i].pipe;
         if (s_special[i].pipe) vkDestroyPipeline(s_dev, s_special[i].pipe, NULL);
+    }
+    if (s_special_mode)
+        fprintf(stderr, "gegpu: special pipelines: exit (%d of %d states got one; %.1f ms of making beside the game, which waited %.1f ms "
+                "for %lu first ones; %lu batches took theirs, %lu came before it)\n", made, states, (double)s_special_ns / 1e6,
+                (double)s_special_wait_ns / 1e6, s_special_waits, s_special_draws, s_special_early);
     atomic_store(&s_special_n, 0);
     memset(s_special_slot, 0, sizeof s_special_slot);
     s_special_mode = 0;
@@ -3873,6 +3946,7 @@ static VkPipeline pipe_get(const PipeKey *k) {
     }
     if (!pipe_index_reserve(&s_pipe_idx, s_pipes, s_pipe_n)) return VK_NULL_HANDLE;
     VkPipeline p = prewarm_take(k, 0);
+    if (!p) p = special_take_general(k, 0);
     if (!p) p = pipe_create(k, 0);
     if (!p) return VK_NULL_HANDLE;
     s_cnt_nokill_pipes += k->nokill;
@@ -3899,6 +3973,7 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
     }
     if (!pipe_index_reserve(&s_rmw_pipe_idx[m], s_rmw_pipes[m], s_rmw_pipe_n[m])) return VK_NULL_HANDLE;
     VkPipeline p = prewarm_take(k, 1 + m);
+    if (!p) p = special_take_general(k, 1 + m);
     if (!p) p = pipe_create(k, 1 + m);
     if (!p) return VK_NULL_HANDLE;
     s_rmw_pipes[m][s_rmw_pipe_n[m]].key = *k; s_rmw_pipes[m][s_rmw_pipe_n[m]].pipe = p;
@@ -16805,7 +16880,8 @@ static int gegpu_init_parts(void) {
     clear_key.nokill = (uint8_t)s_kill_variants;   /* a clear sprite passes no test (kill_variant_key) */
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
-    /* Where that one serves every ordinary draw, the interlock's two are the only others a game can ask for (#4076). */
+    /* Where that one serves every ordinary draw, the interlock's two are the only others a game can ask for (#4076). They hold no
+     * blending, so they serve a device that sets culling and depth alone as well. */
     for (int zshader = 0; s_dyn_state && s_dst_interlock && zshader < (s_depth32 ? 1 : 2); zshader++)
         if (!pipe_get_rmw(&clear_key, zshader))
             fprintf(stderr, "gegpu: interlock pipeline warmup failed; first use will retry\n");

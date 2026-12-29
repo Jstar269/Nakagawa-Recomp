@@ -2418,26 +2418,28 @@ static int device_type_rank(VkPhysicalDeviceType type) {
     }
 }
 
-/* Blend, culling and depth state set while recording instead of fixed in a pipeline (#4076): ge_gpu.c
- * then needs one pipeline per shader, not one per state a game uses, so a state's first draw has nothing to
- * compile. It takes both extensions (`listed`) and these four features. Unasked, only the drivers get it on
- * which gpu_coherence_selftest drew the same pictures both ways: NVIDIA's and Mesa's software one, which
- * hosted CI draws with. Another emulator had to turn the blend state off on AMD's. SR_GPU_DYNAMIC_STATE=1
- * takes it on every device that has it, 0 on none. */
-static int dynamic_state_wanted(int listed) {
+/* Blend, culling and depth state set while recording instead of fixed in a pipeline (#4076). With both extensions (`have1`, `have3`)
+ * and these four features ge_gpu.c needs one pipeline per shader, not one per state a game uses, so a state's first draw has
+ * nothing to compile: 2. A device without the second (Intel's Windows driver, phones) still sets culling and depth: 1, and needs a pipeline for
+ * each way to blend. Unasked, only the drivers get it on which gpu_coherence_selftest drew the same pictures both ways:
+ * NVIDIA's, Mesa's software one, which hosted CI draws with, and Intel's. Another emulator had to turn the blend state off on AMD's.
+ * SR_GPU_DYNAMIC_STATE=1 takes all that a device has, `depth` culling and depth alone, 0 nothing. */
+static int dynamic_state_wanted(int have1, int have3) {
     const char *env = getenv("SR_GPU_DYNAMIC_STATE");
-    if (!listed || (env && strcmp(env, "0") == 0)) return 0;
+    const int all = env && strcmp(env, "1") == 0, depth = env && strcmp(env, "depth") == 0;
+    if (!have1 || (env && strcmp(env, "0") == 0)) return 0;
     VkPhysicalDeviceProperties pp;
     vkGetPhysicalDeviceProperties(s_pdev, &pp);
-    if (!(env && strcmp(env, "1") == 0) && pp.vendorID != 0x10DEu && pp.vendorID != VK_VENDOR_ID_MESA) return 0;
+    if (!all && !depth && pp.vendorID != 0x10DEu && pp.vendorID != VK_VENDOR_ID_MESA && pp.vendorID != 0x8086u) return 0;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT d3 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT d1 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .pNext = &d3 };
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .pNext = have3 ? &d3 : NULL };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &d1 };
     vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
-    return d1.extendedDynamicState && d3.extendedDynamicState3ColorBlendEnable &&
-           d3.extendedDynamicState3ColorBlendEquation && d3.extendedDynamicState3ColorWriteMask;
+    if (!d1.extendedDynamicState) return 0;
+    return !depth && d3.extendedDynamicState3ColorBlendEnable && d3.extendedDynamicState3ColorBlendEquation &&
+           d3.extendedDynamicState3ColorWriteMask ? 2 : 1;
 }
 
 /* The index of the device init takes among `n` presentable candidates of the given types, in
@@ -3090,7 +3092,7 @@ static int vulkan_start(void) {
         }
         fprintf(stderr, "sdl3vk: destination reads: %s\n",
                 s_dst_read == SDL3VK_DST_READ_INTERLOCK ? "interlock" : "snapshot");
-        s_dynamic_state = dynamic_state_wanted(have_dyn1 && have_dyn3);
+        s_dynamic_state = dynamic_state_wanted(have_dyn1, have_dyn3);
         if (have) {
             VkPhysicalDeviceFloatControlsPropertiesKHR fc = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR };
@@ -3112,10 +3114,8 @@ static int vulkan_start(void) {
         dev_ext[dev_ext_n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     }
     if (s_hdr_metadata) dev_ext[dev_ext_n++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
-    if (s_dynamic_state) {
-        dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
-        dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
-    }
+    if (s_dynamic_state) dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+    if (s_dynamic_state == 2) dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -3177,7 +3177,7 @@ static int vulkan_start(void) {
         .extendedDynamicState3ColorWriteMask = VK_TRUE };
     if (s_dynamic_state) {
         dyn1_on.pNext = (void *)dci.pNext;
-        dci.pNext = &dyn3_on;
+        dci.pNext = s_dynamic_state == 2 ? (void *)&dyn3_on : (void *)&dyn1_on;
     }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
