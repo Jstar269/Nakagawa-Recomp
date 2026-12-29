@@ -6995,16 +6995,17 @@ _HTTPS_CANCEL_JAVA = r"""package io.github.jstar269.nakagawa;
 import java.io.*;
 import java.net.*;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeUnit;
 
 /** The player's native request over HttpsGet, with a server that stops answering. */
 public final class HttpsCancelProbe {
     static final CountDownLatch blocked = new CountDownLatch(1);
     static final CountDownLatch never = new CountDownLatch(1);
-    static final AtomicInteger disconnects = new AtomicInteger();
+    static final CountDownLatch disconnected = new CountDownLatch(1);
 
-    /** Holds its caller as a stalled network does. disconnect() does not end it: the player must
-        get away whatever the system's client makes of that call. */
+    /** Holds its caller as a stalled network does. disconnect() does not end it, and waits for
+        the network itself: the player must get away whatever the system's client makes of that
+        call. */
     static int stall() {
         blocked.countDown();
         boolean interrupted = false;
@@ -7017,7 +7018,7 @@ public final class HttpsCancelProbe {
         final String where;
         Stalled(URL url, String where) { super(url); this.where = where; }
         @Override public void connect() {}
-        @Override public void disconnect() { disconnects.incrementAndGet(); }
+        @Override public void disconnect() { disconnected.countDown(); stall(); }
         @Override public boolean usingProxy() { return false; }
         @Override public int getResponseCode() { return where.equals("answer") ? stall() : 200; }
         @Override public String getHeaderField(String name) { return null; }
@@ -7050,7 +7051,10 @@ public final class HttpsCancelProbe {
             blocked.await();
             stop(args[2].equals("offline"));
         }
-        System.out.println(end() + " disconnected=" + (disconnects.get() > 0));
+        String said = end();
+        // The request has ended by now; its connection is told so from a thread of its own.
+        boolean told = !args[1].equals("nowhere") && disconnected.await(10, TimeUnit.SECONDS);
+        System.out.println(said + " disconnected=" + told);
         System.out.flush();
     }
 }
@@ -7124,7 +7128,7 @@ JNIEXPORT jstring JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_end(
 class AndroidHttpsCancelTests(unittest.TestCase):
     """Cancel, and Go offline, while the network holds a request (#5211): the player's native
     transport, its JNI side and HttpsGet as shipped, in one host JVM. Only the connection is a
-    stand-in, and it never comes back from the call it stalls in."""
+    stand-in: it never comes back from the call it stalls in, nor from disconnect()."""
 
     work: Path
     command: list[str]
