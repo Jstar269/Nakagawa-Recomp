@@ -713,8 +713,8 @@ static uint64_t gui_match_pump(uint64_t now);
  * real picture more than 31 ms after its flip, even at a fractional ratio. */
 static void match_advance(uint64_t now) {
     s_match_next += s_match_period;
-    if (s_match_next > s_match_limit) s_match_next = s_match_limit;
     if (s_match_next <= now) s_match_next = now + s_match_period;
+    if (now < s_match_limit && s_match_next > s_match_limit) s_match_next = s_match_limit;
 }
 
 static void match_reset(void) {
@@ -800,10 +800,10 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
     const int match = ace_effective()->smooth == ACE_SMOOTH_MATCH;
     const AceSmoothAux *aux = src ? ace_hud_take((VkImage)src) : NULL;
     AceShow show = src ? ace_smooth_take() : ACE_SHOW_REAL;
+    const int interrupted = match && src && (*keyboard || sr_osk_overlay_active() || sr_capture_is_armed());
     /* A repeat flip can supply one refresh without recording the same frame twice. */
     if (match && show == ACE_SHOW_REAL && ace_match_pump && s_match.newest > s_match.shown &&
-        !s_match.tick && (!src || (!*keyboard && !sr_capture_is_armed() &&
-                                  sdl3vk_present_backlog() < GUI_ACE_BACKLOG))) {
+        !s_match.tick && !interrupted && (!src || sdl3vk_present_backlog() < GUI_ACE_BACKLOG)) {
         VkImage image = match_picture(vk_cmd);
         if (image) {
             if (src) match_advance(sched_host_now_ns());
@@ -823,7 +823,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
         g_ace_frame_caption = s_ace_held_caption;
         return (void *)held;
     }
-    if (match && (show == ACE_SHOW_REAL || *keyboard || sr_osk_overlay_active() || sr_capture_is_armed())) {
+    if (match && (show == ACE_SHOW_REAL || interrupted)) {
         match_reset();
         if (show == ACE_SHOW_BETWEEN) show = ACE_SHOW_KEEP;
     }
@@ -6978,6 +6978,9 @@ uint64_t sched_host_now_ns(void) { return s_stub_now_ns; }
 /* The keyboard hand-off (sr_gui_feed_keyboard): only the test that opens a keyboard or a dialog
  * expects the claim, queues keys and reads what the keyboard and the dialog were given. */
 static int      s_stub_osk_active;
+/* Normally the open keyboard is painted on the upload. A GPU overlay has no map,
+ * and a painted upload can still have one after the keyboard closes. */
+static int      s_stub_painted_keys, s_stub_gpu_keyboard;
 static int      s_stub_text_claim_expected;
 static int      s_stub_text_claim;
 static int      s_stub_text_rows[2];
@@ -7898,6 +7901,7 @@ static uint32_t s_busy_unsubmitted_vcount = BUSY_NO_FAIL;
 static struct {
     int have_new, have_old;     /* the frames the pass keeps, by number */
     int newest, older;
+    int size_failed;
     float last_position;
     uint64_t serial;            /* in-betweens made */
     uint64_t submission[ACE_SMOOTH_MOTION_RING];  /* the submission carrying each one's measurement */
@@ -7979,8 +7983,8 @@ int sdl3vk_start_closed(void) { return 0; }
 
 void ace_smooth_size(const AceBetween *s, int *w, int *h) {
     (void)s;
-    if (w) *w = PSP_W;
-    if (h) *h = PSP_H;
+    if (w) *w = s_stub_smooth.size_failed ? 0 : PSP_W;
+    if (h) *h = s_stub_smooth.size_failed ? 0 : PSP_H;
 }
 
 VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, int w, int h, int between,
@@ -8078,7 +8082,7 @@ static int busy_present(VkImage src) {
     /* Like the CPU painter, reuse the same map for successive uploads. */
     static OskHitMap upload;
     const OskHitMap *keyboard = NULL;
-    if (src && s_stub_osk_active) {
+    if (src && (s_stub_painted_keys || (s_stub_osk_active && !s_stub_gpu_keyboard))) {
         const int n = (int)(uintptr_t)src - BUSY_IMG_FRAME;
         upload.field = (uint64_t)n + 1u;
         upload.cell[10][0] = n;
@@ -8701,27 +8705,245 @@ static void cadence_returns_to_30(void) {
     }
 }
 
+static void match_run_start(BusyRun *r, int hz) {
+    *r = (BusyRun){.order_ok = 1, .last_real = -1, .busy_at = busy_never};
+    assert(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;"
+                         "smooth=match;sas=off;tess=off;twin=off", NULL));
+    s_on = s_sdl3 = 1;
+    s_offscreen = s_quit_requested = 0;
+    s_match_reason = NULL;
+    s_ace_smooth = (AceBetween *)&s_stub_held;
+    memset(&s_stub_smooth, 0, sizeof(s_stub_smooth));
+    ace_motion_queue_reset(&s_ace_motion_queue);
+    match_reset();
+    s_pt.period = 1000000000u / hz;
+    s_busy = r;
+    s_stub_presenter = busy_present;
+}
+
+static uint64_t match_drops(void) {
+    AceStepStats step;
+    ace_step_stats(&step);
+    return step.dropped;
+}
+
+static void match_test_flip(int frame, int repeat) {
+    ace_note_display_vblank(1, 1);
+    if (!repeat) ace_note_target_draw(BUSY_FB);
+    assert(ace_flip(BUSY_FB, 512u * 272u * 4u, s_busy->vcount, s_stub_now_ns) == !repeat);
+    busy_flip(frame);
+}
+
+/* Reach a steady 30 FPS through real flips (contract 10.5). Stop before frame 120. */
+static void match_ready(BusyRun *r) {
+    match_run_start(r, 360);
+    for (int n = 0; n < 120; n++) {
+        r->vcount = 2 * n;
+        s_stub_now_ns = SELFTEST_T0_NS + r->vcount * PSP_SCANOUT_PERIOD_NS;
+        match_test_flip(n, 0);
+        while (ace_match_pump) {
+            assert(s_match_next > s_stub_now_ns && s_match_next <= s_match_limit);
+            s_stub_now_ns = s_match_next;
+            ace_match_pump(s_stub_now_ns);
+        }
+    }
+    assert(r->between[119] == (s_stub_gpu_ns ? 5 : 11) && r->real[119] == 1);
+    r->vcount = 240;
+    s_stub_now_ns = SELFTEST_T0_NS + r->vcount * PSP_SCANOUT_PERIOD_NS;
+}
+
+static int match_backlog(uint32_t v) { (void)v; return 2; }
+static int match_busy(uint32_t v) { (void)v; return 1; }
+
+static void selftest_match_interrupts(void) {
+    BusyRun r;
+    AcePaceStats pace;
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    match_ready(&r);
+    s_pt.period = 0;
+    match_test_flip(120, 0);
+    assert(!ace_match_pump && !s_match.newest && r.real[120] && !r.between[120]);
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(!strcmp(text, "The display refresh rate is unknown."));
+    r.vcount += 2;
+    s_stub_now_ns += 2 * PSP_SCANOUT_PERIOD_NS;
+    match_test_flip(121, 0);
+    assert(!gui_toast_take(head, sizeof head, text, sizeof text));
+
+    /* Test the first flip, a repeat of it and a refresh with no guest flip. */
+    enum { FIRST, REPEAT, REFRESH };
+    enum { CAPTURE, PAINTED, GPU_KEYS, BACKLOG, HIDDEN, OFFSCREEN, QUIT, DISABLED, RELEASED, PAUSED };
+    for (int when = FIRST; when <= REFRESH; when++) {
+        for (int why = CAPTURE; why <= (when == REFRESH ? PAUSED : BACKLOG); why++) {
+            if (when == REFRESH && why == PAINTED) continue;  /* no upload */
+            match_ready(&r);
+            if (when != FIRST) {
+                match_test_flip(120, 0);
+                assert(ace_match_pump && r.between[120] == 1);
+                s_stub_now_ns = s_match_next;
+            }
+            uint64_t submitted = r.submitted;
+            s_stub_capture_armed = why == CAPTURE;
+            s_stub_painted_keys = why == PAINTED;
+            s_stub_osk_active = why == GPU_KEYS;
+            s_stub_gpu_keyboard = why == GPU_KEYS;
+            s_stub_backlog_at = why == BACKLOG ? match_backlog : NULL;
+            s_stub_unseen_at = why == HIDDEN ? match_busy : NULL;
+            s_offscreen = why == OFFSCREEN;
+            s_quit_requested = why == QUIT;
+            s_on = why != DISABLED;
+            if (why == RELEASED) s_ace_smooth = NULL;
+            if (why == PAUSED) ace_pause_readout();
+            if (when == REFRESH) {
+                if (why != PAUSED) {
+                    uint64_t next = ace_match_pump(s_stub_now_ns);
+                    assert(next == (why == BACKLOG ? s_stub_now_ns + s_pt.period : 0));
+                }
+                assert(r.submitted == submitted);
+            } else {
+                match_test_flip(120, when == REPEAT);
+                assert(r.real[120] == 1 && r.field[120] == (why == PAINTED ? 121u : 0u));
+            }
+            s_stub_capture_armed = s_stub_osk_active = s_stub_gpu_keyboard = s_stub_painted_keys = 0;
+            s_stub_backlog_at = s_stub_unseen_at = NULL;
+            assert(match_drops() == (why == BACKLOG && when != REPEAT));
+            if (why == BACKLOG && when == REFRESH) {
+                assert(ace_match_pump && s_match_next == s_stub_now_ns + s_pt.period);
+                s_stub_now_ns = s_match_next;
+                assert(!ace_match_pump(s_stub_now_ns) && r.real[120]);
+            }
+            assert(!ace_match_pump && !ace_smooth_holds_newest());
+            assert(r.between[120] == (when != FIRST));
+            ace_pace_stats(&pace);
+            assert(pace.superseded == (when == REFRESH && why != BACKLOG));
+        }
+    }
+
+    /* One queued submission still leaves room. A miss gives the next slot to the real frame. */
+    for (int busy = 0; busy <= 1; busy++) {
+        match_ready(&r);
+        s_stub_backlog_at = match_busy;
+        match_test_flip(120, 0);
+        assert(ace_match_pump && r.between[120] == 1);
+        assert(!ace_smooth_vblank(r.vcount + 1));
+        const uint64_t due = s_stub_now_ns + s_pt.period;
+        assert(ace_match_pump(due - 1) == due && r.between[120] == 1);
+        s_stub_now_ns = due;
+        assert(ace_match_pump(due) == due + s_pt.period && r.between[120] == 2);
+        r.busy_at = busy ? match_busy : busy_never;
+        r.fail_vcount = r.vcount;
+        r.fails = !busy;
+        /* The busy case also misses its deadline. Count each loss once. */
+        s_stub_now_ns = busy ? s_match_limit : s_match_next;
+        assert(ace_match_pump(s_stub_now_ns) == s_stub_now_ns + s_pt.period);
+        ace_pace_stats(&pace);
+        assert(match_drops() == 1u + busy && pace.busy == (unsigned)busy && !pace.superseded);
+        assert(ace_smooth_holds_newest() && !r.real[120]);
+        r.busy_at = busy_never;
+        s_stub_now_ns = s_match_next;
+        assert(!ace_match_pump(s_stub_now_ns) && r.real[120] == 1 && r.between[120] == 2);
+        assert(!ace_match_pump && !ace_smooth_holds_newest() && match_drops() == 1u + busy);
+        s_stub_backlog_at = NULL;
+    }
+
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_now_ns = s_match_next;
+    match_test_flip(120, 1);
+    assert(r.between[120] == 2 && s_match_next == s_stub_now_ns + s_pt.period);
+    /* An early frame breaks cadence. The held picture still goes first. */
+    r.vcount++;
+    s_stub_now_ns += PSP_SCANOUT_PERIOD_NS;
+    match_test_flip(121, 0);
+    assert(r.real[120] == 1 && !r.real[121] && !r.between[121]);
+    assert(ace_match_pump && s_match_next == s_stub_now_ns + s_pt.period);
+    s_stub_now_ns = s_match_next;
+    assert(!ace_match_pump(s_stub_now_ns) && r.real[121] == 1 && r.order_ok);
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(!strcmp(text, "This needs steady 30 or 60 FPS."));
+}
+
+static int match_restart(VkImage src) {
+    assert(!src);
+    match_reset();  /* the presenter was released during this call */
+    return -1;
+}
+
+static void selftest_match_fallbacks(void) {
+    BusyRun r;
+    match_ready(&r);
+    ace_note_display_vblank(0, 1);
+    assert(ace_match_configure(&s_match, s_pt.period));
+
+    /* A size change can lose the previous picture or both private images. */
+    for (int failed = 0; failed <= 1; failed++) {
+        match_ready(&r);
+        s_stub_smooth.size_failed = failed;
+        if (!failed) s_stub_smooth.have_new = 0;
+        match_test_flip(120, 0);
+        assert(r.real[120] && !r.between[120] && !ace_match_pump && !s_match.newest);
+    }
+
+    match_ready(&r);
+    r.fail_vcount = r.vcount;
+    r.fails = 1;
+    ace_note_target_draw(BUSY_FB);
+    assert(ace_flip(BUSY_FB, 512u * 272u * 4u, r.vcount, s_stub_now_ns));
+    assert(busy_present(busy_image(BUSY_IMG_FRAME, 120)) == -1);
+    assert(!ace_match_pump && !s_match.newest && !s_match_next);
+    assert(busy_present(busy_image(BUSY_IMG_FRAME, 120)) == 1 && r.real[120]);
+
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_presenter = match_restart;
+    s_stub_now_ns = s_match_next;
+    assert(!ace_match_pump(s_stub_now_ns) && !match_drops());
+
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_now_ns += 31000000u;
+    match_test_flip(120, 1);
+    assert(!ace_match_pump && r.real[120] && r.between[120] == 1);
+
+    /* At half rate, a late repeat must leave the real picture its 31 ms slot. */
+    s_stub_gpu_ns = 2000000u;
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_gpu_ns = 0;
+    const uint64_t limit = s_stub_now_ns + 31000000u;
+    s_stub_now_ns = s_match_next;
+    assert(ace_match_pump && ace_match_pump(s_stub_now_ns) && r.between[120] == 1);
+    s_stub_now_ns = limit - 1000000u;
+    match_test_flip(120, 1);
+    assert(r.between[120] == 2 && s_match_next == limit);
+    s_stub_now_ns = limit;
+    assert(!ace_match_pump(limit) && r.real[120] && match_drops() == 1);
+
+    /* The display rate vanishes while a real picture is owed. */
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_pt.period = 0;
+    r.vcount += 2;
+    s_stub_now_ns += 2 * PSP_SCANOUT_PERIOD_NS;
+    match_test_flip(121, 0);
+    assert(!ace_match_pump && r.real[121] && !r.between[121]);
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(!strcmp(text, "The display refresh rate is unknown."));
+}
+
 /* The PSP clock is sched.c's 60000/1001 Hz. Only host refreshes run between flips. */
 static void selftest_match_display(void) {
-    static const int hz[] = {90, 120, 144, 240, 345, 360, 480, 360};
+    static const int hz[] = {60, 90, 120, 144, 240, 345, 360, 480, 360};
+    selftest_match_interrupts();
+    selftest_match_fallbacks();
     for (int gap = 1; gap <= 3; gap++) {
         for (unsigned i = 0; i < sizeof(hz) / sizeof(*hz); i++) {
             /* The last run gives each composition a cost above the full budget. */
             int slow = i + 1 == sizeof(hz) / sizeof(*hz);
             s_stub_gpu_ns = slow ? 4000000u : 0;
-            BusyRun r = {.order_ok = 1, .last_real = -1, .busy_at = busy_never};
-            assert(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;"
-                                 "smooth=match;sas=off;tess=off;twin=off", NULL));
-            s_on = s_sdl3 = 1;
-            s_offscreen = s_quit_requested = 0;
-            s_match_reason = NULL;
-            s_ace_smooth = (AceBetween *)&s_stub_held;
-            memset(&s_stub_smooth, 0, sizeof(s_stub_smooth));
-            ace_motion_queue_reset(&s_ace_motion_queue);
-            match_reset();
-            s_pt.period = 1000000000u / hz[i];
-            s_busy = &r;
-            s_stub_presenter = busy_present;
+            BusyRun r;
+            match_run_start(&r, hz[i]);
             for (int n = 0; n < BUSY_FRAMES; n++) {
                 r.vcount = n * gap;
                 s_stub_now_ns = SELFTEST_T0_NS + r.vcount * PSP_SCANOUT_PERIOD_NS;
@@ -8730,10 +8952,7 @@ static void selftest_match_display(void) {
                     if (n == 122) s_pt.period = 1000000000u / 360u;
                     if (n == 125 || n == 127) ace_note_fast_forward(n == 125);
                 }
-                ace_note_display_vblank(1, 1);
-                ace_note_target_draw(BUSY_FB);
-                assert(ace_flip(BUSY_FB, 512u * 272u * 4u, r.vcount, s_stub_now_ns));
-                busy_flip(n);
+                match_test_flip(n, 0);
                 gui_ace_vblank(r.vcount);
                 const uint64_t limit = s_stub_now_ns + 31000000u;
                 uint64_t end = s_stub_now_ns + gap * PSP_SCANOUT_PERIOD_NS;
@@ -8741,21 +8960,32 @@ static void selftest_match_display(void) {
                     if (n == 120 || n == 122) assert(s_match_next == s_stub_now_ns + s_pt.period);
                     if (n == 125 || n == 126) assert(!ace_match_pump && !r.between[n]);
                     if (n == 128) {
+                        const uint64_t drops = match_drops();
                         s_pt.period = 1000000000u / 144u;
                         s_stub_now_ns = s_match_next;
                         assert(ace_match_pump && !ace_match_pump(s_stub_now_ns) && r.real[n]);
+                        assert(match_drops() == drops + 1);
                         s_pt.period = 1000000000u / 360u;
                     }
                     if (n == 130) {
+                        const uint64_t drops = match_drops();
                         assert(ace_match_pump && r.between[n] == 1);
                         s_stub_now_ns = s_match_next + s_pt.period;
                         assert(!ace_match_pump(s_stub_now_ns) && r.real[n] && r.between[n] == 1);
+                        assert(match_drops() == drops + 1);
                     }
+                }
+                if (ace_match_pump) {
+                    uint64_t period = hz[i] > 360 ? 1000000000u / 360u : s_pt.period;
+                    assert(s_match_next == s_stub_now_ns + period);
                 }
                 while (ace_match_pump && s_match_next < end) {
                     assert(s_match_next > s_stub_now_ns && s_match_next <= limit);
                     s_stub_now_ns = s_match_next;
+                    unsigned tick = s_match.tick;
                     ace_match_pump(s_stub_now_ns);
+                    if (tick) assert(s_match.tick == tick - 1 && ace_match_pump);
+                    if (!ace_match_pump) assert(!s_match.tick);
                 }
             }
             AceCounters counts;
@@ -8774,6 +9004,11 @@ static void selftest_match_display(void) {
                 assert(step.steps[ACE_STEP_DEAR] && added > 0 && added < want);
             } else assert(added >= want - 1 && added <= want + 1);
             if (gap == 1) {
+                if (hz[i] == 60) {
+                    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+                    assert(!busy_sum(r.between) && gui_toast_take(head, sizeof head, text, sizeof text));
+                    assert(!strcmp(text, "The display needs to be faster than the game."));
+                }
                 assert(!strcmp(ace_match_configure(&s_match, 0), "The display refresh rate is unknown."));
                 assert(!strcmp(ace_match_configure(&s_match, PSP_SCANOUT_PERIOD_NS),
                                "The display needs to be faster than the game."));
