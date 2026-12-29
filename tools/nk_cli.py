@@ -6509,9 +6509,8 @@ _BRINGUP_FAILURE_MESSAGES = {
     "LIBRARY_RECORD_INVALID": "Nakagawa couldn't read a library entry. Check the field named above.",
     "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa couldn't import this game.",
     "GUEST_MODULE_DISCOVERY_FAILED": "Nakagawa couldn't list the game's program files on the disc.",
-    "GUEST_MODULE_STAGE_FAILED": (
-        "Nakagawa couldn't set up the game's program files. The reason is above."
-    ),
+    # The reason stands above it (_module_stage_reason).
+    "GUEST_MODULE_STAGE_FAILED": "Nakagawa couldn't set up the game's program files.",
     "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED": (
         "Nakagawa needs to know where to load this game in memory."
     ),
