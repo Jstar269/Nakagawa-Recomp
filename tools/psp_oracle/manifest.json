@@ -12069,8 +12069,8 @@
     {
       "id": "PSP-IO-TIMES-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 299. How long the Memory Stick and the flash take to answer reads, writes and the other file calls, and what other threads can do meanwhile. No run is recorded.",
+      "hardware_evidence": "CAPTURED",
+      "evidence_note": "Case 299. The 2026-12-28 report on #6092 gives 44 records from the menu on one PSP-3000 with one card. It gives no runner verdict or disc times. See docs/HARDWARE_ORACLE.md.",
       "group": "io",
       "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
       "prx": "io_times.prx",

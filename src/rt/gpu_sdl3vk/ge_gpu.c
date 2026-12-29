@@ -12157,7 +12157,8 @@ static int software_fallback_begin_counted(int forced, int cause, int counted) {
     if (reason != GEGPU_FALLBACK_COLOR_TEST) cause = -1;
     s_replay_stats.fallback_prims++;
     if (counted) {
-        s_fallback_sw_prims[reason]++;
+        if (!s_fallback_sw_prims[reason]++ && !g_ace_on && !g_timing_package_on)
+            fprintf(stderr, "AUTHENTIC: software fallback: %s\n", gegpu_fallback_token(reason));
         if (cause >= 0 && cause < GEGPU_CTEST_CAUSES) s_ctest_sw_prims[cause]++;
     }
     return software_fallback_handover(reason, cause);

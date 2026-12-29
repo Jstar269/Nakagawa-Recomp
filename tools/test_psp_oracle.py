@@ -5561,6 +5561,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: thread-costs (ba5ee0973, boot 400, game context): complete, but the case
                 # had no registered contract yet.
                 "PSP-THREAD-COSTS-001",
+                # 2026-12-28: the public report on #6092 gives 44 records without a runner verdict.
+                "PSP-IO-TIMES-001",
                 # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
                 # the made-up pictures, so 881 of its 977 records are SKIP.
                 "PSP-VCODEC-001",
@@ -16149,13 +16151,14 @@ class GeRasterProbeTests(unittest.TestCase):
                      "else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;",
                      "else pass = on_gpu && matches;"):
             self.assertIn(term, bodies["coherence_run_psp_raster"])
-        self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", inc)
+        header = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
+        self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", header)
         # The pinned class names real cells, once each; no cell may be drawn by the software fallback.
         self.assertNotIn("k_gr_vk_software", inc)
         cells = set(re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M))
         self.assertEqual(len(cells), 189)
-        start = inc.index("static const char *const k_gr_vk_divergent[] = {")
-        divergent = re.findall(r'"([a-z0-9-]+)"', inc[start:inc.index("};", start)])
+        start = header.index("static const char *const k_gr_vk_divergent[] = {")
+        divergent = re.findall(r'"([a-z0-9-]+)"', header[start:header.index("};", start)])
         self.assertEqual(len(divergent), len(set(divergent)))
         self.assertLessEqual(set(divergent), cells)
         # docs/HARDWARE_ORACLE.md names exactly the pinned cells and their counts.
@@ -25919,7 +25922,7 @@ class Record20261015Tests(unittest.TestCase):
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
             ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
             ("cpu-loops", "PSP-CPU-COSTS-003", "NOT_RUN"),
-            ("io-times", "PSP-IO-TIMES-001", "NOT_RUN"),
+            ("io-times", "PSP-IO-TIMES-001", "CAPTURED"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
@@ -25965,6 +25968,11 @@ class Record20261015Tests(unittest.TestCase):
                 self.assertEqual(readme[case][1], test_id)
                 self.assertIn(status, readme[case][2])
                 self.assertEqual(self.rows[test_id]["hardware_evidence"], status)
+
+    def test_io_times_is_one_reported_run(self) -> None:
+        row = next(row for row in self._table_rows(self.doc) if row[0] == "io-times")
+        for term in ("issuecomment-8153696834", "44 records", "one PSP-3000 and one card", "no runner verdict"):
+            self.assertIn(term, " ".join(row))
 
     def test_the_io_seek_edges_run_is_measured_on_ark_5_2_0(self) -> None:
         row = self.rows["PSP-HLE-IO-SEEK-002"]

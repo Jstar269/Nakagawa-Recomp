@@ -26,6 +26,42 @@ CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shuti
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestNativeDriverHardening(unittest.TestCase):
+    def check_authentic_limits(self, exe, image, line):
+        # PSP-GE-RASTER-001 and PSP-GE-FAMILY-001 in HARDWARE_ORACLE.md. The player guide
+        # and the actual driver log must both name every window the Vulkan tests allow to differ.
+        header = (RT_DIR / "gpu_sdl3vk/ge_gpu.h").read_text(encoding="utf-8")
+        cells = []
+        drawing = ["AUTHENTIC: Vulkan colours can differ by 1 or 2 steps per channel."]
+        for table, step in (("k_gr_vk_divergent", "Blending and texture colours"),
+                            ("k_gf_vk_near", "Highlights"), ("k_dxt_vk_near", "DXT alpha")):
+            block = header.split(f"{table}[] = {{", 1)[1].split("};", 1)[0]
+            names = re.findall(r'"([a-z0-9-]+)"', block)
+            cells.extend(names)
+            for i in range(0, len(names), 5):
+                drawing.append(f"AUTHENTIC: {step}: " + " ".join(names[i:i + 5]))
+        page = (ROOT / "docs/YOUR_OWN_GAMES.md").read_text(encoding="utf-8")
+        section = page.split("## Authentic limits", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(re.findall(r"`([a-z0-9-]+)`", section), cells)
+
+        for spec, timing in (("off", "0"), ("off", "1"), ("off", "10"),
+                             (f"{line};tier=enhanced", "0"), (f"{line};tier=ace", "1")):
+            with self.subTest(mode=spec, ge_timing=timing):
+                run = subprocess.run([str(exe), "image_valid", str(image)], capture_output=True,
+                                     text=True, env=dict(os.environ, SR_ACE=spec, SR_GE_TIMING=timing))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                notes = [s for s in run.stderr.splitlines() if s.startswith("AUTHENTIC:")]
+                if spec != "off":
+                    self.assertIn("ACE_MODE: on", run.stderr)
+                    self.assertEqual(notes, [])
+                    continue
+                self.assertEqual(len(notes), 10)
+                self.assertEqual(notes, drawing + [
+                    "AUTHENTIC: The CPU follows host time.",
+                    "AUTHENTIC: The GE uses the PSP timing model." if timing == "1" else
+                    "AUTHENTIC: The GE follows host time unless SR_GE_TIMING=1.",
+                    "AUTHENTIC: Memory Stick reads are immediate. Disc read times are estimates.",
+                ])
+
     def check_vsh_launch(self, desktop, compact, directory):
         # PSP Developer Wiki, https://www.psdevwiki.com/psp/Hardware (RAM Memory).
         # The installed image header is Nakagawa's. No firmware or console data.
@@ -1254,9 +1290,11 @@ int main(int argc, char **argv) {{
             valid_img = subprocess.run([str(exe), "image_valid", str(sample_img)], capture_output=True, text=True)
             self.assertEqual(valid_img.returncode, 0, valid_img.stderr + valid_img.stdout)
 
+            line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+            self.check_authentic_limits(exe, sample_img, line)
+
             # 6a. files=patch (contract 11.3.15): the patches are asked for only by a valid Ace line
             # that says so, and a run that asked never goes on without them.
-            line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
             for spec, answer, wanted, status in (
                 (None, "-1", 0, 0), ("off", "-1", 0, 0), (f"{line};tier=ace", "-1", 0, 0),
                 (f"{line};tier=ace;files=patch", "1", 1, 0),

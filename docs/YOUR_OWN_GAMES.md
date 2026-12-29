@@ -299,6 +299,24 @@ It matches the `.json` extension case-insensitively. For non-experimental librar
 eight-overlay cap. Use lowercase `.json` so both tools can find the file on case-sensitive systems.
 Experimental entries require the manifest from their saved profile.
 
+## Authentic limits
+
+At the start of an Authentic run, the log lists these limits under `AUTHENTIC:`.
+In the tests below, a Vulkan colour can differ from the PSP by one or two steps per channel.
+
+- Blending colours — `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`.
+- Mixing a texture with a colour — `tf-mod-rgb`, `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`,
+  `tf-dec-rgba`, `tf-dec-rgba-x2`, `tf-bld-rgb`, `tf-bld-rgb-x2`, `tf-bld-rgba`, `tf-bld-rgba-x2`,
+  `tf-mod-rgba-1`, `tfa-mod-rgba`, `tfa-bld-rgba`, `tfa-add-rgba`.
+- Highlights on a texture — `sp-one`.
+- Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
+
+The processor and graphics chip (GE) follow the host clock by default.
+`SR_GE_TIMING=1` turns on the PSP timing model for the GE alone.
+Memory Stick reads have no added delay. Disc read times are estimates.
+When Vulkan hands a draw to the software renderer, the log names each reason the first time it occurs.
+Enhanced and Ace skip these notes.
+
 ## Graphics presets
 
 **Settings > Enhanced > Graphics preset** picks a set of display settings and up to three Enhanced options in one choice. A

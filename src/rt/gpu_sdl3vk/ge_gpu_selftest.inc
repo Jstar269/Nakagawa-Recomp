@@ -22312,13 +22312,6 @@ static const struct {
  *    GR_VK_DIVERGENT_MAX_DELTA of ge.c's, which equals the PSP's (docs/HARDWARE_ORACLE.md, "GE raster pixel
  *    corpus"). Whether a cell lands on the PSP's value depends on the driver's rounding (lavapipe
  *    draws tf-mod-rgba-1 exact, an RTX 3080 does not), so equal passes too and is counted. */
-static const char *const k_gr_vk_divergent[] = {
-    "b-sa-isa", "b-dc-sc", "b-idc-isc", "b-da-ida", "b-sub-sa-fix", "b-rsub-sa-isa",
-    "tf-mod-rgb", "tf-mod-rgb-x2", "tf-mod-rgba", "tf-mod-rgba-x2", "tf-dec-rgba",
-    "tf-dec-rgba-x2", "tf-bld-rgb", "tf-bld-rgb-x2", "tf-bld-rgba", "tf-bld-rgba-x2",
-    "tf-mod-rgba-1", "tfa-mod-rgba", "tfa-bld-rgba", "tfa-add-rgba",
-};
-
 static int gr_vk_named(const char *const *names, size_t n, const char *cell) {
     for (size_t i = 0; i < n; i++)
         if (strcmp(names[i], cell) == 0) return 1;
@@ -22376,9 +22369,6 @@ static int gr_vk_draw(const struct gr_cell *c, int gpu, const uint32_t *tex, uin
     }
     return done;
 }
-
-/* Pinned cells differ from the PSP by at most this much in any native colour field. */
-#define GR_VK_DIVERGENT_MAX_DELTA 2u
 
 /* Submit the same regular color/alpha/depth clear first and again. Before warmup, the first
  * draw calls vkCreateGraphicsPipelines even when the driver cache loaded from disk. */
@@ -23556,8 +23546,9 @@ static int coherence_run_psp_dxt(void) {
             const uint32_t d = gr_vk_channel_delta(3u, px[i], ref[i]);
             if (d > delta) delta = d;
         }
+        const int in_near = gr_vk_named(k_dxt_vk_near, sizeof(k_dxt_vk_near) / sizeof(k_dxt_vk_near[0]), c.name);
         const int pass = done && sync == GEGPU_SYNC_OK && fell == 0u && gr_digest(ref) == k_rows[k].psp &&
-                         delta <= (k_rows[k].alpha ? GR_VK_DIVERGENT_MAX_DELTA : 0u);
+                         in_near == k_rows[k].alpha && delta <= (in_near ? GR_VK_DIVERGENT_MAX_DELTA : 0u);
         if (pass) continue;
         ok = 0;
         fprintf(stderr, "gpu coherence selftest [psp-dxt/%s]: %s, fell %llu, sync %d, ge.c 0x%016llx, GPU "
@@ -24659,10 +24650,6 @@ static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
     {"sn-end-spr-neg-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
     {"sn-end-spr-c1000-x-lo", 0x5a866a7039756f25ull, 200u},
     {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
-};
-
-static const char *const k_gf_vk_near[] = {
-    "sp-one",      /* the highlight times the texture: 1 off */
 };
 
 /* One cell of either set through ge.c, with the GPU hooks when gpu is set, into the whole buffer px. */
@@ -29368,6 +29355,26 @@ static unsigned tif_count(const char *log, const char *what) {
     return n;
 }
 
+/* Run alone, before any reason has been counted. Each scene takes the same fallback twice. */
+static int coherence_fallback_log(void) {
+    TifCapture capture;
+    char log[8192];
+    if (!tif_capture_begin(&capture)) return 0;
+    int ok = coherence_run_fallback_counts();
+    tif_capture_end(&capture, log, sizeof log);
+    unsigned expected = 0;
+    for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) {
+        if (g_ace_on || !fallback_reason_given(r)) continue;
+        char line[96];
+        snprintf(line, sizeof line, "AUTHENTIC: software fallback: %s\n", gegpu_fallback_token(r));
+        if (tif_count(log, line) != 1) ok = 0;
+        expected++;
+    }
+    if (tif_count(log, "AUTHENTIC:") != expected || strlen(log) == sizeof log - 1) ok = 0;
+    if (!ok) fprintf(stderr, "gpu coherence selftest: FAIL expected %u first fallback lines\n", expected);
+    return ok;
+}
+
 /* The exit line's count of failed images (failures_line), or -1 when the line names none. */
 static long tif_image_failed(void) {
     char line[320];
@@ -32464,7 +32471,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tex-declared-size") == 0) return coherence_run_tex_declared_size();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "rtt-own-format") == 0) return coherence_run_rtt_own_format();
-        if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
+        if (strcmp(only, "fallback-counts") == 0) return coherence_fallback_log();
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();

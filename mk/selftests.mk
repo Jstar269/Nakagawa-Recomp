@@ -1700,6 +1700,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
 	$(GPU_COHERENCE_RUN)
+	$(GPU_COHERENCE_RUN) --case fallback-counts
+	$(GPU_COHERENCE_RUN) --case fallback-counts --twin-key off
+	$(GPU_COHERENCE_RUN) --case fallback-counts --smooth-lines off
 	@export SR_GPU_STATS=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
 	@export SR_GPU_STATS=0 SR_GPU_LOG=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
 	$(GPU_COHERENCE_RUN) --case image-failure-restart
