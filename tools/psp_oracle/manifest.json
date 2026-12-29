@@ -11043,8 +11043,8 @@
     {
       "id": "PSP-HLE-AUDIO-CALLS-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 300 for #2807: the regular outputs, reservations, one-shot sounds and the second output. No hardware run is cited.",
+      "hardware_evidence": "CAPTURED",
+      "evidence_note": "Built as case 300 for #2807: the regular outputs, reservations, one-shot sounds and the second output. Captured by one 2026-12-28 (UTC) PSP-3000 launch (boot 488, XMB context) of commit 80f7b417b1b3, case audio-calls: 18 records and the done record, one of them SKIP, as the menu holds channels 4 to 7. The run is not acceptance-eligible. The order in which the outputs and reservations check their arguments, a channel that plays or that another thread waits on, one-shot sounds, and the second output with its two families of calls. What a free channel answers needs a game context run. docs/HARDWARE_ORACLE.md has the values.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",

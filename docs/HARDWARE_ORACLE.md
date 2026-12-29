@@ -2459,6 +2459,29 @@ One console is one data point; see §11. Nothing here closes issue #70
   - **Two reads run one after the other.** Of two threads that read 256 KiB each, begun together, the first was done
     after 21.7 ms and the second after 38.3.
   - At 333/166 MHz 4,096 bytes take 55 and 65,536 take 4,040: the card sets the time, not the processor.
+- **PSP-3000 run of `audio-calls` (2026-12-28 UTC), captured, not measured**: one PSP-3000, XMB context, one launch on
+  boot 488, case 300 in `tests/fixtures/psp_oracle/probe.c` at `80f7b417b1b3`. Complete, 17 records PASS and one SKIP:
+  the menu holds the channels 4 to 7 itself, so `auc-oneshot` could not reserve channel 6. The skipped row makes the
+  run not acceptance-eligible, and what a free channel answers needs a run in the game context. The raw log stays
+  private.
+
+  What the channels 0 to 3 and the second output answered (#2807):
+
+  | Call | On the PSP |
+  | --- | --- |
+  | the four regular outputs | check the volume first (`0x8026000B`), then the channel (8 and -1: `0x80260003`), then whether it plays (`0x80260002`). 0x10000 is refused, 0xFFFF is not |
+  | a negative volume | taken by `sceAudioOutput`, `OutputBlocking` and `OutputPanned`, refused by `OutputPannedBlocking` |
+  | an output without a buffer | answers the sample count and queues nothing. While the channel plays the two blocking calls wait for the end (4,096 samples: 91.5 ms) and the other two answer `0x80260002` |
+  | the two outputs that don't wait | take the next sound only when the rest is 0 |
+  | `sceAudioChReserve` | checks the channel (`0x80260003`, one that is taken too), then the samples (64 to 0xFFC0 in steps of 64, else `0x80260006`), then the format (0 and 0x10, else `0x80260007`). -1 gives the highest free number, `0x80260005` when none is free |
+  | `sceAudioChRelease` | 0 while the channel plays: the rest runs on, and a new reservation finds it. A second release: `0x80260008` |
+  | a channel another thread waits on in `sceAudioOutputBlocking` | the rest counts both sounds. Every output, `sceAudioChangeChannelConfig`, `sceAudioSetChannelDataLen` and the release answer `0x80260002`, a reservation `0x80260003`, `sceAudioChangeChannelVolume` 0. After the waiting thread was terminated the rest stays at its 4,096 samples: a new output is taken, the release still answers `0x80260002` |
+  | `sceAudioOneshotOutput` | checks the volume (a negative one is refused), the channel, the samples (0 is refused, 63 and 100 are taken), the format. A second one on the channel replaces the sound. `sceAudioOutput` on that channel answers `0x80260001`, its release `0x80260008`; a reservation is given |
+  | `sceAudioOutput2Reserve` | 17 to 4,111 samples, else `0x80000104`; a second one `0x80268002` |
+  | the other Output2 calls without a reservation | `0x80260008`; `ChangeLength` checks its range first (17 to 4,111, else `0x80260006`), the output its volume (up to 0xFFFFF, else `0x8026000B`) |
+  | the second output while a thread waits in it | the output `0x80260002`, the release `0x80268002`, `ChangeLength` 0 |
+  | `sceAudioSRCChReserve` | 4 channels `0x80000003`, any other number than 2 `0x80000104`; the samples as Output2; the rates 44101 and 64000 `0x8026000A`, 0 and 8000 are taken |
+  | the two families on one output | `sceAudioSRCChRelease` ends an Output2 reservation, and the Output2 calls work on an SRC one |
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -6555,7 +6578,7 @@ not expected PSP values.
 | `at3-refusals` | `PSP-AT3-006` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 462, XMB context, `509c237a3873`; 385 records and the done record, all PASS, acceptance-eligible) | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `at3-calls` | `PSP-AT3-004` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 386, game context, `b375f7430bfb`; 227 of 227 records, all PASS) | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`. See [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26). |
 | `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 384, game context, `b375f7430bfb`; 8 of 8 records, acceptance-eligible) | #6094: format, volume and length changes of a regular audio channel. See [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26). |
-| `audio-calls` | `PSP-HLE-AUDIO-CALLS-001` | `NOT_RUN` | #2807: what the regular outputs, reservations, one-shot sounds and the second output answer to wrong arguments, to a channel that plays and to one that another thread waits on; no hardware result is claimed. |
+| `audio-calls` | `PSP-HLE-AUDIO-CALLS-001` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 488, XMB context, `80f7b417b1b3`; 18 records and the done record, one of them SKIP, as the menu holds channels 4 to 7, not acceptance-eligible) | #2807: what the regular outputs, reservations, one-shot sounds and the second output answer to wrong arguments, to a channel that plays and to one that another thread waits on. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `sas-rev` | `PSP-SAS-009` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 428, game context, `fcddb5d100cc`; 1221 of 1221 records, acceptance-eligible) | #3413: a click through each SAS effect type, sample by sample. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
 | `sas-rev-set` | `PSP-SAS-010` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 430, game context, `fcddb5d100cc`; 771 of 771 records, acceptance-eligible) | #3413, #5864: the SAS effects with other settings and sounds, and the noise at all 64 clock values. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
 | `sas-voice` | `PSP-SAS-012` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 432, game context, `fd187908bd87`; 916 of 916 records, acceptance-eligible) | #1296, #5653: one SAS voice sample by sample: pitches between two samples, rounding, envelope curves, and pauses, key-offs and changes. See [PSP-SAS-012 capture 2026-12-26](#psp-sas-012-capture-2026-12-26). |

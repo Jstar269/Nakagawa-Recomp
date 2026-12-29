@@ -5597,6 +5597,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
                 # the made-up pictures, so 881 of its 977 records are SKIP.
                 "PSP-VCODEC-001",
+                # 2026-12-28: audio-calls (80f7b417b1b3, boot 488, XMB context): complete, but not acceptance-eligible.
+                "PSP-HLE-AUDIO-CALLS-001",
                 # 2026-12-26: scratch-costs (ba5ee0973e03, boot 418, game context): complete, but not acceptance-eligible.
                 "PSP-CPU-COSTS-002",
                 # 2026-12-26: ge-time-all (969cd62103ff, boot 448, game context): it stopped at the cell 8888-512-x4.
@@ -26183,7 +26185,7 @@ class Record20261015Tests(unittest.TestCase):
             ("at3-refusals", "PSP-AT3-006", "MEASURED"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
-            ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "NOT_RUN"),
+            ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "CAPTURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),
             ("sas-voice", "PSP-SAS-012", "MEASURED"),
