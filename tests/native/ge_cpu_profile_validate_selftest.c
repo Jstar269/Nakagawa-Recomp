@@ -1075,7 +1075,7 @@ static void test_ge_texture_mip_levels(int route, const char *shape) {
  * choice and wide edges, neither of which that PSP recording measures. */
 static void test_ge_triangle_filters(void) {
     static const uint32_t filters[] = { 0u, 0x101u, 1u, 0x100u };
-    static const unsigned sizes[] = { 5u, 16u };
+    static const unsigned sizes[] = { 4u, 16u };
     uint32_t tile[4][16 * 16];
     for (unsigned i = 0; i < 64u; i++)
         MEM_W32(MIP_TEX + i * 4u, 0xFF000001u + i * 0x030201u);
