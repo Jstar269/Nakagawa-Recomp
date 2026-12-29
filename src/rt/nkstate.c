@@ -581,9 +581,8 @@ NkStateStatus nkstate_write_file(const char *path, const NkStateBuf *image, char
     if (!tmp) return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "writing %s", path);
     memcpy(tmp, path, n + 1);
     reap_temporaries(tmp, n);
-    struct timespec now = {0};
-    timespec_get(&now, TIME_UTC);
-    unsigned long long serial = (unsigned long long)now.tv_sec * 1000000000u + now.tv_nsec;
+    /* A place to start: a name that is taken moves on by one. */
+    unsigned long long serial = (unsigned long long)time(NULL) * 1000000000u;
     FILE *fp = NULL;
     do {
 #ifdef _WIN32

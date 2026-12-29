@@ -40,6 +40,14 @@ class LiteLinkTests(unittest.TestCase):
         self.assertIn("gui_init", used)
         self.assertEqual(sorted(used - defined), [], "undefined in the New 3DS link")
 
+    def test_the_runtime_asks_for_no_clock_the_device_lacks(self) -> None:
+        """devkitARM's time.h declares timespec_get, and its C library has none. verify.c is only in
+        a `make VERIFY=1` build."""
+        users = sorted(path.name for path in (ROOT / "src/rt").glob("*.c")
+                       if "timespec_get" in _code(f"src/rt/{path.name}"))
+        self.assertEqual(users, ["verify.c"])
+        self.assertNotIn("verify.c", (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8"))
+
 
 class LiteDialogContractTests(unittest.TestCase):
     def test_an_unseen_question_on_the_device_is_answered_no(self) -> None:
