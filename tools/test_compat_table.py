@@ -256,7 +256,7 @@ class PrivacyTests(unittest.TestCase):
         rows = compat_table.summarize(odd)["settings"]
         self.assertIn({"title_timeout_seconds": None, "launch_timeout_seconds": None,
                        "source_commit": None, "decrypt": None, "discs": 1}, rows)
-        self.assertIn("or 1 of them, the Nakagawa version, the time limit and the launch time weren't recorded",
+        self.assertIn("or 1 other disc, the Nakagawa version, the time limit and the launch time weren't recorded",
                       compat_table.render_markdown(compat_table.summarize(odd), "2026-10-31"))
         # A disc named like part of a cause name is not a leak by itself.
         named_exit = manifest([record("TEST71007", "EXIT", "BUILT", failure="EXITED_ZERO_BEFORE_HLE")])
@@ -1006,6 +1006,25 @@ class UnguardedRenderTests(unittest.TestCase):
             with self.subTest(copies=count):
                 duplicates = [record(f"TEST7600{n}", f"Copy {n}", "DUPLICATE") for n in range(count)]
                 self.assertIn(words, self.render(manifest(duplicates)))
+
+    def test_the_settings_sentence_names_every_row_once(self) -> None:
+        def row(discs: int, **known: Any) -> dict[str, Any]:
+            return {"title_timeout_seconds": None, "launch_timeout_seconds": None, "source_commit": None,
+                    "decrypt": None, "discs": discs, **known}
+
+        unrecorded = "the Nakagawa version, the time limit and the launch time weren't recorded"
+        times = "with an unrecorded time budget and an unrecorded launch time"
+        for rows, sentence in (
+            ([row(5, source_commit="abc1234", title_timeout_seconds=1200, launch_timeout_seconds=60), row(3)],
+             "5 discs run at commit `abc1234`, with a 1200 s time budget per disc and a 60 s first launch; "
+             f"for 3 other discs, {unrecorded}."),
+            ([row(3), row(1, source_commit="abc1234")],
+             f"For 3 of them, {unrecorded}; 1 disc run at commit `abc1234`, {times}."),
+            ([row(2, decrypt=True), row(1)],
+             f"2 discs run at an unrecorded commit, {times}, decrypting each disc's program; for 1 other disc, {unrecorded}."),
+        ):
+            with self.subTest(sentence):
+                self.assertEqual(compat_table._settings_sentence(rows).split(" These discs")[0], sentence)
 
     def test_the_settings_sentence_compares_only_when_settings_differ(self) -> None:
         """One setting is not followed by the 'compare row by row' warning, and an empty
