@@ -11,7 +11,7 @@ import argparse
 import ast
 from collections import Counter
 import csv
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field as dataclass_field, replace
 import hashlib
 import io
 import json
@@ -1143,6 +1143,8 @@ class TrustedWaiverBase:
     # Why the local hooks found no merge base (#5111), or empty when they did. With no base the
     # hooks cannot tell an approved binary from a re-pinned replacement, so no waiver holds.
     unavailable: str = ""
+    # Git blob IDs for the same paths as blob_sha256, to check the index in a worktree audit.
+    blob_ids: dict[str, str] = dataclass_field(default_factory=dict)
 
     def holds(self, rel: str) -> bool:
         """Whether the base already has ``rel``: it carries the file, waives it or declares it."""
@@ -3009,17 +3011,17 @@ ADMISSION_PENDING_NOTE = (
 
 
 def admission_base_commit(ref: str, repo_root: Path) -> str:
-    """The merge base of ``HEAD`` and ``ref``; ``RuntimeError`` when there is none."""
-    if not ref.strip() or ref.startswith("-"):
-        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
-    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
-    if not base:
-        raise RuntimeError(f"HEAD and {ref} share no history")
+    """The local hooks' admission base. Raise if it cannot be read."""
+    from policy_sync import admission_base  # noqa: PLC0415
+
+    base = admission_base(repo_root, ref, env=isolated_git_env(root=repo_root))
+    if base is None:
+        raise RuntimeError(f"cannot read the admission base for {ref!r}")
     return base
 
 
 def admission_base_paths(ref: str, repo_root: Path) -> frozenset[str]:
-    """Every path of the merge base of ``HEAD`` and ``ref``: the paths the branch did not add.
+    """Every path of the admission base.
 
     Raises ``RuntimeError`` when the base cannot be read (no such ref, no common history, no commit yet); the
     caller then treats no path as pending.
@@ -4199,6 +4201,15 @@ def audit_entries_with_semantics(
             )
             if pending_refusal is not None:
                 waiver_refusal = ("BINARY_NOT_ADMITTED", pending_refusal)
+        # A matching working file cannot vouch for different bytes staged for the commit.
+        if (
+            content_source == CONTENT_WORKTREE and waiver_refusal is None
+            and trusted_waiver_base is not None and trusted_waiver_base.before_admission
+            and rel in trusted_waiver_base.blob_ids
+            and entry.sha != trusted_waiver_base.blob_ids[rel]
+        ):
+            entry_findings.append(Finding("APPROVED_BINARY_CHANGED", rel,
+                                          "the staged bytes differ from the approved binary"))
         waiver_holds = waiver_claimed and waiver_refusal is None
         waiver_refused_a_finding = False
 
@@ -4781,6 +4792,7 @@ def _load_trusted_waiver_base(ref: str, source_repo: Path) -> TrustedWaiverBase:
         paths=frozenset(blob_ids),
         waivers=waivers,
         blob_sha256={path: hashlib.sha256(data).hexdigest() for path, data in read(carried).items()},
+        blob_ids={path: blob_ids[path][1] for path in carried},
         declared=frozenset(declared),
     )
 
@@ -4955,7 +4967,7 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         metavar="REF",
         default=None,
         help=(
-            "Local hooks only: for a path absent from merge-base(HEAD, REF) whose only findings say the "
+            "Local hooks only: for a path absent from the admission base whose only findings say the "
             "maintainer has not admitted it yet (" + ", ".join(sorted(ADMISSION_PENDING_CODES)) + "), report "
             "them as an ADMISSION_PENDING warning instead of failing. A high-risk name, and every other "
             "finding, stays fatal. Ignored on a hosted runner (GITHUB_ACTIONS=true). Refused with "
