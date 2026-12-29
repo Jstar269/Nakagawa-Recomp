@@ -772,6 +772,7 @@ def build_l4(plan: Plan) -> Asm:
     put_f(5, f32_bits(1.5))
     put_f(6, f32_bits(2.0))
     fp(0x10, 6, 5, 0, 0x3C)
+    a.nop()  # a branch right after a compare reads the old condition
     a.bc1t("lt_taken")
     a.nop()
     a.i(0x09, 0, 9, 0)
@@ -781,6 +782,7 @@ def build_l4(plan: Plan) -> Asm:
     a.i(0x0D, 0, 9, 0x0001)
     a.label("fold")
     fp(0x10, 5, 6, 0, 0x3C)
+    a.nop()
     a.bc1f("nt_taken")
     a.nop()
     a.i(0x09, 0, 10, 0)
