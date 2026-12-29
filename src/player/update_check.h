@@ -271,11 +271,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
 
-/* Android: removes the APKs in downloads_dir that a finished install leaves behind. Android ends
-   the player to install one, so the new version calls this when it starts. Only a file with the
-   name Download gives it (nk_update_asset_name) goes, and only when running_version is that
-   version or a newer one: an update still to be installed stays. A version that is not one to
-   compare (a development build's) removes nothing. Returns how many files went. */
+/* Android startup removes downloaded APKs and their .part files for the running version
+   or older. An unrecognised running version removes nothing. Returns how many files went. */
 size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *running_version);
 
 /* Whether code (NkUpdateError.code) says the release's files may not be the project's own:

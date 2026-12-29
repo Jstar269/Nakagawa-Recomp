@@ -7219,6 +7219,10 @@ int main(int argc, char **argv) {
     g_refuse = atoi(argv[1]);
     const long lines = atol(argv[2]), every = atol(argv[3]);
     if (!nk_platform_host_startup("nakagawa-title")) return 2;
+    if (!lines) {
+        char line[1024];
+        while (fgets(line, sizeof(line), stdin)) fputs(line, stdout);
+    }
     for (long i = 0; i < lines; ++i) {
         if (i % every == 0) printf("BOOT_EVENT phase=probe n=%ld\n", i);
         else if (i % every == every / 2) printf("[hle] %0600d SEMANTIC_BOUNDARY: n=%ld\n", 0, i);
@@ -7267,14 +7271,14 @@ class AndroidRunLogBoundTests(unittest.TestCase):
                         str(core / "nk_shared_helpers.c"), "-Wl,--gc-sections", "-pthread", "-ldl", "-lm",
                         "-o", str(cls.probe)], check=True, timeout=300)
 
-    def _run(self, *arguments: int) -> tuple[bytes, int, str]:
+    def _run(self, *arguments: int, stream: bytes = b"") -> tuple[bytes, int, str]:
         """The run log's bytes, what it takes on the disk, and the system log's warnings."""
         with tempfile.TemporaryDirectory(prefix="nk-run-log-", dir=self.probe.parent) as folder:
             log, system = Path(folder) / "player-boot-1-1.events", Path(folder) / "system.log"
             environment = {**os.environ, "NK_ANDROID_LOG_FILE": str(log), "NK_ANDROID_APP_DIR": folder,
                            "PROBE_SYSTEM_LOG": str(system)}
             ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
-                                 capture_output=True, timeout=120)
+                                 input=stream, capture_output=True, timeout=120)
             self.assertEqual(ran.returncode, 0, ran.stderr)
             said = system.read_text(encoding="utf-8") if system.exists() else ""
             if not arguments[0] and "NK_RUN_LOG_STOPPED" in said:
@@ -7327,6 +7331,29 @@ class AndroidRunLogBoundTests(unittest.TestCase):
         self.assertEqual(len(data), len(self._whole(1000000, 20)))
         self.assertLess(on_disk, 23 << 20)
         self.assertEqual(said.count("NK_RUN_LOG_EVENTS_DROPPED"), 1)
+
+    def test_marks_have_their_own_limit_after_an_event_flood(self) -> None:
+        # #6197: launch_run_log_read_marks takes whole lines of at most 160 bytes.
+        def block(text: bytes = b".\n") -> bytes:
+            return text.ljust(511, b".") + b"\n" + (b"." * 511 + b"\n") * 7
+
+        mixed = block(b".\nBOOT_EVENT mixed\nSR_MARK: first\n")
+        event = block(b".\nBOOT_EVENT ordinary\n")
+        # Split even the prefix at a 64 KiB trim step. Both blocks must stay.
+        split = block()[:-5] + b"\nSR_M" + block(b"ARK: across\n")
+        fake = block(b"prefix SR_MARK: inside\nSR_MARK: " + b"x" * 151 + b"\n")
+        mark = block(b".\nSR_MARK: late\n")
+        stream = (block() * 256 + mixed + event * 1038 + split + fake +
+                  mark * 255 + block() * (17 * 256))
+        data, on_disk, said = self._run(0, 0, 1, stream=stream)
+        taken = self._taken(data)
+        self.assertIn(b"SR_MARK: across", taken)
+        self.assertEqual(taken.count(b"BOOT_EVENT ordinary"), 1024)
+        self.assertIn(b"SR_MARK: first", taken)
+        self.assertNotIn(b"prefix SR_MARK: inside", data)
+        self.assertEqual(taken.count(b"SR_MARK: late"), 254)
+        self.assertEqual(said.count("NK_RUN_LOG_MARKS_DROPPED"), 1)
+        self.assertLess(on_disk, 23 << 20)
 
     def test_a_file_system_that_refuses_stops_the_file(self) -> None:
         data, _, said = self._run(1, 1000000, 4001)
