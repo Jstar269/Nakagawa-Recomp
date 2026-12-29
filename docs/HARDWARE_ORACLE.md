@@ -108,7 +108,8 @@ These are the `.expected` files in
 [pspautotests tests/gpu at c7536502](https://github.com/hrydgard/pspautotests/tree/c7536502bdaacb085d696e89ecfc079a9d508050/tests/gpu):
 results that others recorded on a PSP, apart from our own hardware runs (#2808). The tests write their own GE
 lists and draw them at 1x with both renderers. That project names no licence yet (its `LICENSE.txt` is a
-placeholder), so this repository holds only the results a PSP gave, as numbers and checksums.
+placeholder). This repository holds the results a PSP gave, as numbers and checksums, and the values that each
+scene needs to be the recorded one, but none of that project's code.
 
 The jobs under `exact/` have random vertices or texels, and `lighting/specular` and `lighting/shademap` have 64
 chosen normals. Neither is in this repository. Set `PSPAUTOTESTS_GPU` to that revision's local `tests/gpu` folder to

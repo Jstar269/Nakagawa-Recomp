@@ -2,8 +2,8 @@
 # Copyright (C) 2026 the Nakagawa Recomp authors
 """PSP readbacks from hrydgard/pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/gpu.
 
-That project names no licence yet (its LICENSE.txt is a placeholder). Only the results a PSP gave are
-here, as numbers. The scenes are drawn by this file's own lists.
+That project names no licence yet (its LICENSE.txt is a placeholder). Here are the results a PSP gave,
+as numbers, and the values that each scene needs to be the recorded one. The lists are written here.
 Set PSPAUTOTESTS_GPU to that directory for the numeric inputs of the exact jobs and of the two
 box pictures; without it their tests are skipped.
 Set GE_VULKAN_TEST to gpu_coherence_selftest.exe to check the same lists on Vulkan. The Vulkan
