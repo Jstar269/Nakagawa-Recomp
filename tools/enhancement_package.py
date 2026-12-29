@@ -6418,7 +6418,8 @@ def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, r
     that and no more: where it is less even, the package may be the cause (#1732). The interval and
     the minimum take the two counts as that many times fewer events. When only this wider interval
     holds the expected ratio, it must stay clear of half and twice that ratio. One that reaches them
-    could not have found a rate that wrong, so the event is NOT_JUDGED.
+    could not have found a rate that wrong, so the event is NOT_JUDGED. When the plain interval holds
+    the ratio, the event is a PASS either way, and ``clear`` says whether the run could have found it.
     """
     total: float = n_stock + n_enh
     spread_enh = 1 + ratio * (spread_stock - 1)
@@ -6426,7 +6427,7 @@ def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, r
               else max(spread_stock, spread_enh))
     result: dict[str, Any] = {"stock": n_stock, "enhanced": n_enh, "expected_ratio": ratio, "spread": spread}
     if total / spread < RATE_MIN_EVENTS or t_stock <= 0 or t_enh <= 0:
-        result.update(verdict="NOT_JUDGED", ratio=None, low=None, high=None)
+        result.update(verdict="NOT_JUDGED", ratio=None, low=None, high=None, plain_low=None, plain_high=None, clear=False)
         return result
     p = n_enh / total
     z2 = RATE_Z * RATE_Z
@@ -6442,14 +6443,16 @@ def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, r
 
     low, high = interval(total / spread)
     plain_low, plain_high = interval(total)
+    clear = ratio / 2 < low <= high < ratio * 2
     if not low <= ratio <= high:
         verdict = "FAIL"
-    elif plain_low <= ratio <= plain_high or ratio / 2 < low <= high < ratio * 2:
+    elif plain_low <= ratio <= plain_high or clear:
         verdict = "PASS"
     else:
         verdict = "NOT_JUDGED"
     measured = (n_enh / t_enh) / (n_stock / t_stock) if n_stock else math.inf
-    result.update(ratio=measured, low=low, high=high, verdict=verdict)
+    result.update(ratio=measured, low=low, high=high, plain_low=plain_low, plain_high=plain_high, clear=clear,
+                  verdict=verdict)
     return result
 
 
@@ -6505,10 +6508,14 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
             entry["logic"] = "SLOWED" if e["updates_per_second"] < RATE_SLOWED_BELOW else "OK"
         for ev in events:
             spec = ev["spec"]
+            spread_stock = rate_spread(s["blocks"][spec]) if s else 1.0
             cmp = compare_event_rate(s["events"][spec] if s else 0, s["event_game_seconds"][spec] if s else 0.0,
                                      e["events"][spec] if e else 0, e["event_game_seconds"][spec] if e else 0.0,
-                                     ev["ratio"], rate_spread(s["blocks"][spec]) if s else 1.0)
+                                     ev["ratio"], spread_stock)
             cmp["event"] = spec
+            # Reported, never judged: the right number of events at the wrong times.
+            cmp["enhanced_spread"] = rate_spread(e["blocks"][spec]) if e else 1.0
+            cmp["allowed_spread"] = 1 + ev["ratio"] * (spread_stock - 1)
             cmp["unresolved"] = (s["unresolved"][spec] if s else 0) + (e["unresolved"][spec] if e else 0)
             entry["events"].append(cmp)
             if cmp["verdict"] == "FAIL":
@@ -6527,6 +6534,22 @@ def _fmt(value: float | None, digits: int = 2) -> str:
     if value is None:
         return "-"
     return "inf" if math.isinf(value) else f"{value:.{digits}f}"
+
+
+def _rate_notes(c: Mapping[str, Any]) -> str:
+    """What stands behind an event's verdict: how uneven the events come, and what the run can't rule out."""
+    notes = ""
+    if c["spread"] > 1:
+        notes += f", spread {c['spread']:.1f}"
+        if c["plain_low"] is not None:
+            notes += f" (99 % {_fmt(c['plain_low'])}..{_fmt(c['plain_high'])} without it)"
+    if round(c["enhanced_spread"], 1) > round(c["allowed_spread"], 1):
+        notes += f", the enhanced run's own spread is {c['enhanced_spread']:.1f} where {c['allowed_spread']:.1f} is expected"
+    if c["verdict"] == "PASS" and not c["clear"]:
+        notes += ", too few events to rule out half or twice the rate"
+    if c["unresolved"]:
+        notes += f", {c['unresolved']} lcg step(s) unresolved"
+    return notes
 
 
 def _rates_main(args: argparse.Namespace) -> int:
@@ -6549,8 +6572,7 @@ def _rates_main(args: argparse.Namespace) -> int:
         for c in p["events"]:
             print(f"  {c['event']}: {c['stock']} stock, {c['enhanced']} enhanced; enhanced/stock per game second "
                   f"{_fmt(c['ratio'])} (99 % {_fmt(c['low'])}..{_fmt(c['high'])}, expected {c['expected_ratio']:g})"
-                  f" {c['verdict']}" + (f", spread {c['spread']:.1f}" if c["spread"] > 1 else "")
-                  + (f", {c['unresolved']} lcg step(s) unresolved" if c["unresolved"] else ""))
+                  f" {c['verdict']}{_rate_notes(c)}")
     for label, run in (("stock", stock), ("enhanced", enhanced)):
         print(f"{label} updates per second: " + " ".join(str(v) for v in run["per_second"]))
         empty = ", ".join(f"{spec} {n}" for spec, n in run["empty_steps"].items() if n)

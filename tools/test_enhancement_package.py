@@ -5123,22 +5123,44 @@ class TestEnhancementRateComparison(unittest.TestCase):
         rc, text, _ = self._run(stock, burst, "--event", self.ROLLS, "--phase", "wait", seconds=240)
         self.assertEqual(rc, 1, text)
 
-    def test_a_package_that_rolls_twice_as_often_never_passes(self) -> None:
+    def test_a_package_that_rolls_twice_or_half_as_often_never_passes(self) -> None:
         """#1732: the rolls come in eight waits, or only in the first half. For the waits the wider interval
-        holds the expected ratio even when the package doubles every roll."""
+        holds the expected ratio even when the package doubles or halves every roll."""
         def waits(rolls: int) -> Callable[[float], int]:
             return lambda t: rolls * (t % 30 < 2)
 
         def first_half(rolls: int) -> Callable[[float], int]:
             return lambda t: rolls * (t < 120)
 
-        for rolls_at, expected in ((waits, (2, "NOT_JUDGED")), (first_half, (1, "FAIL"))):
+        unclear = (2, "NOT_JUDGED")
+        for rolls_at, twice in ((waits, unclear), (first_half, (1, "FAIL"))):
             with self.subTest(rolls_at.__name__):
                 stock = self._rolls(30, rolls_at(1))
-                rc, text, data = self._run(stock, self._rolls(60, rolls_at(2)), "--event", self.ROLLS, seconds=240)
-                self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), expected, text)
-                rc, text, _ = self._run(stock, self._rolls(60, rolls_at(1)), "--event", self.ROLLS, seconds=240)
+                right = rolls_at(1)
+                for wrong, expected in ((rolls_at(2), twice), (lambda t, at=right: at(t) * (round(t * 60) % 2), unclear)):
+                    rc, text, data = self._run(stock, self._rolls(60, wrong), "--event", self.ROLLS, seconds=240)
+                    self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), expected, text)
+                rc, text, _ = self._run(stock, self._rolls(60, right), "--event", self.ROLLS, seconds=240)
                 self.assertEqual(rc, 0, text)
+
+    def test_a_pass_from_few_events_says_what_it_cannot_rule_out(self) -> None:
+        """#1732: ten events against twenty pass, so the line must not be a bare PASS."""
+        words = "too few events to rule out half or twice the rate"
+        for updates, enhanced, clear in ((180, 180, False), (30, 60, True)):
+            with self.subTest(events=1800 // updates):
+                rc, text, data = self._run({"hits": lambda n, v, every=updates: str(n // every)},
+                                           {"hits": lambda n, v, every=enhanced: str(n // every)}, "--event", "count:hits")
+                ev = data["report"]["phases"][0]["events"][0]
+                self.assertEqual((rc, ev["verdict"], ev["clear"], words in text), (0, "PASS", clear, not clear), text)
+
+    def test_right_number_of_events_at_the_wrong_times_is_named(self) -> None:
+        """#1732: all of the enhanced run's events come in its second half. That changes no verdict, but it is printed."""
+        rc, text, data = self._run({"hits": lambda n, v: str(n // 3)}, {"hits": lambda n, v: str(max(0, n - 1800) // 3)},
+                                   "--event", "count:hits")
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
+        self.assertGreater(ev["enhanced_spread"], 100)
+        self.assertRegex(text, r"the enhanced run's own spread is 1\d\d\.\d where 1\.0 is expected")
 
     def test_the_spread_weighs_both_runs_over_blocks_of_game_time(self) -> None:
         # The stock run's own 3, and 1 + 2 * (3 - 1) = 5 for the enhanced run: (3 * 400 + 5 * 100) / 500.

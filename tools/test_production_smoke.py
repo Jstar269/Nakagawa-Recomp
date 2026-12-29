@@ -4766,14 +4766,20 @@ class TestSanitizedBringup(unittest.TestCase):
             disc_id="ULUS99998",
             title="Synthetic Module Layout Failure",
         )
-        with mock.patch.object(nk_cli, "plan_guest_module_layout",
-                               side_effect=OSError("synthetic layout failure")):
-            status, report = self._run_module_fixture(iso_path, work_root)
-        self.assertEqual(status, 1, report)
-        self.assertEqual(report["failure_class"],
-                         "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE")
         profile_dir = work_root / "work" / "user-data" / "experimental" / "ULUS99998"
-        self.assertEqual(list(profile_dir.glob("module-stage-*")), [])
+        full = OSError(28, "No space left on device", str(profile_dir / "profile.json"))
+        for step, error, failure in (
+                ("plan_guest_module_layout", OSError("synthetic layout failure"),
+                 "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE"),
+                ("_write_experimental_module_bindings", full, "GUEST_MODULE_STAGE_FAILED")):
+            with self.subTest(step=step), mock.patch.object(nk_cli, step, side_effect=error):
+                printed: list[str] = []
+                status, report = self._run_module_fixture(iso_path, work_root, printed=printed)
+                self.assertEqual(status, 1, report)
+                self.assertEqual(report["failure_class"], failure)
+                self.assertEqual(list(profile_dir.glob("module-stage-*")), [])
+                if error is full:  # its reason, without the path (#6165)
+                    self.assertIn("No space left on device", printed)
 
     def test_disc_whose_modules_the_runtime_serves_translates_no_guest_module(self):
         """A disc module the runtime replaces completely is left out of translation.

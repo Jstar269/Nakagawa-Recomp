@@ -1306,6 +1306,21 @@ int main(int argc, char **argv) {
                 self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_STAGE_FAILED")
                 self.assertEqual(ctx.exception.lines, (reason,))
                 self.assertIn(str(error), ctx.exception.log_lines[0])
+        # The same for a decrypted copy out of the game's own folder.
+        folder, stage = self.temp_dir / "decrypted", self.temp_dir / "stage"
+        folder.mkdir()
+        stage.mkdir()
+        (folder / "game.prx").write_bytes(build_plain_mips_elf(0xFFA0, vaddr=0, entry=0xFFFFFFFF))
+        error = OSError(13, "Permission denied", path)
+        with patch.object(nk_cli, "decrypted_module_dir", return_value=folder), \
+                patch.object(nk_cli, "_stage_iso_modules", return_value=stage), \
+                patch.object(nk_cli, "_write_private_file", side_effect=error), \
+                self.assertRaises(nk_cli.ExperimentalModuleIntakeError) as ctx:
+            nk_cli._declare_experimental_disc_modules(
+                self.temp_dir / "disc.iso", self.temp_dir, "TEST00083",
+                [{"name": "game.prx", "kind": "encrypted-prx"}], self.temp_dir / "selected.elf", {})
+        self.assertEqual(ctx.exception.lines, ("Permission denied",))
+        self.assertFalse(stage.exists())
 
     def test_container_with_an_empty_data_segment_is_an_encrypted_module(self) -> None:
         # Small user libraries declare two segments in their ~PSP header, the second
