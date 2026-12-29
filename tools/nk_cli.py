@@ -8029,7 +8029,8 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
 
     ``renew`` is for a route that builds: copies decrypted from another disc with the same ID
     are made again from this one (#5583). One that can't be replaced raises
-    ``StaleDecryptedCopyError``, so the build never uses it.
+    ``StaleDecryptedCopyError``, so the build never uses it. Without it (``inspect``) such a copy
+    stays, and a program is named, because what follows describes the other disc's (#6207).
 
     The copies belong to every dump with this disc ID, and a build reads them while it holds
     the title's build lock. So they are renewed and written only under that lock: the build's
@@ -8083,6 +8084,17 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
                      if kept else "")
         say(f"The disc check decrypted {len(rows) - len(refused) - kept} of {len(rows)} "
             f"encrypted file(s) on this disc{kept_text}.")
+    if not renew:
+        # A disc whose own program is plain has no row above, and the copy still goes first.
+        try:
+            decrypt_tool.renew_decrypted_copies(iso_path, user_root, disc_id, check_only=True)
+        except decrypt_tool.OtherDiscCopyError as exc:
+            # The program is compared first, so here it is this disc's own when a module is named.
+            if exc.name == "EBOOT.elf":
+                say("A file kept there was decrypted from another disc image with this disc ID, so what "
+                    "follows describes that image's program. Building from this image decrypts its own.")
+        except decrypt_tool.StaleDecryptedCopyError as exc:
+            say(str(exc))
 
 
 def _bringup_inspect(st, locks=None):

@@ -94,6 +94,7 @@ typedef enum {
     NKSTATE_NO_RUNTIME_IDENTITY,     /* "no-runtime-identity": an ad-hoc build writes nothing */
     NKSTATE_MISSING_EXPORTER,        /* "missing-exporter": a required subsystem cannot save */
     NKSTATE_NOT_QUIET,               /* "not-quiet": a subsystem is mid-operation */
+    NKSTATE_NOT_HELD,                /* "not-held": a subsystem is in a state its segment cannot hold */
     NKSTATE_IO_ERROR,                /* "io-error" */
     NKSTATE_NO_MEMORY,               /* "out-of-memory" */
 } NkStateStatus;
@@ -188,7 +189,7 @@ void nkstate_file_free(NkStateFile *file);
 NkStateStatus nkstate_restore(const uint8_t *data, size_t len, const NkStateExpect *expect,
                               char *detail, size_t detail_cap);
 
-/* Writes "<path>.tmp", flushes it to the disk (fsync on POSIX, FlushFileBuffers on Windows),
+/* Writes an exclusive sibling, flushes it to the disk (fsync on POSIX, FlushFileBuffers on Windows),
  * then replaces path with it in one step. Any failure (create, write, flush, the flush to the
  * disk, close or the replace) is NKSTATE_IO_ERROR with the temp file removed, and leaves a
  * state already at path whole: a failed write never truncates a good state. The directory is
@@ -233,6 +234,21 @@ NkStateStatus nkstate_mem_save(const NkStateMemRegion *regions, uint32_t count, 
 NkStateStatus nkstate_mem_load(const NkStateMemRegion *regions, uint32_t count,
                                const uint8_t *payload, size_t len, char *detail, size_t detail_cap);
 
+/* "PAGE": the whole guest arena, only its pages that hold anything. Guest memory is mostly zero, and
+ * a guest may write anywhere the arena reaches (scratchpad, VRAM, RAM), so a list of regions would
+ * either miss a write or carry the arena whole. Layout: u32 page size, u32 pages in the arena, u32
+ * pages held; then per held page, ascending, u32 page index and its bytes. */
+#define NKSTATE_PAGES_TAG "PAGE"
+#define NKSTATE_PAGES_VERSION 1u
+#define NKSTATE_PAGE_BYTES 4096u
+
+NkStateStatus nkstate_pages_save(const uint8_t *arena, size_t size, NkStateBuf *out,
+                                 char *detail, size_t detail_cap);
+/* The payload must describe an arena of exactly this size. Nothing is written unless all of it is
+ * accepted; then every page it does not hold is zero. */
+NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *payload, size_t len,
+                                 char *detail, size_t detail_cap);
+
 /* "FRMS": the resume frames of each parked guest thread, keyed by thread uid, outermost
  * frame first (#2172; "Resume at a PC" in docs/ARCHITECTURE.md). A frame names a generated
  * body and a point inside it, so it means something only to the generated code that wrote it.
@@ -240,10 +256,10 @@ NkStateStatus nkstate_mem_load(const NkStateMemRegion *regions, uint32_t count,
  * "executable-identity" before any loader runs, this one included, and a build that changes
  * what a frame holds raises NKSTATE_FRAMES_VERSION and is refused as "segment-version".
  *
- * Layout: u32 thread count; per thread u32 uid, u32 frame count, then the frames, each four
- * u32 (body, pc, kind, sp). */
+ * Layout: u32 thread count; per thread u32 uid, u32 frame count, then the frames, each
+ * eleven u32, in the order of SrResumeFrame (recomp.h). */
 #define NKSTATE_FRAMES_TAG "FRMS"
-#define NKSTATE_FRAMES_VERSION 1u
+#define NKSTATE_FRAMES_VERSION 3u
 
 typedef struct {
     uint32_t uid;

@@ -136,13 +136,14 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/videorec.c \
               src/rt/replay_checkpoint.c \
               src/rt/nkstate.c \
+              src/rt/state_direct.c \
               src/rt/cheats.c \
               src/core/nk_cheats.c \
               src/rt/ge_capture.c \
               src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
               $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
-              src/rt/mp3_bridge.c \
+              src/rt/mp3_bridge.c src/rt/nk_jpeg.c \
               src/core/nk_xb.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \

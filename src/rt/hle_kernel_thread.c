@@ -12,6 +12,7 @@
 
 #include "hle_internal.h"
 #include "ge_scene.h"
+#include "state_direct.h" /* direct save states: the waits whose rest is data (#2146) */
 
 extern int sr_libc_death_wish;    /* defined with h_ExitGame below */
 static int sr_thread_dispatch_callbacks_once(uint32_t thread_uid);
@@ -80,8 +81,7 @@ static uint32_t h_StartThread(CpuState *s) {
     uint32_t result = sched_start_thread(thid, A1, A2);
     /* Historical "libc_main_thid" re-seed -- REMOVED. Statically and dynamically proven
      * to be part of the guest module/EH-metadata registry, not a thread ID scalar. */
-    if (result == 0) sched_preempt();
-    return result;
+    return result == 0 ? sched_preempt_answer(0u) : result;
 }
 extern void sr_exitsnap_capture(CpuState *s);
 extern void sr_exitsnap_dump_latest(const char *tag);
@@ -225,6 +225,33 @@ static uint32_t h_DelayThread(CpuState *s) {
     if (A0 == 0) return 0;
     return delay_thread_for_usec(wait_timing_delay_us(A0));
 }
+/* The delay of DelayThreadCB and DelaySysClockThreadCB until `end_time`. `restored`: a direct save
+ * state put the thread back inside its delay, which has just ended; the deadline is with it. */
+static uint32_t delay_thread_cb_until(uint64_t end_time, int restored) {
+    const uint32_t thread_uid = sched_current_uid();
+    while (restored || sched_vtime_us() < end_time) {
+        uint32_t released = 0u;
+        int was_released;
+        if (restored) {
+            was_released = sched_finish_parked_delay(&end_time, &released);
+            restored = 0;
+        } else {
+            if (sr_thread_has_pending_callbacks(thread_uid)) {
+                sr_thread_dispatch_callbacks();
+                sched_vtime_refresh();
+                continue;
+            }
+            uint64_t remaining = end_time - sched_vtime_us();
+            sched_set_current_cb_wait(1);
+            sched_park_next_block(SR_PARK_DELAY_CB, end_time, 0u);
+            was_released = sched_delay_thread_current(remaining, &released);
+        }
+        sched_set_current_cb_wait(0);
+        if (was_released) return released;
+        sched_vtime_refresh();
+    }
+    return 0;
+}
 /* sceKernelDelayThreadCB: delays the calling thread while servicing callbacks.
  * PSP-3001 6.6.1 hardware measurement (#340): sceKernelDelayThreadCB(0) returns 0
  * without yielding to an equal-priority ready thread, and dispatches pending
@@ -243,24 +270,9 @@ static uint32_t h_DelayThreadCBForUsec(uint64_t usec) {
         return 0;
     }
     sched_vtime_refresh();
-    uint64_t end_time = sched_vtime_deadline_after(usec);
-
-    while (sched_vtime_us() < end_time) {
-        if (sr_thread_has_pending_callbacks(thread_uid)) {
-            sr_thread_dispatch_callbacks();
-            sched_vtime_refresh();
-            continue;
-        }
-        uint64_t remaining = end_time - sched_vtime_us();
-        uint32_t released = 0u;
-        sched_set_current_cb_wait(1);
-        const int was_released = sched_delay_thread_current(remaining, &released);
-        sched_set_current_cb_wait(0);
-        if (was_released) return released;
-        sched_vtime_refresh();
-    }
-    return 0;
+    return delay_thread_cb_until(sched_vtime_deadline_after(usec), 0);
 }
+uint32_t hle_delay_cb_restored(void) { return delay_thread_cb_until(0u, 1); }
 static uint32_t h_DelayThreadCB(CpuState *s) {
     return h_DelayThreadCBForUsec(A0);
 }
@@ -329,8 +341,7 @@ static uint32_t h_SuspendThread(CpuState *s) {
 static uint32_t h_ResumeThread(CpuState *s) {
     (void)s;
     uint32_t result = sched_resume_thread(A0);
-    if (result == 0) sched_preempt();
-    return result;
+    return result == 0 ? sched_preempt_answer(0u) : result;
 }
 static uint32_t h_RotateThreadReadyQueue(CpuState *s) {
     (void)s;
@@ -411,8 +422,7 @@ static uint32_t h_TerminateDeleteThread(CpuState *s) {
     result = sched_delete_thread(A0);
     /* Let queued replacement waiters run only after the composite lifecycle
      * operation has finished deleting its target. */
-    sched_preempt();
-    return result;
+    return sched_preempt_answer(result);
 }
 static uint32_t h_TerminateThread(CpuState *s) {
     if (sched_servicing_interrupts()) {
@@ -430,8 +440,7 @@ static uint32_t h_TerminateThread(CpuState *s) {
      * classes; sched_terminate_thread supplies ILLEGAL_THID/UNKNOWN_THID. */
     if (sched_is_dormant(A0)) return 0x800201a2u; /* SCE_KERNEL_ERROR_DORMANT */
     uint32_t result = terminate_thread(A0);
-    if (result == 0u) sched_preempt();
-    return result;
+    return result == 0u ? sched_preempt_answer(0u) : result;
 }
 static uint32_t h_DeleteThread(CpuState *s) {
     return sched_delete_thread(A0);
@@ -552,8 +561,7 @@ static uint32_t h_SleepThreadCB(CpuState *s) {
 static uint32_t h_WakeupThread(CpuState *s) {
     if (hle_wakelog_on()) { static int n=0; if (n++<8) fprintf(stderr, "WAKEUP target=0x%x (from 0x%x)\n", A0, sched_current_uid()); }
     uint32_t result = sched_thread_wakeup(A0);
-    if (result == 0) sched_preempt();
-    return result;
+    return result == 0 ? sched_preempt_answer(0u) : result;
 }
 static uint32_t h_CancelWakeupThread(CpuState *s) {
     int old = sched_thread_cancel_wakeup(A0);
@@ -749,6 +757,28 @@ static int sr_callback_reserve_one(void) {
     return 1;
 }
 
+void hle_callback_state_walk(SrStateIo *io) {
+    uint64_t count = s_callbacks_len;
+    SR_STATE_FIELD(io, count);
+    if (!io->failed && io->loading) {
+        if (count > (io->in_len - io->in_pos) / sizeof(*s_callbacks)) {
+            sr_state_fail(io, "%llu callbacks do not fit the segment", (unsigned long long)count);
+            return;
+        }
+        s_callbacks_len = 0;
+        while (s_callbacks_len < count) {
+            if (!sr_callback_reserve_one()) { sr_state_fail(io, "out of memory"); return; }
+            s_callbacks[s_callbacks_len++].used = 1;   /* so that a full table grows and is not packed */
+        }
+    }
+    for (size_t i = 0; i < count && !io->failed; i++) {
+        SR_STATE_FIELD(io, s_callbacks[i]);
+        if (!io->failed && memchr(s_callbacks[i].name, 0, sizeof s_callbacks[i].name) == NULL)
+            sr_state_fail(io, "a callback's name does not end");
+    }
+    SR_STATE_FIELD(io, s_exit_cb_uid);
+}
+
 uint32_t sr_callback_table_register(uint32_t name_addr, uint32_t entry,
                                     uint32_t arg, uint32_t *error_out) {
     if (error_out) *error_out = 0x80020190u;
@@ -941,8 +971,7 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
                                 "(NID 0x2c34e053) ends a sceKernelDelayThread wait with "
                                 "WAIT_RELEASE (0x800201aa)\n");
             }
-            sched_preempt();
-            return 0;
+            return sched_preempt_answer(0u);
         }
         SrThreadInfo info;
         if (sched_thread_info(uid, &info) != 0) return SCE_KERNEL_ERROR_UNKNOWN_THID;
@@ -964,8 +993,7 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
                                    "is not measured", uid, info.status);
     }
     if (known) sr_hle_object_waiter_left(released.waitId);   /* a thread queued behind it may fit */
-    sched_preempt();
-    return 0;
+    return sched_preempt_answer(0u);
 }
 
 /* ---- sceKernelGetThreadmanIdList(type, readbuf, readbufsize, idcount) ----

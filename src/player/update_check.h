@@ -28,9 +28,10 @@
  * player then copies into it (nk_update_portable_install_folder).
  *
  * Every network call goes through a PackageHttpOpen transport (package_builder.h):
- * NULL selects the native one (WinHTTP on Windows, the system's libcurl on Linux, none
- * elsewhere), and tests pass their own, so no test touches the internet. Nothing here
- * starts a thread; the player runs these calls on its own worker. */
+ * NULL selects the native one (WinHTTP on Windows, the system's libcurl on Linux, the
+ * system's own client on Android, none elsewhere), and tests pass their own, so no test
+ * touches the internet. Nothing here starts a thread; the player runs these calls on its
+ * own worker. */
 
 #ifndef NAKAGAWA_UPDATE_CHECK_H
 #define NAKAGAWA_UPDATE_CHECK_H
@@ -134,6 +135,7 @@ typedef struct {
        the status of one GitHub refused ("HTTP 403") or a proxy's sign-in stopped (HTTP 407), or
        "": for the developer log, never for the page. */
     char detail[160];
+    bool retry_install;  /* Android kept the verified download available for Install. */
 } NkUpdateError;
 
 typedef struct {
@@ -245,8 +247,9 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
 
-/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED
-   (Android), so the player does not offer the check there (#5840). Connects to nothing. */
+/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED (a host
+   the player has no HTTPS client for), so the player does not offer the check there (#5840).
+   Connects to nothing. */
 bool nk_update_check_supported(void);
 
 typedef struct {
@@ -258,7 +261,8 @@ typedef struct {
    verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
    On success out_zip_path names the verified file and out_identity, if supplied, receives
-   the authenticated digest and checked size. On any failure nothing is left behind.
+   the authenticated digest and checked size; on failure it stays cleared. On any failure
+   nothing is left behind.
    progress may cancel by returning false. It is called after each part of the file, and once
    more, with 0 received, when a request fails: false then says the user stopped it, and the
    error is UPDATE_DOWNLOAD_CANCELLED. transport and transport_context are nk_update_check's. */
@@ -267,6 +271,13 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
+
+/* Android: removes the APKs in downloads_dir that a finished install leaves behind. Android ends
+   the player to install one, so the new version calls this when it starts. Only a file with the
+   name Download gives it (nk_update_asset_name) goes, and only when running_version is that
+   version or a newer one: an update still to be installed stays. A version that is not one to
+   compare (a development build's) removes nothing. Returns how many files went. */
+size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *running_version);
 
 /* Whether code (NkUpdateError.code) says the release's files may not be the project's own:
    UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY, UPDATE_HASH_MISMATCH or
@@ -358,7 +369,10 @@ NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *targe
    folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
    socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
    That folder then becomes target_dir and the staging folder, holding only its mark, is
-   removed. The unpacker's arguments are nk_update_unpack_argv's. Elsewhere
+   removed. The unpacker's arguments are nk_update_unpack_argv's.
+   Android: zip_path is the verified APK, which goes to the system installer
+   (nk_platform_android_install_update) after the staged APK matches identity->sha256.
+   Android asks the player to confirm, and target_dir and log_path are not used. Elsewhere
    UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        const NkUpdateArchiveIdentity *identity, NkUpdateError *error);
@@ -389,13 +403,18 @@ bool nk_update_installed_by_setup(const char *exe_dir);
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
 /* Whether nk_update_install can work on this host: Windows and, Experimental until it
    has run on a real Linux desktop (#5102), Linux x86-64, the hosts with a release file to
-   unpack. */
+   unpack; and Android, through the system installer. */
 bool nk_update_install_supported(void);
 /* Whether the Settings page offers Download on this host: Windows and Linux, where the
-   verified file lands in a folder the player can open. Where Install is not supported the
-   page then names that folder and leaves the unpacking to the player. Elsewhere it offers
-   the release page. */
+   verified file lands in a folder the player can open, and Android, which installs it.
+   Where Install is not supported the page then names that folder and leaves the unpacking
+   to the player. Elsewhere it offers the release page. */
 bool nk_update_download_supported(void);
+/* The result of an Android install, one of NK_ANDROID_UPDATE_* (nk_platform.h), as
+   nk_update_install reports it: true only for INSTALLED; otherwise error says what happened in
+   the player's words (UPDATE_INSTALL_PERMISSION, UPDATE_INSTALL_CANCELLED,
+   UPDATE_INSTALL_NOT_THIS_APP, UPDATE_INSTALL_REFUSED). Any host, so it is tested off Android. */
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error);
 
 #ifdef __cplusplus
 }

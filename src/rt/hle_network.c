@@ -46,10 +46,13 @@ static uint32_t h_WlanGetEtherAddr(CpuState *s) {
  * the overlay's console object sets "wlan_switch": 0. Both answer 1 on the PSP-3000 6.61 oracle
  * with its switch on (PSP-KERNEL-SEM-001 wlan-state, 2026-10-31); what DevIsPowerOn answers with
  * the switch off is UNMEASURED, so it follows the switch. */
-static uint32_t h_WlanOn(CpuState *s) {
-    (void)s;
+static uint32_t wlan_switch_on(void) {
     sreg_ensure_loaded();
     return s_console.wlan_switch_set ? s_console.wlan_switch : 1u;
+}
+static uint32_t h_WlanOn(CpuState *s) {
+    (void)s;
+    return wlan_switch_on();
 }
 
 /* sceNetEtherNtostr(const unsigned char *mac, char *name): format the six-byte
@@ -734,6 +737,11 @@ static uint32_t h_NetInetInetNtop(CpuState *s) {
  * WLAN switch on, cited as <test>.expected:<line> (the .c beside it gives the arguments). A case
  * no recording covers is a named stop (hle_unmodelled_stop) marked UNMEASURED, not a guess.
  *
+ * With the console profile's WLAN switch off (#4084; PSP-HLE-ADHOCCTL-SWITCH-001, WLAN off, and boot
+ * 315, docs/HARDWARE_ORACLE.md) every call returns the same, but nothing connects: Create, Connect and
+ * Scan each get event 0 with WLAN_SWITCH_OFF at once, and the state stays 0 (adhocctl_start). Whether a
+ * Disconnect then has an event is UNMEASURED; it keeps the one it has with the switch on.
+ *
  * The thread. sceNetAdhocctlInit(stack, priority, id) starts the library's thread with that stack
  * and priority: a stack under 0xC00 is the library's own 0x80410b13 (adhocctl.expected:10-13),
  * and priority 0 or 0x80 is the kernel's ILLEGAL_PRIORITY 0x80020193 (adhocctl.expected:14-15),
@@ -751,6 +759,7 @@ static uint32_t h_NetInetInetNtop(CpuState *s) {
  * (:43). A scan shows state 2 once the thread has run (scanstate.expected:5, "state 2 from 1-2
  * ms"), not straight after the call (adhocctl.expected:73, ctlinit.expected:12). */
 #define ADHOCCTL_ERROR_ALREADY_CONNECTED  0x80410b02u
+#define ADHOCCTL_ERROR_WLAN_SWITCH_OFF    0x80410b03u   /* event 0's error, boot 315 (#4084) */
 #define ADHOCCTL_ERROR_INVALID_ARG        0x80410b04u
 #define ADHOCCTL_ERROR_INVALID_HANDLER_ID 0x80410b06u
 #define ADHOCCTL_ERROR_ALREADY_INITIALIZED 0x80410b07u
@@ -1145,7 +1154,9 @@ static struct {
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
     unsigned reasons_shown;  /* one bit per NkRoomMismatch shown to the player this session */
-    unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
+    unsigned error_events;   /* error events still to deliver, each with error_code */
+    uint32_t error_code;     /* ALREADY_CONNECTED in a group, WLAN_SWITCH_OFF with the switch off: a
+                                run has one switch position, and with it off no group */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
 
@@ -1199,7 +1210,7 @@ static int adhocctl_pending(const char *name, int request, uint32_t *out) {
     return 1;
 }
 
-/* A query while any request is in flight, or with ALREADY_CONNECTED events not yet delivered, is
+/* A query while any request is in flight, or with error events not yet delivered, is
  * UNMEASURED: every recorded query ran after the last event. */
 static int adhocctl_query_settled(const char *name) {
     if (s_adhocctl.online_active) return 1;
@@ -1769,9 +1780,10 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
         if (s_adhocctl.error_events) {
             /* adhocctl.expected:58-61: Create, Connect and Scan in a group each return 0 and each
              * gets event 0 with ALREADY_CONNECTED, within the 100 ms the test waits (UNMEASURED
-             * more closely: delivered as soon as the thread runs). */
+             * more closely: delivered as soon as the thread runs). With the WLAN switch off they get
+             * event 0 with WLAN_SWITCH_OFF at once (boot 315). */
             s_adhocctl.error_events--;
-            adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, ADHOCCTL_ERROR_ALREADY_CONNECTED);
+            adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, s_adhocctl.error_code);
             continue;
         }
         if (s_adhocctl.request == ADHOCCTL_REQ_SCAN && !s_adhocctl.scan_shown) {
@@ -2205,8 +2217,10 @@ static int adhocctl_thread_lost(const char *name, uint32_t *out) {
 }
 
 /* Create, Connect and Scan: in a group each answers 0 and later gets event 0 ALREADY_CONNECTED,
- * staying in the group (adhocctl.expected:58-62); otherwise the request starts and its event
- * follows. The order of the init, busy, name and state checks is UNMEASURED. */
+ * staying in the group (adhocctl.expected:58-62); with the WLAN switch off and Online play and Local
+ * play both off each answers 0 and gets event 0 WLAN_SWITCH_OFF, staying out of one; otherwise the
+ * request starts and its event follows. The order of the init, busy, name and state checks is
+ * UNMEASURED. */
 static uint32_t adhocctl_start(const char *name, int request, uint32_t group_addr, int named) {
     if (!s_adhocctl.inited) return SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED;
     uint32_t lost;
@@ -2222,10 +2236,12 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     }
     uint32_t busy;
     if (adhocctl_pending(name, request, &busy)) return busy;
-    if (s_adhocctl.state == 1) {
+    const int switch_off = !s_adhocctl.online_active && !wlan_switch_on();
+    if (s_adhocctl.state == 1 || switch_off) {
         if (s_adhocctl.error_events >= ADHOCCTL_ERROR_EVENTS_MAX)
-            return hle_unmodelled_stop(name, "with %u ALREADY_CONNECTED events undelivered",
+            return hle_unmodelled_stop(name, "with %u error events undelivered",
                                        s_adhocctl.error_events);
+        s_adhocctl.error_code = switch_off ? ADHOCCTL_ERROR_WLAN_SWITCH_OFF : ADHOCCTL_ERROR_ALREADY_CONNECTED;
         s_adhocctl.error_events++;
         sched_service_kick(s_adhocctl.thread_uid);
         return 0u;

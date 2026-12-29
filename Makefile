@@ -431,8 +431,10 @@ LINK_MAP_ARG = $(if $(strip $(LINK_MAP)),$(LINK_MAP_VALUE),)
 # (Linux loader). The two are NOT interchangeable, so the name is chosen per platform rather
 # than unified to one.
 # Detect Clang once so Windows COFF reproducibility and the generated-code
-# GCC-only flag share one compiler check (#317).
-RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell "$(CC)" --version 2>&1))
+# GCC-only flag share one compiler check (#317). $(CC) stands here as in every
+# recipe, unquoted, so a launcher in front of it (CC="ccache clang") passes the
+# question on to the compiler.
+RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell $(CC) --version 2>&1))
 
 ifeq ($(NK_TARGET_OS),windows)
 VULKAN_LIB_NAME := -lvulkan-1
@@ -848,6 +850,12 @@ DISPLAY_SMOKE_DEMO_FRAMES := 1800
 DISPLAY_SMOKE_BASE0_NAME    := display-smoke-base0
 DISPLAY_SMOKE_BASE0_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_BASE0_NAME)
 DISPLAY_SMOKE_BASE0_FIXTURE := $(DISPLAY_SMOKE_BASE0_DIR)/fixture
+# The guest of display-smoke-direct-state (#2146), translated with --state-resume. It
+# has no title manifest and is not launchable from the player. Keep the name equal to
+# DIRECT_BUILD_STEM in the generator.
+DISPLAY_SMOKE_DIRECT_NAME    := display-smoke-direct
+DISPLAY_SMOKE_DIRECT_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_DIRECT_NAME)
+DISPLAY_SMOKE_DIRECT_FIXTURE := $(DISPLAY_SMOKE_DIRECT_DIR)/fixture
 # The same guest built with a synthetic timing package (category timing_frame_presentation), for
 # display-smoke-timing-package (#3946). It has no title manifest and is not launchable from the
 # player. Keep the name equal to TIMING_ARTIFACT_STEM in the generator.

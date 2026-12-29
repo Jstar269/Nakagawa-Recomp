@@ -10,6 +10,12 @@
 #include "nkstate.h"
 #include "vfpu_tables.h" /* sr_vfpu_sha256: the runtime's SHA-256 */
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +24,7 @@
 #include <io.h>      /* _get_osfhandle: nkstate_write_file flushes the temp file to the disk */
 #include <windows.h> /* MoveFileExA, FlushFileBuffers: nkstate_write_file replaces a state in one step */
 #else
+#include <signal.h>
 #include <unistd.h> /* fsync: nkstate_write_file flushes the temp file to the disk */
 #endif
 
@@ -48,6 +55,7 @@ static const char *const s_status_names[] = {
     [NKSTATE_NO_RUNTIME_IDENTITY] = "no-runtime-identity",
     [NKSTATE_MISSING_EXPORTER] = "missing-exporter",
     [NKSTATE_NOT_QUIET] = "not-quiet",
+    [NKSTATE_NOT_HELD] = "not-held",
     [NKSTATE_IO_ERROR] = "io-error",
     [NKSTATE_NO_MEMORY] = "out-of-memory",
 };
@@ -217,6 +225,23 @@ NkStateStatus nkstate_capture(const NkStateIdentity *self,
             goto done;
         }
     }
+    /* A save that changes what an earlier one wrote would make a file whose load is refused
+     * (NKSTATE_RESTORE_VERIFY): ask each once more and refuse here. Not guest memory, which no save writes
+     * and which is large. */
+    for (size_t i = 0; i < n; i++) {
+        char sub[192] = {0};
+        NkStateBuf again = {0};
+        if (memcmp(order[i]->tag, NKSTATE_PAGES_TAG, NKSTATE_TAG_LEN) == 0) continue;
+        const NkStateStatus saved = order[i]->save(order[i]->ctx, &again, sub, sizeof sub);
+        const int same = saved == NKSTATE_OK && again.len == payloads[i].len &&
+                         (again.len == 0u || memcmp(again.data, payloads[i].data, again.len) == 0);
+        nkstate_buf_free(&again);
+        if (!same) {
+            status = refuse(NKSTATE_NOT_HELD, detail, detail_cap, "segment '%.4s' (%s) saves differently the second time%s%s",
+                            order[i]->tag, order[i]->name ? order[i]->name : "?", sub[0] ? ": " : "", sub);
+            goto done;
+        }
+    }
 
     {
         NkStateBuf h = {0};
@@ -276,7 +301,7 @@ static NkStateStatus parse_checked(const uint8_t *data, size_t len, const NkStat
     if (detail && detail_cap) detail[0] = '\0';
 
     if (len < NKSTATE_MAGIC_LEN) {
-        if (memcmp(data, NKSTATE_MAGIC, len) != 0)
+        if (len != 0u && memcmp(data, NKSTATE_MAGIC, len) != 0)   /* an empty file has no bytes to give */
             return refuse(NKSTATE_BAD_MAGIC, detail, detail_cap, "not an nkstate file");
         return refuse(NKSTATE_TRUNCATED, detail, detail_cap, "%zu bytes, shorter than the magic", len);
     }
@@ -497,7 +522,54 @@ static int nkstate_sync_file(FILE *fp) {
 #endif
 }
 
-/* The image goes to "<path>.tmp" first; only a write, flush, flush to the disk and close that all
+/* Reap only our own naming scheme and only on proof that the owner is gone.
+ * Permission errors and reused process ids leave a file alone. */
+static int owner_gone(unsigned long pid) {
+#if defined(_WIN32)
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER;
+    int gone = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    return gone;
+#else
+    return kill((pid_t)pid, 0) == -1 && errno == ESRCH;
+#endif
+}
+
+static void reap_temporaries(char *tmp, size_t n) {
+    size_t base = n;
+    while (base && tmp[base - 1] != '/'
+#ifdef _WIN32
+           && tmp[base - 1] != '\\'
+#endif
+    ) --base;
+    char first = tmp[base];
+    tmp[base] = 0;
+    DIR *dir = opendir(base ? tmp : ".");
+    tmp[base] = first;
+    if (!dir) return;
+    strcpy(tmp + n, ".tmp.");
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        size_t prefix = n + 5 - base;
+        if (strncmp(entry->d_name, tmp + base, prefix)) continue;
+        const char *id = entry->d_name + prefix;
+        size_t digits = strspn(id, "0123456789");
+        if (!digits || id[digits] != '.' || !id[digits + 1] || strlen(id) >= 48 ||
+            id[digits + 1 + strspn(id + digits + 1, "0123456789")]) continue;
+        unsigned long pid = strtoul(id, NULL, 10);
+        if (!pid || pid > INT_MAX || !owner_gone(pid)) continue;
+        strcpy(tmp + n + 5, id);
+#ifdef _WIN32
+        (void)DeleteFileA(tmp);
+#else
+        (void)unlink(tmp);
+#endif
+    }
+    closedir(dir);
+}
+
+/* The image goes to a new sibling first; only a write, flush, flush to the disk and close that all
    succeed replace the target, in one step: rename() on POSIX, and on Windows MoveFileExA, since
    rename() there refuses an existing target (the ace.c report pattern; the narrow call reads the
    path as fopen does). Any failure removes the temp file, so an existing state at the path stays
@@ -505,11 +577,29 @@ static int nkstate_sync_file(FILE *fp) {
    earlier state. */
 NkStateStatus nkstate_write_file(const char *path, const NkStateBuf *image, char *detail, size_t detail_cap) {
     const size_t n = strlen(path);
-    char *tmp = malloc(n + sizeof ".tmp");
+    char *tmp = malloc(n + 64);
     if (!tmp) return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "writing %s", path);
-    memcpy(tmp, path, n);
-    memcpy(tmp + n, ".tmp", sizeof ".tmp");
-    FILE *fp = fopen(tmp, "wb");
+    memcpy(tmp, path, n + 1);
+    reap_temporaries(tmp, n);
+    /* A place to start: a name that is taken moves on by one. */
+    unsigned long long serial = (unsigned long long)time(NULL) * 1000000000u;
+    FILE *fp = NULL;
+    do {
+#ifdef _WIN32
+        snprintf(tmp + n, 64, ".tmp.%lu.%llu", GetCurrentProcessId(), serial++);
+        int fd = _open(tmp, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        snprintf(tmp + n, 64, ".tmp.%lu.%llu", (unsigned long)getpid(), serial++);
+        int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
+#endif
+        if (fd < 0) continue;
+        fp = fdopen(fd, "wb");
+        if (!fp) {
+            close(fd);
+            (void)remove(tmp);
+        }
+        break;
+    } while (errno == EEXIST);
     if (!fp) {
         free(tmp);
         return refuse(NKSTATE_IO_ERROR, detail, detail_cap, "cannot create %s.tmp", path);
@@ -605,6 +695,61 @@ NkStateStatus nkstate_cpu_load(const NkStateThread *threads, uint32_t count,
     return NKSTATE_OK;
 }
 
+static const uint8_t s_zero_page[NKSTATE_PAGE_BYTES];
+
+static int page_held(const uint8_t *arena, size_t index) {
+    return memcmp(arena + index * NKSTATE_PAGE_BYTES, s_zero_page, NKSTATE_PAGE_BYTES) != 0;
+}
+
+NkStateStatus nkstate_pages_save(const uint8_t *arena, size_t size, NkStateBuf *out,
+                                 char *detail, size_t detail_cap) {
+    const size_t pages = size / NKSTATE_PAGE_BYTES;
+    uint32_t held = 0u;
+    if (size % NKSTATE_PAGE_BYTES != 0u || pages > UINT32_MAX)
+        return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "an arena of %zu bytes is not whole pages", size);
+    for (size_t i = 0; i < pages; i++) held += (uint32_t)page_held(arena, i);
+    int ok = nkstate_buf_put_u32(out, NKSTATE_PAGE_BYTES) && nkstate_buf_put_u32(out, (uint32_t)pages) &&
+             nkstate_buf_put_u32(out, held);
+    for (size_t i = 0; ok && i < pages; i++) {
+        if (!page_held(arena, i)) continue;
+        ok = nkstate_buf_put_u32(out, (uint32_t)i) &&
+             nkstate_buf_put(out, arena + i * NKSTATE_PAGE_BYTES, NKSTATE_PAGE_BYTES);
+    }
+    return ok ? NKSTATE_OK : refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "guest memory");
+}
+
+NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *payload, size_t len,
+                                 char *detail, size_t detail_cap) {
+    const size_t entry = 4u + (size_t)NKSTATE_PAGE_BYTES;
+    if (len < 12u) return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "the page table ends early");
+    const uint32_t pages = rd32(payload + 4), held = rd32(payload + 8);
+    if (rd32(payload) != NKSTATE_PAGE_BYTES || (uint64_t)pages * NKSTATE_PAGE_BYTES != size)
+        return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "%" PRIu32 " pages of %" PRIu32
+                      " bytes, this arena has %zu bytes", pages, rd32(payload), size);
+    if (held > pages || (uint64_t)held * entry != len - 12u)
+        return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "%" PRIu32 " held pages do not fit %zu bytes",
+                      held, len);
+    for (uint32_t i = 0; i < held; i++) {
+        const uint32_t index = rd32(payload + 12u + i * entry);
+        if (index >= pages || (i && index <= rd32(payload + 12u + (i - 1u) * entry)))
+            return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "page %" PRIu32 " is out of order", index);
+    }
+    uint32_t next = 0u;
+    for (uint32_t i = 0; i < pages; i++) {
+        uint8_t *page = arena + (size_t)i * NKSTATE_PAGE_BYTES;
+        if (next < held && rd32(payload + 12u + next * entry) == i) {
+            memcpy(page, payload + 12u + next * entry + 4u, NKSTATE_PAGE_BYTES);
+            next++;
+        } else if (page_held(arena, i)) {
+            memset(page, 0, NKSTATE_PAGE_BYTES);
+        }
+    }
+    return NKSTATE_OK;
+}
+
+enum { FRAME_WORDS = 11 };
+_Static_assert(sizeof(SrResumeFrame) == 4u * FRAME_WORDS, "a resume frame is serialized as eleven 32-bit words");
+
 NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t count,
                                   NkStateBuf *out, char *detail, size_t detail_cap) {
     if (!nkstate_buf_put_u32(out, count)) return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
@@ -613,15 +758,16 @@ NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t c
             return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
         for (uint32_t f = 0; f < threads[i].count; f++) {
             const SrResumeFrame *frame = &threads[i].frames[f];
-            if (!nkstate_buf_put_u32(out, frame->body) || !nkstate_buf_put_u32(out, frame->pc) ||
-                !nkstate_buf_put_u32(out, frame->kind) || !nkstate_buf_put_u32(out, frame->sp))
-                return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
+            const uint32_t words[FRAME_WORDS] = {frame->body, frame->pc, frame->kind, frame->sp,
+                                                 frame->tail, frame->call_sp, frame->restore_sp, frame->release_sp,
+                                                 frame->step, frame->step_restore_sp, frame->step_release_sp};
+            for (uint32_t w = 0; w < FRAME_WORDS; w++)
+                if (!nkstate_buf_put_u32(out, words[w]))
+                    return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
         }
     }
     return NKSTATE_OK;
 }
-
-_Static_assert(sizeof(SrResumeFrame) == 16u, "a resume frame is serialized as four 32-bit words");
 
 NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
                                   const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
@@ -641,9 +787,9 @@ NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
         if (frames > threads[i].capacity)
             return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "thread 0x%x has %u frames, room for %u",
                           uid, frames, threads[i].capacity);
-        if ((len - off) / 16u < frames)
+        if ((len - off) / (4u * FRAME_WORDS) < frames)
             return refuse(NKSTATE_TRUNCATED, detail, detail_cap, "thread 0x%x: %u frames", uid, frames);
-        off += (size_t)frames * 16u;
+        off += (size_t)frames * 4u * FRAME_WORDS;
     }
     if (off != len)
         return refuse(NKSTATE_TRUNCATED, detail, detail_cap, "%zu payload bytes, %zu used", len, off);
@@ -651,11 +797,13 @@ NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t frames = rd32(payload + off + 4u);
         off += 8u;
-        for (uint32_t f = 0; f < frames; f++, off += 16u) {
-            threads[i].frames[f].body = rd32(payload + off);
-            threads[i].frames[f].pc = rd32(payload + off + 4u);
-            threads[i].frames[f].kind = rd32(payload + off + 8u);
-            threads[i].frames[f].sp = rd32(payload + off + 12u);
+        for (uint32_t f = 0; f < frames; f++, off += 4u * FRAME_WORDS) {
+            const uint8_t *at = payload + off;
+            threads[i].frames[f] = (SrResumeFrame){
+                .body = rd32(at), .pc = rd32(at + 4u), .kind = rd32(at + 8u), .sp = rd32(at + 12u),
+                .tail = rd32(at + 16u), .call_sp = rd32(at + 20u), .restore_sp = rd32(at + 24u),
+                .release_sp = rd32(at + 28u), .step = rd32(at + 32u), .step_restore_sp = rd32(at + 36u),
+                .step_release_sp = rd32(at + 40u)};
         }
         threads[i].count = frames;
     }

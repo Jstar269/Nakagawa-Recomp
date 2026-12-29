@@ -1144,6 +1144,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_check_available = g_online_play_list_downloadable;
     }
     settings.share_system_libraries = true;
+    settings.build_when_added = true;
     settings.build_speed = "Background";
     settings.build_speed_sentence = "Up to two parts at a time at low priority, so a game you play "
                                     "meanwhile stays smooth. Builds take longer.";
@@ -4261,7 +4262,7 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
     int saved_text_size_pct = g_flow_text_size_pct;
     NkUi *ui = NULL;
     const NkUiDrawList *draw;
-    const NkUiDrawCmd *button = NULL;
+    NkUiRect button;
     const NkUiDrawCmd *sentence = NULL;
     size_t prefix_length = strlen(sentence_prefix);
     bool beside = false;
@@ -4269,11 +4270,6 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
     draw = flow_case_layout(which, 1280, 800, &ui);
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
         const NkUiDrawCmd *cmd = &draw->cmd[i];
-        /* A button that is on is filled; one that is off has only its border. */
-        if (cmd->element_id == button_id &&
-            (cmd->kind == NK_UI_DRAW_RECTANGLE || cmd->kind == NK_UI_DRAW_BORDER)) {
-            button = cmd;
-        }
         if (cmd->kind == NK_UI_DRAW_TEXT && cmd->custom != NULL) {
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             for (size_t at = 0u; run->text != NULL && at + prefix_length <= run->length; ++at) {
@@ -4284,7 +4280,10 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
             }
         }
     }
-    if (button != NULL && sentence != NULL) beside = sentence->bounds[0] >= button->bounds[2];
+    /* At this size a layout unit is one pixel. */
+    if (sentence != NULL && nk_ui_element_rect(ui, button_id, &button)) {
+        beside = (float)sentence->bounds[0] >= button.x + button.w;
+    }
     if (ui != NULL) nk_ui_destroy(ui);
     g_flow_text_size_pct = saved_text_size_pct;
     return beside;
@@ -4519,13 +4518,12 @@ static bool text_whole_between(const NkUiDrawList *draw, NkUiId id, float top, f
 
 /* Why Done was refused is read whole as the editor stands, with what is typed and the keys: the
    player who pressed Done must not have to scroll to learn why nothing happened (#4817). The
-   longest reason of each editor (nk_adhoc_relay.c). The title stays too, except over the
-   server's longest reason at 150% text. */
+   longest reason of each editor (nk_adhoc_relay.c). The title stays too. */
 static void test_refused_editor_shows_why(void) {
     static const struct { const char *name, *reason; int editor; const char *last; } refused[] = {
         {"nickname", NULL, REFUSED_SERVER, "count more."},
         {"server", "a port is not a whole number from 1 to 65535 (host:lobby_port or "
-                   "host:lobby_port,data_port)", REFUSED_SERVER, "65535."},
+                   "host:lobby_port,data_port)", REFUSED_SERVER, "data_port)."},
         {"Local play address", "it is not a home-network address (those start 10., 172.16. to 172.31., "
                                "192.168. or 169.254.)", REFUSED_ADDRESS, "169.254.)."},
         {"port offset", NULL, REFUSED_PORT, "65535."}
@@ -4566,9 +4564,7 @@ static void test_refused_editor_shows_why(void) {
                                   strstr(dump, refused[e].last) == NULL)) {
                 wrong = "does not say all of why Done was refused";
             }
-            if (wrong == NULL && !(refused[e].reason != NULL && refused[e].editor == REFUSED_SERVER &&
-                                   k_opening_sizes[z].pct == 150) &&
-                !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+            if (wrong == NULL && !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
             if (wrong != NULL) {
                 fprintf(stderr, "  the refused %s editor at %d x %d, %d%% text %s\n", refused[e].name, w, h,
                         k_opening_sizes[z].pct, wrong);
@@ -6484,6 +6480,8 @@ static void test_settings_pages(void) {
          "Build tools and cache opens its page"},
         {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
          PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES, "the share switch toggles library sharing"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
+         PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED, "Build games when added has its own switch"},
         {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
          PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,
          "the build speed button steps Background, Balanced, Fastest"},
@@ -8679,6 +8677,10 @@ static void test_settings_pages(void) {
                                              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
                                              "Builds keep each compiled library"),
           "Settings > Build cache keeps the Share libraries sentence beside its button at design size");
+    CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_BUILD_CACHE,
+                                             PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
+                                             "A game you add goes into the build queue"),
+          "Settings > Build cache keeps the Build games when added sentence beside its button");
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"CHECK FOR UPDATES\"") != NULL,
           "Settings has CHECK FOR UPDATES at 960 x 540");
@@ -9333,9 +9335,10 @@ static NkUiId flow_focus_after_moves(FlowCase which, NkUiId from, const NkUiNavD
    position alone Down went from Build speed straight to Back. At 100% and 150% text. */
 static void test_build_cache_up_down_reach_every_control(void) {
     static const NkUiId order[] = {
-        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
-        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-        PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART, PLAYER_UI_ID_SETTINGS_BACK
+        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
+        PLAYER_UI_ID_SETTINGS_BUILD_SPEED, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+        PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+        PLAYER_UI_ID_SETTINGS_BACK
     };
     static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
     static const NkUiNavDir up[] = {NK_UI_DIR_UP};
@@ -9354,8 +9357,8 @@ static void test_build_cache_up_down_reach_every_control(void) {
                         (unsigned)order[i + 1u], (unsigned)above);
             }
             CHECK(below == order[i + 1u] && above == order[i],
-                  "Build tools and cache: Up and Down do not walk Share libraries, Build speed, "
-                  "Clear shared library cache, Remove build tools, Refresh cover art and Back "
+                  "Build tools and cache: Up and Down do not walk Share libraries, Build games when "
+                  "added, Build speed, Clear shared library cache, Remove build tools, Refresh cover art and Back "
                   "in order");
         }
     }
@@ -18932,7 +18935,7 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    switch, the developer log and Settings > Enhanced (the library's rows on every tab), each
    switch, and the card it sits in, keeps the top and bottom that origin/main gave the button
    or row there, at four window and text sizes. The numbers are origin/main's own (b903b0e6f):
-   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows, the
+   except Build tools and cache, measured after Build games when added got its row (#4009), the
    Cheats and Achievements rows, measured after #5548 made the Cheats sentence shorter, and
    Settings > Online, whose rows moved down one row when Go offline came first (#4959).
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
@@ -18973,8 +18976,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x004522u, 304, 437, 524, 481},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x60000021u, 260, 149, 1020, 579},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 278, 435, 322},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 112, 1120, 617},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 253, 435, 297},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 87, 1120, 642},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004461u, 308, 288, 428, 332},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004470u, 871, 458, 958, 492},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004471u, 879, 496, 958, 530},
@@ -19024,8 +19027,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x004522u, 228, 328, 393, 361},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x60000021u, 195, 112, 765, 434},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 208, 332, 241},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 84, 840, 462},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 189, 332, 222},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 65, 840, 481},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004461u, 231, 216, 324, 249},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004470u, 661, 344, 718, 369},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004471u, 666, 372, 719, 398},
@@ -19126,8 +19129,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x004522u, 152, 304, 296, 326},
     {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 69, 510, 415},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 167, 272, 189},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 46, 560, 438},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 161, 272, 183},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 40, 560, 444},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004461u, 154, 193, 238, 215},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004470u, 427, 305, 479, 322},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004471u, 432, 324, 479, 341},
@@ -26761,6 +26764,21 @@ static void test_android_pages_offer_only_what_works(void) {
     CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
               strstr(dump, "\"CREATE THE REPORT\"") != NULL,
           "a PC keeps its Problem report");
+    /* Settings' Open data folder and Open logs ended in an error card on every press there. */
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
+    for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        const bool pc = hosts[h] != NK_HOST_ANDROID;
+        g_flow_host = hosts[h];
+        CHECK(flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER, &rect) == pc &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_OPEN_LOGS, &rect) == pc &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT, &rect) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_FACTORY_RESET, &rect),
+              pc ? "a PC keeps Open data folder and Open logs"
+                 : "Android offers no Open data folder and no Open logs");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_host = NK_HOST_WINDOWS;
 }
 
 /* The top of element `id`'s first shown command, or -1 when it draws nothing. */
@@ -27192,6 +27210,24 @@ static void test_package_actions_by_host(NkUi *ui) {
         CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : NK_UI_EN_WIZARD_FILES_STAGED_TITLE) &&
                   dump_says(dump, !can_build ? advice : NK_UI_EN_WIZARD_FILES_STAGED_NOTE),
               "the last setup step gives a usable next step");
+        if (can_build) {
+            /* #4009: with Build games when added on, nothing is left to do after the game is added. */
+            for (int builds = 0; builds < 2; ++builds) {
+                PlayerUiDiscModel card = {0};
+                card.kind = PLAYER_UI_DISC_SUPPORTED;
+                card.builds_when_added = builds != 0;
+                card.logical_width = 1280.0f;
+                card.logical_height = 800.0f;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_disc(ui, &card);
+                (void)end_frame(ui);
+                (void)dump_frame(ui, dump, sizeof(dump));
+                CHECK(dump_says(dump, builds ? NK_UI_EN_DISC_SUPPORTED_DETAILS_DEVICE
+                                             : NK_UI_EN_DISC_SUPPORTED_DETAILS) &&
+                          dump_says(dump, "then build it") == !builds,
+                      "the disc card asks for a build only when none starts by itself");
+            }
+        }
         if (!can_build) check_phone_setup_text(dump);
 
         nk_ui_begin(ui, 0.0);
@@ -28241,6 +28277,262 @@ static void test_update_page_linux_words(void) {
                                 sizeof(dump)) &&
               strstr(dump, "experimental") == NULL && strstr(dump, "Install unpacks") != NULL,
           "Windows: the downloaded text is unchanged");
+}
+
+static void test_android_update_retry_card(void) {
+    /* `end`: the message's own last words, so none of it was cut off. */
+    static const struct {
+        const char *title; const char *body; const char *step; const char *end;
+    } cases[] = {
+        /* Android 11 closes the app when the player gives the permission: what to do then too. */
+        {NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE), NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY),
+         "choose Install again.", "download it again."},
+        {NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE), NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY),
+         "Choose Install to try again.", "try again."},
+        /* The window was not open: the message says to choose Install again, so Install is there. */
+        {NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY),
+         "Open Nakagawa and choose", "again."},
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "Android update retry creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_DOWNLOADED;
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = cases[i].title;
+        model.update_error_message = cases[i].body;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u && strstr(dump, cases[i].title) &&
+              strstr(dump, cases[i].step) && strstr(dump, cases[i].end),
+              "Android update retry shows its distinct outcome and Install instructions");
+        NkUiEvent activate = {0};
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_INSTALL);
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        CHECK(settings_op_is(player_ui_screen_settings(ui, &model), PLAYER_UI_SETTINGS_INSTALL_UPDATE),
+              "Android update retry activates Install on the retained download");
+        (void)nk_ui_end(ui);
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5102: Install waits while a game runs on Android, after a download and after an install that
+   failed: the page says why, its button takes no press, and the next frame without the game has
+   Install back. */
+static void test_android_install_waits_for_the_game(void) {
+    static const PlayerUiUpdateStep steps[] = {PLAYER_UI_UPDATE_DOWNLOADED, PLAYER_UI_UPDATE_FAILED};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < 4u; ++i) {
+        const bool waits = i < 2u;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "a waiting Install creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_folder = "downloads";
+        model.update_step = steps[i % 2u];
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = "Couldn't install";
+        model.update_error_message = "Android didn't install the update.";
+        model.update_install_wait = waits ? "Stop the game first." : NULL;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              (strstr(dump, "Stop the game first.") != NULL) == waits,
+              "the Updates page says that Install waits for the game");
+        NkUiEvent activate = {0};
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_INSTALL);
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        CHECK(settings_op_is(player_ui_screen_settings(ui, &model),
+                             PLAYER_UI_SETTINGS_INSTALL_UPDATE) == !waits,
+              "Install takes a press only without a running game");
+        (void)nk_ui_end(ui);
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5103: before a download that may cost money the page asks, in the owner's words, and offers
+   Download and Cancel alone; without the question it offers Download as before. */
+static void test_update_charge_question(void) {
+    static const struct { NkUiId id; PlayerUiSettingsOp op; } answers[] = {
+        {PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE},
+        {PLAYER_UI_ID_UPDATE_CANCEL, PLAYER_UI_SETTINGS_CANCEL_UPDATE},
+    };
+    static const char question[] = "This connection may charge for data. Download the update anyway?";
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < 3u; ++i) {
+        const bool asks = i < 2u;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "the charge question creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_AVAILABLE;
+        model.update_has_zip = true;
+        model.update_can_download = true;
+        model.update_zip_name = "nakagawa-recomp-0.0.6-android.apk";
+        model.update_zip_bytes = 284758051ull;
+        model.update_page_url = "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.6";
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        /* The page has offered Download for a while when the press on it asks. */
+        model.update_charge_question = false;
+        for (int frame = 0; frame < 4; ++frame) {
+            if (frame == 2) model.update_charge_question = asks;
+            nk_ui_begin(ui, frame < 2 ? 0.0 : 5.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        static char dump[CASE_DUMP_CAP];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              (strstr(dump, question) != NULL) == asks &&
+              strstr(dump, "\"DOWNLOAD\"") != NULL && (strstr(dump, "\"CANCEL\"") != NULL) == asks &&
+              (strstr(dump, "OPEN RELEASE PAGE") != NULL) == !asks &&
+              (strstr(dump, "\"BACK\"") != NULL) == !asks,
+              asks ? "the charge question offers Download and Cancel alone"
+                   : "without the question the page offers Download as before");
+        if (asks) {
+            NkUiEvent activate = {0};
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            if (answers[i].op == PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE) {
+                nk_ui_focus(ui, answers[i].id);
+                nk_ui_push_event(ui, &activate);
+                nk_ui_begin(ui, 5.2);
+                CHECK(player_ui_screen_settings(ui, &model).kind == PLAYER_UI_ACTION_NONE,
+                      "the second press of a double click does not answer the charge question");
+                (void)nk_ui_end(ui);
+            }
+            nk_ui_begin(ui, 6.5);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+            nk_ui_focus(ui, answers[i].id);
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 6.6);
+            CHECK(settings_op_is(player_ui_screen_settings(ui, &model), answers[i].op),
+                  "each answer to the charge question does its own step");
+            (void)nk_ui_end(ui);
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5381 review: after Android refuses an install, the message says to try again or to get the
+   update from the release page, so the page offers both: Check again and the release page.
+   On a PC a failed install keeps its folder instead, and offers no release page. */
+static void test_android_refused_install_offers_release_page(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS};
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        const bool device = hosts[i] == NK_HOST_ANDROID;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "refused install creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = hosts[i];
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_FAILED;
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED);
+        model.update_error_message = NK_UI_STR(UPDATE_INSTALL_REFUSED_BODY);
+        model.update_page_url = "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.6";
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              (strstr(dump, "OPEN RELEASE PAGE") != NULL) == device &&
+              strstr(dump, "CHECK AGAIN") != NULL,
+              device ? "Android: a refused install offers Check again and the release page"
+                     : "PC: a failed install offers no release page");
+        if (device) {
+            NkUiEvent activate = {0};
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_PAGE);
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            CHECK(settings_op_is(player_ui_screen_settings(ui, &model),
+                                 PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE),
+                  "Android: the refused install's release page button opens the page");
+            (void)nk_ui_end(ui);
+            /* A distrusted release still gets no release page. */
+            model.update_distrusted = true;
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)nk_ui_end(ui);
+            }
+            CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "OPEN RELEASE PAGE") == NULL,
+                  "Android: a distrusted release offers no release page after a refused install");
+            /* With the APK still there, Install is offered again (#5821), but no folder:
+               Android keeps the APK itself. */
+            model.update_distrusted = false;
+            model.update_folder = "/data/user/0/io.github.jstar269.nakagawa/files/updates";
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)nk_ui_end(ui);
+            }
+            CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u && strstr(dump, "\"INSTALL\"") != NULL &&
+                  strstr(dump, "OPEN FOLDER") == NULL && strstr(dump, "OPEN RELEASE PAGE") != NULL,
+                  "Android: a refused install with its APK offers Install again and no folder");
+        }
+        nk_ui_destroy(ui);
+    }
 }
 
 /* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
@@ -29324,6 +29616,10 @@ int main(int argc, char **argv) {
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
+    test_android_update_retry_card();
+    test_android_install_waits_for_the_game();
+    test_android_refused_install_offers_release_page();
+    test_update_charge_question();
     test_update_page_names_the_data_that_stays();
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();

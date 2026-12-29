@@ -1976,17 +1976,20 @@ class OptimizationProfileContractTests(unittest.TestCase):
 
     def test_gcc_only_generated_code_flag_is_not_passed_to_clang(self) -> None:
         # #317: Clang refuses -ftrack-macro-expansion=0, so the generated-code flags carry it only
-        # for GCC. GCC's flags are unchanged.
+        # for GCC. GCC's flags are unchanged. A launcher in front of the compiler, as in
+        # CC="ccache clang", changes nothing; env stands in for it here.
         has_clang = shutil.which("clang") is not None
-        infos = self.run_compiler_infos(("CC=gcc",), *((("CC=clang",),) if has_clang else ()))
-        gcc = infos[0].get("RECOMP_FLAGS", "")
-        self.assertIn("-ftrack-macro-expansion=0", gcc.split())
-        self.assertIn("-fno-var-tracking", gcc.split())
+        launchers = ("", "env ") if shutil.which("env") else ("",)
+        compilers = [launcher + name for launcher in launchers
+                     for name in ("gcc", *(("clang",) if has_clang else ()))]
+        infos = self.run_compiler_infos(*((f"CC={compiler}",) for compiler in compilers))
+        for compiler, info in zip(compilers, infos, strict=True):
+            with self.subTest(CC=compiler):
+                flags = info.get("RECOMP_FLAGS", "").split()
+                self.assertEqual("-ftrack-macro-expansion=0" in flags, compiler.endswith("gcc"), flags)
+                self.assertIn("-fno-var-tracking", flags)
         if not has_clang:
             self.skipTest("clang is not on PATH")
-        clang = infos[1].get("RECOMP_FLAGS", "")
-        self.assertNotIn("-ftrack-macro-expansion=0", clang.split())
-        self.assertIn("-fno-var-tracking", clang.split())
 
     def test_hst_name_does_not_change_generic_optimization_defaults(self) -> None:
         info = self.run_compiler_info("GAME_NAME=hst")

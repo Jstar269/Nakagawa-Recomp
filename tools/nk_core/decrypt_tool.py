@@ -206,6 +206,17 @@ class StaleDecryptedCopyError(ValueError):
     boundary_code = "IO_FAILURE"
 
 
+class OtherDiscCopyError(StaleDecryptedCopyError):
+    """A look without changing anything (``check_only``) found a copy decrypted from another disc.
+
+    ``name`` is the copy's: ``EBOOT.elf`` is the title's program, any other one a module.
+    """
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
+
+
 def _member_sha256(stream: IO[bytes], file_size: int, extent: tuple[int, int]) -> str:
     from . import iso_inspect as ii
 
@@ -248,7 +259,7 @@ def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Pat
     record and can't be compared with this disc (its record, the copy or the disc's file can't
     be read) raises ``StaleDecryptedCopyError`` like one that can't be removed: the build
     stops and never takes it for this disc's. With ``check_only`` nothing is removed, for a run
-    that may not decrypt: a copy from another disc raises the same error.
+    that may not decrypt: a copy from another disc raises ``OtherDiscCopyError``, one of those.
     """
     from . import iso_inspect as ii
 
@@ -286,8 +297,8 @@ def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Pat
                         match[1].decode("ascii") == _member_sha256(stream, size, extent):
                     continue
                 if check_only:
-                    raise StaleDecryptedCopyError(
-                        f"{name} was decrypted from another disc image with this disc ID. Run this "
+                    raise OtherDiscCopyError(
+                        name, f"{name} was decrypted from another disc image with this disc ID. Run this "
                         "again without --no-decrypt to make it from this one.")
                 copy.unlink()
             except (OSError, ii.IsoInspectionError) as exc:

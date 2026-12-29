@@ -208,6 +208,8 @@ $(PORTABLE_CORE_PROFILE_STAMP): $(BUILD_PROFILE_TOOL) FORCE
 $(PORTABLE_CORE_DIR)/title_config.o: src/rt/title_config.c src/rt/title_config.h $(TITLE_CONFIG_HEADER) $(PORTABLE_CORE_PROFILE_STAMP)
 	$(CC) $(PORTABLE_CORE_CFLAGS) -I$(TITLE_CONFIG_DIR) $(DEPFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/nk_jpeg.o $(BUILD_DIR)/hle_mpeg.o: src/rt/nk_jpeg.h
+
 $(HLE_OBJS): $(BUILD_DIR)/%.o: src/rt/%.c $(HLE_HDRS) src/rt/audio_resample.h src/rt/osk_overlay.h src/rt/osk_text_entry.h src/rt/msgdialog_overlay.h src/rt/dialog_ui.h src/rt/flash0_font.h src/rt/asset_index.h src/rt/archive_vfs.h src/rt/pgf_api.h src/rt/atrac3p_bridge.h src/rt/mp3_bridge.h src/rt/gpu_sdl3vk/ge_gpu.h src/rt/scripted_input.h src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
 	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 $(BUILD_DIR)/pgf_public.o: src/rt/pgf_public.c src/rt/pgf_api.h src/rt/recomp.h src/rt/ge_shared.h

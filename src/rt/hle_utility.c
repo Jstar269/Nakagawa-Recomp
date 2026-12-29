@@ -13,6 +13,7 @@
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* a recording keeps the dialogs' answers (#4969) */
 #include "../ui/nk_ui_text.h"
+#include "state_direct.h" /* direct save states: the utility modules loaded (#2146) */
 
 static uint32_t h_GetSystemParamInt(CpuState *s) {
     uint32_t id = A0, out = A1;
@@ -130,7 +131,6 @@ enum {
 #define SCE_ERROR_AV_MODULE_ALREADY_LOADED 0x80110f02u
 #define SCE_ERROR_AV_MODULE_NOT_LOADED     0x80110f03u
 #define SCE_ERROR_AV_LIBRARY_NOT_FOUND      0x8002013cu
-static unsigned s_utility_usb_loaded;
 
 /* The firmware utility modules sceUtilityLoadModule knows, with the modules each one needs
  * loaded first.  IDs, names and dependencies follow PPSSPP Core/HLE/sceUtility.cpp moduleLoadInfo
@@ -181,6 +181,7 @@ static const UtilityModuleInfo s_utility_modules[] = {
 };
 #define UTILITY_MODULE_COUNT (sizeof(s_utility_modules) / sizeof(s_utility_modules[0]))
 static uint8_t s_utility_module_loaded[UTILITY_MODULE_COUNT];
+static unsigned s_utility_usb_loaded;
 
 static int utility_module_index(uint32_t module) {
     for (size_t i = 0; i < UTILITY_MODULE_COUNT; i++)
@@ -235,10 +236,20 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
     if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
     hle_net_module_unloaded(module);
+    if (module == PSP_AV_MODULE_AVCODEC) hle_jpeg_guest_reset();
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
     fflush(stderr);
     return 0;
+}
+
+/* Direct save states (state_direct.h). The registry's settings are the host's, as for any run. */
+void hle_utility_module_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_utility_module_loaded);
+    SR_STATE_FIELD(io, s_utility_usb_loaded);
+    SR_STATE_FIELD(io, s_impose_inited);
+    SR_STATE_FIELD(io, s_impose_language);
+    SR_STATE_FIELD(io, s_impose_button);
 }
 
 static uint32_t h_UtilityLoadModule(CpuState *s) {
@@ -430,10 +441,19 @@ static int utility_param_size_ok(uint32_t param, const uint32_t *sizes, size_t c
     if (!param || !sr_guest_span_readable(param, 4u)) return 0;
     const uint32_t size = MEM_R32(param);
     for (size_t i = 0; i < count; i++)
-        if (size == sizes[i])
+        if (size && size == sizes[i])
             return sr_guest_span_readable(param, size) && sr_guest_span_writable(param, size);
     return 0;
 }
+/* InitStart and the state reader accept the same parameter versions. */
+static const uint32_t dialog_sizes[][3] = {
+    [UTILITY_SLOT_SAVEDATA] = {0x5c8u, 0x5dcu, 0x600u},
+    [UTILITY_SLOT_MSG] = {0x23cu, 0x244u, 0x2c4u},
+    [UTILITY_SLOT_NETCONF] = {0x38u, 0x40u, 0x44u},
+    [UTILITY_SLOT_GAMEDATA] = {0x590u, 0x598u},
+    [UTILITY_SLOT_GAMESHARING] = {0x50u, 0x54u, 0x64u},
+};
+
 uint32_t s_dlg_param = 0, s_dlg_param_size = 0, s_dlg_result = 0, s_dlg_generation = 0;
 unsigned s_dlg_work_started, s_dlg_work_done;
 /* The savedata dialog's list is open in the window and the person's answer has not been taken
@@ -474,9 +494,8 @@ static int savedata_list_open(uint32_t param, uint32_t size, unsigned *shown) {
 static uint32_t h_SavedataInitStart(CpuState *s) {
     /* The block's first word is its size: the 0x5c8, 0x5dc and 0x600-byte versions are
      * accepted and any other size is refused (pspautotests e2d098fc), after the busy check. */
-    static const uint32_t sizes[] = { 0x5c8u, 0x5dcu, 0x600u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    if (!utility_param_size_ok(A0, dialog_sizes[UTILITY_SLOT_SAVEDATA], 3)) return 0x80110004u;
     const uint32_t size = MEM_R32(A0);
     dialog_lock();
     const uint32_t claim = utility_slot_claim_locked(UTILITY_SLOT_SAVEDATA);
@@ -658,9 +677,11 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
  * PSP-3000 captures of 2026-11-12 (PSP-HLE-UTILITY-DIALOG-001, boots 204 and 206, game context;
  * captured, not acceptance-eligible, docs/HARDWARE_ORACLE.md) recorded four ShutdownStarts while
  * RUNNING, two of savedata, one of netconf and one of gamedata install, and each returned
- * 0x80110001. So every type refuses it the same way. Savedata, netconf and gamedata during INIT,
- * and game sharing in any state, are UNMEASURED and follow the message dialog's measured rule: an
- * answer of 0 would let a dialog the PSP keeps running give up the slot. Caller holds dialog_lock. */
+ * 0x80110001. So every type refuses it the same way. Netconf and game sharing at SHUTDOWN and at
+ * NONE refuse it with 0x80110001 and accept it at FINISHED (measured, PSP-HLE-UTILITY-DIALOG-003 and
+ * -004, 2026-12-01). Savedata, netconf, gamedata and game sharing during INIT, and game sharing while
+ * RUNNING, are UNMEASURED and follow the message dialog's measured rule: an answer of 0 would let a
+ * dialog the PSP keeps running give up the slot. Caller holds dialog_lock. */
 static int utility_shutdown_refused(int type, int status, uint32_t generation) {
     if (status == 0 || status == 4) return 1;  /* at NONE, and again once shutdown has begun */
     if (status == 3) return 0;                 /* FINISHED */
@@ -951,6 +972,11 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
     out[n] = '\0';
 }
 
+/* sceUtilityGameSharing's own result word, and what a PSP-3000 wrote there and in the common result
+ * word (+0x1c) when the dialog found no receiver (PSP-HLE-UTILITY-DIALOG-004, 2026-12-01). */
+#define GAMESHARING_RESULT_OFFSET      0x4cu
+#define GAMESHARING_RESULT_NO_RECEIVER 0x80110703u
+
 /* The first Update of a netconf dialog (outside dialog_lock). Returns 1 when an ad hoc action
  * runs on the online tier and later Updates follow it (*action and *group set), 0 when the dialog
  * finishes with *result. Nakagawa has no infrastructure network (docs/ONLINE_FEATURES.md, "Never"),
@@ -958,9 +984,8 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
  * Local play is on, through the ad hoc control library the game started
  * (hle_net_netconf_adhoc_step). Every refusal is named on stderr and finishes the dialog the way a
  * person backing out of it does, CANCEL, never 0, which a caller reads as a connection that was
- * made. A PSP with no access point kept the dialog RUNNING until the person acted
- * (PSP-HLE-UTILITY-DIALOG-001 captures, not acceptance-eligible); the result it then writes is
- * UNMEASURED. */
+ * made. That is what a PSP wrote for an access point action when the person pressed Circle
+ * (PSP-HLE-UTILITY-DIALOG-003, 2026-12-01: result 1). For every other action it is UNMEASURED. */
 static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint32_t *group_out) {
     const uint32_t action = MEM_R32(param + NETCONF_ACTION_OFFSET);
     const uint32_t adhoc = MEM_R32(param + NETCONF_ADHOC_OFFSET);
@@ -969,10 +994,10 @@ static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint
     if (action != HLE_NETCONF_ADHOC_CONNECT && action != HLE_NETCONF_ADHOC_CREATE &&
         action != HLE_NETCONF_ADHOC_JOIN) {
         fprintf(stderr, "sceUtilityNetconf: %s (action %" PRIu32 ") refused: %s; the dialog "
-                "finishes CANCELLED (result %u, UNMEASURED)\n", what, action,
+                "finishes CANCELLED (result %u%s)\n", what, action,
                 action <= 1u || action == 3u ? "Nakagawa has no infrastructure network"
                                              : "not a PSP netconf action",
-                (unsigned)*result);
+                (unsigned)*result, action == 0u ? "" : ", UNMEASURED");
         return 0;
     }
     const int readable = adhoc && sr_guest_span_readable(adhoc, NETCONF_ADHOC_PARAM_SIZE);
@@ -1084,6 +1109,9 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
         if (d->param) MEM_W32(d->param + 0x1c, d->result);
+        /* Inside every version InitStart accepts: the shortest block is 0x50 bytes. */
+        if (d->param && d->kind == UTILITY_GAMESHARING)
+            MEM_W32(d->param + GAMESHARING_RESULT_OFFSET, d->result);
         if (d->param && d->default_answer) MEM_W32(d->param + 0x240, d->default_answer);
     } else if (d->status == 2 && d->adhoc_pending) {
         /* A netconf ad hoc action still running: this Update takes its next step, and another
@@ -1127,17 +1155,16 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         }
         /* Game Sharing sends a program from the game disc to another console, and Nakagawa never
          * shares anything built from a user's game (AGENTS.md section 5), so the dialog never
-         * sends: it finishes the way a person backing out of it does, CANCEL in the common result
-         * word, never 0, which a caller reads as a program that was sent. On a PSP the dialog
-         * stayed RUNNING with no receiver (PSP-HLE-UTILITY-DIALOG-002 capture, not
-         * acceptance-eligible); what it writes when a person backs out is UNMEASURED. The
-         * sharing result word at +0x4c is left as the game set it: its values are UNMEASURED,
-         * and Hot Shots Tennis starts its disc file transfer when it reads 1 there (#3365). */
+         * sends. It finishes as a PSP's did with no receiver: the dialog reported a communication
+         * error, and both the common result word and the sharing result word at +0x4c read
+         * 0x80110703 (PSP-HLE-UTILITY-DIALOG-004, 2026-12-01; the person pressed Circle to leave
+         * it). Neither is 0 or 1, so no caller takes it for a program that was sent: Hot Shots
+         * Tennis starts its disc file transfer when it reads 1 at +0x4c (#3365). */
         else if (kind == UTILITY_GAMESHARING) {
-            result = UTILITY_DIALOG_RESULT_CANCEL;
+            result = GAMESHARING_RESULT_NO_RECEIVER;
             fprintf(stderr, "sceUtilityGameSharing: refused: Game Sharing sends a program from the "
                     "game disc to another console, which Nakagawa never does; the dialog finishes "
-                    "CANCELLED (result %u, UNMEASURED)\n", (unsigned)result);
+                    "with 0x%08" PRIx32 ", as a PSP's did with no receiver\n", result);
         }
         else if (kind == UTILITY_NETCONF) {
             if (netconf_begin(param, &result, &adhoc_action, &adhoc_group)) adhoc = 1;
@@ -1199,8 +1226,9 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
      * ShutdownStart during INIT, while RUNNING and again after it is INVALID_STATUS (PSPAutotests
      * tests/utility/dialog/status.expected); savedata (h_DlgShutdown) and the OSK (#363) refuse it
      * at NONE, and savedata again once the shutdown has begun ("savedata ShutdownStart again:
-     * INVALID_STATUS"). Netconf and gamedata while RUNNING are captured only; their other refusals,
-     * and every game-sharing one, are UNMEASURED. */
+     * INVALID_STATUS"). Netconf and game sharing refuse it at SHUTDOWN and at NONE
+     * (PSP-HLE-UTILITY-DIALOG-003 and -004); while RUNNING they and gamedata are captured only, and
+     * the refusals during INIT, and gamedata's others, are UNMEASURED. */
     if (utility_shutdown_refused((int)d->kind, d->status, d->generation)) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;
@@ -1364,9 +1392,8 @@ static uint32_t h_HtmlViewerShutdown(CpuState *s) {
  * 0x244 (V2) and 0x2c4 (V3) blocks and every other size from 0 to 0x800 is INVALID_PARAM_SIZE;
  * larger sizes are UNMEASURED and refused the same way. */
 static uint32_t h_MsgDialogInit(CpuState *s) {
-    static const uint32_t sizes[] = { 0x23cu, 0x244u, 0x2c4u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    if (!utility_param_size_ok(A0, dialog_sizes[UTILITY_SLOT_MSG], 3)) return 0x80110004u;
     const uint32_t started = utility_dialog_init(&s_msg_dialog, A0);
     if (!started) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);   /* the slot was free: an open request is nobody's */
     return started;
@@ -1379,18 +1406,15 @@ UTILITY_DIALOG_HANDLERS(h_MsgDialog, s_msg_dialog)
 static uint32_t h_MsgDialogAbort(CpuState *s) { (void)s; return utility_dialog_abort(&s_msg_dialog); }
 /* PSPAutotests utility/dialog/sizes lists these netconf parameter versions. */
 static uint32_t h_NetDialogInit(CpuState *s) {
-    static const uint32_t sizes[] = { 0x38u, 0x40u, 0x44u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    if (!utility_param_size_ok(A0, dialog_sizes[UTILITY_SLOT_NETCONF], 3)) return 0x80110004u;
     return utility_dialog_init(&s_net_dialog, A0);
 }
 UTILITY_DIALOG_HANDLERS(h_NetDialog, s_net_dialog)
 /* PSPAutotests utility/dialog/sizes lists the storage dialog versions. */
 static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
-    static const uint32_t gamedata[] = { 0x590u, 0x598u }, sharing[] = { 0x50u, 0x54u, 0x64u };
-    const int install = d->kind == UTILITY_GAMEDATA;
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(param, install ? gamedata : sharing, install ? 2u : 3u))
+    if (!utility_param_size_ok(param, dialog_sizes[d->kind], 3))
         return 0x80110004u;
     return utility_dialog_init(d, param);
 }
@@ -1440,10 +1464,7 @@ static void utility_dialog_settle(UtilityDialog *d) {
     if (d->status == 1) {
         d->status = 2;
     } else if (d->status == 4) {
-        d->status = 0;
-        d->param = 0;
-        d->param_size = 0;
-        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
+        *d = (UtilityDialog){.kind = d->kind, .generation = d->generation};
     }
 }
 void utility_slot_settle_locked(void) {
@@ -1982,6 +2003,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     hle_audio_guest_reset();
     hle_mp3_guest_reset();            /* sceMp3 handles, their decoders and the resource flag */
     hle_sas_guest_reset();
+    hle_jpeg_guest_reset();
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
     hle_mp4_guest_reset();            /* sceMp4 lifecycle state */
 
@@ -2009,6 +2031,97 @@ void sr_hle_loadexec_reset_guest_state(void) {
 
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's
  * registrations, in their order, and is called from the helper where the run stood. */
+
+/* ---- direct save states (state_direct.h): the dialogs ----
+ *
+ * A dialog is the one slot, its parameter block in guest memory and how far it is. While one waits for a
+ * person's answer in the window, the question is the host's, so a state waits for the answer. A save in
+ * progress is a thread inside its Update, which no state describes. The keyboard's calls are not held:
+ * with it in the slot there is no state. */
+
+int hle_dialog_state_quiet(char *why, size_t cap) {
+    dialog_lock();
+    const int waiting = s_dlg_list_waiting != 0u ||
+        (s_msg_dialog.status == 2 && s_msg_dialog.work_started && !s_msg_dialog.work_done) ||
+        (s_gamedata_dialog.status == 2 && s_gamedata_dialog.work_started && !s_gamedata_dialog.work_done);
+    const int network = s_net_dialog.adhoc_pending;
+    dialog_unlock();
+    if (waiting) snprintf(why, cap, "a dialog waits for an answer in the window");
+    else if (network) snprintf(why, cap, "a dialog connects to other players");
+    return !waiting && !network;
+}
+
+static int dialog_block_ok(int kind, int status, uint32_t param, uint32_t size) {
+    if (status < 0 || status > 4 || (status && s_utility_slot != kind)) return 0;
+    if (!param) return !status && !size;
+    const uint32_t *versions = dialog_sizes[kind];
+    return s_utility_slot != UTILITY_SLOT_NONE && size && (size == versions[0] || size == versions[1] ||
+           size == versions[2]) && sr_guest_span_readable(param, size) && sr_guest_span_writable(param, size);
+}
+
+/* A finished message may have been aborted before its first Update. Other
+ * dialogs finish only on an Update after the work returned. */
+static int dialog_progress_ok(const UtilityDialog *d) {
+    if (d->adhoc_pending || d->adhoc_action || d->adhoc_phase || d->adhoc_group ||
+        d->updates > MSG_DIALOG_ABORT_UPDATE || (d->work_done && !d->work_started)) return 0;
+    if (!d->status) return !d->param && !d->work_started && !d->aborted && !d->updates &&
+                           !d->result && !d->default_answer;
+    if ((d->kind == UTILITY_GAMESHARING || d->kind == UTILITY_NETCONF) &&
+        d->updates > (d->status == 2 ? 1u : 2u)) return 0;
+    if (d->kind == UTILITY_MSG) {
+        if (d->result || d->default_answer > 2 ||
+            (d->default_answer && (!d->work_done || d->param_size < 0x244u))) return 0;
+    } else {
+        /* What the finished work leaves: no receiver for Game Sharing, cancelled for the others. */
+        const uint32_t result = d->kind == UTILITY_GAMESHARING ? GAMESHARING_RESULT_NO_RECEIVER
+                                                               : UTILITY_DIALOG_RESULT_CANCEL;
+        if (d->aborted || d->default_answer || d->result != (d->work_done ? result : 0u)) return 0;
+    }
+    if (d->status == 1) return !d->work_started && !d->aborted && !d->updates;
+    if (d->aborted) {
+        if (d->work_started && !d->updates) return 0;
+        if (d->status >= 3) return d->updates == MSG_DIALOG_ABORT_UPDATE;
+        return d->work_started == d->work_done && (d->work_started || d->updates < MSG_DIALOG_ABORT_UPDATE);
+    }
+    if (d->work_started != d->work_done) return 0;
+    if (!d->work_done) return d->status == 2 && !d->updates;
+    return d->updates >= (d->status == 2 ? 1u : 2u);
+}
+
+static void utility_state_walk(SrStateIo *io, UtilityDialog *dialog, const char *name) {
+    UtilityDialog v = *dialog;
+    SR_STATE_FIELD(io, v);
+    if (v.kind != dialog->kind || !dialog_block_ok(v.kind, v.status, v.param, v.param_size) ||
+        !dialog_progress_ok(&v))
+        sr_state_fail(io, "%s dialog has inconsistent progress", name);
+    if (io->loading && !io->failed) *dialog = v;
+}
+
+void hle_dialog_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_utility_slot);
+    if (s_utility_slot == UTILITY_SLOT_OSK) sr_state_fail(io, "OSK dialog holds the slot");
+    if (!io->failed && (s_utility_slot < UTILITY_SLOT_NONE || s_utility_slot >= UTILITY_SLOT_OSK))
+        sr_state_fail(io, "dialog %d holds the slot", s_utility_slot);
+    SR_STATE_FIELD(io, s_utility_step_vcount);
+    SR_STATE_FIELD(io, s_dlg_status);
+    SR_STATE_FIELD(io, s_dlg_param);
+    SR_STATE_FIELD(io, s_dlg_param_size);
+    SR_STATE_FIELD(io, s_dlg_result);
+    SR_STATE_FIELD(io, s_dlg_generation);
+    SR_STATE_FIELD(io, s_dlg_work_started);
+    SR_STATE_FIELD(io, s_dlg_work_done);
+    /* Savedata retains its completed block after shutdown, even after another kind starts. */
+    if (!dialog_block_ok(UTILITY_SLOT_SAVEDATA, s_dlg_status, s_dlg_param, s_dlg_param_size) ||
+        (s_utility_slot == UTILITY_SLOT_SAVEDATA && !s_dlg_param) ||
+        s_dlg_work_started > 1 || s_dlg_work_started != s_dlg_work_done ||
+        (!s_dlg_work_done && s_dlg_result) ||
+        (s_dlg_status != 2 && s_dlg_work_done != (s_dlg_status >= 3 || (!s_dlg_status && s_dlg_param))))
+        sr_state_fail(io, "savedata dialog has inconsistent progress");
+    utility_state_walk(io, &s_msg_dialog, "message");
+    utility_state_walk(io, &s_net_dialog, "netconf");
+    utility_state_walk(io, &s_gamedata_dialog, "gamedata");
+    utility_state_walk(io, &s_sharing_dialog, "game sharing");
+}
 
 /* From hle_register_partition_savedata_handlers(). */
 void hle_register_partition_savedata_utility(void) {

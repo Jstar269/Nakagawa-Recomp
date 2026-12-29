@@ -792,6 +792,10 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
  * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
+/* Whether the connection in use may charge for data (#5103). Android answers from its own
+ * metered flag (AppUpdate.connectionMayCharge, through JNI), and true when it can't say, so the
+ * player asks. Elsewhere false: the desktops ask nothing before a download. */
+bool nk_platform_connection_may_charge(void);
 /* Resolve the canonical per-user data directory without creating it. */
 bool nk_platform_resolve_app_data_dir(char *out_path, size_t max_len);
 /* nk_platform_get_path's folder for `type`, without creating it. */
@@ -1140,6 +1144,54 @@ bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
  * The launcher activity sets this environment value before starting the player. */
 const char *nk_platform_android_package_inbox(void);
 
+/* Android only: the backend that defines these is nk_platform_posix.c's Android build, and only
+ * Android code calls them; other hosts declare them and never link them.
+ *
+ * One HTTPS GET through the system's own client (HttpsGet.java), for the opt-in features that
+ * connect (#5102): it follows no redirect, and sends the request line, user_agent and the
+ * client's own headers. True when an answer arrived: head, and answer, which reads the body and
+ * is closed once, on the same thread. False when no answer arrived (no connection, a TLS
+ * failure, a timeout), when go_on ended it, or when the app's HttpsGet was not found.
+ *
+ * go_on is asked on the calling thread about every NK_ANDROID_HTTPS_WAIT_MS while the call, or a
+ * read of the answer, waits for the network. False gives the request up at once, whatever the
+ * network does (#5211). It and its context are used until the answer is closed; NULL never
+ * gives up. */
+#define NK_ANDROID_HTTPS_WAIT_MS 100
+typedef struct NkAndroidHttps NkAndroidHttps;
+typedef bool (*NkAndroidHttpsGoOn)(void *context);
+typedef struct {
+    int status;
+    char location[2048];   /* Location; empty when absent or too long to keep */
+    char media_type[96];   /* Content-Type; empty when absent, "?" when too long to keep */
+    bool has_length;       /* whether the answer has a Content-Length */
+    uint64_t length;
+} NkAndroidHttpsHead;
+bool nk_platform_android_https_get(const char *url, const char *user_agent,
+                                   NkAndroidHttpsGoOn go_on, void *go_on_context,
+                                   NkAndroidHttpsHead *head, NkAndroidHttps **answer);
+/* Up to capacity bytes of the body; 0 bytes read with true at its end. False when the read
+ * failed or go_on ended it, and then no later read is made. */
+bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffer,
+                                    size_t capacity, size_t *bytes_read);
+void nk_platform_android_https_close(NkAndroidHttps *answer);
+
+/* What AppUpdate.install answered (AppUpdate.java): the system installed the update, the player
+ * was sent to the "install unknown apps" setting, the file is not this app or another certificate
+ * signed it, the player declined Android's prompt, Android refused it, or there was no launcher
+ * window to ask from. The values are AppUpdate's constants. */
+enum {
+    NK_ANDROID_UPDATE_INSTALLED = 0,
+    NK_ANDROID_UPDATE_NEEDS_PERMISSION = 1,
+    NK_ANDROID_UPDATE_NOT_THIS_APP = 2,
+    NK_ANDROID_UPDATE_CANCELLED = 3,
+    NK_ANDROID_UPDATE_FAILED = 4,
+    NK_ANDROID_UPDATE_NO_WINDOW = 5
+};
+/* Android only, as above: hands the APK at apk_path to the system installer and waits for its
+ * answer, one of the values above. On the update's own thread, never the UI's. */
+int nk_platform_android_install_update(const char *apk_path, const char *expected_sha256);
+
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
  * bundled tool folder, and its backend answers false. */
@@ -1391,6 +1443,10 @@ static inline const char *nk_device_form_name(int form) {
 }
 
 NkDeviceForm nk_platform_device_form(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_device_form answers this NkDeviceForm; -1 ends it. */
+void nk_platform_test_set_device_form(int form);
+#endif
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
