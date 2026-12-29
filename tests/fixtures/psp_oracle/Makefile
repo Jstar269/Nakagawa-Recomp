@@ -1781,7 +1781,7 @@ endif
 # hle-gamedata-disc (308): the install dialog's four calls and its Abort, five of the drive's, the buttons and the power
 # tick. Of the file calls it has the two that remove; its section names what they may touch.
 ifeq ($(CASE),hle-gamedata-disc)
-LIBS += -lpspgu -lpspumd -lpsppower
+LIBS := -lpspgu -lpspumd $(LIBS)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x24AC31EB,0xB57E95D9,0x4AECD179,0x32E32DCB,0x180F7B62
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0x56202973,0x6B4A146C,0xC6183D47,0xE83742BA
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceCtrl=0x3A622550
