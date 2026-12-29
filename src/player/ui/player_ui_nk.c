@@ -9151,9 +9151,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_LEARN) {
-                if (!player_app_set_learning(app, index, !model.learning))
-                    player_app_set_error(app, "DATA_DIR_UNAVAILABLE", NK_UI_STR(TITLE_LEARN),
-                                         NK_UI_STR(TITLE_LEARN_FAILED), "Back to library", VIEW_LIBRARY);
+                (void)player_app_set_learning(app, index, !model.learning);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT) {
                 player_app_set_record_next(app, index, !player_app_record_next(app, index));

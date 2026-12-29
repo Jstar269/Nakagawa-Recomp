@@ -2150,6 +2150,7 @@ enum {
 #define PLAYER_UI_ID_DISC_VERIFY_BASE_SPAN 0x100u      /* progress, cancel, results */
 #define PLAYER_UI_ID_NICKNAME_KEY_BASE_SPAN 0x40u     /* UI_KEYBOARD_KEY_COUNT */
 #define PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE_SPAN 0x60u /* PLAYER_UI_ONLINE_PLAY_SERVERS_MAX */
+#define PLAYER_UI_ID_ROOM_FIRST_SPAN 0x08u             /* NkLanDiscovery's rooms */
 /* The most rows the Online play picker shows: the shipped servers and the list's. */
 #define PLAYER_UI_ONLINE_PLAY_SERVERS_MAX 80u
 

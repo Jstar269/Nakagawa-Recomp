@@ -18640,6 +18640,16 @@ static void test_queue_removed_during_check(const char *self) {
         assert(player_app_play_offer(app, 0));
         assert(player_app_set_learning(app, 0, false));
         assert(!player_app_play_offer(app, 0));
+        /* A library that can't be written keeps the choice as it was and says so. */
+        write_tree_file(root, "a-file", "");
+        char written[NK_MAX_PATH];
+        snprintf(written, sizeof(written), "%s", app->library.library_path);
+        snprintf(app->library.library_path, sizeof(app->library.library_path), "%s/a-file/library.json", root);
+        assert(!player_app_set_learning(app, 0, true) && !game->learn_from_play);
+        assert(app->active_view == VIEW_ERROR && !strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") &&
+               !strcmp(app->last_error.title, NK_UI_STR(TITLE_LEARN)));
+        snprintf(app->library.library_path, sizeof(app->library.library_path), "%s", written);
+        app->active_view = VIEW_LIBRARY;
         app->play_review.is_active = true;
         assert(player_app_removal_blocker(app, 0));
         app->play_review.is_active = false;
