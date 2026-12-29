@@ -8969,7 +8969,9 @@ static int window_pixels(int shown) {
  * the second draws its focus. */
 static int window_key(NkOverlayHost *host, SDL_Renderer *ren, NkOverlayModel *model, SDL_Keycode key) {
     if (key) {
-        SDL_Event e = { .type = SDL_EVENT_KEY_DOWN };
+        SDL_Event e;
+        SDL_zero(e);   /* an initializer sets one member of a union: GCC 15 leaves the rest as it was */
+        e.type = SDL_EVENT_KEY_DOWN;
         e.key.key = key;
         e.key.down = true;
         nk_overlay_host_event(host, &e, 0);

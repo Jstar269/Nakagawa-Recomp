@@ -30231,7 +30231,8 @@ void sdl3vk_dialog_test_fail_submit(void);
 int sdl3vk_dialog_test_point(int target, float *x, float *y);
 
 static void dialog_render_key(SDL_Keycode key) {
-    SDL_Event ev = {0};
+    SDL_Event ev;
+    SDL_zero(ev);
     ev.type = SDL_EVENT_KEY_DOWN;
     ev.key.key = key;
     ev.key.scancode = SDL_GetScancodeFromKey(key, NULL);
@@ -30521,7 +30522,8 @@ static int test_message_dialog_renderer(const char *which) {
 }
 
 static void dialog_render_finger(SDL_EventType type, float x, float y) {
-    SDL_Event ev = {0};
+    SDL_Event ev;
+    SDL_zero(ev);
     ev.type = type;
     ev.tfinger.touchID = 1;
     ev.tfinger.fingerID = 1;
