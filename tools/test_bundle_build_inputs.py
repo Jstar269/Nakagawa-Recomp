@@ -125,6 +125,7 @@ def ucrt64_prefix() -> Path | None:
     return prefix if prefix and (prefix.parent.name, prefix.name) == ("msys64", "ucrt64") else None
 
 
+@unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: asks the UCRT64 GCC on PATH")
 class TestWindowsCompiler(unittest.TestCase):
     """What the real GCC links and includes, against the lists and the header rule."""
 
@@ -134,7 +135,7 @@ class TestWindowsCompiler(unittest.TestCase):
     def setUpClass(cls) -> None:
         prefix = ucrt64_prefix()
         if prefix is None:
-            raise unittest.SkipTest("WINDOWS_ONLY: asks the UCRT64 GCC on PATH")
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: the GCC on PATH is no UCRT64 one")
         cls.prefix = prefix
 
     def test_gcc_adds_only_bundled_files_to_a_link(self) -> None:

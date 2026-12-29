@@ -719,7 +719,9 @@ so a run that could not start and a sample recorded as `KNOWN_FAIL` both fail it
 every log. It uses no network and took 3.5 minutes on four local cores.
 It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
 the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
-checks the frames the guest presented (#4975). A skip fails the step.
+checks the frames the guest presented (#4975). With it runs
+`test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself`: the same player on a packed copy, as in the
+Windows ZIP, unpacks the build tools before the report page and before a build (#4266). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). All four build their own player and guest under a scratch build root,
 so none reads what a `player` step built.

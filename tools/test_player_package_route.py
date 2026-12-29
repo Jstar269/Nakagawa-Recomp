@@ -2525,15 +2525,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         and leaves nothing, the next try builds by itself, and the report page waits for the tools and then opens.
 
         A Linux player on a Windows-shaped copy: its prereqs/ holds no program, so the build takes this system's.
+        No game starts, so the launcher draws without a display, as in tests/native/test_player_ui.py.
         """
-        if not sys.platform.startswith("linux") or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            self.skipTest("NOT_RUN: the scripted launcher needs Linux with a Vulkan display (Xvfb works)")
+        if not sys.platform.startswith("linux"):
+            self.skipTest("NOT_RUN: this packed copy is for a Linux player")
+        missing = [name for name in ("make", "gcc", "git", "pkg-config") if not shutil.which(name)]
+        if missing or subprocess.run(["pkg-config", "--exists", "sdl3", "sdl3-ttf"], check=False).returncode:
+            self.skipTest("NOT_RUN: the launcher needs " + (", ".join(missing) or "SDL3 and SDL3_ttf") + " to build")
         player = self.binary_dir / "nakagawa_player_ui_test"
         environment = {name: value for name, value in os.environ.items()
                        if not name.startswith(("NK_", "NAKAGAWA_", "SR_"))
                        and name not in ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES")}
         environment.update(PYTHON=os.environ.get("PYTHON") or sys.executable, NK_BUILD_ROOT=str(self.root / "b"),
-                           SR_WINDOW_HIDDEN="1", SDL_AUDIODRIVER="dummy")
+                           SR_WINDOW_HIDDEN="1", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software",
+                           SDL_AUDIO_DRIVER="dummy")
         for kind in ("CACHE", "CONFIG", "DATA", "STATE"):
             environment[f"XDG_{kind}_HOME"] = str(self.root / f"xdg-{kind.lower()}")
         built = subprocess.run(["make", "--no-print-directory", f"-j{route_make_jobs()}", "CC=gcc",
