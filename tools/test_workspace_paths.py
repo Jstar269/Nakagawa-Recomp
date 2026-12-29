@@ -551,6 +551,8 @@ class TrackedMachinePathTests(unittest.TestCase):
         "c:/x": "hostile drive-rooted input in the VFS containment selftest (tests/native/vfs_selftest.c)",
         "c:\\foo": "hostile device-path input in the VFS containment selftest (tests/native/vfs_selftest.c)",
         "c:\\extracted": "SR_DATAROOT comment example, an absolute data root (src/rt/hle.c)",
+        "c:\\nakagawa": "example of a short data folder in the guide (docs/SETUP.md)",
+        "c:\\nakagawa.": "the same example, at the end of the launcher's sentences about a path that is too long",
     }
 
     @staticmethod
