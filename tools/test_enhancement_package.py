@@ -6719,6 +6719,7 @@ class TestClipXWiden(unittest.TestCase):
                 lambda pkg: pkg.update(hooks=[{"symbol": "synth_scene_cache", "type": "pre_call"}]),
             r"capabilities: .*'disc_file_patch'": lambda pkg: pkg.update(capabilities=["widen_visibility"]),
             r"category: Fields \['data_sites'\]": lambda pkg: pkg.update(data_sites=[]),
+            r"category: Fields \['data_files'\]": lambda pkg: pkg.update(ace_parts={"soft_shadows": {}}),
             r"\[0\]\.format: format must be 'byte_ranges'": entry(format="csv"),
             r"Unknown properties forbidden in file patch: \['cells'\]": entry(cells=[]),
             r"under PSP_GAME/USRDIR/": entry(path="PSP_GAME/SYSDIR/EBOOT.BIN"),
@@ -10363,7 +10364,7 @@ class TestAcePartsLoad(_AcePartsFixture):
         def _(p):
             p["ace_parts"]["load"]["sites"] = []
 
-        @case("a code-hook package", "not valid for category 'guest_memory_code_hook'")
+        @case("a code hook without the load guard", "A package with ace_parts.load must declare update_boundary")
         def _(p):
             p["category"] = "guest_memory_code_hook"
             del p["rng_policy"]
@@ -11180,6 +11181,112 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         pkg.setdefault("ace_parts", {})["soft_shadows"] = {
             "textures": textures if textures is not None else [self._texture(0), self._texture(1, edge=4)]}
         return pkg
+
+    def _stock_rate(self, *, load: bool = True, clip: bool = False) -> dict[str, Any]:
+        pkg = self.shadow_package(load=load)
+        del pkg["rng_policy"]
+        if not load:
+            del pkg["update_boundary"]
+        pkg.update(category="guest_memory_code_hook", sites=[], capabilities=list(pkg["ace_parts"]))
+        if clip:
+            pkg["capabilities"].append("widen_visibility")
+            pkg["sites"].append(dict(self._site(24, "SYNTH_CLIP"), transform="clip_x_widen",
+                                     clip_register="v0", clip_offsets=[640]))
+        return pkg
+
+    def test_stock_rate_parts(self) -> None:
+        """#3522, contract 9.8. Publish and generate each part without a timing transform."""
+        import publish_audit
+
+        waits = self._stock_rate()
+        del waits["ace_parts"]["soft_shadows"]
+        waits["capabilities"] = ["load"]
+        for pkg in (waits, self._stock_rate(load=False), self._stock_rate(), self._stock_rate(clip=True)):
+            parts = pkg["ace_parts"]
+            with self.subTest(parts=list(parts), clip=bool(pkg["sites"])), tempfile.TemporaryDirectory() as folder:
+                published = self._publish(pkg)
+                content = {"assets/enhancements/ulus99998-ace.json": (json.dumps(published).encode(), None)}
+                self.assertEqual(publish_audit.check_enhancement_packages(content), [])
+                self.assertEqual(bool(published["site_map"]), "load" in parts or bool(pkg["sites"]))
+                rc, log, files = self._codegen(Path(folder), "ace", published)
+                self.assertEqual(rc, 0, log)
+                text = "\n".join(files.values())
+                self.assertNotIn("sr_timing_package_activate", text)
+                self.assertEqual('nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT"' in text, "load" in parts)
+                self.assertEqual("nk_ace_load_update()" in text, "load" in parts)
+                self.assertEqual("nk_ace_soft_shadows_declare(nk_ace_shadow_key" in text, "soft_shadows" in parts)
+                self.assertEqual("sr_enhancement_widen_clip_x" in text, bool(pkg["sites"]))
+
+    def test_stock_rate_disc(self) -> None:
+        import nk_cli
+
+        pkg = self._publish(self._stock_rate(load=False))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ulus99998-ace.json"
+            path.write_text(json.dumps(pkg), encoding="utf-8")
+
+            def select(version: str) -> None:
+                selected, _ = nk_cli._select_enhancement_package(
+                    path.parent, pkg["disc_id"], title_id=pkg["target_title_id"],
+                    executable_sha256=pkg["executable_sha256"], enhancement_package=path,
+                    experimental_60hz=False, environment={}, sfo_disc_id=pkg["disc_id"], disc_version=version)
+                self.assertEqual(selected, path.resolve())
+
+            select("1.00")
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):
+                select("1.01")
+
+    def test_stock_rate_refusals(self) -> None:
+        pkg = self._stock_rate(clip=True)
+        changes: dict[str, Any]
+        for changes in ({"ace_parts": {}}, {"ace_parts": {"camera": {}}}, {"unknown": 1},
+                        {"target_title_id": "*"}, {"game_version": "latest"}, {"executable_sha256": "a" * 63},
+                        {"data_sites": []}, {"rng_policy": self.package()["rng_policy"]},
+                        {"sites": self.package()["sites"]}, {"update_boundary": self._site(8)}):
+            with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
+                validate_package({**pkg, **changes})
+        for key in ("sites", "game_version", "executable_sha256", "update_boundary"):
+            with self.subTest(missing=key), self.assertRaises(EnhancementPackageError):
+                validate_package({k: v for k, v in pkg.items() if k != key})
+        with self.assertRaisesRegex(EnhancementPackageError, "update_boundary"):
+            validate_package(dict(self._stock_rate(load=False), update_boundary=pkg["update_boundary"]))
+        with self.assertRaisesRegex(EnhancementPackageError, "already covers"):
+            validate_package(dict(pkg, sites=[dict(pkg["sites"][0], insn_offset=8)]))
+        published = self._publish(pkg)
+        for changes in ({"disc_version": "1.01"}, {"site_map": {}}):
+            with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
+                validate_package({**published, **changes})
+        shadows = self._publish(self._stock_rate(load=False))
+        with self.assertRaisesRegex(EnhancementPackageError, "no site uses"):
+            validate_package(dict(shadows, site_map=self.symbols()))
+        with self.assertRaisesRegex(EnhancementPackageError, "site_map"):
+            validate_package(dict(self._publish(self.shadow_package()), site_map={}))
+        with self.assertRaisesRegex(EnhancementPackageError, "executable_sha256"):
+            self._publish(dict(self._stock_rate(load=False), executable_sha256="b" * 64))
+        with tempfile.TemporaryDirectory() as folder:
+            rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", self._stock_rate())
+            self.assertEqual(rc, 1, log)
+            self.assertIn("at most one", log)
+            self.assertFalse(files)
+
+    def test_stock_rate_schema(self) -> None:
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("NOT_RUN: the jsonschema package is not installed")
+        checker = jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+        pkg = self._stock_rate()
+        shadows = self._stock_rate(load=False)
+        for valid in (pkg, shadows, self._stock_rate(clip=True)):
+            checker.validate(valid)
+        invalid: dict[str, Any]
+        for invalid in (dict(pkg, game_version="any"), dict(pkg, rng_policy=self.package()["rng_policy"]),
+                        dict(pkg, ace_parts={"other": {}}), dict(shadows, update_boundary=pkg["update_boundary"]),
+                        dict(shadows, ace_parts=pkg["ace_parts"]), dict(shadows, sites=self.package()["sites"])):
+            self.assertFalse(checker.is_valid(invalid), invalid)
+        checker.validate(self._publish(shadows))
+        self.assertFalse(checker.is_valid(dict(self._publish(self.shadow_package()), site_map={})))
+        self.assertFalse(checker.is_valid(dict(self._publish(pkg), site_map={})))
 
     # ---- the validator ------------------------------------------------------------------------
 

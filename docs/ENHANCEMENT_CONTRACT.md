@@ -693,8 +693,8 @@ Sample specs and routes name guest addresses, so they stay private with the pack
 
 ### 9.8. Ace Parts (`ace_parts`)
 
-A timing package may also carry Ace parts: items for its one title that belong to the Ace tier (section 10) and
-that a player turns on or off apart from the 60 FPS game logic. The field is an object of named parts:
+A timing package or a version 1 `guest_memory_code_hook` package can carry Ace parts for one game.
+Each part has its own switch, separate from 60 FPS game logic (section 10).
 
 ```json
 "ace_parts": {"load": {"sites": [{"id": "...", "function": "...", "insn_offset": 0, "stock_digest": "...",
@@ -702,6 +702,21 @@ that a player turns on or off apart from the 60 FPS game logic. The field is an 
               "soft_shadows": {"textures": [{"id": "...", "texture_digest": "...", "transform": "alpha_edge_soften",
                                              "edge_texels": 2}]}}
 ```
+
+**At the game's own rate (#3522).** Use `guest_memory_code_hook` and set `target_title_id`,
+`game_version` (the exact SFO disc version) and `executable_sha256`. Set `sites` to `[]` unless
+the package also has Wider culling sites (section 9.9). Leave out `rng_policy`, `data_sites` and
+`data_files`. Include `update_boundary` exactly when the package has `load`. It guards the waits
+without changing the logic rate. A timing package with empty `sites` still cannot carry `load`.
+
+Check with `python tools/enhancement_package.py <file>`, then publish as in section 5.1.
+The published `disc_version` must match `game_version`. A package with only shadow textures
+has an empty `site_map`. Submit only `assets/enhancements/<lowercase disc id>-ace.json`.
+Use section 5.2 for Experimental work.
+
+For now, build the published file as the main `--enhancement-package`. The launcher does not
+discover `-ace.json` yet. The companion slot refuses an empty `sites` list for these parts and
+reads only the culling sites if present. Keep the parts in the main package.
 
 - **Names.** The part names are a closed list: today `load` (section 11.3.10) and `soft_shadows` (sections 10.23 and
   11.3.13). Any other name refuses the package, as does an empty `ace_parts`, a `load` part with no sites or a
@@ -763,8 +778,7 @@ and `executable_sha256`. Leave out `rng_policy` and `update_boundary`. Check wit
 declaration. The player leaves it off and shows its reason.
 
 The hook and the file patches of section 9.6.1 share one build slot. A file patch cannot offer
-Wider culling. The `load` and `soft_shadows` declarations in section 9.8 still need a timing
-package. A hook cannot carry arbitrary `ace_parts`.
+Wider culling or carry `ace_parts`. For culling with other parts in one package, see section 9.8.
 
 A build carries one enhancement package and, beside it, at most one `guest_memory_code_hook` package (section 2.3),
 so a title's Ace items that change guest memory build together with its 60 FPS game logic. The code-hook package

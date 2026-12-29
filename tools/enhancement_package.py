@@ -95,13 +95,13 @@ SITE_TRANSFORMS = frozenset({
 
 # Transforms of a guest_memory_code_hook package (contract section 10.8, "Next layer"): they act
 # on guest memory after a call returns, never on a frame-rate constant, so a timing package may
-# not use them and a code-hook package may use nothing else.
+# not use them and a code hook may use nothing else in its top-level sites.
 CODE_HOOK_TRANSFORMS = frozenset({
     "clip_x_widen",
 })
 
-# Ace parts (contract section 9.8): per-title items of the Ace tier that a timing package carries
-# beside its 60 Hz sites. Each part is gated at run time by its own SR_ACE key, never by
+# Ace parts (contract section 9.8) go in a timing or code-hook package.
+# Each part is gated at run time by its own SR_ACE key, never by
 # SR_EXPERIMENTAL_60HZ. Their transforms are a set of their own, disjoint from SITE_TRANSFORMS,
 # so a 60 Hz transform in ace_parts, or an ace_parts transform in sites, refuses by construction.
 ACE_PART_NAMES = frozenset({"load", "soft_shadows"})
@@ -889,6 +889,7 @@ def validate_package(data: Any) -> dict[str, Any]:
 
     # Validate timing / frame-rate rescale fields (fail-closed consistency)
     code_hook = category == "guest_memory_code_hook"
+    ace_hook = code_hook and "ace_parts" in data
     if present_timing_keys:
         if category != "timing_frame_presentation" and not code_hook:
             fail(
@@ -897,9 +898,12 @@ def validate_package(data: Any) -> dict[str, Any]:
                 f"'timing_frame_presentation' or 'guest_memory_code_hook', got {quoted(category)}",
             )
         if code_hook:
-            # A code-hook package pins the executable and lists its sites; it has no frame-rate
-            # state, so no RNG policy, update boundary or data rewrite.
-            extra = sorted(present_timing_keys - {"game_version", "executable_sha256", "sites", "data_files"})
+            # Only load waits need a boundary at the game's own rate (section 9.8).
+            allowed = {"game_version", "executable_sha256", "sites", "ace_parts" if ace_hook else "data_files"}
+            parts = data.get("ace_parts")
+            if isinstance(parts, dict) and "load" in parts:
+                allowed.add("update_boundary")
+            extra = sorted(present_timing_keys - allowed)
             if extra:
                 fail("category", f"Fields {extra} are not valid for category 'guest_memory_code_hook'")
         required_keys = (("game_version", "executable_sha256", "sites") if code_hook
@@ -919,6 +923,8 @@ def validate_package(data: Any) -> dict[str, Any]:
             fail("game_version", "game_version must not have leading or trailing whitespace")
         if not GAME_VERSION_RE.match(game_ver):
             fail("game_version", f"game_version {quoted(game_ver)} does not match required pattern")
+        if ace_hook and not DISC_VERSION_RE.fullmatch(game_ver):
+            fail("game_version", "An Ace hook must name the exact SFO DISC_VERSION")
 
         # Validate executable_sha256
         exe_sha = data["executable_sha256"]
@@ -966,7 +972,7 @@ def validate_package(data: Any) -> dict[str, Any]:
             if FILE_PATCH_CAPABILITY not in seen_caps:
                 fail("capabilities", "a package of file patches must name the capability "
                                      f"{FILE_PATCH_CAPABILITY!r}")
-        elif not sites and (code_hook or "data_sites" not in data):
+        elif not sites and not ace_hook and "data_sites" not in data:
             fail("sites", "sites array must contain at least 1 site")
         if not code_hook:
             if not sites and rng_mode != "unmodified":
@@ -1123,7 +1129,7 @@ def _validate_ace_parts(data: Mapping[str, Any], site_ids: set[str]) -> None:
     if unknown_parts:
         fail("ace_parts", f"Unknown ace part {keys_shown(unknown_parts)}; must be one of {sorted(ACE_PART_NAMES)}")
     if "load" in parts:
-        if not data["sites"]:
+        if data["category"] == "timing_frame_presentation" and not data["sites"]:
             fail("ace_parts.load", "data-only timing packages cannot declare load instruction sites")
         if "update_boundary" not in data:
             # The boundary marks the logic update's function, which no skipped wait may pace.
@@ -2679,6 +2685,9 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("digest_scheme", f"digest_scheme must be {PUBLISHED_DIGEST_SCHEME!r}, got {shown(data['digest_scheme'])}")
 
     declaration = validate_package({k: v for k, v in data.items() if k not in PUBLISHED_KEYS})
+    ace_hook = declaration["category"] == "guest_memory_code_hook" and "ace_parts" in declaration
+    if ace_hook and declaration["game_version"] != data["disc_version"]:
+        fail("disc_version", "An Ace hook's disc_version must match game_version")
     if is_file_patch_package(declaration):
         fail("data_files", "a package of file patches has no published form yet (section 9.6.1)")
     if "executable_sha256" not in declaration:
@@ -2697,7 +2706,8 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("tier", f"a {declaration['tier']} package is an authoring start and is never published")
 
     site_map = data["site_map"]
-    if not isinstance(site_map, dict) or not site_map:
+    # A shadows-only hook names no symbol. The exact name check below still applies.
+    if not isinstance(site_map, dict) or (not site_map and not ace_hook):
         fail("site_map", "site_map must be a non-empty object of symbolic name -> address")
     alignments = _published_alignments(declaration)
     # Two names may share an address (the decomp's name and a site's own): that publishes no other address.
