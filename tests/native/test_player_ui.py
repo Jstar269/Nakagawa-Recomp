@@ -1810,29 +1810,113 @@ class OpenCardWiringSourceTests(unittest.TestCase):
 
 
 class WorkerLeftAtCloseSourceTests(unittest.TestCase):
+    # main.c's own functions. A worker that is left ends the moment its job is its own, and a block
+    # that is freed is wiped, so whatever closing still reads of the job is wrong.
     HARNESS = r'''
 #include <assert.h>
 #include <stdbool.h>
-#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define SDLCALL
+#define PLAYER_CLOSE_WORKER_WAIT_MS 10000u
 typedef struct { int value; } SDL_AtomicInt;
 typedef int SDL_Thread;
-static int detached, joined;
+typedef struct { char library[64]; } PlayerApp;
+typedef struct { PlayerApp *app; } PlayerRemovalWork;
+typedef int PlayerStageImportLease;
+@TYPES@
+static PlayerImportDiscard *s_import_discard;
+typedef struct { PlayerRemovalJob *removal_job; } PlayerRun;
+
+static SDL_Thread thread;
+static int detached, joined, polled;
+static int (*worker)(void *);          /* still at work */
+static void *worker_job;
+static SDL_AtomicInt *ends_late;       /* the worker ends as the wait for it does */
+static uint64_t ticks;
+static struct { void *at; size_t size; } blocks[4];
+
+static void *make(size_t size) {
+    int i = 0;
+    while (blocks[i].at) i++;
+    blocks[i].size = size;
+    return blocks[i].at = calloc(1, size);
+}
+static int kept(void) {
+    int n = 0;
+    for (int i = 0; i < 4; i++) n += blocks[i].at != NULL;
+    return n;
+}
+static void wipe(void *at) {
+    int i = 0;
+    while (blocks[i].at != at) assert(++i < 4);
+    memset(at, 0xEE, blocks[i].size);
+    blocks[i].at = NULL;
+}
+#define free(at) wipe(at)
+static int SDL_GetAtomicInt(SDL_AtomicInt *a) { return a->value; }
+static void SDL_SetAtomicInt(SDL_AtomicInt *a, int to) { a->value = to; }
 static bool SDL_CompareAndSwapAtomicInt(SDL_AtomicInt *a, int from, int to) {
     if (a->value != from) return false;
     a->value = to;
+    if (to == -1 && worker) (void)worker(worker_job);
     return true;
 }
-static void SDL_DetachThread(SDL_Thread *thread) { (void)thread; detached++; }
-static void SDL_WaitThread(SDL_Thread *thread, int *status) { (void)thread; (void)status; joined++; }
+static uint64_t SDL_GetTicks(void) { return ticks; }
+static void SDL_Delay(uint32_t ms) {
+    ticks += ms * 1000u;
+    if (ends_late && ticks >= PLAYER_CLOSE_WORKER_WAIT_MS) ends_late->value = 1;
+}
+static void SDL_DetachThread(SDL_Thread *of) { assert(of == &thread); detached++; }
+static void SDL_WaitThread(SDL_Thread *of, int *status) { assert(of == &thread && !status); joined++; }
+static bool player_stage_finish_import(PlayerStageImportLease *lease, bool keep) { return lease && !keep; }
+static void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
+static void player_removal_work_run(PlayerRemovalWork *work) { assert(work->app); }
+static void content_import_discard_poll(PlayerApp *app) { (void)app; polled++; }
+static void player_removal_poll(PlayerRun *run) { (void)run; polled++; }
 @FUNCTIONS@
+static PlayerRemovalJob *removal(void) {
+    PlayerRemovalJob *job = (PlayerRemovalJob *)make(sizeof(*job));
+    job->thread = &thread;
+    job->work.app = (PlayerApp *)make(sizeof(PlayerApp));
+    return job;
+}
 int main(void) {
-    SDL_Thread thread = 0;
     SDL_AtomicInt done = {0};
     assert(!player_worker_ends_alone(&done) && done.value == 1);
     assert(!player_worker_left(&thread, &done) && joined == 1 && detached == 0);
     done.value = 0;
     assert(player_worker_left(&thread, &done) && joined == 1 && detached == 1);
     assert(player_worker_ends_alone(&done));
+
+    PlayerApp app = {{0}};
+    PlayerStageImportLease lease = 0;
+    PlayerImportDiscard *discard = (PlayerImportDiscard *)make(sizeof(*discard));
+    *discard = (PlayerImportDiscard){.thread = &thread, .lease = &lease};
+    s_import_discard = discard;
+    worker = content_import_discard_worker;
+    worker_job = discard;
+    content_import_discard_shutdown(&app);
+    assert(detached == 2 && polled == 1 && !s_import_discard && kept() == 0);
+
+    PlayerRun run = {removal()};
+    worker = player_removal_thread_main;
+    worker_job = run.removal_job;
+    player_removal_shutdown(&run);
+    assert(detached == 3 && polled == 1 && !run.removal_job && kept() == 0);
+
+    /* A worker that ended in time, or just as the wait for it did: the launcher takes the job. */
+    worker = NULL;
+    run.removal_job = removal();
+    run.removal_job->done.value = 1;
+    player_removal_shutdown(&run);
+    assert(polled == 2 && run.removal_job);
+    run.removal_job->done.value = 0;
+    ends_late = &run.removal_job->done;
+    player_removal_shutdown(&run);
+    assert(polled == 3 && run.removal_job && detached == 3 && kept() == 2);
     return 0;
 }
 '''
@@ -1849,28 +1933,29 @@ int main(void) {
                 name = f"s_{job}_job"
                 self.assertIn(f"if (!player_worker_left({name}->thread, &{name}->done)) {release % name};\n"
                               f"    {name} = NULL;", main)
-        for worker, release in (("cover_art_thread_main", " {\n        player_cover_art_job_free(job);\n        return 0;"),
-                                ("player_removal_thread_main", " free(job);\n    return 0;"),
-                                ("content_import_discard_worker", " free(job);\n    return 0;")):
-            with self.subTest(worker=worker):
-                self.assertIn(f"if (player_worker_ends_alone(&job->done)){release}", _c_function_body(main, worker))
+        self.assertIn("if (player_worker_ends_alone(&job->done)) {\n        player_cover_art_job_free(job);\n        return 0;",
+                      _c_function_body(main, "cover_art_thread_main"))
         self.assertIn("if (player_worker_left(job->thread, &job->done)) {\n            left_running = true;",
                       _c_function_body(main, "player_cover_art_shutdown"))
-        for close in ("player_removal_shutdown", "content_import_discard_shutdown"):
-            with self.subTest(close=close):
-                self.assertRegex(_c_function_body(main, close),
-                                 r"\|\|\s+!SDL_CompareAndSwapAtomicInt\(&\w+->done, 0, -1\)\) \{")
         compiler = shutil.which("gcc") or shutil.which("cc")
         if compiler is None:
             self.skipTest("no C compiler")
-        functions = "\n".join(re.findall(r"^static bool player_worker_(?:ends_alone|left)\(.*?^}$", main,
-                                         re.M | re.S))
+        types, functions = [], []
+        for name in ("PlayerImportDiscard", "PlayerRemovalJob"):
+            types += re.findall(rf"^typedef struct [^}}]*}} {name};$", main, re.M)
+        for name in ("player_worker_ends_alone", "player_worker_let_go", "player_worker_left", "player_wait_done",
+                     "content_import_discard_worker", "content_import_discard_shutdown",
+                     "player_removal_thread_main", "player_removal_shutdown"):
+            functions += re.findall(rf"^static [\w *]*\b{name}\([^;{{]*\) {{\n.*?^}}$", main, re.M | re.S)
+        self.assertEqual((len(types), len(functions)), (2, 8))
         with tempfile.TemporaryDirectory() as scratch:
             source, program = Path(scratch) / "left.c", Path(scratch) / "left.exe"
-            source.write_text(self.HARNESS.replace("@FUNCTIONS@", functions), encoding="utf-8")
+            source.write_text(self.HARNESS.replace("@TYPES@", "\n".join(types)).replace("@FUNCTIONS@", "\n".join(functions)),
+                              encoding="utf-8")
             subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", "-o", str(program), str(source)],
                            check=True, timeout=120)
-            self.assertEqual(subprocess.run([str(program)], check=False, timeout=60).returncode, 0)
+            ended = subprocess.run([str(program)], capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(ended.returncode, 0, ended.stderr)
 
 
 class ResetAndFontPickWiringSourceTests(unittest.TestCase):

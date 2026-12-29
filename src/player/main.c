@@ -445,12 +445,17 @@ static bool player_worker_ends_alone(SDL_AtomicInt *done) {
     return !SDL_CompareAndSwapAtomicInt(done, 0, 1);
 }
 
-/* Closing. True: the worker still runs, and the job is its own from here. */
+/* Closing. True: the worker still runs, and the job is its own from here: it can be gone when this
+   returns, so the caller reads nothing of it any more. */
+static bool player_worker_let_go(SDL_Thread *thread, SDL_AtomicInt *done) {
+    if (!SDL_CompareAndSwapAtomicInt(done, 0, -1)) return false;
+    SDL_DetachThread(thread);
+    return true;
+}
+
+/* The same, and a worker that has ended is joined: its job is the caller's to free. */
 static bool player_worker_left(SDL_Thread *thread, SDL_AtomicInt *done) {
-    if (SDL_CompareAndSwapAtomicInt(done, 0, -1)) {
-        SDL_DetachThread(thread);
-        return true;
-    }
+    if (player_worker_let_go(thread, done)) return true;
     SDL_WaitThread(thread, NULL);
     return false;
 }
@@ -502,16 +507,14 @@ static void content_import_discard_shutdown(PlayerApp *app) {
     content_import_discard_poll(app);
     if (!s_import_discard) return;
     if (player_wait_done(&s_import_discard->done) ||
-        !SDL_CompareAndSwapAtomicInt(&s_import_discard->done, 0, -1)) {
+        !player_worker_let_go(s_import_discard->thread, &s_import_discard->done)) {
         content_import_discard_poll(app);
         return;
     }
-    /* The job is its worker's from here; the next start finds the pending record. */
+    s_import_discard = NULL;   /* the next start finds the pending record */
     fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: Closing before the declined copy was checked. "
                     "It will be recovered.\n");
     fflush(stderr);
-    SDL_DetachThread(s_import_discard->thread);
-    s_import_discard = NULL;
 }
 
 static void content_import_release(PlayerContentImport *job) {
@@ -9151,7 +9154,10 @@ static int SDLCALL player_removal_thread_main(void *data) {
     PlayerRemovalJob *job = (PlayerRemovalJob *)data;
     player_ui_test_hold_removal(&job->stop);
     player_removal_work_run(&job->work);
-    if (player_worker_ends_alone(&job->done)) free(job);
+    if (player_worker_ends_alone(&job->done)) {
+        free(job->work.app);   /* as player_app_removal_finish does */
+        free(job);
+    }
     return 0;
 }
 
@@ -9226,16 +9232,14 @@ static void player_removal_shutdown(PlayerRun *run) {
     PlayerRemovalJob *job = run->removal_job;
     if (!job) return;
     SDL_SetAtomicInt(&job->stop, 1);
-    if (player_wait_done(&job->done) || !SDL_CompareAndSwapAtomicInt(&job->done, 0, -1)) {
+    if (player_wait_done(&job->done) || !player_worker_let_go(job->thread, &job->done)) {
         player_removal_poll(run);
         return;
     }
-    /* The job is its worker's from here. */
+    run->removal_job = NULL;
     fprintf(stderr, "[PLAYER] Closing without waiting for the removal. Choose Remove again to "
                     "finish it.\n");
     fflush(stderr);
-    SDL_DetachThread(job->thread);
-    run->removal_job = NULL;
 }
 
 struct PlayerAchHttpJob {
