@@ -30360,12 +30360,28 @@ static void test_long_player_paths(void) {
     package_builder_init_session(session, game.disc_id, "Long paths");
     assert(package_builder_start(session, "absent", "absent", dir, dir) == NK_ERROR_PATH_TOO_LONG);
     assert(session->is_failed && !session->is_building && nk_platform_path_missing(dir));
-    assert(strstr(session->failure_boundary, "build") && strstr(session->failure_boundary, "247"));
+    assert(!strcmp(session->failure_boundary, "The path to your data folder is too long to build a game. "
+                   "Use a shorter one, such as C:\\Nakagawa."));
+    /* A log folder of 511 bytes leaves no room for a log's name. The example is a Windows folder. */
+    char logs[NK_MAX_PATH];
+    memset(logs, 'l', sizeof(logs) - 1u);
+    logs[sizeof(logs) - 1u] = '\0';
+    for (int windows = 1; windows >= 0; --windows) {
+        nk_platform_test_set_host_kind(windows ? NK_HOST_WINDOWS : NK_HOST_LINUX);
+        assert(package_builder_start(session, "absent", "absent", native_test_get_root(), logs) ==
+               NK_ERROR_PATH_TOO_LONG);
+        assert(!strcmp(session->failure_boundary, windows
+            ? "The path to the log folder is too long. Use a shorter data folder, such as C:\\Nakagawa."
+            : "The path to the log folder is too long. Use a shorter data folder."));
+    }
+    nk_platform_test_set_host_kind(NK_HOST_WINDOWS);
     free(session);
     NkLaunchSession launch = {0};
     strcpy(launch.executable_path, dir);
     assert(nk_launch_start(&launch) == NK_ERROR_PATH_TOO_LONG);
-    assert(!launch.is_running && strstr(launch.last_error, "259"));
+    assert(!launch.is_running &&
+           !strcmp(launch.last_error, "The path to this game's program is too long. "
+                   "Use a shorter data folder, such as C:\\Nakagawa."));
     nk_platform_test_set_host_kind(host);
     puts("PASS: long player paths, package status and build refusal");
 }
