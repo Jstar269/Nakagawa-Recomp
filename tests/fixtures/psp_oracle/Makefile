@@ -442,6 +442,9 @@ else ifeq ($(CASE),ge-exact-raster)
 CASE_ID = 274
 else ifeq ($(CASE),ge-exact-rest)
 CASE_ID = 1272
+# 289: how a colour and a texture in perspective step over a triangle (PSP-GE-EXACT-007, #6099).
+else ifeq ($(CASE),ge-exact-steps)
+CASE_ID = 289
 # 290: strips after a state change, mirrored 2D pictures, sloped lines, clear mode (PSP-GE-EXACT-008).
 else ifeq ($(CASE),ge-exact-prims)
 CASE_ID = 290
@@ -1302,8 +1305,8 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
-# The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274.
-else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-prims ge-depth-views ge-region,$(CASE)),)
+# The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274, 289 and 1272.
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.

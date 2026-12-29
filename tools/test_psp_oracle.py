@@ -4075,7 +4075,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
-                         | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
+                         | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
                          | {260, 261, 262, 301, 304, 305}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
@@ -16750,7 +16750,8 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -17894,7 +17895,8 @@ class XmbVramRefusalTests(unittest.TestCase):
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -26240,6 +26242,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-blend", "PSP-GE-EXACT-001", "MEASURED"),
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),
             ("ge-exact-rest", "PSP-GE-EXACT-006", "MEASURED"),
+            ("ge-exact-steps", "PSP-GE-EXACT-007", "NOT_RUN"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
