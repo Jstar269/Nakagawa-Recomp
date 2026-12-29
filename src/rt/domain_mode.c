@@ -626,7 +626,9 @@ static void sr_cosim_compare_memory(uint32_t sp_phys) {
 static void sr_cosim_notes(const SrCosimResult *r) {
     const uint32_t *v = r->scratch_v;
     if (r->scratch_gpr || r->scratch_fpr || r->hi_diff || r->lo_diff || v[0] || v[1] || v[2] || v[3])
-        fprintf(stderr, "SR_COSIM_NOTE: nid 0x%08x scratch gpr=%08x fpr=%08x hi=%d lo=%d vfpu=%08x%08x%08x%08x\n",
+        fprintf(stderr,
+                "SR_COSIM_NOTE: nid 0x%08" PRIx32 " scratch gpr=%08" PRIx32 " fpr=%08" PRIx32 " hi=%d lo=%d"
+                " vfpu=%08" PRIx32 "%08" PRIx32 "%08" PRIx32 "%08" PRIx32 "\n",
                 r->nid, r->scratch_gpr, r->scratch_fpr, r->hi_diff, r->lo_diff, v[3], v[2], v[1], v[0]);
 }
 
@@ -712,7 +714,7 @@ void sr_cosim_thread_exit(uint32_t uid) {
 /* The run ends. A lane that waited until then never came back to be compared. */
 void sr_cosim_finish(void) {
     if (s_module_nid && !s_called) {
-        fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08x never called\n", s_module_nid);
+        fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08" PRIx32 " never called\n", s_module_nid);
         s_called = 1;
     }
     sr_cosim_thread_exit(s_cosim_owner);
