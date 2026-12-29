@@ -6732,6 +6732,17 @@ all `sceMpegAvcCsc` rows agree bit for bit, checksums included (`yc-m1-picture`,
 | size of an access unit | its bytes | always `0x840` |
 | time of an access unit without a time stamp | -1 | one picture after the last |
 
+**Runtime after #302's boot 416 checks.** Mode 2 Init and conversion and mode 3 Init now match the rows above. Mode 3 movie decoding
+stays refused. The owner removed it from the issue on 28 December after the hangs. For the measured size queries, 1.5 times the
+width times the height works if 496x272 uses a row of 512 pixels. Rounding all widths to 32 pixels would give the wrong answer
+for 720x480. Above 480 pixels the runtime accepts only the three measured pairs. This does not extend Init.
+
+The runtime's `sceMpegGetAvcAu` checks that the 24-byte access unit is writable and aligned to four bytes. It writes the presentation time at byte 0,
+the decode time at byte 8 (high word first for both), and the picture's byte count at byte 20. A missing time stays -1. The probe
+read only the low word of the presentation time and the byte count. The runtime still finds picture boundaries without a size
+table. The playback clock fills gaps between stamps. After the YCbCr stop, two direct calls give no picture and then picture 3.
+The direct stop gives picture 4 in the test. The PSP row records only the count. A host decoder can take longer.
+
 ### PSP-MEMEDGE-001 capture 2026-11-02
 
 `memory-edge` (CASE 138, `tests/fixtures/psp_oracle/probe_memory_edge.c`) uses the placement helper

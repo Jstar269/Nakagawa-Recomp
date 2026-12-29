@@ -2337,8 +2337,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0, with status 1 for the held picture on the first call and 0 after",
             "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+            "tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_picture_held_back",
         ],
-        "limitation": "status 0 with nothing held is pinned; a picture the decoder still holds is handed over with status 1, one in a call, through the address the buffer argument points to, which is JPCSP-derived; before the stream has ended one can still be missed, and an unusable address answers PPSSPP's -1",
+        "limitation": "hands over one held picture with status 1 (PSP-MPEG-YCBCR-001, boot 416). With none ready the status is 0. A host decoder may still need more input. An unusable address answers PPSSPP's -1.",
     },
     "h_MpegRingbufferQueryMemSize": {
         "status": "partial",
@@ -2396,8 +2397,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0x80618001 at the end of the stream",
             "tests/native/psmf_media_selftest.c:test_mpeg_get_avc_au_refusals",
             "tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size",
+            "tests/native/psmf_media_selftest.c:test_mpeg_picture_times",
+            "tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_picture_held_back",
         ],
-        "limitation": "units and the end of the stream are source-tested on the project's own movie; the caller's wait and the refusals follow PPSSPP",
+        "limitation": "reports the picture's byte count and its own time, or -1 when absent (PSP-MPEG-YCBCR-001, boot 416). The demux uses picture boundaries even without a size table, which the PSP needed on boot 404. The wait and refusals follow PPSSPP.",
     },
     "h_MpegAvcDecodeMode": {
         "status": "partial",
@@ -2419,8 +2422,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3",
         ],
-        "limitation": "the sizes and refusals MEASURED for modes 0-4 and -1 (PSP-MPEG-001); a mode-3 size wider than 480, which does not follow 1.5 w h on the PSP, is refused as not modeled (#302)",
+        "limitation": "sizes and refusals measured for modes 0 to 4 and -1 (PSP-MPEG-001). Above width 480, mode 3 accepts only the measured 496x272, 512x272 and 720x480 (PSP-MPEG-YCBCR-001, boot 416).",
     },
     "h_MpegAvcInitYCbCr": {
         "status": "partial",
@@ -2472,10 +2476,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_MpegQueryPcmEsSize": {
         "status": "partial",
+        "evidence": ["tests/native/psmf_media_selftest.c:test_mpeg_pcm_and_au_mode"],
         "limitation": "the public 320-byte LPCM ES/output sizes are retained, but no PCM stream is exposed by this runtime (#302)",
     },
     "h_MpegGetPcmAu": {
         "status": "controlled_unsupported",
+        "evidence": ["tests/native/psmf_media_selftest.c:test_mpeg_pcm_and_au_mode"],
         "description": "PCM access-unit production is deliberately refused with NO_DATA; no PCM decoder or hardware-oracle queue contract is available (#302)",
     },
     "h_MpegQueryUserdataEsSize": {
@@ -2489,7 +2495,8 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_MpegChangeGetAuMode": {
         "status": "partial",
-        "limitation": "decode mode is validated and retained; skip mode fails closed because its queue/timestamp effect is not measured (#302)",
+        "evidence": ["tests/native/psmf_media_selftest.c:test_mpeg_pcm_and_au_mode"],
+        "limitation": "accepts DECODE and SKIP per stream. In SKIP the AVC and ATRAC getters report the clock without taking a unit. A recently unregistered stream accepts either mode without a change. The PSP queue and timing effects are unmeasured (#302).",
     },
     **{
         handler: {
@@ -6194,8 +6201,6 @@ PARTIAL_WITHOUT_EVIDENCE = frozenset({
     "h_IoDevctl",
     "h_IoWaitAsyncCB",
     "h_Memcpy",
-    "h_MpegChangeGetAuMode",
-    "h_MpegQueryPcmEsSize",
     "h_NpDrmClearLicenseeKey",
     "h_NpDrmSetLicenseeKey",
     "h_PollMbx",
@@ -6353,7 +6358,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "the descriptor load has a synthetic NID test in test_runtime_placed_modules but still needs a PSP recording",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
-    "h_MpegAvcDecode": "its picture and wait come from the host decoder and PPSSPP; the call must be compared with mpeg/basic.expected and avcdetail.expected on a movie the project owns",
+    "h_MpegAvcDecode": "the first call waits one picture after a YCbCr stop (PSP-MPEG-YCBCR-001, boot 416). A host decoder may take longer. Other waits and errors need PSP checks.",
     "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
     "h_MpegFlushAllStream": "only its 0 is recorded; what happens to the ring and the open unit needs a PSP measurement",
     "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
