@@ -76,9 +76,11 @@ hardware label. The current command-word case reports `NOT_RUN`.
 
 **GE raster pixel conformance is partial (#343, open).** In the corpus and measured: the 189
 `ge-raster`, 16 `ge-weight` and 9 `ge-rtt` cells, each for its exact states only. The software GE
-gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`); no test yet runs the `ge-weight` or
-`ge-rtt` cells through it. On Vulkan at render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the
-`ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
+gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`), every `ge-weight` cell
+(`test_ge_weight_cells_match_psp`) and six of the nine `ge-rtt` cells (`test_ge_rtt_cells_match_psp`). The other
+three, `warm-noflush`, `warm-texsync` and `565-warm-noflush`, read old texels from a PSP's texture cache; the
+software GE has no such cache and shows the drawn colour there, which the test names as a known gap. On Vulkan at
+render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
 colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003

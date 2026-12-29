@@ -59438,6 +59438,294 @@ static void test_ge_line_ends_on_the_grid(void) {
     ge_set_gpu_hooks(NULL);
 }
 
+/* ==== GE render-to-texture cells (PSP-GE-RTT-001, #343) ====
+ * The nine lists of probe_ge_sample.c's CASE=ge-rtt, through production dispatch and the software GE,
+ * checked against the windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
+ * tests/fixtures/psp_oracle/ge_corpus.json). Each cell draws a flat colour into a target T that the CPU
+ * filled with a pattern, and reads T back as a texture before or after the draw. The operations, the
+ * vertices and the list are the probe's, byte for byte (tools/test_psp_oracle.py, GeRttProbeTests). */
+#define GRT_LIST 0x08900000u       /* display list in main RAM */
+#define GRT_VERTS 0x08904000u      /* the operations' vertices */
+#define GRT_N (GRT_WW * GRT_WH)
+#define GRT_B_OFFSET 0x00100000u   /* VRAM-relative colour buffer, stride 64, 32 rows */
+#define GRT_Z_OFFSET 0x00110000u   /* depth buffer pointer; depth test and writes are off */
+#define GRT_T_OFFSET 0x00120000u   /* render target and texture, stride 64, 16 rows */
+#define GRT_STRIDE 64u
+#define GRT_B_ROWS 32u
+#define GRT_T_ROWS 16u
+#define GRT_WX 16u                 /* window x 16..31, y 8..19 */
+#define GRT_WY 8u
+#define GRT_WW 16u
+#define GRT_WH 12u
+#define GRT_OPS 6u                 /* operation slots per cell; the list ends at the first GRT_END */
+#define GRT_VTX_SLOT 10u           /* words per operation slot: a textured sprite is 2 x 5 */
+#define GRT_VTX_WORDS (GRT_OPS * GRT_VTX_SLOT)
+/* 62 shared + 2 end + RENDER 18 + 2 SAMPLE 8 + 2 (TEXSYNC, TEXFLUSH) = 92 at most; room to spare. */
+#define GRT_LIST_WORDS 128u
+#define GRT_C1 0xff2080e0u
+
+enum { GRT_END = 0, GRT_RENDER = 1, GRT_SAMPLE8 = 2, GRT_SAMPLE16 = 3, GRT_TEXFLUSH = 4,
+       GRT_TEXSYNC = 5 };
+
+/* t565: T is a 5650 target and texture; ops: the operations in order, GRT_END after the last. */
+struct grt_cell {
+    const char *name;
+    uint8_t t565;
+    uint8_t ops[GRT_OPS];
+};
+
+#define GRT_CELL_COUNT 9u
+static const struct grt_cell grt_cells[GRT_CELL_COUNT] = {
+    {"cpu", 0u, {GRT_SAMPLE8}},
+    {"flush", 0u, {GRT_RENDER, GRT_TEXFLUSH, GRT_SAMPLE8}},
+    {"noflush", 0u, {GRT_RENDER, GRT_SAMPLE8}},
+    {"warm-noflush", 0u, {GRT_SAMPLE8, GRT_RENDER, GRT_SAMPLE16}},
+    {"warm-flush", 0u, {GRT_SAMPLE8, GRT_RENDER, GRT_TEXFLUSH, GRT_SAMPLE16}},
+    {"warm-texsync", 0u, {GRT_SAMPLE8, GRT_RENDER, GRT_TEXSYNC, GRT_SAMPLE16}},
+    {"warm-both", 0u, {GRT_SAMPLE8, GRT_RENDER, GRT_TEXSYNC, GRT_TEXFLUSH, GRT_SAMPLE16}},
+    {"565-flush", 1u, {GRT_RENDER, GRT_TEXFLUSH, GRT_SAMPLE8}},
+    {"565-warm-noflush", 1u, {GRT_SAMPLE8, GRT_RENDER, GRT_SAMPLE16}},
+};
+_Static_assert(sizeof(grt_cells) / sizeof(grt_cells[0]) == GRT_CELL_COUNT, "GRT_CELL_COUNT");
+
+static uint32_t *s_grt_vtx;        /* GRT_VERTS in host memory while a cell is built */
+
+static uint32_t grt_fbits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static void grt_vertices_render(uint32_t slot)
+{
+    uint32_t *v = s_grt_vtx + slot * GRT_VTX_SLOT;
+    v[0] = GRT_C1;
+    v[1] = grt_fbits(0.0f);
+    v[2] = grt_fbits(0.0f);
+    v[3] = grt_fbits(0.0f);
+    v[4] = GRT_C1;
+    v[5] = grt_fbits(16.0f);
+    v[6] = grt_fbits(4.0f);
+    v[7] = grt_fbits(0.0f);
+}
+
+static void grt_vertices_sample(uint32_t slot, uint32_t row)
+{
+    const float f[10] = {0.0f, 0.0f, (float)GRT_WX, (float)row, 0.0f,
+                         16.0f, 4.0f, (float)(GRT_WX + 16u), (float)(row + 4u), 0.0f};
+    uint32_t *v = s_grt_vtx + slot * GRT_VTX_SLOT;
+    for (uint32_t i = 0; i < 10u; i++) {
+        v[i] = grt_fbits(f[i]);
+    }
+}
+
+/* The cell's display list; returns the word count. Every state the draws read is set. */
+static uint32_t grt_list(const struct grt_cell *c, uint32_t vtx, uint32_t tex, uint32_t *out)
+{
+    static const uint8_t off_units[12] = {0x17u, 0x1cu, 0x1du, 0x1fu, 0x20u, 0x21u,
+                                          0x22u, 0x23u, 0x24u, 0x25u, 0x27u, 0x28u};
+    const uint32_t full_b = (GRT_STRIDE - 1u) | ((GRT_B_ROWS - 1u) << 10);
+    const uint32_t full_t = (GRT_STRIDE - 1u) | ((GRT_T_ROWS - 1u) << 10);
+    uint32_t n = 0;
+#define GRT_W(cmd, data) (out[n++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(data) & 0x00ffffffu))
+    GRT_W(0x10, (vtx >> 8) & 0x000f0000u);
+    GRT_W(0x9c, GRT_B_OFFSET);
+    GRT_W(0x9d, GRT_STRIDE);
+    GRT_W(0xd2, 3u);            /* 8888 */
+    GRT_W(0x9e, GRT_Z_OFFSET);
+    GRT_W(0x9f, GRT_STRIDE);
+    GRT_W(0x15, 0);
+    GRT_W(0x16, full_b);
+    GRT_W(0xd4, 0);
+    GRT_W(0xd5, full_b);
+    GRT_W(0xd6, 0);
+    GRT_W(0xd7, 0xffffu);
+    for (uint32_t i = 0; i < 12u; i++) {
+        GRT_W(off_units[i], 0); /* lighting, culling, texturing, fog, dither, blending, tests */
+    }
+    GRT_W(0x1e, 0);             /* texture off */
+    GRT_W(0x50, 0);             /* flat shading */
+    GRT_W(0xd3, 0);             /* clear mode off */
+    GRT_W(0xe7, 1);             /* depth writes off */
+    GRT_W(0xe8, 0);
+    GRT_W(0xe9, 0);
+    GRT_W(0xdb, 0x00ff0001u);   /* alpha test ALWAYS */
+    GRT_W(0xd8, 1);             /* colour test ALWAYS */
+    GRT_W(0xd9, 0);
+    GRT_W(0xda, 0);
+    GRT_W(0xdc, 0x00ff0001u);   /* stencil test ALWAYS */
+    GRT_W(0xdd, 0);             /* KEEP, KEEP, KEEP */
+    GRT_W(0xde, 1);             /* depth test ALWAYS */
+    GRT_W(0xdf, 0x32u);
+    GRT_W(0xe0, 0);
+    GRT_W(0xe1, 0);
+    GRT_W(0xe6, 3);             /* logic op COPY */
+    GRT_W(0xcf, 0);
+    GRT_W(0xcd, 0);
+    GRT_W(0xce, 0);
+    GRT_W(0x53, 0);             /* MATERIALUPDATE: vertex colour is the only colour source */
+    GRT_W(0x55, 0xffffffu);
+    GRT_W(0x58, 0xffu);
+    GRT_W(0xc0, 0);             /* UV mapping */
+    GRT_W(0xc2, 0);             /* TEXMODE 0 */
+    GRT_W(0xc3, c->t565 ? 0u : 3u);   /* texture format: 5650 or 8888 */
+    GRT_W(0xa0, tex);
+    GRT_W(0xa8, GRT_STRIDE | ((tex >> 24) << 16));
+    GRT_W(0xb8, (4u << 8) | 6u);      /* 64 x 16 */
+    GRT_W(0xc6, 0x004u);        /* nearest, nearest level */
+    GRT_W(0xc7, 0x101u);        /* clamp u and v */
+    GRT_W(0xc8, 1u);            /* constant level 0 */
+    GRT_W(0xd0, 0);
+    GRT_W(0xc9, 0x103u);        /* REPLACE, RGBA */
+    GRT_W(0xca, 0);
+    GRT_W(0x4c, 0);
+    GRT_W(0x4d, 0);
+    GRT_W(0xcb, 0);             /* texture flush: no list inherits texture-cache contents */
+    for (uint32_t i = 0; i < GRT_OPS && c->ops[i] != GRT_END; i++) {
+        const uint32_t op = c->ops[i];
+        const uint32_t v = vtx + 4u * GRT_VTX_SLOT * i;
+        if (op == GRT_RENDER) {
+            grt_vertices_render(i);
+            GRT_W(0x9c, GRT_T_OFFSET);
+            GRT_W(0x9d, GRT_STRIDE);
+            GRT_W(0xd2, c->t565 ? 0u : 3u);
+            GRT_W(0x15, 0);
+            GRT_W(0x16, full_t);
+            GRT_W(0xd4, 0);
+            GRT_W(0xd5, full_t);
+            GRT_W(0x1e, 0);
+            GRT_W(0x12, 0x0080019cu);   /* through, 8888 colour, float position */
+            GRT_W(0x01, v);
+            GRT_W(0x04, (6u << 16) | 2u);   /* sprite */
+            GRT_W(0x9c, GRT_B_OFFSET);
+            GRT_W(0x9d, GRT_STRIDE);
+            GRT_W(0xd2, 3u);
+            GRT_W(0x15, 0);
+            GRT_W(0x16, full_b);
+            GRT_W(0xd4, 0);
+            GRT_W(0xd5, full_b);
+        } else if (op == GRT_SAMPLE8 || op == GRT_SAMPLE16) {
+            grt_vertices_sample(i, op == GRT_SAMPLE8 ? 8u : 16u);
+            GRT_W(0x1e, 1);             /* texture on */
+            GRT_W(0x12, 0x00800183u);   /* through, float uv, float position */
+            GRT_W(0x01, v);
+            GRT_W(0x04, (6u << 16) | 2u);
+        } else if (op == GRT_TEXFLUSH) {
+            GRT_W(0xcb, 0);
+        } else if (op == GRT_TEXSYNC) {
+            GRT_W(0xcc, 0);
+        }
+    }
+    GRT_W(0x0f, 0);
+    GRT_W(0x0c, 0);
+#undef GRT_W
+    return n;
+}
+
+/* The window digest each cell left on a PSP-3000 (firmware 6.6.0, boot 137, probe case ge-rtt;
+ * ge_corpus.json, ge_window_fnv1a64). Index k is grt_cells[k]. */
+static const struct {
+    const char *name;
+    uint64_t psp;
+} s_grt_psp[GRT_CELL_COUNT] = {
+    {"cpu", 0xcba466473b44a725ull},
+    {"flush", 0x660be637ae4edf25ull},
+    {"noflush", 0x660be637ae4edf25ull},
+    {"warm-noflush", 0x3f113e05575a6f25ull},
+    {"warm-flush", 0xdd8da31308a4a725ull},
+    {"warm-texsync", 0x3f113e05575a6f25ull},
+    {"warm-both", 0xdd8da31308a4a725ull},
+    {"565-flush", 0xd6d8b3f3c8bba725ull},
+    {"565-warm-noflush", 0x2f0cb917eddd4fe5ull},
+};
+
+/* The cells whose window depends on the PSP's texture cache: once a region has been fetched, a fetch
+ * after a draw into it gives the old texels until a TEXFLUSH, and a TEXSYNC changes nothing. The
+ * software GE has no texture cache and reads what is in VRAM, so it shows the drawn colour there. A
+ * known gap (#343), and the only one: a cell that leaves this list, or joins it, fails the test. */
+static const char *const s_grt_texture_cache[] = {"warm-noflush", "warm-texsync", "565-warm-noflush"};
+
+static int grt_needs_texture_cache(const char *name) {
+    for (size_t i = 0; i < sizeof(s_grt_texture_cache) / sizeof(s_grt_texture_cache[0]); i++)
+        if (strcmp(s_grt_texture_cache[i], name) == 0) return 1;
+    return 0;
+}
+
+static uint64_t grt_digest(const uint32_t *px) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < GRT_N; i++) {
+        for (uint32_t b = 0; b < 4u; b++) {
+            h ^= (px[i] >> (8u * b)) & 0xffu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+
+/* One cell: the probe's grt_prepare, the list, and the window (B's x 16..31, y 8..19) and T's first
+ * texel read back. Returns 1 when the list is accepted and completes. */
+static int grt_run_cell(const struct grt_cell *c, uint32_t px[GRT_N], uint32_t *t0) {
+    CpuState cpu;
+    const uint32_t b = 0x04000000u + GRT_B_OFFSET, t = 0x04000000u + GRT_T_OFFSET;
+    memset(SR_HOST(b), 0, GRT_STRIDE * GRT_B_ROWS * 4u);
+    for (uint32_t y = 0; y < 4u; y++) {
+        for (uint32_t x = 0; x < 16u; x++) {
+            if (c->t565) MEM_W16(t + (y * GRT_STRIDE + x) * 2u, (uint16_t)((x << 11) | (y << 5) | 0x1fu));
+            else MEM_W32(t + (y * GRT_STRIDE + x) * 4u,
+                         0xff000000u | (0x11u << 16) | ((16u * y) << 8) | (4u * x));
+        }
+    }
+    s_grt_vtx = (uint32_t *)SR_HOST(GRT_VERTS);
+    const uint32_t words = grt_list(c, GRT_VERTS, t, (uint32_t *)SR_HOST(GRT_LIST));
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = GRT_LIST;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    const int ok = words <= GRT_LIST_WORDS && (qid & 0xFF000000u) == 0x35000000u &&
+                   sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u;
+    for (uint32_t i = 0; i < GRT_N; i++)
+        px[i] = MEM_R32(b + ((GRT_WY + i / GRT_WW) * GRT_STRIDE + GRT_WX + i % GRT_WW) * 4u);
+    *t0 = c->t565 ? MEM_R16(t) : MEM_R32(t);
+    return ok;
+}
+
+static void test_ge_rtt_cells_match_psp(void) {
+    uint32_t windows[GRT_CELL_COUNT][GRT_N];
+    char what[256];
+    reset_fixture();
+    sr_hle_init();
+    for (uint32_t k = 0; k < GRT_CELL_COUNT; k++) {
+        const struct grt_cell *c = &grt_cells[k];
+        uint32_t t0 = 0;
+        snprintf(what, sizeof what, "ge-rtt %s: the list is accepted and completes", c->name);
+        expect(grt_run_cell(c, windows[k], &t0) && strcmp(s_grt_psp[k].name, c->name) == 0, what);
+        /* T after the list, on the PSP: the drawn colour in T's own format, or the pattern (cpu). */
+        const uint32_t want_t0 = c->ops[0] == GRT_SAMPLE8 && c->ops[1] == GRT_END ? 0xff110000u
+                                 : c->t565 ? 0x241cu : GRT_C1;
+        const uint64_t digest = grt_digest(windows[k]);
+        const int cached = grt_needs_texture_cache(c->name), same = digest == s_grt_psp[k].psp;
+        if (same == cached || t0 != want_t0)
+            fprintf(stderr, "GE-RTT %s software=0x%016llx psp=0x%016llx t0=0x%08x\n", c->name,
+                    (unsigned long long)digest, (unsigned long long)s_grt_psp[k].psp, (unsigned)t0);
+        snprintf(what, sizeof what, cached ? "ge-rtt %s: differs from the PSP, which reads its texture cache "
+                 "(remove it from s_grt_texture_cache when it matches)"
+                                           : "ge-rtt %s: the window is the PSP's", c->name);
+        expect(same != cached && t0 == want_t0, what);
+    }
+    /* What the three show instead: exactly the window of the same operations with a TEXFLUSH after the
+     * draw. For 5650 no cell has those, so its two halves are compared with 565-flush's rows. */
+    enum { WARM_NOFLUSH = 3, WARM_FLUSH = 4, WARM_TEXSYNC = 5, FLUSH_565 = 7, WARM_565 = 8 };
+    expect(memcmp(windows[WARM_NOFLUSH], windows[WARM_FLUSH], sizeof windows[0]) == 0 &&
+               memcmp(windows[WARM_TEXSYNC], windows[WARM_FLUSH], sizeof windows[0]) == 0,
+           "ge-rtt: without the PSP's texture cache a warm fetch shows the drawn colour, as after a TEXFLUSH");
+    expect(memcmp(windows[WARM_565] + 8u * GRT_WW, windows[FLUSH_565], 4u * GRT_WW * 4u) == 0 &&
+               windows[WARM_565][0] == 0x000000ffu &&
+               windows[WARM_565][1] == 0x000800ffu,
+           "ge-rtt: the 5650 warm fetch shows the pattern first and then the drawn colour");
+}
+
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
  * The lists of probe_ge_sample.c's CASE=ge-weight, through production dispatch and the software
  * GE, checked against the raw windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
@@ -112565,7 +112853,7 @@ static void test_ge_suite_on_the_ge_thread(void) {
         test_ge_unset_callback_refuses_out_of_range_ids,
         test_ge_consumed_list_ignores_late_stall_address, test_ge_stall_alias_across_call_return,
         test_ge_stall_alias_linear_from_uncached_list, test_ge_linear_filter_stays_inside_region,
-        test_ge_raster_cells_match_psp, test_ge_weight_cells_match_psp,
+        test_ge_raster_cells_match_psp, test_ge_rtt_cells_match_psp, test_ge_weight_cells_match_psp,
         test_ge_alpha_only_clear_keeps_colour_under_dither,
         test_ge_depth_bounds_and_through_z_match_psp, test_ge_mip_cells_software_contract,
         test_ge_mip_cells_match_psp, test_ge_clut_mip_cells_match_psp,
@@ -113352,6 +113640,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_sloped_lines_match_psp();
     test_ge_line_ends_on_the_grid();
     test_dxt_blocks_match_psp();
+    test_ge_rtt_cells_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();

@@ -1740,6 +1740,12 @@ int main(void) {
         raster = self.corpus["probe_runs"][0]
         self.assertEqual(raster["test_id"], "PSP-GE-RASTER-001")
         self.assertEqual([(cell["cell"], cell["window_fnv1a64"]) for cell in raster["cells"]], pinned)
+        # The render-to-texture cells the same way.
+        table = selftest[selftest.index("} s_grt_psp[GRT_CELL_COUNT] = {"):]
+        pinned = re.findall(r'\{"([a-z0-9-]+)", (0x[0-9a-f]{16})ull\}', table[:table.index("\n};")])
+        rtt = self.corpus["probe_runs"][2]
+        self.assertEqual(rtt["test_id"], "PSP-GE-RTT-001")
+        self.assertEqual([(cell["cell"], cell["window_fnv1a64"]) for cell in rtt["cells"]], pinned)
 
     def test_probe_runs_pass_the_public_checks_and_need_the_record_to_be_measured(self) -> None:
         report = ge_corpus_report(self.corpus, self._schema(), None)
@@ -22927,6 +22933,22 @@ class GeRttProbeTests(unittest.TestCase):
                          "ge_rtt_log.txt")
         self.assertEqual(_campaign_completeness_contract("ge-rtt"), "strict-golden-sequence")
         self.assertNotIn("ge-rtt", CAMPAIGN_QUEUE_CASES)
+
+    def test_the_native_test_runs_the_same_cells_vertices_and_list(self) -> None:
+        """test_ge_rtt_cells_match_psp draws what the PSP drew: the operations, the vertices and the
+        list builder are the probe's text, byte for byte."""
+        native = (Path(__file__).resolve().parents[1] / "tests" / "native" / "hle_thread_selftest.c"
+                  ).read_text(encoding="utf-8")
+        start = self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RTT\n\n")
+        probe = self.probe[start:self.probe.index("#endif /* GE_CASE_RTT */", start)]
+        for first, last in (("enum { GRT_END", "static uint32_t s_grt_vtx["),
+                            ("static uint32_t grt_fbits", "static uint32_t grt_phys"),
+                            ("static void grt_vertices_render", "/* One cell: prepare T and B")):
+            block = probe[probe.index(first):probe.index(last)].rstrip()
+            self.assertGreater(len(block), 90)
+            self.assertEqual(native.count(block), 1, first)
+        for define in re.findall(r"^#define GRT_(?!WAIT_POLL|W\().*", probe, re.MULTILINE):
+            self.assertIn(define + "\n", native)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
