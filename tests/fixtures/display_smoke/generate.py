@@ -3626,7 +3626,7 @@ def _offscreen_run(command: list[str], env: dict[str, str | None], limit: float 
     return completed.returncode, completed.stdout + completed.stderr
 
 
-def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, str]:
+def _savestate_run(build_dir: Path, env: dict[str, str | None], scheduled: bool = True) -> tuple[int, str]:
     """Run the guest offscreen with this environment; its exit code and output, kept in its log."""
     executable = (build_dir / f"{ARTIFACT_STEM}.exe").resolve()
     if not executable.exists():
@@ -3636,7 +3636,7 @@ def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, st
     final_buffer = BACK_BUFFER if "back_buffer" in manifest and frames % 2 == 0 else FRAMEBUFFER
     command = [
         str(executable), "--image", str((build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()),
-        f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", "--sched", "--gui",
+        f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", *(("--sched", "--gui") if scheduled else ()),
         f"--expect-u32=0x{final_buffer:08x}:0x{final_frame_first_pixel(frames):08x}",
     ]
     code, output = _offscreen_run(command, env)
@@ -6715,8 +6715,13 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
                 SR_SAVESTATE_DIR=str(folders["refused"]), **on))
             need(code == 1 and "DIRECTSTATE_REFUSED reason=no-resume-points " in out,
                  "a program with no resume points was taken", out)
+        # Without the scheduler nothing could load it: the game started at its beginning, without a word.
+        code, out = _savestate_run((plain_build_dir or build_dir).resolve(), _savestate_env(
+            SR_LOADSTATE=str(state), **on), scheduled=False)
+        need(code == 1 and "DIRECTSTATE_REFUSED reason=no-scheduler " in out,
+             "a load without the scheduler was not refused", out)
     print(f"DISPLAY_SMOKE_DIRECT_STATE status=PASS saved={first},{second} checkpoints={len(plain)} "
-          f"load_refusals={len(refusals) + 1} save_refusals={len(holds) + (plain_build_dir is not None)} "
+          f"load_refusals={len(refusals) + 2} save_refusals={len(holds) + (plain_build_dir is not None)} "
           f"{modes[0]} accepted={accepted} refused={changed_states - accepted} "
           f"changed_states={changed_states} points={len(points)} images={len(points) if symbols else 'NOT_RUN(linux_only)'} "
           f"tier={'full' if full else 'short(NK_TEST_TIER=full runs all)'}")

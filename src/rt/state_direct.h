@@ -320,7 +320,8 @@ void ge_state_walk(SrStateIo *io);
 
 /* ---- the mode ------------------------------------------------------------------------------- */
 
-/* driver.c, before sched_run: read the switch and hook the scheduler. Nothing without it. */
-void sr_direct_state_install(void);
+/* driver.c, before the guest starts: read the switch and hook the scheduler; a run without the
+ * scheduler that asks for a direct state ends here. Nothing without the switch. */
+void sr_direct_state_install(int scheduled);
 
 #endif /* STATE_DIRECT_H */

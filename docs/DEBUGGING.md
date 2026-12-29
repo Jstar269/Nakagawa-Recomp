@@ -2225,7 +2225,7 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
 | `DIRECTSTATE_REFUSED reason=ended ...` | every guest thread had ended when the state was to be taken |
 | `DIRECTSTATE_REFUSED reason=not-held ... detail=<segment>: <why>` | a subsystem was in a state its segment cannot hold, at four tries within 84 VBLANKs; the segment and the value are named |
 | `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |
-| `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |
+| `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-scheduler` (the run has neither `--sched` nor `--gui`), `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |
 | `DIRECTSTATE_LOADED frame=<f> bytes=<n> threads=<n>` | every segment was checked, loaded and saved back to the same bytes, and the guest goes on from that frame |
 | `DIRECTSTATE_LOAD_REFUSED reason=<name> detail=<why>` | exit 1 before the guest runs: another executable, runtime build, `CpuState` ABI or disc, another setting that decides guest results (the clock's, `SR_GE_TIMING`, or a GE bisecting switch such as `SR_NO2DZ`), a changed byte, or a value no run saves |
 

@@ -432,7 +432,7 @@ int main(void) {{
         """A port keeps state of its own, which no save state holds (#2146), so a run that asks for one ends by name.
         The runtime's own lines, up to where it sets the mode up; without a port they go on."""
         source = (ROOT / "src" / "rt" / "state_direct.c").read_text(encoding="utf-8")
-        checks = source.split("\nvoid sr_direct_state_install(void) {\n", 1)[1].split("    sr_hle_init();", 1)[0]
+        checks = source.split("\nvoid sr_direct_state_install(int scheduled) {\n", 1)[1].split("    sr_hle_init();", 1)[0]
         program = self.write("state.c", f"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -440,11 +440,11 @@ static int s_config;
 static int sr_direct_state_config(int *config) {{ (void)config; return 1; }}
 static unsigned sr_resume_body_count(void) {{ return 1u; }}
 static int sr_stale_enabled(void) {{ return 0; }}
-static void install(void) {{
+static void install(int scheduled) {{
 {checks}
     puts("goes on");
 }}
-int main(void) {{ install(); return 0; }}
+int main(void) {{ install(1); return 0; }}
 """)
         ended = {}
         for name, defines in (("plain", []), ("port", [f"-DNK_PORT_API={package_version()}"])):

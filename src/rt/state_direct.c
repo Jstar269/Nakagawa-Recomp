@@ -1159,9 +1159,11 @@ static int state_restore(void) {
 
 /* ---- the switch --------------------------------------------------------------------------------- */
 
-void sr_direct_state_install(void) {
+void sr_direct_state_install(int scheduled) {
     if (!sr_direct_state_config(&s_config)) return;
-    const char *why = sr_resume_body_count() == 0u
+    const char *why = !scheduled
+        ? "reason=no-scheduler frame=start detail=start the game with --sched or --gui"
+        : sr_resume_body_count() == 0u
         ? "reason=no-resume-points frame=start detail=this program was not translated with codegen.py --state-resume"
         : sr_stale_enabled()
         ? "reason=missing-exporter frame=start detail=stale-code detection is on, and its record has no exporter"
