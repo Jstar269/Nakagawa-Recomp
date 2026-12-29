@@ -9794,8 +9794,9 @@ static int hle_run(void)
 #define MV_NOT_CALLED 0xffffffffu
 #define MV_CALL_LIMIT_US 5000000u
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
-/* The helper thread of a call. From case 305 on it is weaker than the main thread (0x20), so that a call that
-   loops without waiting can't keep the main thread's timeout from running; the cases before it have run as they are. */
+/* The helper thread of a call. In case 305 it is weaker than the main thread (0x20), so that a call that loops without
+   waiting can't keep the main thread's limit from running. The other movie cases were measured with a helper as strong
+   as the main thread and keep it: a call that loops there needs a power cycle. */
 #define MV_CALL_PRIORITY 0x28
 #else
 #define MV_CALL_PRIORITY 0x20
@@ -9853,7 +9854,8 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
     SceUInt timeout = MV_CALL_LIMIT_US;
     (void)sceKernelWaitThreadEnd(thid, &timeout);
     if (!s_mv_call.done) {
-        s_mv_blocked = 1;   /* the thread is left alone: it may hold the library's locks */
+        s_mv_blocked = 1;           /* the thread is left alone: it may hold the library's locks */
+        s_hle_main_thread = -1;     /* module_stop refuses: it still runs code of this program */
         return MV_WAIT_TIMEOUT;
     }
     timeout = MV_CALL_LIMIT_US;
@@ -11254,9 +11256,6 @@ static int hle_run(void)
     const int able = ready && !s_mv_blocked;
     mv_row("csc16-finish", able, able ? yc_do("csc16-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
     mv_unload_mpeg("csc16-unload");
-    if (s_mv_blocked) {
-        s_hle_main_thread = -1;     /* module_stop refuses: the helper thread is still inside the library */
-    }
     return !s_mv_blocked;
 }
 
@@ -12803,7 +12802,8 @@ static int hle_run(void)
    where PSPAutotests' list of accepted sizes ends (all of them are below). No dialog may open: netconf,
    game sharing and gamedata install have stayed open until a power cycle (docs/HARDWARE_ORACLE.md,
    PSP-HLE-UTILITY-DIALOG-001 and -002). So an InitStart that returns 0 ends the measuring at once: the
-   dialog is asked to end, for at most HLE_UA_CLOSE_VBLANKS vblanks, and the rows left are SKIP.
+   dialog gets at most HLE_UA_CLOSE_VBLANKS vblanks to finish (Update in each, ShutdownStart once it has
+   finished) and the rows left are SKIP. If it stays open, the program stays parked.
 
    Rows, for savedata, msg, osk, netconf, gamedata and sharing, in this order (the three that never got
    stuck come first):

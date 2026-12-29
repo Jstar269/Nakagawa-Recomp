@@ -4143,8 +4143,11 @@ class PspOracleBuildRouteTests(unittest.TestCase):
             self.assertEqual((counts[f"{case}-s0000"], counts[f"{case}-s{records - 1:04d}"]), (64, 64))
             self.assertNotIn(f"{case}-s{records:04d}", counts)
         self.assertEqual((len(parse_golden.SAS_REV_CELLS), len(parse_golden.SAS_REV_SET_CELLS)), (19, 129))
-        for name in (*parse_golden.SAS_VOICE_CELLS, *parse_golden.SAS_EFFECT_CELLS):
-            self.assertIn(f'"{name}", ', probe)
+        for table, cells in (("SasVoiceCell k_sas_voice_cells", parse_golden.SAS_VOICE_CELLS),
+                             ("SasEffectCell k_sas_effect_cells", parse_golden.SAS_EFFECT_CELLS)):
+            start = probe.index(f"static const {table}[] = {{\n")
+            names = re.findall(r'(?:\{|SAS_VOICE_\w+\()"([a-z0-9-]+)", ', probe[start:probe.index("\n};\n", start)])
+            self.assertEqual(tuple(names), cells, table)
         for name in ("t6-d127-f127", "evol-half", "switch-off-both", "later-t6", "loud-t0"):
             self.assertIn(name, parse_golden.SAS_REV_SET_CELLS)
         left = [-3, 2, *([0] * 30)]
@@ -15025,7 +15028,16 @@ class GeSampleProbeTests(unittest.TestCase):
             "    if (s_tc_pending) return 1;\n"
             "#endif\n",
         )
-        mirror_only = (mirror_only[0] + cache_only[0], mirror_only[1] + cache_only[1])
+        # The exact cases (gq_submit) last.
+        exact_only = (
+            "#if GQ_CASE\n"
+            "    if (s_gq_pending) return 1;   /* and for the lists of the exact cases */\n"
+            "#endif\n",
+            "#if GQ_CASE\n"
+            "    if (s_gq_pending) return 1;\n"
+            "#endif\n",
+        )
+        mirror_only = (mirror_only[0] + cache_only[0] + exact_only[0], mirror_only[1] + cache_only[1] + exact_only[1])
         solid_only = (solid_only[0] + mirror_only[0], solid_only[1] + mirror_only[1])
         after = (
             "    (void)argp;\n",
@@ -17675,6 +17687,18 @@ class GeExactProbeTests(unittest.TestCase):
     """CASE=ge-exact-* (270 to 274, PSP-GE-EXACT-001 to -005): each stream's cells and order, and the
     optional difference records of a cell that did not match ge.c's rule."""
 
+    def test_the_step_pictures_are_the_runs_in_order(self) -> None:
+        """CASE=ge-exact-steps (289): each picture's name, and 64 of its pixels in a record."""
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle" / "probe_ge_sample.c"
+        run = _c_function_bodies(_c_code(probe_source(fixture)))["gx_run"]
+        self.assertIn('for (uint32_t i = 0; i < 3u && ok; i++)', run)
+        self.assertIn('"gt-%u", (unsigned int)i)', run)
+        names = {"c->name": re.findall(r'\{"(p[a-z]-[a-z0-9-]+)", \{', run), "name": ["gt-0", "gt-1", "gt-2"]}
+        cells = [(cell, int(width) * int(height) // 64)
+                 for name, width, height in re.findall(r"gq_raw\(([^,]+), 3u, (\d+)u, 0u, (\d+)u\)", run)
+                 for cell in names.get(name, [name.strip('"')])]
+        self.assertEqual(tuple(cells), parse_golden.GE_EXACT_STEPS)
+
     @staticmethod
     def _stream(case: str, extra: dict[str, list[tuple[str, int]]] | None = None, drop: str = "") -> str:
         number = tuple(parse_golden.GE_EXACT_PARTS).index(case) + 1
@@ -19675,6 +19699,23 @@ class HleMovieProbeTests(unittest.TestCase):
                 if re.search(r"\bnk(?:Mpeg|Player)[A-Za-z]+\(", body):
                     self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
 
+    def test_a_call_that_never_returns_keeps_the_program_loaded(self) -> None:
+        """Its thread still runs code of the program inside the library, in all five movie cases."""
+        call = _c_function_bodies(self.shared)["mv_call"]
+        stuck = call[call.index("if (!s_mv_call.done)"):]
+        stuck = stuck[:stuck.index("}")]
+        for line in ("s_mv_blocked = 1;", "s_hle_main_thread = -1;", "return MV_WAIT_TIMEOUT;"):
+            self.assertIn(line, stuck)
+        self.assertRegex(_c_code(self.probe), r"int module_stop\(SceSize args, void \*argp\)\s*\{\s*"
+                         r"\(void\)args;\s*\(void\)argp;\s*const SceUID main_thread = s_hle_main_thread;\s*"
+                         r"if \(main_thread < 0\) \{\s*return 1;\s*\}")
+
+    def test_the_helper_thread_has_the_priority_of_the_recorded_runs(self) -> None:
+        """Weaker than the main thread (0x20) in case 305, where a call that loops can't keep the limit from running."""
+        self.assertRegex(self.shared, r"#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16\s*#define MV_CALL_PRIORITY 0x28\s*"
+                         r"#else\s*#define MV_CALL_PRIORITY 0x20\s*#endif")
+        self.assertIn('sceKernelCreateThread("nk-movie-call", mv_thread, MV_CALL_PRIORITY, 0x8000, 0, NULL)', self.shared)
+
     def test_the_ycbcr_rows_are_the_runs_in_order(self) -> None:
         bodies = _c_function_bodies(self.ycbcr)
         ranges = re.findall(r'\{"(yc-csc-[a-z0-9-]+)", -?\d', self.ycbcr)
@@ -19690,8 +19731,19 @@ class HleMovieProbeTests(unittest.TestCase):
                 rows += [row for row in more if row not in rows]
         self.assertEqual((*rows, "hle-mpeg-ycbcr-done"), CAMPAIGN_PROBE_CASES["hle-mpeg-ycbcr"][0].ordered_cases)
 
+    def _words(self, case: str, section: str, *runs: str) -> None:
+        """The parser expects as many words of a row as the function writes that the program calls with the row's name."""
+        writers = {name: re.findall(r"\b(?:mv_row|hle_record)\(case_id, [^;]*, (\d+)\);", body)
+                   for part in (self.shared, self.ycbcr, section) for name, body in _c_function_bodies(part).items()}
+        counts = CAMPAIGN_PROBE_CASES[case][1]
+        rows = {row: int(writers[name][0]) for run in runs for name, row in re.findall(r'\b(\w+)\("([a-z0-9-]+)"', run)
+                if len(writers.get(name, ())) == 1}
+        self.assertEqual({row: counts[row] for row in rows}, rows)
+        self.assertGreater(len(rows), 12)
+
     def test_the_csc16_rows_are_the_runs_in_order(self) -> None:
         run = _c_function_bodies(self.csc16)["hle_run"]
+        self._words("hle-mpeg-csc16", self.csc16, run)
         game = re.findall(r'\{"(csc16-game-[0-9]+)", (\d), 0, 0, YC_W, YC_H, YC_STRIDE, 0\}', self.csc16)
         self.assertEqual(game, [("csc16-game-5650", "0"), ("csc16-game-5551", "1"), ("csc16-game-4444", "2")])
         ranges = re.findall(r'\{"(csc16-(?!game|late)[a-z0-9-]+)", \d, ', self.csc16)
@@ -19729,6 +19781,7 @@ class HleMovieProbeTests(unittest.TestCase):
 
     def test_the_rest_rows_are_the_runs_in_order(self) -> None:
         bodies = _c_function_bodies(self.rest)
+        self._words("hle-mpeg-rest", self.rest, bodies["hle_run"], bodies["mr_streams"], bodies["mr_pictures"])
         run = bodies["hle_run"].replace("mr_streams();", bodies["mr_streams"]).replace("mr_pictures();", bodies["mr_pictures"])
         run = re.sub(r"static const char \*const \w+\[\] = \{[^}]*\};", "", run)
         ranges = re.search(r"k_mr_ranges\[\] = \{(.*?)\n\};", self.rest, re.DOTALL)
@@ -26270,6 +26323,71 @@ class Record20261015Tests(unittest.TestCase):
                 self.assertIn(status, readme[case][2])
                 self.assertEqual(self.rows[test_id]["hardware_evidence"], status)
 
+    NOTE_RUN = re.compile(r"(?:Measured|Captured) by (?:one|two) (\d{4}-\d\d-\d\d) \(UTC\) PSP-3000 launch(?:es)? "
+                          r"\((boot [^)]*)\) of commit ([0-9a-f]{12}), case ([a-z0-9-]+): ([\d,]+) records( and the done record)?")
+    TABLE_RUN = re.compile(r"(?:\((\S+) UTC, |\*\* on (\S+) UTC \()PSP-3000, (boot .*?), ([0-9a-f]{12}); ([\d,]+) (?:records|rows)")
+
+    def test_a_run_is_told_alike_in_the_manifest_and_on_both_pages(self) -> None:
+        """Date, boots, commit and number of records: the manifest's note, the row in each page's table of cases and the
+        run's own text. A complete run has as many records as the parser asks for."""
+        docs = {row[0]: row[2] for row in self._table_rows(self.doc) if len(row) == 4}
+        listed = [row for row in self._table_rows(self.readme) if len(row) == 3]
+        readme = {row[0]: row[2] for row in listed}
+        texts = [" ".join(text.split()) for text in re.split(r"\n\s*\n|\n(?=- \*\*)", self.doc)]
+        compared = 0
+        for row in self.manifest["tests"]:
+            note = self.NOTE_RUN.search(row.get("measurement_note") or row.get("evidence_note") or "")
+            if note is None:
+                continue
+            date, where, commit, case, records, done = note.groups()
+            boots = re.findall(r"boot (\d+)", where)
+            with self.subTest(case=case):
+                if row["hardware_evidence"] == "MEASURED":
+                    asked = len(CAMPAIGN_PROBE_CASES[case][0].ordered_cases)
+                    self.assertEqual(int(records.replace(",", "")) + bool(done), asked)
+                if "one run)" in docs[case]:    # four runs of 26 December 2026, whose commit stands in the text
+                    for text in (docs[case], readme[case]):
+                        self.assertIn(f"({date} UTC, boot {boots[0]}, one run)", text)
+                    continue
+                cells = [docs[case]]
+                if case in readme:
+                    cells.append(readme[case])
+                else:                           # the six ge-time cases share a row
+                    shared = next(row[2] for row in listed if f"{case} (" in row[2])
+                    self.assertRegex(shared, rf"{case} \((?:{date} UTC, )?boot {boots[0]}\b")
+                    self.assertIn(commit, shared)
+                for cell in cells:
+                    run = _matched(self.TABLE_RUN.search(cell))
+                    self.assertEqual((run[1] or run[2], re.findall(r"boot (\d+)", run[3]), run[4], run[5]),
+                                     (date, boots, commit, records))
+                parts = (f"`{case}`", *(f"boot {boot}" for boot in boots), f"`{commit}`", f"{records} records")
+                self.assertTrue(any(all(part in text for part in parts) for text in texts), "no text of the run has all of it")
+                compared += 1
+        self.assertGreaterEqual(compared, 34)
+
+    def test_every_cited_measurement_is_in_the_register(self) -> None:
+        """A PSP-*-000 id in the sources, the pages or the native tests names a row of the manifest, but for these."""
+        elsewhere = {
+            "PSP-VFPU-001",                 # what src/rt/vfpu_oracle_host.c prints
+            "PSP-MPEG-001",                 # what the program of PSP-MPEG-YCBCR-001 prints
+            "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001", "PSP-REGISTRY-002", "PSP-THREAD-K0-001",  # rows of the page alone
+            "PSP-AT3-002", "PSP-AT3-003", "PSP-SAS-001",    # runs that only the code and its tests describe
+        }
+        cited: set[str] = set()
+        for folder in ("src", "docs", "tests/native"):
+            for path in (self.root / folder).rglob("*"):
+                if path.suffix in {".c", ".h", ".md", ".vert", ".frag", ".comp", ".py"} and path.is_file():
+                    cited |= set(re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")))
+        self.assertGreater(len(cited), 150)
+        self.assertEqual(cited - set(self.rows), elsewhere)
+
+    def test_long_cases_are_not_stopped_in_the_middle(self) -> None:
+        """The runner stops a case after its limit. These need more than the usual one, or end themselves later."""
+        for case, seconds in (("sas-effect", 200), ("vfpu-prefix-rest", 90), ("hle-mpeg-csc16", 120),
+                              ("hle-mpeg-rest", 90), ("ge-exact-steps", 300)):
+            with self.subTest(case=case):
+                self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS.get(case, 0), seconds)
+
     def test_the_io_seek_edges_run_is_measured_on_ark_5_2_0(self) -> None:
         row = self.rows["PSP-HLE-IO-SEEK-002"]
         self.assertEqual(row["hardware_evidence"], "MEASURED")
@@ -27201,6 +27319,9 @@ class AudioCallsProbeTests(unittest.TestCase):
     def test_the_records_are_the_registered_ones(self) -> None:
         self.assertEqual(tuple(re.findall(r'ach_record\(emulated, "(auc-[a-z0-9-]+)"', self.section)),
                          parse_golden.AUDIO_CALLS_CASES)
+        words = dict(re.findall(r'ach_record\(emulated, "(auc-[a-z0-9-]+)", [^;]+, w, (\d+)u\);', self.section))
+        counts = CAMPAIGN_PROBE_CASES["audio-calls"][1]
+        self.assertEqual({name: str(counts[name]) for name in parse_golden.AUDIO_CALLS_CASES}, words)
         self.assertTrue(parse_campaign_probe_output(_campaign_stream("audio-calls"), "audio-calls").complete)
         for name in ("reserve", "oneshot", "src"):
             table = self.section[self.section.index(f"k_auc_{name}[16]["):]

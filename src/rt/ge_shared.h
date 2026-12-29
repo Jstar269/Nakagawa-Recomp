@@ -366,8 +366,9 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
  *     (ge_sprite_columns).
  * Not measured:
- *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-006's persp0 and persp1 (ge_corner_rw), of
- *     which one lands beside its pixel. Before them it took floor(16 x + 0.375) from PPSSPP;
+ *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-006 (persp0, persp1), one of which lands
+ *     beside its pixel, and the 64 of PSP-GE-EXACT-007 (pc). ge_corner_rw fits the eight and misses 25 of the 64.
+ *     Before these runs it took floor(16 x + 0.375) from PPSSPP;
  *   - the corners of a curved patch, drawn here as triangles with this rule;
  *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
  *     texel it samples there are not in the record. Here about half of the whole-pixel corners fall a hair
@@ -494,7 +495,8 @@ static inline int ge_colour_at(const GePlane *p, long long x16, long long y16) {
 }
 
 /* A colour `along` sixteenths of a pixel from the first end of a line `length` sixteenths long, both on its longer axis:
- * the same step. Measured with two level lines that run right; other directions are taken to be alike. */
+ * the same step. Measured with level lines that run right, and in PSP-GE-EXACT-007 with lines to the left, down, up and
+ * sloped: 741 of those 745 pixels agree. In each of the two steep ones red is one lower in 2 pixels. */
 static inline int ge_line_colour(int from, int to, long long along, long long length) {
     if (length <= 0 || along <= 0) return from;
     if (along >= length) return to;

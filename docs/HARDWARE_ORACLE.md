@@ -1908,13 +1908,14 @@ One console is one data point; see §11. Nothing here closes issue #70
   | DelHandler of an id without a handler | `0x80410B06` |
   | Term with handlers left | 0, and they are gone after the next Init |
 
-  For the two text calls, `sceNetInit` or not:
+  The two text calls:
 
-  - `sceNetEtherNtostr` returns 0x11, the length of the text.
-  - `sceNetEtherStrton` refuses nothing. For each of six bytes it takes two characters and skips the third, whatever it
-    is. A digit counts 0 to 9, a letter its place in the alphabet from A = 10 on in either case, and any other
-    character 9999999. The byte is the low byte of 16 x the first + the second, and the last value is returned whole:
-    0xAB for an address that ends in `ab`, 0x0A21FE6F when the text ends early, 0x098967FA for a blank and a 0.
+  - `sceNetEtherNtostr`, after `sceNetInit`, returns 0x11, the length of the text.
+  - `sceNetEtherStrton`, before `sceNetInit` or after it, refuses nothing. For each of six bytes it takes two characters
+    and skips the third, whatever it is. A digit counts 0 to 9, a letter its place in the alphabet from A = 10 on in
+    either case, and any other character 9999999. The byte is the low byte of 16 x the first + the second, and the last
+    value is returned whole: 0xAB for an address that ends in `ab`, 0x0A21FE6F when the text ends early, 0x098967FA for
+    a `:` and an `a`.
 - **PSP-3000 run of `hle-font-calls` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 499, case 250 in
   `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 74 records and the
   done record, all PASS. The library is the one a game carries, from the maintainer's own copy; the fonts are the console's.
@@ -1970,7 +1971,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | The savedata dialog's status | InitStart of any of the six, size 0x10 | The other five dialogs |
   | --- | --- | --- |
-  | 1, 2 or 3 | `0x80110001`: the active dialog is checked before the size | GetStatus `0x80110005`; at status 3 Update and ShutdownStart too |
+  | 1, 2 or 3 | `0x80110001`: the active dialog is checked before the size. Savedata's own InitStart was asked at 2 and 3 | GetStatus `0x80110005`; at status 3 Update and ShutdownStart too |
   | ended (0) | `0x80110004`, the size | GetStatus, Update and ShutdownStart `0x80110005` |
 
   No call changed the savedata dialog's status. Its own result was `0x80110327`, and it made no folder.
@@ -2139,7 +2140,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
   | --- | --- | --- | --- |
-  | `PSP-HLE-MPEG-LIFECYCLE-001` | `ml-*`, `hle-mpeg-lifecycle-done` (boot 470) | a handle used between a refused Finish and its Delete; the other modes' sizes; the XMB context; another console | MEASURED: 26 records and the done record, all PASS |
+  | `PSP-HLE-MPEG-LIFECYCLE-001` | `ml-*`, `hle-mpeg-lifecycle-done` (boot 470) | a handle used between a refused Finish and its Delete; unloading an initialised library; the other modes' sizes; the XMB context; another console | MEASURED: 26 records and the done record, all PASS |
 
   What it establishes (#6094) for the game's movie library:
 
@@ -2151,8 +2152,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `sceMpegRingbufferQueryMemSize(32)`, `sceMpegQueryMemSize(0)` | 0x10D00 and 0x10000 | the same |
   | `sceMpegRingbufferConstruct`, `sceMpegRingbufferDestruct` | 0 | 0 |
 
-  Init and Finish can follow each other as often as the program likes. Unloading the module ends the state too: loaded
-  again, the library is not initialised.
+  Init and Finish can follow each other as often as the program likes.
 - **PSP-3000 run of `ge-time-vertex` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 464, case 275
   in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 80 records and
   the done record, all PASS. The raw log stays private.
@@ -2415,7 +2415,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | a load that hits | 1; a use in the next instruction waits 2, one later 1; a branch on it waits 2; `lwl` with `lwr` 2 |
   | a store to a cached line | 3 in a row; a store and a load 4 |
   | FPU | `add.s mul.s mov.s cvt.w.s mtc1 lwc1` 5 when the next one writes the same register, `div.s` 31, `sqrt.s` 30, `c.lt.s` 1 and with its branch 4, `mfc1` 1 with its use 2 later, `swc1` 3 |
-  | VFPU, pitch and result | `vadd vmul vscl` 1 and 5, `vdot vhdp vfad` 1 and 7, `vcrsp.t vtfm3.t` 3 and 9, `vqmul.q vtfm4.q` 4 and 10, `vmmul.t` 9, `vmmul.q` 16, `vdiv.s` 14 and 17, `vdiv.q` 56, `vsqrt.s vrcp.s vrsq.s vsin.s` 1 and 7, `vrcp.q` 4, `vrot.q` 2, `vmidt.q` 4, a prefix 1, `lv.q lv.s` 1 with a use 5 later, `sv.q sv.s` 7, `mtv` 1, `mfv` 6 |
+  | VFPU, pitch and result | `vadd vmul vscl` 1 and 5, `vdot` 1 and 7, `vhdp vfad` with a result after 7, `vcrsp.t vtfm3.t` 3 and 9, `vqmul.q vtfm4.q` 4 and 10, `vmmul.t` 9, `vmmul.q` 16, `vdiv.s` 14 and 17, `vdiv.q` 56, `vsqrt.s vrcp.s vrsq.s vsin.s` 1 and 7, `vrcp.q` 4, `vrot.q` 2, `vmidt.q` 4, a prefix 1, `lv.q lv.s` 1 with a use 5 later, `sv.q sv.s` 7, `mtv` 1, `mfv` 6 |
 
   **Memory costs a game more than a program in the menu.** Cycles for one access, or for one line of 64 bytes:
 
@@ -2454,8 +2454,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   | 131,072 | 8,303 | | | |
   | 262,144 | 15,987 | | | |
 
-  - Reads below 16 KiB come out of memory most of the time. The first one after an open takes 6.8 to 7.5 ms, and 24 of
-    512, 2,048 and 4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes again: 40 and 60.
+  - Reads below 16 KiB come out of memory most of the time. One of the 24, mostly the first after the open, takes 6.8 to
+    7.5 ms, and all 24 of 512, 2,048 and 4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes
+    again: 40 and 60.
   - An odd place in the file or an odd address costs more: 2,048 bytes 177 and 136, 65,536 bytes 10,359 and 10,405.
   - `sceIoOpen` 268, of a missing file 604; `sceIoLseek` 22; `sceIoClose` 78; `sceIoGetstat` 220. The new file's open
     took 7,536, its close after 2 MiB 13,432, its removal 10,666.
@@ -2607,8 +2608,8 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   - **Registering a callback notifies it at once**: its count goes up by one, with the argument 0.
   - Taking a callback out drops none of its waiting notifications.
-  - A callback that is deleted while it is registered, or whose thread ends, keeps the place. It can still be taken out
-    once, with 0.
+  - A callback that was deleted while it was registered, or whose thread has ended, can still be taken out once, with 0.
+    Registering it again gives `0x80000100`. Whether another one can be registered before it is taken out wasn't asked.
   - A refused call leaves the callback and its waiting notifications as they were.
 - **PSP-3000 runs of `ge-depth-views` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 457 in the XMB context and
   on boot 480 in the game context, case 294 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `32809c9d22d0`. The
@@ -6662,7 +6663,7 @@ not expected PSP values.
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 495, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record) | #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. Game context. |
-| `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 501, game context, `0b1f13fec51a`; 13 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, the probe asks it to end and stops. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 501, game context, `0b1f13fec51a`; 13 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, it is given up to 300 vblanks to finish and nothing more is measured; if it stays open, the program stays parked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | `NOT_RUN` | Case 233 needs the pinned PSPSDK for `pspimpose.h`. #6094: `sceImposeSetLanguageMode`, with the first language and button put back after every cell. Run only with the console owner's yes. No hardware result is claimed. Game context. |
 | `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 493, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-libc-pointers` | `PSP-HLE-LIBC-PTR-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 451, XMB context, `ff69de1c469a`; 4 records and the done record, acceptance-eligible) | #6094, case 236: whether `sceKernelLibcTime`, `sceKernelLibcGettimeofday` and `sceKernelGetModuleIdByAddress` take an uncached or a kernel address of the probe's own memory. |

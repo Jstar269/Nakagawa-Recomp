@@ -11690,7 +11690,7 @@
       "issues": [
         6094
       ],
-      "risk": "low; only sizes that no recorded dialog accepts are passed, so none should open; if one does, the probe asks it to end for at most 300 vblanks and stops measuring, and a dialog still open then leaves utilarg-unsafe-dialog-still-open and no completion line: the console needs a power cycle",
+      "risk": "low; only sizes that no recorded dialog accepts are passed, so none should open; if one does, it is given up to 300 vblanks to finish and nothing more is measured, and a dialog still open then leaves utilarg-unsafe-dialog-still-open and no completion line: the console needs a power cycle",
       "reset": "one PRX launch in the game context; PSPLink soft reset before the next launch"
     },
     {
