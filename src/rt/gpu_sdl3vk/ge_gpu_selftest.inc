@@ -9511,10 +9511,9 @@ static int pri_clear(uint32_t base, uint8_t *out) {
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
  * Set the unused linear filter so the sampled texel still has a number. */
 static int pri_picture_unchanged(uint32_t base) {
-    enum { MAG, MINIFY, MIP, REGION, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+    enum { MAG, MINIFY, MIP, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
     static const char *const names[] = {
-        "mag", "min", "mip", "region", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
-        "flat-u", "flat-v"
+        "mag", "min", "mip", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v", "flat-u", "flat-v"
     };
     /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
     GeState g = {0};
@@ -9528,24 +9527,17 @@ static int pri_picture_unchanged(uint32_t base) {
         fprintf(stderr, "picture unchanged: accepted rw = 0.5\n");
         return 0;
     }
-    /* hook_tri also excludes a region start at tri_uvq. */
-    c.rw = 1;
-    g.fbw = 64; g.fbfmt = 3; g.region_start = 4;
-    if (ge_picture_triangle(&g, &a, &b, &c)) {
-        fprintf(stderr, "picture unchanged: accepted region start\n");
-        return 0;
-    }
     uint32_t *tex = (uint32_t *)SR_HOST(CTP_TEX);
     for (unsigned i = 0; i < 4096; i++) tex[i] = (i & 63u) | (i >> 6) << 8;
     const GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 64, .width = 64, .height = 32 };
     int ok = 1;
     for (int k = MAG; k <= FLAT_V; k++) {
-        const int t = k == MAG ? 16 : 8, start = k == REGION ? 4 : 0;
+        const int t = k == MAG ? 16 : 8;
         const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
         PriList p;
         pri_begin(&p, base, 0);
         StpList *l = &p.l;
-        stp_emit(l, 0x9D, 0x040040); stp_emit(l, 0xD5, (31 << 10) | 63); stp_emit(l, 0x15, start);
+        stp_emit(l, 0x9D, 0x040040); stp_emit(l, 0xD5, (31 << 10) | 63);
         stp_emit(l, 0xA0, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA8, 0x080040); stp_emit(l, 0xB8, 0x606);
         stp_emit(l, 0xA1, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA9, 0x080040); stp_emit(l, 0xB9, 0x505);
         stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, k == MIP ? 1 << 16 : 0); stp_emit(l, 0xC3, 3);
@@ -9590,7 +9582,7 @@ static int pri_picture_unchanged(uint32_t base) {
             break;
         }
         for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
-            const int x = 9 + 24 * mirror + 9 * j - start, y = 9 + 9 * j;
+            const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
             const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
             const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
             const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
@@ -10476,11 +10468,11 @@ static int coherence_run_fallback_reasons(void) {
     struct { const char *what; int want; } cells[] = {
         {"stencil", GEGPU_FALLBACK_STENCIL}, {"color test (psp.frag runs it)", -1},
         {"logic op (psp.frag runs it)", -1}, {"ram fb", GEGPU_FALLBACK_RAM_FB},
-        {"wide stride", GEGPU_FALLBACK_WIDE_STRIDE},
+        {"wide stride", GEGPU_FALLBACK_WIDE_STRIDE}, {"region start", GEGPU_FALLBACK_WIDE_STRIDE},
     };
     s_ge->stencil_enable = s_ge->color_test_enable = s_ge->logic_op_enable = 0;
     s_ge->clear = 0; s_ge->mask_rgb = 0;   /* an exact write mask */
-    s_ge->fbp = 0x04000000u; s_ge->fbw = 512u;
+    s_ge->fbp = 0x04000000u; s_ge->fbw = 512u; s_ge->region_start = 0u;
     coherence_stencil_fallback_state(0);
     if (gpu_state_unsupported_reason() != -1) ok = 0;
     for (unsigned i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
@@ -10489,6 +10481,7 @@ static int coherence_run_fallback_reasons(void) {
         s_ge->color_test_enable = i == 1;
         s_ge->logic_op_enable = i == 2; s_ge->logic_op = 6u;   /* XOR */
         s_ge->fbw = i == 4 ? 2048u : 512u;
+        s_ge->region_start = i == 5 ? 1u : 0u;   /* (1, 0): ge.c moves the pixels (#5717) */
         const int got = gpu_state_unsupported_reason();
         if (got != cells[i].want) {
             fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
@@ -10496,6 +10489,7 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
+    s_ge->region_start = 0u;
     /* A colour buffer in main RAM (#3286): the GPU draws it where every row lies in RAM. An address in
      * neither RAM nor VRAM stays on ge.c. */
     static const struct { uint32_t fbp; int want; } rb[] = {
@@ -25077,7 +25071,7 @@ static int coherence_run_psp_family(void) {
         return 0;
     }
     GeState saved = *s_ge;
-    unsigned equal = 0, close = 0, empty = 0;
+    unsigned equal = 0, close = 0, empty = 0, soft = 0;
     int ok = 1;
     for (uint32_t k = 0; k < GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT; k++) {
         const struct gf_cell *c = k < GF_CELL_COUNT ? &gf_cells[k] : NULL;
@@ -25108,13 +25102,15 @@ static int coherence_run_psp_family(void) {
                                 "not noticed\n", name);
             }
         }
+        const int moved = e && e->kind == G2_REGION && (e->w & 0xFFFFFu) != 0u;   /* ge.c's (#5717) */
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         const int nothing = sync == GEGPU_SYNC_NO_TARGET && fell == 0u && lit == 0u;
         const int in_near = gr_vk_named(k_gf_vk_near, GF_VK_NEAR, name);
         int pass;
         if (in_near) pass = on_gpu && ref_ok && delta <= GR_VK_DIVERGENT_MAX_DELTA;
-        else pass = (on_gpu || nothing) && ref_ok && matches;
-        if (nothing) empty++;
+        else pass = (moved ? fell != 0u : on_gpu || nothing) && ref_ok && matches;
+        if (moved) soft++;
+        else if (nothing) empty++;
         else if (matches) equal++;
         else close++;
         if (done && pass) continue;
@@ -25126,44 +25122,14 @@ static int coherence_run_psp_family(void) {
                 fell, sync, ref_ok ? "equal" : "not equal", matches ? "equal" : "not equal", (unsigned)delta,
                 in_near ? "near" : "equal to the PSP");
     }
-    /* Not measured: a texture on two triangles in transform mode under a region start (8, 0) and (17, 0). Both renderers
-     * place it by the drawing coordinates, before the start moves the picture. */
-    static const uint32_t starts[2] = { 0x15000008u, 0x15000011u };
-    for (int i = 0; i < 2; i++) {
-        struct gf_cell c = { "rs-tex", GF_K_QUAD, GF_XF | GF_TEX, 0, 0, 0, GF_VT, {0} };
-        c.tfmt = 3; c.seed = 1; c.w[0] = starts[i];
-        unsigned long long fell = 0, ref_fell = 0;
-        int sync = 0, ref_sync = 0;
-        unsigned lit = 0;
-        int same = gf_vk_draw(&c, NULL, 0, ref, &ref_fell, &ref_sync) && gf_vk_draw(&c, NULL, 1, px, &fell, &sync) &&
-                   sync == GEGPU_SYNC_OK && fell == 0u && memcmp(px, ref, sizeof px) == 0;
-        for (uint32_t k = 0; k < GF_STRIDE * GF_ROWS; k++) lit += ref[k] != 0u;
-        if (same && lit >= 32u) continue;
-        ok = 0;
-        fprintf(stderr, "gpu coherence selftest [psp-family]: a texture under region start %06x: the renderers %s, %u pixels\n",
-                starts[i] & 0xFFFFFFu, same ? "agree" : "differ", lit);
-    }
-    /* Nor one with mip levels, whose pixels psp.frag would look for at the edges the start moved them from: they were
-     * discarded. */
-    {
-        const struct gf_cell c = { "rs-mip", GF_K_QUAD, GF_XF | GF_TEX, 0, 3, 1, GF_VT,
-                                   { 0x15000008u, 0xC2010000u, 0xC6000004u, 0xA1610000u, 0xA9080008u, 0xB9000203u } };
-        unsigned long long fell = 0, ref_fell = 0;
-        int sync = 0, ref_sync = 0;
-        if (!gf_vk_draw(&c, NULL, 0, ref, &ref_fell, &ref_sync) || !gf_vk_draw(&c, NULL, 1, px, &fell, &sync) ||
-            ref[9 * GF_STRIDE + 9] == 0u || memcmp(px, ref, sizeof px) != 0) {
-            ok = 0;
-            fprintf(stderr, "gpu coherence selftest [psp-family]: mip levels under a region start: pixel (9,9) %08x, "
-                            "ge.c %08x\n", px[9 * GF_STRIDE + 9], ref[9 * GF_STRIDE + 9]);
-        }
-    }
     *s_ge = saved;
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-001 to -003 at 1x: %u cells drawn on the GPU "
-               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP (%u cells)\n", "psp-family",
-               equal, close, GR_VK_DIVERGENT_MAX_DELTA, empty, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
+               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP, and ge.c draws %u with a "
+               "region start as the PSP does (%u cells)\n", "psp-family", equal, close, GR_VK_DIVERGENT_MAX_DELTA,
+               empty, soft, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
     return ok;
 }
 
@@ -32406,14 +32372,13 @@ static int rfb_run(int gpu, uint32_t fmt, uint8_t *out) {
  * rows, a mip level or a palette that the second target drew must be its pixels; a texture that runs
  * past the last column or the last row reads the bytes ge.c reads there, not the edge of the
  * image; one of buffer width 0 has rows of its own width, as ge.c reads it; and a texture that meets
- * the rows the draw can write, at any level, stays on ge.c: the scissor's, or under a region start the
- * 32 rows it moves the pixels to. RFB_NEAR_BLEND reads no texture:
+ * the scissor's rows, at any level, stays on ge.c. RFB_NEAR_BLEND reads no texture:
  * one blended sprite over each tile of the 8888 target takes the fixed-function blend, as in a VRAM
  * target, so guest memory may differ from ge.c's by PARITY_FF_BOUND a colour channel, never in alpha. */
 enum { RFB_NEAR_5650, RFB_NEAR_8888, RFB_NEAR_LEVEL, RFB_NEAR_PALETTE, RFB_NEAR_COLUMNS, RFB_NEAR_ROWS,
        RFB_NEAR_WIDTH0, RFB_NEAR_WIDTH0_STRIDE, RFB_NEAR_BELOW, RFB_NEAR_ABOVE, RFB_NEAR_BLEND,
        RFB_NEAR_INTO, RFB_NEAR_SELF, RFB_NEAR_SELF_LEVEL, RFB_NEAR_SCISSOR_LAST, RFB_NEAR_SCISSOR_FIRST,
-       RFB_NEAR_REGION, RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
+       RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
 #define RFB_NEXT (RFB_BASE + 0x40000u)
 #define RFB_NEAR_BYTES (0x40000u + FB_W * (FB_H + 32u) * 4u)   /* with the bytes below the last row */
 
@@ -32422,15 +32387,6 @@ static uint32_t rfb_near_list(int kind) {
     StpList l; stp_begin(&l, RFB_BASE, 3u, 0);
     uint32_t vaddr = 0x08060000u;
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
-    if (kind == RFB_NEAR_REGION) {   /* 64 pixels wide: rows 8 to 31 land on rows 0 to 23, and the texture is rows 0 to 3 */
-        stp_emit(&l, 0x9D, 64u | ((RFB_BASE & 0xFF000000u) >> 8));
-        stp_emit(&l, 0x15, 8u << 10);
-        stp_emit(&l, 0xD4, 8u << 10); stp_emit(&l, 0xD5, (31u << 10) | 63u);
-        rfb_read_level(&l, &vaddr, RFB_BASE, 8u, 0u, 3u, 8u, 1.0f, 8.0f);
-        stp_emit(&l, 0x15, 0);
-        stp_end(&l);
-        return 0x08040000u;
-    }
     for (uint32_t t = 0; t < 2u; t++) {
         rfb_target(&l, t ? RFB_NEXT : RFB_BASE, 3u);
         for (uint32_t i = 0; i < (t ? 40u : 32u); i++) {   /* tiles over 480 x 128, or 480 x 240 */
@@ -32514,7 +32470,7 @@ static int rfb_near_cells(void) {
         "sprites blended into the 8888 target",
         "a texture that runs into the framebuffer", "a texture inside the framebuffer",
         "a mip level inside the framebuffer", "a texture from the scissor's last row",
-        "a texture to the scissor's first row", "a texture above the scissor's rows, under a region start" };
+        "a texture to the scissor's first row" };
     const uint32_t total = RFB_NEAR_BYTES + FB_W * FB_H * 4u;
     uint8_t *gpu_out = (uint8_t *)malloc(total), *sw_out = (uint8_t *)malloc(total);
     if (!gpu_out || !sw_out) { free(gpu_out); free(sw_out); return 0; }
