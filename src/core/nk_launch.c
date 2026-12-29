@@ -3673,6 +3673,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         return NK_ERROR_GENERIC;
     }
 
+    /* An older runtime would refuse the line and run without the requested switches. */
+    const char *tweaks = strstr(session->config.ace_spec, ";tweaks=");
+    if (tweaks && !launch_runtime_names(session->executable_path, "ACE_MODE: this build does not declare switch")) {
+        tweaks += strlen(";tweaks=");
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "Rebuild this game to use %.*s.", (int)strcspn(tweaks, ";"), tweaks);
+        return NK_ERROR_GENERIC;
+    }
+
     if (session->config.fps_cap == -1) {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=native");
     } else {

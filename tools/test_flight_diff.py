@@ -482,7 +482,7 @@ class ComparabilityContractTests(unittest.TestCase):
         ace_c = (ROOT / "src" / "rt" / "ace.c").read_text(encoding="utf-8")
         table = re.search(r"\} k_ace_keys\[\] = \{(.*?)\n\};", ace_c, re.S)
         assert table is not None
-        rows = re.findall(r'\{"([a-z][a-z0-9]*)", ACE_KEY_[A-Z0-9_]+, [01], "([a-z0-9:]+)"\}',
+        rows = re.findall(r'\{"([a-z][a-z0-9]*)", ACE_KEY_[A-Z0-9_]+, [01], "([a-z0-9:_,]+)"\}',
                           table.group(1))
         self.assertEqual(len(rows), table.group(1).count("ACE_KEY_"),
                          "every key table row names its longest value")

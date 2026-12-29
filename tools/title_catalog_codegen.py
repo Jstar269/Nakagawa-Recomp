@@ -318,6 +318,16 @@ def generate_header(digest: str, titles: List[Dict[str, Any]]) -> str:
         f"#define NK_TITLE_MAX_MODULES {title_manifest.MAX_TITLE_MODULES}",
         f"#define NK_TITLE_MAX_LOOSE_CONTENT_ROOTS {title_manifest.MAX_LOOSE_CONTENT_ROOTS}",
         f"#define NK_TITLE_MAX_LOOSE_CONTENT_EXCLUDES {title_manifest.MAX_LOOSE_CONTENT_EXCLUDES}",
+        f"#define NK_TITLE_MAX_TWEAKS {title_manifest.MAX_TWEAKS}",
+        f"#define NK_TWEAK_ID_CAP {title_manifest.TWEAK_ID_MAX + 1}",
+        "#define NK_TWEAK_RESERVED " + ", ".join(f'"{key}"' for key in title_manifest.ACE_KEYS),
+        "",
+        "typedef struct {",
+        "    char id[NK_TWEAK_ID_CAP];",
+        f"    char title[{title_manifest.TWEAK_TITLE_MAX + 1}];",
+        f"    char description[{title_manifest.TWEAK_DESCRIPTION_MAX + 1}];",
+        "} NkTitleTweak;",
+        "",
         f'#define NK_TITLE_CATALOG_DIGEST "{digest}"',
         "",
         "typedef enum {",
@@ -366,6 +376,8 @@ def generate_header(digest: str, titles: List[Dict[str, Any]]) -> str:
         "    const NkModuleDefinition *modules;",
         "    int module_count;",
         "    uint8_t analog_dead_zone_counts;    /* input.analog_dead_zone.counts (square): the left-stick dead zone the title ignores, in its centred counts; 0: none declared */",
+        "    int tweak_count;",
+        "    NkTitleTweak tweaks[NK_TITLE_MAX_TWEAKS];",
         "} NkTitleEntry;",
         "",
         "/* An owned title snapshot remains valid across overlay reloads until released. */",
@@ -857,7 +869,14 @@ def generate_source(digest: str, titles: List[Dict[str, Any]]) -> str:
         lines.append(f"        {req_psmf},")
         lines.append(f"        {mod_ref},")
         lines.append(f"        {num_mods},")
-        lines.append(f"        {dead_zone_counts}U")
+        tweaks = t.get("tweaks", [])
+        lines.append(f"        {dead_zone_counts}U, {len(tweaks)}, {{")
+        for row in tweaks:
+            fields = ", ".join(f'"{_c_string_escape(row[key])}"' for key in ("id", "title", "description"))
+            lines.append(f"            {{{fields}}},")
+        if not tweaks:
+            lines.append('            {"", "", ""}')
+        lines.append("        }")
         lines.append("    },")
 
     lines.append("};")

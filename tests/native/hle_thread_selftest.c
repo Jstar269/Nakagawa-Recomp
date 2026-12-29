@@ -111075,7 +111075,26 @@ static void stock_only_expect_refused(const char *what, adh_p2_sock_t watch, con
     }
 }
 
+/* Enhancement Contract 10, rule 5. Neither route may open a socket. */
+static void test_title_switch_offline(void) {
+    static const char *const declared[] = {"bright_dot", NULL};
+    reset_fixture();
+    expect(ace_init_spec("v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;"
+                         "smooth=off;sas=off;tess=off;twin=off;tweaks=bright_dot", NULL) &&
+           ace_start_tweaks(declared), "the test game's switch is on");
+    for (int host = 0; host <= 1; host++) {
+        unsigned attempts = nk_relay_client_socket_attempts_for_test();
+        unsigned opened = nk_lan_host_listeners_opened();
+        stock_only_run("127.0.0.1:27312,27313", host ? "127.0.0.1/8" : NULL);
+        expect(s_stock_only.done && s_stock_only.answered && strstr(s_test_toast_text, "switches") &&
+               attempts == nk_relay_client_socket_attempts_for_test() && opened == nk_lan_host_listeners_opened(),
+               host ? "a game switch blocks Local play" : "a game switch blocks Online play");
+    }
+    (void)ace_init_spec("off", NULL);
+}
+
 static void test_online_play_is_stock_only(void) {
+    test_title_switch_offline();
 #ifdef _WIN32
     WSADATA wsa;
     expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "stock only: WSAStartup");
@@ -114289,6 +114308,10 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_loopnet_e2e();
         fprintf(stderr, "invite: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--title-switch-offline") == 0) {
+        test_title_switch_offline();
         return s_failures ? 1 : 0;
     }
     if (argc > 1 && strcmp(argv[1], "--adhoc-timing") == 0) {

@@ -41,6 +41,7 @@
 #include "nkstate.h"
 #include "osk_text_entry.h" /* SR_OSK_TEXT_PENDING */
 #include "replay_checkpoint.h"
+#include "ace.h"
 #include "vfpu_tables.h"
 
 #ifdef _WIN32
@@ -1290,6 +1291,8 @@ static unsigned long this_pid(void) {
 }
 
 static int rr_child(void) {
+    static const char *const declared[] = {"bright_dot", NULL};
+    if (ace_init_spec(getenv("SR_ACE"), NULL) && !ace_start_tweaks(declared)) return 1;
     const unsigned frames = g_child.frames;
     const int perturb = g_child.perturb;
     const int hard_exit = g_child.hard_exit;
@@ -1477,6 +1480,7 @@ static void rr_opt(const char *opt) {
 }
 
 static void rr_env(const char *record, const char *replay) {
+    set_env("SR_ACE", "off");
     set_env("SR_RECORD", record);
     set_env("SR_RECORD_PLAYED", "");
     set_env("SR_REPLAY", replay);
@@ -2345,6 +2349,38 @@ static unsigned ss_count(const char *text, const char *needle) {
     return n;
 }
 
+/* The recording and a state's RPLY segment share a header (Enhancement Contract 10.1). */
+static void test_title_switches(void) {
+    const char *on = "v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;"
+                     "smooth=off;sas=off;tess=off;twin=off;tweaks=bright_dot";
+    for (int state = 0; state <= 1; state++) {
+        int status;
+        const char *file = state ? SS_FILE : RR_EDIT;
+        remove(file);
+        rr_env(state ? "" : file, "");
+        set_env("SR_ACE", on);
+        if (state) {
+            set_env("SR_SAVESTATE_DIR", SS_DIR);
+            set_env("SR_SAVESTATE_AT", "12");
+        }
+        char *log = rr_run(&status);
+        char *text = state ? ss_payload(file) : slurp_text(file);
+        CHECK(status == 0 && text && strstr(text, " tweaks=bright_dot\n"), "switch in %s", file);
+        free(text);
+        free(log);
+        rr_env("", state ? "" : file);
+        if (state) set_env("SR_LOADSTATE", file);
+        log = rr_run(&status);
+        CHECK(status == 1 && strstr(log, "_REFUSED reason=title-switches line=1"), "mismatch: %.300s", log);
+        free(log);
+        set_env("SR_ACE", on);
+        log = rr_run(&status);
+        CHECK(!status && strstr(log, state ? "LOADSTATE_COMPLETE" : "REPLAY_COMPLETE"), "match: %.300s", log);
+        free(log);
+        remove(file);
+    }
+}
+
 static void test_save_load(void) {
     int st;
     char *log, *payload, *stream_a, *stream;
@@ -2842,6 +2878,7 @@ int main(int argc, char **argv) {
     test_record_replay();
     test_played_recording();
     test_record_unavailable_keyboard();
+    test_title_switches();
     test_save_load();
     if (g_failed) {
         fprintf(stderr, "NKSTATE SELFTEST FAILED\n");

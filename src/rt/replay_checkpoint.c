@@ -9,6 +9,7 @@
 #endif
 
 #include "replay_checkpoint.h"
+#include "ace.h"
 #include "nkstate.h"         /* save states: the container (#2146) */
 #include "osk_text_entry.h" /* SR_OSK_TEXT_PENDING */
 #include "vfpu_tables.h"    /* sr_vfpu_sha256: the runtime's SHA-256 */
@@ -652,8 +653,10 @@ static void rr_exit(void);
 static void pad_flush(void);
 
 static void record_header(const char *exe, const char *disc) {
-    rec_line("NKREC v=1 every=%" PRIu32 " clock=deterministic exe=%s disc=%s abi=%u cpustate=%u\n",
-             s_rr_cadence.every, exe, disc, (unsigned)SR_CPUSTATE_ABI_VERSION, (unsigned)sizeof(CpuState));
+    const char *ids = ace_requested()->tweaks;
+    rec_line("NKREC v=1 every=%" PRIu32 " clock=deterministic exe=%s disc=%s abi=%u cpustate=%u%s%s\n",
+             s_rr_cadence.every, exe, disc, (unsigned)SR_CPUSTATE_ABI_VERSION, (unsigned)sizeof(CpuState),
+             *ids ? " tweaks=" : "", ids);
 }
 
 /* Open the file a variable names. Windows reads the name as UTF-16, so a user folder outside
@@ -877,6 +880,12 @@ static void replay_parse(void) {
             const char *rec_disc = field(&p, "disc=");
             const char *abi = field(&p, "abi=");
             const char *size = field(&p, "cpustate=");
+            const char *ids = "";
+            if (*p) {
+                ids = field(&p, "tweaks=");
+                if (!ids || !*ids || *p) refuse("malformed", line_no);
+            }
+            if (strcmp(ids, ace_requested()->tweaks)) refuse("title-switches", line_no);
             uint32_t v;
             if (!every || !clock || !rec_exe || !rec_disc || !abi || !size || *p) refuse("malformed", line_no);
             if (!parse_u32(every, &v) || v < 1u || v > 100000u) refuse("malformed", line_no);

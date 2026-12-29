@@ -1865,6 +1865,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_DISC_PROFILE_FALLBACK_DEVICE "Nakagawa couldn't use a game profile on this device, so it uses its own entry for this game."
 #define NK_UI_EN_ADAPTER_ACE_PACKAGE_REQUIRED "Ace needs a build made for this game."
 #define NK_UI_EN_ADAPTER_ACE_ONLY "Ace only"
+#define NK_UI_EN_ADAPTER_TWEAK_NOTICE "Changes gameplay on the next start. Online and Local play are off while this is on."
 #define NK_UI_EN_ADAPTER_EXPERIMENTAL "Experimental"
 #define NK_UI_EN_ADAPTER_MODE_LIBRARY_DESCRIPTION "The default for every game; each game's page can choose its own."
 #define NK_UI_EN_ADAPTER_MODE_LIBRARY_VALUE "Library (%s)"

@@ -4990,13 +4990,13 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_ACE: player_app_set_view(app, VIEW_ACE_SETTINGS); break;
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE: player_app_enhanced_page_cycle_mode(app); break;
         case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
-            if (arg < (size_t)PLAYER_PART_COUNT) player_app_enhanced_page_cycle_part(app, (int)arg);
+            if (arg < (size_t)PLAYER_PART_COUNT + NK_TITLE_MAX_TWEAKS) player_app_enhanced_page_cycle_part(app, (int)arg);
             break;
         case PLAYER_UI_SETTINGS_SET_PLAY_MODE:
             player_app_enhanced_page_set_mode(app, choice_index);
             break;
         case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
-            if (arg < (size_t)PLAYER_PART_COUNT)
+            if (arg < (size_t)PLAYER_PART_COUNT + NK_TITLE_MAX_TWEAKS)
                 player_app_enhanced_page_set_part(app, (int)arg, choice_index);
             break;
         case PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST: player_app_cycle_high_contrast_focus(app); break;

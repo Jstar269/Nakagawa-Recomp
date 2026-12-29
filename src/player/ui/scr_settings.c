@@ -1788,7 +1788,7 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
                                        const PlayerUiEnhancedRow *row, float width, float height, NkUiId up,
                                        bool blank, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    const bool title = model->enhanced_title != NULL;
+    const bool title = model->enhanced_title != NULL && row->part < PLAYER_PART_COUNT;
     const int choice_count = row->label_count + (title ? 1 : 0);
     const int unavailable = row->unavailable_label > 0
         ? row->unavailable_label - 1 + (title ? 1 : 0) : -1;
@@ -2430,7 +2430,8 @@ static void settings_enhanced_row_detail(SettingsEnhancedDetail *detail,
     detail->name = row->name;
     detail->value = row->value;
     detail->sentence = row->sentence;
-    detail->note = row->disabled ? row->disabled_reason : NULL;
+    detail->note = row->part >= PLAYER_PART_COUNT ? NK_UI_STR(ADAPTER_TWEAK_NOTICE)
+                   : row->disabled ? row->disabled_reason : NULL;
     detail->tag = row->tag;
     detail->experimental = row->experimental;
     /* Whose value it is; a value the page forces (a dimmed row's Off) is nobody's choice. */

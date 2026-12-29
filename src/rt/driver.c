@@ -902,6 +902,14 @@ int sr_runtime_run(const SrRuntimeArgs *args) {
      * stamped in the flight recorder, and its per-run report and exit line are written at an
      * ordinary exit (exit(), the window closing); a fatal _Exit path writes no report. */
     if (ace_init_from_env()) {
+        if (ace_requested()->tweaks[0]) {
+            const char *accept = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
+            if (accept && *accept) {
+                fprintf(stderr, "ACE_MODE: game switches are off for acceptance runs\n");
+                return 1;
+            }
+            if (!ace_start_tweaks(sr_title_config_tweaks())) return 1;
+        }
         sr_flight_set_enhancements(ace_spec_text());
         ge_set_twin_refusal_report(sr_driver_twin_refused);
         /* sas=sinc (#2054): the feature runs once a SAS mixer has the switch. A link without

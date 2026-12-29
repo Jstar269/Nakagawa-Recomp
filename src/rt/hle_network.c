@@ -2059,6 +2059,7 @@ static const char *adhoc_stock_only_refusal(void) {
 #ifdef NK_PORT_API
     return "this build has a port's own code";
 #endif
+    if (ace_requested()->tweaks[0]) return "a game switch is on";
     if (g_timing_package_on) return "60 FPS game logic is on";
     if (sr_cheats_used()) return "cheats are on";
     IsoModsState mods;   /* the mods themselves stay off with SR_ADHOC_ENABLED=1; this is the second lock */
@@ -2072,7 +2073,8 @@ static void adhoc_stock_only_toast(void) {
 #ifdef NK_PORT_API
     gui_toast(ACE_ONLINE_REFUSED_HEAD, NK_PORT_ONLINE_REFUSED_TEXT);
 #else
-    gui_toast(ACE_ONLINE_REFUSED_HEAD, ACE_ONLINE_REFUSED_TEXT);
+    gui_toast(ACE_ONLINE_REFUSED_HEAD, ace_requested()->tweaks[0]
+              ? "Turn off this game's switches in Ace, then start it again." : ACE_ONLINE_REFUSED_TEXT);
 #endif
 }
 

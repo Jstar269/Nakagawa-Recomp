@@ -40851,6 +40851,73 @@ static void test_play_mode_peak_settings(void) {
  * built-in UCUS98701 declares 64; a disc the catalog does not know declares none. */
 static void expect_line_parses_in_runtime(const PlayerPlayResolved *r);
 
+/* Enhancement Contract 10.1. Two synthetic discs have the same switch. */
+static void test_title_tweaks(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    NkRuntimeConfig authentic = {0}, run = {0};
+    NkTitleEntry games[] = {
+        {.id = "dot-one", .primary_disc_id = "TEST04964"},
+        {.id = "dot-two", .primary_disc_id = "TEST04965"}
+    };
+    const char *disc = games[0].primary_disc_id;
+    char path[NK_MAX_PATH];
+    snprintf(path, sizeof(path), "%s%ctweaks.json", native_test_get_root(), nk_platform_path_separator());
+    player_play_config_session(&app->settings, disc, false, false, &authentic, NULL);
+    app->game_count = 2;
+    nk_title_catalog_clear_overlay();
+    for (int i = 0; i < 2; i++) {
+        games[i].tweak_count = 1;
+        games[i].tweaks[0] = (NkTitleTweak){"bright_dot", "Bright dot", "Light the dot."};
+        assert(nk_title_catalog_register_overlay(&games[i]));
+        strcpy(app->games[i].disc_id, games[i].primary_disc_id);
+        assert(player_app_title_has_ace(app, i));
+        player_app_set_title_play_mode(app, i, PLAYER_PLAY_ACE);
+    }
+    player_app_open_title_enhanced(app, 0);
+    player_play_config_session(&app->settings, disc, false, false, &run, NULL);
+    char off[ACE_SPEC_MAX];
+    strcpy(off, run.ace_spec);
+    assert(strstr(off, "tier=ace;") && !strstr(off, "tweaks"));
+    player_app_enhanced_page_cycle_part(app, PLAYER_PART_COUNT);
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    player_play_config_session(&app->settings, games[1].primary_disc_id, false, false, &run, NULL);
+    assert(!strcmp(run.ace_spec, off));
+    player_app_set_title_play_mode(app, 0, PLAYER_PLAY_ENHANCED);
+    player_app_enhanced_page_cycle_part(app, PLAYER_PART_COUNT);
+    player_play_config_session(&app->settings, disc, false, false, &run, NULL);
+    assert(strstr(run.ace_spec, "tier=enhanced;") && !strstr(run.ace_spec, "tweaks"));
+    player_app_set_title_play_mode(app, 0, PLAYER_PLAY_AUTHENTIC);
+    memset(&run, 0, sizeof(run));
+    player_play_config_session(&app->settings, disc, false, false, &run, NULL);
+    assert(!memcmp(&run, &authentic, sizeof(run)));
+    player_app_set_title_play_mode(app, 0, PLAYER_PLAY_ACE);
+    player_play_config_session(&app->settings, disc, false, true, &run, NULL);
+    assert(!strcmp(run.ace_spec, "off"));
+    player_play_config_session(&app->settings, disc, false, false, &run, NULL);
+    assert(!strncmp(run.ace_spec, off, strlen(off)) && !strcmp(run.ace_spec + strlen(off), ";tweaks=bright_dot"));
+    nk_title_catalog_clear_overlay();
+    player_play_config_session(&app->settings, disc, false, false, &run, NULL);
+    assert(!strcmp(run.ace_spec, off));
+    assert(nk_title_catalog_register_overlay(&games[0]));
+    player_app_enhanced_page_set_part(app, PLAYER_PART_COUNT, 0);
+    assert(player_app_save_settings(app, path) == NK_OK);
+    char *text = read_text_file(path);
+    assert(text && !strstr(text, "tweaks"));
+    free(text);
+    write_text_file(path, "{\"schema_version\":2,\"title_play\":{\"TEST04964\":"
+                          "{\"mode\":\"ace\",\"tweaks\":[\"bright_dot\",false]}}}");
+    assert(player_app_load_settings(app, path) == NK_OK);
+    player_play_config_session(&app->settings, disc, false, false, &run, NULL);
+    assert(!strcmp(run.ace_spec, off));
+    nk_title_catalog_clear_overlay();
+    remove(path);
+    free(app);
+    puts("PASS: Ace switches stay with the game");
+}
+
 static void test_play_mode_stick_settings(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800];
@@ -40971,6 +41038,13 @@ static void test_play_mode_stick_settings(void) {
         memset(app, 0, sizeof(*app));
         assert(player_app_load_settings(app, path) == NK_OK);
         nk_title_catalog_clear_overlay();
+
+        snprintf(manifest, sizeof(manifest), overlay_fmt, "dot-game", "TEST04964",
+                 ",\"tweaks\":[{\"id\":\"bright_dot\",\"title\":\"Dot\",\"description\":\"Light it.\"}]");
+        write_text_file(mpath, manifest);
+        assert(nk_title_manifest_load_overlay(mpath, err, sizeof(err)));
+        NkTitleTweak rows[NK_TITLE_MAX_TWEAKS];
+        assert(player_title_tweaks("TEST04964", rows) == 1 && !strcmp(rows[0].id, "bright_dot"));
 
         snprintf(manifest, sizeof(manifest), overlay_fmt, "stick-overlay-check", "TEST92011", input_40);
         write_text_file(mpath, manifest);
@@ -58986,7 +59060,9 @@ static int run_player_state_test(int argc, char **argv) {
     test_fixture_program_waits_for_its_name();
     test_outside_python_is_told_apart();
 #endif
+    test_title_tweaks();
     if (ace_declarations_only) {
+        test_play_mode_stick_settings();
         test_title_package_switches_and_notices();
         test_live_ace_declarations();
         return 0;

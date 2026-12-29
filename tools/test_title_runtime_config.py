@@ -402,6 +402,75 @@ class DispatchReadsNoTitleConfiguration(unittest.TestCase):
 
 
 class GeneratedConfiguration(unittest.TestCase):
+    def test_synthetic_title_switch(self) -> None:
+        # Enhancement Contract 5 and 10.1. The hook belongs to the synthetic game.
+        import title_catalog_codegen
+
+        game = json.loads(FIXTURE_B.read_text(encoding="utf-8"))
+        before = title_runtime_config.bindings_from_manifest(game)
+        game["tweaks"] = [{"id": "bright_dot", "title": 'Light "A"', "description": "Light the dot."}]
+        config = title_runtime_config.bindings_from_manifest(game)
+        self.assertNotEqual(title_runtime_config.config_digest(before), title_runtime_config.config_digest(config))
+        harness = r"""
+#include "ace.h"
+#include "title_config.h"
+#include "nk_title_catalog.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void hook(unsigned char *picture, unsigned char *sound) {
+    if (ace_tweak_on("bright_dot")) {
+        picture[1] = 255;
+        sound[0] = 0;
+    }
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    const NkTitleEntry *entry = nk_title_catalog_entries;
+    assert(entry->tweak_count == 1 && !strcmp(entry->tweaks[0].title, "Light \"A\""));
+    assert(!strcmp(entry->tweaks[0].id, "bright_dot"));
+    const unsigned char input[] = {1, 2, 3, 4, 5, 6};
+    unsigned char frame[4], sound[2];
+    memcpy(frame, input, sizeof(frame));
+    memcpy(sound, input + sizeof(frame), sizeof(sound));
+    (void)ace_init_spec(argv[1], NULL);
+    assert(!ace_tweak_on("bright_dot"));
+    if (!ace_start_tweaks(sr_title_config_tweaks())) {
+        assert(!ace_tweak_on("bright_dot"));
+        return 1;
+    }
+    assert(!ace_tweak_on("dot") && !ace_tweak_on("bright") && !ace_tweak_on(NULL));
+    hook(frame, sound);
+    if (!strcmp(argv[1], "off")) {
+        assert(!memcmp(frame, input, sizeof(frame)));
+        assert(!memcmp(sound, input + sizeof(frame), sizeof(sound)));
+    }
+    printf("%d %d %d %d %d %d\n", frame[0], frame[1], frame[2], frame[3], sound[0], sound[1]);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            (tmp / "sr_title_config.h").write_text(title_runtime_config.render_header(config), encoding="utf-8")
+            for suffix, render in (("h", title_catalog_codegen.generate_header),
+                                   ("c", title_catalog_codegen.generate_source)):
+                (tmp / f"nk_title_catalog.{suffix}").write_text(render("test", [game]), encoding="utf-8")
+            exe = tmp / "dot.exe"
+            subprocess.run(["gcc", "-std=c99", "-Isrc/rt", "-I", folder, "src/rt/ace.c", "src/rt/title_config.c",
+                            str(tmp / "nk_title_catalog.c"), "-x", "c", "-", "-o", str(exe)],
+                           input=harness, text=True, check=True, cwd=ROOT)
+            base = "v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+            plain = "1 2 3 4 5 6"
+            for line, output in (("off", plain), (base, plain), (base + ";tweaks=bright_dot", "1 255 3 4 0 6")):
+                run = subprocess.run([str(exe), line], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, output + "\n")
+            refused = subprocess.run([str(exe), base + ";tweaks=bright_dot,missing"], capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("does not declare switch missing", refused.stderr)
+            self.assertEqual(refused.stdout, "")
+
     def test_generic_configuration_disables_every_binding(self) -> None:
         config = title_runtime_config.bindings_from_manifest(None)
         self.assertEqual(config["source_id"], "none")

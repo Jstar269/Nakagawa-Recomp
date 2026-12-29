@@ -13,6 +13,9 @@
 extern "C" {
 #endif
 
+/* The manifest and saved choices use the same switch names. */
+bool nk_title_tweak_id_valid(const char *id);
+
 /* Security Limit Classification:
  * The 256 KB manifest ceiling is NOT a PSP hardware or UMD format limit.
  * LIMIT_CLASS = PRODUCT_SECURITY_POLICY

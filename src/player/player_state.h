@@ -611,6 +611,11 @@ typedef enum {
     PLAYER_ACE_OFFER_SHOWN
 } PlayerAceOffer;
 
+typedef struct {
+    int count;
+    char ids[NK_TITLE_MAX_TWEAKS][NK_TWEAK_ID_CAP];
+} PlayerTweakChoices;
+
 /* A title's own choices and whether it has had its introduction to Ace. */
 typedef struct {
     char key[PLAYER_DISC_ID_KEY_LEN];
@@ -623,6 +628,7 @@ typedef struct {
                                       library (player_settings_enhanced_render_scale) */
     bool music_pack;
     PlayerAceOffer ace_offer;
+    PlayerTweakChoices tweaks;
 } PlayerTitlePlay;
 
 /* A title's texture pack (docs/ENHANCEMENT_CONTRACT.md 10.12): the folder the player chose for it,
@@ -670,6 +676,7 @@ typedef struct {
     bool on;                   /* Enhanced or Ace: the launch line is not "off" */
     int part[PLAYER_PART_COUNT];
     bool logic_60;             /* Ace with its 60 FPS game logic on (the package may be gone) */
+    PlayerTweakChoices tweaks;
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
     int render_scale;          /* the render scale the session runs at, when on: the title's own,
@@ -4309,6 +4316,8 @@ bool player_app_take_ace_offer(PlayerApp *app, int game_index);
 void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);
 /* Sets the library part to `value_index`, or a title part to its index; -1 clears a title's
  * override and follows the library. Values use player_enhanced_part(part)->values. */
+int player_title_tweaks(const char *disc_id, NkTitleTweak *rows);
+bool player_title_tweak_on(const PlayerTitlePlay *title, const char *id);
 void player_app_enhanced_page_set_part(PlayerApp *app, int part, int value_index);
 /* The title's own value for a part: -1 follows the library. */
 int player_app_title_part(const PlayerApp *app, int game_index, int part);

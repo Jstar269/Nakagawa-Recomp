@@ -98,6 +98,24 @@ static void cell_parse(void) {
     CHECK(ace_parse("v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;tier=ace",
                     &c, why, sizeof(why)) == 1 && c.on && c.tier == ACE_TIER_ACE,
           "tier=ace names an Ace run");
+    /* Title switches, Enhancement Contract 10.1. */
+    {
+        static const char base[] = "v1;tier=ace;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+        char spec[ACE_SPEC_MAX], out[ACE_SPEC_MAX];
+        snprintf(spec, sizeof(spec), "%s;tweaks=bright_dot,fast", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) && ace_format(&c, out, sizeof(out)) &&
+              !strcmp(out, spec), "title switches round trip (%s)", why);
+        c.tier = ACE_TIER_ENHANCED;
+        CHECK(ace_format(&c, out, sizeof(out)) && !strstr(out, "tweaks="), "no switches in Enhanced");
+        const char *bad[] = {"", "a,", ",a", "a,,b", "a,a", "a,b,c,d,e,f,g,h,i",
+                             "a=b", "X", "123", "abcdefghijklmnop", "a;tweaks=b"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(spec, sizeof(spec), "%s;tweaks=%s", base, bad[i]);
+            CHECK(!ace_parse(spec, &c, why, sizeof(why)), "bad switches: %s", bad[i]);
+        }
+        snprintf(spec, sizeof(spec), "%s;tweaks=bright_dot", k_good);
+        CHECK(!ace_parse(spec, &c, why, sizeof(why)), "title switches need Ace");
+    }
     /* cull (contract 11.3.6): optional, a missing key and cull=off are both off, cull=on needs an Ace
        line, and a line without it formats as before. */
     {
@@ -747,7 +765,8 @@ static void cell_parse(void) {
           "duplicate key" },
         { "v1;tier=ace;af=16;text=on;readout=off;notice=on;smooth=off;sas=off;tess=off;twin=off", "missing key" },
         { "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;" ACE_TEST_X40
-          ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40,
+          ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40
+          ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40 ACE_TEST_X40,
           "line too long" },
         /* sas (#2054): required like every key, off or sinc, and nothing else. */
         { "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off", "missing key" },
@@ -786,7 +805,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "" }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -838,22 +857,25 @@ static void cell_parse(void) {
     {
         const AceConfig l = { .on = 1, .af = 16, .wide = ACE_WIDE_FILL,
                               .wide_shape = ACE_WIDE_SHAPE_21_9,
-                              .smooth = ACE_SMOOTH_MATCH, .tier = ACE_TIER_ENHANCED,
+                              .smooth = ACE_SMOOTH_MATCH, .tier = ACE_TIER_ACE,
                               .sas = ACE_SAS_SINC, .cull = 1, .stick = ACE_STICK_COUNTS_MAX,
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
                               .texpack = 1, .pad = 1, .shadow = ACE_SHADOW_SOFT,
                               .texscale = ACE_TEXSCALE_MAX, .smart2d = 1, .lines = 1,
-                              .files = 1, .captions = 1 };
-        char longest[512];
+                              .files = 1, .captions = 1,
+                              .tweaks = "abcdefghijklmn0,abcdefghijklmn1,abcdefghijklmn2,abcdefghijklmn3,abcdefghijklmn4,abcdefghijklmn5,abcdefghijklmn6,abcdefghijklmn7" };
+        char longest[ACE_SPEC_MAX];
         const size_t longest_len = ace_longest_line(longest, sizeof(longest));
+        /* Only Ace can carry switches. The table budgets for the longer tier name. */
+        const size_t ace_len = longest_len - (strlen("enhanced") - strlen("ace"));
         char edge[ACE_SPEC_MAX + 1];
         CHECK(longest_len > 0 && ace_format(&l, line, sizeof(line)) &&
-              strlen(line) == longest_len,
+              strlen(line) == ace_len,
               "ace_format writes the key table's longest line at its length (%s; %s, %zu)", line,
               longest, longest_len);
         CHECK(longest_len < ACE_SPEC_MAX, "the longest line (%zu characters) fits in ACE_SPEC_MAX",
               longest_len);
-        CHECK(ace_format(&l, line, longest_len) == 0,
+        CHECK(ace_format(&l, line, ace_len) == 0,
               "a buffer one short of the longest line is refused");
         CHECK(longest_len + 5 < ACE_SPEC_MAX, "a later key still has room after the longest line");
         if (longest_len + 5 >= ACE_SPEC_MAX) return;

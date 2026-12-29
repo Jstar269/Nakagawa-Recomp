@@ -140,7 +140,7 @@ typedef struct {
     /* SR_ACE, as long as src/rt/ace.h ACE_SPEC_MAX. The core builds without src/rt on its include
        path, so src/player/player_state.c, which fills it and includes both headers, checks the
        two sizes agree at compile time. */
-    char ace_spec[384];
+    char ace_spec[576];
     char ace_report_path[NK_MAX_PATH];
     /* The title's texture pack (docs/ENHANCEMENT_CONTRACT.md 10.12), exported as SR_TEX_REPLACE
        only while ace_spec carries texpack=on, and empty otherwise, so an inherited folder can

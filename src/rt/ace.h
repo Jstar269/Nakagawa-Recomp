@@ -63,7 +63,10 @@
    flight recorder's (its schema's maxLength is ACE_SPEC_MAX - 1). ace-selftest and the player's
    state test check that the longest line has room for eight more keys of its average length; a
    longer line is refused ("line too long"), never cut. */
-#define ACE_SPEC_MAX 384
+#define ACE_SPEC_MAX 576  /* includes eight title IDs and room for eight more keys */
+/* Same as the manifest. Each ID takes one slot including its comma or final NUL. */
+#define ACE_TWEAK_MAX 8
+#define ACE_TWEAK_ID_CAP 16
 /* ace_feature_words with every part on, terminator included. ace-selftest turns every part on and
    fails when the words, or the launch line in ACE_SPEC_MAX, would no longer fit, or when eight
    more words of their average length would not. */
@@ -155,6 +158,7 @@ typedef struct {
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
     int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
                         above 1x (guest-visible, 10.29 and 11.3.14) */
+    char tweaks[ACE_TWEAK_MAX * ACE_TWEAK_ID_CAP];
 } AceConfig;
 
 typedef enum {
@@ -220,6 +224,9 @@ extern int g_timing_package_on;
  * Returns g_ace_on. ace_init_spec initializes a given line without reading the environment.
  * A retired variable that is set (ace_retired_env) stops the run first: the named line and exit 1. */
 int ace_init_from_env(void);
+/* Check every request against the build before running any hook. */
+int ace_start_tweaks(const char *const *declared);
+int ace_tweak_on(const char *id);
 /* ---- Nakagawa Lite (#3492) ------------------------------------------------------------------ */
 
 /* A Lite build (SR_LITE_PROFILE, `make LITE_PROFILE=1`) is one game whose settings are fixed when

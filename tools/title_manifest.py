@@ -58,8 +58,18 @@ ROOT_KEYS = {
     "modules", "filesystem", "hle_profile", "feature_requirements",
     "compatibility_manifest", "verification_profile", "codegen_profile", "notes",
     "runtime_contract", "profile_zero", "runtime_bindings", "game_name",
-    "required_runtime_bindings", "input",
+    "required_runtime_bindings", "input", "tweaks",
 }
+
+# Eight rows per game. IDs fit the launch line, labels and help fit the settings panel.
+MAX_TWEAKS = 8
+TWEAK_ID_MAX = 15
+TWEAK_TITLE_MAX = 48
+TWEAK_DESCRIPTION_MAX = 160
+ACE_KEYS = (
+    "af text readout notice wide smooth sas tess twin tier stick load depth ssaa peak glyphs "
+    "cull mips texpack pad shadow texscale smart2d files captions lines wideshape tweaks"
+).split()
 
 #: The shapes of a stick dead zone a title may declare under $.input.analog_dead_zone, and
 #: the range of its size in the title's own centred counts (-127..127 per axis).
@@ -1114,6 +1124,28 @@ def enforce_required_runtime_bindings(required: list[str], bindings: dict[str, A
          + " (configure them under $.runtime_bindings, or drop the requirement)")
 
 
+def validate_tweaks(value: Any) -> list[dict[str, str]]:
+    rows = []
+    seen = set()
+    for i, item in enumerate(array(value, "$.tweaks", MAX_TWEAKS)):
+        path = f"$.tweaks[{i}]"
+        fields = {"id", "title", "description"}
+        row = obj(item, path, fields)
+        require(row, path, "id", "title", "description")
+        name = text(row["id"], f"{path}.id", TWEAK_ID_MAX)
+        if not re.fullmatch("[a-z][a-z0-9_]*", name) or name in ACE_KEYS:
+            fail(f"{path}.id", "invalid or reserved switch id")
+        if name in seen:
+            fail(f"{path}.id", "duplicate switch id")
+        seen.add(name)
+        rows.append({
+            "id": name,
+            "title": _build_text(row["title"], f"{path}.title", TWEAK_TITLE_MAX),
+            "description": _build_text(row["description"], f"{path}.description", TWEAK_DESCRIPTION_MAX),
+        })
+    return rows
+
+
 def validate_input(value: Any, path: str) -> dict[str, Any]:
     """$.input: how the title reads its controls, for host input that adapts to it."""
     value = obj(value, path, {"analog_dead_zone"})
@@ -1198,6 +1230,8 @@ def validate_manifest(value: Any) -> dict[str, Any]:
         if "runtime_contract" not in result or result["runtime_contract"]["profile_id"] != "profile-zero-v1":
             fail("$.profile_zero", "requires runtime_contract.profile_id=profile-zero-v1")
         result["profile_zero"] = validate_profile_zero(value["profile_zero"], "$.profile_zero")
+    if "tweaks" in value:
+        result["tweaks"] = validate_tweaks(value["tweaks"])
     if "input" in value:
         result["input"] = validate_input(value["input"], "$.input")
     if "notes" in value:

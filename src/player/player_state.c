@@ -2231,10 +2231,12 @@ static void title_play_blank(PlayerTitlePlay *entry) {
     entry->logic_60 = -1;
     entry->render_scale = 0;
     entry->ace_offer = PLAYER_ACE_OFFER_NONE;
+    memset(&entry->tweaks, 0, sizeof(entry->tweaks));
 }
 
 static bool title_play_differs(const PlayerTitlePlay *t) {
     if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->render_scale || t->ace_offer || t->music_pack) return true;
+    if (t->tweaks.count) return true;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         if (t->part[p] >= 0) return true;
     }
@@ -2355,6 +2357,24 @@ static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhan
     play_settings_read_titles(settings, titles);
 }
 
+bool player_title_tweak_on(const PlayerTitlePlay *title, const char *id) {
+    for (int i = 0; title && i < title->tweaks.count; i++)
+        if (!strcmp(title->tweaks.ids[i], id)) return true;
+    return false;
+}
+
+static void read_title_tweaks(PlayerTitlePlay *title, const NkJsonNode *node) {
+    if (!nk_json_is_array(node) || node->u.arr.count > NK_TITLE_MAX_TWEAKS) return;
+    for (size_t i = 0; i < node->u.arr.count; i++) {
+        const char *id = nk_json_get_whole_string(node->u.arr.items[i]);
+        if (!nk_title_tweak_id_valid(id) || player_title_tweak_on(title, id)) {
+            title->tweaks.count = 0;
+            return;
+        }
+        strcpy(title->tweaks.ids[title->tweaks.count++], id);
+    }
+}
+
 /* Reads the "title_play" map, with or without an "enhanced" block: a file that names a title's
    mode but not the library's keeps the library's fresh defaults and still honours the title's
    choice (a launcher that writes only "title_play/<ID>/mode" relies on it). */
@@ -2371,6 +2391,7 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
         entry.mode = play_mode_from_word(nk_json_get_string(nk_json_obj_get(member->val, "mode")));
         const char *music = nk_json_get_string(nk_json_obj_get(member->val, "music_pack"));
         entry.music_pack = music && strcmp(music, "on") == 0;
+        read_title_tweaks(&entry, nk_json_obj_get(member->val, "tweaks"));
         const char *offer = nk_json_get_string(nk_json_obj_get(member->val, "ace_offer"));
         if (offer && strcmp(offer, "pending") == 0) entry.ace_offer = PLAYER_ACE_OFFER_PENDING;
         if (offer && strcmp(offer, "shown") == 0) entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
@@ -3126,6 +3147,14 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
             }
         }
         if (t->music_pack) fprintf(f, ", \"music_pack\": \"on\"");
+        if (t->tweaks.count) {
+            fprintf(f, ", \"tweaks\": [");
+            for (int j = 0; j < t->tweaks.count; j++) {
+                if (j) fprintf(f, ", ");
+                settings_write_json_string(f, t->tweaks.ids[j]);
+            }
+            fprintf(f, "]");
+        }
         if (t->logic_60 >= 0) fprintf(f, ", \"logic_60\": \"off\"");
         if (t->render_scale) fprintf(f, ", \"render_scale\": %d", t->render_scale);
         if (t->ace_offer) {
@@ -5573,10 +5602,21 @@ static void player_scan_unread_packages(const char *user_root, const GameRecord 
     }
 }
 
+/* Copy the labels while the catalog still owns them. NULL asks for the count alone. */
+int player_title_tweaks(const char *disc_id, NkTitleTweak *rows) {
+    nk_title_catalog_lock();
+    const NkTitleEntry *entry = nk_title_catalog_find_by_disc_id_locked(disc_id);
+    int count = entry ? entry->tweak_count : 0;
+    if (rows && count) memcpy(rows, entry->tweaks, (size_t)count * sizeof(*rows));
+    nk_title_catalog_unlock();
+    return count;
+}
+
 bool player_app_title_has_ace(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const PlayerTitleEnhancement *packages = &app->title_enhancements[game_index];
-    return packages->available || packages->cull_offers_ace;
+    return packages->available || packages->cull_offers_ace ||
+           player_title_tweaks(app->games[game_index].disc_id, NULL) > 0;
 }
 
 /* Section 11.2 item 5 of docs/ENHANCEMENT_CONTRACT.md, a per-title off switch carried in a
@@ -6000,6 +6040,12 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
         nk_title_catalog_lock();
         const NkTitleEntry *entry = nk_title_catalog_find_by_disc_id_locked(disc_id);
         out->stick_counts = entry ? entry->analog_dead_zone_counts : 0;
+        if (entry && out->chosen == PLAYER_PLAY_ACE) {
+            for (int i = 0; i < entry->tweak_count; i++) {
+                const char *id = entry->tweaks[i].id;
+                if (player_title_tweak_on(title, id)) strcpy(out->tweaks.ids[out->tweaks.count++], id);
+            }
+        }
         nk_title_catalog_unlock();
     }
 }
@@ -6158,6 +6204,11 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     /* Smooth lines are an Ace item (contract 11.3.14): lines=smooth just before cull. */
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_LINES] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_LINES)) return false;
+    }
+    if (play->mode == PLAYER_PLAY_ACE) {
+        for (int i = 0; i < play->tweaks.count; i++)
+            if (!launch_line_append(out, cap, &used, "%s%s", i ? "," : ";tweaks=", play->tweaks.ids[i]))
+                return false;
     }
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_CULL] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CULL)) return false;
@@ -7025,7 +7076,29 @@ void player_app_cycle_title_part(PlayerApp *app, int game_index, int part) {
 
 static bool player_app_enhanced_page_is_title(const PlayerApp *app);
 
+/* A switch has no library value. Rebuild in manifest order so removed IDs take no slots. */
+static void set_title_tweak(PlayerApp *app, int index, int choice) {
+    int game = player_app_enhanced_page_title(app);
+    PlayerTitlePlay entry;
+    NkTitleTweak rows[NK_TITLE_MAX_TWEAKS];
+    if (game < 0 || !title_play_entry(app, game, &entry) || entry.mode != PLAYER_PLAY_ACE) return;
+    int count = player_title_tweaks(entry.key, rows);
+    if (index < 0 || index >= count || choice < -1 || choice > 1) return;
+    PlayerTweakChoices next = {0};
+    for (int i = 0; i < count; i++) {
+        bool on = player_title_tweak_on(&entry, rows[i].id);
+        if (i == index) on = choice < 0 ? !on : choice == 1;
+        if (on) strcpy(next.ids[next.count++], rows[i].id);
+    }
+    entry.tweaks = next;
+    if (player_app_title_play_store(app, &entry)) maybe_persist_settings(app);
+}
+
 void player_app_enhanced_page_set_part(PlayerApp *app, int part, int value_index) {
+    if (part >= PLAYER_PART_COUNT) {
+        if (value_index >= 0) set_title_tweak(app, part - PLAYER_PART_COUNT, value_index);
+        return;
+    }
     const PlayerEnhancedPartInfo *info = player_enhanced_part(part);
     int title = player_app_enhanced_page_title(app);
     if (!app || !info || value_index < -1 || value_index >= info->value_count) return;
@@ -7176,6 +7249,10 @@ void player_app_clear_enhanced_page_pack(PlayerApp *app) {
 }
 
 void player_app_enhanced_page_cycle_part(PlayerApp *app, int part) {
+    if (part >= PLAYER_PART_COUNT) {
+        set_title_tweak(app, part - PLAYER_PART_COUNT, -1);
+        return;
+    }
     int title = player_app_enhanced_page_title(app);
     if (title >= 0) player_app_cycle_title_part(app, title, part);
     else if (player_app_enhanced_page_is_title(app)) player_app_close_enhanced_page(app);

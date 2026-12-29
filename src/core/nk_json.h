@@ -39,6 +39,7 @@ typedef struct {
 
 struct NkJsonNode {
     NkJsonType type;
+    bool string_cut; /* A value contained U+0000. Its C string holds only the prefix. */
     union {
         bool bool_val;
         NkJsonNumber num;
@@ -119,6 +120,9 @@ bool nk_json_is_array(const NkJsonNode *node);
 bool nk_json_is_object(const NkJsonNode *node);
 
 const char *nk_json_get_string(const NkJsonNode *node);
+static inline const char *nk_json_get_whole_string(const NkJsonNode *node) {
+    return node && !node->string_cut ? nk_json_get_string(node) : NULL;
+}
 bool nk_json_get_bool(const NkJsonNode *node, bool *out_val);
 bool nk_json_get_number(const NkJsonNode *node, double *out_val);
 bool nk_json_get_int64(const NkJsonNode *node, int64_t *out_val);

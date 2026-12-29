@@ -590,9 +590,61 @@ typedef struct ManifestParse {
     bool has_font_feature;
     bool has_psmf_feature;
     uint8_t analog_dead_zone_counts;
+    NkTitleTweak tweaks[NK_TITLE_MAX_TWEAKS];
+    int tweak_count;
     uint32_t expected_file_count;
     uint32_t fallback_entry;
 } ManifestParse;
+
+bool nk_title_tweak_id_valid(const char *id) {
+    static const char *const reserved[] = {NK_TWEAK_RESERVED};
+    if (!id || *id < 'a' || *id > 'z') return false;
+    for (size_t i = 1; id[i]; i++) {
+        char c = id[i];
+        if (i >= NK_TWEAK_ID_CAP - 1 || !((c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_')) return false;
+    }
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++)
+        if (!strcmp(id, reserved[i])) return false;
+    return true;
+}
+
+static bool manifest_parse_tweaks(ManifestParse *mp, const JsonNode *rows) {
+    static const char *const keys[] = {"id", "title", "description", NULL};
+    if (!rows) return true;
+    if (rows->type != JSON_ARRAY || rows->u.arr.count > NK_TITLE_MAX_TWEAKS) {
+        if (mp->error_buf) snprintf(mp->error_buf, mp->error_buf_len,
+                                    "$.tweaks: expected up to %d switches", NK_TITLE_MAX_TWEAKS);
+        return false;
+    }
+    for (size_t i = 0; i < rows->u.arr.count; i++) {
+        JsonNode *item = rows->u.arr.items[i];
+        NkTitleTweak *row = &mp->tweaks[i];
+        char path[48];
+        snprintf(path, sizeof(path), "$.tweaks[%zu]", i);
+        if (!check_object_keys(item, path, keys, keys, mp->error_buf, mp->error_buf_len)) return false;
+        const char *id = nk_json_get_whole_string(obj_get(item, "id"));
+        const char *title = nk_json_get_whole_string(obj_get(item, "title"));
+        const char *description = nk_json_get_whole_string(obj_get(item, "description"));
+        const char *problem = NULL;
+        if (!nk_title_tweak_id_valid(id)) problem = "invalid or reserved switch id";
+        else if (!is_build_text(title, sizeof(row->title) - 1)) problem = "invalid switch title";
+        else if (!is_build_text(description, sizeof(row->description) - 1)) problem = "invalid switch description";
+        else {
+            for (size_t j = 0; j < i; j++)
+                if (!strcmp(mp->tweaks[j].id, id)) problem = "duplicate switch id";
+        }
+        if (problem) {
+            if (mp->error_buf) snprintf(mp->error_buf, mp->error_buf_len, "%s: %s", path, problem);
+            return false;
+        }
+        strcpy(row->id, id);
+        strcpy(row->title, title);
+        strcpy(row->description, description);
+        mp->tweak_count++;
+    }
+    return true;
+}
 
 /* Root keys, schema version, id, names and kind (checks 1-5). */
 static bool manifest_parse_identity(ManifestParse *mp) {
@@ -604,7 +656,7 @@ static bool manifest_parse_identity(ManifestParse *mp) {
         "schema_version", "id", "display_name", "kind", "disc", "executable",
         "modules", "filesystem", "hle_profile", "feature_requirements",
         "compatibility_manifest", "verification_profile", "codegen_profile", "notes",
-        "runtime_contract", "profile_zero", "runtime_bindings", "game_name", "input", NULL
+        "runtime_contract", "profile_zero", "runtime_bindings", "game_name", "input", "tweaks", NULL
     };
     static const char * const required_root_keys[] = {
         "schema_version", "id", "display_name", "kind", "executable",
@@ -1338,6 +1390,7 @@ static bool manifest_parse_optional_fields(ManifestParse *mp) {
        tools/title_manifest.py validate_input's. An overlay carries the value in its own
        entry, as it carries every other field; nothing is merged from a public entry. An
        overlay that declares no input block has none. */
+    if (!manifest_parse_tweaks(mp, obj_get(root, "tweaks"))) return false;
     JsonNode *input_node = obj_get(root, "input");
     if (input_node) {
         static const char * const input_keys[] = {"analog_dead_zone", NULL};
@@ -1584,6 +1637,8 @@ static void manifest_build_slot(const ManifestParse *mp, OverlayStorageSlot *out
     out->requires_font_firmware = mp->has_font_feature;
     out->requires_psmf = mp->has_psmf_feature;
     out->analog_dead_zone_counts = mp->analog_dead_zone_counts;
+    out->entry.tweak_count = mp->tweak_count;
+    memcpy(out->entry.tweaks, mp->tweaks, sizeof(mp->tweaks));
 
     out->module_count = (int)mp->mods_node->u.arr.count;
     for (int i = 0; i < out->module_count; i++) {

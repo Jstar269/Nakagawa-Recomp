@@ -374,7 +374,7 @@ struct PlayerUiNk {
     /* Every part named, with the 60 FPS and smooth-motion words (192) and a culling
        package's problem (PlayerTitleEnhancement.cull_problem, 160, after a 41-character
        sentence): the line is never cut. */
-    char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256 + 64];
+    char ace_line[(PLAYER_PART_COUNT + NK_TITLE_MAX_TWEAKS) * 64 + 192 + 256 + 64];
     char package_notice[PLAYER_PACKAGE_NOTICE_CAP]; /* the open title's unused package files */
     char enhanced_smooth_sentence[160];  /* the Smooth motion row's words under 60 FPS logic */
     char ace_last_session[200];
@@ -384,6 +384,7 @@ struct PlayerUiNk {
     char enhanced_title[160];
     char enhanced_mode[48];
     const char *enhanced_modes[4];
+    NkTitleTweak tweaks[NK_TITLE_MAX_TWEAKS];
     char enhanced_values[PLAYER_UI_ENHANCED_ROWS][48];
     char texpack_value[200];
     char title_render_scale[96];   /* a title's Enhanced page: "Library (2x)", "3x", "3x (held)" */
@@ -674,7 +675,7 @@ struct PlayerUiNk {
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
     char package_notice_reported[PLAYER_PACKAGE_NOTICE_CAP]; /* package_notice as last printed */
-    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256 + 64]; /* ace_line as last printed */
+    char ace_line_reported[(PLAYER_PART_COUNT + NK_TITLE_MAX_TWEAKS) * 64 + 192 + 256 + 64]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
     char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
@@ -1543,7 +1544,7 @@ static double player_ui_display_refresh_hz(SDL_Window *window) {
     return mode != NULL && mode->refresh_rate > 0.0f ? (double)mode->refresh_rate : 0.0;
 }
 
-typedef char player_ui_enhanced_rows_fit[PLAYER_PART_COUNT <= PLAYER_UI_ENHANCED_ROWS ? 1 : -1];
+typedef char player_ui_enhanced_rows_fit[PLAYER_PART_COUNT + NK_TITLE_MAX_TWEAKS <= PLAYER_UI_ENHANCED_ROWS ? 1 : -1];
 typedef struct {
     int part;
     PlayerUiEnhancedGroup group;
@@ -1773,6 +1774,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         PlayerUiEnhancedRow *row = &model->enhanced_rows[model->enhanced_row_count++];
         int library = player_settings_library_part(settings, p);
         row->part = p;
+        row->key = info->key;
         row->group = k_player_ui_enhanced_layout[layout_index].group;
         row->name = info->name;
         row->sentence = info->sentence;
@@ -1887,6 +1889,22 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         }
         if (p == PLAYER_PART_WIDE) wide_shown_on = row->on;
     }
+    if (title >= 0 && chosen == PLAYER_PLAY_ACE) {
+        const char *disc = app->games[title].disc_id;
+        const PlayerTitlePlay *saved = player_settings_title_play(settings, disc);
+        int count = player_title_tweaks(disc, player->tweaks);
+        for (int i = 0; i < count; i++) {
+            const NkTitleTweak *tweak = &player->tweaks[i];
+            bool on = player_title_tweak_on(saved, tweak->id);
+            PlayerUiEnhancedRow *row = &model->enhanced_rows[model->enhanced_row_count++];
+            *row = (PlayerUiEnhancedRow){
+                .part = PLAYER_PART_COUNT + i, .group = PLAYER_UI_ENHANCED_GROUP_ADVANCED,
+                .key = tweak->id, .name = tweak->title, .sentence = tweak->description, .tag = NK_UI_STR(ADAPTER_ACE_ONLY),
+                .value = on ? NK_UI_STR(SETTINGS_ON) : NK_UI_STR(SETTINGS_OFF),
+                .on = on, .stored_on = on, .selected_index = on, .label_count = 2
+            };
+        }
+    }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
         /* Whose page it is, its play mode and each row's value, as drawn; printed on change. */
@@ -1897,7 +1915,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         for (int p = 0; p < (int)model->enhanced_row_count && used > 0 &&
                         (size_t)used < sizeof(line); p++) {
             used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s=%s",
-                             player_enhanced_part(model->enhanced_rows[p].part)->key,
+                             model->enhanced_rows[p].key,
                              model->enhanced_rows[p].value);
         }
         if (model->render_scale_value != NULL && used > 0 && (size_t)used < sizeof(line)) {
@@ -1920,7 +1938,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             if (used > 0 && (size_t)used < sizeof(line) &&
                 player_app_title_part_missing(app, title, row->part)[0]) {
                 used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s_missing=%s",
-                                 player_enhanced_part(row->part)->key, row->sentence);
+                                 row->key, row->sentence);
             }
         }
         if (strcmp(line, player->enhanced_reported) != 0) {
@@ -1948,7 +1966,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 used += (size_t)n;
             }
             {
-                const char *key = player_enhanced_part(row->part)->key;
+                const char *key = row->key;
                 int n = snprintf(groups + used, sizeof(groups) - used, "%s", key);
                 if (n < 0 || (size_t)n >= sizeof(groups) - used) break;
                 used += (size_t)n;
@@ -6883,7 +6901,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
                         : out->with_cheats ? NK_UI_STR(ADAPTER_TITLE_CHEATS_DESCRIPTION) : "";
     } else {
         /* Every part: each as long as its part[64], with the ", " before it. */
-        char words[PLAYER_PART_COUNT * (64 + 2)] = "";
+        char words[(PLAYER_PART_COUNT + NK_TITLE_MAX_TWEAKS) * (64 + 2)] = "";
         size_t used = 0;
         size_t count = 0;
         for (int p = 0; p < PLAYER_PART_COUNT; p++) {
@@ -6912,6 +6930,18 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             if (n < 0 || used + (size_t)n >= sizeof(words)) break;
             used += (size_t)n;
             count++;
+        }
+        if (play.tweaks.count) {
+            int rows = player_title_tweaks(game->disc_id, player->tweaks);
+            const PlayerTitlePlay *saved = player_settings_title_play(&app->settings, game->disc_id);
+            for (int i = 0; i < rows; i++) {
+                if (!player_title_tweak_on(saved, player->tweaks[i].id)) continue;
+                int n = snprintf(words + used, sizeof(words) - used, "%s%s", count ? ", " : "",
+                                 player->tweaks[i].title);
+                if (n < 0 || used + (size_t)n >= sizeof(words)) break;
+                used += (size_t)n;
+                count++;
+            }
         }
         bool ace = play.mode == PLAYER_PLAY_ACE;
         /* Smooth motion turned on, but off for this launch: the line says why (contract

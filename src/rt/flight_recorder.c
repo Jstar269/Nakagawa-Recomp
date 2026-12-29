@@ -627,7 +627,7 @@ void sr_flight_set_enhancements(const char *ace_line) {
     for (; ace_line && ace_line[n] && n + 1 < sizeof(s_flight_ace); n++) {
         char ch = ace_line[n];
         int plain = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == ';' || ch == '=' ||
-                    ch == ':';
+                    ch == ':' || ch == ',' || ch == '_';
         s_flight_ace[n] = plain ? ch : '?';
     }
     s_flight_ace[n] = '\0';

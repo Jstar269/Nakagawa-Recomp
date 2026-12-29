@@ -463,6 +463,33 @@ class TitleManifestParityTests(unittest.TestCase):
                             self.assertIn(f"{field}.load_address_evidence: unsupported evidence class", output)
                         self.assertIn("allowed: " + ", ".join(allowed), c_out)
 
+    def test_title_tweaks(self):
+        # Issue 4964 and Enhancement Contract 10.1. One corpus for both readers.
+        base = json.loads((ROOT / "assets/titles/synthetic.json").read_text(encoding="utf-8"))
+        row = {"id": "bright_dot", "title": "Bright dot", "description": "Light the dot."}
+        eight = [dict(row, id=f"dot{i}") for i in range(8)]
+        valid = [[], [row], eight, [dict(row, id="a" * 15, title="x" * 48, description="y" * 160)]]
+        invalid = [None, True, {}, "on", [1], [{}], [row, row], [*eight, row],
+                   [dict(row, default=False)], [dict(row, default=True)], [dict(row, extra=1)]]
+        for key in row:
+            invalid.extend([[dict(row, **{key: value})] for value in
+                            (None, [], 1, True, "", " x", "x ", "a\nb", "a\0b", "a\x7fb", "a\u202eb", "x" * 10240)])
+        source = (ROOT / "src/rt/ace.c").read_text(encoding="utf-8")
+        keys = re.findall(r'\{"(\w+)", ACE_KEY_', source)
+        self.assertIn("tier", keys)
+        invalid.extend([[dict(row, id=name)] for name in
+                        (*keys, "tweaks", "1x", "UP", "a,b", "x;y", "a=b", "x" * 16)])
+        invalid.extend([[dict(row, title="x" * 49)], [dict(row, description="x" * 161)]])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tweaks.json"
+            for expected, cases in ((True, valid), (False, invalid)):
+                for index, tweaks in enumerate(cases):
+                    with self.subTest(expected=expected, index=index):
+                        path.write_text(json.dumps(dict(base, tweaks=tweaks)), encoding="utf-8")
+                        py, why = self._run_python(path)
+                        native, detail = self._run_native(path, allow_override=True)
+                        self.assertEqual((py, native), (expected, expected), f"{why} / {detail}")
+
     def test_input_dead_zone_accepts_and_rejects_with_native_python_parity(self):
         base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
         base["input"] = {"analog_dead_zone": {"shape": "square", "counts": 64}}

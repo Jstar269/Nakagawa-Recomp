@@ -25,6 +25,16 @@
 #error "generated title runtime configuration uses an unsupported schema version"
 #endif
 
+const char *const *sr_title_config_tweaks(void) {
+    static const char *const ids[] = {
+#ifdef SR_TITLE_CONFIG_TWEAKS
+        SR_TITLE_CONFIG_TWEAKS,
+#endif
+        NULL
+    };
+    return ids;
+}
+
 /* Guest PRX modules: the same manifest list the recompiler used for GAME_EXTRA_ELFS, so code
  * and data agree on one placement per module -- one address for a fixed module, the guest
  * allocator's choice for a runtime-placed one. Required modules fail closed when the staged

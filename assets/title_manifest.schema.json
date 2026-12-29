@@ -89,6 +89,24 @@
         ]
       }
     },
+    "tweaks": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "description"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,14}$",
+            "not": {"enum": ["af", "text", "readout", "notice", "wide", "smooth", "sas", "tess", "twin", "tier", "stick", "load", "depth", "ssaa", "peak", "glyphs", "cull", "mips", "texpack", "pad", "shadow", "texscale", "smart2d", "files", "captions", "lines", "wideshape", "tweaks"]}
+          },
+          "title": {"type": "string", "maxLength": 48, "pattern": "^[!-~]([ -~]*[!-~])?$"},
+          "description": {"type": "string", "maxLength": 160, "pattern": "^[!-~]([ -~]*[!-~])?$"}
+        }
+      }
+    },
     "input": {
       "$ref": "#/$defs/input"
     },

@@ -694,7 +694,7 @@ that a player turns on or off apart from the 60 FPS game logic. The field is an 
   private declaration, and again by site-map address in a published package (section 5.1), whose site map may give
   one address two names; the publish gate runs the same check. Codegen compares the resolved addresses, whatever
   the names: it refuses a part site whose word is a 60 Hz site's word or the boundary's.
-- **Offered where declared.** The part names are also the title's named switches (#4964): the player keeps each
+- **Offered where declared.** These parts have their own controls. The player keeps each
   value per disc, off by default, and it takes effect at the next start. A game in Ace whose own package declares no
   `soft_shadows` part keeps that row on its options page, and the row says it is not available for this game. The Short
   waits choice of Loading speed is offered only where the package declares `load`. Wider culling (section 9.9) follows the
@@ -1192,7 +1192,7 @@ The owner's rules for the modes, of the same day. "Today" says where the code do
    Late pad sampling warn about gameplay. Smooth motion is off while 60 FPS game logic runs (section 10.5).
 4. **All modes use the same saves.** One made with cheats, or with a part that changes the game, is marked. *Today*
    nothing marks one.
-5. **In an online room everybody plays by the same rules.** 60 FPS game logic and cheats are refused there; fast
+5. **In an online room everybody plays by the same rules.** Game switches, 60 FPS game logic and cheats are refused there. Fast
    forward, Automatic loading and Short waits do nothing (#5841). *Today* two other Ace parts that change what the game
    gets or does, Stick dead zone and Wider culling, are neither refused nor held off.
 6. **Every improvement has its own switch, and the running mode is always visible.** *Today* the picture shows the mode
@@ -1225,7 +1225,7 @@ These are all of them:
   patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Loading speed on
   Automatic, and Fast forward speed while fast forward runs.
 - **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling, Soft shadows,
-  Smooth lines and patched game files (`files=patch`, on a launch line written by hand).
+  Smooth lines, this game's switches and patched game files (`files=patch`, on a launch line written by hand).
 
 A correction that makes every run more like a PSP is no enhancement. It belongs in every mode, Authentic first.
 
@@ -1244,6 +1244,24 @@ development name: `src/rt/ace.h` serves both Enhanced and Ace runs, and the in-g
 Code identifiers that say `ace` mean "Enhanced or Ace"; every name a player reads says Enhanced or Ace.
 
 ### 10.1. The Launch Line
+
+**Game switches (#4964).** A title manifest may list up to eight `tweaks`. Each needs exactly
+`id`, `title` and `description`. The ID starts with a lowercase letter and uses lowercase letters,
+digits and underscores, up to 15 characters. It must be unique and cannot be an SR_ACE key.
+The label and help take 1 to 48 and 1 to 160 printable ASCII characters respectively, with no
+space at either end. These bounds keep the list on the launch line and the text in the settings panel.
+
+A declaration makes Ace available even without a timing package. Choose Ace on the game's page,
+then open Enhanced options > Advanced. Every switch starts off. A change takes effect on the next
+start. Only enabled IDs are saved in `title_play` under the disc ID. Authentic and Enhanced hide
+the rows and ignore these choices. Ace sends only IDs still declared, in manifest order, as one
+`;tweaks=first,second` before `cull`. With none on the line stays unchanged.
+
+The built game's manifest supplies its own ID list. Startup stops and names any requested ID
+missing from that build. Only a title hook or package may use `ace_tweak_on(id)` (section 5).
+With a switch on, Online and Local play refuse the session. Input recordings and replay save
+states keep the same IDs in the optional `tweaks` field of their NKREC header. Replay and load
+refuse a different list. Direct states still refuse Ace.
 
 The launcher always exports `SR_ACE`, so an inherited value cannot opt a launch in: `off` for Authentic, or
 `v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=x2;sas=off;tess=off;twin=off`. `tier` (`enhanced` or `ace`) only names the
@@ -5354,3 +5372,10 @@ The rest of this entry specifies future work.
 5. Four held windows at 30 updates each must raise no `ENHANCEMENT_LOGIC_SLOWED`. Four unheld windows at
    that rate must still warn. Check the HUD, player line, late pad plan, rate report, switch log and totals.
 6. Record and replay across a hold with `SR_DETERMINISTIC_CLOCK=1`. Compare switches and checkpoints.
+
+#### 11.3.17. Game switches (`tweaks`)
+
+Ace only, off by default. The declaration alone changes no guest bytes, VRAM, readbacks, sound,
+timing or I/O speed. Each real hook needs its own entry and evidence under section 11.2.
+The synthetic hook in `tools/test_title_runtime_config.py` lights a dot and mutes one sample.
+No game ships a switch.

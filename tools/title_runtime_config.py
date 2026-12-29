@@ -110,6 +110,7 @@ def bindings_from_manifest(manifest: dict[str, Any] | None) -> dict[str, Any]:
         "source_id": normalized["id"],
         "codegen_profile": normalized.get("codegen_profile", "none"),
         "bindings": block,
+        "tweaks": [row["id"] for row in normalized.get("tweaks", [])],
         # Guest PRX modules: a fixed module is laid out at its manifest load_address by
         # BOTH the recompiler (GAME_EXTRA_ELFS) and the runtime loader; a runtime-placed
         # module has no address and is placed by the guest allocator when the game loads
@@ -138,6 +139,8 @@ def config_digest(config: dict[str, Any]) -> str:
         "bindings": config["bindings"],
         "guest_modules": config.get("guest_modules", []),
     }
+    if config.get("tweaks"):
+        payload["tweaks"] = config["tweaks"]
     rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
 
@@ -230,6 +233,10 @@ def render_header(config: dict[str, Any]) -> str:
         lines.append(f'    SR_TITLE_CFG_GUEST_MODULE("{module["name"]}", "{module["guest_path"]}", '
                      f"0x{module['load_address']:08x}u, {1 if module['required'] else 0}u, "
                      f"{placement}u){tail}")
+
+    if config.get("tweaks"):
+        ids = ", ".join(json.dumps(name) for name in config["tweaks"])
+        lines.append(f"#define SR_TITLE_CONFIG_TWEAKS {ids}")
 
     lines += ["", "#endif /* SR_TITLE_CONFIG_GENERATED_H */", ""]
     return "\n".join(lines)

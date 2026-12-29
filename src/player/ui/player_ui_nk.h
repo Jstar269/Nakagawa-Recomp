@@ -990,7 +990,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 30
+#define PLAYER_UI_ENHANCED_ROWS (30 + NK_TITLE_MAX_TWEAKS)
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -1034,7 +1034,8 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_FF_SPEED, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_LINES, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
 typedef struct {
-    int part;                   /* PlayerEnhancedPart; rows are in visual, not enum, order */
+    int part;                   /* Built-in part, then the title's switches in manifest order */
+    const char *key;
     PlayerUiEnhancedGroup group;
     /* Which of the row's choices is marked: an index into `labels`, after the library's choice
        (index 0) on a title's page. It is the value in `value`: a row that cannot apply marks

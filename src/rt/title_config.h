@@ -44,6 +44,7 @@ typedef struct SrTitleRuntimeConfig {
 
 /* The build's configuration. Never NULL; a generic build reports valid == 0. */
 const SrTitleRuntimeConfig *sr_title_config(void);
+const char *const *sr_title_config_tweaks(void);
 
 /* HST-profile diagnostic opt-in. Returns 1 only when the validated build profile
  * permits the retained title-scoped diagnostics and SR_HLE_DIAGNOSTICS is present;

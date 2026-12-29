@@ -49,7 +49,7 @@ typedef enum {
     ACE_KEY_PAD, ACE_KEY_SHADOW,
     ACE_KEY_TEXSCALE, ACE_KEY_SMART2D,
     ACE_KEY_FILES, ACE_KEY_CAPTIONS,
-    ACE_KEY_WIDESHAPE, ACE_KEY_LINES
+    ACE_KEY_WIDESHAPE, ACE_KEY_LINES, ACE_KEY_TWEAKS
 } AceKey;
 
 static const struct {
@@ -85,6 +85,7 @@ static const struct {
     {"captions", ACE_KEY_CAPTIONS, 0, "on"},
     {"lines", ACE_KEY_LINES, 0, "smooth"},
     {"wideshape", ACE_KEY_WIDESHAPE, 0, "21:9"},
+    {"tweaks", ACE_KEY_TWEAKS, 0, "abcdefghijklmn0,abcdefghijklmn1,abcdefghijklmn2,abcdefghijklmn3,abcdefghijklmn4,abcdefghijklmn5,abcdefghijklmn6,abcdefghijklmn7"},
 };
 
 size_t ace_longest_line(char *out, size_t cap) {
@@ -153,6 +154,32 @@ static int value_stick_counts(const char *v, int *out) {
     return 1;
 }
 
+static int tweak_list_has(const char *list, const char *id, size_t len) {
+    while (*list) {
+        size_t n = strcspn(list, ",");
+        if (n == len && !memcmp(list, id, n)) return 1;
+        list += n;
+        if (*list) list++;
+    }
+    return 0;
+}
+
+static int parse_tweaks(AceConfig *c, const char *value) {
+    size_t used = 0;
+    for (int i = 0; i < ACE_TWEAK_MAX; i++) {
+        size_t n = strcspn(value, ",");
+        if (!n || n >= ACE_TWEAK_ID_CAP || *value < 'a' || *value > 'z' ||
+            strspn(value, "abcdefghijklmnopqrstuvwxyz0123456789_") != n ||
+            tweak_list_has(c->tweaks, value, n)) return 0;
+        if (used) c->tweaks[used++] = ',';
+        memcpy(c->tweaks + used, value, n);
+        used += n;
+        if (!value[n]) return 1;
+        value += n + 1;
+    }
+    return 0;
+}
+
 static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t why_cap,
                           int *explicit_load) {
     enum { KEYS = (int)(sizeof(k_ace_keys) / sizeof(k_ace_keys[0])) };
@@ -189,6 +216,7 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
             seen[k] = 1;
             int ok = 0;
             switch (k_ace_keys[k].key) {
+            case ACE_KEY_TWEAKS: ok = parse_tweaks(&c, v); break;
             case ACE_KEY_AF:
                 ok = strcmp(v, "0") == 0 || strcmp(v, "2") == 0 || strcmp(v, "4") == 0 ||
                      strcmp(v, "8") == 0 || strcmp(v, "16") == 0;
@@ -374,6 +402,7 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
     /* An Ace item (contract 11.3.14). */
     if (c.lines && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "lines needs tier=ace"); return 0; }
     /* An Ace item (contract 11.3.15): the title's own package holds the patches. */
+    if (c.tweaks[0] && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "tweaks need tier=ace"); return 0; }
     if (c.files && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "files needs tier=ace"); return 0; }
     c.on = 1;
     if (out) *out = c;
@@ -496,6 +525,10 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
     /* The same for lines, before cull (contract 11.3.14). */
     if (n > 0 && (size_t)n < cap && c && c->on && c->lines) {
         const int m = snprintf(out + n, cap - (size_t)n, ";lines=smooth");
+        n = m < 0 ? -1 : n + m;
+    }
+    if (n > 0 && (size_t)n < cap && c && c->on && c->tier == ACE_TIER_ACE && c->tweaks[0]) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";tweaks=%s", c->tweaks);
         n = m < 0 ? -1 : n + m;
     }
     /* The same for cull, which stays last: written only when on. */
@@ -644,10 +677,39 @@ static void observation_reset(void) {
 
 static void captions_drop(void);
 
+static int s_tweaks_checked;
+
+int ace_start_tweaks(const char *const *declared) {
+    s_tweaks_checked = 0;
+    const char *p = s_req.tweaks;
+    while (*p) {
+        size_t n = strcspn(p, ",");
+        int found = 0;
+        for (int i = 0; declared && i < ACE_TWEAK_MAX && declared[i]; i++)
+            if (!strncmp(declared[i], p, n) && !declared[i][n]) found = 1;
+        if (!found) {
+            fprintf(stderr, "ACE_MODE: this build does not declare switch %.*s\n", (int)n, p);
+            return 0;
+        }
+        p += n;
+        if (*p) p++;
+    }
+    s_tweaks_checked = 1;
+    return 1;
+}
+
+int ace_tweak_on(const char *id) {
+    if (!g_ace_on || !s_tweaks_checked || !id) return 0;
+    size_t n = 0;
+    while (n < ACE_TWEAK_ID_CAP && id[n]) n++;
+    return n && n < ACE_TWEAK_ID_CAP && tweak_list_has(s_req.tweaks, id, n);
+}
+
 static int ace_init_line(const char *spec, const char *report_path, int automatic_load) {
     char why[64];
     int explicit_load;
     g_ace_on = 0;
+    s_tweaks_checked = 0;
     captions_drop();
     memset(&s_req, 0, sizeof(s_req));
     memset(&s_eff, 0, sizeof(s_eff));

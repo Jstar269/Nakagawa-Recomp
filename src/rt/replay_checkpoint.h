@@ -110,7 +110,7 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  *
  * SR_RECORD=<file> writes, each line flushed as it is written:
  *
- *   NKREC v=1 every=<n> clock=deterministic exe=<64 hex> disc=<id|-> abi=<n> cpustate=<n>
+ *   NKREC v=1 every=<n> clock=deterministic exe=<64 hex> disc=<id|-> abi=<n> cpustate=<n> [tweaks=<ids>]
  *   NKANSW v=1 call=osk request=<k> pending=<p> result=<ok|cancel|abandoned|open> units=<hex|->
  *   NKDLG v=1 request=<k> pending=<p> result=<yes|no|abandoned|open|gone|lost|at-once|failed> name=<hex|->
  *   NKCLK v=1 tick=<n>                        (SR_RECORD_PLAYED only)

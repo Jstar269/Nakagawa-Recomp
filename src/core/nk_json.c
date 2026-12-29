@@ -228,7 +228,8 @@ static char peek_char(JsonParser *p) {
 
 static NkJsonNode *parse_value(JsonParser *p, int depth);
 
-static char *parse_json_string(JsonParser *p, bool is_key) {
+/* Keys (cut == NULL) must be whole. Values report a cut to strict callers. */
+static char *parse_json_string(JsonParser *p, bool *cut) {
     if (peek_char(p) != '"') {
         set_error(p, "Expected string quote");
         return NULL;
@@ -296,11 +297,12 @@ static char *parse_json_string(JsonParser *p, bool is_key) {
              * "sha256\u0000x" to "sha256" and make it match, or collide with, another key
              * that Python's json keeps apart. A key holding one is refused by name. A
              * string value keeps the documented rule: it ends at the NUL (nk_json.h). */
-            if (cp == 0 && is_key) {
+            if (cp == 0 && !cut) {
                 set_error(p, "\\u0000 is not supported in a JSON object key");
                 json_discard_buffer(buf, out_len);
                 return NULL;
             }
+            if (cp == 0) *cut = true;
             p->pos += used;
             char encoded[4];
             size_t encoded_len = nk_json_utf8_encode(cp, encoded);
@@ -418,7 +420,7 @@ static NkJsonNode *parse_object_members(JsonParser *p, int depth, JsonKeySet *ke
             return NULL;
         }
 
-        char *key = parse_json_string(p, true);
+        char *key = parse_json_string(p, NULL);
         if (!key) {
             nk_json_free(node);
             return NULL;
@@ -561,7 +563,8 @@ static NkJsonNode *parse_value(JsonParser *p, int depth) {
     if (c == '{') return parse_object(p, depth);
     if (c == '[') return parse_array(p, depth);
     if (c == '"') {
-        char *str = parse_json_string(p, false);
+        bool cut = false;
+        char *str = parse_json_string(p, &cut);
         if (!str) return NULL;
         NkJsonNode *node = (NkJsonNode *)calloc(1, sizeof(NkJsonNode));
         if (!node) {
@@ -570,6 +573,7 @@ static NkJsonNode *parse_value(JsonParser *p, int depth) {
             return NULL;
         }
         node->type = NK_JSON_STRING;
+        node->string_cut = cut;
         node->u.str_val = str;
         return node;
     }
