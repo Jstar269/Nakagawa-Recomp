@@ -172,6 +172,7 @@ struct NkUi {
     /* The primary pointer button, and the control it went down on: a click
        activates a control only when its press and its release both land on it. */
     bool pointer_down;
+    bool finger_down;
     NkUiId pointer_press_id;
     double pointer_press_after_s;   /* that press's NkUiEvent.after_s */
     /* NK_UI_BUTTON_FINAL: the buttons this frame and the last drew, and since when each is on the
@@ -501,6 +502,12 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
+            /* Hit-test the lift at the end of the drag before retiring the finger. */
+            if (press || release) ui->finger_down = press && event->finger;
+            if (event->finger && !event->down) {
+                ui->pointer_hover = false;
+                ui->pointer_inside = false;
+            }
             if (press) {
                 if (nk_ui_clay_press(ui->clay)) focused = 0u;
                 ui->pointer_press_id = focused;
@@ -515,7 +522,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             if (ui->pointer_press_id != 0u && nk_ui_clay_dragged(ui->clay)) {
                 ui->pointer_press_id = 0u;
             }
-            if (release && focused != 0u && focused == ui->pointer_press_id &&
+            if (release && !event->cancelled && focused != 0u && focused == ui->pointer_press_id &&
                 nk_ui_focus_press(ui->focus_graph, focused)) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->pointer_press_id = 0u;
@@ -790,6 +797,12 @@ void nk_ui_open_page(NkUi *ui) {
 
 void nk_ui_drop_input(NkUi *ui) {
     if (ui == NULL) return;
+    /* A closed overlay misses the lift. */
+    if (ui->finger_down) {
+        ui->finger_down = ui->pointer_down = false;
+        ui->pointer_hover = ui->pointer_inside = false;
+        ui->pointer_press_id = ui->hover_id = 0u;
+    }
     ui->event_count = 0u;
     ui->held_count = 0u;
     ui->input_held = false;

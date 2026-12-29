@@ -301,7 +301,8 @@ and was the last input, the control shows hover: a secondary, danger or tab cont
 primary button with `accent_hover`, a card fills with `surface_high` and its edge becomes `line_strong`, and the
 add card fills with `surface_raised`. Held down on the control it went down on, it shows press: `accent_pressed`,
 `pressed_danger`, or `pressed` for every other control (the add card: `surface_high`). A key or a pad button hides hover until the pointer moves
-again, and the pointer leaving the window clears it. Hover never moves focus, and only the ring shows focus
+again, and the pointer leaving the window clears it. A finger leaves after the tap or drag. A cancelled
+touch never clicks. A pen can still hover. Hover never moves focus, and only the ring shows focus
 (`test_pointer_hover_and_press` and `test_pointer_respects_clip` in `tests/native/test_nk_ui_core.c`).
 
 ### Layout grid
@@ -1072,8 +1073,9 @@ CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
 and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
 and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
-database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
-instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
+database) and that a change applies the next time the game starts. For a missing file, Android points to the cheat
+database in Settings. A computer also shows where to put the file. A `warning` line follows when the file or the
+saved choices cannot be used. The next `BODY_S` line says
 what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
 cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
 Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
@@ -1181,6 +1183,9 @@ row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets t
 the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
 A switch leaves most of its cell empty, so its name takes that room before it wraps.
 
+On Android, Settings omits Game fullscreen and the private saves path. Only a Roomy landscape window
+offers Launcher fullscreen. Accessibility shows the display scale even when Compact fits the page at another scale.
+
 A line between the page and the prompt bar says in one sentence what the row the player is at does (#4546), in
 `BODY_S` `muted` on `surface_raised`, as wide as the cards. The page's heading sentence already says that game settings
 apply the next time a game starts, so a row's sentence says when only where that is not plain (Game volume, in the
@@ -1196,7 +1201,8 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS; #4009: the build games when added switch, on by default); the online options, the notices, build
-tools and cache and the removal check are dialog cards.
+tools and cache and the removal check are dialog cards. The bar says BACK TO SETTINGS only for a direct
+return. BACK on a licence document returns to Third-party notices, whether opened from Settings or About.
 REMOVE IMPORTED FONTS (#5592) on PSP fonts opens a question that says which fonts it removes and how to
 import them again. CANCEL has focus beside REMOVE FONTS. Back cancels. Both answers return to PSP fonts.
 The button is disabled while there is no import to remove.

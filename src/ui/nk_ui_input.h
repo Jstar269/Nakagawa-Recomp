@@ -169,10 +169,13 @@ size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily f
    event whose down is true while the previous event's was false. Hover never focuses. */
 size_t nk_ui_input_pointer(NkUiInput *input, float x, float y, bool down,
                            NkUiEvent *out, size_t cap);
-/* A finger or pen press or release at x, y (logical px): the NK_UI_EV_POINTER a click
+/* A finger press or release at x, y (logical px): the NK_UI_EV_POINTER a click
    makes, and touch becomes the active input (nk_ui_input_touch_active). */
 size_t nk_ui_input_touch(NkUiInput *input, float x, float y, bool down,
                          NkUiEvent *out, size_t cap);
+/* A pen uses touch prompts too, but can hover after release. */
+size_t nk_ui_input_pen(NkUiInput *input, float x, float y, bool down,
+                       NkUiEvent *out, size_t cap);
 /* The system's Back (Android's back button or gesture): NK_UI_EV_BACK on the press, from
    the input that is active, which stays active, so Back after a tap keeps the touch
    prompts and Back after a pad press keeps the pad's. */
@@ -343,6 +346,9 @@ typedef struct {
     int stick_device;         /* the pad whose stick values these are; it owns a held direction */
     bool trigger_down[2];     /* left, right: pressed past the stick thresholds */
     int trigger_device[2];    /* the pad holding each trigger while trigger_down is set */
+    bool finger_down;
+    uint64_t touch_id;
+    uint64_t finger_id;
     float wheel_acc_x;
     float wheel_acc_y;
 } NkUiSdlInput;

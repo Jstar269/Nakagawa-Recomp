@@ -1825,6 +1825,12 @@ static void push_leave(NkUi *ui) {
     nk_ui_push_event(ui, &event);
 }
 
+static void push_touch(NkUi *ui, NkUiInput *input, float x, float y, bool down) {
+    NkUiEvent events[4];
+    size_t count = nk_ui_input_touch(input, x, y, down, events, 4u);
+    for (size_t i = 0; i < count; ++i) nk_ui_push_event(ui, &events[i]);
+}
+
 /* Hover and pressed looks come from Clay's pointer state over the last layout.
    Hover is for the pointer only: a key hides it until the pointer moves, it
    clears when the pointer leaves the window, and it never moves focus. The
@@ -1879,6 +1885,42 @@ static int test_pointer_hover_and_press(void) {
     (void)draw_button_pair(ui, 10u, 0u);
     CHECK(!nk_ui_hovered(ui, 10u) && drew_fill(ui, 10u, theme->accent_dark),
           "leaving the window clears hover");
+    /* #6188, Retroid Pocket Duo: the next page has a button under the tap. */
+    NkUiInput input;
+    float x, y;
+    nk_ui_input_init(&input);
+    push_touch(ui, &input, 100, 10, true);
+    for (frame = 0; frame < 3; ++frame) {
+        CHECK(!draw_button_pair(ui, 10u, 0u) && nk_ui_pressed(ui, 11u), "held until lifted");
+    }
+    push_touch(ui, &input, 100, 10, false);
+    CHECK(draw_button_pair(ui, 10u, 0u) == 11u && nk_ui_focused(ui) == 11u, "tap fires and focuses");
+    for (frame = 0; frame < 3; ++frame) {
+        CHECK(!draw_button_pair(ui, 20u, 20u) && !nk_ui_hovered(ui, 21u) &&
+                  !nk_ui_pointer_at(ui, &x, &y), "no finger over the new page");
+    }
+    push_touch(ui, &input, 100, 10, true);
+    (void)draw_button_pair(ui, 20u, 0u);
+    nk_ui_cancel_press(ui);
+    (void)draw_button_pair(ui, 30u, 30u);
+    push_touch(ui, &input, 100, 10, false);
+    CHECK(!draw_button_pair(ui, 30u, 0u), "no click while the new page lays out");
+    CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_hovered(ui, 31u), "page changed during a tap");
+    push_touch(ui, &input, 10, 10, true);
+    push_touch(ui, &input, 10, 10, false);
+    push_touch(ui, &input, 100, 10, true);
+    CHECK(draw_button_pair(ui, 30u, 0u) == 30u && nk_ui_pressed(ui, 31u), "next touch owns the press");
+    NkUiEvent cancel = {0};
+    cancel.type = NK_UI_EV_POINTER;
+    cancel.x = 100;
+    cancel.y = 10;
+    cancel.finger = cancel.cancelled = true;
+    nk_ui_push_event(ui, &cancel);
+    CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_hovered(ui, 31u), "cancel cannot click");
+    push_touch(ui, &input, 10, 10, true);
+    (void)draw_button_pair(ui, 30u, 0u);
+    nk_ui_drop_input(ui);  /* The pause menu closes before the lift. */
+    CHECK(!nk_ui_pointer_held(ui) && !nk_ui_pointer_at(ui, &x, &y), "no finger on reopening");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -3059,6 +3101,20 @@ static int test_press_during_a_glide_only_stops_it(void) {
         CHECK(ui != NULL, "create glide context");
         set_test_window(ui);
         for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        /* #6188: a finger leaves, but its flick still moves the list. */
+        NkUiInput input;
+        float x, y;
+        nk_ui_input_init(&input);
+        for (frame = 0; frame <= 3; ++frame) {
+            push_touch(ui, &input, 50, 95 - 20 * frame, true);
+            (void)glide_frame(ui, &clicks);
+        }
+        push_touch(ui, &input, 50, 35, false);
+        (void)glide_frame(ui, &clicks);
+        CHECK(!nk_ui_pointer_at(ui, &x, &y) && nk_ui_scroll_in_motion(ui) && !clicks,
+              "no hover or click after a flick");
+        nk_ui_scroll_to(ui, 30u, 0.0f);
+        (void)glide_frame(ui, &clicks);
         fling_scroll_list(ui, 20.0f, &clicks);
         CHECK(clicks == 0 && nk_ui_scroll_in_motion(ui), "a flick leaves the list gliding");
         focused = nk_ui_focused(ui);

@@ -162,7 +162,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   title asks the launcher for the locked descriptor over Binder before it loads any game code, and holds the stick
   until its process ends, even if Android ends the launcher's first (#3919). A title that gets no lock logs
   `STICK_HANDOFF_FAILED` and ends itself, and so does one that Android starts again without the launcher.
-- **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
+- **A title's window** always requests fullscreen on Android. Settings omits Game fullscreen
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
@@ -180,7 +180,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   limit the touch pad only, not the picture.
 - **The launcher** uses the same immersive mode in Compact landscape. Swipe from an edge to show
   the bars. The launcher keeps the camera cutout clear and shows its own clock and battery.
-  Portrait keeps the system bars. Roomy landscape follows the launcher's Fullscreen setting.
+  Portrait keeps the system bars. Only Roomy landscape offers Launcher fullscreen.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while

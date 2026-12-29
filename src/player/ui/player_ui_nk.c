@@ -247,6 +247,8 @@ struct PlayerUiNk {
     PlayerUiSavesJob *saves_job;            /* the work on the saves running now, or NULL */
     PlayerUiSaveCopyJob *save_copy_job; /* the worker making a copy's ZIP, or NULL */
     NkUiViewport viewport;
+    int system_scale_pct;
+    bool launcher_fullscreen_choice;
     Uint64 next_power_ms;
     Uint64 clock_minute;
     size_t library_page;
@@ -2121,6 +2123,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         case VIEW_PSP_FONTS: {
             const GameRecord *disc = player_app_fonts_disc(app);
             model.page = PLAYER_UI_SETTINGS_PAGE_FONTS;
+            model.fonts_from_title = app->fonts_page_from_title;
             if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
             model.font_line_count = player_ui_font_lines(
                 app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
@@ -2205,6 +2208,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.game_music = app->settings.launcher_game_music;
     model.launcher_fullscreen = app->settings.launcher_fullscreen;
+    model.launcher_fullscreen_choice = player->launcher_fullscreen_choice;
     model.nickname = app->settings.nickname;
     model.language = player_language_label(app->settings.game_language);
     model.build_speed = package_build_speed_name(app->settings.build_speed);
@@ -2235,7 +2239,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.reduce_motion = player_app_reduce_motion(app);
     model.system_name = nk_platform_host_kind() == NK_HOST_WINDOWS
         ? "Windows" : NK_UI_STR(ADAPTER_SYSTEM_FALLBACK);
-    model.system_scale_pct = (int)(player->viewport.display_scale * 100.0f + 0.5f);
+    model.system_scale_pct = player->system_scale_pct;
     model.system_high_contrast = app->system_high_contrast;
     model.system_reduced_motion = app->system_reduced_motion;
     model.launcher_theme = player_ui_launcher_theme_name(app);
@@ -4876,7 +4880,7 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
         player->cheats_lead[0] = '\0';
     } else if (!player->cheats.has_file) {
         (void)player_ui_cheats_lead(player->cheats_lead, sizeof(player->cheats_lead), player->cheats.file,
-                                    false);
+                                    false, player_ui_nk_host());
     } else if (player->cheats.count == 0u) {
         (void)snprintf(player->cheats_lead, sizeof(player->cheats_lead), "%s",
                        player->cheats.problem[0] ? "" : NK_UI_STR(ADAPTER_CHEATS_EMPTY));
@@ -4885,7 +4889,7 @@ static void player_ui_cheats_fill(PlayerUiNk *player, const PlayerApp *app, Play
                        NK_UI_STR(ADAPTER_CHEATS_LEAD_DATABASE));
     } else {
         (void)player_ui_cheats_lead(player->cheats_lead, sizeof(player->cheats_lead), player->cheats.file,
-                                    true);
+                                    true, player_ui_nk_host());
     }
     model->lead = player->cheats_lead;
     nk_cheat_panel_counts(&player->cheats, &on, &refused);
@@ -6087,7 +6091,7 @@ static void player_ui_text_box_pointer(PlayerUiNk *player, const NkUiEvent *even
     if (event->down && !player->pointer_down) {
         player->text_box_press = on_box;
     } else if (!event->down && player->pointer_down) {
-        if (player->text_box_press && on_box && player_ui_keyboard_waits_for_tap()) {
+        if (!event->cancelled && player->text_box_press && on_box && player_ui_keyboard_waits_for_tap()) {
             (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "1");
             player_ui_start_text_input(player->window);
         }
@@ -6109,7 +6113,7 @@ static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *eve
         player->add_build_press_beside = player_ui_beside_flow_card(player->ui, event->x, event->y);
     } else if (released && player->add_build_press_beside) {
         player->add_build_press_beside = false;
-        if (player_ui_beside_flow_card(player->ui, event->x, event->y))
+        if (!event->cancelled && player_ui_beside_flow_card(player->ui, event->x, event->y))
             (void)nk_ui_router_pop(player->router);
     }
 }
@@ -8004,7 +8008,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     bool compact = player_ui_compact(nk_platform_device_form(), pixel_w / display_scale,
                                      pixel_h / display_scale);
     player_ui_status(player, app, compact);
-    player_ui_fit_viewport(&player->viewport, compact);
+    player->launcher_fullscreen_choice = player_ui_launcher_fullscreen_choice(pixel_w, pixel_h, compact);
+    player->system_scale_pct = player_ui_fit_viewport(&player->viewport, compact);
     scale = nk_ui_scale_for_viewport(&player->viewport);
     point_to_pixel = window_w > 0 ? (float)pixel_w / (float)window_w
                                   : display_scale;
