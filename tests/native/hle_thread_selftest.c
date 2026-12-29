@@ -108862,6 +108862,7 @@ static void test_jpeg(void) {
     JPEG(csc, out, planes, size, 16, 0xfffa0202, 0x80650013);
     JPEG(csc, out, planes, 0x80000, 8, 0x20202, -1);
     JPEG(mj, 0, planes, size, 16, 0, 0x80000103);
+    JPEG(mj, out, planes, 0x10, 16, 0, 0);   /* mjpegcsc.expected, "Zero width" */
     JPEG(mj, out, planes, 721 << 16 | 1, 16, 0, bounds);
     JPEG(mj, out, planes, 8 << 16 | 481, 8, 0, bounds);
     JPEG(mj, out, planes, size, 1025, 0, bounds);

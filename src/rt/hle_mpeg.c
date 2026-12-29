@@ -1807,7 +1807,9 @@ static uint32_t h_JpegCsc(CpuState *s) {
         sy = color & 255;
         if (stride == 0x80000000) stride = 0;
     }
-    if (!w) return hle_unmodelled_stop(hle_import_name(sr_import_nid), "zero width");
+    /* sceJpegMJpegCsc answers 0 (mjpegcsc.expected, "Zero width"). The others have no recording. */
+    if (!w && sr_import_nid != 0x04b5ae02)
+        return hle_unmodelled_stop(hle_import_name(sr_import_nid), "zero width");
     unsigned rows = h ? h : 1;
     uint64_t bytes = (uint64_t)w*rows + 2ull*((w+sx-1)/sx)*((rows+sy-1)/sy);
     if (bytes > UINT32_MAX || !sr_guest_rect_writable(A0, 0, 0, stride, w, rows,
