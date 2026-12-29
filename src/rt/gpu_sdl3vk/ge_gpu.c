@@ -3270,6 +3270,16 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
     return vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, out);
 }
 
+/* 1: another general pipeline takes this driver long although it has compiled the shader before (special pipelines, below). */
+static int s_general_dear = 0;
+#define GENERAL_DEAR_NS 50000000u
+static int pipe_shader_known(const PipeKey *k, int rmw) {
+    if (rmw) return s_rmw_pipe_n[rmw - 1] > 0;
+    for (int i = 0; i < s_pipe_n; i++)
+        if (s_pipes[i].key.tnl == k->tnl && s_pipes[i].key.nokill == k->nokill) return 1;
+    return 0;
+}
+
 /* pipe_make through the open cache, counted and timed. */
 static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     uint64_t profile_started = cpu_profile_now();
@@ -3292,6 +3302,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     if (s_selftest_pipeline_create_ns) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
 #endif
     pipe_note_create(k, rmw, create_ns);
+    if (r == VK_SUCCESS && create_ns > GENERAL_DEAR_NS && pipe_shader_known(k, rmw)) s_general_dear = 1;
     if (r == VK_SUCCESS) {
         s_pcache_creates++;
         if (cache != VK_NULL_HANDLE && cache == s_pcache) s_pcache_through++;   /* the handle the call took */
@@ -3616,8 +3627,11 @@ static void prewarm_close(int save) {
  * special one, the most drawn state first, and the draws after that take it.
  *
  * Where the device doesn't set the blending while recording, a state may have no general pipeline yet, and then the game has to wait for one,
- * whichever (#4076). Its own takes the driver a fraction of the general one's time, so it is made there and then
- * (special_first). The worker makes the general one, which later states that blend alike start with.
+ * whichever (#4076). Drivers differ in what that costs. Qualcomm's keeps the compiled shader, so another general pipeline takes it a
+ * millisecond, and only a new special one is dear: there the game makes the general one, as always, and the worker the special one.
+ * Intel's compiles the whole shader again for each, about a second, and a special one takes it a fifth of that: there
+ * (s_general_dear) the game makes the state's own pipeline first (special_first), and the worker makes the general one, which later
+ * states that blend alike start with. special_open finds out which kind this driver is, and pipe_create does when a cache on the disk hid it.
  *
  *   SR_GPU_SPECIAL_PIPELINES  0: none. Unset or 1: as above. 2: the first draw makes it and waits (the self-tests, so that a
  *                             run doesn't depend on the worker's speed).
@@ -3826,8 +3840,10 @@ static VkPipeline special_take_general(const PipeKey *key, int rmw) {
     return p;
 }
 
-/* Is there a general pipeline for `key`? One the worker still owes is asked for. */
+/* Can the draw go on with a general pipeline: one that is there, or one that this driver makes at once? One the worker still owes is
+ * asked for. */
 static int special_general_ready(const PipeKey *key, int rmw) {
+    if (!s_general_dear) return 1;
     if (rmw ? pipe_index_find(&s_rmw_pipe_idx[rmw - 1], s_rmw_pipes[rmw - 1], s_rmw_pipe_n[rmw - 1], key) >= 0
             : pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, key) >= 0) return 1;
     const SpecialKey k = special_general_key(key, rmw);
@@ -3880,6 +3896,7 @@ static void special_stop(void) {
     s_special_thread = NULL;
 }
 
+static VkPipeline pipe_get(const PipeKey *k);
 static void special_open(void) {
     const char *mode = getenv("SR_GPU_SPECIAL_PIPELINES");
     s_special_mode = mode && strcmp(mode, "0") == 0 ? 0 : mode && strcmp(mode, "2") == 0 ? 2 : 1;
@@ -3887,6 +3904,15 @@ static void special_open(void) {
     s_special_ns = s_special_wait_ns = 0;
     s_special_draws = s_special_early = s_special_waits = 0;
     if (s_special_mode != 1) return;
+    if (s_dyn_state != 2) {   /* a second pipeline with gegpu_init's shader, for the state that nearly every game draws with */
+        const PipeKey blend = pipe_shared_key(&(PipeKey){ .blend_on = 1, .srcf = VK_BLEND_FACTOR_SRC_ALPHA, .dstf = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                                          .eq = VK_BLEND_OP_ADD, .zfunc = VK_COMPARE_OP_ALWAYS, .cmask = 7,
+                                                          .nokill = (uint8_t)s_kill_variants }, 0);
+        const uint64_t started = SDL_GetTicksNS();
+        (void)pipe_get(&blend);
+        fprintf(stderr, "gegpu: special pipelines: another general one took %.1f ms, so a new state starts with %s\n",
+                (double)(SDL_GetTicksNS() - started) / 1e6, s_general_dear ? "its own" : "a general one");
+    }
     /* exit() without gegpu_shutdown: see prewarm_open. */
     static int s_exit_joins;
     if (!s_exit_joins) s_exit_joins = atexit(special_stop) == 0;

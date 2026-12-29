@@ -711,9 +711,11 @@ Nothing waits for one. The first draw of a state goes on with the general pipeli
 state first, and the draws after that take it. The pixels are the same, so the change shows nowhere. The pipeline cache keeps them for the
 next start. At most 1,024 states of a run get one.
 
-On a device that keeps the blending in its pipelines, a state may have no general pipeline yet (#4076). The game must wait for a
-pipeline then, and waits for the special one, which takes the driver about a fifth of the time; the worker makes the
-general one, and later states that blend alike start with it (`special_first`).
+On a device that keeps the blending in its pipelines, a state may have no general pipeline yet (#4076), and the game must wait for one.
+Drivers differ in what that costs, so the renderer makes a second general pipeline before the game starts and takes the time. Where that is quick
+(Qualcomm's driver keeps the compiled shader: 1 ms), the game makes the general one and the worker the special one. Where each
+general one is compiled again (Intel's Windows driver: a second), the game makes the special one, which takes a fifth of the time, and the worker the general one,
+which later states that blend alike start with (`special_first`). A line at the start says which.
 
 The self-test draws whole suites with them (`--special 2`: each made at its first draw), and `gpu-special-faults` leaves one thing after the other out of
 the keys and wants a picture to change each time. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws yet.

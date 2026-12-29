@@ -23087,8 +23087,9 @@ static int coherence_run_prewarm_exit(void) {
  *                    pipeline at a time, the most drawn state first, and after that every draw takes its own. One that cannot be
  *                    made is asked for once. A state that finds the table full keeps the general pipeline. No picture changes.
  *   special-first    (`--special 1` with `--dynamic-state 0`, or with `depth` and the snapshot, whose pipelines gegpu_init doesn't make) a
- *                    state that no pipeline draws yet: the game makes its own and waits for that, never for a general one, which the
- *                    worker makes. A later new state starts with that one, without waiting.
+ *                    state that no pipeline draws yet. On a driver that takes long for each general pipeline (s_general_dear) the game makes
+ *                    the state's own and waits for that, never for a general one, which the worker makes. A later new state starts with
+ *                    that one, without waiting. On any other driver the game makes the general one and never waits for a special one.
  *   special-exit     exit() while the worker stands before a pipeline: it is joined before older exit handlers run. */
 enum { SPT_FIRST = 605, SPT_STEP = 7, SPT_STATES = 8, SPT_END = SPT_FIRST + SPT_STEP * SPT_STATES };   /* |s - d|, which only psp.frag blends */
 
@@ -23372,7 +23373,8 @@ static int coherence_run_special_first(void) {
         return 0;
     }
     uint64_t got = 0, more = 0, want = 0, want_more = 0;
-    const int general = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1];
+    const int general = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1], dear = s_general_dear;
+    s_general_dear = 1;
     atomic_store(&s_selftest_special_hold, 1);
     int ok = blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &got) && special_wait(2);
     const int made = s_pipe_n + s_rmw_pipe_n[0] + s_rmw_pipe_n[1] - general;
@@ -23392,10 +23394,22 @@ static int coherence_run_special_first(void) {
     s_special_mode = 0;
     ok = ok && blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &want) && blend_frames(SPT_FIRST + 1u, SPT_FIRST + 2u, 1u, &want_more);
     s_special_mode = 1;
-    if (!ok || got != want || more != want_more || s_special_waits != waits || !early || !taken || s_pcache_creates != creates) {
+    /* The other kind of driver, with a state (source alpha, one minus source alpha at equation 1) that has no general pipeline yet. */
+    s_general_dear = 0;
+    const unsigned long again = s_pcache_creates - creates;
+    uint64_t other = 0;
+    const int pipes = s_pipe_n;
+    ok = ok && blend_frames(121u + 25u, 121u + 26u, 1u, &other);
+    if (ok && (s_special_waits != waits || s_pipe_n != pipes + 1)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL where a general pipeline is quick to make: waited %lu times more, %d general "
+                "pipelines made (want 1)\n", name, s_special_waits - waits, s_pipe_n - pipes);
+        return 0;
+    }
+    s_general_dear = dear;
+    if (!ok || got != want || more != want_more || s_special_waits != waits || !early || !taken || again) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL the next new state: waited %lu times more, %lu batches took the worker's "
                 "general pipeline (%d of them), and drawing it all without special ones made %lu more; frames %016llx and %016llx, want "
-                "%016llx and %016llx\n", name, s_special_waits - waits, early, taken, s_pcache_creates - creates,
+                "%016llx and %016llx\n", name, s_special_waits - waits, early, taken, again,
                 (unsigned long long)got, (unsigned long long)more, (unsigned long long)want, (unsigned long long)want_more);
         return 0;
     }
