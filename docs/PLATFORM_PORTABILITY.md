@@ -315,7 +315,8 @@ was in place and before it could mark the old one as replaced, or the drive repo
 when the new folder was written through. No build deletes it. The
 build log names it and its size: "An earlier export was kept in `<folder>` (`<size>`). Check it for
 saves or other files you want before deleting it." Delete it by hand once you have what you want
-from it. Before an old folder is deleted, the files you put in it yourself are written through
+from it. An error that comes only once the old folder is marked as replaced leaves it for the next
+build, which deletes it. Before an old folder is deleted, the files you put in it yourself are written through
 to the drive in the new one, so a power cut seconds after a build does not lose them. On Windows
 that covers the files, and the folders' lists of names follow in the drive's own time. A link
 or folder junction in a leftover is deleted as a link; what it points to is not touched.

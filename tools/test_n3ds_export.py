@@ -810,6 +810,36 @@ class SdFolderTests(TemporaryFolderCase):
                 self.assertEqual(log[0], log[1])
                 self.assertIn(f"An earlier export was kept in {previous} (", log[0])
 
+    def test_a_mark_that_fails_keeps_the_old_export_unless_it_is_there(self) -> None:
+        """A full drive refuses the mark: the old export stays, and this build and the next one name
+        it. A mark that is there although closing it failed lets the old one go, so no build says
+        that it was kept."""
+        save = "sd/3ds/save"
+        content = self.content()
+        real_touch = Path.touch
+        for made in (False, True):
+            with self.subTest(made=made):
+                destination = self.work / f"made-{made}" / "TEST00001"
+                n3ds_export.write_sd_folder(content, destination)
+                write_files(destination, [save])
+                log: list[str] = []
+
+                def touch(path: Path, made: bool = made) -> None:
+                    if made:
+                        real_touch(path)
+                    raise OSError(28, "No space left on device")
+
+                with mock.patch.object(Path, "touch", touch):
+                    n3ds_export.write_sd_folder(content, destination, log=log.append)
+                previous = next(destination.parent.glob(".TEST00001.previous-*"))
+                self.assertTrue((previous / save).is_file())
+                n3ds_export.write_sd_folder(content, destination, log=log.append)
+                self.assertTrue((destination / save).is_file())
+                self.assertEqual(previous.exists(), not made)
+                self.assertEqual(len(log), 0 if made else 2)
+                for line in log:
+                    self.assertIn(f"An earlier export was kept in {previous} (", line)
+
     @staticmethod
     def _link_folder(link: Path, target: Path) -> None:
         if WINDOWS:

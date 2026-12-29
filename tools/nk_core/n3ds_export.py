@@ -574,7 +574,8 @@ def write_sd_folder(content: SdContent, destination: Path,
                     _flush_folder(folder)
                 mark.touch()
             except OSError:
-                name_kept(previous)
+                if not mark.exists():   # with its mark there, the next build deletes it
+                    name_kept(previous)
                 return size
             # The new export is whole on the drive from here. Without its mark there, an old one
             # that a power cut left half deleted would be named as whole: the next build takes it.
