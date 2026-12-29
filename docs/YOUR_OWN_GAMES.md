@@ -466,9 +466,9 @@ The details, including what a pack made for an emulator cannot match here, are i
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
 PPSSPP. Cheats are **Experimental** and off until you turn them on. A game with them on isn't called Authentic, its
-window marks a run that applies one, and a code that would patch the game's instructions is
-refused by name, because a recompiled game does not read its code from memory again. Where the file goes, the code forms that run and
-what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
+window marks a run that applies one, and the pause menu lets you change data cheats.
+The game refuses code writes by name. They need a [separate build](TITLE_CODEGEN_PLAN.md#private-code-patches).
+See [Setup](SETUP.md#cheats-cwcheat-files) for file names, code types and limits.
 
 ## Keep it to your own games
 

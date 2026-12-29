@@ -2086,7 +2086,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_CHEATS_NOTE_NONE "Cheats are on, and no cheat is turned on for this game."
 #define NK_UI_EN_ADAPTER_CHEATS_NOTE_ON_FORMAT "Cheats on for this game: %lu. The game shows a marker while they apply."
 #define NK_UI_EN_ADAPTER_CHEATS_NOTE_ON_REFUSED_FORMAT "Cheats on for this game: %lu, and %lu more that cannot run. The game shows a marker while they apply."
-#define NK_UI_EN_ADAPTER_CHEATS_NOTE_SESSION_FILE "This session uses the cheat file named on the command line as written. Choices here apply to later sessions."
+#define NK_UI_EN_ADAPTER_CHEATS_NOTE_SESSION_FILE "This run uses the cheat file you named on the command line. Choices here apply to later sessions."
 
 /* In-game overlay pages (src/rt/overlay, #2953). The runtime resolves these through the
  * shared UI core it already links, never through the launcher. */
@@ -2116,6 +2116,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_OVERLAY_MENU_VRAM_RUNNING "VRAM viewer \xC2\xB7 not in a room"
 #define NK_UI_EN_OVERLAY_MENU_PROFILE "Profile"
 #define NK_UI_EN_OVERLAY_MENU_QUIT "Quit to library"
+#define NK_UI_EN_OVERLAY_CHEATS_PAGE_FORMAT "Cheats (Experimental) %lu of %lu"
 #define NK_UI_EN_OVERLAY_CHEATS_HELD_FORMAT "Line %lu: %s."
 #define NK_UI_EN_OVERLAY_CONTROLS_EYEBROW "Game paused \xC2\xB7 Controls"
 #define NK_UI_EN_OVERLAY_CONTROLS_EYEBROW_RUNNING "Game still running \xC2\xB7 Controls"

@@ -9214,7 +9214,7 @@ def _translate(argv):
 
     extra_elfs, runtime_modules = _extra_images(use_env_extra, cli_extra_specs)
     _refuse_offset0_pointers([(elf_path, base)] + extra_elfs)
-    elf = Elf(elf_path, base=base)
+    elf = Elf(elf_path, base=base, cheat_variant=options.cheat_variant)
     options.null_page_guard = (
         min(seg["vaddr"] for seg in elf.segments if seg["type"] == 1) < PSP_UNMAPPED_END)
     try:

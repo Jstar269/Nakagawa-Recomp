@@ -2047,9 +2047,10 @@ The full `make verify` command needs external trace data that is not in the repo
 ### Cheats (CWCheat files)
 
 **Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
-The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
-per-game cheat files and `cheat.db` use, or you ask the player to download a community database
-(below).
+You can use your own CWCheat files offline. No project cheats ship yet.
+Only cheats made here can go in the built-in list. Each needs a review of its source,
+the right to share it and the [exact game build](ENHANCEMENT_CONTRACT.md#51-published-site-data).
+The optional community download is separate. Each download needs your consent twice.
 
 **Where the file goes.** One file per game, named by the disc ID without its hyphen, in the
 `cheats` folder of the user data folder (create the folder if it is not there):
@@ -2118,18 +2119,18 @@ your own cheat file and one for the database, and your cheat file is never rewri
 - Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
   still reads it. It is never changed, and an older version you go back to reads only that file, so
   it has the choices it saved last.
-- Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
-  and `_C1` decide, as described under **The file** below.
+- Until you save a choice, your own `.ini` uses `_C0` for off and `_C1` for on.
+  In `cheat.db` all cheats start off, even if you copy the file by hand.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
   new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
-  is one, to go back to the cheat file's own `_C` lines.
+  is one, to go back to those defaults.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
 - A package built before the panel existed would ignore your choices, so the launcher refuses to
   start it with cheats on and choices saved, and says to rebuild the package.
-- `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
+- `--cheats-file=<path>` ignores saved choices. A file named `cheat.db` still starts with all cheats off.
 
 **While playing.** Start with Cheats on and a file for this game. Pause and choose **Cheats**.
 Use **Next** and **Previous** to check each entry. The page shows the line and reason for a
