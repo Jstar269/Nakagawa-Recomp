@@ -944,17 +944,17 @@ one's entry `$sp`, starts with its release, and owes its restore again when it c
 step, and a body that an interpreted caller goes on in, run a chain of their own, so they are told
 the frame around it (`sr_tail_drain_within`).
 
-The interpreter hands on and takes at every transfer. Generated code does so only in the bodies that
-the build finds to need it (`handed_sp_state` in `tools/codegen.py`): an entry that a loaded word may
-reach which is moved into `$sp` later, an entry that a chain may reach after such a move while a word
-that sets `$sp` is still ahead, and the bodies that hand on to either. What `$sp` becomes is decided as
-such a body runs, and each of its exits leaves `$sp` to the guest. It walks its frame alone, although
-entries that run into the same code share one walk otherwise, it gets no resume point, and the LLVM
-backend leaves it in C. Every other body is generated as if there were no such analysis. The build
+The interpreter hands on and takes at every transfer. Generated code does so only in the bodies that the
+build finds to need it (`handed_sp_state` in `tools/codegen.py`): an entry that a loaded word may reach
+which is moved into `$sp` later, an entry that a chain may reach after such a move while a word that
+sets `$sp` or frees stack is still ahead, and the bodies that hand on to either. What `$sp` becomes is
+decided as such a body runs, and each of its exits leaves `$sp` to the guest. It walks its frame alone,
+although entries that run into the same code share one walk otherwise, it gets no resume point, and the
+LLVM backend leaves it in C. Every other body is generated as if there were no such analysis. The build
 follows, within one image, the transfers whose target the code names (`j`, branches, running on) and a
 call that returns, for the registers that a callee preserves. It does not follow a jump through a
-register, or a body that goes to the other stack by `lw sp` itself, because the free of an alloca
-looks the same: the body after one of those knows only what it does to `$sp` itself.
+register, or a body that goes to the other stack by `lw sp` itself, because the free of an alloca looks
+the same: the body after one of those knows only what it does to `$sp` itself.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
@@ -1021,8 +1021,11 @@ end at the same wrong `$sp` for:
   `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
 - a body that hands on while it is away, to one that comes back, where the build does not tell that one
   so (a chain of bodies, above): it has an entry `$sp` of its own and cannot give the first one's back;
-- a translated piece that frees a frame which the body that switched for good left on the new stack:
-  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
+- a translated piece that frees a frame which the body that switched for good left on the new stack,
+  where the build does not tell it that the chain is away: it ends at the `$sp` it was entered at, as
+  any callable body does (the `spleak` cell);
+- a loaded word that points lower on the body's own stack and is moved into `$sp` as it is: it reads as
+  another stack's, whichever body of a chain loaded it.
 
 A switch for good that the body makes without a load looks like a frame adjustment, and there the
 tiers can also differ: one gives the entry `$sp` back where the other stays on the new stack. That

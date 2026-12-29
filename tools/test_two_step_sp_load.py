@@ -842,12 +842,14 @@ def _there_and_back_shapes(offset: int) -> dict[str, Shape]:
 
 def _piece_shapes() -> dict[str, Shape]:
     """P is a piece of F, entered by a jump table in F's live frame, and hands on to Q, which frees
-    it: v0 = 0x5A at the caller's $sp. P leaves for another stack and comes back."""
+    it: v0 = 0x5A at the caller's $sp. P leaves for another stack and comes back. It hands on by a
+    jump table too, which the build does not follow, so Q is not told of it (handed_sp_state in
+    tools/codegen.py) and P's record alone keeps F's restore."""
     save, load = boundary._sw(_SP, 0x14, _S1), boundary._lw(_SP, 0x14, _S1)
     away = [_jal("G"), _NOP]
 
     def piece(head: list[Item], *body: Item) -> Shape:
-        return Shape([*_FRAME, *head, *_to("P"), "P", *body, _j("Q"), _NOP,
+        return Shape([*_FRAME, *head, *_to("P"), "P", *body, *_to("Q"),
                       "Q", *_epilogue(0x20, 0x3A)], ("P", "Q"), ((0x5A, 0),))
 
     alloca: list[Item] = [boundary._addiu(_SP, _SP, -0x40)]
@@ -892,8 +894,9 @@ def _piece_shapes() -> dict[str, Shape]:
 def _frame_shapes() -> dict[str, Shape]:
     """The rest of the rule for a frame that F leaves, or does not leave."""
     leaf = [boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), boundary._addiu(_V0, 0, 0x5C)]
+    # U is not told of the other stack, as Q of _piece_shapes is not.
     hand_on = [_j("T"), _NOP, "T", boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_SP, _SP, -0x20),
-               boundary._sw(_RA, 0x1C, _SP), _j("U"), _NOP, "U", *_epilogue(0x20, 0x3B)]
+               boundary._sw(_RA, 0x1C, _SP), *_to("U"), "U", *_epilogue(0x20, 0x3B)]
     longjmp: list[Item] = [
         # O fills a jump buffer with its $sp and SETJMP's return address, and calls D, which jumps
         # back there with v0 = 0x20.
@@ -1280,7 +1283,9 @@ def _cut_shapes() -> dict[str, Shape]:
 
 
 def _chain_shapes() -> dict[str, Shape]:
-    """More chains whose bodies need to know what those before them did to $sp."""
+    """More chains whose bodies need to know what those before them did to $sp. Where the last piece
+    frees F's frame it is reached through a register, which the build does not follow. That piece
+    gives back the $sp it was entered at, and only what those before it recorded makes up for it."""
     load, move = boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0)
     save, back, call = boundary._addu(_S0, _SP, 0), boundary._addu(_SP, _S0, 0), [_jal("G"), _NOP]
 
@@ -1361,6 +1366,9 @@ def _chain_shapes() -> dict[str, Shape]:
              "V", *leaf()], ("X", *(["Y"] if jump else []), "U", "K", "T", "V"), there, census=False)
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
         away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
+        # F goes there itself, and X comes back.
+        shapes[f"{where}, back in the body after the one that left"] = Shape(
+            [*away, load, move, *call, *go("X"), "X", back, *_to("P"), "P", *pop], ("X", "P"), ((0x5A, 0),))
         # With a0 = 0 Y stays there for good, and with a0 = 1 it comes back. X went there, or F did.
         for name, start in (("", [load, *go("X"), "X", move]), (" that F left", [load, move, *go("X"), "X"])):
             shapes[f"{where}, back on one of two ways{name}"] = Shape(
@@ -1373,14 +1381,14 @@ def _chain_shapes() -> dict[str, Shape]:
             # X comes back to exactly F's entry $sp and makes another frame, which P frees.
             shapes[f"{where}, back to the entry $sp, loaded after {name}"] = Shape(
                 [save, *_FRAME, *other(offset), *jump, "Y", load, *go("X"), "X", move, *call, back,
-                 boundary._addiu(_SP, _SP, -0x20), *go("P"), "P", *pop], ("Y", "X", "P"), ((0x5A, 0),))
+                 boundary._addiu(_SP, _SP, -0x20), *_to("P"), "P", *pop], ("Y", "X", "P"), ((0x5A, 0),))
             # The frame goes on above X's entry $sp, or Y's, which leaves it itself or leaves that to X.
             start = [*away, boundary._addiu(_SP, _SP, -0x10), *jump, "Y", load]
             shapes[f"{where}, back above the entry $sp, loaded after {name}"] = Shape(
-                [*start, *go("X"), "X", move, *call, back, *go("P"), "P", *pop],
+                [*start, *go("X"), "X", move, *call, back, *_to("P"), "P", *pop],
                 ("Y", "X", "P"), ((0x5A, 0),))
             shapes[f"{where}, back above the entry $sp, left after {name}"] = Shape(
-                [*start, move, *call, *go("X"), "X", back, *go("P"), "P", *pop],
+                [*start, move, *call, *go("X"), "X", back, *_to("P"), "P", *pop],
                 ("Y", "X", "P"), ((0x5A, 0),))
         # P goes on in F's frame with one of its own, and N frees both and hands on to M, a function
         # of its own that starts above P. M goes to the other stack, Z comes back, and T frees M's frame.
@@ -1389,19 +1397,28 @@ def _chain_shapes() -> dict[str, Shape]:
              "N", boundary._lw(_RA, 0x2C, _SP), boundary._addiu(_SP, _SP, 0x30), *go("M"),
              "M", boundary._addiu(_SP, _SP, -0x10), boundary._sw(_RA, 0xC, _SP), boundary._ori(_S1, _SP, 0),
              save, *other(offset, 0), boundary._lw(_A1, 0, _S1), move, *call, *go("Z"),
-             "Z", back, *go("T"), "T", *_epilogue(0x10, 0x3A)], ("P", "N", "M", "Z", "T"), ((0x5A, 0),))
+             "Z", back, *_to("T"), "T", *_epilogue(0x10, 0x3A)], ("P", "N", "M", "Z", "T"), ((0x5A, 0),))
         # P frees the frame it was handed and takes it back by a load, before or after a trip: that
         # goes down, but not below the $sp it was entered at, so F's restore stands.
         again = [boundary._addiu(_SP, _SP, 0x20), boundary._lw(_SP, 0x14, _S1)]
         trip = [move, *call, back]
         for name, body in (("before", [*again, *trip]), ("after", [*trip, *again])):
             shapes[f"{where}, a piece that takes the frame it freed back {name} a trip"] = Shape(
-                [*away, boundary._sw(_SP, 0x14, _S1), load, *go("X"), "X", *body, *go("P"), "P", *pop],
+                [*away, boundary._sw(_SP, 0x14, _S1), load, *go("X"), "X", *body, *_to("P"), "P", *pop],
                 ("X", "P"), ((0x5A, 0),))
+        # A frame that one body makes on the other stack is the next one's to free: X's, where X went
+        # there, or Y's.
+        push, free = boundary._addiu(_SP, _SP, -0x10), boundary._addiu(_SP, _SP, 0x10)
+        for name, body in (("the body that went", ["X", move, push, *call]),
+                           ("a body", ["X", move, *go("Y"), "Y", push, *call])):
+            shapes[f"{where}, a frame there that {name} makes and the next one frees"] = Shape(
+                [*away, load, *go("X"), *body, *go("Z"), "Z", free, *leaf()],
+                tuple(label for label in ("X", "Y", "Z") if label in (*body, "Z")),
+                ((0x5A, offset - 0x20),))
         # The bodies there make a frame on the other stack, and the last one leaves it behind.
         shapes[f"{where}, back past a frame there"] = Shape(
             [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addiu(_SP, _SP, -0x20), *call,
-             *go("Z"), "Z", back, *go("P"), "P", *pop], ("X", "Y", "Z", "P"), ((0x5A, 0),))
+             *go("Z"), "Z", back, *_to("P"), "P", *pop], ("X", "Y", "Z", "P"), ((0x5A, 0),))
         # Y only takes a copy of $sp there. Z comes back, and P leaves for good by that copy.
         shapes[f"{where}, back and there again by a copy"] = Shape(
             [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addu(_S2, _SP, 0), *call, *go("Z"),
@@ -1423,16 +1440,16 @@ class ChainTests(_ShapeRuns):
 
     functions: tuple[int, ...]
     others: tuple[int, ...]
-    #: The address of each other entry by its label, over all the shapes that have it.
-    labels: dict[str, tuple[int, ...]]
+    #: The address of every shape's first other entry, of every second one, and so on.
+    pieces: tuple[tuple[int, ...], ...]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.shapes = {**_cut_shapes(), **_chain_shapes()}
         cls.words, cls.functions, _firsts, cls.others = _image_of(cls.shapes)
-        names = [label for shape in cls.shapes.values() for label in shape.entries]
-        cls.labels = {name: tuple(at for at, label in zip(cls.others[1:], names, strict=True) if label == name)
-                      for name in names}
+        places = [place for shape in cls.shapes.values() for place, _label in enumerate(shape.entries)]
+        cls.pieces = tuple(tuple(at for at, place in zip(cls.others[1:], places, strict=True) if place == wanted)
+                           for wanted in range(max(places) + 1))
 
     def test_a_chain_ends_like_one_body_in_every_tier(self) -> None:
         expected = self._runs((*self.functions, *self.others))
@@ -1445,8 +1462,9 @@ class ChainTests(_ShapeRuns):
                  "nothing, split": ((), ("--region-split-threshold=0",)),
                  "nothing, promoted": ((), ("--promote-registers",)),
                  "F": (self.functions, ()), "F, census": (self.functions, ("--stack-census",)),
-                 **{name: (at, ()) for name, at in self.labels.items()},
-                 **{f"{name}, census": (at, ("--stack-census",)) for name, at in self.labels.items()}}
+                 **{f"piece {place}": (at, ()) for place, at in enumerate(self.pieces)},
+                 **{f"piece {place}, census": (at, ("--stack-census",))
+                    for place, at in enumerate(self.pieces)}}
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             runs = list(pool.map(lambda tier: self._runs(*tier), tiers.values()))
         for (tier, (_omitted, extra)), run in zip(tiers.items(), runs, strict=True):
@@ -1472,7 +1490,7 @@ class ChainTests(_ShapeRuns):
         saved = "_CALL_SAVED_MARKS = _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)"
         held, copied = "a load held across a call", "a copy of the other stack's $sp that the next body moves"
         cut, one_way = "below, for good, cut at [1]", "below, back on one of two ways"
-        round_trip, past = "below and back by a register, cut at [2, 3]", "below, back past a frame there"
+        round_trip, past = "below, back in the body after the one that left", "below, back past a frame there"
         taken_back = "below, a piece that takes the frame it freed back after a trip"
         to_the_entry = "below, back to the entry $sp, loaded after a jump"
         again, between = "below, back and there again", "on to stacks in between, after "
@@ -1495,6 +1513,9 @@ class ChainTests(_ShapeRuns):
              "_CALL_SAVED_MARKS = sum(1 << reg for reg in _CALL_SAVED_GPRS if reg != 29)", round_trip, 0, -0x20),
             ("no entry is told that the chain is away", "", "codegen.py",
              "~(0 if entry in judged else _AWAY)", "~_AWAY", one_way, 1, _BELOW - 0x20),
+            ("an entry that frees stack is not told that the chain is away", "", "codegen.py",
+             "(_sets_sp(way.word) or _frees_stack(way.word))", "_sets_sp(way.word)",
+             "below, a frame there that the body that went makes and the next one frees", 0, _BELOW - 0x30),
             ("only the body that comes back is told", "", "codegen.py",
              "pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY",
              "pending += [at for at in leading_to(addr) if addr not in entries and marks.get(at, 0) & _AWAY",
@@ -1800,12 +1821,12 @@ class HandedSpStateTests(unittest.TestCase):
                 codegen.handed_sp_state(elf, ranges, set(entries)).items()}
 
     def test_the_cuts_that_matter_are_named(self) -> None:
-        # The word is handed on where the first cut parts its load from its move. Where the second one
-        # parts a move away from one back, that is handed on. Nothing else is.
+        # The word is handed on where the first cut parts its load from its move. On a round trip the
+        # code after the others comes back, or frees the frame, and has to know that the chain may be
+        # away. The code that stays there writes no $sp.
         for name, shape in _cut_shapes().items():
-            expected = {"L1": {_A1}} if "L1" in shape.entries else {}
-            if "L2" in shape.entries and "for good" not in name:
-                expected["L2"] = {_SP}
+            expected = {label: {_A1} if label == "L1" else {_SP} for label in shape.entries
+                        if label == "L1" or "for good" not in name}
             with self.subTest(name):
                 self.assertEqual(self._handed(shape), expected)
 
@@ -1818,15 +1839,16 @@ class HandedSpStateTests(unittest.TestCase):
             "a loaded word that the body between copies": {"X": {_A2}, "Y": a1},
             "a branch to the move": {"X": a1},
             "a likely branch with the load in its slot": {"X": a1},
-            "a move of a word that one of two ways loaded": {"X": a1},
+            "a move of a word that one of two ways loaded": {"X": a1, "U": away},
             "a copy of the other stack's $sp that the next body moves": {"X": word},
             "on through other stacks in the next body": {"X": both | {_A2}, "Z": word | away | {_A2}},
             "a body that moves a loaded word in every round": {"X": a1 | away},
-            "a body that moves a loaded word and is called again": {"X": a1},
+            "a body that moves a loaded word and is called again": {"X": a1, "U": away},
             "below, back on one of two ways": {"X": a1, "Y": away},
             "below, back on one of two ways that F left": {"X": away, "Y": away},
             "below, back to the entry $sp, loaded after a register jump": {"X": a1},
             "below, back above the entry $sp, left after a jump": {"X": away},
+            "below, a frame there that a body makes and the next one frees": {"X": a1, "Y": away, "Z": away},
             "below, back and there again": {"X": both, "Y": word | away, "Z": word | away},
             "below, back and there again by a copy": {
                 "X": a1, "Y": away, "Z": word | away, "P": word | away},
@@ -1906,10 +1928,10 @@ class HandedSpStateTests(unittest.TestCase):
                 self.assertEqual(codegen.handed_sp_state(elf, ranges, {base, x}), {})
 
     def test_only_the_bodies_of_the_chain_change(self) -> None:
-        # Not the entry body, G or P, and once F loads nothing not F and X either.
+        # Not the entry body and G, and once F loads nothing none of them.
         shape = _cut_shapes()["below and back by a register, cut at [1, 3]"]
         load, plain = boundary._lw(_A1, 0x10, _S1), boundary._addiu(_A1, _SP, -0x40)
-        for code, chain in ((shape.code, {"F", "L1"}),
+        for code, chain in ((shape.code, {"F", "L1", "L3"}),
                             ([plain if item == load else item for item in shape.code], set())):
             words, (f,), _firsts, others = _image_of({"": shape._replace(code=code)})
             entries = {boundary._PROBE_BASE: "E", f: "F", **dict(zip(others, ("G", *shape.entries), strict=True))}

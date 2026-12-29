@@ -2399,11 +2399,17 @@ def _static_ways(elf, addr, ranges):
     return (taken, _Way(addr + 8, None if is_likely(w) else slot, link))
 
 
+def _frees_stack(w):
+    """True for ``addiu $sp, $sp, n`` with a positive ``n``, as in an epilogue."""
+    return w >> 26 in (8, 9) and rs(w) == rt(w) == 29 and 0 < w & 0xFFFF < 0x8000
+
+
 def handed_sp_state(elf, ranges, entries):
     """{entry: registers}: what a chain has to hand the code at an entry, so that it judges $sp as
     the bodies before it would. The registers are those that may hold a loaded word which is moved
     into $sp later, and 29 when the chain may be away from its frame and a later word sets $sp, which
-    may bring it back. Empty for an image without either shape.
+    may bring it back, or frees stack: on another stack what a body leaves there is the guest's, not
+    the $sp it was entered at. Empty for an image without either shape.
 
     ``entries`` are the addresses where a body ends (function_flow's boundaries). The marks follow the
     ways the code names (_static_ways). Backwards from each move into $sp they give the registers
@@ -2473,10 +2479,10 @@ def handed_sp_state(elf, ranges, entries):
         return marks
 
     def needed(marks):
-        # What of it matters at each entry. A chain that is away has to know so before every word
-        # from which one that may bring it back is still ahead.
+        # What of it matters at each entry. A chain that is away has to know so as long as a word that
+        # may bring it back, or that frees stack, is still ahead.
         judged, pending = set(), [addr for addr, held in marks.items() if held & _AWAY and any(
-            way.word is not None and _sets_sp(way.word) for way in ways(addr))]
+            way.word is not None and (_sets_sp(way.word) or _frees_stack(way.word)) for way in ways(addr))]
         while pending:
             addr = pending.pop()
             if addr not in judged:
