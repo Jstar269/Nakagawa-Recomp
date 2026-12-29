@@ -8678,7 +8678,7 @@ static void player_cli_print_usage(void) {
  * folder's config, cache, logs and saves folders (nk_platform_set_app_data_dir_
  * override). It must apply before anything resolves a per-user folder, so before the output
  * streams exist: a refused folder's reason goes into `refusal`, for
- * player_user_data_root_refused to report once they do. */
+ * player_start_refused to report once they do. */
 static bool player_apply_user_data_root(int argc, char *argv[], char *refusal,
                                         size_t refusal_size) {
     static const char prefix[] = "--user-data-root=";
@@ -8721,11 +8721,9 @@ static bool player_apply_user_data_root(int argc, char *argv[], char *refusal,
     return true;
 }
 
-/* A refused --user-data-root (#5591). A start from a shortcut has no console to read, so the
-   reason goes to a message box as well as to the log, which is the default profile's: the folder
-   asked for cannot hold one. A run that shows no window only logs it, so that no script waits
-   for a click. */
-static void player_user_data_root_refused(const PlayerCli *cli, const char *message) {
+/* A shortcut has no console to read. A windowless run only logs the reason so no script
+   waits for a click. */
+static void player_start_refused(const PlayerCli *cli, const char *message) {
     static const char *const windowless[] = {
         "--stage-only", "--prepare", "--screenshot=", "--headless-launch",
     };
@@ -13730,6 +13728,7 @@ int main(int argc, char *argv[]) {
     /* The command line is checked once, here; the data root and the rest of startup read the
        canonical result. A refusal is printed below, once the output streams exist. */
     PlayerCli cli;
+    const bool background_hashes = argc == 1 && !player_host_dialogs_hidden();
     const bool cli_good = player_cli_normalize(&cli, argc, argv);
     char data_root_refusal[NK_MAX_PATH + 160] = "";
     if (cli_good) {
@@ -13759,8 +13758,22 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     if (data_root_refusal[0]) {
-        player_user_data_root_refused(&cli, data_root_refusal);
+        player_start_refused(&cli, data_root_refusal);
         return 2;
+    }
+    PlayerRuntimeCheck *pending = NULL;
+    char runtime_error[NK_MAX_PATH + 160] = "";
+    if (nk_platform_host_kind() == NK_HOST_WINDOWS || nk_platform_host_kind() == NK_HOST_LINUX) {
+        char exe[NK_MAX_PATH];
+        if (!nk_platform_get_executable_path(exe, sizeof(exe))) {
+            player_start_refused(&cli, "Nakagawa could not find its own folder.");
+            return 2;
+        }
+        if (!player_check_runtime_manifest(exe, background_hashes ? &pending : NULL,
+                                           runtime_error, sizeof(runtime_error))) {
+            player_start_refused(&cli, runtime_error);
+            return 2;
+        }
     }
     if (cli.help || cli.version) {
         if (cli.help) player_cli_print_usage();
@@ -13775,6 +13788,7 @@ int main(int argc, char *argv[]) {
 
     static PlayerRun run;
     player_run_init(&run);
+    run.app.runtime_check = pending;
 
     int code = player_parse_command_line(&run, argc, argv);
     if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
@@ -13816,6 +13830,10 @@ int main(int argc, char *argv[]) {
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);
     if (code != PLAYER_RUN_CONTINUE) {
+        if (player_app_runtime_refused(&run.app, true, runtime_error, sizeof(runtime_error))) {
+            player_start_refused(&cli, runtime_error);
+            code = 2;
+        }
         nk_platform_single_instance_release(&run.instance);
         return code;
     }
@@ -13841,13 +13859,18 @@ int main(int argc, char *argv[]) {
         }
     }
     while (run.running && !run.app.should_quit) {
+        if (player_app_runtime_refused(&run.app, false, runtime_error, sizeof(runtime_error))) break;
         player_frame_begin(&run);
         player_frame_events(&run);
         player_frame_requests(&run);
         player_frame_game_session(&run);
         player_frame_render(&run);
     }
+    /* Closing the window during the check still joins the worker and reports a bad file. */
+    if (run.app.runtime_check)
+        player_app_runtime_refused(&run.app, true, runtime_error, sizeof(runtime_error));
+    if (runtime_error[0]) player_start_refused(&cli, runtime_error);
     code = player_shutdown(&run);
     nk_platform_single_instance_release(&run.instance);
-    return code;
+    return runtime_error[0] ? 2 : code;
 }

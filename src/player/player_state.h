@@ -1692,6 +1692,7 @@ typedef struct {
 #define NK_PLAYER_APP_TYPEDEF
 typedef struct PlayerApp PlayerApp;
 #endif
+typedef struct PlayerRuntimeCheck PlayerRuntimeCheck;
 
 /* What stopped the running game: the player's own Stop, or a notice or limit with a card. */
 typedef enum {
@@ -2140,6 +2141,7 @@ struct PlayerApp {
     /* The library card requests a package-status worker retry through this
        flag; worker creation and queue ownership stay on the main event loop. */
     bool request_package_status_retry;
+    PlayerRuntimeCheck *runtime_check; /* Play waits for the packaged files to pass. */
     /* A control asked to start game `request_launch_index`. The launch runs
        on a worker the event loop in main.c owns (#1298), so renderers raise
        this instead of starting the game from draw code. */
@@ -3607,6 +3609,9 @@ bool player_module_qualified_name(const char *rel_path, const char *disc_name,
                             char *out, size_t out_size);
 bool player_game_is_showcase(const GameRecord *game);
 void player_app_set_runtime_root(PlayerApp *app, const char *root);
+/* Pass NULL to wait for hashes. Otherwise poll from the library and join on exit. */
+bool player_check_runtime_manifest(const char *exe, PlayerRuntimeCheck **pending, char *error, size_t cap);
+bool player_app_runtime_refused(PlayerApp *app, bool wait, char *error, size_t cap);
 /* Records the folder the player's executable is in (install_root; NULL or "" when unknown).
  * The library is loaded, and each title's package files read, before that folder is known, and
  * the packages the source tree ships are found through it (player_app_shipped_enhancements_root).

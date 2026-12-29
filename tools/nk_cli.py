@@ -417,7 +417,7 @@ class ExperimentalProfileBuildError(PackageBuildError):
 
 def default_user_data_root() -> Path:
     try:
-        returned: Path = default_data_root()
+        returned: Path = default_data_root(notice=True)
         return returned
     except PrerequisiteFetchError as exc:
         raise PackageBuildError(str(exc)) from exc

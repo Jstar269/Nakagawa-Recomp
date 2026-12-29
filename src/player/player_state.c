@@ -42,6 +42,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -12105,7 +12106,7 @@ static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp 
                                                                 size_t *count);
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
-    if (!app || !work || game_index < 0 || game_index >= app->game_count) return false;
+    if (!app || app->runtime_check || !work || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
     const char *root = player_package_root(app, game);
     memset(work, 0, sizeof(*work));
@@ -13606,7 +13607,7 @@ void player_app_discard_launch_request(PlayerApp *app) {
 }
 
 int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) {
-    if (!app->request_launch) return -1;
+    if (!app->request_launch || app->runtime_check) return -1;
     int index = app->request_launch_index;
     app->request_launch = false;
     app->online_start.phase = PLAYER_ONLINE_START_NONE;
@@ -26920,11 +26921,10 @@ static bool player_hash_disc_member(NkIsoReader *reader, const char *member_path
     return ok;
 }
 
-static bool player_hash_file(const char *path, char hex[65]) {
+static bool player_hash_stream(FILE *file, char hex[65]) {
     uint8_t chunk[4096];
     size_t got;
     NkSha256 hash;
-    FILE *file = nk_fopen_utf8(path, "rb");
     if (!file) return false;
     nk_sha256_init(&hash);
     while ((got = fread(chunk, 1, sizeof(chunk), file)) > 0) nk_sha256_update(&hash, chunk, got);
@@ -26932,6 +26932,193 @@ static bool player_hash_file(const char *path, char hex[65]) {
     fclose(file);
     if (ok) player_sha256_hex(&hash, hex);
     return ok;
+}
+
+static bool player_hash_file(const char *path, char hex[65]) {
+    return player_hash_stream(nk_fopen_utf8(path, "rb"), hex);
+}
+
+/* Schema 1 in tools/stage_runtime_dlls.py. Only plain names beside the player. */
+static bool runtime_name(const char *name) {
+    if (!name || !*name || strpbrk(name, "/\\:") || name[strlen(name) - 1] == '.' ||
+        name[strlen(name) - 1] == ' ') return false;
+    for (; *name; ++name) if ((unsigned char)*name < 32) return false;
+    return true;
+}
+
+static bool runtime_listed(const NkJsonNode *list, size_t count, const char *name) {
+    for (size_t i = 0; i < count; ++i) {
+        const NkJsonNode *item = nk_json_array_get(list, i);
+        const char *path = nk_json_get_string(nk_json_is_object(item) ? nk_json_obj_get(item, "path") : item);
+        if (path && nk_ascii_casecmp(name, path) == 0) return true;
+    }
+    return false;
+}
+
+/* A file that the list doesn't name is no reason to refuse: a ZIP unpacked over an older one
+   leaves the libraries there that the new one no longer has. */
+static bool runtime_files_match(const NkJsonNode *root, const char *bin, const char *player,
+                                char *error, size_t cap) {
+    const char *format = nk_json_get_string(nk_json_obj_get(root, "format"));
+    const NkJsonNode *files = nk_json_obj_get(root, "files");
+    const NkJsonNode *hosts = nk_json_obj_get(root, "host_libraries");
+    uint32_t schema;
+    bool found_player = false;
+    if (!format || strcmp(format, "nakagawa-runtime-manifest") != 0 || root->u.obj.count != 4 ||
+        !nk_json_get_uint32(nk_json_obj_get(root, "schema_version"), &schema) || schema != 1 ||
+        !nk_json_is_array(hosts) || !nk_json_is_array(files))
+        return false;
+    for (size_t i = 0; i < nk_json_array_count(hosts); ++i) {
+        const char *host = nk_json_get_string(nk_json_array_get(hosts, i));
+        if (!runtime_name(host)) return false;
+        for (; *host; ++host) if (*host >= 'A' && *host <= 'Z') return false;
+    }
+
+    for (size_t i = 0; i < nk_json_array_count(files); ++i) {
+        const NkJsonNode *file = nk_json_array_get(files, i);
+        const char *name = nk_json_get_string(nk_json_obj_get(file, "path"));
+        const char *kind = nk_json_get_string(nk_json_obj_get(file, "kind"));
+        const char *hash = nk_json_get_string(nk_json_obj_get(file, "sha256"));
+        const NkJsonNode *imports = nk_json_obj_get(file, "imports");
+        char path[NK_MAX_PATH];
+        int64_t size;
+        if (!runtime_name(name) || file->u.obj.count != 5 || runtime_listed(files, i, name) ||
+            !kind || !hash || strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64 ||
+            !nk_json_get_int64(nk_json_obj_get(file, "size"), &size) || size < 0 ||
+            !nk_json_is_array(imports) ||
+            !player_join_path(path, sizeof(path), bin, name)) return false;
+        const char *ext = strrchr(name, '.');
+        bool executable = strcmp(kind, "executable") == 0;
+        if ((!executable && strcmp(kind, "runtime-library") != 0) ||
+            (ext && nk_ascii_casecmp(ext, executable ? ".dll" : ".exe") == 0)) return false;
+        for (size_t j = 0; j < nk_json_array_count(imports); ++j) {
+            const char *lib = nk_json_get_string(nk_json_array_get(imports, j));
+            if (!runtime_name(lib)) return false;
+            if (!runtime_listed(files, nk_json_array_count(files), lib) &&
+                !runtime_listed(hosts, nk_json_array_count(hosts), lib)) {
+                snprintf(error, cap, "runtime-manifest.json does not list %s. Install Nakagawa again.", lib);
+                return false;
+            }
+        }
+        if (nk_platform_compare_file_names(name, player) == 0) {
+            if (!executable) return false;
+            found_player = true;
+        }
+        uint64_t bytes;
+        NkEntryKind entry = nk_platform_inspect_entry(path, &bytes);
+        if (entry == NK_ENTRY_MISSING) {
+            snprintf(error, cap, "%s is missing. Install Nakagawa again.", name);
+            return false;
+        }
+        if (entry != NK_ENTRY_FILE || bytes != (uint64_t)size) {
+            snprintf(error, cap, "Nakagawa could not verify %s. Install Nakagawa again.", name);
+            return false;
+        }
+    }
+    if (!found_player) {
+        snprintf(error, cap, "runtime-manifest.json does not list %s. Install Nakagawa again.", player);
+        return false;
+    }
+    return true;
+}
+
+struct PlayerRuntimeCheck {
+    NkJsonNode *root;
+    char bin[NK_MAX_PATH];
+    NkThread *thread;
+    atomic_bool done;
+    char error[NK_MAX_PATH + 160];
+};
+
+/* Keep the manifest we checked before opening the window. Only the worker reads it now. */
+static void runtime_hashes(void *arg) {
+    PlayerRuntimeCheck *check = arg;
+    const NkJsonNode *files = nk_json_obj_get(check->root, "files");
+    for (size_t i = 0; i < nk_json_array_count(files); ++i) {
+        const NkJsonNode *file = nk_json_array_get(files, i);
+        const char *name = nk_json_get_string(nk_json_obj_get(file, "path"));
+        const char *hash = nk_json_get_string(nk_json_obj_get(file, "sha256"));
+        char path[NK_MAX_PATH], actual[65];
+        if (!player_join_path(path, sizeof(path), check->bin, name) ||
+            !player_hash_stream(nk_platform_open_regular_file(path), actual) ||
+            strcmp(actual, hash) != 0) {
+            snprintf(check->error, sizeof(check->error),
+                     "Nakagawa could not verify %s. Install Nakagawa again.", name);
+            break;
+        }
+    }
+    atomic_store(&check->done, true);
+}
+
+static bool runtime_finish(PlayerRuntimeCheck *check, char *error, size_t cap) {
+    nk_platform_thread_join(check->thread);
+    snprintf(error, cap, "%s", check->error);
+    bool ok = !check->error[0];
+    nk_json_free(check->root);
+    free(check);
+    return ok;
+}
+
+bool player_app_runtime_refused(PlayerApp *app, bool wait, char *error, size_t cap) {
+    PlayerRuntimeCheck *check = app->runtime_check;
+    if (!check || (!wait && !atomic_load(&check->done))) return false;
+    app->runtime_check = NULL;
+    if (runtime_finish(check, error, cap)) return false;
+    player_app_discard_launch_request(app);
+    app->should_quit = true;
+    return true;
+}
+
+bool player_check_runtime_manifest(const char *exe, PlayerRuntimeCheck **pending, char *error, size_t cap) {
+    char bin[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (pending) *pending = NULL;
+    snprintf(error, cap, "Nakagawa could not read runtime-manifest.json. Install Nakagawa again.");
+    if (!player_path_parent_folder(exe, bin, sizeof(bin)) ||
+        !player_join_path(path, sizeof(path), bin, "runtime-manifest.json")) return false;
+    if (nk_platform_path_missing(path)) {
+        /* A developer can build into bin/ too. A staged install or archive has a marker above it. */
+        const char *markers[] = {".nakagawa-install.json", "SHA256SUMS.txt", "source"};
+        char root[NK_MAX_PATH];
+        if (nk_ascii_casecmp(player_path_base_name(bin), "bin") == 0 &&
+            player_path_parent_folder(bin, root, sizeof(root))) {
+            for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); ++i) {
+                if (!player_join_path(path, sizeof(path), root, markers[i])) return false;
+                if (!nk_platform_path_missing(path)) {
+                    snprintf(error, cap, "runtime-manifest.json is missing. Install Nakagawa again.");
+                    return false;
+                }
+            }
+        }
+        error[0] = '\0';
+        return true;
+    }
+    FILE *stream = nk_platform_open_regular_file(path);
+    unsigned char *text;
+    size_t len;
+    NkReadFileStatus status = nk_read_stream_bounded(stream, 256 * 1024, &text, &len);
+    if (stream) fclose(stream);
+    if (status != NK_READ_FILE_OK) return false;
+    NkJsonNode *root = nk_json_parse((const char *)text, len, NULL, 0);
+    free(text);
+    if (!runtime_files_match(root, bin, player_path_base_name(exe), error, cap)) {
+        nk_json_free(root);
+        return false;
+    }
+    PlayerRuntimeCheck *check = calloc(1, sizeof(*check));
+    if (!check) {
+        nk_json_free(root);
+        return false;
+    }
+    check->root = root;
+    strcpy(check->bin, bin);
+    atomic_init(&check->done, false);
+    if (pending && nk_platform_thread_start(&check->thread, runtime_hashes, check)) {
+        *pending = check;
+        error[0] = '\0';
+        return true;
+    }
+    runtime_hashes(check);
+    return runtime_finish(check, error, cap);
 }
 
 static bool player_decrypted_source_path(const char *copy, char *out, size_t out_size) {

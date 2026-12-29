@@ -446,6 +446,100 @@ static void write_text_file(const char *path, const char *text) {
     assert(fclose(file) == 0);
 }
 
+static void test_runtime_unreadable(const char *exe, const char *dll);
+
+static void test_runtime_library_open(const char *exe, bool damaged) {
+    char error[1024];
+    PlayerRuntimeCheck *pending;
+    PlayerApp *app = calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = malloc(sizeof(*work));
+    assert(app && work);
+    assert(player_check_runtime_manifest(exe, &pending, error, sizeof(error)) && pending);
+    player_app_init(app);
+    app->runtime_check = pending;
+    player_app_populate_sample_games(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    player_app_request_launch(app, 0);
+    assert(player_app_take_launch_request(app, false) == -1 && app->request_launch);
+    assert(!player_app_launch_begin(app, 0, work));
+    bool refused = player_app_runtime_refused(app, false, error, sizeof(error));
+    if (app->runtime_check) refused = player_app_runtime_refused(app, true, error, sizeof(error));
+    assert(!app->runtime_check && refused == damaged && app->should_quit == damaged);
+    if (damaged) {
+        assert(!app->request_launch && !app->is_game_running);
+        assert(strcmp(error, "Nakagawa could not verify SDL3.dll. Install Nakagawa again.") == 0);
+    } else {
+        assert(player_app_take_launch_request(app, false) == 0);
+    }
+    player_app_free_older_saves(app);
+    free(work);
+    free(app);
+}
+
+/* The schema comes from tools/stage_runtime_dlls.py. Both synthetic files hold "abc". */
+static void test_runtime_manifest(void) {
+    char bin[NK_MAX_PATH], exe[NK_MAX_PATH], dll[NK_MAX_PATH], manifest[NK_MAX_PATH], error[1024];
+    const char *digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    char json[1024];
+    test_content_uri_path(bin, native_test_get_root(), "bin");
+    assert(nk_platform_mkdir_p(bin));
+    test_content_uri_path(exe, bin, "nakagawa_player.exe");
+    test_content_uri_path(dll, bin, "SDL3.dll");
+    test_content_uri_path(manifest, bin, "runtime-manifest.json");
+    write_text_file(exe, "abc");
+    assert(player_check_runtime_manifest(exe, NULL, error, sizeof(error))); /* developer build */
+    char marker[NK_MAX_PATH];
+    test_content_uri_path(marker, native_test_get_root(), ".nakagawa-install.json");
+    write_text_file(marker, "{}");
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    assert(strstr(error, "runtime-manifest.json"));
+    write_text_file(manifest, "{");
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    snprintf(json, sizeof(json),
+             "{\"format\":\"nakagawa-runtime-manifest\",\"schema_version\":1,"
+             "\"host_libraries\":[\"vulkan-1.dll\"],\"files\":[{\"path\":\"nakagawa_player.exe\","
+             "\"kind\":\"executable\",\"size\":3,\"sha256\":\"%s\",\"imports\":[\"vulkan-1.dll\"]},"
+             "{\"path\":\"SDL3.dll\",\"kind\":\"runtime-library\",\"size\":3,"
+             "\"sha256\":\"%s\",\"imports\":[]}]}", digest, digest);
+    write_text_file(manifest, json);
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    assert(strstr(error, "SDL3.dll") && strstr(error, "missing"));
+    PlayerRuntimeCheck *pending;
+    write_text_file(dll, "ab");
+    assert(!player_check_runtime_manifest(exe, &pending, error, sizeof(error)) && !pending);
+    assert(strstr(error, "SDL3.dll"));
+    write_text_file(dll, "abc");
+    assert(player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    test_runtime_unreadable(exe, dll);
+    char *dependency = strstr(json, "vulkan-1.dll");
+    assert(dependency);
+    *dependency = 'x';
+    write_text_file(manifest, json);
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    assert(strstr(error, "vulkan-1.dll"));
+    *dependency = 'v';
+    char *hash = strstr(json, digest);
+    assert(hash);
+    *hash = '0';
+    write_text_file(manifest, json);
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    assert(strstr(error, "nakagawa_player.exe"));
+    *hash = digest[0];
+    write_text_file(manifest, json);
+    write_text_file(dll, "abd");
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    assert(strstr(error, "SDL3.dll"));
+    test_runtime_library_open(exe, true);
+    write_text_file(dll, "abc");
+    test_runtime_library_open(exe, false);
+    /* An older version's library, which the new list doesn't name, stops nothing. */
+    char *entry = strstr(json, ",{\"path\":\"SDL3.dll\"");
+    assert(entry);
+    strcpy(entry, "]}");
+    write_text_file(manifest, json);
+    assert(player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+}
+
 /* Read the whole file and append a NUL outside its reported length. */
 static char *read_file_contents(const char *path, size_t *size) {
     FILE *file = fopen(path, "rb");
@@ -10208,11 +10302,6 @@ static inline void test_path_mode(const char *path, mode_t mode) {
 }
 #endif
 
-/* These cases change files mid-check and count hashes through the title-manifest test seams
-   (NK_TITLE_MANIFEST_TEST_SEAMS). A build without them (contrib-check's strict compile,
-   tools/test_native_host_backends.py) skips them and says so; the Makefile's player-state
-   test build, which has the seams, runs them. */
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 /* Denies this process read access to a file while its metadata stays readable, as
    another app holding it open without read sharing does. False where the host cannot
    deny it (a POSIX superuser reads any file). */
@@ -10255,6 +10344,21 @@ static void android_inbox_release(AndroidInboxHold *hold) {
 #endif
 }
 
+static void test_runtime_unreadable(const char *exe, const char *dll) {
+    char error[1024];
+    AndroidInboxHold hold;
+    if (android_inbox_hold(dll, &hold)) {
+        assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+        assert(strstr(error, "SDL3.dll"));
+        android_inbox_release(&hold);
+    } else note_case_not_run("runtime library: this host reads any file");
+}
+
+/* These cases change files mid-check and count hashes through the title-manifest test seams
+   (NK_TITLE_MANIFEST_TEST_SEAMS). A build without them (contrib-check's strict compile,
+   tools/test_native_host_backends.py) skips them and says so; the Makefile's player-state
+   test build, which has the seams, runs them. */
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 #if defined(__linux__) && !defined(F_SETLEASE)
 #define F_SETLEASE 1024   /* <fcntl.h> names it for _GNU_SOURCE only */
 #endif
@@ -58173,6 +58277,7 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_set_env("NAKAGAWA_PSP_KEY_FILE", g_decoy_key_path);
     }
     native_test_isolate_user_data_roots();
+    test_runtime_manifest();
     {
         const char *key_override = getenv("NAKAGAWA_PSP_KEY_FILE");
         assert(key_override != NULL && strcmp(key_override, g_decoy_key_path) == 0);
