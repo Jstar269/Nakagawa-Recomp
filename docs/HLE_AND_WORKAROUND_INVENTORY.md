@@ -2383,24 +2383,26 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-handler)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
 - **`h_NetAdhocctlConnect`** (`sceNet`): `sceNetAdhocctlConnect` (0x0ad043ed)
-  - Limitation: a lone console's results and event are reproduced; joining another console goes through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it
+  - Limitation: a lone console's results and event are reproduced; joining another console goes through the project's own transport, whose timing is not a PSP's; with the WLAN switch off the results are that run's and the error event is an earlier capture's (boot 315)
   - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 1 and state 1; an error event when already in a group
   - Evidence: PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): a disconnect right after it 0x80410B10, and the connect still completes
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-connect)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_switch_off
 - **`h_NetAdhocctlCreate`** (`sceNet`): `sceNetAdhocctlCreate` (0xec0635c1)
-  - Limitation: a lone console's results and event are reproduced, the event's time within the recorded range; online play and Local play go through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it
+  - Limitation: a lone console's results and event are reproduced, the event's time within the recorded range; online play and Local play go through the project's own transport, whose timing is not a PSP's; with the WLAN switch off the results are that run's and the error event is an earlier capture's (boot 315)
   - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 1 and state 1; dashes, spaces and underscores 0x80410B04; an error event when already in a group
   - Evidence: PSPAutotests tests/net/adhoc/ctlinit.expected (e37443a6, recorded on a PSP): a second request while one is in flight 0x80410B10
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_switch_off
 - **`h_NetAdhocctlDelHandler`** (`sceNet`): `sceNetAdhocctlDelHandler` (0x6402490b)
   - Limitation: the recorded results are reproduced; an id from 0 to 3 that holds no handler is not measured and stops by name
   - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 for a registered id, 0x80410B06 for 100 and -1, 0x80410B08 when not initialized
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-term)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
 - **`h_NetAdhocctlDisconnect`** (`sceNet`): `sceNetAdhocctlDisconnect` (0x34401d65)
-  - Limitation: the recorded results are reproduced; how long the event takes out of a group is known only as under 500 ms; the WLAN-off run measured results only, and its events are not modeled from it
+  - Limitation: the recorded results are reproduced; how long the event takes out of a group is known only as under 500 ms; with the WLAN switch off its result is that run's, and whether it then has an event is not measured
   - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 2 and state 0, in and out of a group
   - Evidence: PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): 0x80410B10 while a create or connect is in flight
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create-leave, adhocsw-connect-leave)
@@ -2450,11 +2452,12 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
 - **`h_NetAdhocctlScan`** (`sceNet`): `sceNetAdhocctlScan` (0x08fff7a0)
-  - Limitation: an empty scan's results, states and event are reproduced; found groups come from the project's own transport and are not measured; the WLAN-off run measured results only, and its events are not modeled from it
+  - Limitation: an empty scan's results, states and event are reproduced; found groups come from the project's own transport and are not measured; with the WLAN switch off the results are that run's and the error event is an earlier capture's (boot 315)
   - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 3 and state 0 with an empty list
   - Evidence: PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): state 2 until the event, 772 to 781 ms after the call
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-scan)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_switch_off
 - **`h_NetAdhocctlTerm`** (`sceNet`): `sceNetAdhocctlTerm` (0x9d689e13)
   - Limitation: the recorded results are reproduced; a term while a request is in flight is not measured and stops by name
   - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 before init, after init and again

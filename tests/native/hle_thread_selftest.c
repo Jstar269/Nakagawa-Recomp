@@ -17711,6 +17711,68 @@ static void adh_loadexec_new_fn(CpuState *cpu) {
     s_adh_done = 3;
 }
 
+/* The console profile's WLAN switch off, Online play and Local play off (#4084; the calls are
+ * PSP-HLE-ADHOCCTL-SWITCH-001's, WLAN off, and the event is boot 315's, docs/HARDWARE_ORACLE.md): each
+ * call returns what it returns with the switch on, and Create, Connect (named and empty) and Scan
+ * each get event 0 with 0x80410B03 at once, with the state 0 before, in and after the handler. */
+static void adh_switch_off_fn(CpuState *cpu) {
+    uint32_t state;
+    expect(profile_call(0xd7763699u, 0u) == 0u, "adhocctl, switch off: sceWlanGetSwitchState reads 0");
+    expect(adh_startup() && adh_get_state(&state) == 0u && state == 0u,
+           "adhocctl, switch off: sceNetInit, Init, AddHandler and GetState answer 0, state 0");
+    const uint32_t thread = sr_hle_test_adhocctl_thread();
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    const struct { const char *what; uint32_t nid, name; } calls[] = {
+        {"Create(SWOFFA)", ADH_NID_CREATE, adh_name(0, "SWOFFA")},
+        {"Connect(SWOFFB)", ADH_NID_CONNECT, adh_name(1, "SWOFFB")},
+        {"Scan", ADH_NID_SCAN, 0u},
+        {"Connect with an empty name", ADH_NID_CONNECT, adh_name(2, "")},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        char msg[200];
+        const unsigned n = s_adh_events;
+        const uint64_t t0 = sched_vtime_us();
+        const uint32_t rc = adh(calls[i].nid, calls[i].name, 0u, 0u);
+        const uint32_t right_after = adh_state();
+        adh_delay_until(cpu, t0 + ADH_SLACK_US);
+        snprintf(msg, sizeof(msg), "adhocctl, switch off: %s returns 0, and event 0 follows at once with "
+                 "0x80410b03, state 0 throughout", calls[i].what);
+        expect(rc == 0u && right_after == 0u && s_adh_events == n + 1u && ADH_AT(n).event == 0 &&
+                   ADH_AT(n).error == 0x80410b03u && ADH_AT(n).uid == thread && ADH_AT(n).at <= t0 + ADH_SLACK_US &&
+                   ADH_AT(n).state_rc == 0u && ADH_AT(n).state == 0u && adh_state() == 0u,
+               msg);
+        /* Longer than any request takes with the switch on: nothing else comes, and no group. */
+        adh_delay_until(cpu, t0 + ADH_CONNECT_US + ADH_SLACK_US);
+        snprintf(msg, sizeof(msg), "adhocctl, switch off: %s has no second event", calls[i].what);
+        expect(s_adh_events == n + 1u && adh_state() == 0u, msg);
+        if (calls[i].nid == ADH_NID_SCAN) {
+            adh_expect_size("adhocctl, switch off: GetScanInfo", ADH_NID_SCAN_INFO, 0u, 0u);
+        } else {
+            expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh_state() == 0u,
+                   "adhocctl, switch off: Disconnect returns 0, state 0");
+            adh_delay_until(cpu, sched_vtime_us() + ADH_DISCONNECT_US + ADH_SLACK_US);
+        }
+    }
+    expect(sr_hle_test_unmodelled_stops() == stops && adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
+               adh(ADH_NID_NET_TERM, 0u, 0u, 0u) == 0u,
+           "adhocctl, switch off: no call stopped the run, and Term and sceNetTerm answer 0");
+    s_adh_done = 4;
+}
+
+static void test_adhocctl_switch_off(void) {
+    static const char switch_off[] =
+        "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
+        "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
+        "\"open_psid_hex\": \"00112233445566778899aabbccddeeff\", \"wlan_switch\": 0}}";
+    const uint32_t loaded_end = adh_fixture_begin();
+    expect(sysreg_write_file(SYSREG_SCRATCH_FILE, switch_off, sizeof(switch_off) - 1u),
+           "adhocctl, switch off: the overlay is written");
+    sysreg_restart();
+    adh_run(ADH_MAIN_ENTRY, adh_switch_off_fn);
+    expect(s_adh_done == 4, "adhocctl, switch off: the fixture ran to its end");
+    adh_fixture_end(loaded_end);   /* takes the overlay away again */
+}
+
 /* Teardown under a handler, and sceNetTerm with the library live. */
 static void adh_teardown_fn(CpuState *cpu) {
     uint32_t state;
@@ -112756,6 +112818,7 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--adhocctl") == 0) {
         test_adhocctl_lone_console();
         test_adhocctl_teardown();
+        test_adhocctl_switch_off();
         test_adhocctl_lost_thread();
         test_adhocctl_nickname_from_profile();
         test_adhocctl_handler_fault_stops(argv[0]);
@@ -113037,6 +113100,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_named_refusals();
     test_adhocctl_lone_console();
     test_adhocctl_teardown();
+    test_adhocctl_switch_off();
     test_adhocctl_lost_thread();
     test_adhocctl_nickname_from_profile();
     test_adhocctl_handler_fault_stops(argc > 0 ? argv[0] : NULL);

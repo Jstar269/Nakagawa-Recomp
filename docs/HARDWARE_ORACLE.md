@@ -5970,7 +5970,8 @@ Init included. What differs is the state and the events. Each request got one ha
 So a Connect with an empty name does what a Connect to a group nobody hosts does (#4084), and the runtime models it
 so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParameter` answers in that group. With the
 WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
-Create, Connect and Scan, and the state staying 0; the runtime does not model that switch position.
+Create, Connect and Scan, and the state staying 0. The runtime answers so when the console profile's
+`wlan_switch` is 0 and neither Online play nor Local play is on (`adhocctl_start` in `src/rt/hle_network.c`).
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 
