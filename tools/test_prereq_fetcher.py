@@ -282,6 +282,8 @@ class TestPrerequisiteFetcher(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "the rule is for Linux and macOS paths")
     def test_tools_follow_the_shared_rule_table(self) -> None:
         """#324: every case of the player's rule, from the one table both suites read."""
+        import nk_cli
+
         cases = self._rule_cases()
         self.assertGreaterEqual(len(cases), 14)
         for platform in ("linux", "darwin"):
@@ -296,7 +298,16 @@ class TestPrerequisiteFetcher(unittest.TestCase):
                         self._make_state(new, self._cache_folders(root, platform, False), case["new"])
                         self._make_state(old, self._cache_folders(root, platform, True), case["old"])
                         got = default_data_root()
+                        with contextlib.redirect_stderr(io.StringIO()) as notice:
+                            self.assertEqual(nk_cli.default_user_data_root(), got)
+                            self.assertEqual(nk_cli.default_user_data_root(), got)
                         before_324 = _data_root_before_324()
+                    if case["notice"] == "yes":
+                        self.assertEqual(len(notice.getvalue().splitlines()), 1)
+                        self.assertIn(f"Nakagawa uses {before_324}", notice.getvalue())
+                        self.assertIn(str(Path(new[1]).parent), notice.getvalue())
+                    else:
+                        self.assertEqual(notice.getvalue(), "")
                     # The old layout is the one the tools resolved before #324, and the folder the
                     # player's rule reads for it.
                     self.assertEqual(Path(old[1]), before_324)

@@ -46,7 +46,7 @@ CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes
 # what "exists" means, and the table of cases that tools/test_prereq_fetcher.py shares with the
 # player's test; src/core/nk_platform_posix.c is the player's side of it.
 _PATH_LIMIT = 512  # NK_MAX_PATH: the player cannot name a folder whose path is this long
-_LAYOUT_DECISIONS: dict[tuple[str, ...], bool] = {}
+_LAYOUT_DECISIONS: dict[tuple[str, ...], tuple[bool, str]] = {}
 
 
 def _named(path: str) -> str:
@@ -93,7 +93,7 @@ def _exists(folders: tuple[str, str, str]) -> bool:
     return any(folder and os.path.lexists(folder) for folder in folders)
 
 
-def _old_layout_in_use(platform: str) -> bool:
+def _old_layout_in_use(platform: str, notice: bool) -> bool:
     """The player's rule: the old layout when it exists, else the new one. Decided once per process
     for the same HOME and XDG variables, as in the player; nothing is recorded on disk."""
     key = (platform,) + tuple(
@@ -101,8 +101,19 @@ def _old_layout_in_use(platform: str) -> bool:
         for value in (os.environ.get(name) for name in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"))
     )
     if key not in _LAYOUT_DECISIONS:
-        _LAYOUT_DECISIONS[key] = _exists(_layout_folders(True, platform))
-    return _LAYOUT_DECISIONS[key]
+        old = _layout_folders(True, platform)
+        new = _layout_folders(False, platform)
+        use_old = _exists(old)
+        message = ""
+        if use_old and old[1] and new[1] and _exists(new):
+            message = (f"Nakagawa uses {old[1]}. It also found {Path(new[1]).parent}. "
+                       'See "Switching to the new data folder" in docs/SETUP.md.')
+        _LAYOUT_DECISIONS[key] = use_old, message
+    use_old, message = _LAYOUT_DECISIONS[key]
+    if notice and message:
+        print(message, file=sys.stderr)
+        _LAYOUT_DECISIONS[key] = use_old, ""
+    return use_old
 
 
 def _data_root_before_324() -> Path:
@@ -118,7 +129,7 @@ def _data_root_before_324() -> Path:
     return Path(data)
 
 
-def default_data_root() -> Path:
+def default_data_root(*, notice: bool = False) -> Path:
     """Return the player's per-user data root; never place downloads by an ISO."""
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
@@ -128,7 +139,7 @@ def default_data_root() -> Path:
                 "does not identify an application-data directory."
             )
         return Path(base) / "Nakagawa" / "data"
-    if _old_layout_in_use(sys.platform):
+    if _old_layout_in_use(sys.platform, notice):
         return _data_root_before_324()
     data = _layout_folders(False, sys.platform)[1]
     if not data:

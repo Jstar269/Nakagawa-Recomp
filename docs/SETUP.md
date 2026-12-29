@@ -263,8 +263,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   A packaged game can still copy old saves to the shared Memory Stick inside the active profile. If the new
   `Nakagawa` folder exists too, the library screen and the log
   name both and point to [Switching to the new data folder](#switching-to-the-new-data-folder),
-  which has the steps and two known limits. Windows and Android have one data folder and nothing
-  to switch.
+  which has the steps and two known limits. When `tools/nk_cli.py` uses the default data folder,
+  it also names both folders once on standard error. Windows and Android have one data folder
+  and nothing to switch.
 
 ### Switching to the new data folder
 
