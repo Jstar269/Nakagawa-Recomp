@@ -1177,7 +1177,9 @@ needs route B.
   `adb shell wm density reset`, and `adb shell settings put system font_scale 1.3`, then `1.0`. The
   demo keeps running at its place through each change (#5573). No device has run this yet.
 - **External display**, on a device that can show an app on one: move the running demo to it and
-  back. The demo keeps running at its place. No device has run this yet.
+  back. The demo keeps running at its place, and its picture keeps its shape, with bars where the
+  screen has another one. On a Retroid Pocket Duo the demo went on, but its picture stayed stretched
+  on the second screen (#6222). No device has run this step with the change for that yet.
 - The same rotate, fold, background, and font and display size steps on the launcher. It stays on its
   page. Android's font size does not change its text: Nakagawa has a text size of its own in
   Settings. The display size changes text and buttons only where the screen has room for more than
