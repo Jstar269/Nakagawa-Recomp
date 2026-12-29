@@ -24996,6 +24996,27 @@ static int dc_submit(uint32_t list, int depth) {
     return !depth || (target && target->dep && depth_to_cpu(target->dep));
 }
 
+/* Both renderers keep the whole part of a sprite's depth. The recordings hold no fraction above a half,
+ * and a card can round a half down by itself: here it is three quarters. */
+static int dc_sprite_fraction(void) {
+    static const int16_t corners[] = { 0, 0, -32768, 32767, 0, 0, 0, 32767, -32768, 0 };
+    DcTest t = {0};
+    for (int gpu = 0; gpu < 2; gpu++) {
+        ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+        dc_begin(&t, gpu ? "sprite depth, GPU" : "sprite depth, ge.c", 0, 0, 240, -136, -32767.5f, 4660.75f, 4660);
+        memcpy(SR_HOST(DC_V), corners, sizeof corners);
+        dc_word(&t, 0x23, 1);
+        dc_word(&t, 0xDE, 2);                                  /* equal to the 4660 in the buffer */
+        dc_prim(&t, 0x102, DC_V, 6, 2);
+        dc_run(&t, 0);
+        if ((MEM_R32(DC_FB) & 0xFFFFFFu) != 0xFFFFFFu) {
+            fprintf(stderr, "%s: 4660.75 is not drawn at 4660\n", t.name);
+            t.failed++;
+        }
+    }
+    return t.failed == 0;
+}
+
 static int coherence_run_psp_depth_clip(void) {
     if (s_scale != 1 || s_depth32) {
         fprintf(stderr, "psp-depth-clip needs scale 1 and 16-bit depth\n");
@@ -25004,6 +25025,7 @@ static int coherence_run_psp_depth_clip(void) {
     const GeState saved = *s_ge;
     ge_set_gpu_hooks(&k_hooks);
     int ok = dc_recordings();
+    if (!dc_sprite_fraction()) ok = 0;
     coherence_reset_depths();
     *s_ge = saved;
     return ok;
