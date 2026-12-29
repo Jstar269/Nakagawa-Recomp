@@ -107,6 +107,8 @@ class LedgerTests(unittest.TestCase):
         classes = {int(row["nid"], 16): row["class"] for row in self.ledger["hle"]}
         for nid in (0x9F9B46B9, 0x0ED48FE2, 0x2255551E, 0x7D1FBED3):
             self.assertEqual(classes[nid], "unverified", hex(nid))
+        # sceRtcIsLeapYear stops for some years only: its other answers are tested.
+        self.assertEqual(classes[0x42307A17], "synthetic")
 
     def test_game_route_has_no_public_source(self) -> None:
         self.assertEqual(self.ledger["summary"]["hle"]["game-route"], 0)

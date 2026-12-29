@@ -235,6 +235,7 @@ void (*sr_run_end_note)(void);
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
     ge_thread_gate(GE_THREAD_WAIT_END);
     if (sr_run_end_note) sr_run_end_note();   /* what an exit handler would have said */
+    sr_cosim_finish();
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
     nk_lite_exit_reason(label, status != 0);
 #endif

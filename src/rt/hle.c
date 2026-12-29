@@ -3626,22 +3626,20 @@ static void savedata_dialog_work_abandoned(uint32_t result) {
     dialog_unlock();
 }
 
-/* Distinct unmeasured arguments, bounded even for a guest that varies them every call. */
+/* Distinct unmeasured arguments, four of each call: a guest that varies one call's argument all the
+ * time neither floods the log nor hides another call's first value. */
 uint32_t hle_note_error(const char *name, uint32_t value, uint32_t error) {
-    static struct { const char *name; uint32_t value; } seen[16];
-    static unsigned count;
-    const unsigned cap = sizeof(seen) / sizeof(seen[0]);
-    if (count > cap) return error;
-    for (unsigned i = 0; i < count; i++)
-        if (seen[i].value == value && !strcmp(seen[i].name, name)) return error;
-    if (count == cap) {
-        fprintf(stderr, "HLE_UNMEASURED: argument table full\n");
-    } else {
-        seen[count].name = name;
-        seen[count].value = value;
-        fprintf(stderr, "HLE_UNMEASURED: %s=0x%08x result=0x%08x\n", name, value, error);
-    }
-    count++;
+    static struct { const char *name; uint32_t value[4]; unsigned count; } seen[8];   /* four calls use it */
+    const unsigned cap = sizeof(seen[0].value) / sizeof(seen[0].value[0]);
+    unsigned n = 0;
+    while (n < sizeof(seen) / sizeof(seen[0]) - 1u && seen[n].name && strcmp(seen[n].name, name)) n++;
+    seen[n].name = name;
+    if (seen[n].count == cap) return error;
+    for (unsigned i = 0; i < seen[n].count; i++)
+        if (seen[n].value[i] == value) return error;
+    seen[n].value[seen[n].count++] = value;
+    fprintf(stderr, "HLE_UNMEASURED: %s=0x%08x result=0x%08x%s\n", name, value, error,
+            seen[n].count == cap ? " (its further values aren't listed)" : "");
     return error;
 }
 

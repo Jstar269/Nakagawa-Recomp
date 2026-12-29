@@ -174,7 +174,7 @@ static uint32_t (*s_module_export)(uint32_t);
 static int s_called;
 static unsigned s_missing;
 
-static void sr_cosim_finish(void) {
+void sr_cosim_finish(void) {
     if (s_module_nid && !s_called) {
         fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08x never called\n", s_module_nid);
         s_called = 1;

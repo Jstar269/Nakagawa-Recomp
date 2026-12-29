@@ -804,6 +804,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "taken from the header's bytes per second; whether the PSP derives it from the frame size instead is not measured",
     },
+    "h_AtracGetInternalErrorInfo": {
+        "status": "partial",
+        "evidence": [
+            "tools/psp_oracle/manifest.json:PSP-AT3-006",
+            "docs/HARDWARE_ORACLE.md (PSP-AT3-006): 0, and 386 after an ATRAC3 frame without sound units",
+            "tests/native/hle_thread_selftest.c:test_at3_refusals",
+            "tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch",
+        ],
+        "limitation": "386 is measured for one kind of broken ATRAC3 frame and given for every other one too; after an ATRAC3+ error the word stays 0, where a PSP recorded 0x20b (PSPAutotests tests/audio/atrac/stream.expected); a null or unwritable pointer answers 0x80000103, unmeasured",
+    },
     "h_AtracGetMaxSample": {
         "status": "partial",
         "evidence": [
@@ -6762,7 +6772,6 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 # handler's line in the change that gives it a status.
 UNREVIEWED_REASONS: dict[str, str] = {
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
-    "h_AtracGetInternalErrorInfo": "answers 0 for every id in use; no recorded cell reads a stored decoder error, so that needs a PSP measurement",
     "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
     "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",
     "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
@@ -6773,7 +6782,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
     "h_MpegAvcDecode": "the first call gives no picture and Stop the last one: after a YCbCr stop (PSP-MPEG-YCBCR-001, boot 416) and in a fresh movie (pspautotests c7536502 mpeg/decodeend). The same after a reopen, a DecodeStop or a flush is not measured. A host decoder may take longer. Other waits and errors need PSP checks.",
     "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
-    "h_MpegFlushAllStream": "only its 0 is recorded; what happens to the ring and the open unit needs a PSP measurement",
+    "h_MpegFlushAllStream": "only its 0 is recorded (PSPAutotests tests/video/pmf_simple/pmf_simple.expected); what happens to the ring and the open unit needs a PSP measurement",
     "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
 }
