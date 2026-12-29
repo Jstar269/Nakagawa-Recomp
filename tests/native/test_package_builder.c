@@ -2928,7 +2928,8 @@ static PackedFile *packed_file(PackedFixture *fx, const char *path) {
     for (size_t i = 0; i < fx->count; i++) {
         if (strcmp(fx->files[i].path, path) == 0) return &fx->files[i];
     }
-    return NULL;
+    assert(!"the made-up package holds this file");
+    abort();
 }
 
 static void packed_folder(const PackedFixture *fx, const char *suffix, char *out, size_t size) {

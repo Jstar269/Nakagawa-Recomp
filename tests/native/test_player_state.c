@@ -36864,7 +36864,7 @@ static NkGameEntry *moved_copy_find(NkLibrary *library, const char *title) {
         if (strcmp(library->entries[i].title_name, title) == 0) return &library->entries[i];
     }
     assert(!"the entry is in the library");
-    return NULL;
+    abort();
 }
 
 /* The files that setup unpacked for the game: its folder below data, as the entry has it. */
