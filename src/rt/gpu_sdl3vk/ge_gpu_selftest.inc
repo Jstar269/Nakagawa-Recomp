@@ -7753,6 +7753,8 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * black: those few are counted apart. The random meshes hold triangles of every shape, slivers included, whose
  * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex; the
  * huge triangle nearly fills the GE's 4096-pixel grid, where psp.frag's edge functions pass 2^31.
+ * Where a span's 1/w lies on a step of the level to a float's last bits, the two may round apart. The seed of
+ * the depths (g) keeps every span at least 2^-19 of its 1/w away; the first one had a span within 2^-25.
  * Above 1x a device pixel by an edge can belong to a triangle that does not hold the guest pixel's
  * centre, so only the wall runs there: one triangle whose 1/w changes along x alone, compared inside
  * its left part, where the device pixel read back must show the 1x level. Software/Vulkan agreement
@@ -7809,7 +7811,7 @@ static uint32_t msp_list(const MspCell *c) {
     RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(MSP_VERTS);
     const uint32_t n = c->mesh == MSP_WALL || c->mesh == MSP_HUGE ? 3u : MSP_TRIS * 3u;
     for (uint32_t i = 0; i < n; i++) {
-        const uint32_t h = wrap_hash(0x57790u + i), g = wrap_hash(0x57791u + i * 7u), t = i / 3u;
+        const uint32_t h = wrap_hash(0x57790u + i), g = wrap_hash(0x577E0u + i * 7u), t = i / 3u;
         const uint32_t at = wrap_hash(0x57792u + t);
         /* A third of the triangles are up to 7 pixels wide, a third up to 40, the rest up to 300. */
         const uint32_t wide = t % 3u == 0u ? 7u : t % 3u == 1u ? 40u : 300u;
@@ -9617,7 +9619,7 @@ static int pri_scene_borders(PriList *p, PriMark *m) {
         for (int mode = 0; mode < 16; mode++) {
             const int w = cases[k].width, t = cases[k].texels;
             const int down = mode & 8, mirror = mode & 1;
-            const int x = 100 + 32 * k + (down ? mode - 8 : 0), y = down ? 152 : 136 + mode;
+            const int x = 100 + 32 * k + (down ? mode - 8 : 0), y = down ? 152 : 184 + mode;
             const uint32_t start = p->vaddr;
             for (int i = 0; i < 4; i++) {
                 int corner = mode & 2 ? 3 - i : i;
