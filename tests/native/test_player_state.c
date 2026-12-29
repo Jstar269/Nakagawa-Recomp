@@ -486,6 +486,8 @@ static void write_text_file(const char *path, const char *text) {
 }
 
 static void test_runtime_unreadable(const char *exe, const char *dll);
+static bool saves_test_make_link(const char *link, const char *target);
+static void note_case_not_run(const char *what);
 
 static void test_runtime_library_open(const char *exe, bool damaged) {
     char error[1024];
@@ -534,22 +536,45 @@ static void test_runtime_manifest(void) {
     assert(strstr(error, "runtime-manifest.json"));
     write_text_file(manifest, "{");
     assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
-    snprintf(json, sizeof(json),
-             "{\"format\":\"nakagawa-runtime-manifest\",\"schema_version\":1,"
-             "\"host_libraries\":[\"vulkan-1.dll\"],\"files\":[{\"path\":\"nakagawa_player.exe\","
-             "\"kind\":\"executable\",\"size\":3,\"sha256\":\"%s\",\"imports\":[\"vulkan-1.dll\"]},"
-             "{\"path\":\"SDL3.dll\",\"kind\":\"runtime-library\",\"size\":3,"
-             "\"sha256\":\"%s\",\"imports\":[]}]}", digest, digest);
+    const char *format =
+        "{\"format\":\"nakagawa-runtime-manifest\",\"schema_version\":%u,"
+        "\"host_libraries\":[\"vulkan-1.dll\"],\"files\":[{\"path\":\"nakagawa_player.exe\","
+        "\"kind\":\"executable\",\"size\":3,\"sha256\":\"%s\",\"imports\":[\"vulkan-1.dll\"]},"
+        "{\"path\":\"%s\",\"kind\":\"runtime-library\",\"size\":3,"
+        "\"sha256\":\"%s\",\"imports\":[]}]}";
+    snprintf(json, sizeof(json), format, 1u, digest, "SDL3.dll", digest);
     write_text_file(manifest, json);
     assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
     assert(strstr(error, "SDL3.dll") && strstr(error, "missing"));
     PlayerRuntimeCheck *pending;
+    /* The target has the right size and hash. Refuse the link before starting the worker. */
+    if (saves_test_make_link(dll, exe)) {
+        assert(!player_check_runtime_manifest(exe, &pending, error, sizeof(error)) && !pending);
+        assert(strstr(error, "SDL3.dll"));
+        assert(nk_remove_utf8(dll) == 0);
+    } else {
+        assert(nk_platform_host_kind() == NK_HOST_WINDOWS);
+        note_case_not_run("runtime library: Windows could not create a symbolic link");
+    }
     write_text_file(dll, "ab");
     assert(!player_check_runtime_manifest(exe, &pending, error, sizeof(error)) && !pending);
     assert(strstr(error, "SDL3.dll"));
     write_text_file(dll, "abc");
     assert(player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
     test_runtime_unreadable(exe, dll);
+    char bad[sizeof(json)];
+    snprintf(bad, sizeof(bad), format, 2u, digest, "SDL3.dll", digest);
+    write_text_file(manifest, bad);
+    assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+    assert(strstr(error, "runtime-manifest.json"));
+    /* A bad name must fail in the manifest, before a file lookup can fail instead. */
+    const char *bad_names[] = {"./SDL3.dll", ".\\\\SDL3.dll", ".."};
+    for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); ++i) {
+        snprintf(bad, sizeof(bad), format, 1u, digest, bad_names[i], digest);
+        write_text_file(manifest, bad);
+        assert(!player_check_runtime_manifest(exe, NULL, error, sizeof(error)));
+        assert(strstr(error, "runtime-manifest.json"));
+    }
     char *dependency = strstr(json, "vulkan-1.dll");
     assert(dependency);
     *dependency = 'x';
@@ -1190,9 +1215,6 @@ static bool can_hide_build_tools(const char *what) {
     if (!hidden) note_case_left_out(what, "NK_PLAYER_STATE_TEST_SEAMS to hide the PC's own build tools");
     return hidden;
 }
-
-/* Defined with its counter further down; cases above it name what they leave out as well. */
-static void note_case_not_run(const char *what);
 
 /* #4854: the fixture packages hold placeholder bytes ("fixture"), not a program. Windows answers
    each one passed to CreateProcessW with an "Unsupported 16-Bit Application" dialog that blocks
@@ -22088,8 +22110,6 @@ static void test_factory_reset_delete_unread(void) {
     free(f);
     printf("PASS: a reset that cannot tell which disc images to keep deletes nothing\n");
 }
-
-static bool saves_test_make_link(const char *link, const char *target);
 
 /* #4318: a link with a disc image's name goes, and what it leads to in the folders stays under
    the name it has. */
