@@ -67267,6 +67267,28 @@ static uint32_t gth_gate_get_mtx(void) {
 static uint32_t gth_gate_cache(void) {
     return gsw_call(0x79d1c3fau, 0u, 0u, 0u, 0u);       /* sceKernelDcacheWritebackAll */
 }
+/* PSPAutotests tests/misc/dcache.expected (e37443a6) records zero for a valid range and
+ * NULL in sceKernelDcacheWritebackInvalidateRange. The other results pin the runtime.
+ * The waits and renderer notices are host behaviour (#4276). */
+static uint32_t gth_gate_writeback(void) {
+    return gsw_call(0x3ee30821u, 0x04000000u, 64u, 0u, 0u);
+}
+static uint32_t gth_gate_invalidate(void) {
+    return gsw_call(0xbfa98062u, 0x44000000u, 64u, 0u, 0u);
+}
+static uint32_t gth_gate_writeback_invalidate(void) {
+    return gsw_call(0x34b9fa9eu, 0x04000000u, 64u, 0u, 0u);
+}
+static uint32_t gth_gate_cache_ram(void) {
+    const uint32_t rc = gsw_call(0x34b9fa9eu, 0u, 64u, 0u, 0u);
+    expect(rc == 0u && g_ge_thread_busy && !s_gth_dirty_calls,
+           "GE thread: a null cache range returns without waiting or reporting a write");
+    return gsw_call(0x34b9fa9eu, GTH_RAM_COPY, 64u, 0u, 0u);
+}
+static uint32_t gth_gate_cache_line(void) {
+    sr_dcache_line_notify_gpu(0x4400003fu);
+    return 0u;
+}
 static uint32_t gth_gate_present(void) {
     return gsw_call(NID_SCE_DISPLAY_SET_FRAMEBUF, 0x04000000u, 512u, 3u, 0u);
 }
@@ -67289,6 +67311,11 @@ static void test_ge_thread_gates_wait_for_the_list(void) {
 #else
         { "cache maintenance", gth_gate_cache, GE_THREAD_WAIT_CACHE, 0u, 2u, 0, 0 },
 #endif
+        { "sceKernelDcacheWritebackRange on VRAM", gth_gate_writeback, GE_THREAD_WAIT_CACHE, 0u, 0u, 0, 0 },
+        { "sceKernelDcacheInvalidateRange on uncached VRAM", gth_gate_invalidate, GE_THREAD_WAIT_CACHE, 0u, 0u, 0, 0 },
+        { "sceKernelDcacheWritebackInvalidateRange on VRAM", gth_gate_writeback_invalidate, GE_THREAD_WAIT_CACHE, 0u, 0u, 0, 0 },
+        { "a RAM cache range", gth_gate_cache_ram, GE_THREAD_WAIT_CACHE, 0u, 1u, 0, 0 },
+        { "an inline VRAM cache line", gth_gate_cache_line, GE_THREAD_WAIT_CACHE, 0u, 0u, 0, 0 },
         { "a latched framebuffer diagnostic", gth_gate_diag, GE_THREAD_WAIT_STATE, 0u, 0u, 0, 0 },
         { "a present", gth_gate_present, GE_THREAD_WAIT_PRESENT, 0u, 0u, 0, 0 },
         { "a VBLANK that presents", gth_gate_vblank, GE_THREAD_WAIT_VBLANK, 0u, 0u, 1, 0 },

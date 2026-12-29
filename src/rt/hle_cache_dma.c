@@ -57,14 +57,16 @@ static uint32_t h_cache_invalidate_all_common(CpuState *s) {
  * writes the cache back depends on it; without it the renderer kept a texture whose
  * sampled content hash missed the new glyphs, and those glyphs were never drawn.
  * PPSSPP's sceKernelDcache* handlers invalidate its texture cache the same way (behaviour
- * reference only). A VRAM range is left alone: its stores were already reported one by
- * one, and a second post-write notice would merge stale CPU bytes over newer GPU pixels
- * of a render target. Return values are unchanged (unmeasured on PSP). */
+ * reference only). VRAM stores were already reported one by one. A second notice would
+ * merge stale CPU bytes over newer GPU pixels, but the range must still wait for the GE. */
 
 static void dcache_range_notify_gpu(uint32_t addr, uint32_t size) {
     if (addr == 0u || size == 0u || size > 0x7fffffffu || size - 1u > 0xffffffffu - addr)
         return;
-    if (sr_vram_cpu_span_touches(addr, size)) return;
+    if (sr_vram_cpu_span_touches(addr, size)) {
+        ge_thread_gate(GE_THREAD_WAIT_CACHE);
+        return;
+    }
     sr_gpu_vram_dirty(addr, size);
 }
 
