@@ -5207,6 +5207,22 @@
         "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
       },
       {
+        "id": "PSP-GE-EXACT-010",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 312: 432 small pictures whose pixels' middles lie on texel edges, in 18 kinds that each change one thing. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_texel_edges.prx",
+        "apis": ["sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll", "sceKernelDelayThread", "sceKernelGetSystemTimeLow"],
+        "diagnostic_case_ids": ["ge-texel-edges"],
+        "case_ids": ["te-*", "vram-restore", "ge-texel-edges-done"],
+        "invariant": "#6244: the picture is recorded raw, so each pixel names the texel it took. Kind plain repeats pictures PSP-GE-EXACT-008 measured and is the control. The strips' two triangles meet along one diagonal, the second form's along the other, and a sprite has none.",
+        "issues": [6244],
+        "risk": "low; it draws into rows 240 to 265 of the menu's second frame buffer, as ge-exact-prims did, and puts them back; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+      },
+      {
         "id": "PSP-GE-EXACT-003",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

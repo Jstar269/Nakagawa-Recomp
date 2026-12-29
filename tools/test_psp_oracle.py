@@ -4085,7 +4085,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
-                         | {260, 261, 262, 301, 304, 305, 306, 307, 308}
+                         | {260, 261, 262, 301, 304, 305, 306, 307, 308, 312}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -17996,6 +17996,60 @@ class GeOneOverWProbeTests(unittest.TestCase):
             "InterruptManager", "KUBridge", "SystemCtrlForUser", "scePower", "sceReg", "sceUmdUser"])
 
 
+class GeTexelEdgesProbeTests(unittest.TestCase):
+    """CASE=ge-texel-edges (312, PSP-GE-EXACT-010, #6244): its pictures, and that it draws only where the menu keeps nothing."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES\n/* ---- Pictures whose pixels")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_TEXEL_EDGES */", start)]
+
+    def test_the_kinds_are_the_registered_ones_in_the_order_of_their_numbers(self) -> None:
+        names = re.findall(r'"([a-z-]+)"', _matched(re.search(r"te_kinds\[TE_KINDS\]\[8\] = \{([^}]+)\}", self.section)).group(1))
+        numbers = _matched(re.search(r"enum \{ (TE_PLAIN[^}]+), TE_KINDS \};", self.section)).group(1)
+        self.assertEqual(tuple(names), parse_golden.GE_TEXEL_EDGES_KINDS)
+        self.assertEqual([re.sub(r"\W+", "", name).lower() for name in numbers.replace("TE_", "").replace("_", "-").split(",")],
+                         [name.replace("-", "") for name in names])
+        self.assertEqual(int(_matched(re.search(r"#define TE_PICTURES (\d+)u", self.section)).group(1)), 24)
+
+    def test_a_full_stream_parses_and_the_time_limit_covers_its_own(self) -> None:
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-texel-edges"), "ge-texel-edges").complete)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["ge-texel-edges"][0].semantic_cases), 18 * 49 + 1)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-texel-edges"], 300)
+
+    def test_each_picture_is_recorded_whole_and_alone(self) -> None:
+        """A window of 16x16 pixels holds its picture, wherever a kind moves it, and no pixel of another."""
+        self.assertIn("return 8u + 16u * (picture % 12u);", self.section)
+        self.assertIn("return 8u + 16u * (picture / 12u);", self.section)
+        self.assertIn("te_left(p) - (kind == TE_REGION ? 6u : 2u), top = te_top(p) - 2u;", self.section)
+        self.assertIn("if (kind == TE_REGION) gq_w(0x15u, 4u);", self.section)
+        for moved in (0, 4):
+            seen: set[tuple[int, int]] = set()
+            for picture in range(24):
+                left, top = 8 + 16 * (picture % 12) - moved, 8 + 16 * (picture // 12)
+                window = {(x, y) for y in range(top - 2, top + 14) for x in range(left - 2, left + 14)}
+                self.assertFalse(window & seen)
+                seen |= window
+                self.assertLessEqual({(x, y) for y in range(top, top + 13) for x in range(left, left + 13)}, window)
+            self.assertGreaterEqual(min(min(place) for place in seen), 0)
+            self.assertLess(max(x for x, _ in seen), 256)
+            self.assertLess(max(y for _, y in seen), 48)
+
+    def test_it_draws_only_into_the_block_that_is_put_back(self) -> None:
+        self.assertIn("gp_draw(name, GP_WORDS, te_black, 0u)", self.section)
+        self.assertEqual(self.section.count("gq_w(0x9cu"), 0)
+        self.assertNotIn("GQ_VRAM", self.section)
+        menu = _matched(re.search(r"#define GQ_MENU \(([^\n]+\\\n[^\n]+)\)", self.probe)).group(1)
+        self.assertIn("GE_CASE_TEXEL_EDGES", menu)
+        run = _c_function_bodies(_c_code(self.probe))["gp_run"]
+        self.assertLess(run.index("s_gp_save[i] = fb[i];"), run.index("te_run()"))
+        self.assertLess(run.index("te_run()"), run.index("fb[i] = s_gp_save[i];"))
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -26716,6 +26770,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
             ("ge-one-over-w", "PSP-GE-EXACT-009", "NOT_RUN"),
+            ("ge-texel-edges", "PSP-GE-EXACT-010", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

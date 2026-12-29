@@ -460,6 +460,9 @@ CASE_ID = 304
 # 306: 1/w for every w of 16 significant bits, at a corner, in a depth and in a texture (PSP-GE-EXACT-009, #5832).
 else ifeq ($(CASE),ge-one-over-w)
 CASE_ID = 306
+# 312: 2D pictures whose pixels hit a texel's edge, with one thing changed at a time (PSP-GE-EXACT-010, #6244).
+else ifeq ($(CASE),ge-texel-edges)
+CASE_ID = 312
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -1318,7 +1321,7 @@ else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274, 289 and 1272.
-else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region ge-one-over-w,$(CASE)),)
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region ge-one-over-w ge-texel-edges,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.

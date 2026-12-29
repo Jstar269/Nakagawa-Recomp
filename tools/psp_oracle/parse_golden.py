@@ -5446,6 +5446,19 @@ _register_campaign_probe(
 )
 
 
+# ge-texel-edges (312, probe_ge_sample.c, PSP-GE-EXACT-010): for each kind (#6244) the draw's 8 words, as ge-exact-prims
+# has them, and then 24 pictures of two records.
+GE_TEXEL_EDGES_KINDS = ("plain", "size", "mag", "min", "mip", "auto", "region", "x", "y", "u", "v", "turn",
+                        "skew-x", "skew-y", "skew-u", "skew-v", "flat-u", "flat-v")
+_register_campaign_probe(
+    "ge-texel-edges", "PSP-GE-EXACT-010",
+    {**{name: count for kind in GE_TEXEL_EDGES_KINDS
+        for name, count in ((f"te-{kind}", 8), *((f"te-{kind}-{picture}-{half}", 64)
+                                                for picture in range(24) for half in range(2)))},
+     "vram-restore": 2},
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},

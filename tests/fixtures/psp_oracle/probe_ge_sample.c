@@ -150,6 +150,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_DEPTH_VIEWS 294
 #define GE_CASE_REGION 304
 #define GE_CASE_ONE_OVER_W 306
+#define GE_CASE_TEXEL_EDGES 312
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -157,8 +158,9 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TIME_MISC 279
 #define GE_CASE_TIME_ALL 1275
 #define GE_CASE_TEX_CACHE_2 281
-/* The two cases that run in the menu too: rows of the menu's second frame buffer, drawn until two draws agree. */
-#define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS)
+/* The cases that run in the menu too: rows of the menu's second frame buffer, drawn until two draws agree. */
+#define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || \
+                 PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES)
 /* The cases that share the exact cases' lists and draw pictures of their own. */
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
                 PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W)
@@ -265,6 +267,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-one-over-w"
 #define HLE_TEST_ID "PSP-GE-EXACT-009"
 #define HLE_LOG "host0:/ge_one_over_w_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES
+#define HLE_CAMPAIGN_ID "ge-texel-edges"
+#define HLE_TEST_ID "PSP-GE-EXACT-010"
+#define HLE_LOG "host0:/ge_texel_edges_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
 #define HLE_CAMPAIGN_ID "ge-exact-blend"
 #define HLE_TEST_ID "PSP-GE-EXACT-001"
@@ -8509,6 +8515,8 @@ static int hle_run(void)
  *                           section). It writes all of VRAM.
  *   ge-one-over-w (306)     PSP-GE-EXACT-009: the 1/w of a corner, of a depth and of a texture in perspective (see its
  *                           section).
+ *   ge-texel-edges (312)    PSP-GE-EXACT-010, raw: 2D pictures whose pixels hit a texel's edge, with one thing changed
+ *                           (see its section). It also runs in the menu.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8530,7 +8538,7 @@ static int hle_run(void)
 #define GQ_TEXW 512u
 #if GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
 #define GQ_STRIDE 256u
-#define GQ_TEX_WORDS (PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W ? 65536u : 4096u)
+#define GQ_TEX_WORDS (PSP_ORACLE_CASE == GE_CASE_ONE_OVER_W ? 65536u : PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES ? 8192u : 4096u)
 #else
 #define GQ_STRIDE 512u
 #define GQ_TEX_WORDS (GQ_TEXW * GQ_N)
@@ -8845,7 +8853,7 @@ static void gq_begin(uint32_t psm, uint32_t texfmt, uint32_t texw, uint32_t log2
     gq_w(0x12u, 0x0080019fu);           /* through, float uv, 8888 colour, float position */
 }
 
-#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS && PSP_ORACLE_CASE != GE_CASE_REGION
+#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS && PSP_ORACLE_CASE != GE_CASE_REGION && PSP_ORACLE_CASE != GE_CASE_TEXEL_EDGES
 /* Transform mode that maps x, y in -1..1 to the 256x256 picture. `wz`: clip w is view z, else 1. */
 static void gq_transform(int wz)
 {
@@ -9474,9 +9482,9 @@ static int gx_run(void)
 
 #if GQ_MENU
 /* ---- Pictures in the menu ----
- * The cases ge-exact-prims and ge-depth-views draw only into rows 240 to 265 of the menu's second frame buffer (VRAM
- * 0x100000 to 0x10cfff), save them first and put them back. A frame of the menu also writes the 4 KiB guard after a
- * picture. So a picture counts when two draws with a clean guard gave the same pixels. */
+ * The cases ge-exact-prims, ge-depth-views and ge-texel-edges draw only into rows 240 to 265 of the menu's second frame
+ * buffer (VRAM 0x100000 to 0x10cfff), save them first and put them back. A frame of the menu also writes the 4 KiB guard
+ * after a picture. So a picture counts when two draws with a clean guard gave the same pixels. */
 #define GP_WORDS 12288u             /* the largest picture: 48 rows of 256 pixels */
 #define GP_GUARD 1024u
 #define GP_TRIES 60u
@@ -10689,6 +10697,93 @@ static int ow_run(void)
 }
 #endif /* GE_CASE_ONE_OVER_W */
 
+#if PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES
+/* ---- Pictures whose pixels hit a texel's edge, with one thing changed (PSP-GE-EXACT-010, #6244) ----
+ * PSP-GE-EXACT-008 showed which texel a plain 2D picture takes where a pixel's middle lies exactly on the edge between two.
+ * Here one thing at a time is not plain (te_kinds). The texture has 64x64 texels: R is the column, G the row, B 255. Its
+ * level 1, for `mip` (always level 0) and `auto`, has 128 more in G. One cell is 24 pictures of 12x12 pixels, twelve in a
+ * row, 16 pixels apart from (8, 8) on. In a picture's number bit 0 is mirrored in u, bit 1 mirrored in v, and bit 2 is 16
+ * texels instead of 8. Pictures 0 to 15 are strips from texel (8, 8), with bit 3 from (32, 32). Pictures 16 to 23, from
+ * (8, 8), are sprites; a sprite can't be skewed, so there they are strips whose triangles meet along the other diagonal.
+ * Each picture has two records, together 16x16 pixels from two left of and two above its corner (six left of it for
+ * `region`, which moves the picture by 4), two pixels to a word, G and R of each. 0: not drawn. */
+enum { TE_PLAIN, TE_SIZE, TE_MAG, TE_MIN, TE_MIP, TE_AUTO, TE_REGION, TE_X, TE_Y, TE_U, TE_V, TE_TURN, TE_SKEW_X, TE_SKEW_Y,
+       TE_SKEW_U, TE_SKEW_V, TE_FLAT_U, TE_FLAT_V, TE_KINDS };
+static const char te_kinds[TE_KINDS][8] = {
+    "plain", "size", "mag", "min", "mip", "auto", "region", "x", "y", "u", "v", "turn", "skew-x", "skew-y",
+    "skew-u", "skew-v", "flat-u", "flat-v",
+};
+#define TE_PICTURES 24u
+#define TE_LEVEL_1 4096u            /* where it starts in s_gq.tex */
+
+static uint32_t te_black(uint32_t i) { (void)i; return 0u; }
+static uint32_t te_left(uint32_t picture) { return 8u + 16u * (picture % 12u); }
+static uint32_t te_top(uint32_t picture) { return 8u + 16u * (picture / 12u); }
+
+/* The corner of a picture on its right (r) and at its bottom (d). */
+static void te_corner(uint32_t kind, uint32_t picture, uint32_t r, uint32_t d)
+{
+    const uint32_t texels = picture & 4u ? 16u : 8u, from = picture < 16u && (picture & 8u) != 0u ? 32u : 8u;
+    const uint32_t col = (picture & 1u) ^ (kind == TE_TURN ? d : r);
+    const uint32_t row = (picture >> 1 & 1u) ^ (kind == TE_TURN ? 1u - r : d);
+    const uint32_t u = from + (kind == TE_FLAT_U ? 0u : texels * col) + (kind == TE_SKEW_U ? d : 0u);
+    const uint32_t v = from + (kind == TE_FLAT_V ? 0u : texels * row) + (kind == TE_SKEW_V ? r : 0u);
+    const uint32_t x = te_left(picture) + 12u * r + (kind == TE_SKEW_X ? d : 0u);
+    const uint32_t y = te_top(picture) + 12u * d + (kind == TE_SKEW_Y ? r : 0u);
+    gq_vert((float)u + (kind == TE_U ? 0.25f : 0.0f), (float)v + (kind == TE_V ? 0.25f : 0.0f), 0xffffffffu,
+            (float)x + (kind == TE_X ? 0.25f : 0.0f), (float)y + (kind == TE_Y ? 0.25f : 0.0f), 0.0f);
+}
+
+static int te_run(void)
+{
+    for (uint32_t i = 0; i < 4096u; i++) {
+        s_gq.tex[i] = gq_rgba(i % 64u, i / 64u, 255u, 255u);
+        s_gq.tex[TE_LEVEL_1 + i] = gq_rgba(i % 64u, i / 64u + 128u, 255u, 255u);
+    }
+    for (uint32_t kind = 0; kind < TE_KINDS; kind++) {
+        static char name[24];
+        const uint32_t next = GQ_PHYS(&s_gq.tex[TE_LEVEL_1]), levels = kind == TE_MIP || kind == TE_AUTO;
+        const int skew = kind >= TE_SKEW_X && kind <= TE_SKEW_V;
+        if (gq_late()) return 0;
+        gq_begin(3u, 3u, 64u, 6u, kind == TE_MAG ? 0x100u : kind == TE_MIN ? 1u : levels ? 4u : 0u, 11u, 0u);
+        gq_w(0xb8u, kind == TE_SIZE ? 0x0909u : 0x0606u);
+        gq_w(0xa1u, next); gq_w(0xa9u, (next >> 8 & 0x000f0000u) | 64u); gq_w(0xb9u, 0x0505u);
+        gq_w(0xc2u, levels << 16); gq_w(0xc8u, kind == TE_MIP); gq_w(0xcbu, 0);
+        if (kind == TE_REGION) gq_w(0x15u, 4u);
+        for (uint32_t p = 0; p < TE_PICTURES; p++) {
+            const uint32_t first = s_gq_v, second_form = p >= 16u;
+            if (second_form && !skew) {      /* a turned sprite has its corners' x exchanged */
+                te_corner(kind, p, kind == TE_TURN, 0u);
+                te_corner(kind, p, kind != TE_TURN, 1u);
+                gq_prim(6u, first);
+            } else {
+                for (uint32_t i = 0; i < 4u; i++) te_corner(kind, p, (i & 1u) ^ second_form, i >> 1);
+                gq_prim(4u, first);
+            }
+        }
+        const uint32_t length = s_gq_n;
+        snprintf(name, sizeof(name), "te-%s", te_kinds[kind]);
+        const int go_on = gp_draw(name, GP_WORDS, te_black, 0u);
+        s_gq_out[7] = length;
+        hle_record(name, go_on && !s_gp_agree ? "FAIL" : gq_status(), kind, s_gq_out, 8);
+        for (uint32_t p = 0; p < TE_PICTURES; p++) {
+            const uint32_t left = te_left(p) - (kind == TE_REGION ? 6u : 2u), top = te_top(p) - 2u;
+            for (uint32_t half = 0; half < 2u; half++) {
+                static char row[32];
+                for (uint32_t i = 0; i < 64u; i++) {
+                    const uint32_t *const px = &s_gp[(top + 8u * half + i / 8u) * GQ_STRIDE + left + 2u * (i % 8u)];
+                    s_gq_row[i] = (px[0] & 0xffffu) | px[1] << 16;
+                }
+                snprintf(row, sizeof(row), "%s-%u-%u", name, (unsigned int)p, (unsigned int)half);
+                hle_record(row, "PASS", p, s_gq_row, 64);
+            }
+        }
+        if (!go_on) return 0;
+    }
+    return 1;
+}
+#endif /* GE_CASE_TEXEL_EDGES */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -10698,6 +10793,8 @@ static int gp_run(void)
     for (uint32_t i = 0; i < GP_WORDS + GP_GUARD; i++) s_gp_save[i] = fb[i];
 #if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS
     const int go_on = dv_run();
+#elif PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES
+    const int go_on = te_run();
 #else
     const int go_on = gp_run_next() && gp_run_mirror() && gp_run_lines() && gp_run_clear();
 #endif
