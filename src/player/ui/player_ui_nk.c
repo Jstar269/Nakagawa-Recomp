@@ -4991,10 +4991,19 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 }
 
 /* The title page's Session recording card (#4969). */
-static void player_ui_title_recording(PlayerUiNk *player, const PlayerApp *app, int index,
+static void player_ui_title_recording(PlayerUiNk *player, PlayerApp *app, int index,
                                       PlayerUiTitleModel *title) {
     const PlayerRecordingState state = player_app_recording_state(app, index);
     title->record_shown = player_ui_host_offers_recording(title->host, app->games[index].disc_id);
+    if (title->record_shown && !title->build_unavailable) {
+        title->learning = app->games[index].learn_from_play;
+        title->play_offer = player_app_play_offer(app, index) &&
+                            title->title->package_state == PLAYER_UI_PACKAGE_READY &&
+                            !app->is_game_running && !app->launch_pending &&
+                            !title->title->queue_remove_offered &&
+                            !(app->build_session.is_building &&
+                              strcmp(app->build_session.disc_id, app->games[index].disc_id) == 0);
+    }
     title->record_next = player_app_record_next(app, index);
     title->record_enabled = !app->is_game_running && !app->launch_pending;
     if (title->record_shown && title->record_next) {   /* read again once a second */
@@ -8692,6 +8701,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (app->request_launch && (size_t)app->request_launch_index != action.title_index)
                 player_app_discard_launch_request(app);
             app->selected_game_index = (int)action.title_index;
+            app->play_cache[action.title_index].next_ms = 0;
             player->title_game = player_game_identity(&app->games[action.title_index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
@@ -9121,6 +9131,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player_app_set_title_60hz(app, index,
                                               !player->titles[index].enhancement_on);
                 }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_LEARN) {
+                if (!player_app_set_learning(app, index, !model.learning))
+                    player_app_set_error(app, "DATA_DIR_UNAVAILABLE", NK_UI_STR(TITLE_LEARN),
+                                         NK_UI_STR(TITLE_LEARN_FAILED), "Back to library", VIEW_LIBRARY);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT) {
                 player_app_set_record_next(app, index, !player_app_record_next(app, index));

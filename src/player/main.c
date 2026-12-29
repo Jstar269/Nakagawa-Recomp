@@ -13649,6 +13649,7 @@ static int player_shutdown(PlayerRun *run) {
     player_build_host_tick(run);
     player_app_end_build_awake(app);
 
+    player_app_stop_review(app);
     player_update_shutdown();
     player_news_shutdown(app);
     player_online_play_list_shutdown();

@@ -2204,6 +2204,14 @@ struct PlayerApp {
        for none. One game at a time and never saved: a start that works, choosing another game or
        closing Nakagawa turns it off. */
     PlayerGameIdentity record_next;
+    NkProcessHandle play_review;
+    NkFileLock play_review_lock;
+    int play_cursor;
+    uint64_t play_now;
+    struct { uint64_t next_ms; bool offer; } play_cache[MAX_LIBRARY_GAMES];
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    unsigned play_lookups;
+#endif
     /* The running or last recorded session of this launcher: its game, its file, and what the
        file was found to hold when the session ended. */
     PlayerGameIdentity recording_game;
@@ -4569,6 +4577,9 @@ typedef struct {
     NkLaunchSession session;
 } PlayerLaunchWork;
 
+bool player_app_play_offer(PlayerApp *app, int index);
+bool player_app_set_learning(PlayerApp *app, int index, bool on);
+bool player_app_stop_review(PlayerApp *app);
 /* Session recording (#4969): whether a start of games[index] is recorded, and turn that on or
  * off. Both are false or do nothing for a game with no disc ID, and the switch stays as it is
  * while a game starts or runs. */

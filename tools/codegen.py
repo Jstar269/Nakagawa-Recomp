@@ -7589,7 +7589,21 @@ COVERAGE_TOTAL_FIELDS = (
 )
 
 
-def write_coverage_report(path, images, module_translations, miss_seed_outcome=None):
+def capture_outcomes(image, module):
+    """Count each target once per image. A stop stub is not a translation."""
+    bodies = {a for a, _ in module.functions} - {a for a, _ in module.stubbed}
+    return {target: "applied" if target in bodies and not module.unsupported_reason
+            else "no-translation" for target in image.targets}
+
+
+def discovery_counts(outcomes):
+    applied = outcomes.count("applied")
+    known = outcomes.count("known")
+    return {"applied": applied, "known": known, "ignored": len(outcomes) - applied - known}
+
+
+def write_coverage_report(path, images, module_translations, miss_seed_outcome=None,
+                          captures=None):
     """Write what this run translated, per image and in total (``<game>_recomp_coverage.json``).
 
     The numbers come from analyze.static_coverage over the same entries and executable
@@ -7608,7 +7622,10 @@ def write_coverage_report(path, images, module_translations, miss_seed_outcome=N
     owned = total["owned_words"]
     total["translated_share"] = round(total["translated_words"] / owned, 6) if owned else None
     report = {"schema_version": 1, "total": total, "images": rows}
+    if captures:
+        total["code_captures"] = discovery_counts(captures)
     if miss_seed_outcome is not None:
+        total["miss_seeds"] = discovery_counts(list(miss_seed_outcome.values()))
         # Present only for a build given --miss-seeds, so a default report is unchanged.
         report["miss_seeds"] = {f"0x{address:08x}": status
                                 for address, status in sorted(miss_seed_outcome.items())}
@@ -9591,11 +9608,14 @@ def _translate(argv):
         module_translations.append(translated)
         if not translated.shared:
             func_texts.extend(translated.texts)
+    captures = []
     for offset, image in enumerate(capture_images):
         translated = translate_code_capture(len(runtime_modules) + offset, image,
                                             profile=profile, cfg_gate=cfg_gate, options=options)
         if isinstance(translated, int):
             return translated
+        captures.extend(capture_outcomes(image, translated).values())
+        captures.extend(["known"] * (len(image.sources) - len(image.targets)))
         module_translations.append(translated)
         func_texts.extend(translated.texts)
 
@@ -9633,7 +9653,7 @@ def _translate(argv):
                 f.write(f"{module.name}@0x{a:08x} {r}\n")
 
     write_coverage_report(f"{base_name}_coverage.json", coverage_images, module_translations,
-                          miss_seed_outcome=miss_seed_outcome)
+                          miss_seed_outcome=miss_seed_outcome, captures=captures)
 
     funcs_h_path = f"{base_name}_funcs.h"
     exec_spans = _registrable_exec_spans(owned_exec_ranges)

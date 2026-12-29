@@ -18226,6 +18226,47 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_hand_build_keeps_its_check(root);
     test_queue_case_build_during_check(root);
     test_queue_case_not_built_twice(root);
+    /* A verified package normally leaves the queue. A play offer still needs its build. */
+    {
+        PlayerApp *app = queue_case_begin(root, 1);
+        GameRecord *game = &app->games[0];
+        char folder[NK_MAX_PATH], data[NK_MAX_PATH];
+        assert(nk_platform_get_app_data_dir(data, sizeof(data)));
+        assert(nk_launch_play_folder(data, game->disc_id, folder));
+        assert(!game->learn_from_play && !player_app_play_offer(app, 0));
+        assert(player_app_set_learning(app, 0, true));
+        write_tree_file(folder, "rebuild", "");
+        assert(test_remove_tree(folder));
+        char library[NK_MAX_PATH];
+        snprintf(library, sizeof(library), "%s", app->library.library_path);
+        assert(nk_library_load(&app->library, library) == NK_OK);
+        player_app_sync_library(app);
+        assert(game->learn_from_play);
+        write_tree_file(folder, "rebuild", "");
+        for (unsigned frame = 0; frame < 500; frame++) {
+            app->play_now = frame;
+            assert(player_app_play_offer(app, 0));
+        }
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        assert(app->play_lookups == 1);
+        app->play_now = 1000;
+        assert(player_app_play_offer(app, 0) && app->play_lookups == 2);
+#endif
+        player_app_runtime_package_cache_store(app, 0, game, false, NULL, NK_RUNTIME_PACKAGE_OK, true, 0);
+        assert(player_app_cached_game_has_runtime(app, game));
+        assert(!app->build_session.is_building && player_app_build_queue_add(app, 0));
+        player_app_rebuild_queue_step(app);
+        assert(queue_case_builds(app, 0));
+        queue_case_finish_build(app, false);
+        assert(player_app_play_offer(app, 0));
+        assert(player_app_set_learning(app, 0, false));
+        assert(!player_app_play_offer(app, 0));
+        app->play_review.is_active = true;
+        assert(player_app_removal_blocker(app, 0));
+        app->play_review.is_active = false;
+        assert(test_remove_tree(folder));
+        queue_case_end(app);
+    }
     test_queue_case_old_notes_go(root);
     test_idle_player_build(root);
     test_queue_case_next_game_is_played(root);
@@ -32154,8 +32195,11 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     assert(player_app_removal_blocker(app, 0) == NULL &&
            player_app_build_stopping_text(app) == NULL);
 
+    assert(player_app_set_learning(app, 0, true));
+    write_tree_file(f.cache_bringup, "miss-1.part", "0x10000\n");
     assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
     assert(app->game_count == 1 && strcmp(app->games[0].disc_id, "RMV01305") == 0);
+    assert(!app->games[0].learn_from_play);
     assert(!nk_platform_dir_exists(f.package));
     assert(!nk_platform_dir_exists(f.cache_packages));
     assert(!nk_platform_dir_exists(f.cache_bringup));
@@ -58078,6 +58122,25 @@ static int run_player_state_test(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (argc == 4 && strcmp(argv[1], "--review-play") == 0) {
+        assert(nk_platform_set_app_data_dir_override(argv[2]));
+        PlayerApp *app = calloc(1, sizeof(*app));
+        assert(app);
+        player_app_init(app);
+        snprintf(app->install_root, sizeof(app->install_root), "%s", argv[3]);
+        assert(app->game_count && app->games[0].learn_from_play);
+        app->build_session.is_building = true;
+        player_app_poll_game_session(app, 0);
+        assert(!app->play_review.is_active && !app->play_cursor);
+        app->build_session.is_building = false;
+        player_app_poll_game_session(app, 1);
+        assert(app->play_review.is_active);
+        assert(nk_platform_wait_process(&app->play_review, 120000) == 0);
+        player_app_poll_game_session(app, 2);
+        assert(!app->play_review_lock.held && player_app_play_offer(app, 0));
+        free(app);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--queue-remove-check") == 0) {
         native_test_create_root("queue-remove-check");
         native_test_isolate_user_data_roots();

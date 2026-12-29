@@ -6841,6 +6841,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
             (package_dir / "runtime_image.bin").write_bytes(b"synthetic runtime image")
             (package_dir / "package.json").write_text(json.dumps({
                 "executable": {"path": "runtime.exe"},
+                "cache": {"codegen_options": {"code_captures": len(captures)}},
                 "runtime": {"run_entry": "0x08800100"},
             }), encoding="utf-8")
             stage_observer("build_package", "PASS", 2)
@@ -6917,6 +6918,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["failure_class"], "NONE")
         self.assertEqual(len(self.launch_envs), 1)
         self.assertEqual(self.build_user_args, [None])
+        self.assertFalse(report["seeded"])
         self.assertNotIn("code_capture", report)
         self.assertNotIn("Code capture rounds", self.printed)
         # The run is told the title's capture folder, beside its bring-up cache.
@@ -6925,6 +6927,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
 
     def test_a_new_capture_is_translated_by_a_second_round(self):
         status, report = self._run([("wrote", self.CAPTURE_A), None])
+        self.assertTrue(report["seeded"])
         self.assertEqual(status, 0, report)
         self.assertEqual(len(self.launch_envs), 2)
         self.assertEqual(self._translated(0), [])

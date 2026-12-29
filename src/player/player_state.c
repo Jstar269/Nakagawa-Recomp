@@ -870,6 +870,8 @@ static int player_showcase_image(const PlayerApp *app, const char *disc_id, cons
 
 void player_app_sync_library(PlayerApp *app) {
     if (!app) return;
+    app->play_cursor = 0;
+    memset(app->play_cache, 0, sizeof(app->play_cache));
     player_app_runtime_package_cache_invalidate(app);
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
     int stopped_count = 0;
@@ -951,6 +953,10 @@ bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming)
        With the same checksum it is the same image, whatever its write time says. */
     const bool same_content = existing->content_sha1[0] &&
                               strcmp(existing->content_sha1, incoming->content_sha1) == 0;
+    if (existing->learn_from_play && (same_content || !strcmp(existing->iso_path, incoming->iso_path))) {
+        incoming->learn_from_play = true;
+        merged = true;
+    }
     if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0] &&
         (same_content || !player_stage_image_changed(existing->prepared_root, incoming->iso_path))) {
         incoming->assets_staged = true;
@@ -4392,6 +4398,37 @@ static bool player_session_has_boot_event(const char *path) {
 
 static bool player_app_game_key(const PlayerApp *app, int index, char key[PLAYER_DISC_ID_KEY_LEN]) {
     return app && index >= 0 && index < app->game_count && player_disc_id_key(app->games[index].disc_id, key);
+}
+
+/* The title page and build queue share one look per game per second. */
+bool player_app_play_offer(PlayerApp *app, int index) {
+    if (!app->games[index].learn_from_play) return false;
+    if (app->play_now >= app->play_cache[index].next_ms) {
+        char root[NK_MAX_PATH], folder[NK_MAX_PATH], path[NK_MAX_PATH + 16];
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        app->play_lookups++;
+#endif
+        app->play_cache[index].next_ms = app->play_now + 1000;
+        app->play_cache[index].offer = false;
+        if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
+            nk_launch_play_folder(root, app->games[index].disc_id, folder)) {
+            snprintf(path, sizeof(path), "%s/rebuild", folder);
+            app->play_cache[index].offer = nk_platform_inspect_entry(path, &(uint64_t){0}) == NK_ENTRY_FILE;
+        }
+    }
+    return app->play_cache[index].offer;
+}
+
+bool player_app_set_learning(PlayerApp *app, int index, bool on) {
+    if (index < 0 || index >= app->game_count || app->is_game_running || app->launch_pending ||
+        !player_app_stop_review(app)) return false;
+    GameRecord game = app->games[index];
+    game.learn_from_play = on;
+    if (nk_library_commit_entry(&app->library, &game, NULL) != NK_OK) return false;
+    app->games[index].learn_from_play = on;
+    app->play_cache[index].next_ms = 0;
+    app->play_cursor = 0;
+    return true;
 }
 
 bool player_app_record_next(const PlayerApp *app, int index) {
@@ -8342,6 +8379,7 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (player_game_is_showcase(game)) return "Showcase demos come with Nakagawa and stay in the library.";
     if (!player_removal_disc_id_ok(game->disc_id)) return "This game's disc ID cannot name a folder.";
     if (app->is_game_running || app->launch_pending) return "Stop the game first.";
+    if (app->play_review.is_active) return "Wait for the code path check to finish.";
     /* A picked disc's copy holds the imports lock until its page is left, and that page waits
        for a removal's end: a removal waiting for the lock would never get it (#5531). */
     if (app->wizard.is_extracting || app->disc_copy_running) return s_removal_waits_for_copy;
@@ -12127,6 +12165,7 @@ static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp 
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
     if (!app || app->runtime_check || !work || game_index < 0 || game_index >= app->game_count) return false;
+    if (!player_app_stop_review(app)) return false;
     const GameRecord *game = &app->games[game_index];
     const char *root = player_package_root(app, game);
     memset(work, 0, sizeof(*work));
@@ -15246,9 +15285,57 @@ static void player_keep_startup_stop(PlayerApp *app) {
     }
 }
 
+bool player_app_stop_review(PlayerApp *app) {
+    if (!app->play_review_lock.held) return true;
+    NkProcessHandle *child = &app->play_review;
+    if (child->is_active) nk_platform_terminate_process(child);
+    if (child->is_active) {
+        player_dev_log_add(app, "build", "Could not stop the code path check.");
+        return false;
+    }
+    nk_platform_close_process(child);
+    nk_platform_file_lock_release(&app->play_review_lock);
+    app->play_cursor = 0;
+    memset(app->play_cache, 0, sizeof(app->play_cache));
+    return true;
+}
+
+/* One pending title at a time, starting at launch and again after play. */
+static void player_review_step(PlayerApp *app) {
+    if (app->play_review_lock.held) {
+        if (nk_platform_is_process_running(&app->play_review)) return;
+        if (nk_platform_wait_process(&app->play_review, 0) != 0)
+            player_dev_log_add(app, "build", "Could not check new code paths.");
+        nk_platform_close_process(&app->play_review);
+        nk_platform_file_lock_release(&app->play_review_lock);
+        memset(app->play_cache, 0, sizeof(app->play_cache));
+    }
+    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+        app->build_session.stop_pending || app->removal.running || app->should_quit) return;
+    while (app->play_cursor < app->game_count) {
+        const GameRecord *game = &app->games[app->play_cursor++];
+        if (!game->learn_from_play) continue;
+        char root[NK_MAX_PATH], folder[NK_MAX_PATH], python[NK_MAX_PATH], cli[NK_MAX_PATH];
+        if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+            !nk_launch_play_folder(root, game->disc_id, folder) ||
+            !nk_launch_play_pending(folder, &app->play_review_lock)) return;
+        const char *args[] = {python, cli, "review-play", game->disc_id, "--user-data-root", root,
+                              "--iso-path", game->iso_path, NULL};
+        if (!package_builder_find_cli(app->install_root, cli, sizeof(cli)) ||
+            !package_builder_find_python_in_root(app->install_root, root, python, sizeof(python)) ||
+            !nk_platform_spawn_tool(python, args, NULL, NULL, NULL, &app->play_review)) {
+            nk_platform_file_lock_release(&app->play_review_lock);
+            player_dev_log_add(app, "build", "Could not start the code path check.");
+        }
+        return;
+    }
+}
+
 /* The last read of a run's boot events, once its child has ended or was stopped, and what the
    run leaves the library to say about its saves (#4584). */
 static void player_drain_boot_events(PlayerApp *app) {
+    app->play_cursor = 0;
+    memset(app->play_cache, 0, sizeof(app->play_cache));
     player_read_boot_events(app, false);
     app->startup_stop_open_page = false;
     player_keep_startup_stop(app);
@@ -15311,6 +15398,10 @@ bool player_app_game_watch_due(const PlayerApp *app) {
 }
 
 bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms) {
+    if (app) {
+        app->play_now = now_ms;
+        player_review_step(app);
+    }
     if (!app || !app->is_game_running) return false;
     if (!player_app_game_watch_due(app)) {
         /* The attached relay waits for its reader when full. Keep taking late
@@ -15658,6 +15749,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool from_queue,
                                                 const PlayerBuildDiscAnswer *checked) {
     if (!app) return false;
+    if (!player_app_stop_review(app)) return false;
     /* Also cover non-screen requests, including a queued build or a retry. */
     if (!title_page_can_build_here(nk_platform_host_kind())) {
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", NK_UI_STR(TITLE_PACKAGE_NOT_READY),
@@ -16213,7 +16305,10 @@ void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms) {
     if (app->asking_cancel && !player_job_can_cancel(app)) app->asking_cancel = false;
     /* The prerequisite fetcher also uses this session. Even a failed build
        can leave new files behind. */
-    if (building && !app->build_session.is_building) player_app_request_storage_sizes(app, true, false);
+    if (building && !app->build_session.is_building) {
+        memset(app->play_cache, 0, sizeof(app->play_cache));
+        player_app_request_storage_sizes(app, true, false);
+    }
 }
 
 void player_app_cancel_package_build(PlayerApp *app) {
@@ -33108,7 +33203,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             (!entry->pinned ||
              strcmp(entry->variant, app->games[index].enhancement_package_id) == 0) &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
-        if (index < 0 || rebuilt_since || built_since) {
+        if (index < 0 || ((rebuilt_since || built_since) && !player_app_play_offer(app, index))) {
             player_dev_log_add(app, "rebuild", "%s: needs no build; left the queue",
                                entry->disc_id);
             player_rebuild_queue_drop(queue, i);
@@ -33160,7 +33255,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         }
         /* A restart can leave a finished build in the queue before the cache is warm. */
         if (entry->kind == PLAYER_QUEUE_BUILD && !entry->pinned &&
-            !player_runtime_cache_for_game(app, game) && player_app_game_has_runtime(app, game)) {
+            !player_runtime_cache_for_game(app, game) && player_app_game_has_runtime(app, game) &&
+            !player_app_play_offer(app, index)) {
             player_rebuild_queue_drop(queue, i--);
             continue;
         }
