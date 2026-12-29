@@ -2997,7 +2997,8 @@ static void test_ge_wide_fill(void) {
 #define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
 enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256,
        SM_LOW = 512, SM_SMALL = 1024, SM_OTHER = 2048, SM_TEST = 4096, SM_LINE = 8192,
-       SM_TALL = 16384, SM_PICTURE = 32768, SM_BAR = 65536, SM_TILE = 131072 };
+       SM_TALL = 16384, SM_PICTURE = 32768, SM_BAR = 65536, SM_TILE = 131072,
+       SM_POINT = 1 << 18, SM_COPY = 1 << 19, SM_NAN = 1 << 20, SM_OFF = 1 << 21, SM_HIGH = 1 << 22, SM_MIP = 1 << 23 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -3100,6 +3101,18 @@ static const WideStripCase k_wide_strip_cases[] = {
       { 0, 160, 0, 479, STRIP_C, 0 }, { 160, 480, 0, 479, STRIP_C, SM_TEST } } },
     { "a line between strips", 0u, 0u, 2, {
       { 0, 160, 0, 479, STRIP_C, SM_LINE }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a point between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_POINT }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a block transfer between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_COPY }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a sprite with no position between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_NAN }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a sprite off the screen between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_OFF }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "menu boxes with different top edges", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_HIGH }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "a small texture with mip levels", 0u, 0u, 1, {
+      { 0, 480, 0, 479, STRIP_C, SM_SMALL | SM_MIP } } },
     { "menu boxes with different bottom edges", 0u, 0u, 2, {
       { 0, 160, 0, 479, STRIP_C, 0 }, { 160, 480, 0, 479, STRIP_C, SM_TALL } } },
     { "top and bottom letterbox bars", 0u, 0u, 2, {
@@ -3271,12 +3284,13 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
             const uint32_t tex = (s[i].mode & SM_PICTURE) ? WIDE_FB + 16u :
                                  WIDE_VRAM + ((s[i].mode & SM_OTHER) ? 0x190000u : 0x180000u);
             if (!(s[i].mode & SM_PICTURE))
-                for (int j = 0; j < 16; j++) ((uint32_t *)SR_HOST(tex))[j] = STRIP_C;
+                for (int j = 0; j < 128 * 128; j++) ((uint32_t *)SR_HOST(tex))[j] = STRIP_C;
             W(0xA0, tex & 0xFFFFFFu);
             W(0xA8, ((tex >> 8) & 0xFF0000u) | ((s[i].mode & SM_SMALL) ? 4u : 128u));
             W(0xB8, (s[i].mode & SM_SMALL) ? 0x202u : 0x707u);
-            W(0xC2, 0u); W(0xC3, 3u);
-            W(0xC6, 0u); W(0xC7, 0u);
+            W(0xC2, (s[i].mode & SM_MIP) ? 1u << 16 : 0u); W(0xC3, 3u);
+            W(0xC6, (s[i].mode & SM_MIP) ? 4u : 0u); W(0xC7, 0u);
+            W(0xA1, tex & 0xFFFFFFu); W(0xA9, ((tex >> 8) & 0xFF0000u) | 4u); W(0xB9, 0x101u);
             W(0xC9, (s[i].mode & SM_PICTURE) ? 0u : 0x103u);   /* replace with RGBA */
         }
         W(0xD4, ((s[i].mode & SM_LOW) ? 72u << 10 : 0u) | (uint32_t)s[i].s0);
@@ -3285,7 +3299,7 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
         const float height = (s[i].mode & SM_BAR) ? 32.0f : (s[i].mode & SM_TILE) ? 136.0f :
                              (s[i].mode & SM_TALL) ? 280.0f : 272.0f;
         const float top = (s[i].mode & SM_LOW) ? 272.0f - height : 0.0f;
-        wide_vtx(s[i].c, s[i].x0, top);
+        wide_vtx(s[i].c, s[i].x0, (s[i].mode & SM_HIGH) ? top - 8.0f : top);
         wide_vtx(s[i].c, s[i].x1, top + height);
         W(0x22, (s[i].mode & SM_TEST) ? 1u : 0u);
         W(0xDB, 1u);   /* always pass */
@@ -3294,6 +3308,23 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
         if (s[i].mode & SM_LINE) {
             W(0x01, at & 0x00FFFFFFu);
             W(0x04, (1u << 16) | 2u);
+        }
+        if (s[i].mode & SM_POINT) {
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, 1u);
+        }
+        if (s[i].mode & SM_COPY) {                              /* bytes that no picture holds */
+            W(0xB2, 0x1A0000u); W(0xB3, (0x04u << 16) | 64u);
+            W(0xB4, 0x1C0000u); W(0xB5, (0x04u << 16) | 64u);
+            W(0xEB, 0u); W(0xEC, 0u); W(0xEE, 0u); W(0xEA, 1u);
+        }
+        if (s[i].mode & (SM_NAN | SM_OFF)) {
+            const float x = (s[i].mode & SM_NAN) ? NAN : 500.0f;
+            at = s_wide_vc;
+            wide_vtx(STRIP_C, x, 0.0f);
+            wide_vtx(STRIP_C, x + 10.0f, 272.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
         }
         if (s[i].mode & SM_THEN) {
             at = s_wide_vc;
