@@ -387,8 +387,9 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     const int has_runs = ok && h.version == GE_CAPTURE_VERSION;
     ok = ok && memcmp(h.magic, has_runs ? k_magic : k_magic_no_runs, sizeof(h.magic)) == 0;
     ok = ok && (has_runs || h.version == GE_CAPTURE_VERSION_NO_RUNS) && h.header_size == sizeof(h);
-    /* Older captures end before the last vertex inputs and REGION1. */
-    ok = ok && (h.ge_state_size == sizeof(GeState) || h.ge_state_size == offsetof(GeState, last_uv));
+    /* Older captures end before REGION1, or before the last vertex inputs too. */
+    ok = ok && (h.ge_state_size == sizeof(GeState) || h.ge_state_size == offsetof(GeState, region_start) ||
+                h.ge_state_size == offsetof(GeState, last_uv));
     ok = ok && h.page_size == GE_CAPTURE_PAGE_SIZE;
     ok = ok && h.zbuf_bytes == GE_CAPTURE_ZBUF_WORDS * sizeof(uint16_t);
     ok = ok && h.vram_base == GE_CAPTURE_VRAM_BASE && h.vram_bytes == GE_CAPTURE_VRAM_SIZE;

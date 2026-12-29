@@ -307,16 +307,20 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
 
     uint8_t *old = (uint8_t *)malloc((size_t)size);
     assert(old);
-    /* A capture made before #5691 and #5717 has no vertex inputs and no region start at the end of either state. */
-    const uint32_t prefix = offsetof(GeState, last_uv);
-    memcpy(old, bytes, 68 + prefix);
-    memcpy(old + 16, &prefix, sizeof prefix);
-    memcpy(old + 68 + prefix, bytes + 68 + sizeof(GeState), prefix);
-    write_file(path, old, 68 + 2 * prefix, bytes + lists_at, size - lists_at);
-    assert(ge_capture_load(path, &f));
-    assert(f.initial_state.last_normal[2] == 1 && !memcmp(&f.final_state, final, prefix));
-    assert(!f.initial_state.region_start && !f.final_state.region_start);
-    ge_capture_free(&f);
+    /* A capture made before #5717 has no region start at the end of either state, and one made before #5691 no
+     * vertex inputs either. */
+    for (int inputs = 0; inputs < 2; inputs++) {
+        const uint32_t prefix = inputs ? offsetof(GeState, region_start) : offsetof(GeState, last_uv);
+        memcpy(old, bytes, 68 + prefix);
+        memcpy(old + 16, &prefix, sizeof prefix);
+        memcpy(old + 68 + prefix, bytes + 68 + sizeof(GeState), prefix);
+        write_file(path, old, 68 + 2 * prefix, bytes + lists_at, size - lists_at);
+        assert(ge_capture_load(path, &f));
+        assert(!memcmp(&f.initial_state, initial, prefix) && !memcmp(&f.final_state, final, prefix));
+        assert(inputs || f.initial_state.last_normal[2] == 1);
+        assert(!f.initial_state.region_start && !f.final_state.region_start);
+        ge_capture_free(&f);
+    }
 
     /* The same fixture without run records. */
     memcpy(old, bytes, (size_t)size);
