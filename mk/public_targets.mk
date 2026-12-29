@@ -216,6 +216,7 @@ PUBLIC_TARGETS := \
 	gpu-stencil-once-mutants \
 	gpu-logic-op-mutants \
 	gpu-line-mutants \
+	gpu-special-mutants \
 	gpu-snapsync-selftest \
 	gpu-ace-selftest \
 	gpu-mips-selftest \
@@ -471,6 +472,7 @@ HELP_DESCRIPTION_gpu-dst-read-mutants := prove the GPU coherence dst-read cells 
 HELP_DESCRIPTION_gpu-stencil-once-mutants := prove the GPU coherence stencil-once case kills three broken write-once stencil batch variants
 HELP_DESCRIPTION_gpu-logic-op-mutants := prove the GPU coherence logic-op case kills eight broken GPU logic-op variants
 HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill fifteen broken line variants
+HELP_DESCRIPTION_gpu-special-mutants := prove five GPU coherence cases kill five broken keys of the pipelines made for one draw state
 HELP_DESCRIPTION_gpu-snapsync-selftest := run the GPU snapshot-sync selftest
 HELP_DESCRIPTION_gpu-ace-selftest := run Ace Mode's texture filtering selftest on a real Vulkan device (SKIPs without one)
 HELP_DESCRIPTION_gpu-mips-selftest := run the host-built mip chain selftest (Enhanced mips=on) on a real Vulkan device (SKIPs without one)

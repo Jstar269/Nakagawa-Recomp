@@ -339,6 +339,8 @@ void gegpu_selftest_ssaa_limits(unsigned long long budget_bytes, unsigned max_di
 /* The coherence selftest's init-fail run (--init-fail): with `on`, gegpu_init fails at its last
  * step that can fail, after every part has been set up. Call before gegpu_init. */
 void gegpu_selftest_init_fail(int on);
+/* `--special-fault N`: plants fault N in the special pipelines' keys (ge_gpu.c s_selftest_special_fault). */
+void gegpu_selftest_special_fault(int fault);
 /* `--startup-check fail` (#2578): checks what gegpu_init, which returned `started`, left behind after a
  * start-up check that pretended a wrong picture. Returns 1 when the run is the software renderer's. */
 int gegpu_selftest_startup_fail(int started);

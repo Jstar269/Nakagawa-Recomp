@@ -1226,7 +1226,11 @@ allocation did not free. The legs over a pipeline cache or a list of keys draw w
 (`--dynamic-state 0`, #4076); the others take the pipelines that all states share where the driver has them on, and
 `pipe-shared` draws every blend state both ways and compares the frames, then draws that each change one state and must
 be `ge.c`'s. A software driver compiles the shader again for every state it draws, so there the case takes one or two
-states of each kind. Six mutant targets follow, and each broken variant must fail its case with its own message:
+states of each kind. Without `--special` the legs draw with the general pipelines. With `--special 2`, every state gets a pipeline
+made for it at its first draw: a plain suite, one with supersampling and one with the discard-free pipelines run so. `special-mixed`
+draws batches that mix kinds of primitives, checks what their keys name, and plants fifteen faults, each of which must show in a
+picture. `special-worker` holds the worker that makes these pipelines beside a game, also under the validation layer, and
+`special-exit` ends its process by `exit()` while it works. Seven mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
 pipeline cache (pipeline-cache-cold), and `gpu-dst-read-mutants` breaks the destination-read paths sixteen ways
@@ -1247,7 +1251,9 @@ line, depth along the line, the major-axis choice, the footprint's filter pick, 
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
-its texel point, and clear-mode lines sent back to `ge.c`).
+its texel point, and clear-mode lines sent back to `ge.c`). `gpu-special-mutants` breaks the key of the pipelines made for one state
+in five more ways (`--special-fault`: a bound render target, a highlight, an edge clamp or the render scale left out, and the host twin's
+pass taking the authentic image's state).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.

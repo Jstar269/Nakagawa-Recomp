@@ -611,6 +611,8 @@ static float s_uv_box[4] = { 1, 1, 0, 0 };
 @TRI_LOD_BOX@
 /* ge_gpu.c's own texture planes of a triangle, of whose vertices it reads the place and writes the plane. */
 typedef struct { float x, y; uint32_t plane[4]; } GpuVert;
+enum { s_scale = 1, s_tscale = 1 };    /* what tri_uvq asks for: a picture at 1x, no host twin */
+static const GpuVert *const s_tvcpu = NULL;
 #define s_ge ge_state_ptr()
 @TRI_UVQ@
 #undef s_ge

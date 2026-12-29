@@ -99,7 +99,7 @@ def compile_shader(
 
 
 # The GE shaders as OpenGL source (#3493). OpenGL ES 3.0 takes no SPIR-V, so an OpenGL renderer
-# compiles GLSL text at run time. psp.vert and psp.frag need six kinds of rewrite, each applied to
+# compiles GLSL text at run time. psp.vert and psp.frag need eight kinds of rewrite, each applied to
 # whole declarations or one expression, for GLSL 3.30 core and GLSL ES 3.00 alike:
 #  - the version line, and GLSL ES's default precisions (it has none for a fragment float, and
 #    mediump ints there may hold 16 bits, too few for the packed state words);
@@ -111,7 +111,11 @@ def compile_shader(
 #    vertex route it keeps in step with (psp_tnl.vert) is the Vulkan renderer's;
 #  - dFdxFine and dFdyFine become dFdx and dFdy, whose precision the driver chooses;
 #  - bitfieldExtract, umulExtended and ldexp, which neither language has, become the functions of
-#    GL_BITS_AT and GL_WIDE below.
+#    GL_BITS_AT and GL_WIDE below;
+#  - specialization constants become plain ones with their defaults, which are the general shader's (OpenGL has no
+#    pipeline made for one draw state);
+#  - no texture has a second view of its bytes as words, and GLSL ES 3.00 has no textureGather: whole_texel makes
+#    the word from the four channels, and whole_quad reads its texels one by one, clamped or wrapped by whole_index.
 # A `flat` varying comes from a triangle's first vertex on Vulkan and from its last on OpenGL, so an
 # OpenGL renderer submits B, C, A: psp.frag reads v_vtxa as vertex A.
 # Each rewrite must apply exactly as often as it says, so an edit that adds or removes a match is
@@ -138,6 +142,14 @@ GL_WIDE = (
     "    hi = ah * bh + (m >> 16) + (n >> 16);\n"
     "    lo = a * b;\n}\n"
     "float scaled(float value, int by) { return value * uintBitsToFloat(uint(by + 127) << 23); }\n")
+GL_WHOLE_TEXEL = (
+    "uint whole_texel(ivec2 i, int level) {\n"
+    "    uvec4 c = uvec4(texelFetch(u_tex, i, level) * 255.0 + vec4(0.5));\n"
+    "    return c.r | c.g << 8 | c.b << 16 | c.a << 24;\n}")
+GL_WHOLE_QUAD = (
+    "uvec4 whole_quad(ivec2 i) {\n"
+    "    ivec2 size = ivec2(pc.texsize.xy), a = whole_index(i, size), b = whole_index(i + ivec2(1), size);\n"
+    "    return uvec4(whole_texel(ivec2(a.x, b.y), 0), whole_texel(b, 0), whole_texel(ivec2(b.x, a.y), 0), whole_texel(a, 0));\n}")
 GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
     "vert": (
         (r"^#version 450\n", "", 1),
@@ -149,6 +161,10 @@ GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
         (r"^#version 450\n", GL_BITS_AT + GL_WIDE, 1),
         (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 8),
         (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
+        (r"^layout\(set = 0, binding = 1\) uniform usampler2D u_words;\n", "", 1),
+        (r"^uint whole_texel\(ivec2 i, int level\) \{ return texelFetch\(u_words, i, level\)\.r; \}$", GL_WHOLE_TEXEL, 1),
+        (r"^uvec4 whole_quad\(ivec2 i\) \{ return textureGather\(u_words, .*\); \}$", GL_WHOLE_QUAD, 1),
+        (r"^layout\(constant_id = \d+\) const ", "const ", 10),
         (r"^layout\(push_constant\) uniform ", "layout(std140) uniform ", 1),
         (r"\bdFd([xy])Fine\(", r"dFd\1(", 4),
         (r"\bbitfieldExtract\(", "bits_at(", 6),

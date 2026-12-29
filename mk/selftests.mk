@@ -1469,6 +1469,7 @@ HIDDEN_WINDOW_TARGETS := \
 	gpu-mips-selftest \
 	gpu-selftest-status \
 	gpu-snapsync-selftest \
+	gpu-special-mutants \
 	gpu-stencil-once-mutants \
 	gpu-texrepl-mutant \
 	gpu-texscale-mutant \
@@ -1578,6 +1579,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # Every leg over a pipeline cache or a list draws with a pipeline for each PSP state (`--dynamic-state 0`), as a device
 # without the extensions of #4076 does; the others take the shared pipelines on the drivers that have them on, and
 # pipe-shared compares the two ways, once more with them asked for.
+# Without `--special` every leg draws with the general pipelines. With `--special 2` each state gets a pipeline of psp.frag made for it
+# (README.md, Special pipelines): three whole suites run so, plain, with supersampling, and with the discard-free pipelines.
+# special-mixed holds the keys of batches that mix kinds of primitives and plants a fault for most of what a key holds, on both
+# destination-read paths. special-worker and special-exit hold the worker that makes these pipelines beside a game, and device-lost
+# runs with it at work.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1905,7 +1911,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --ssaa 2 --case twin-scene --twin-ref $(BUILD_DIR)/twin_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --ssaa 4 --twin 1 --scale 2 --case twin-scene --twin-ref $(BUILD_DIR)/twin_ref_s2.txt
 	$(GPU_COHERENCE_RUN) --ssaa 2
-	$(GPU_COHERENCE_RUN) --ssaa 4
+	$(GPU_COHERENCE_RUN) --special 2 --ssaa 4
 	$(GPU_COHERENCE_RUN) --ssaa 2 --case ssaa-sprite
 	$(GPU_COHERENCE_RUN) --ssaa 4 --case ssaa-sprite
 	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 2 --case ssaa-sprite
@@ -1970,6 +1976,16 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
 	$(GPU_COHERENCE_RUN) --dynamic-state 1 --case pipe-shared
+	$(GPU_COHERENCE_RUN) --special 2
+	$(GPU_COHERENCE_RUN) --special 2 --case special-mixed
+	$(GPU_COHERENCE_RUN) --special 2 --dst-read snapshot --case special-mixed
+	$(GPU_COHERENCE_RUN) --special 2 --case kill-variants
+	$(GPU_COHERENCE_RUN) --special 2 --scale 2 --case uv-edge-clamp
+	$(GPU_COHERENCE_RUN) --special 2 --twin 1 --case twin-scene
+	$(GPU_COHERENCE_RUN) --special 1 --case special-worker
+	$(GPU_COHERENCE_RUN) --validation --special 1 --case special-worker
+	$(GPU_COHERENCE_RUN) --case special-exit
+	$(GPU_COHERENCE_RUN) --validation --special 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
@@ -1994,7 +2010,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
-	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --special 2 --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
@@ -2028,6 +2044,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	@$(MAKE) --no-print-directory gpu-stencil-once-mutants
 	@$(MAKE) --no-print-directory gpu-logic-op-mutants
 	@$(MAKE) --no-print-directory gpu-line-mutants
+	@$(MAKE) --no-print-directory gpu-special-mutants
 	@$(MAKE) --no-print-directory ge-first-bad-draw-selftest GE_FBD_SKIP_STATUS=0
 	@if [ -s "$(GPU_COHERENCE_SKIPS)" ]; then \
 		echo "SKIP gpu-coherence-selftest: $$(wc -l < "$(GPU_COHERENCE_SKIPS)" | tr -d ' ') SKIP lines from legs that exited 0 without running their path (not a PASS):"; \
@@ -2383,6 +2400,28 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 		if test $$result -eq 0; then cat $$bin.log; echo "logic-op mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "logic-op mutant $$m failed for another reason" >&2; exit 1; fi; \
 		echo "gpu-logic-op-mutants: mutant $$m killed ($$kill)"; \
+	done
+
+# gpu-special-mutants — the faults of a special pipeline's key (ge_gpu.c s_selftest_special_fault, special_key) that need another case than
+# special-mixed, which plants the other ones itself: 1 leaves out that a render target is bound, 3 the highlight, 4 the edge clamp, 15 the
+# render scale, and 20 takes the authentic image's state in the host twin's pass. `--special-fault` plants each into the selftest's own
+# binary, and its case must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
+gpu-special-mutants: $(GPU_COHERENCE_BIN)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 3 4 15 20; do \
+		case $$m in \
+			1) args="--case rtt-1x-reads"; kill="rtt-1x-reads\]: CLUT32 read: guest pixel";; \
+			3) args="--case lighting"; kill="lighting/highlight-separate\]: FAIL";; \
+			4) args="--scale 2 --case uv-edge-clamp"; kill="uv-edge-clamp/[a-z-]*\]: scale=2 device pixel";; \
+			15) args="--scale 2 --case rtt-edge"; kill="rtt-edge\]: clamp linear: guest pixel";; \
+			20) args="--twin 1 --case twin-scene"; kill="twin-scene\]: FAIL the shown gradient is not full colour";; \
+		esac; \
+		log=$(BUILD_DIR)/gpu_coherence_special_mutant$$m.log; \
+		$(GPU_COHERENCE_BIN) --special 2 --special-fault $$m $$args > $$log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "special mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$log; echo "special mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$log; then cat $$log; echo "special mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-special-mutants: mutant $$m killed ($$kill)"; \
 	done
 
 # gpu-snapsync-selftest — production-path regression for the explicit guest-VRAM
