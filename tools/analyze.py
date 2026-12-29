@@ -3359,10 +3359,11 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
     # no relocation evidence (_non_code_entries). And it receives run_off, by which code
     # generation tells the padding that something runs from the rest (_run_off_ends).
     non_code, void, shadow, kept, evidence_cache = {}, frozenset(), frozenset(), frozenset(), {}
+    proven_spans = ()
     while True:
         d, structural, code_candidates, materialized_code_work = _discover(
             elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_data, seeds,
-            unusable, floor, unproven, entries, non_code, shadow, kept)
+            unusable, floor, unproven, entries, non_code, shadow, kept, proven_spans)
         if d.relocated is not None:
             break
         # Termination: every pass that continues adds at least one address to `non_code`,
@@ -3373,8 +3374,11 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
             break
         non_code.update(found)
         # Every entry that is not withdrawn stays one in the next pass, so a pass only adds
-        # boundaries: no body that stays runs on into words it did not own before.
+        # boundaries: no body that stays runs on into words it did not own before. It stays with
+        # its code: the spans a called pointer array proved go along, because discover() proves
+        # them only for entries it does not know yet (#6294).
         kept = frozenset(d.functions) - frozenset(non_code)
+        proven_spans = tuple(d.proven_spans)
 
     merged_ranges = _owned_spans(d)
     if report is not None:
@@ -3387,14 +3391,16 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
 
 
 def _discover(elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_data, seeds,
-              unusable, floor, unproven, entries, non_code, shadow, kept=frozenset()):
+              unusable, floor, unproven, entries, non_code, shadow, kept=frozenset(),
+              proven_spans=()):
     """One discovery of the image with the given withdrawals: (state, structural seeds,
     code_candidates, materialized_code_work). The structural seeds are the ones the image's
     format names (entry point, exports and the init array, import stubs) and the ones a run
     reached (entries, miss seeds): no withdrawal touches them. A data-section pointer or an
     executable's pointer into the image is not one: without relocation evidence a data word that
     equals a text address may be a coincidence. `kept` are the previous pass's entries that were
-    not withdrawn: they stay entries, but not structural ones."""
+    not withdrawn: they stay entries, but not structural ones. `proven_spans` are the spans that
+    pass proved to hold the code of some of them (_Discovery.proven_spans)."""
     d = _Discovery(elf, extra_spans, cfg_gate, trace_memo)
     d.non_code = frozenset(non_code)
     d.shadow = frozenset(shadow)
@@ -3417,6 +3423,7 @@ def _discover(elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_da
         # A seed a run reached is structural whether this added it or a sweep already had.
         structural |= (d.hc - hc) | (set(seeds) & d.hc)
     d.hc |= kept - d.non_code
+    d.proven_spans.extend(proven_spans)
     if d.non_code:
         d.hc -= d.non_code
         d.noisy -= d.non_code

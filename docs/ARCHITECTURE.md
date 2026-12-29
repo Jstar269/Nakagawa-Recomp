@@ -322,7 +322,8 @@ These tools run on the development host before the native compiler.
   stays executable, as before the withdrawal; a withdrawn address there has no translated body
   and, if called, runs on the interpreter floor, which refuses at the reserved word if it gets
   there. Discovery runs again until a pass withdraws nothing.
-  Every entry that is not withdrawn stays an entry in the next pass, so a pass only adds
+  Every entry that is not withdrawn stays an entry in the next pass, and the data-section code a
+  called pointer array proved stays code there (#6294), so a pass only adds
   boundaries and no body that stays runs on into words it did not own; each pass that continues
   withdraws at least one more address, so the loop ends without a limit. One walk answers for every
   seed of a pass, so a word is stepped once however many bodies own it. A withdrawn address ends
@@ -889,7 +890,8 @@ each imported library a stub section of its own (`.sceStub.text.<library>`, #607
 module's file holds gets its import body, whether the module is runtime-placed or at a fixed address
 (`import_stub_placement` in `tools/analyze.py`). The interpreter may run a stub's words only where the module's
 sections and segment flags make them executable. Codegen names each stub that gets no body
-(`IMPORT_STUB_WITHOUT_BODY`), the executable's included.
+(`IMPORT_STUB_WITHOUT_BODY`), the executable's included. It also names every other function of the
+executable that the analysis found but owns no code for (`ENTRY_WITHOUT_BODY`): that is a translator bug.
 
 A `jr` or `jalr` latches its target register at the transfer, before its link write and delay
 slot (PR #126), with bits 1:0 cleared: the PSP runs a jump to an aligned address + 1, + 2 or + 3
