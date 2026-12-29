@@ -1444,14 +1444,22 @@ section covers building it and putting it in the APK.
      --ninja <sdk>/cmake/4.4.5/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
 
-   The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an
+   On Linux x64, omit the Windows `--sh`, `--cmake` and `--ninja` options to use the programs on
+   `PATH`. To use LLVM's host compiler, put `LLVM-23.1.8-Linux-X64.tar.xz` and its `.tar.xz.jsonl`
+   attestation together in `<dl>` and add `--host-prebuilt <dl>/LLVM-23.1.8-Linux-X64.tar.xz`.
+   This needs a recent GitHub CLI with `gh attestation verify` and access to Sigstore's trust roots.
+   Keep the LLVM source tarball for TableGen, the runtimes and the device compiler. Windows x64 has
+   no matching 23.1.8 release archive. Leave the option out to build from source.
+
+   A source build takes about three hours at `--jobs 3`. Each stage keeps a `.done` stamp, so an
    interrupted build resumes. A later build with the same `--work` runs only the stages that a change
    reaches: a new pin for the sysroot rebuilds the sysroot and what is built against it, not the PC's
    LLVM tools. An updated compiler, CMake, Ninja, Git or shell counts as a change of the stages that
    use it. The table at the top of `tools/android_toolchain.py` lists each stage's inputs. If an input
    changes during a build, a stage that still has to read it stops the build: start it again, finished
    stages are kept. A change to an input that was already read is built by the next run. A `--work`
-   folder from before that table is built once more. Two builds give the same bytes.
+   folder from before that table is built once more. Switching host compilers rebuilds the host
+   and every stage that uses it. After a partial download, replace the file and run the same command.
 
 2. Bundle it with `-Pnk.toolchain=<scratch>/tc-out -Pnk.abis=arm64-v8a` on the Gradle command
    line ([Build](#build)). The app gets `libnk_clang.so`, `libnk_lld.so`, `libnk_ld.so`,
