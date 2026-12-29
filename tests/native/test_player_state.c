@@ -2713,7 +2713,11 @@ static int repeat_launch_child_mode(void) {
         if (all) FreeEnvironmentStringsW(all);
 #else
         extern char **environ;
-        for (char **one = environ; *one; one++) fprintf(env, "%s\n", *one);
+        /* One variable a line, so a line break inside a value is written as a space. */
+        for (char **one = environ; *one; one++) {
+            for (const char *at = *one; *at; at++) fputc(*at == '\n' ? ' ' : *at, env);
+            fputc('\n', env);
+        }
 #endif
         if (fclose(env) != 0) return 9;
     }
@@ -46438,7 +46442,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_EXE_DIR", "where Nakagawa's files are"},
     {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
     /* They act only in Enhanced or Ace. */
-    {"SR_ACE_*", "Enhanced only"}, {"SR_MOVIE_CAPTIONS", "Enhanced only: read with captions=on"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
+    {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
     /* They change the game, and nothing calls such a run Authentic (player_run_changes). */
     {"SR_MODS*", "the game's mods, as cheats"},
     /* The project's test programs. */
@@ -46612,6 +46616,16 @@ static void authentic_expect(const char *env, const char *name, const char *valu
     assert(same);
 }
 
+/* Whether `env` has this whole line. A variable of the host may hold several lines, as a CI script does. */
+static bool authentic_has_line(const char *env, const char *line, size_t length) {
+    while (env && *env) {
+        const char *end = strchr(env, '\n');
+        if ((end ? (size_t)(end - env) : strlen(env)) == length && memcmp(env, line, length) == 0) return true;
+        env = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
 /* Every variable of `env` that differs from `fresh`, or is only in one of them, is on the list. */
 static unsigned authentic_unlisted(const char *env, const char *fresh, bool *used) {
     unsigned unlisted = 0u;
@@ -46621,14 +46635,11 @@ static unsigned authentic_unlisted(const char *env, const char *fresh, bool *use
             const char *end = strchr(line, '\n'), *equals = strchr(line, '=');
             const size_t all = end ? (size_t)(end - line) : strlen(line);
             char name[128];
-            size_t length = 0u, k = 0u;
-            const char *other;
+            size_t k = 0u;
             if (equals && (size_t)(equals - line) < sizeof(name) && equals > line && equals < line + all) {
                 snprintf(name, sizeof(name), "%.*s", (int)(equals - line), line);
-                other = authentic_env_line(there, name, &length);
-                /* A new file for each start. */
-                if (strcmp(name, "SR_BOOT_EVENT_FILE") == 0) other = NULL;
-                else if (!other || length != all - (size_t)(equals - line) - 1u || strncmp(other, equals + 1, length) != 0) {
+                /* The file of the boot events is a new one for each start. */
+                if (strcmp(name, "SR_BOOT_EVENT_FILE") != 0 && !authentic_has_line(there, line, all)) {
                     while (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) &&
                            strcmp(k_authentic_settings[k].name, name) != 0) k++;
                     if (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0])) {
@@ -52614,7 +52625,8 @@ static void memstick_set_aside_name(const NkMemstickPaths *paths, char out[NK_MA
 
 static void memstick_join(char *out, size_t size, const char *base, const char *relative) {
     const char sep = nk_platform_path_separator();
-    snprintf(out, size, "%s%c%s", base, sep, relative);
+    const int written = snprintf(out, size, "%s%c%s", base, sep, relative);
+    assert(written > 0 && (size_t)written < size);
     for (char *at = out + strlen(base) + 1u; *at; ++at) {
         if (*at == '/') *at = sep;
     }

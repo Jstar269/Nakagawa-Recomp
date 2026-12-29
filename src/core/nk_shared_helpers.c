@@ -1145,8 +1145,14 @@ bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
     return false;
 #else
     struct stat data;
-    if (!path || !*path || stat(path, &data) != 0) return false;
-    if (require_regular && !S_ISREG(data.st_mode)) return false;
+    if (!path || !*path) return false;
+#if defined(__ANDROID__)
+    /* A picked disc image is its provider's descriptor: there is no file of that name to look up. */
+    if (nk_disc_document(path)) {
+        if (nk_android_disc_stat(path, &data) != 0) return false;
+    } else
+#endif
+    if (stat(path, &data) != 0 || (require_regular && !S_ISREG(data.st_mode))) return false;
     if (out_size) *out_size = (uint64_t)data.st_size;
 #if defined(__APPLE__)
     if (out_mtime_ns) {

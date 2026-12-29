@@ -930,6 +930,7 @@ Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa e
 request. A failure is one sentence that says what to do, with its code small under it. While
 [**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
 **Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
+
 ### Offline timing test
 
 Run `hle_thread_selftest.exe --adhoc-timing` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).

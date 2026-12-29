@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h> /* memcpy, memset: the SHA-256 below */
+#if defined(_WIN32) || defined(_WIN64)
+#include <io.h> /* _write: an event line in one write */
+#endif
 
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
 FILE *nk_fopen_utf8(const char *path, const char *mode);
@@ -247,12 +250,22 @@ static inline size_t nk_shared_event_line_format(
     return used;
 }
 
-/* One line, one fwrite. What the stream still holds goes out first, so a buffered stream has
-   room for the whole line and its flush is one write too. */
+/* One line, one write. What the stream still holds goes out first, so a buffered stream has
+   room for the whole line and its flush is one write too. The Windows C runtime sends the last
+   byte of an odd length, here the line end, on its own when the stream is unbuffered, and another
+   thread's output could land before it: there the line goes to the stream's descriptor, under the
+   stream's lock. A closed stream has no descriptor. */
 static inline void nk_shared_event_line_put(FILE *stream, const char *line, size_t length) {
+#if defined(_WIN32) || defined(_WIN64)
+    _lock_file(stream);
+    (void)fflush(stream);
+    if (_fileno(stream) >= 0) (void)_write(_fileno(stream), line, (unsigned)length);
+    _unlock_file(stream);
+#else
     (void)fflush(stream);
     (void)fwrite(line, 1u, length, stream);
     (void)fflush(stream);
+#endif
 }
 
 static inline void nk_shared_event_write(FILE *stream, bool fresh_line, const char *format, ...) {

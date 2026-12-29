@@ -1744,10 +1744,11 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotRegex(result.stderr, r"#[0-9]+")
         self.assertNotIn("key file", result.stderr)
         self.assertNotIn("automatic decryption is in the works", result.stderr.lower())
-        # Nothing of the game is cached: at most the decryption tool the disc check built (#5697).
+        # Nothing of the game is cached: at most the decryption tool the disc check built (#5697), with
+        # the record of its folder (package_cache.make_folder_once).
         cached = {path.relative_to(user_root / "cache").parts[:2] + (path.stem,)
                   for path in (user_root / "cache").rglob("*") if path.is_file()}
-        self.assertLessEqual(cached, {("build-shared", "tools", "nk_decrypt")})
+        self.assertLessEqual(cached, {("build-shared", "tools", name) for name in ("nk_decrypt", ".complete")})
 
     def test_library_cli_extracts_plaintext_elf_before_named_build_boundary(self):
         required = ("mingw32-make", "gcc", "pwsh")
@@ -7354,7 +7355,10 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "VBLANK 3 does not match"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
             captured.write_bytes(hdr + previous)
-            with self.assertRaisesRegex(RuntimeError, "not an exact partial draw"):
+            with self.assertRaisesRegex(RuntimeError, "no submitted picture is a partial draw"):
+                g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+            captured.write_bytes(hdr + partial[:-3] + upcoming[-3:])
+            with self.assertRaisesRegex(RuntimeError, "VBLANK 3 capture is not an exact partial draw"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):

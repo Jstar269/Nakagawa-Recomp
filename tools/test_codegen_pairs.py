@@ -702,7 +702,11 @@ class RoutinePairTests(unittest.TestCase):
         # The first number out of range also sets errno, which then keeps its value.
         first = next(i for i, run in enumerate(self.runs) if run.label.startswith("number b'2147483648'"))
         defined[first][f"m{error:08x}"] = ERANGE
-        self.assertEqual(self._differences(native, defined), [])
+        # PSPDEV's memcpy keeps a count in its own stack frame, which its definition says nothing about.
+        # The interpreter above and the independent core below compare those bytes too.
+        frame = {f"m{at:08x}" for at in range(STACK - 0x40, STACK)}
+        outside = [{name: value for name, value in state.items() if name not in frame} for state in native]
+        self.assertEqual(self._differences(outside, defined), [])
 
     @unittest.skipUnless(unicorn, "NOT_RUN: the unicorn Python package, the independent MIPS core, is not installed")
     def test_pspsdk_routines_match_an_independent_mips_core(self):

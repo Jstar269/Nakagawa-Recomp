@@ -9606,15 +9606,18 @@ static void test_fd_namespace(void) {
 
     /* A guest path of 256 bytes or more keeps its device rules: the descriptor records the
      * whole path, so a seek before the start of a Memory Stick file is the measured EINVAL
-     * (0x80010016), not the generic 0xffffffff. On Win32 a separator run (which that host
-     * collapses) keeps the host path short; the POSIX seam refuses repeated separators, so
-     * there the path runs through one 240-byte directory name. */
+     * (0x80010016), not the generic 0xffffffff. The path runs through one 240-byte directory
+     * name. On Win32 that would make the host path too long for this test's own cleanup, so there
+     * "./" parts, which the file calls take out, make only the guest path long. */
     {
         char long_guest[400];
         char long_host[1024];
         size_t at = (size_t)snprintf(long_guest, sizeof(long_guest), "ms0:/");
 #ifdef _WIN32
-        while (at < 300u) long_guest[at++] = '/';
+        while (at < 300u) {
+            long_guest[at++] = '.';
+            long_guest[at++] = '/';
+        }
         snprintf(long_guest + at, sizeof(long_guest) - at, "NAKAGAWA_LONG_PATH.TXT");
         fd_host_path(long_host, sizeof(long_host), "ms0:/NAKAGAWA_LONG_PATH.TXT");
 #else
@@ -63599,7 +63602,7 @@ static void short_wait_guest(CpuState *cpu) {
     if (short_wait_us) {
         for (unsigned i = 1; i <= 76; i++) {
             cpu->r[4] = 10u;
-            expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == i * short_wait_us,
+            expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == (uint64_t)i * short_wait_us,
                    "#6101 each 10 us delay resumes at its fitted deadline");
         }
     } else {
