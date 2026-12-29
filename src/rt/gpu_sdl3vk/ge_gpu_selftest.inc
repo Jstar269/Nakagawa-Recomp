@@ -25102,7 +25102,8 @@ static int coherence_run_psp_family(void) {
                                 "not noticed\n", name);
             }
         }
-        const int moved = e && e->kind == G2_REGION && (e->w & 0xFFFFFu) != 0u;   /* ge.c's (#5717) */
+        const uint32_t start = c ? c->w[0] : e->kind == G2_REGION ? e->w : 0u;
+        const int moved = start >> 24 == 0x15u && (start & 0xFFFFFu) != 0u;   /* ge.c's (#5717) */
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         const int nothing = sync == GEGPU_SYNC_NO_TARGET && fell == 0u && lit == 0u;
         const int in_near = gr_vk_named(k_gf_vk_near, GF_VK_NEAR, name);
