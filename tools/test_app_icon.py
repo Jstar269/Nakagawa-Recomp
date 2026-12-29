@@ -386,8 +386,10 @@ int main(void) { printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha()); retu
     @classmethod
     def setUpClass(cls) -> None:
         gcc = shutil.which("gcc")
-        if not gcc or not all(shutil.which(tool) for tool in ("nm", "dlltool", "objcopy")):
-            raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc, nm, dlltool and objcopy are needed")
+        if not gcc:
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc is needed")
+        if not all(shutil.which(tool) for tool in ("nm", "dlltool", "objcopy")):
+            raise unittest.SkipTest("NOT_RUN: nm, dlltool and objcopy are needed")
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.folder = folder = Path(temp.name)
