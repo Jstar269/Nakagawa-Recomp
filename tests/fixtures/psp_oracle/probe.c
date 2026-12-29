@@ -8017,6 +8017,10 @@ static int probe_teardown_memory(void) {
 static int probe_teardown_state(void) {
     int success = 1;
     if (s_have_clock_state) {
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
+        if (scePowerGetCpuClockFrequencyInt() != s_boot_cpu_mhz ||
+            scePowerGetBusClockFrequencyInt() != s_boot_bus_mhz) success = 0;
+#else
         if (scePowerGetCpuClockFrequencyInt() != s_boot_cpu_mhz) {
             if (scePowerSetCpuClockFrequency(s_boot_cpu_mhz) < 0 ||
                 scePowerGetCpuClockFrequencyInt() != s_boot_cpu_mhz) {
@@ -8029,6 +8033,7 @@ static int probe_teardown_state(void) {
                 success = 0;
             }
         }
+#endif
     } else {
         success = 0;
     }
@@ -17847,9 +17852,8 @@ static void run_sas_rev(int emulated) {
    turn JPCSP's values into measured ones. A disc mpeg.prx calls sceVideocodec, sceMpegbase and
    sceAudiocodec; this case calls the same exports after sceUtilityLoadAvModule(AVCODEC, MPEGBASE),
    the way run_mpeg_ycbcr does, and unloads both at the end. Every input is synthetic and held in
-   memory: a baseline H.264 stream of three IDR access units whose every macroblock is I_PCM (the
-   fixture tests/native/psmf_media_selftest.c builds, here with textured samples so a band byte names
-   its source sample). Nothing is written but the case's host0 log; no PSMF, no Memory Stick file.
+   memory: three Main profile IDRs per context. Start with grey, then one coloured block,
+   then the three blocks of case 262 at 480 and 464 pixels wide. Nothing is written but the case's host0 log; no PSMF, no Memory Stick file.
 
    The context is the one sceMpegCreate hands the library: a zeroed block whose word at +16 points at
    a zeroed output struct (Open writes through it), plus at +44, +48 and +80 the zeroed structs the
@@ -17871,18 +17875,19 @@ static void run_sas_rev(int emulated) {
    - vc-t0-<step>-c0..c2 and vc-t1-... for step open, edram, init, setmem (item 1): a zeroed 96-word
      context, then Open, GetEDRAM, Init and SetMemory in turn, the whole 96 words after each call in
      three 32-word chunks, for codec type 0 and type 1; then vc-tT-stop, -release and -delete (a step
-     record of words 0..31 each). Type 0 runs first, type 1 after the two decode contexts.
+     record of words 0..31 each). Type 0 runs first, type 1 after the decode contexts.
    - vc-dW-input (9 words: macroblock width and height, the three AU sizes and FNV-1a hashes, the ES
-     physical address), then the context of sceMpegCreate for W = d480 (480x272) and d464 (464x272,
+     physical address), then the context of sceMpegCreate for grey, one, d480 (480x272) and d464 (464x272,
      width bit 0x10 set): vc-dW-open, -edram, -init and -setmem (step records, words 0..31); words
      +64, +68, +72, +76 are the picture size, 2 and 0 before SetMemory. Then for AU a0, a1, a2 of
      the stream (items 2 and 3): the AU is copied to the ES buffer, ctx+36 is its physical address and
      ctx+40 its size, sceVideocodecDecode(ctx, 0) runs, and vc-dW-aK-ctx (step record), -b2 (32 words
      at ctx+16), -yuv (48 words at ctx+44), -b3 (32 words at ctx+48), -sei (48 words at ctx+80) and
      -bands (the 8 band addresses, then per band: readable, FNV-1a of its bytes, non-zero byte
-     count) follow. A band is read through the uncached mirror and only when it lies in user RAM or
-     VRAM; luma bands 0..3 are 32640 bytes and chroma bands 4..7 16320 bytes, the 480x272 geometry
-     (JPCSP's rule), and for AU a0 the bytes follow as vc-dW-a0-bB-cNN records of 120 words each.
+     count) follow. Read only user RAM or VRAM through the uncached mirror. At 464, use the
+     shorter lengths from vc_band_bytes in hle_videocodec.c and zero the unused dump slots.
+     For d480 and d464 the first readable picture follows in chunks of 120 words
+     (vc-dW-source names the decode call, vc-dW-a0-bB-cNN holds the bytes).
    - Between the d480 AUs and its teardown (item 4): vc-csc-init (CscInit(512): the return and time;
      the coefficient registers are not readable from user mode, so their effect is read from the
      output instead), vc-csc-struct (the 12-word SceMp4AvcCscStruct handed to CscAvc, then which AU
@@ -17907,7 +17912,7 @@ static void run_sas_rev(int emulated) {
 #define VCW_CTX_ALLOC 128u
 #define VCW_CHUNK 32u
 #define VCW_AUS 3u
-#define VCW_AU_CAP (224u * 1024u)
+#define VCW_AU_CAP 2048u
 #define VCW_ES_CAP (256u * 1024u)
 #define VCW_H_MBS 17u
 #define VCW_CALL_TIMEOUT_US 8000000u
@@ -18007,7 +18012,7 @@ static int s_vcw_wedged;
 static int s_vcw_thread_failures;
 static SceUID s_vcw_sema = -1;
 
-/* ---- the synthetic stream: baseline H.264, every macroblock I_PCM ---------------------------- */
+/* ---- the synthetic stream: H.264 Main, level 2.1 ---------------------------- */
 
 typedef struct {
     unsigned char *d;
@@ -18070,6 +18075,7 @@ static void vcw_byte_out(VcwOut *o, unsigned char b) {
 static void vcw_nal(VcwOut *o, unsigned char hdr, const VcwBits *rbsp) {
     vcw_byte_out(o, 0);
     vcw_byte_out(o, 0);
+    vcw_byte_out(o, 0);
     vcw_byte_out(o, 1);
     vcw_byte_out(o, hdr);
     int zeros = 0;
@@ -18084,25 +18090,28 @@ static void vcw_nal(VcwOut *o, unsigned char hdr, const VcwBits *rbsp) {
     }
 }
 
-/* One access unit: an access-unit delimiter, on picture 0 the SPS and PPS, then one IDR slice whose
-   every macroblock is I_PCM (frame_num 0 and an alternating idr_pic_id, as consecutive IDR pictures
-   need). Samples run 1..254 and depend on the macroblock index, so no two macroblocks match.
-   Returns the byte count, or 0 when the stream does not fit. */
+/* ITU-T H.264 sections 7 and 9, Annex B. Match case 262's mv_access_unit (boot 416)
+   at 480x272 with three plain blocks. Keep the other blocks small with DC prediction. */
+static unsigned vcw_block(unsigned x, unsigned y, unsigned blocks) {
+    if (blocks && !x && !y) return 1;
+    if (blocks >= 2 && x == 1 && y == 1) return 2;
+    return blocks == 3 && x == 6 && y == 6 ? 3 : 0;
+}
+
 static uint32_t vcw_build_au(unsigned char *dst, uint32_t cap, int picture, uint32_t w_mbs, uint32_t h_mbs,
-                             unsigned seed) {
-    static const unsigned char aud[5] = {0, 0, 1, 0x09, 0x10};
+                             unsigned blocks) {
+    static const unsigned char aud[] = {0, 0, 0, 1, 0x09, 0x10};
     VcwOut out = {dst, cap, 0, 0};
     for (unsigned i = 0; i < sizeof(aud); i++) vcw_byte_out(&out, aud[i]);
     unsigned char small[64];
     VcwBits w = {small, sizeof(small), 0, 0, 0, 0};
-    if (picture == 0) {
-        vcw_u(&w, 66u, 8);          /* profile_idc: baseline */
-        vcw_u(&w, 0u, 8);           /* constraint flags */
-        vcw_u(&w, 30u, 8);          /* level_idc 3.0 */
+    {
+        vcw_u(&w, 77u, 8);          /* Main */
+        vcw_u(&w, 0x40u, 8);
+        vcw_u(&w, 21u, 8);          /* level 2.1 */
         vcw_ue(&w, 0u);             /* seq_parameter_set_id */
         vcw_ue(&w, 0u);             /* log2_max_frame_num_minus4 */
-        vcw_ue(&w, 0u);             /* pic_order_cnt_type */
-        vcw_ue(&w, 0u);             /* log2_max_pic_order_cnt_lsb_minus4 */
+        vcw_ue(&w, 2u);             /* display in decode order */
         vcw_ue(&w, 1u);             /* max_num_ref_frames */
         vcw_bit(&w, 0);             /* gaps_in_frame_num_value_allowed_flag */
         vcw_ue(&w, w_mbs - 1u);     /* pic_width_in_mbs_minus1 */
@@ -18112,7 +18121,7 @@ static uint32_t vcw_build_au(unsigned char *dst, uint32_t cap, int picture, uint
         vcw_bit(&w, 0);             /* frame_cropping_flag */
         vcw_bit(&w, 0);             /* vui_parameters_present_flag */
         vcw_trailing(&w);
-        vcw_nal(&out, 0x67, &w);
+        vcw_nal(&out, 0x27, &w);
         w.n = 0;
         w.acc = 0;
         w.bits = 0;
@@ -18128,31 +18137,47 @@ static uint32_t vcw_build_au(unsigned char *dst, uint32_t cap, int picture, uint
         vcw_ue(&w, 0u);             /* pic_init_qp_minus26 */
         vcw_ue(&w, 0u);             /* pic_init_qs_minus26 */
         vcw_ue(&w, 0u);             /* chroma_qp_index_offset */
-        vcw_bit(&w, 0);             /* deblocking_filter_control_present_flag */
+        vcw_bit(&w, 1);             /* deblocking_filter_control_present_flag */
         vcw_bit(&w, 0);             /* constrained_intra_pred_flag */
         vcw_bit(&w, 0);             /* redundant_pic_cnt_present_flag */
         vcw_trailing(&w);
-        vcw_nal(&out, 0x68, &w);
+        vcw_nal(&out, 0x28, &w);
     }
     VcwBits s = {s_vcw_rbsp, sizeof(s_vcw_rbsp), 0, 0, 0, 0};
     unsigned char pcm[256 + 64 + 64];
     vcw_ue(&s, 0u);                       /* first_mb_in_slice */
-    vcw_ue(&s, 2u);                       /* slice_type: I */
+    vcw_ue(&s, 7u);                       /* slice_type: I */
     vcw_ue(&s, 0u);                       /* pic_parameter_set_id */
     vcw_u(&s, 0u, 4);                     /* frame_num */
     vcw_ue(&s, (uint32_t)(picture % 2));  /* idr_pic_id */
-    vcw_u(&s, 0u, 4);                     /* pic_order_cnt_lsb */
     vcw_bit(&s, 0);                       /* no_output_of_prior_pics_flag */
     vcw_bit(&s, 0);                       /* long_term_reference_flag */
     vcw_ue(&s, 0u);                       /* slice_qp_delta */
+    vcw_ue(&s, 1u);                       /* disable deblocking */
     for (uint32_t mb = 0; mb < w_mbs * h_mbs; mb++) {
-        for (uint32_t i = 0; i < (uint32_t)sizeof(pcm); i++)
-            pcm[i] = (unsigned char)(1u + (seed + i * 7u + mb * 29u) % 254u);
-        vcw_ue(&s, 25u);                  /* mb_type: I_PCM */
-        vcw_raw(&s, pcm, (uint32_t)sizeof(pcm));
+        const unsigned x = mb % w_mbs, y = mb / w_mbs;
+        const unsigned block = vcw_block(x, y, blocks);
+        if (block) {
+            static const unsigned char colour[][2] = {{90, 200}, {170, 90}, {110, 60}};
+            for (unsigned i = 0; i < 256; i++)
+                pcm[i] = (unsigned char)(40 + 4 * (i % 16) + 6 * (i / 16) + picture);
+            memset(pcm + 256, colour[block - 1][0], 64);
+            memset(pcm + 320, colour[block - 1][1], 64);
+            vcw_ue(&s, 25u);              /* I_PCM */
+            vcw_raw(&s, pcm, sizeof(pcm));
+        } else {
+            vcw_ue(&s, 3u);               /* I_16x16 DC */
+            vcw_ue(&s, 0u);               /* chroma DC */
+            vcw_ue(&s, 0u);               /* mb_qp_delta */
+            /* CAVLC: an adjacent PCM block counts as 16 coefficients. */
+            if ((x && vcw_block(x - 1, y, blocks)) || (y && vcw_block(x, y - 1, blocks)))
+                vcw_u(&s, 3u, 6);
+            else
+                vcw_bit(&s, 1);
+        }
     }
     vcw_trailing(&s);
-    vcw_nal(&out, 0x65, &s);
+    vcw_nal(&out, 0x25, &s);
     return (out.over || w.over || s.over) ? 0u : out.n;
 }
 
@@ -18203,7 +18228,8 @@ static void vcw_step_record(int emulated, const char *case_id, int ran, int rc, 
 
 enum {
     VCW_OP_OPEN = 1, VCW_OP_EDRAM, VCW_OP_INIT, VCW_OP_SETMEM, VCW_OP_DECODE, VCW_OP_STOP, VCW_OP_RELEASE,
-    VCW_OP_DELETE, VCW_OP_CSCINIT, VCW_OP_CSCAVC, VCW_OP_PIXMODE, VCW_OP_NEEDMEM
+    VCW_OP_DELETE, VCW_OP_CSCINIT, VCW_OP_CSCAVC, VCW_OP_PIXMODE, VCW_OP_NEEDMEM,
+    VCW_OP_LOAD_AV, VCW_OP_LOAD_MB, VCW_OP_UNLOAD_MB, VCW_OP_UNLOAD_AV
 };
 
 typedef struct {
@@ -18219,6 +18245,10 @@ static VcwCall s_vcw_call;
 
 static int vcw_do(void) {
     switch (s_vcw_call.op) {
+    case VCW_OP_LOAD_AV: return sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    case VCW_OP_LOAD_MB: return sceUtilityLoadAvModule(PSP_AV_MODULE_MPEGBASE);
+    case VCW_OP_UNLOAD_MB: return sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE);
+    case VCW_OP_UNLOAD_AV: return sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
     case VCW_OP_OPEN: return sceVideocodecOpen(s_vcw_call.ctx, s_vcw_call.arg);
     case VCW_OP_EDRAM: return sceVideocodecGetEDRAM(s_vcw_call.ctx, s_vcw_call.arg);
     case VCW_OP_INIT: return sceVideocodecInit(s_vcw_call.ctx, s_vcw_call.arg);
@@ -18260,24 +18290,21 @@ static int vcw_run(int emulated, const char *step, int op, uint32_t *ctx, int ar
     s_vcw_call.rc = VCW_TIMEOUT_RC;
     s_vcw_call.t0 = 0;
     s_vcw_call.t1 = 0;
-    const int teardown = op == VCW_OP_STOP || op == VCW_OP_RELEASE || op == VCW_OP_DELETE;
     probe_step(emulated, VCW_STEP, step);
     sceKernelDcacheWritebackInvalidateAll();
     const SceUID thid = sceKernelCreateThread("vcw-call", vcw_thread, sceKernelGetThreadCurrentPriority(),
                                               0x8000, PSP_THREAD_ATTR_USER, NULL);
     if (thid < 0) {
         s_vcw_thread_failures++;
-        if (!teardown) return 0;
-        /* A release must still happen: with no helper, make it on this thread. */
-        s_vcw_call.t0 = sceKernelGetSystemTimeLow();
-        s_vcw_call.rc = vcw_do();
-        s_vcw_call.t1 = sceKernelGetSystemTimeLow();
+        return 0;
     } else {
         SceUInt wait_us = VCW_CALL_TIMEOUT_US;
-        int w = sceKernelStartThread(thid, 0, NULL);
-        if (w == 0) w = sceKernelWaitSema(s_vcw_sema, 1, &wait_us);
-        if (w != 0) {
-            /* The call did not return in time (or the helper never started): wedge. */
+        if (sceKernelStartThread(thid, 0, NULL) != 0) {
+            (void)sceKernelDeleteThread(thid);
+            s_vcw_thread_failures++;
+            return 0;
+        }
+        if (sceKernelWaitSema(s_vcw_sema, 1, &wait_us) != 0) {
             (void)sceKernelTerminateDeleteThread(thid);
             s_vcw_wedged = 1;
             *rc = VCW_TIMEOUT_RC;
@@ -18373,8 +18400,14 @@ static uint32_t vcw_band_bytes(unsigned band) {
     return band < 4u ? VCW_Y_BAND_BYTES : VCW_C_BAND_BYTES;
 }
 
+/* Host layout under test. Never read the missing 16-pixel strip at 464. */
+static uint32_t vcw_sample_bytes(unsigned band, uint32_t w_mbs) {
+    const int shorter = band == 1 || band == 3 || band >= 6;
+    return w_mbs == 29 && shorter ? vcw_band_bytes(band) / 15 * 14 : vcw_band_bytes(band);
+}
+
 /* Every AU's records: the context, the four output structs and the band summary. */
-static void vcw_au_records(int emulated, const char *tag, unsigned k, int ran, int rc, uint32_t us) {
+static void vcw_au_records(int emulated, const char *tag, uint32_t w_mbs, unsigned k, int ran, int rc, uint32_t us) {
     char id[96];
     uint32_t out[VCW_MAX_OUT];
     (void)snprintf(id, sizeof(id), "vc-%s-a%u-ctx", tag, k);
@@ -18390,9 +18423,9 @@ static void vcw_au_records(int emulated, const char *tag, unsigned k, int ran, i
     memset(out, 0, sizeof(out));
     for (unsigned b = 0; b < 8u; b++) {
         const uint32_t addr = s_vcw_yuv[b];
-        const uint32_t len = vcw_band_bytes(b);
+        const uint32_t len = vcw_sample_bytes(b, w_mbs);
         out[b] = addr;
-        if (ran && vcw_readable(addr, len)) {
+        if (ran && !rc && vcw_readable(addr, len)) {
             const volatile unsigned char *p = vcw_band_ptr(addr);
             uint32_t nonzero = 0;
             for (uint32_t i = 0; i < len; i++)
@@ -18406,27 +18439,17 @@ static void vcw_au_records(int emulated, const char *tag, unsigned k, int ran, i
     vcw_record(emulated, id, ran, rc, out, 32u);
 }
 
-/* The bytes of the 8 bands of AU a0 in 120-word records. */
-static void vcw_band_dump(int emulated, const char *tag, int ran, int rc) {
+/* The first picture, saved before another decode can reuse its bands. */
+static void vcw_band_dump(int emulated, const char *tag, int ran) {
     for (unsigned b = 0; b < 8u; b++) {
         const uint32_t len = vcw_band_bytes(b);
-        const uint32_t addr = s_vcw_yuv[b];
-        const int readable = ran && vcw_readable(addr, len);
         const uint32_t words = len / 4u;
         for (uint32_t base = 0, c = 0; base < words; base += VCW_BAND_CHUNK_WORDS, c++) {
             uint32_t out[VCW_BAND_CHUNK_WORDS];
             char id[96];
-            memset(out, 0, sizeof(out));
-            if (readable) {
-                const volatile unsigned char *p = vcw_band_ptr(addr);
-                for (uint32_t i = 0; i < VCW_BAND_CHUNK_WORDS && base + i < words; i++) {
-                    const uint32_t o = (base + i) * 4u;
-                    out[i] = (uint32_t)p[o] | ((uint32_t)p[o + 1u] << 8) | ((uint32_t)p[o + 2u] << 16) |
-                             ((uint32_t)p[o + 3u] << 24);
-                }
-            }
+            memcpy(out, s_vcw_rgb + b * VCW_Y_BAND_BYTES + base * 4u, sizeof(out));
             (void)snprintf(id, sizeof(id), "vc-%s-a0-b%u-c%02u", tag, b, (unsigned int)c);
-            vcw_record(emulated, id, readable, rc, out, VCW_BAND_CHUNK_WORDS);
+            vcw_record(emulated, id, ran, 0, out, VCW_BAND_CHUNK_WORDS);
         }
     }
 }
@@ -18472,7 +18495,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
         const int set_ran = vcw_run(emulated, step, VCW_OP_PIXMODE, NULL, mode, NULL, NULL, &set_rc, &set_us);
         int csc_ran = 0;
         uint32_t written = 0, extent = 0, spans[4] = {0, 0, 0, 0};
-        if (set_ran && csc_ready) {
+        if (set_ran && !set_rc && csc_ready && ran && !rc) {
             memset(s_vcw_rgb, 0x5a, sizeof(s_vcw_rgb));
             sceKernelDcacheWritebackInvalidateAll();
             (void)snprintf(step, sizeof(step), "csc-m%d-avc", mode);
@@ -18518,7 +18541,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
 
 /* The sceMpegCreate context for one picture size, three decodes, the conversion (d480 only) and the
    teardown. */
-static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int with_csc) {
+static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, unsigned blocks, int with_csc) {
     static const char *const names[4] = {"open", "edram", "init", "setmem"};
     static const int ops[4] = {VCW_OP_OPEN, VCW_OP_EDRAM, VCW_OP_INIT, VCW_OP_SETMEM};
     char id[96], step[64], prefix[16];
@@ -18531,7 +18554,7 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     /* The input: three IDR access units, each one picture of its own sample seed. */
     memset(out, 0, sizeof(out));
     for (unsigned k = 0; k < VCW_AUS; k++) {
-        s_vcw_au_size[k] = vcw_build_au(s_vcw_au[k], VCW_AU_CAP, (int)k, w_mbs, VCW_H_MBS, 200u - 80u * k);
+        s_vcw_au_size[k] = vcw_build_au(s_vcw_au[k], VCW_AU_CAP, (int)k, w_mbs, VCW_H_MBS, blocks);
         s_vcw_au_fnv[k] = s_vcw_au_size[k] ? vcw_fnv(s_vcw_au[k], s_vcw_au_size[k]) : 0u;
     }
     const int built = s_vcw_au_size[0] && s_vcw_au_size[1] && s_vcw_au_size[2];
@@ -18560,7 +18583,7 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
             s_vcw_ctx[VCW_W(76)] = 0u;
         }
         (void)snprintf(step, sizeof(step), "%s-%s", tag, names[s]);
-        const int ran = vcw_run(emulated, step, ops[s], s_vcw_ctx, 0, NULL, NULL, &rc, &us);
+        const int ran = (s == 0 || ok[s - 1]) && vcw_run(emulated, step, ops[s], s_vcw_ctx, 0, NULL, NULL, &rc, &us);
         ok[s] = ran && rc == 0;
         (void)snprintf(id, sizeof(id), "vc-%s-%s", tag, names[s]);
         vcw_step_record(emulated, id, ran, rc, us, s_vcw_ctx);
@@ -18568,11 +18591,14 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     const int ready = built && ok[0] && ok[1] && ok[2] && ok[3];
 
     int decoded = 0;
+    uint32_t first = VCW_AUS;
+    memset(s_vcw_rgb, 0, sizeof(s_vcw_rgb));
     for (unsigned k = 0; k < VCW_AUS; k++) {
         int rc = 0, ran = 0;
         uint32_t us = 0;
         if (ready) {
             memset(s_vcw_es, 0, sizeof(s_vcw_es));
+            memset(s_vcw_yuv, 0, 8u * sizeof(uint32_t));
             memcpy(s_vcw_es, s_vcw_au[k], s_vcw_au_size[k]);
             s_vcw_ctx[VCW_W(36)] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
             s_vcw_ctx[VCW_W(40)] = s_vcw_au_size[k];
@@ -18580,12 +18606,19 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
             ran = vcw_run(emulated, step, VCW_OP_DECODE, s_vcw_ctx, 0, NULL, NULL, &rc, &us);
             if (ran) decoded = 1;
         }
-        vcw_au_records(emulated, tag, k, ran, rc, us);
-        if (k == 0u) vcw_band_dump(emulated, tag, ran, rc);
-        if (ran) {
+        vcw_au_records(emulated, tag, w_mbs, k, ran, rc, us);
+        if (ran && !rc) {
             int all = 1;
             for (unsigned b = 0; b < 8u; b++)
-                if (s_vcw_yuv[b] == 0u) all = 0;
+                if (!vcw_readable(s_vcw_yuv[b], vcw_sample_bytes(b, w_mbs))) all = 0;
+            if (all && first == VCW_AUS && blocks == 3) {
+                first = k;
+                for (unsigned b = 0; b < 8u; b++) {
+                    const volatile unsigned char *p = vcw_band_ptr(s_vcw_yuv[b]);
+                    for (unsigned i = 0; i < vcw_sample_bytes(b, w_mbs); i++)
+                        s_vcw_rgb[b * VCW_Y_BAND_BYTES + i] = p[i];
+                }
+            }
             if (all) {
                 for (unsigned b = 0; b < 8u; b++) last_bands[b] = s_vcw_yuv[b];
                 have = 1;
@@ -18594,6 +18627,11 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
         }
     }
 
+    if (blocks == 3) {
+        (void)snprintf(id, sizeof(id), "vc-%s-source", tag);
+        vcw_record(emulated, id, have, 0, &first, 1u);
+        vcw_band_dump(emulated, tag, have);
+    }
     if (with_csc) {
         /* The picture size the decode reports at ctx+16 (+8 width, +12 height), else the stream's. */
         const uint32_t reported_w = s_vcw_b2[2];
@@ -18642,47 +18680,45 @@ static void run_vcodec_words(int emulated) {
     uint32_t load[5] = {0, 0, 0, 0, 0};
     int rc_unload_mb = 0, rc_unload_av = 0;
     s_vcw_sema = sceKernelCreateSema("vcw-done", 0, 0, 1, NULL);
-    probe_step(emulated, VCW_STEP, "load-avcodec");
-    const int rc_av = sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
-    int rc_mb = 0;
-    if (rc_av == 0) {
-        probe_step(emulated, VCW_STEP, "load-mpegbase");
-        rc_mb = sceUtilityLoadAvModule(PSP_AV_MODULE_MPEGBASE);
-    }
+    s_vcw_enabled = s_vcw_sema >= 0;
+    int rc_av = 0, rc_mb = 0;
+    uint32_t us;
+    const int av = vcw_run(emulated, "load-avcodec", VCW_OP_LOAD_AV, NULL, 0, NULL, NULL, &rc_av, &us);
+    const int mb = av && !rc_av &&
+        vcw_run(emulated, "load-mpegbase", VCW_OP_LOAD_MB, NULL, 0, NULL, NULL, &rc_mb, &us);
     load[0] = (uint32_t)rc_av;
     load[1] = (uint32_t)rc_mb;
-    load[2] = rc_av == 0;
-    load[3] = rc_av == 0 && rc_mb == 0;
+    load[2] = av && !rc_av;
+    load[3] = mb && !rc_mb;
     load[4] = s_vcw_sema >= 0;
-    vcw_record(emulated, "vc-load", 1, rc_av, load, 5u);
+    vcw_record(emulated, "vc-load", av, rc_av, load, 5u);
     s_vcw_enabled = load[3] && load[4];
 
     /* Type 1 runs after both decode contexts: its Open is refused on a PSP-3000 (boot 149), so the
        decode cells do not depend on how the firmware takes down a context whose Open failed. */
     vcw_type_cells(emulated, 0);
-    vcw_decode_cells(emulated, 30u, "d480", 1);
-    vcw_decode_cells(emulated, 29u, "d464", 0);
+    vcw_decode_cells(emulated, 30u, "grey", 0, 0);
+    vcw_decode_cells(emulated, 30u, "one", 1, 0);
+    vcw_decode_cells(emulated, 30u, "d480", 3, 1);
+    vcw_decode_cells(emulated, 29u, "d464", 3, 0);
     vcw_type_cells(emulated, 1);
     vcw_audio_cells(emulated);
 
     /* A wedged call leaves its helper terminated mid-call: the modules stay loaded then. */
-    if (!s_vcw_wedged) {
-        if (rc_av == 0 && rc_mb == 0) {
-            probe_step(emulated, VCW_STEP, "unload-mpegbase");
-            rc_unload_mb = sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE);
-        }
-        if (rc_av == 0) {
-            probe_step(emulated, VCW_STEP, "unload-avcodec");
-            rc_unload_av = sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
-        }
-    }
+    s_vcw_enabled = load[4];
+    if (load[3])
+        vcw_run(emulated, "unload-mpegbase", VCW_OP_UNLOAD_MB, NULL, 0, NULL, NULL, &rc_unload_mb, &us);
+    if (load[2])
+        vcw_run(emulated, "unload-avcodec", VCW_OP_UNLOAD_AV, NULL, 0, NULL, NULL, &rc_unload_av, &us);
+    if (!load[3] || s_vcw_wedged || s_vcw_thread_failures || rc_unload_mb || rc_unload_av)
+        s_teardown_tracking_failed = 1;
     uint32_t unload[5];
     unload[0] = (uint32_t)rc_unload_mb;
     unload[1] = (uint32_t)rc_unload_av;
     unload[2] = (uint32_t)s_vcw_wedged;
     unload[3] = (uint32_t)s_vcw_thread_failures;
     unload[4] = load[3];
-    vcw_record(emulated, "vc-unload", 1, rc_unload_av, unload, 5u);
+    vcw_record(emulated, "vc-unload", 1, rc_unload_mb ? rc_unload_mb : rc_unload_av, unload, 5u);
 
     const uint32_t done[1] = {s_vcw_records};
     /* PASS: the run completed. Nothing here is compared; the values are the measurement. */

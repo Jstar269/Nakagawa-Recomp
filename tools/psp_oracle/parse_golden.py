@@ -2336,6 +2336,23 @@ _register_campaign_probe(
     "hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", HLE_MPEG_YCBCR_ROWS,
 )
 
+# Case 263. Each getter records its own return even when it found no access unit.
+def _mpeg_feed_rows(name: str) -> tuple[tuple[str, int], ...]:
+    rows = [("open", 7), ("put", 7)]
+    for index in range(6):
+        if (name in ("more", "empty") and index == 2) or (name == "early" and index == 4):
+            rows.append(("next", 7))
+        rows.append((f"get{index}", 11))
+    rows.extend((("drain", 11), ("close", 4)))
+    return tuple((f"mf-{name}-{step}", words) for step, words in rows)
+
+
+_register_campaign_probe("hle-mpeg-feed", "PSP-MPEG-FEED-001", (
+    ("mf-load", 4), ("mf-init", 0), ("mf-memory", 2),
+    *(row for name in ("dry", "more", "empty", "early", "whole") for row in _mpeg_feed_rows(name)),
+    ("mf-finish", 0), ("mf-unload", 2),
+))
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck
@@ -4637,8 +4654,8 @@ _register_campaign_probe(
 # run_vcodec_words emits on every path (a call that was not made keeps its record's shape, status
 # SKIP): the load record; for codec type 0 the zero-filled context through Open, GetEDRAM, Init
 # and SetMemory (three 32-word chunks of the 96-word context each) and its teardown; per picture
-# width 480 (d480) and 464 (d464) the sceMpegCreate context, three decoded access units with their
-# output structs and band summaries, AU a0's eight band buffers in 120-word chunks, for d480 the
+# input (grey, one, d480, d464) the sceMpegCreate context, three decoded access units with their
+# output structs and band summaries, the first picture's bands for d480 and d464 in 120-word chunks, for d480 the
 # CscInit and CscAvc cells (four pixel modes, the first 8192 bytes of each in 128-word chunks) and
 # the teardown; the type 1 cells, after the decode contexts because type 1's Open is refused on a
 # PSP-3000 (boot 149); the five CheckNeedMem cells; the unload record. Every step record is 34
@@ -4668,10 +4685,11 @@ def _vcodec_decode_rows(tag: str, with_csc: bool) -> tuple[tuple[str, int], ...]
     rows.extend((f"vc-{tag}-{step}", VCODEC_STEP_WORDS) for step in ("open", "edram", "init", "setmem"))
     for au in range(VCODEC_AUS):
         rows.extend((f"vc-{tag}-a{au}-{name}", words) for name, words in VCODEC_AU_ROWS)
-        if au == 0:
-            for band, chunks in enumerate(VCODEC_BAND_CHUNKS):
-                rows.extend((f"vc-{tag}-a0-b{band}-c{chunk:02d}", VCODEC_CHUNK_WORDS)
-                            for chunk in range(chunks))
+    if tag in ("d480", "d464"):
+        rows.append((f"vc-{tag}-source", 1))
+        for band, chunks in enumerate(VCODEC_BAND_CHUNKS):
+            rows.extend((f"vc-{tag}-a0-b{band}-c{chunk:02d}", VCODEC_CHUNK_WORDS)
+                        for chunk in range(chunks))
     if with_csc:
         rows.extend((("vc-csc-init", 2), ("vc-csc-struct", 15)))
         for mode in range(4):
@@ -4686,6 +4704,8 @@ def _vcodec_decode_rows(tag: str, with_csc: bool) -> tuple[tuple[str, int], ...]
 VCODEC_WORDS_ROWS = (
     ("vc-load", 5),
     *_vcodec_type_rows(0),
+    *_vcodec_decode_rows("grey", False),
+    *_vcodec_decode_rows("one", False),
     *_vcodec_decode_rows("d480", True),
     *_vcodec_decode_rows("d464", False),
     *_vcodec_type_rows(1),
@@ -5169,7 +5189,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
     "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
-    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
+    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr", "hle-mpeg-feed",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

@@ -5958,6 +5958,7 @@ not expected PSP values.
 | `sas-voice` | `PSP-SAS-012` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 432, game context, `fd187908bd87`; 916 of 916 records, acceptance-eligible) | #1296, #5653: one SAS voice sample by sample: pitches between two samples, rounding, envelope curves, and pauses, key-offs and changes. See [PSP-SAS-012 capture 2026-12-26](#psp-sas-012-capture-2026-12-26). |
 | `sas-end` | `PSP-SAS-011` | `NOT_RUN` | #6094: whether the SAS end flags change at a key-on or at the next grain, which grain reports a short sound's end, and key-ons and key-offs with no grain between them. The runtime keeps the flags of the last grain; no hardware result is claimed. |
 | `vcodec-words` | `PSP-VCODEC-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 414, game context, `a45e344a5fce`; 977 records, 96 PASS and 881 SKIP, as the decoder refused the made-up pictures; not acceptance-eligible) | #286: Media Engine boundary words over synthetic AVC access units. The answers and words of the set-up calls are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize); no picture was decoded. |
+| `hle-mpeg-feed` | `PSP-MPEG-FEED-001` | `NOT_RUN` | #286, case 263. [Short puts, last picture and drain](#movie-input-and-end-of-feed). |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
 | `hle-utility-dialogs` | `PSP-HLE-UTILITY-DIALOG-001` | `NOT_RUN` (captured twice, PSP-3000, game context, 2026-11-12 boots 204 and 206; not acceptance-eligible) | Built #1386 dialog timing and wrong-state cells; no hardware result is claimed. A netconf dialog (boot 204) and a gamedata install dialog (boot 206) stayed RUNNING to the poll cap and the console then needed a power cycle: [captures](#psp-hle-utility-dialog-001-captures-2026-11-12). |
@@ -6748,6 +6749,43 @@ file were compared by reading the code. The answers not in this table agree.
 | Two Updates and one GetVideoData a round | a new picture in every round (PSPAutotests) | the same |
 | Calls refused before the first picture | at most 2 | 3 |
 | Time of SetPsmfCB, Stop, Create | 5.5 ms (from `host0:`), 0.7 ms, 26 to 40 ms | 3.1 ms, 3 ms, 20 ms |
+
+### Movie input and end of feed
+
+Run each case on its own boot in game context. Both revised probes are **NOT_RUN** on a PSP.
+
+Case 160 on boots 267 and 414 reached Decode with type 0 after Open, GetEDRAM, Init and SetMemory
+all returned 0. Decode returned `0x80628001` (context +8 was -6 on boot 414). The cause is still open.
+FFmpeg decodes the old pictures. Its CAVLC decoder accepts macroblock type 25 and reads aligned PCM
+(`libavcodec/h264_cavlc.c`). But one all-PCM slice made the first unit 196890 or 190328 bytes.
+That fits the probe's 224 KiB input and 256 KiB ES buffer but exceeds the 85 KiB buffer advertised
+by case 262. That size is a clue, not a measured limit on direct Decode. The old Baseline 3.0 stream
+sent SPS and PPS only once and used three-byte prefixes even where ITU-T H.264 Annex B requires
+a leading zero byte.
+
+The new ladder keeps that call order and a fresh context at each step. Each unit fits 2048 bytes.
+It uses four-byte start codes, a delimiter, Main 2.1 SPS (order type 2), CAVLC PPS and one IDR slice
+with deblocking off. Compare `grey` (DC prediction), `one` (one PCM block), `d480` (three) and
+`d464` (same pattern, narrower). The three d480 units match case 262 on boot 416 byte for byte.
+That run used `sceMpeg`. If direct Decode still fails, compare the input lengths, hashes and setup
+words before blaming the bitstream. The source row names the first decode with eight readable bands,
+counting from zero. A picture can arrive late.
+
+Case 263 uses four packs with the picture size table below. Only `early` queries the header.
+Compare with `mpeg_feed_stopped` in `src/rt/mpeg.c`. Each row records a call, not an expected answer.
+
+- `dry` supplies two of four packets and keeps asking for pictures.
+- `more` starts the same way and puts the other two after two getters.
+- `empty` supplies two of two and then asks to put zero with room left.
+- `early` supplies three of the four declared packs, then puts zero after the fourth getter.
+- `whole` supplies all four packs when asked for five.
+
+For put and next, read result as Put's return. The words give the request, free slots, callback count,
+packets requested by callbacks, packets supplied, total supplied and free slots after.
+For get0 through get5, result is GetAvcAu's return. The words give free slots, total supplied,
+PTS and DTS low words, AU bytes, attribute, Decode return (`0xffffffff` if omitted), picture count,
+first pixel, frame hash and free slots after. Drain uses DecodeStop instead and records its status
+in the count slot. Compare the pixel and hash with the last output before drain.
 
 ### PSP-MPEG-YCBCR-001 capture 2026-12-26
 

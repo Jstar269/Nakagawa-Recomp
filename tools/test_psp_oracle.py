@@ -4077,7 +4077,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299}
-                         | {260, 261, 262}
+                         | {260, 261, 262, 263}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -4578,15 +4578,28 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE)", section)
         self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)", section)
         self.assertIn('vcw_record(emulated, "vcodec-words-done", 1, 0, done, 1u);', section)
-        # The registered stream: strict, 976 records before the done record.
+        self.assertTrue("hle-mpeg-feed" in CAMPAIGN_PROBE_CASES, "case 263 has no stream contract")
+        feed, words = CAMPAIGN_PROBE_CASES["hle-mpeg-feed"]
+        self.assertEqual(feed.test_id, "PSP-MPEG-FEED-001")
+        self.assertEqual(_campaign_completeness_contract("hle-mpeg-feed"), "strict-golden-sequence")
+        self.assertEqual(len(set(feed.semantic_cases)), 58)
+        self.assertEqual(words["mf-more-next"], 7)
+        self.assertEqual(words["mf-early-drain"], 11)
+        self.assertEqual(words["hle-mpeg-feed-done"], 1)
+        pin = self.makefile.split("\nifeq ($(CASE),hle-mpeg-feed)\n")[1].split("endif")[0]
+        row = next(r for r in json.loads((self.root / "tools/psp_oracle/manifest.json").read_text(
+            encoding="utf-8"))["tests"] if r["id"] == feed.test_id)
+        self.assertEqual({int(nid, 16) for nid in pin.split("sceMpeg=")[1].splitlines()[0].split(",")},
+                         {self._vcodec_nid(api) for api in row["apis"]})
+        # The registered stream includes two simpler inputs before the full pictures.
         spec, counts = CAMPAIGN_PROBE_CASES["vcodec-words"]
         self.assertEqual(spec.test_id, "PSP-VCODEC-001")
         self.assertEqual(spec.terminal_case, "vcodec-words-done")
         self.assertEqual(_campaign_completeness_contract("vcodec-words"), "strict-golden-sequence")
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "vcodec-words").name,
                          "vcodec_words_log.txt")
-        self.assertEqual(len(spec.semantic_cases), 976)
-        self.assertEqual(len(set(spec.semantic_cases)), 976)
+        self.assertEqual(len(spec.semantic_cases), 1030)
+        self.assertEqual(len(set(spec.semantic_cases)), 1030)
         self.assertEqual(spec.semantic_cases[0], "vc-load")
         self.assertEqual(spec.semantic_cases[-1], "vc-unload")
         # The step records are 34 words, the band chunks 120, the converted rows 128; the three
@@ -4597,6 +4610,13 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("#define VCW_C_BAND_BYTES 16320u", section)
         self.assertEqual(counts["vc-t0-open-c2"], 34)
         self.assertEqual(counts["vc-t1-delete"], 34)
+        self.assertEqual([name for name in spec.semantic_cases if name.endswith("-input")],
+                         ["vc-grey-input", "vc-one-input", "vc-d480-input", "vc-d464-input"])
+        self.assertEqual(counts["vc-d480-source"], 1)
+        self.assertLess(spec.semantic_cases.index("vc-d480-a2-bands"), spec.semantic_cases.index("vc-d480-source"))
+        self.assertNotIn("vcw_do();", run)
+        self.assertIn("if (all && first == VCW_AUS && blocks == 3)", section)
+        self.assertIn("vcw_band_dump(emulated, tag, have);", section)
         self.assertEqual(counts["vc-d480-a0-yuv"], 48)
         self.assertEqual(counts["vc-d480-a0-b3-c67"], 120)
         self.assertNotIn("vc-d480-a0-b3-c68", counts)
@@ -4617,7 +4637,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("out[14] = reported_h;", csc)
         self.assertLess(csc.index("geometry_ok"), csc.index("VCW_OP_CSCAVC"))
         # Boot 149: type 1's Open is refused while its Init and SetMemory succeed. Its cells run after
-        # both decode contexts, and every teardown deletes a context once Open, Init or SetMemory
+        # the decode contexts, and every teardown deletes a context once Open, Init or SetMemory
         # succeeded, so no initialised context outlives its cell.
         cases = list(spec.semantic_cases)
         self.assertLess(cases.index("vc-t0-delete"), cases.index("vc-d480-input"))
@@ -4627,6 +4647,57 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("const int wanted[3] = {stop_ok, edram_ok, delete_ok};", teardown)
         self.assertEqual(section.count("ok[0] || ok[2] || ok[3]);"), 2)
         self.assertNotIn("ok[1], ok[0]);", section)
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "needs cc and FFmpeg")
+    def test_vcodec_streams_decode(self) -> None:
+        # ITU-T H.264 sections 7, 9 and Annex B. Case 262, boot 416 in HARDWARE_ORACLE.md
+        # decoded the reference pictures through sceMpeg. This checks the actual case 160 bytes.
+        fixture = self.root / "tests" / "fixtures" / "psp_oracle"
+        probe = (fixture / "probe.c").read_text(encoding="utf-8")
+        movie = (fixture / "probe_hle_measure.c").read_text(encoding="utf-8")
+        source = movie[movie.index("/* PP_MOVIE_BEGIN"):movie.index("/* PP_MOVIE_END")]
+        source += probe[probe.index("#define VCW_AU_CAP"):probe.index("#define VCW_CALL_TIMEOUT")]
+        source += probe[probe.index("static unsigned char s_vcw_rbsp"):probe.index("static unsigned char s_vcw_es")]
+        source += probe[probe.index("/* ---- the synthetic stream:"):probe.index("static uint32_t vcw_fnv")]
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "avc")
+            source += """
+int main(void) {
+    unsigned char au[VCW_AU_CAP];
+    mv_build_movie();
+    unsigned char reference[VCW_AU_CAP];
+    for (unsigned mode = 0; mode < 4; mode++) {
+        for (int k = 0; k < 3; k++) {
+            unsigned n = vcw_build_au(au, sizeof(au), k, mode == 3 ? 29 : 30, VCW_H_MBS, mode < 2 ? mode : 3);
+            if (!n || n > 2048 || vcw_build_au(reference, n - 1, k, mode == 3 ? 29 : 30, 17, mode < 2 ? mode : 3))
+                return 1;
+            if (mode == 2 && (n != mv_access_unit(reference, k) || memcmp(au, reference, n))) return 2;
+            if (fwrite(au, 1, n, stdout) != n) return 3;
+        }
+    }
+    return 0;
+}
+"""
+            subprocess.run(["cc", "-std=c11", "-include", "stdint.h", "-include", "stdio.h", "-include", "string.h",
+                            "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
+            result = subprocess.run([str(program)], stdout=subprocess.PIPE, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, {1: "access unit size or short buffer",
+                                                    2: "different bytes from case 262", 3: "output failed"}.get(result.returncode))
+        units = result.stdout.split(b"\0\0\0\1\x09")
+        self.assertEqual(len(units), 13)
+        self.assertEqual(len(units[7]) + 5, 0x6A6)
+        for mode, width in enumerate((480, 480, 480, 464)):
+            stream = b"\0\0\0\1\x09".join([b"", *units[1 + mode * 3:4 + mode * 3]])
+            self.assertEqual(stream.count(b"\0\0\0\1\x27\x4d\x40\x15"), 3)
+            self.assertEqual(stream.count(b"\0\0\0\1\x28"), 3)
+            frames = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-err_detect", "explode", "-f", "h264",
+                                     "-i", "-", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
+                                    input=stream, stdout=subprocess.PIPE, timeout=15, check=True).stdout
+            size = width * 272 * 3 // 2
+            self.assertEqual(len(frames), 3 * size)
+            self.assertEqual(frames[::size], bytes([40, 41, 42]) if mode else bytes([128] * 3))
+            if mode >= 2:
+                self.assertEqual(frames[96 * width + 96::size], bytes([40, 41, 42]))
 
     def test_vcodec_csc_geometry_fail_record_keeps_raw_dimensions_without_a_return_value(self) -> None:
         meta = META.format(source="psp", model="synthetic", firmware="test",
@@ -8143,6 +8214,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #302: case 151's cells with a fixed list of rows.
         ("hle-mpeg-ycbcr", 262, "hle_mpeg_ycbcr", None,
          "HLE_CASE_MPEG_YCBCR", "PSP-MPEG-YCBCR-001"),
+        ("hle-mpeg-feed", 263, "hle_mpeg_feed", None,
+         "HLE_CASE_MPEG_FEED", "PSP-MPEG-FEED-001"),
         # #6094: rows written through hle_arg_row; HleArgProbeTests checks them.
         ("hle-net-args", 230, "hle_net_args", "hle_utility_imports.S",
          "HLE_CASE_NET_ARGS", "PSP-HLE-NET-ARGS-001"),
@@ -19480,7 +19553,7 @@ class HleMovieProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         shared = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || ")
         mpeg = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE\n", shared)
-        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n", mpeg)
+        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR", mpeg)
         player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n\n", ycbcr)
         cls.ycbcr = _c_code(cls.probe[ycbcr:cls.probe.index("#endif /* HLE_CASE_MPEG_YCBCR */", ycbcr)])
         cls.shared = _c_code(cls.probe[shared:mpeg])
@@ -19538,6 +19611,64 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertNotRegex(run.split('"yc-m3-decode-1"')[1], r"yc_(?:stop|convert|decode)\(")
         self.assertNotIn("sceIo", self.ycbcr)
 
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_feed_plan_and_callback(self) -> None:
+        # Run the real case table and callback with one request per put. The four packs
+        # follow case 262 (PSP-3000 boot 416), including its private stream 2 size table.
+        source = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define HLE_CASE_MPEG_FEED 263
+#define PSP_ORACLE_CASE 263
+"""
+        source += self.probe[self.probe.index("/* PP_MOVIE_BEGIN"):self.probe.index("/* PP_MOVIE_END")]
+        source += "static uint32_t s_feed_calls, s_feed_requests, s_feed_end, s_yc_cursor;\n"
+        source += self.probe[self.probe.index("static int yc_ring_callback"):self.probe.index("static uint32_t yc_init(")]
+        source += r"""
+static int s_yc_ready = 5;
+static void yc_open(const char *id, unsigned known) {
+    s_yc_cursor = MV_PACK;
+    printf("%s %u\n", id, known);
+}
+static int feed_put(const char *id, int ready, unsigned ask, unsigned end) {
+    uint8_t data[5 * MV_PACK];
+    s_feed_end = (end + 1) * MV_PACK;
+    int got = ask ? yc_ring_callback(data, ask, NULL) : 0;
+    printf("%s %u %d %u\n", id, ask, got, s_yc_cursor / MV_PACK - 1);
+    return ready;
+}
+static void feed_picture(const char *id, int ready, int drain) { printf("%s %d %d\n", id, ready, drain); }
+static void yc_close(const char *id) { puts(id); }
+"""
+        self.assertTrue("static int feed_put(" in self.probe, "missing short put case")
+        section = self.probe.split("static int feed_put(")[1].split("#endif /* HLE_CASE_MPEG_FEED */")[0]
+        source += section[section.index("typedef struct"):section.index("static int hle_run")]
+        source += """
+int main(void) {
+    mv_build_movie();
+    if (s_mv_movie_bytes != 5 * MV_PACK) return 1;
+    fwrite(s_mv_movie, 1, s_mv_movie_bytes, stdout);
+    for (unsigned i = 0; i < 5; i++) feed_case(&k_feed_cases[i]);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "feed")
+            subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
+            data = subprocess.check_output([str(program)], timeout=10)
+        self._check_group([data[i * 2048:(i + 1) * 2048] for i in range(1, 5)], 90000, 4)
+        rows = data[5 * 2048:].decode().splitlines()
+        self.assertEqual(tuple(line.split()[0] for line in rows), CAMPAIGN_PROBE_CASES["hle-mpeg-feed"][0].semantic_cases[3:-2])
+        self.assertEqual([r for r in rows if "-put" in r or "-next" in r], [
+            "mf-dry-put 4 2 2", "mf-more-put 4 2 2", "mf-more-next 2 2 4", "mf-empty-put 2 2 2",
+            "mf-empty-next 0 0 2", "mf-early-put 3 3 3", "mf-early-next 0 0 3", "mf-whole-put 5 4 4"])
+        self.assertEqual([r for r in rows if "-open 1" in r], ["mf-early-open 1"])
+        self.assertEqual(sum(r.endswith("-drain 1 1") for r in rows), 5)
+        self.assertIn("drain || rc == 0u", section)
+        self.assertIn("drain ? yc_stop_direct : yc_decode_direct", section)
+        self.assertNotRegex(section, r"sceIo|sceKernelDelay|ms0:|flash[0-9]:")
+        self.assertNotIn("nkMpeg", section.replace("nkMpegInit,", ""))
+
     def test_no_game_module_is_named(self) -> None:
         self.assertEqual(re.findall(r"[a-z]+0:[^\"]*", self.player),
                          ["host0:/nk_probe_movie.pmf", "disc0:", "disc0:", "host0:/nk_probe_no_movie.pmf"])
@@ -19568,7 +19699,7 @@ class HleMovieProbeTests(unittest.TestCase):
             with self.subTest(group=group):
                 self._check_group(packs[first:end], 90000 + group * 15 * 3003)
 
-    def _check_group(self, packs: list[bytes], pts: int) -> None:
+    def _check_group(self, packs: list[bytes], pts: int, count: int = 15) -> None:
         """sceMpegGetAvcAu takes each picture's size from the group's table (private stream 2): without it a
         PSP found no whole picture in the movie (case 262, boot 404)."""
         stream, owner, table = b"", [], b""
@@ -19592,10 +19723,10 @@ class HleMovieProbeTests(unittest.TestCase):
         starts = [match.start() for match in re.finditer(b"\x00\x00\x00\x01\x09", stream)]
         ends = [*starts[1:], len(stream)]
         sizes = [end - start for start, end in zip(starts, ends, strict=True)]
-        self.assertEqual((starts[0], len(sizes)), (0, 15))
+        self.assertEqual((starts[0], len(sizes)), (0, count))
         expected = b"\x01\xe0" + b"".join(owner[end - 1].to_bytes(2, "big") for end in ends[:4]) + bytes(4)
-        expected += (2 + 4 * 15).to_bytes(2, "big") + (15).to_bytes(2, "big")
-        expected += b"".join((size | (0x800000 if n < 14 else 0)).to_bytes(4, "big") for n, size in enumerate(sizes))
+        expected += (2 + 4 * count).to_bytes(2, "big") + count.to_bytes(2, "big")
+        expected += b"".join((size | (0x800000 if n + 1 < count else 0)).to_bytes(4, "big") for n, size in enumerate(sizes))
         self.assertEqual(table, expected)
 
     @staticmethod
@@ -25934,6 +26065,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
             ("hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "MEASURED"),
+            ("hle-mpeg-feed", "PSP-MPEG-FEED-001", "NOT_RUN"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),

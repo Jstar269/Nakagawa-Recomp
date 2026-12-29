@@ -118,6 +118,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_MPEG_LIFECYCLE 260
 #define HLE_CASE_PSMF_PLAYER 261
 #define HLE_CASE_MPEG_YCBCR 262
+#define HLE_CASE_MPEG_FEED 263
 #define HLE_CASE_NET_ARGS 230
 #define HLE_CASE_USER_MISC 231
 #define HLE_CASE_UTILITY_ARGS 232
@@ -291,6 +292,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-mpeg-ycbcr"
 #define HLE_TEST_ID "PSP-MPEG-YCBCR-001"
 #define HLE_LOG "host0:/hle_mpeg_ycbcr_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+#define HLE_CAMPAIGN_ID "hle-mpeg-feed"
+#define HLE_TEST_ID "PSP-MPEG-FEED-001"
+#define HLE_LOG "host0:/hle_mpeg_feed_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NET_ARGS
 #define HLE_CAMPAIGN_ID "hle-net-args"
 #define HLE_TEST_ID "PSP-HLE-NET-ARGS-001"
@@ -9790,7 +9795,8 @@ static int hle_run(void)
 #endif /* HLE_CASE_IO_TRUNC */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9843,6 +9849,7 @@ typedef struct MvCall {
 
 static MvCall s_mv_call;
 static volatile int s_mv_blocked;
+static int s_mv_helper_failed;
 
 static int mv_thread(SceSize args, void *argp)
 {
@@ -9876,22 +9883,28 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
     s_mv_call.done = 0;
     const SceUID thid = sceKernelCreateThread("nk-movie-call", mv_thread, 0x20, 0x8000, 0, NULL);
     if (thid < 0) {
+        s_mv_helper_failed = 1;
         return (uint32_t)thid;
     }
     const int started = sceKernelStartThread(thid, 0, NULL);
     if (started < 0) {
+        s_mv_helper_failed = 1;
         (void)sceKernelDeleteThread(thid);
         return (uint32_t)started;
     }
     SceUInt timeout = MV_CALL_LIMIT_US;
     (void)sceKernelWaitThreadEnd(thid, &timeout);
     if (!s_mv_call.done) {
-        s_mv_blocked = 1;   /* the thread is left alone: it may hold the library's locks */
+        s_mv_blocked = 1;
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+        /* The helper may hold library locks. Make no more calls into those modules. */
+        (void)sceKernelTerminateDeleteThread(thid);
+#endif
         return MV_WAIT_TIMEOUT;
     }
     timeout = MV_CALL_LIMIT_US;
     (void)sceKernelWaitThreadEnd(thid, &timeout);
-    (void)sceKernelDeleteThread(thid);
+    if (sceKernelDeleteThread(thid) < 0) s_mv_helper_failed = 1;
     return s_mv_call.rc;
 }
 
@@ -9922,8 +9935,8 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-/* sceMpeg: every case loads it; 260 and 262 call it, 262 with the calls below the first eight. */
-#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR
+/* Cases 262 and 263 share the direct decode path. */
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
 #define MV_MORE_STUBS
 #else
 #define MV_MORE_STUBS \
@@ -9940,12 +9953,18 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
         MV_STUB("mv_sceMpeg", 0xA11C7026, nkMpegAvcDecodeMode) \
         MV_STUB("mv_sceMpeg", 0x0E3C2E9D, nkMpegAvcDecode) \
         MV_STUB("mv_sceMpeg", 0x740FCCD1, nkMpegAvcDecodeStop) \
+        MV_YCBCR_STUBS
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+#define MV_YCBCR_STUBS
+#else
+#define MV_YCBCR_STUBS \
         MV_STUB("mv_sceMpeg", 0x0F6C18D7, nkMpegAvcDecodeDetail) \
         MV_STUB("mv_sceMpeg", 0x211A057C, nkMpegAvcQueryYCbCrSize) \
         MV_STUB("mv_sceMpeg", 0x67179B1B, nkMpegAvcInitYCbCr) \
         MV_STUB("mv_sceMpeg", 0xF0EB1125, nkMpegAvcDecodeYCbCr) \
         MV_STUB("mv_sceMpeg", 0xF2930C9C, nkMpegAvcDecodeStopYCbCr) \
         MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc)
+#endif
 #endif
 __asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
         MV_STUB("mv_sceMpeg", 0x682A619B, nkMpegInit)
@@ -9963,6 +9982,7 @@ uint32_t nkMpegInit(void);
 static uint32_t mv_load_av(const uint32_t *a) { return (uint32_t)sceUtilityLoadAvModule((int)a[0]); }
 static uint32_t mv_unload_av(const uint32_t *a) { return (uint32_t)sceUtilityUnloadAvModule((int)a[0]); }
 
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
 /* The AV codec and mpegbase, which sceMpeg needs. out0, out1: the two results; out2, out3: whether
    sceMpeg is linked before and after. */
 static int mv_load_mpeg(const char *case_id)
@@ -9984,13 +10004,20 @@ static void mv_unload_mpeg(const char *case_id)
     mv_row(case_id, 1, out[0], out, 2);
 }
 
+#endif
+
 #if PSP_ORACLE_CASE != HLE_CASE_MPEG_LIFECYCLE
 /* PP_MOVIE_BEGIN: plain C, also built on the host by tools/test_psp_oracle.py. */
 #define MV_PACK 2048u
+#if defined(HLE_CASE_MPEG_FEED) && PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+#define MV_PICTURES 4u
+#define MV_GROUP 4u
+#else
 #define MV_PICTURES 60u
+#define MV_GROUP 15u
+#endif
 #define MV_FIRST_PTS 90000u
 #define MV_PICTURE_PTS 3003u
-#define MV_GROUP 15u                /* pictures between two tables of sizes */
 #define MV_MOVIE_CAP (MV_PACK * (1u + 2u * MV_PICTURES))
 static uint8_t s_mv_movie[MV_MOVIE_CAP] __attribute__((aligned(64)));
 static uint32_t s_mv_movie_bytes;
@@ -10437,7 +10464,7 @@ static int hle_run(void)
 #endif /* HLE_CASE_MPEG_LIFECYCLE */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
 
 /* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
    project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
@@ -10486,17 +10513,22 @@ uint32_t nkMpegAvcCsc(void **mpeg, void *buffer, const int *range, int frame_wid
 
 static uint8_t s_yc_ring_data[YC_RING_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+static uint32_t s_feed_end, s_feed_requests, s_feed_calls;
+#else
 static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+static uint32_t s_yc_put;
+static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
+static int s_yc_range[4] __attribute__((aligned(16)));
+#endif
 /* Allow every row of yc-csc-tall. Keep the recorded window at 272 rows. */
 static uint32_t s_yc_to[YC_STRIDE * 288] __attribute__((aligned(64)));
 static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
 static uint32_t s_yc_au[16] __attribute__((aligned(64)));
-static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
 static void *s_yc_mpeg, *s_yc_stream, *s_yc_es, *s_yc_pointer;
-static int s_yc_range[4] __attribute__((aligned(16)));
 static int s_yc_value, s_yc_pictures;
-static uint32_t s_yc_cursor, s_yc_ring_size, s_yc_mpeg_size, s_yc_put;
+static uint32_t s_yc_cursor, s_yc_ring_size, s_yc_mpeg_size;
 /* How far a set-up got: 1 ring, 2 handle, 3 stream, 4 elementary stream buffer, 5 ready. */
 static int s_yc_ready;
 
@@ -10504,7 +10536,13 @@ static int yc_ring_callback(void *data, int packets, void *arg)
 {
     (void)arg;
     int done = 0;
-    for (; done < packets && s_yc_cursor + MV_PACK <= s_mv_movie_bytes; done++) {
+    uint32_t end = s_mv_movie_bytes;
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+    s_feed_calls++;
+    s_feed_requests += (uint32_t)packets;
+    if (end > s_feed_end) end = s_feed_end;
+#endif
+    for (; done < packets && s_yc_cursor + MV_PACK <= end; done++) {
         memcpy((uint8_t *)data + (uint32_t)done * MV_PACK, s_mv_movie + s_yc_cursor, MV_PACK);
         s_yc_cursor += MV_PACK;
     }
@@ -10551,8 +10589,9 @@ static uint32_t yc_decode_mode(const uint32_t *a)
     return nkMpegAvcDecodeMode(&s_yc_mpeg, mode);
 }
 static uint32_t yc_available(const uint32_t *a) { (void)a; return nkMpegRingbufferAvailableSize(s_yc_ring); }
-static uint32_t yc_put(const uint32_t *a) { return nkMpegRingbufferPut(s_yc_ring, (int)a[0], (int)a[0]); }
+static uint32_t yc_put(const uint32_t *a) { return nkMpegRingbufferPut(s_yc_ring, (int)a[0], (int)a[1]); }
 static uint32_t yc_get_au(const uint32_t *a) { (void)a; return nkMpegGetAvcAu(&s_yc_mpeg, s_yc_stream, s_yc_au, &s_yc_value); }
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
 static uint32_t yc_query_ycbcr(const uint32_t *a)
 {
     return nkMpegAvcQueryYCbCrSize(&s_yc_mpeg, (int)a[0], (int)a[1], (int)a[2], &s_yc_value);
@@ -10566,15 +10605,19 @@ static uint32_t yc_decode_ycbcr(const uint32_t *a)
     (void)a;
     return nkMpegAvcDecodeYCbCr(&s_yc_mpeg, s_yc_au, &s_yc_pointer, &s_yc_pictures);
 }
+#endif
 static uint32_t yc_decode_direct(const uint32_t *a)
 {
     (void)a;
     return nkMpegAvcDecode(&s_yc_mpeg, s_yc_au, YC_STRIDE, &s_yc_pointer, &s_yc_pictures);
 }
-static uint32_t yc_stop_ycbcr(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStopYCbCr(&s_yc_mpeg, &s_yc_pointer, &s_yc_value); }
 static uint32_t yc_stop_direct(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStop(&s_yc_mpeg, YC_STRIDE, &s_yc_pointer, &s_yc_value); }
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+static uint32_t yc_stop_ycbcr(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStopYCbCr(&s_yc_mpeg, &s_yc_pointer, &s_yc_value); }
 static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
 static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
+
+#endif
 
 static uint32_t yc_do(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1, uint32_t a2)
 {
@@ -10593,7 +10636,7 @@ static uint32_t yc_hash(const void *bytes, uint32_t count)
 /* A fresh ring, handle and stream at the movie's first pack. result: the last call's answer.
    out0..out6: ring, handle, stream offset (its result, then the offset), the stream's size query (its
    result, then the size), how far it got (5: ready to decode). */
-static void yc_open(const char *case_id)
+static void yc_open(const char *case_id, int query_header)
 {
     uint32_t out[7] = {0, 0, 0, 0, 0, 0, 0}, rc = MV_NOT_CALLED;
     const int made = !s_mv_blocked && s_yc_ring_size != 0u;
@@ -10611,14 +10654,23 @@ static void yc_open(const char *case_id)
         }
         if (s_yc_ready == 1 && rc == 0u) {
             s_yc_ready = 2;
-            s_yc_value = -1;
-            out[2] = yc_do(NULL, yc_offset, 0, 0, 0);
-            out[3] = (uint32_t)s_yc_value;
-            s_yc_value = -1;
-            out[4] = yc_do(NULL, yc_size, 0, 0, 0);
-            out[5] = (uint32_t)s_yc_value;
+            if (query_header) {
+                s_yc_value = -1;
+                out[2] = yc_do(NULL, yc_offset, 0, 0, 0);
+                out[3] = (uint32_t)s_yc_value;
+                s_yc_value = -1;
+                out[4] = yc_do(NULL, yc_size, 0, 0, 0);
+                out[5] = (uint32_t)s_yc_value;
+            } else {
+                out[2] = out[4] = MV_NOT_CALLED;
+            }
             s_yc_cursor = MV_PACK;
-            rc = yc_do(NULL, yc_regist, 0, 0, 0);
+            if (PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED && query_header &&
+                (out[2] || out[3] != MV_PACK || out[4] || out[5] != s_mv_movie_bytes - MV_PACK)) {
+                rc = out[2] ? out[2] : out[4] ? out[4] : MV_NOT_CALLED;
+            } else {
+                rc = yc_do(NULL, yc_regist, 0, 0, 0);
+            }
         }
         if (s_yc_ready == 2 && rc == 0u) {
             s_yc_ready = 3;
@@ -10662,6 +10714,7 @@ static void yc_close(const char *case_id)
     mv_row(case_id, made, made && s_mv_blocked ? MV_WAIT_TIMEOUT : 0u, out, 4);
 }
 
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
 /* The next access unit, the ring filled first. */
 static uint32_t yc_next(void)
 {
@@ -10669,7 +10722,7 @@ static uint32_t yc_next(void)
     for (uint32_t i = 0u; i < YC_NO_DATA_TRIES && rc != 0u && !s_mv_blocked; i++) {
         const uint32_t room = yc_do(NULL, yc_available, 0, 0, 0);
         if (room > 0u && room <= (uint32_t)YC_PACKETS) {
-            s_yc_put = yc_do(NULL, yc_put, room, 0, 0);
+            s_yc_put = yc_do(NULL, yc_put, room, room, 0);
         }
         rc = yc_do(NULL, yc_get_au, 0, 0, 0);
     }
@@ -10835,7 +10888,7 @@ static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t
 
 static void yc_mode_one(void)
 {
-    yc_open("yc-m1-open");
+    yc_open("yc-m1-open", 1);
     yc_sizes();
     const uint32_t size = yc_prepare("yc-m1-init", 1);
     yc_bytes("yc-m1-after-init", size != 0u, size);
@@ -10939,7 +10992,7 @@ static int hle_run(void)
     yc_mode_one();
 
     /* Mode 2, two decodes as before. */
-    yc_open("yc-m2-open");
+    yc_open("yc-m2-open", 1);
     uint32_t size = yc_prepare("yc-m2-init", 2);
     yc_bytes("yc-m2-after-init", size != 0u, size);
     int ok = yc_decode("yc-m2-decode-1", yc_decode_ycbcr);
@@ -10951,7 +11004,7 @@ static int hle_run(void)
 
     /* Mode 3, last, and one decode only: the second never returned on three boots. No stop and no
        conversion follows it; those were never reached. */
-    yc_open("yc-m3-open");
+    yc_open("yc-m3-open", 1);
     size = yc_prepare("yc-m3-init", 3);
     yc_bytes("yc-m3-after-init", size != 0u, size);
     ok = yc_decode("yc-m3-decode-1", yc_decode_ycbcr);
@@ -10965,6 +11018,144 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_MPEG_YCBCR */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+
+/* #286: four pictures in four packs. Compare mpeg_feed_stopped with each observation.
+   The callback may run more than once in a put. Count its requests separately from its supply. */
+static int feed_put(const char *id, int ready, uint32_t ask, uint32_t end)
+{
+    uint32_t out[7] = {ask}, rc = MV_NOT_CALLED;
+    if (ready && !s_mv_blocked) {
+        out[1] = yc_do(id, yc_available, 0, 0, 0);
+        if (out[1] > 0 && out[1] <= YC_PACKETS && ask <= out[1]) {
+            s_feed_end = (1u + end) * MV_PACK;
+            s_feed_calls = s_feed_requests = 0;
+            const uint32_t before = s_yc_cursor;
+            rc = yc_do(id, yc_put, ask, out[1], 0);
+            if (!s_mv_blocked) {
+                out[2] = s_feed_calls;
+                out[3] = s_feed_requests;
+                out[4] = (s_yc_cursor - before) / MV_PACK;
+                out[5] = s_yc_cursor / MV_PACK - 1u;
+                out[6] = yc_do(id, yc_available, 0, 0, 0);
+            }
+        }
+    }
+    mv_row(id, ready, s_mv_blocked && ready ? MV_WAIT_TIMEOUT : rc, out, 7);
+    return (int32_t)rc >= 0 && !s_mv_blocked;
+}
+
+/* A dry getter is data. Never pass a refused AU to Decode. Record the decoder's output
+   count, first pixel and checksum even on Stop, which returned a picture on boot 416. */
+static void feed_picture(const char *id, int ready, int drain)
+{
+    uint32_t out[11] = {0}, rc = MV_NOT_CALLED;
+    ready = ready && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do(id, yc_available, 0, 0, 0);
+        out[1] = s_yc_cursor / MV_PACK - 1u;
+        out[6] = MV_NOT_CALLED;
+        if (!drain) {
+            s_yc_value = -1;
+            rc = yc_do(id, yc_get_au, 0, 0, 0);
+            if (!s_mv_blocked) {
+                out[2] = s_yc_au[1];
+                out[3] = s_yc_au[3];
+                out[4] = s_yc_au[5];
+                out[5] = (uint32_t)s_yc_value;
+            }
+        }
+        if (!s_mv_blocked && (drain || rc == 0u)) {
+            memset(s_yc_to, 0x5A, sizeof(s_yc_to));
+            s_yc_pointer = s_yc_to;
+            s_yc_value = s_yc_pictures = -1;
+            out[6] = yc_do(id, drain ? yc_stop_direct : yc_decode_direct, 0, 0, 0);
+            if (drain) rc = out[6];
+            if (!s_mv_blocked) {
+                out[7] = (uint32_t)(drain ? s_yc_value : s_yc_pictures);
+                out[8] = s_yc_to[0];
+                out[9] = yc_hash(s_yc_to, YC_PIXELS * sizeof(uint32_t));
+            }
+        }
+        out[10] = yc_do(id, yc_available, 0, 0, 0);
+    }
+    mv_row(id, ready, s_mv_blocked && ready ? MV_WAIT_TIMEOUT : rc, out, 11);
+}
+
+typedef struct {
+    unsigned known, ask, give, refill;
+    const char *open, *put, *next, *get[6], *drain, *close;
+} FeedCase;
+
+static const FeedCase k_feed_cases[] = {
+    {0, 4, 2, 0, "mf-dry-open", "mf-dry-put", NULL,
+     {"mf-dry-get0", "mf-dry-get1", "mf-dry-get2",
+      "mf-dry-get3", "mf-dry-get4", "mf-dry-get5"}, "mf-dry-drain", "mf-dry-close"},
+    {0, 4, 2, 2, "mf-more-open", "mf-more-put", "mf-more-next",
+     {"mf-more-get0", "mf-more-get1", "mf-more-get2",
+      "mf-more-get3", "mf-more-get4", "mf-more-get5"}, "mf-more-drain", "mf-more-close"},
+    {0, 2, 2, 0, "mf-empty-open", "mf-empty-put", "mf-empty-next",
+     {"mf-empty-get0", "mf-empty-get1", "mf-empty-get2",
+      "mf-empty-get3", "mf-empty-get4", "mf-empty-get5"}, "mf-empty-drain", "mf-empty-close"},
+    {1, 3, 3, 0, "mf-early-open", "mf-early-put", "mf-early-next",
+     {"mf-early-get0", "mf-early-get1", "mf-early-get2",
+      "mf-early-get3", "mf-early-get4", "mf-early-get5"}, "mf-early-drain", "mf-early-close"},
+    {0, 5, 4, 0, "mf-whole-open", "mf-whole-put", NULL,
+     {"mf-whole-get0", "mf-whole-get1", "mf-whole-get2",
+      "mf-whole-get3", "mf-whole-get4", "mf-whole-get5"}, "mf-whole-drain", "mf-whole-close"},
+};
+
+static void feed_case(const FeedCase *c)
+{
+    yc_open(c->open, c->known);
+    int ready = feed_put(c->put, s_yc_ready == 5, c->ask, c->give);
+    /* One getter per picture plus two dry observations. Refill before the next getter
+       in more. In early, ask once past picture three before putting zero with room. */
+    for (unsigned i = 0; i < MV_PICTURES + 2u; i++) {
+        if (c->next && i == (c->known ? 4u : 2u)) {
+            ready = feed_put(c->next, ready, c->refill, c->give + c->refill);
+        }
+        feed_picture(c->get[i], ready, 0);
+    }
+    feed_picture(c->drain, s_yc_ready == 5, 1);
+    yc_close(c->close);
+}
+
+static int hle_run(void)
+{
+    mv_build_movie();
+    uint32_t load[4] = {MV_NOT_CALLED, MV_NOT_CALLED, 0, 0}, sizes[2] = {0}, unload[2] = {MV_NOT_CALLED, MV_NOT_CALLED};
+    load[2] = mv_linked((const void *)nkMpegInit, 0x682A619Bu);
+    load[0] = yc_do("mf-load", mv_load_av, PSP_AV_MODULE_AVCODEC, 0, 0);
+    if (!load[0]) load[1] = yc_do("mf-load", mv_load_av, PSP_AV_MODULE_MPEGBASE, 0, 0);
+    load[3] = mv_linked((const void *)nkMpegInit, 0x682A619Bu);
+    mv_row("mf-load", 1, load[0] ? load[0] : load[1], load, 4);
+    const int linked = !load[0] && !load[1] && load[3] == 1u && !s_mv_blocked;
+    const uint32_t init = linked ? yc_do("mf-init", yc_init, 0, 0, 0) : MV_NOT_CALLED;
+    mv_row("mf-init", linked, init, NULL, 0);
+    if (!init) {
+        sizes[0] = yc_do("mf-memory", yc_ring_query, YC_PACKETS, 0, 0);
+        sizes[1] = yc_do("mf-memory", yc_query, 0, 0, 0);
+        if (sizes[0] && sizes[0] <= YC_RING_CAP && sizes[1] && sizes[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = sizes[0];
+            s_yc_mpeg_size = sizes[1];
+        }
+    }
+    mv_row("mf-memory", !init, sizes[1], sizes, 2);
+    for (unsigned i = 0; i < sizeof(k_feed_cases) / sizeof(k_feed_cases[0]); i++) {
+        feed_case(&k_feed_cases[i]);
+    }
+    const uint32_t finish = !init ? yc_do("mf-finish", yc_finish, 0, 0, 0) : MV_NOT_CALLED;
+    mv_row("mf-finish", !init, finish, NULL, 0);
+    if (!load[1]) unload[0] = yc_do("mf-unload", mv_unload_av, PSP_AV_MODULE_MPEGBASE, 0, 0);
+    if (!load[0]) unload[1] = yc_do("mf-unload", mv_unload_av, PSP_AV_MODULE_AVCODEC, 0, 0);
+    mv_row("mf-unload", !load[0], !load[1] && unload[0] ? unload[0] : unload[1], unload, 2);
+    return !s_mv_blocked && !s_mv_helper_failed && !finish && !unload[0] && !unload[1];
+}
+#endif /* HLE_CASE_MPEG_FEED */
+#endif /* direct decode cases */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
