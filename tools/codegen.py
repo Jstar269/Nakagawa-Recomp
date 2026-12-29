@@ -2681,8 +2681,8 @@ def _sp_mark(addr, w, notes):
         return f"_sp_loaded |= 0x{mask:x}u;"
     clear = f"_sp_loaded &= ~0x{mask:x}u;"
     if (notes.again or notes.chain is not None) and addr in notes.copies:
-        return (f"{clear} if (_sp_kept == SR_TAIL_RELEASES && sr_sp_may_be_away(_sp_entry, {R(29)}, "
-                f"_sp_named)) _sp_loaded |= 0x{mask:x}u;")
+        return (f"{clear} if (_sp_kept == SR_TAIL_RELEASES && sr_sp_may_be_away({_frame_top(notes.chain)}, "
+                f"{R(29)}, _sp_named)) _sp_loaded |= 0x{mask:x}u;")
     source = _copy_source(w)
     if source not in notes.sources:
         return clear
@@ -2699,10 +2699,10 @@ def _sp_checked_line(addr, w, line, indent="    "):
         return _sp_load_check(line, indent, adjust=adjust, moved=moved)
     loads, source = addr in notes.foreign, _copy_source(w) if addr in notes.mixed else None
     if notes.again and _sets_sp(w):
-        line = _sp_set_check(line, w, indent, loads=loads, source=source, chain=notes.chain is not None)
+        line = _sp_set_check(line, w, indent, loads=loads, source=source, chain=notes.chain)
     elif loads:
         line = _sp_load_check(line, indent, adjust=adjust, returns=bool(notes.again), source=source,
-                              moved=moved)
+                              moved=moved, chain=notes.chain)
     mark = _sp_mark(addr, w, notes)
     return f"{line}\n{indent}{mark}" if mark else line
 
@@ -2722,18 +2722,27 @@ def _moved_word(w):
     return _copy_source(w) if w >> 26 in (0x08, 0x09) and s16(w) else 29
 
 
-def _leaves_frame(moved, source=None):
+def _frame_top(chain):
+    """The C name of where the body's frame ends: its entry $sp, or in a ``chain`` (_Chain) the
+    entry $sp of the chain's frame, which goes on above that."""
+    return "_sp_entry" if chain is None else "_sp_frame"
+
+
+def _leaves_frame(moved, source=None, chain=None):
     """The run-time test whether a load of $sp leaves the frame it runs in: it lands below where
-    $sp was, or at or above the entry $sp. ``moved`` is its _moved_word: `addiu sp, reg, -n` from
-    a register that points into the frame, or above it, moves down on the body's own stack
-    (#5992). ``source`` is _sp_load_check's."""
+    $sp was, or at or above the frame's end (_frame_top). ``moved`` is its _moved_word: `addiu sp,
+    reg, -n` from a register that points into the frame, or above it, moves down on the body's own
+    stack (#5992). ``source`` is _sp_load_check's. A piece of a ``chain`` may free the frame it was
+    handed and take it back: a load down to its entry $sp or above it stays."""
     below = ("s->r[29] < _sp_load" if moved == 29 else
              f"(s->r[29] < _sp_load && {R(moved)} < _sp_load && {R(moved)} < _sp_entry)")
-    leaves = f"{below} || s->r[29] >= _sp_entry"
+    if chain is not None:
+        below = f"({below} && s->r[29] < _sp_entry)"
+    leaves = f"{below} || s->r[29] >= {_frame_top(chain)}"
     return leaves if source is None else f"(_sp_loaded >> {source} & 1u) && ({leaves})"
 
 
-def _sp_set_check(line, w, indent="    ", *, loads, source=None, chain=False):
+def _sp_set_check(line, w, indent="    ", *, loads, source=None, chain=None):
     """``line``, the emission of ``w``, which sets $sp (_sets_sp) in a body that may come back to
     a frame it left (_SpNotes.again), and what it makes of the frame (#5961, #5992).
 
@@ -2742,24 +2751,24 @@ def _sp_set_check(line, w, indent="    ", *, loads, source=None, chain=False):
     _sp_load_check's verdict. A move of a register the body did not load is an ordinary
     adjustment and releases nothing, but above the entry $sp the body is away until it comes
     back. ``loads`` says whether ``w`` is a load or a register write that counts as one, and
-    ``source`` is as in _sp_load_check. In a ``chain`` (_Chain) the frame may go on above the
-    entry $sp."""
+    ``source`` is as in _sp_load_check. In a ``chain`` (_Chain) the frame goes on above the entry
+    $sp (_frame_top)."""
     moved = _moved_word(w)
     start = (f"sr_sp_sum_from({R(29)}, {R(rs(w))}, {R(rt(w))})" if _writes_sp_from_registers(w)
              else R(moved))
     loaded = "0" if not loads else "1" if source is None else f"_sp_loaded >> {source} & 1u"
-    released = (f"if ({_leaves_frame(moved, source)}) {{ _sp_left = _sp_load;\n"
+    released = (f"if ({_leaves_frame(moved, source, chain)}) {{ _sp_left = _sp_load;\n"
                 f"{indent}      _sp_kept = SR_TAIL_RELEASES;\n"
                 f"{indent}      _sp_named = sr_tail_release_bound(_sp_named, _sp_load, {R(29)}); }}")
-    above = "if (s->r[29] > _sp_entry) _sp_left = _sp_load;"
+    above = f"if (s->r[29] > {_frame_top(chain)}) _sp_left = _sp_load;"
     stays = (above if not loads else released if source is None else f"{released} else {above}")
-    away = "sr_sp_set_away_in(_sp_frame, _sp_entry" if chain else "sr_sp_set_away(_sp_entry"
     return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
-            f"{indent}  if (!{away}, _sp_load, {start}, s->r[29], {loaded}, "
+            f"{indent}  if (!sr_sp_set_away({_frame_top(chain)}, _sp_load, {start}, s->r[29], {loaded}, "
             f"&_sp_left, &_sp_kept, &_sp_named)) {{\n{indent}    {stays} }} }}")
 
 
-def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=None, moved=29):
+def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=None, moved=29,
+                   chain=None):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
 
     A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
@@ -2783,10 +2792,11 @@ def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=N
     ``returns`` is a move by a register in a body that may come back to a frame it left: it
     notes where the body left (``_sp_left``, _sp_set_check). ``source`` is the register of a
     move that is a load only on some ways to it: the verdict holds only when that register holds
-    a loaded word (_sp_mark). ``moved`` is the write's _moved_word (_leaves_frame).
+    a loaded word (_sp_mark). ``moved`` is the write's _moved_word, and ``chain`` the body's _Chain
+    (_leaves_frame).
     """
-    if returns or source is not None or moved != 29:
-        leaves = "s->r[29] >= _sp_entry" if adjust else _leaves_frame(moved, source)
+    if returns or source is not None or moved != 29 or chain is not None:
+        leaves = f"s->r[29] >= {_frame_top(chain)}" if adjust else _leaves_frame(moved, source, chain)
         left = f"\n{indent}    if (_sp_left == 0u) _sp_left = _sp_load;" if returns else ""
         before = "s->r[29]" if adjust else "_sp_load"
         return (f"{indent}{{ uint32_t _sp_load = s->r[29]; (void)_sp_load;\n{line}\n"

@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **651** (declared in `recomp.h`: 562)
-- reach class: emitter-reached 117, production-runtime-only 491, selftest-only 0, address-only 6, none 37
-- provenance class of the home definition: declared-only 2, project_authored_attested 95, upstream_derived 554
+- helpers: **650** (declared in `recomp.h`: 561)
+- reach class: emitter-reached 116, production-runtime-only 491, selftest-only 0, address-only 6, none 37
+- provenance class of the home definition: declared-only 2, project_authored_attested 95, upstream_derived 553
 
 ## Helpers
 
@@ -572,7 +572,6 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_slice_tick` | `rt/recomp.h` | yes | emitter-reached (via `SR_YIELD`, via `SR_YIELD_PARK`) | `rt/recomp.h`: upstream_derived |
 | `sr_sp_may_be_away` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sp_set_away` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
-| `sr_sp_set_away_in` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sp_sum_from` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_begin` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |

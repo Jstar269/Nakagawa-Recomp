@@ -937,12 +937,13 @@ sp, s0` at Y. The bodies that a chain of TAIL transfers joins therefore judge `$
 would. A transfer hands on what the body knows of its `$sp` (`sr_tail_hand_on`): which registers
 hold a loaded word and, once the frame was left, from where, that frame's entry `$sp` and the bound
 of the release. The code it enters takes that before anything else, once (`sr_tail_take`), and a
-call hands nothing on. A piece entered in the frame judges by its own entry `$sp`, as every body
-does, and learns how far up the chain's frame goes, so it is back anywhere in that frame, the entry
-`$sp` that the chain gives back included. A body entered away from the frame goes on for the one
-that left it: it judges by that one's entry `$sp`, starts with its release, and owes its restore
-again when it comes back. A computed step, and a body that an interpreted caller goes on in, run a
-chain of their own, so they are told the frame around it (`sr_tail_drain_within`).
+call hands nothing on. A piece entered in the frame learns how far up that goes, to the entry `$sp`
+that the chain gives back. All of it was live when the piece was entered, so a loaded word that
+points there is no other stack's, and the piece is back anywhere in it, its end included. A body
+entered away from the frame goes on for the one that left it: it judges by that one's entry `$sp`,
+starts with its release, and owes its restore again when it comes back. A computed step, and a body
+that an interpreted caller goes on in, run a chain of their own, so they are told the frame around
+it (`sr_tail_drain_within`).
 
 The interpreter hands on and takes at every transfer. Generated code does so only in the bodies that
 the build finds to need it (`handed_sp_state` in `tools/codegen.py`): an entry that a loaded word
@@ -999,7 +1000,7 @@ move starts in, lands in or crosses the part of the frame it kept: from where `$
 up to its entry `$sp`, or in a chain up to that of the chain's frame. It then owes its restore as if it had never left. Its frame was live all
 along, so no other stack holds those addresses, and one move may bring it back and lower or raise
 `$sp` (`addiu $sp, s1, -0x20`, or `addu $sp, s1, t0`, which starts from the operand nearer to where
-it lands). Generated code and the interpreter call the same function for it, `sr_sp_set_away_in` in
+it lands). Generated code and the interpreter call the same function for it, `sr_sp_set_away` in
 `src/rt/recomp.h`. It also says where a body that is still away stands: at or above its entry `$sp`
 its release reaches the restores at or below `$sp`, and on a stack below it reaches every one. A
 copy of `$sp` taken away from the frame (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded

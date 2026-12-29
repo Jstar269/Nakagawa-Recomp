@@ -2459,12 +2459,12 @@ static inline void sr_resume_unpark(CpuState *s) {
  * and `move sp, a1` at X). A body may also leave its frame and hand on before it comes back. So a
  * transfer hands on what the body knows of its $sp (sr_tail_hand_on): the registers that hold a
  * loaded word, and where it left its frame. The code it enters goes on from there (sr_tail_take). A
- * piece entered in the frame judges by its own entry SP, as every body does, and learns how far up
- * the chain's frame goes. A body entered away from the frame goes on for the one that left it. A
- * computed step, and a body that an interpreted caller goes on in, run chains of their own, which
- * get the frame from around them (sr_tail_drain_within). The interpreter hands on and takes at every
- * transfer. A generated body does so only where the build found code that needs it (handed_sp_state
- * in tools/codegen.py). */
+ * piece entered in the frame learns how far up that goes: from its own entry SP to the chain's the
+ * frame was live when it was entered. A body entered away from the frame goes on for the one that
+ * left it. A computed step, and a body that an interpreted caller goes on in, run chains of their
+ * own, which get the frame from around them (sr_tail_drain_within). The interpreter hands on and
+ * takes at every transfer. A generated body does so only where the build found code that needs it
+ * (handed_sp_state in tools/codegen.py). */
 typedef struct {
     RecompFn fn;            /* native body of a known target, or NULL to dispatch by address */
     CpuState *state;        /* the CpuState that recorded the transfer */
@@ -2587,26 +2587,20 @@ static inline uint32_t sr_sp_sum_from(uint32_t sp, uint32_t a, uint32_t b) {
  * may have stayed on its own stack, as an alloca free in a piece does, and pushed a frame there
  * since: the frame it keeps then reaches down to `before`.
  *
- * For a piece of a chain's frame `entry` is the entry SP of that frame, and `own` the SP the piece
- * was entered at, whose restore it owes again once it is back. */
-static inline int sr_sp_set_away_in(uint32_t entry, uint32_t own, uint32_t before, uint32_t from,
-                                    uint32_t after, int loaded, uint32_t *left, uint32_t *verdict,
-                                    uint32_t *named) {
+ * For a piece of a chain `entry` is the entry SP of the chain's frame. */
+static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
+                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
     if (*left == 0u) return 0;
     if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;
     if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {
         *left = 0u;
         *verdict = SR_TAIL_OWES;
-        *named = own;
+        *named = entry;
     } else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {
         *verdict = SR_TAIL_RELEASES;
         *named = after >= entry ? after : SR_TAIL_RELEASES_ALL;
     }
     return 1;
-}
-static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
-                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
-    return sr_sp_set_away_in(entry, entry, before, from, after, loaded, left, verdict, named);
 }
 /* Whether a body that left its frame and releases the restores up to `named` may be on another
  * stack, so that a copy of $sp it takes counts as a loaded word (#5961): on a stack below, where

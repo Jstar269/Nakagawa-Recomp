@@ -1189,7 +1189,7 @@ class StackShapeTests(_ShapeRuns):
              'below = ("s->r[29] < _sp_load" if moved == 29 else', 'below = ("s->r[29] < _sp_load" if True else',
              "a loaded word lowered in the frame", -0x40),
             ("a move above the entry leaves no trace", "generated", "codegen.py",
-             'above = "if (s->r[29] > _sp_entry) _sp_left = _sp_load;"', 'above = ";"',
+             'above = f"if (s->r[29] > {_frame_top(chain)}) _sp_left = _sp_load;"', 'above = ";"',
              "up through an argument, back by a load", -0x20),
             ("a move on the other stack counts as leaving again", "generated", "codegen.py",
              "if (_sp_left == 0u) _sp_left = _sp_load;", "_sp_left = _sp_load;",
@@ -1213,21 +1213,21 @@ class StackShapeTests(_ShapeRuns):
              "guest_interp.c", "    if (*left_sp == 0u) *left_sp = before;\n", "    *left_sp = before;\n",
              "an alloca by a sum on the stack above", -0x20),
             ("an interpreted loaded word lowered in the frame is a switch", "interpreted", "guest_interp.c",
-             "    if (sets && write != SR_SP_WRITE_REPLACE && (from >= before || from >= *frame_sp) &&\n"
-             "        after < before && after < *frame_sp) return;\n", "",
+             "    if (sets && write != SR_SP_WRITE_REPLACE && (from >= before || from >= own_sp) &&\n"
+             "        after < before && after < own_sp) return;\n", "",
              "a loaded word lowered in the frame", -0x40),
             ("an interpreted move above the entry leaves no trace", "interpreted", "guest_interp.c",
              "        if (sets && after > *frame_sp) *left_sp = before;\n", "",
              "up through an argument, back by a load", -0x20),
             ("an interpreted load down to the entry $sp voids every restore", "piece", "guest_interp.c",
-             "const uint32_t bound = frame_sp == NULL || after < *frame_sp ?",
+             "const uint32_t bound = frame_sp == NULL || after < own_sp ?",
              "const uint32_t bound = frame_sp == NULL || after < before ?",
              "a piece that takes the frame it freed back", -0x20),
             ("an interpreted copy of $sp is a loaded word on the run's own stack", "piece", "guest_interp.c",
              "return loaded_sp && frame_sp != NULL && sr_sp_may_be_away(*frame_sp, s->r[29], release_sp);",
              "return loaded_sp;", "a piece that goes back to a copy it took after a free", -0x20),
             ("an interpreted loaded word above the entry points below the frame", "piece", "guest_interp.c",
-             "(from >= before || from >= *frame_sp) &&", "from >= before &&",
+             "(from >= before || from >= own_sp) &&", "from >= before &&",
              "a piece that lowers $sp from above its entry", -0x20),
             ("an interpreted return from the stack above says nothing", "the rest", "guest_interp.c",
              "                    note_step_return(tail_step, loaded_sp, release_sp);\n"
@@ -1352,18 +1352,24 @@ def _chain_shapes() -> dict[str, Shape]:
              boundary._lw(_RA, 0xC, _SP), boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x10),
              "U", boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x40)], ("X", "V", "U"), there),
     }
-    # Y goes to the lowest stack by `lw sp`, which the build does not follow to U and K. K loads the
-    # pointers of two stacks between that one and F's, and X goes to one and on to the other, where it
-    # takes a copy of $sp, and to a third one. T goes to the second again by that copy: no way back to
-    # F's. The census wraps U, which writes no $sp and is told of nothing.
+    # Y goes to another stack by `lw sp`, which the build does not follow to U and K. K loads the
+    # pointers of one below that and of one between it and F's. X goes to the first, and Z on to the
+    # second: no way back to F's. The census wraps U, which writes no $sp and is told of nothing.
     for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y")), ("F's own load of $sp", [])):
-        shapes[f"on to stacks in between, after {name}"] = Shape(
-            [*_FRAME, *other(4 * _BELOW), *other(2 * _BELOW, 0x14), *other(_BELOW, 0x18),
-             *other(3 * _BELOW, 0xC), *jump, *(["Y"] if jump else []), boundary._lw(_SP, 0x10, _S1), *go("U"),
-             "U", *go("K"), "K", boundary._lw(_A1, 0x14, _S1), boundary._lw(_A2, 0x18, _S1), *go("X"),
-             "X", move, boundary._addu(_SP, _A2, 0), boundary._addu(_S2, _SP, 0),
-             boundary._lw(_SP, 0xC, _S1), *call, *go("T"), "T", boundary._addu(_SP, _S2, 0), *go("V"),
-             "V", *leaf()], ("X", *(["Y"] if jump else []), "U", "K", "T", "V"), there, census=False)
+        shapes[f"on to a stack in between, after {name}"] = Shape(
+            [*_FRAME, *other(2 * _BELOW), *other(4 * _BELOW, 0x14), *other(_BELOW, 0x18), *jump,
+             *(["Y"] if jump else []), boundary._lw(_SP, 0x10, _S1), *go("U"), "U", *go("K"),
+             "K", boundary._lw(_A1, 0x14, _S1), boundary._lw(_S2, 0x18, _S1), *go("X"),
+             "X", move, *call, *go("Z"), "Z", boundary._addu(_SP, _S2, 0), *go("T"), "T", *leaf()],
+            ("X", *(["Y"] if jump else []), "U", "K", "Z", "T"), there, census=False)
+    # F pushes two arguments and Y frees one of them by a loaded word: that lands in the chain's frame,
+    # above Y's entry $sp. So the copy that Y takes there is no other stack's, and what it lowers $sp
+    # by with it is an alloca, which P frees.
+    shapes["a piece that frees part of the frame by a loaded word"] = Shape(
+        [*_FRAME, boundary._sw(_SP, 0x14, _S1), boundary._lw(_A2, 0x14, _S1),
+         boundary._addiu(_SP, _SP, -0x10), *go("Y"), "Y", boundary._addiu(_SP, _A2, -8),
+         boundary._addiu(_S2, _SP, -0x40), boundary._addu(_SP, _S2, 0), *call, *_to("P"),
+         "P", boundary._addu(_SP, _S1, 0), *_epilogue(0x20, 0x3A)], ("Y", "P"), ((0x5A, 0),))
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
         away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
         # F goes there itself, and X comes back.
@@ -1424,6 +1430,10 @@ def _chain_shapes() -> dict[str, Shape]:
             [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addu(_S2, _SP, 0), *call, *go("Z"),
              "Z", back, *go("P"), "P", boundary._addu(_SP, _S2, 0), *leaf()], ("X", "Y", "Z", "P"),
             ((0x5A, offset - 0x20),))
+        # Y does both: it was entered on the other stack, and that is no part of the frame it is back in.
+        shapes[f"{where}, back and there again in one body"] = Shape(
+            [*away, load, boundary._addu(_S2, _A1, 0), *go("X"), "X", move, *call, *go("Y"), "Y", back, *call,
+             boundary._addu(_SP, _S2, 0), *_to("T"), "T", *leaf()], ("X", "Y", "T"), ((0x5A, offset - 0x20),))
         # It comes back and leaves for good by a word that F loaded.
         shapes[f"{where}, back and there again"] = Shape(
             [*away, load, boundary._addu(_S2, _A1, 0), *go("X"), "X", move, *call, *go("Y"), "Y", back,
@@ -1493,7 +1503,8 @@ class ChainTests(_ShapeRuns):
         round_trip, past = "below, back in the body after the one that left", "below, back past a frame there"
         taken_back = "below, a piece that takes the frame it freed back after a trip"
         to_the_entry = "below, back to the entry $sp, loaded after a jump"
-        again, between = "below, back and there again", "on to stacks in between, after "
+        again, between = "below, back and there again", "on to a stack in between, after "
+        frees = "a piece that frees part of the frame by a loaded word"
         mutants = (
             # What the build finds.
             ("no chain is found", "", "codegen.py", "    if not moves:\n        return {}\n",
@@ -1553,9 +1564,12 @@ class ChainTests(_ShapeRuns):
              "}, 0u, _sp_frame); \"", past, 0, -0x20),
             ("a piece hands on its own entry $sp as the frame's", "", "codegen.py",
              "}, _sp_left, _sp_frame); \"", "}, _sp_left, _sp_entry); \"", past, 0, -0x20),
+            ("the frame of a piece ends at its entry $sp", "", "codegen.py",
+             'return "_sp_entry" if chain is None else "_sp_frame"', 'return "_sp_entry"', frees, 0, -0x68),
             ("a piece comes back only below its entry $sp", "", "codegen.py",
-             "sr_sp_set_away_in(_sp_frame, _sp_entry", "sr_sp_set_away_in(_sp_entry, _sp_entry",
-             to_the_entry, 0, -0x20),
+             "if (!sr_sp_set_away({_frame_top(chain)},", "if (!sr_sp_set_away(_sp_entry,", to_the_entry, 0, -0x20),
+            ("a piece that takes its frame back leaves it", "", "codegen.py",
+             '        below = f"({below} && s->r[29] < _sp_entry)"\n', "        pass\n", taken_back, 0, -0x20),
             ("a body takes what is handed on after its yield", "thread", "codegen.py",
              "    if chain is not None:   # before the yield",
              '    if chain is not None: out.append(f"    SR_YIELD(s, {G(start)});")\n'
@@ -1578,19 +1592,18 @@ class ChainTests(_ShapeRuns):
              "        sources |= chain.handed_registers\n", "        pass\n", cut, 0, 0),
             ("a body that writes no $sp owes its entry $sp", "", "codegen.py",
              "    if not (explicit_sp_write or chain is not None\n", "    if not (explicit_sp_write\n", cut, 0, 0),
-            # What the runtime makes of it (sr_tail_take, sr_sp_set_away_in and the dispatcher).
+            # What the runtime makes of it (sr_tail_take and the dispatcher).
             ("a body does not learn how far up the frame goes", "", "recomp.h",
              "if (handed.left_sp != 0u || handed.frame_sp > *entry) *frame", "if (handed.left_sp != 0u) *frame",
              past, 0, -0x20),
             ("a piece judges by the chain's entry $sp", "", "recomp.h",
              "    if (handed.left_sp != 0u) {\n        *left",
              "    *entry = *named = *frame;\n    if (handed.left_sp != 0u) {\n        *left", taken_back, 0, -0x20),
-            ("a piece that is back owes the chain's restore", "", "recomp.h", "        *named = own;\n",
-             "        *named = entry; (void)own;\n", taken_back, 0, -0x20),
             ("a body entered away takes itself for in the frame", "", "recomp.h",
              "        *left = handed.left_sp;\n", "        (void)left;\n", round_trip, 0, -0x20),
             ("a body entered away judges by its own entry $sp", "", "recomp.h",
-             "        *entry = *named = *frame;\n", "        *named = *frame;\n", past, 0, -0x20),
+             "        *entry = *named = *frame;\n", "        *named = *frame;\n",
+             "below, back and there again in one body", 0, 0),
             ("a body entered away owes a restore", "", "recomp.h",
              "        if (handed.release_sp != 0u) {\n            *verdict", "        if (0) {\n            *verdict",
              one_way, 0, 0),
@@ -1627,8 +1640,13 @@ class ChainTests(_ShapeRuns):
             ("a step starts with no release", "Y", "guest_interp.c",
              "    int loaded_sp = verdict == SR_TAIL_RELEASES;\n", "    int loaded_sp = 0;\n", one_way, 0, 0),
             ("a step comes back only below its entry $sp", "X", "guest_interp.c",
-             "sr_sp_set_away_in(chain_sp, *frame_sp,", "sr_sp_set_away_in(*frame_sp, *frame_sp,",
-             to_the_entry, 0, -0x20),
+             "sr_sp_set_away(*frame_sp,", "sr_sp_set_away(own_sp,", to_the_entry, 0, -0x20),
+            ("the frame of a step ends at its entry $sp", "Y", "guest_interp.c",
+             "(loaded_words.mask | left_sp) != 0u ? chain_frame_sp : tail_entry_sp;", "tail_entry_sp;",
+             frees, 0, -0x68),
+            ("a step that takes its frame back leaves it", "X", "guest_interp.c",
+             "    const uint32_t own_sp = boundary != NULL ? boundary->entry_sp : tail_entry_sp;\n",
+             "    const uint32_t own_sp = frame_sp != NULL ? *frame_sp : 0u;\n", taken_back, 0, -0x20),
             ("a step hands on no marks", "X", "guest_interp.c", "sr_tail_hand_on(loaded_words.mask, left_sp,",
              "sr_tail_hand_on(0u, left_sp,", again, 0, 0),
             ("a step does not say where it left", "X", "guest_interp.c",
