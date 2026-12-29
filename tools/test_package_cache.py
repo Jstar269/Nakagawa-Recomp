@@ -5440,7 +5440,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("CODEGEN_USER_ARGS", None)
-        self.entry = {}
+        self.entry: dict[str, Any] = {}
 
     def _build(self, **extra: Any) -> dict[str, Any]:
         import argparse
@@ -5520,7 +5520,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
                 self.assertFalse(run.exists())
         # Another program holds the list: the build goes on without it, and the list waits.
         run.write_text("0x1000c\n")
-        read = Path.read_bytes
+        read: Callable[[Path], bytes] = Path.read_bytes
 
         def held(path: Path) -> bytes:
             if path.name == run.name:

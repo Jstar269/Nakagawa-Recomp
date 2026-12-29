@@ -5601,7 +5601,7 @@ def _play_seeds(folder: Path, review=None) -> Path | None:
             "Turn off Learn from play on the game's page, then build again.")
 
     path = folder / "seeds.txt"
-    runs = []
+    runs: list[Path] = []
     for run in folder.glob("miss-*.txt"):
         if len(runs) >= 8:
             raise unusable("Too many code path lists.")

@@ -436,7 +436,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             path = root / "fixed.json"
             path.write_text(json.dumps(manifest), encoding="utf-8")
             result = run_libfont_selftest(make, root, path, mode=mode, build_root=self.shared_build_root())
-        output = result.stdout + result.stderr
+        output: str = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("0 failures", output)
         return output
