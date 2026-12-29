@@ -1037,7 +1037,8 @@ published and the last build stays.
 **How it is published.** There is one tag and one pre-release, both renewed in place: the new files go up, the tag moves
 forward, the title and the notes change, and only then the old files go. The next night finishes a run that stopped
 in between. The job touches no other tag or release and never marks the nightly as the latest release, so the
-player's update check never offers it. The text of the page is in the workflow's last step.
+player's update check never offers it. The text of the page is in the workflow's last step. In a clone that already has
+the `nightly` tag, `git fetch --tags` refuses to move it; that is expected.
 
 **Source code of the bundled build tools.** While the latest release pins the same prerequisites, the page links that
 release's `-prerequisite-sources.zip`. Otherwise the nightly carries an archive of its own.
