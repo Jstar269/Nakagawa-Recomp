@@ -139,9 +139,9 @@ Start `usbhostfs_pc` with `-t 0`. By default it reads the PSP's messages with a 
 arrives just as the limit runs out, its
 [`euid_usb_bulk_read`](https://github.com/pspdev/psplinkusb/blob/1a743945a0b8/usbhostfs_pc/main.c#L228) returns the
 error alone and drops the bytes it got, and the main loop reads on. The PSP waits for its answer for ever, the heartbeat
-stops and the console looks frozen. It happened on 29 December 2026: at the second of the last heartbeat the Linux kernel
-wrote `vhci_hcd: the urb (seqnum 2648) was already given back`. The seven launches after it ran with `-t 0`, and none lost
-a message.
+stops and the console looks frozen. It happened on 29 December 2026: one to two seconds after the last heartbeat the Linux
+kernel wrote `vhci_hcd: the urb (seqnum 2648) was already given back`. The seven launches after it ran with `-t 0`. All
+seven came to their end, and the kernel didn't write that line again.
 
 `tools/psp_oracle/run_psplink.py` passes `-t 0` by default. An `--usbhostfs-argv-json` or a campaign plan with a command
 of its own has to name it too. The price: a PSP that goes away without ending the read shows only by its missing heartbeat.
