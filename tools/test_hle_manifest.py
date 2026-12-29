@@ -3561,6 +3561,7 @@ class EvidenceTierTests(unittest.TestCase):
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
                 "PSP-ALARM-001", "PSP-AT3-004", "PSP-AT3-006", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001",
+                "PSP-CPU-COSTS-003",
                 "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
@@ -3595,7 +3596,8 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-HLE-UTILITY-ARGS-001", "PSP-HLE-UTILITY-BUSY-001",
                 "PSP-HLE-UTILITY-DIALOG-003", "PSP-HLE-UTILITY-DIALOG-004",
                 "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
-                "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002", "PSP-KERNEL-001",
+                "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002",
+                "PSP-IO-TIMES-001", "PSP-KERNEL-001",
                 "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001",
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003", "PSP-KERNEL-SEM-001",
                 "PSP-KERNEL-STATUS-001",

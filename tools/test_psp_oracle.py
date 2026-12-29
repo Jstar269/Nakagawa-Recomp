@@ -5480,6 +5480,10 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-28 (UTC) io-times run of 6fca0a82e3f2 (#6092, boot 487, XMB context).
+                "PSP-IO-TIMES-001",
+                # The 2026-12-28 (UTC) cpu-loops run of ac6f49392598 (#6092, boot 484, game context).
+                "PSP-CPU-COSTS-003",
                 # The 2026-12-28 (UTC) ge-time-fill run of c935766ddc4f (#6092, boot 476, game context).
                 "PSP-GE-TIME-004",
                 # The 2026-12-28 (UTC) ge-time-through run of c935766ddc4f (#6092, boot 472, game context).
@@ -5593,6 +5597,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
                 # the made-up pictures, so 881 of its 977 records are SKIP.
                 "PSP-VCODEC-001",
+                # 2026-12-26: scratch-costs (ba5ee0973e03, boot 418, game context): complete, but not acceptance-eligible.
+                "PSP-CPU-COSTS-002",
                 # 2026-12-26: ge-time-all (969cd62103ff, boot 448, game context): it stopped at the cell 8888-512-x4.
                 "PSP-GE-TIME-006",
                 # 2026-12-28: ge-time-misc (c935766ddc4f, boot 466, game context): 19 records and no done record.
@@ -26204,10 +26210,10 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-intr-order", "PSP-HLE-INTR-002", "MEASURED"),
             ("cpu-costs", "PSP-CPU-COSTS-001", "MEASURED"),
             ("thread-costs", "PSP-THREAD-COSTS-001", "CAPTURED"),
-            ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
+            ("scratch-costs", "PSP-CPU-COSTS-002", "CAPTURED"),
             ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
-            ("cpu-loops", "PSP-CPU-COSTS-003", "NOT_RUN"),
-            ("io-times", "PSP-IO-TIMES-001", "NOT_RUN"),
+            ("cpu-loops", "PSP-CPU-COSTS-003", "MEASURED"),
+            ("io-times", "PSP-IO-TIMES-001", "MEASURED"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "MEASURED"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),

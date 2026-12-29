@@ -2389,6 +2389,76 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   - A TEXFLUSH before each sprite adds 1414 clocks with 8888 and 394 with CLUT8. Another texture address on top of it
     adds next to nothing. *Interpretation:* what costs is reading the texels again, not the command.
+- **PSP-3000 runs of `cpu-loops` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 460 in the XMB context and on
+  boot 484 in the game context, case 248 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at `ac6f49392598`. Both are
+  complete and acceptance-eligible: 300 records and the done record, all PASS. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-CPU-COSTS-003` | `clock-*`, `cost-222-*`, `cost-333-*` (boots 460 and 484) | a model of guest time; another console | MEASURED: 300 records and the done record each time, all PASS |
+
+  What it establishes (#6092): what one unit of a loop costs in processor cycles, with the whole loop inside one
+  reading of the clock and the loop's own 5.03 cycles taken out. "Pitch" is the cost of one of many in a row, "result"
+  the wait of an instruction that needs the one before. These costs are the same in both contexts and at both clocks:
+
+  | Group | Cycles |
+  | --- | --- |
+  | `nop addu sll rotr clz ext ins seb bitrev movz min` | 1, and no wait for the result |
+  | `mult`, then `mflo` | 1, the result 3 cycles later; `madd` 4; `div` of 7 by 3 with its `mflo` 19, `divu` of `0xffffffff` by 1 35, with other instructions running meanwhile |
+  | jumps, each with a `nop` in its slot | `j` 3, `jal` with its `jr` 6, a branch taken 4 and not taken 2, whether it alternates or not; a "likely" branch the same |
+  | a load that hits | 1; a use in the next instruction waits 2, one later 1; a branch on it waits 2; `lwl` with `lwr` 2 |
+  | a store to a cached line | 3 in a row; a store and a load 4 |
+  | FPU | `add.s mul.s mov.s cvt.w.s mtc1 lwc1` 5 when the next one writes the same register, `div.s` 31, `sqrt.s` 30, `c.lt.s` 1 and with its branch 4, `mfc1` 1 with its use 2 later, `swc1` 3 |
+  | VFPU, pitch and result | `vadd vmul vscl` 1 and 5, `vdot vhdp vfad` 1 and 7, `vcrsp.t vtfm3.t` 3 and 9, `vqmul.q vtfm4.q` 4 and 10, `vmmul.t` 9, `vmmul.q` 16, `vdiv.s` 14 and 17, `vdiv.q` 56, `vsqrt.s vrcp.s vrsq.s vsin.s` 1 and 7, `vrcp.q` 4, `vrot.q` 2, `vmidt.q` 4, a prefix 1, `lv.q lv.s` 1 with a use 5 later, `sv.q sv.s` 7, `mtv` 1, `mfv` 6 |
+
+  **Memory costs a game more than a program in the menu.** Cycles for one access, or for one line of 64 bytes:
+
+  | Access | Game, 222 MHz | Game, 333 MHz | Menu, 222 MHz |
+  | --- | --- | --- | --- |
+  | a load that misses | 62.4 | 59.8 | 22.1 |
+  | a store that misses, the old line written back | 117.9 | 112.6 | 30.2 |
+  | a load and a store that miss | 118.7 | 113.6 | 30.2 |
+  | a line of code that misses | 62.7 | 59.8 | 22.2 |
+  | a load from eDRAM that misses | 45.8 | 44.5 | 44.0 |
+  | an uncached load from RAM; a store takes 6 | 41.1 | 39.6 | 38.6 |
+  | eight stores to a line and a load | 94.3 | 89.7 | 88.2 |
+  | `sceKernelGetThreadId`; `sceKernelGetSystemTimeLow` | 178; 180 to 188 | | 160; 166 to 173 |
+  | `sceKernelDcacheWritebackRange` of 64 bytes; `sceKernelDcacheWritebackAll` | 165; 3,512 | | 229; 61,240 |
+
+  So the misses that `PSP-CPU-COSTS-001` read in the game context (load 77 to 95, store 92 to 101) are not far off, and
+  the menu's numbers are not a game's. Why the two contexts differ is not known.
+- **PSP-3000 run of `io-times` (2026-12-28 UTC)**: one PSP-3000 with a 128 GB card (clusters of 64 KiB) in its Memory
+  Stick slot, XMB context, one launch on boot 487, case 299 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at
+  `6fca0a82e3f2`. Complete and acceptance-eligible: 43 records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-IO-TIMES-001` | `card`, `write-open`, `write-4096`, `write-16384`, `write-65536`, `write-close`, `read-512`, `read-2048`, `read-4096`, `read-16384`, `read-32768`, `read-65536`, `read-131072`, `read-262144`, `random-512`, `random-4096`, `random-32768`, `random-65536`, `same-512`, `same-4096`, `odd-place-2048`, `odd-place-65536`, `odd-buffer-2048`, `odd-buffer-65536`, `flash-512`, `flash-4096`, `flash-65536`, `flash-random-4096`, `call-open`, `call-lseek`, `call-close`, `call-getstat`, `call-open-missing`, `async-call-65536`, `async-done-65536`, `share`, `wait-state`, `two-readers`, `clock-333`, `read-333-4096`, `read-333-65536`, `clock-restored`, `remove` (boot 487) | a disc in the drive; another card; the game context; another console | MEASURED: 43 records and the done record, all PASS |
+
+  What it establishes (#6092): microseconds at 222/111 MHz, the middle one of 24 calls (16 of 128 KiB, 8 of 256 KiB).
+
+  | Bytes a call | Card, one read after the other | Card, each read elsewhere | Card, write | Flash, one read after the other |
+  | --- | --- | --- | --- | --- |
+  | 512 | 42 | 1,763 | | 215 |
+  | 2,048 | 58 | | | |
+  | 4,096 | 83 | 1,803 | 422 | 1,194; elsewhere 1,192 |
+  | 16,384 | 1,329 | | 1,214 | |
+  | 32,768 | 2,125 | 2,737 | | |
+  | 65,536 | 4,161 | 4,842 | 4,673 | 17,961 |
+  | 131,072 | 8,303 | | | |
+  | 262,144 | 15,987 | | | |
+
+  - Reads below 16 KiB come out of memory most of the time. The first one after an open takes 6.8 to 7.5 ms, and 24 of
+    512, 2,048 and 4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes again: 40 and 60.
+  - An odd place in the file or an odd address costs more: 2,048 bytes 177 and 136, 65,536 bytes 10,359 and 10,405.
+  - `sceIoOpen` 268, of a missing file 604; `sceIoLseek` 22; `sceIoClose` 78; `sceIoGetstat` 220. The new file's open
+    took 7,536, its close after 2 MiB 13,432, its removal 10,666.
+  - `sceIoReadAsync` of 64 KiB returns after 19, and its data is there after 4,203.
+  - **A read leaves the CPU to the others.** During one of 256 KiB (23.7 ms) a weaker thread got 85 % of the work done
+    that it does while the reader sleeps. The reading thread waits all the while: status 4, wait type 4, with an id.
+  - **Two reads run one after the other.** Of two threads that read 256 KiB each, begun together, the first was done
+    after 21.7 ms and the second after 38.3.
+  - At 333/166 MHz 4,096 bytes take 55 and 65,536 take 4,040: the card sets the time, not the processor.
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -2942,6 +3012,12 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   Of all 246 cells 208 agree within 1 % and 9 differ by more than 3 %, seven of them textures of more than 8 KiB. The
   values are those under `ge-time-fill`, `ge-time-through` and `ge-time-texture`.
+- **PSP-3000 run of `scratch-costs` (2026-12-26 UTC), captured, not measured**: one PSP-3000, game context, one launch
+  on boot 418, case 287 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at `ba5ee0973e03`. It ran to its end, but
+  says nothing about the scratchpad (#6092): `sceKernelCreateThread` refuses the attribute that asks for it, 0x8000,
+  from a user program with `0x80020191`. So `scratch-thread-222` is HANG and `scratch-thread-333` SKIP, and the run is
+  not acceptance-eligible. The clocks and the two rows of loads from cached RAM ran. The case has to be asked again
+  from a thread without that attribute. The raw log stays private.
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
   done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
@@ -6518,10 +6594,10 @@ not expected PSP values.
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `cpu-costs` | `PSP-CPU-COSTS-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 424, game context, `f152eb5391f2`; 232 records and the done record, acceptance-eligible) | #6092: memory, latencies, FPU and VFPU operations and cache calls in CPU cycles, at 222 and 333 MHz. The numbers that stand clear of the noise are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `thread-costs` | `PSP-THREAD-COSTS-001` | `CAPTURED` (2026-12-26, PSP-3000, boot 400, `ba5ee0973e03`; 81 records; no contract was registered yet) | #6092: thread switches, a thread's life, and how long short delays and timed-out waits take, at 222 and 333 MHz. |
-| `scratch-costs` | `PSP-CPU-COSTS-002` | `NOT_RUN` | #6092: the scratchpad's load and store costs from a user thread, at 222 and 333 MHz. |
+| `scratch-costs` | `PSP-CPU-COSTS-002` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 418, game context, `ba5ee0973e03`; 12 records and the done record, 10 PASS, one HANG and one SKIP: sceKernelCreateThread refuses the scratchpad attribute with 0x80020191, not acceptance-eligible) | #6092: the scratchpad's load and store costs from a user thread, at 222 and 333 MHz. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `wait-kinds` | `PSP-WAIT-KINDS-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 426, game context, `f80526efb170`; 50 records and the done record, acceptance-eligible) | #6092: delays with callbacks or a system clock, timed waits for an event flag, a message box and a thread's end, alarms and VTimer handlers for 10 and 500 microseconds, and a semaphore round trip with and without a limit, at 222 and 333 MHz. The numbers are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `cpu-loops` | `PSP-CPU-COSTS-003` | `NOT_RUN` | #6092: what 142 kinds of instruction and memory access and five short calls cost, from loops that last one reading of system time (`cpu-costs` could tell only 29 of its 110 rows from the price of a reading). Integer, branches, loads and stores that hit, miss and go past the cache, FPU, VFPU, five calls, at 222 and 333 MHz. Case 248, 300 records and the done record. It also runs in the menu |
-| `io-times` | `PSP-IO-TIMES-001` | `NOT_RUN` | #6092: how long the Memory Stick and the flash take to answer: reads, writes, opens, seeks and queued reads, two readers at once, and what the other threads can do meanwhile. The runtime charges a disc read a synthetic time and a Memory Stick read none. The disc needs a UMD in the drive and is not asked here. |
+| `cpu-loops` | `PSP-CPU-COSTS-003` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 460, XMB context, and boot 484, game context, `ac6f49392598`; 300 records and the done record, all PASS, acceptance-eligible) | #6092: what 142 kinds of instruction and memory access and five short calls cost, from loops that last one reading of system time (`cpu-costs` could tell only 29 of its 110 rows from the price of a reading). Integer, branches, loads and stores that hit, miss and go past the cache, FPU, VFPU, five calls, at 222 and 333 MHz. Case 248, 300 records and the done record. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `io-times` | `PSP-IO-TIMES-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 487, XMB context, `6fca0a82e3f2`; 43 records and the done record, all PASS, acceptance-eligible) | #6092: how long the Memory Stick and the flash take to answer: reads, writes, opens, seeks and queued reads, two readers at once, and what the other threads can do meanwhile. The runtime charges a disc read a synthetic time and a Memory Stick read none. The disc needs a UMD in the drive and is not asked here. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-font-calls` | `PSP-HLE-FONT-CALLS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 499, game context, `0b1f13fec51a`; 74 records and the done record, all PASS, acceptance-eligible) | #6094: the eight `sceLibFont` calls Hot Shots Tennis makes, asked of a game's font library: limits, missing characters, small image buffers, and a closed font's info and second close. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-font-faults` | `PSP-HLE-FONT-CALLS-002` | `CAPTURED` (2026-12-26, PSP-3000, boot 408, `a5d6c0abb94c`; 25 records, then the console hung). **NEVER RUN IT AGAIN** | #6094: the same calls on a game's font library, with handles and buffers a library may use unchecked. A font passed as the library hung the PSP until a power cycle. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
