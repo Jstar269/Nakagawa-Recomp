@@ -1181,7 +1181,7 @@ class GeCorpusGateTests(unittest.TestCase):
         self.assertTrue(completed.stdout, completed.stderr)
         return cast(dict[str, Any], json.loads(completed.stdout))
 
-    def test_unmeasured_ge_case_reports_not_run(self) -> None:
+    def test_ge_case_without_raw_stream_reports_not_run(self) -> None:
         completed = self._run_gate()
         self.assertEqual(completed.returncode, 0, completed.stderr)
         report = self._report(completed)
@@ -1245,6 +1245,8 @@ class GeCorpusGateTests(unittest.TestCase):
     def test_successive_prims_consume_vertex_words_cumulatively(self) -> None:
         document = json.loads(json.dumps(self.corpus))
         case = document["cases"][0]
+        # The new list has no hardware result.
+        case["evidence_envelope"] = case["source_tier"] = None
         commands = case["command_words"]
         prim = next(i for i, word in enumerate(commands) if word[2:4] == "04")
         count = int(commands[prim], 16) & 0xFFFF
@@ -1262,16 +1264,55 @@ class GeCorpusGateTests(unittest.TestCase):
         self.assertEqual(result["status"], "REFUSED")
         self.assertIn(f"PRIM vertex counts {count}, 4 (total {count + 4})", result["reason"])
 
-    def test_the_public_fixture_carries_no_hardware_envelope(self) -> None:
-        """Raw hardware text must not enter this synthetic-classified public fixture.
-
-        A measured envelope inlines the console model, firmware, binary digest and
-        source commit; admitting one is a maintainer provenance decision, so the
-        committed corpus stays envelope-free until that decision is made.
-        """
-        for case in self.corpus["cases"]:
+    def test_public_triangle_matches_boot_265(self) -> None:
+        # #343, comment 7289343145. Row 2 lights x=2..12, then one fewer per row.
+        case = self.corpus["cases"][0]
+        self.assertEqual(case["case_id"], protocol.GE_SOLID_TRIANGLE_CASE)
+        self.assertEqual(case["source_tier"], "PSP_HARDWARE")
+        self.assertEqual(case["evidence_envelope"], {
+            "EVIDENCE_CLASS": "PSP_HARDWARE", "ACCEPTANCE_ELIGIBLE": True,
+            "CASE_ID": case["case_id"], "CONSOLE_MODEL": "PSP-3000", "FW": "6.6.1", "BOOT_NUMBER": 265,
+            "SOURCE_COMMIT": "b553caffde2e8d7b3ebca42bf1677771cc37ccc4",
+            "BINARY_SHA256": "adaeed78841aaafec770ea1e6f54e0b089c777bc4b1fe4d36e8cde21ec4a8249",
+            "RESULT_RECORD": "https://github.com/Jstar269/Nakagawa-Recomp/issues/343#issuecomment-7289343145",
+        })
+        frame = [255 if x >= 2 and y >= 2 and x + y < 15 else 0 for y in range(16) for x in range(16)]
+        self.assertEqual(frame.count(255), 66)
+        digest = hashlib.sha256(b"".join(word.to_bytes(4, "little") for word in frame)).hexdigest()
+        self.assertEqual(case["framebuffer_sha256"], digest)
+        self.assertEqual(case["selected_pixels"], [
+            {"x": i, "y": i, "pixel_value": frame[17 * i]} for i in (0, 4, 12)])
+        # Only the owner's published case may carry this summary. The raw stream stays private.
+        for case in self.corpus["cases"][1:]:
             self.assertIsNone(case["evidence_envelope"])
             self.assertIsNone(case["source_tier"])
+
+    def test_public_summary_cannot_stand_in_for_a_raw_record(self) -> None:
+        case = self.corpus["cases"][0]
+        envelope = case["evidence_envelope"]
+        self.assertEqual(ge_corpus_report(self.corpus, self._schema(), self.root)["cases"][0]["status"], "NOT_RUN")
+        for row, key, wrong in ((envelope, "BOOT_NUMBER", 241), (envelope, "BINARY_SHA256", "a" * 64),
+                                (case, "framebuffer_sha256", "a" * 64),
+                                (case["selected_pixels"][1], "pixel_value", 0xff0000ff)):
+            with self.subTest(key=key):
+                original = row[key]
+                row[key] = wrong
+                self.assertEqual(ge_corpus_report(self.corpus, self._schema())["cases"][0]["status"], "REFUSED")
+                row[key] = original
+        run = self.corpus["probe_runs"][0]
+        run["evidence_envelope"]["RESULT_RECORD"] = envelope["RESULT_RECORD"]
+        self.assertEqual(ge_corpus_report(self.corpus, self._schema())["probe_runs"][0]["status"], "REFUSED")
+
+    def test_triangle_replay_uses_the_corpus_words_and_digest(self) -> None:
+        case = self.corpus["cases"][0]
+        source = (self.root / "tests/native/hle_thread_selftest.c").read_text(encoding="utf-8")
+        replay = source.split("static void test_ge_solid_triangle_matches_psp(void) {")[1].split("\n}")[0]
+        for name, words in (("setup", list(protocol.GE_SOLID_TRIANGLE_PRESTATE)),
+                            ("commands", [int(w, 16) for w in case["command_words"]]),
+                            ("vertices", [int(w, 16) for w in case["vertex_words"]])):
+            data = replay.split(f"{name}[] = {{")[1].split("}")[0]
+            self.assertEqual([int(w, 0) for w in data.split(",") if w.strip()], words)
+        self.assertIn(case["framebuffer_sha256"], replay)
 
     def test_software_record_labelled_psp_hardware_is_refused(self) -> None:
         document = json.loads(json.dumps(self.corpus))
@@ -1910,7 +1951,7 @@ int main(void) {
             self.assertEqual(corpus_path.read_text(encoding="utf-8"), written)
             # A corpus the gate refuses elsewhere is not written, and a new record is removed again.
             document = json.loads(written)
-            document["cases"][0]["source_tier"] = "PSP_HARDWARE"
+            document["cases"][0]["evidence_envelope"] = None
             corpus_path.write_text(json.dumps(document), encoding="utf-8")
             refused = corpus_path.read_text(encoding="utf-8")
             new_commit = "d" * 40
@@ -5553,8 +5594,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-11-06 acceptance-eligible hle-std-handles (#341, boot 135) and ge-weight
                 # (#343, boot 136) runs.
                 "PSP-HLE-STDIO-001", "PSP-GE-WEIGHT-001",
-                # The 2026-11-06 acceptance-eligible ge-rtt (#343, boot 137) run.
-                "PSP-GE-RTT-001",
+                # #343, ge-rtt on boot 137 and the triangle on boot 265.
+                "PSP-GE-RTT-001", "PSP-GE-PIXEL-001",
                 # The 2026-11-06 acceptance-eligible hle-audio-rest (#279, boot 138) run.
                 "PSP-HLE-AUDIO-REST-001",
                 # The hle-audio-rest-short run of a45e344a5 (#6095, boot 378, game context), 2026-12-25 to 26 (UTC).
@@ -26201,6 +26242,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-clut-mip", "PSP-GE-MIP-002", "MEASURED"),
             ("ge-weight", "PSP-GE-WEIGHT-001", "MEASURED"),
             ("ge-rtt", "PSP-GE-RTT-001", "MEASURED"),
+            ("solid-triangle-8888-v1", "PSP-GE-PIXEL-001", "MEASURED"),
             ("hle-std-handles", "PSP-HLE-STDIO-001", "MEASURED"),
             ("hle-audio-rest", "PSP-HLE-AUDIO-REST-001", "MEASURED"),
             ("hle-audio-rest-short", "PSP-HLE-AUDIO-REST-002", "MEASURED"),

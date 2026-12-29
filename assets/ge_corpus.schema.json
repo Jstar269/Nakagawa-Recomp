@@ -87,8 +87,10 @@
         "FW": {"type": "string", "minLength": 1, "maxLength": 48},
         "SOURCE_COMMIT": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
         "BINARY_SHA256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "BOOT_NUMBER": {"type": "integer", "minimum": 0},
         "RESULT_RECORD": {
-          "type": "object",
+          "type": ["object", "string"],
+          "pattern": "^https://github[.]com/Jstar269/Nakagawa-Recomp/issues/343#issuecomment-7289343145$",
           "additionalProperties": false,
           "required": ["path", "sha256"],
           "properties": {

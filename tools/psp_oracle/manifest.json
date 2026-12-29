@@ -6130,8 +6130,10 @@
       {
         "id": "PSP-GE-PIXEL-001",
         "status": "implemented",
-        "hardware_evidence": "NOT_RUN",
-        "evidence_note": "Fixed command corpus triangle and independently identified bounded setup. Parser and compiler qualification supply no PSP pixel values.",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": ["solid-triangle-8888-v1-input", "solid-triangle-8888-v1-guard", "solid-triangle-8888-v1-draw", "solid-triangle-8888-v1-restore", "solid-triangle-8888-v1-r*", "solid-triangle-8888-v1-done"],
+        "measurement_note": "PSP-3000, boot 265, game context, 2026-11-30, build of commit b553caffd. All 20 records and the done record passed. The 66 red pixels kept the cleared stencil byte. See #343 comment 7289343145.",
         "group": "ge",
         "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
         "prx": "solid_triangle_8888_v1.prx",
