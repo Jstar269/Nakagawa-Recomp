@@ -4140,7 +4140,8 @@ jobs:
     # a slow hosted runner cancelled routes at its limit (the native core suite takes
     # 13 to 22 minutes there) and the slowest passes of player and cosim (13.6 and 16.0)
     # were closer to their limits than to half of them: each limit is now about
-    # twice its group's slowest successful run, routes 50, cosim 35, player 30.
+    # twice its group's slowest successful run, routes 50, cosim 35, player 30. The launcher's
+    # 699 window tests then took 22 minutes and player ran into its 30 (#6159), so it has 60.
     strategy:
       fail-fast: false
       matrix:
@@ -4150,7 +4151,7 @@ jobs:
             timeout: 75
           - group: player
             parts: [player]
-            timeout: 30
+            timeout: 60
           - group: homebrew
             parts: [homebrew]
             timeout: 85

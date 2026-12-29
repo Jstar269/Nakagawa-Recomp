@@ -268,7 +268,8 @@ newest `CI` runs on 2026-12-16, because a slow hosted runner cancelled the Windo
 limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `routes` 50 (slowest
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
-yet. A limit still ends a hung job;
+yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
+A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
