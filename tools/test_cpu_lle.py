@@ -1051,8 +1051,8 @@ class LleSchedulerIntegrationTests(unittest.TestCase):
             0x5008: lw(9, 8),
             0x500C: addiu(9, 9, 1),
             0x5010: sw(9, 8),
-            0x5014: NOP,
-        }, 0x5018)
+            0x5014: JR_RA, 0x5018: NOP,
+        }, 0x501C)
         followup = emit(0x6000, {
             0x6000: addiu(2, 0, 0x321),
             0x6004: JR_RA, 0x6008: NOP,
@@ -1117,7 +1117,7 @@ int main(void) {
         !sr_exec_span_register(0x2000u, 0x2028u) ||
         !sr_exec_span_register(0x3000u, 0x3004u) ||
         !sr_exec_span_register(0x4000u, 0x4018u) ||
-        !sr_exec_span_register(0x5000u, 0x5018u) ||
+        !sr_exec_span_register(0x5000u, 0x501cu) ||
         !sr_exec_span_register(0x6000u, 0x600cu)) return 2;
     sr_register(OUTER, f_00001000);
     sr_register(MIDDLE, f_00002000);

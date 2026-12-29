@@ -32,6 +32,12 @@ bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
  * runtime's PSP_ISO reader compiles in) refuse the same paths. POSIX: always false. */
 bool nk_shared_path_is_device(const char *path);
 
+/* Tell the open file from another at its path, and from itself after a change, across the library's check of a
+ * disc image and the run that mounts it: 64 hex digits, a SHA-256 of the file's identity, its size and the times
+ * of its last write and change. A path and a length alone survive an edit of the same size. False where the host
+ * gives none of that. Here for the same readers as the rule above. */
+bool nk_shared_file_stamp(FILE *file, char out[65]);
+
 /* What nk_read_file_bounded and nk_read_stream_bounded report. */
 typedef enum NkReadFileStatus {
     NK_READ_FILE_OK = 0,

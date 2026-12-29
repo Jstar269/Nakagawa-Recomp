@@ -233,6 +233,15 @@ ISO/XB path, each progress update carries only:
   entry completion. Stage labels such as `DECRYPTING_MODULES`, elapsed time, and richer
   preparation-route metrics are not fields populated by this worker.
 
+### The Disc Check Before A Build
+
+A game that already has a package is built again only from an image that holds the executable and modules the package
+records. They are hashed in full on a worker of `src/player/main.c`, as the first part of the build session
+(`PackageBuildSession.checking_disc`), so Cancel, the queue's Pause and the refusal of a second build are the build's
+own ([#6154](https://github.com/Jstar269/nakagawa-recomp/issues/6154)). When several images share the disc ID, the same
+worker finds the one a **Rebuild all** entry was built from. Its answer names the session, the package variant and the
+image; one that nothing waits for any more starts no build (`player_app_build_disc_check_finish`).
+
 ### Transactional Integrity
 
 - The extraction path uses temporary staging directories and promotes only on

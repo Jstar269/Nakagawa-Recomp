@@ -1503,14 +1503,14 @@ _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 120,
     "player": 60,
     "homebrew": 85,
-    "routes": 50,
+    "routes": 85,
     "cosim": 35,
     "selftests": 45,
 }
 #: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
 #: twice the group's slowest successful hosted run, so a slow runner does not cancel it. smoke-ladder-fuzz
 #: holds 45 for the tests that build a package (#5734), nightly and on a manual run.
-_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 25, "cosim": 10, "smoke-ladder-fuzz": 45}
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 60, "cosim": 10, "smoke-ladder-fuzz": 45}
 _WINDOWS_PACKAGE_STEP = "Run the Windows tests that build a package"
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside

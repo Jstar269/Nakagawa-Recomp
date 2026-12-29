@@ -76,9 +76,11 @@ hardware label. The current command-word case reports `NOT_RUN`.
 
 **GE raster pixel conformance is partial (#343, open).** In the corpus and measured: the 189
 `ge-raster`, 16 `ge-weight` and 9 `ge-rtt` cells, each for its exact states only. The software GE
-gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`); no test yet runs the `ge-weight` or
-`ge-rtt` cells through it. On Vulkan at render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the
-`ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
+gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`), every `ge-weight` cell
+(`test_ge_weight_cells_match_psp`) and six of the nine `ge-rtt` cells (`test_ge_rtt_cells_match_psp`). The other
+three, `warm-noflush`, `warm-texsync` and `565-warm-noflush`, read old texels from a PSP's texture cache; the
+software GE has no such cache and shows the drawn colour there, which the test names as a known gap. On Vulkan at
+render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
 colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
@@ -1252,8 +1254,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Sample point.* Each pixel samples the texture coordinate interpolated at its centre (x + 0.5, y + 0.5);
     with s that coordinate in texels, texel i covers [i, i + 1), so its centre is at i + 0.5. Nearest
     (`TEXFILTER` 0x000) returns texel floor(s). Bilinear (0x101) takes taps floor(s - 0.5) and floor(s - 0.5) + 1
-    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the 16x16-weighted
-    sum divided by 256, truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239).
+    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the weighted sum,
+    truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239). These cells mix in one direction at a time in
+    each channel, so they do not show where a mix in both directions is cut. PSP-GE-EXACT-006 does (#6099): each row's
+    pair is mixed and truncated first, then the two results.
   - *1:1, integer origin* (`*-1to1-*`, `*-s16-*`: 8x8 pixels at x, y 4..12 to texels 8..16). Pixel x shows texel
     8 + (x - 4) under both filters, with no blend: bilinear at an integer origin is exact, and the last row and
     column take nothing from texel 16.
@@ -1920,6 +1924,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     +x when it is longer in y or as long in both. That gives all 160 pictures and the 21 lines of earlier runs.
   - From (100.5, 100) to (140.5, 140) it draws (101, 100) to (140, 139), both ways round. In a strip no pixel is
     missing and none is drawn twice.
+  - Not drawn: a strip that joins a segment at 45 degrees to a flatter or steeper one.
 
   *Clear mode* (`cl-*`, #3249): a line, a point, a sprite and a triangle in 20 states all do the same.
   - No depth, stencil, alpha or colour test runs, and no stencil operation, blending, texture or logic operation.
@@ -2035,9 +2040,24 @@ One console is one data point; see §11. Nothing here closes issue #70
   D was 500, 1024, 1208 and 2500. Decodable frames start in frame 0 at offsets 1 through 954
   (455 samples at 500). The earlier refusal on the #1096 stream may have been a bad first
   frame. That explanation is inferred.
-- **Maintainer report from PSP-3000 boot 462, `at3-refusals`**. These observations from
-  27 December use synthetic ATRAC3 tracks with 304-byte frames of 1024 samples each.
-  They do not change the formal campaign status below.
+- **PSP-3000 run of `at3-refusals` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 462, case 297 in
+  `tests/fixtures/psp_oracle/probe.c` at `509c237a3873`. Complete and acceptance-eligible: 385 records and the done
+  record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-006` | `at3-refusals-*` (boot 462) | ATRAC3plus and mono tracks; a SAS-bound ID; the MOut calls; the game context; another console | MEASURED: 385 records and the done record, all PASS |
+
+  The tracks are synthetic (#5930, #5634, #5685): ATRAC3 frames of 304 bytes and 1024 samples. The track of the first
+  table has a header of 144 bytes and 14 frames.
+
+  | The first piece ends after | `sceAtracSetData`, `sceAtracSetDataAndGetID` | `sceAtracSetHalfwayBuffer`, `sceAtracSetHalfwayBufferAndGetID` |
+  | --- | --- | --- |
+  | 8 to 144 bytes, inside the header or at its end | `0x80630011` | `0x80630011` |
+  | 145 or 447 bytes, inside the first frame | `0x80630011` | `0x80630023` |
+  | 448 or 1055 bytes, one or two whole frames | `0x80630011` | taken |
+  | 1056 bytes, three whole frames | taken | taken |
+
   - With no sound units in frame 0, offsets 1024 and 955 fail during `sceAtracSetData`
     with `0x80630002`. At 954 and 500 setup succeeds and each decode returns `0x80630002`
     with zero samples. With frame 3 broken, two calls succeed. Repeated failures at position
@@ -2045,11 +2065,28 @@ One console is one data point; see §11. Nothing here closes issue #70
     untouched. `sceAtracGetInternalErrorInfo` returns 0 and writes 386.
   - The data chunk sets the length. RIFF sizes one or three frames short, header only, 1
     and too large gave identical playback.
+  - A data chunk that names one frame more than the file has makes a whole track a streamed one: it asks for 304 bytes
+    at the file's end. If the sample count needs that frame, the decode after the last whole frame answers `0x80630023`
+    with zero samples and end flag 0; if not, the track plays to its end.
+  - A streamed track of 14 frames whose loop ends in its frame 9 needs a second buffer. `sceAtracGetSecondBufferInfo`
+    names frame 10 on, a decode answers `0x80630012` until the buffer is set, and one byte less than three frames is
+    refused with `0x80630011`. What follows the last pass comes from that buffer, wrong frames too.
+  - #6158 names two more answers of this program. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
+    track stays ended. A changed loop count never takes back what a streamed track has asked
+    for: the next places in the file stay as they were until the loop ends. Nakagawa answers
+    as the PSP does for the first, and not yet for the second (`atrac_refit_ring`).
   - After a replacement returns `0x80630008`, the previous track is at position 0 and the
     next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
-- **Maintainer report from PSP-3000 boot 461, `ge-signal-handlers`** (`PSP-GE-SIGNAL-002`, #2397). These
-  observations from 27 December come from the menu context: 38 display lists, 154 records and the done record, all
-  PASS. They do not change the formal campaign status below.
+- **PSP-3000 run of `ge-signal-handlers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 461, case
+  296 in `tests/fixtures/psp_oracle/probe.c` at `d094600e990b`. Complete and acceptance-eligible: 38 display lists, 154
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-SIGNAL-002` | `gsg-setup`, `gsg-*-cb`, `gsg-*-run`, `gsg-*-end`, `gsg-*-act`, `gsg-teardown`, `ge-signal-handlers-done` (boot 461) | how soon a handler runs, because the menu draws too; the calls named last below; the game context; another console | MEASURED: 154 records and the done record, all PASS |
+
+  What it shows (#2397):
+
   - 0x01 (suspend): the signal handler gets the SIGNAL's 16 bits, `signal_arg` and the address after its END. Nothing
     after the END runs until it returns. 0x02 (continue) gives the same call, but the commands after the END have run
     when the handler starts, and the GE waits at the next SIGNAL or FINISH until the handler is back.
@@ -2204,7 +2241,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
     the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
     tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
-    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells.
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells. Both renderers also draw
+    those lists directly. They apply the rule to 64x32 8888 colour draws without depth and keep wrapped writes
+    inside that buffer. Other layouts and depth are unmeasured. The runtime notes when it ignores REGION1.
   - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
     outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
     interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
@@ -2234,15 +2273,15 @@ One console is one data point; see §11. Nothing here closes issue #70
     rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
     pixel when it is one sixteenth past the centre.
 
-  Runtime comparison: both renderers follow these rules where w is 1 (`ge_corner_snap`, `line_end_grid` and
-  `ge_sprite_columns` in `src/rt/ge_shared.h`). A corner with another w keeps `floor(16 x + 0.375)`, taken from PPSSPP;
-  what a PSP does there is not measured (#5832).
+  Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
+  `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
+  (`ge_corner_rw`). For that there are eight corners, of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands
+  a sixteenth beside its pixel, the others on it (#5832, #6099).
 
-  The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
-  that differs from the PSP with its issue: 1 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`
-  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 206 that the software renderer draws as
-  the PSP does, 196 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off
-  in a colour field. The other 15 agree with the software renderer within 2 per field.
+  The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
+  draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
+  at render scale 1: 211 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a
+  colour field.
 
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
@@ -2653,6 +2692,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   `2664bea02db328f377f7698b2a728cf5cd83409b0a7e736db829cb4cdb8f79ef`): 379 records and the done record, all PASS,
   acceptance-eligible with 0 blockers. The case unloaded its three AV modules, and the PSP was idle afterwards. The raw
   envelope and host0 log stay in the private run directory.
+  The case has the number 227 in this tree, because 214 is `sysclock-more` here. The cells are the same.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
   | --- | --- | --- | --- |
@@ -2700,6 +2740,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     second part comes only after the first has run out, the voice is silent and then plays all remaining frames, but
     the samples are no longer in step with the grains of the undivided run.
 
+  The runtime still refuses these three calls (`h_SasUnsupportedVoice`). Nothing in it changes with this record.
 - **PSP-3000 single-case runs of `sas-rev`, `sas-rev-set` and `sas-voice` (2026-12-26 UTC)**: one PSP-3000, game context,
   one launch each; all three complete and acceptance-eligible, every record PASS. `sas-rev` (case 224, `run_sas_rev` in
   `tests/fixtures/psp_oracle/probe.c`) at `fcddb5d100cc` on boot 428: 1221 of 1221 records. `sas-rev-set` (case 225) at the
@@ -3249,8 +3290,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   second time and gets a UID of its own. Once `module_stop` returns 0, the stop and the unload work.
 
   The runtime gives the same answers. It links an import by its NID and does not write the stub's words, so only the
-  call shows the unlinked state. A second load of the same file is still refused with `0x80020002`; that is the
-  runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
+  call shows the unlinked state. A second load of the same file gets a UID and an image of its own here too. A
+  module with a fixed link address has no second place, so its second load is still refused with `0x80020002`; that
+  is the runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
 
 - **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
   (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
@@ -5809,7 +5851,7 @@ not expected PSP values.
 | `ge-depth-bounds` | `PSP-GE-RASTER-004` | `MEASURED` (2026-11-20 UTC, PSP-3000, boot 225, XMB context, `306579a11`; 63 records and the done record, all PASS, acceptance-eligible) | #2193 cells `ctl-zbw512`, `dw-test-zbw256`, `dw-clear-zbw256`, `dr-zbw256` and `dc-scissor`, read as colour through EQUAL depth tests: a depth write and the depth test at a column at or past zbw both use index y * zbw + x (the next row), and a depth-only clear honours the scissor. Also the eDRAM size in this context and position-free counts of the depth block through the plain and the `0x04200000` mirror. Run again on boot 230 with the same binary: every measured word identical. |
 | `insn-trace` | `PSP-TRACE-001` | `MEASURED` (2026-10-29, `84568280`; 2026-11-02, `1fbab0c6`, boot 98; single launches, not in the campaign queue) | #312: per instruction of four source-owned microprograms single-stepped on the Allegrex (ALU, shifts, compares, mult/divu, loads and stores of every width, a delay-slot loop; branches and likely branches, bal/bltzal calls returning by jr, a store in a delay slot; `add.s`/`mfc1`/`c.eq.s`/`cfc1` and `mfv`/`mtv`), the traced register state, including FCR31 and selected VFPU registers, and any store. 136 result records in 2026-10-29's two-fixture build, 149 in the four-fixture build; the v2 traces agree with Nakagawa's. See [#1375 and #312 runs 2026-11-02](#1375-and-312-runs-2026-11-02). |
 | `ge-sync-ids` | `PSP-GE-SYNC-001` | `MEASURED` (2026-10-31, `66940d76`, boot 86; single launch, not in the campaign queue; captured earlier from `96fe29f6` and `f6da6125`) | #1374: `sceGeListSync`, `sceGeDrawSync` and `sceGeListDeQueue` on an unknown queue id, on completed lists before and after later lists, on a list a `sceGeBreak(1)` reset removed, and with sync types other than 0 and 1, each blocking call bounded in a helper thread. See [PSP-GE-SYNC-001 runs 2026-10-31](#psp-ge-sync-001-runs-2026-10-31). |
-| `ge-signal-handlers` | `PSP-GE-SIGNAL-002` | `NOT_RUN` | #2397: the `ge-signal` cells that end, with a reset as a word of a passing record, and what the runtime stops at by name: `sceGeContinue`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListDeQueue` and `sceGeListUpdateStallAddr` inside a signal handler, two SIGNALs in a row, a SIGNAL met while interrupts are suspended, other END arguments for 0x01 and 0x03, behaviour 0x08, and a program compiled for SDK 2.00. The unaligned jumps are left out; no hardware result is claimed. |
+| `ge-signal-handlers` | `PSP-GE-SIGNAL-002` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 461, XMB context, `d094600e990b`; 154 records and the done record, all PASS, acceptance-eligible) | #2397: the `ge-signal` cells that end, with a reset as a word of a passing record, and what the runtime stopped at by name before this run: `sceGeContinue`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListDeQueue` and `sceGeListUpdateStallAddr` inside a signal handler, two SIGNALs in a row, a SIGNAL met while interrupts are suspended, other END arguments for 0x01 and 0x03, behaviour 0x08, and a program compiled for SDK 2.00. The unaligned jumps are left out. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-signal` | `PSP-GE-SIGNAL-001` | `CAPTURED` (2026-11-10, PSP-3000, boot 179, XMB context, `80e7c9eb`; 37 records, 12 of 14 cells; incomplete, stalled at `rjump-un`, console power-cycled; not acceptance-eligible) | #2095: whether the signal handler runs for SIGNAL behaviours 0x01-0x03 (and the undefined 0x00 and 0x04), whether the list waits for it, whether 0x03 pauses until `sceGeContinue`, what a NULL-handler callback id does, and where RJUMP and RCALL go with an aligned and an unaligned offset; every cell bounded, a `sceGeBreak(1)` reset after a `TIMEOUT`. Continue and reset are decided from the probe's own list state and a bounded (100 ms) idle wait, never one `sceGeDrawSync(1)` sample, as the VSH draws its own lists in the XMB context. POWER RISK: `rjump-un` and `rcall-un` are not to be re-run unattended. See [PSP-GE-SIGNAL-001 capture 2026-11-10](#psp-ge-signal-001-capture-2026-11-10). |
 | `ge-mip` | `PSP-GE-MIP-001` | `MEASURED` (2026-10-31, `66940d76`, boot 86, 57 cells; 2026-11-03, `99a384bb`, boot 111, 66 cells; single launches, not in the campaign queue) | #1373: the raw pixels of a 16x4 window after 66 textured draws over eight one-colour mip levels: constant, automatic, slope and the unused level mode, biases and their rounding, blends, the highest-level clamp, footprints along either axis, and transform-mode quads at fixed and varying w, mirrored ramps included. 330 result records (285 in the 57-cell run, whose windows the 66-cell run repeats bit for bit). |
 | `memory-edge` | `PSP-MEMEDGE-001` | `CAPTURED` (2026-11-02, `bb3f36e4`, boot 104, game context, firmware 6.6.1; single launch, not in the campaign queue; 33 PASS and 42 intentional SKIP, so not acceptance-eligible) | #303, #1380: the top of user RAM from the partition allocator and the end of VRAM from the DMA engine; `sceIoWrite`, `sceIoRead`, `sceDmacMemcpy` and `sceDmacTryMemcpy` with a buffer whose last 0x100 bytes sit at the edge and lengths 0x100 plus 0, 1, 4 and 0x1000. See [PSP-MEMEDGE-001 capture 2026-11-02](#psp-memedge-001-capture-2026-11-02). |
@@ -5821,12 +5863,13 @@ not expected PSP values.
 | `hle-audio-rest-short` | `PSP-HLE-AUDIO-REST-002` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 378, game context, `a45e344a5fce`; 171 of 171 records, acceptance-eligible) | #2361, #6095: the same for blocks of 256 and 768 frames, on Output2 and the SRC channel too: one block is left at each return. |
 | `sas-adsr` | `PSP-SAS-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 208, game context, `06a6c942c`; 696 records and the done record, all PASS, acceptance-eligible; captured earlier on boot 185 with the same records) | The SAS envelope for #1296; every record repeats the 2026-11-05 values. See [PSP-SAS-002 capture 2026-11-10](#psp-sas-002-capture-2026-11-10). |
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
+| `sas-atrac3` | `PSP-SAS-004` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 366, game context, `b68586701`; 380 records, all PASS, acceptance-eligible) | #322: ATRAC3 voices in SAS over synthetic frames: answers, context words and samples. |
 | `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
 | `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
 | `sas-off` | `PSP-SAS-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 380, game context, `8de513651dc8`; 8 of 8 records, acceptance-eligible) | #5651: a key-off on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that has no sound: refused with `0x80420016`, and the voice goes on as it was. See [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26). |
 | `sas-rest` | `PSP-SAS-008` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 382, game context, `8b0da842ec60`; 234 of 234 records, all PASS) | #6094, #5864, #3413: argument limits, pitch 0, pause, noise at ten clock values and a click through the nine effect types. See [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26). |
 | `at3-starts` | `PSP-AT3-005` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 458, XMB context, `68858000bf8a`; 434 records, 359 PASS and 75 SKIP, the ATRAC3plus rows, whose module loads only in the game context, not acceptance-eligible) | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `at3-refusals` | `PSP-AT3-006` | `NOT_RUN` | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM; no hardware result is claimed. |
+| `at3-refusals` | `PSP-AT3-006` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 462, XMB context, `509c237a3873`; 385 records and the done record, all PASS, acceptance-eligible) | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `at3-calls` | `PSP-AT3-004` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 386, game context, `b375f7430bfb`; 227 of 227 records, all PASS) | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`. See [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26). |
 | `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 384, game context, `b375f7430bfb`; 8 of 8 records, acceptance-eligible) | #6094: format, volume and length changes of a regular audio channel. See [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26). |
 | `sas-rev` | `PSP-SAS-009` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 428, game context, `fcddb5d100cc`; 1221 of 1221 records, acceptance-eligible) | #3413: a click through each SAS effect type, sample by sample. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
@@ -5838,8 +5881,8 @@ not expected PSP values.
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
 | `hle-utility-dialogs` | `PSP-HLE-UTILITY-DIALOG-001` | `NOT_RUN` (captured twice, PSP-3000, game context, 2026-11-12 boots 204 and 206; not acceptance-eligible) | Built #1386 dialog timing and wrong-state cells; no hardware result is claimed. A netconf dialog (boot 204) and a gamedata install dialog (boot 206) stayed RUNNING to the poll cap and the console then needed a power cycle: [captures](#psp-hle-utility-dialog-001-captures-2026-11-12). |
 | `hle-utility-netconf-sharing` | `PSP-HLE-UTILITY-DIALOG-002` | `CAPTURED` (2026-11-13 UTC, PSP-3000, boot 211, game context, `e8b9b0cd5`; game sharing stayed RUNNING to the poll cap, the netconf cells did not run, and the console needed a power cycle; not acceptance-eligible) | See [PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). Built #1386 game sharing and netconf dialog cells (case 166), game sharing first and netconf last, with no savedata and no gamedata install dialog; no hardware result is claimed. POWER RISK, owner present, one launch per boot: case 161's netconf dialog stuck RUNNING on boot 204 ([captures](#psp-hle-utility-dialog-001-captures-2026-11-12)), so netconf-timing is expected to stick here too and the console to need a power cycle either way (on boot 204 it followed a net teardown that completed; case 166 tears down as case 161 does). Game context, WLAN switch on; the game sharing dialog is expected to use the PSP's ad hoc radio, and nothing is sent to an access point or any server. |
-| `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
-| `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `NOT_RUN` | Built #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189; no hardware result is claimed. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
+| `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 278, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence reaches FINISHED and ShutdownStart is made there. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
+| `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 280, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `NOT_RUN` | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. No hardware result is claimed. Game context. |
@@ -5964,7 +6007,8 @@ Init included. What differs is the state and the events. Each request got one ha
 So a Connect with an empty name does what a Connect to a group nobody hosts does (#4084), and the runtime models it
 so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParameter` answers in that group. With the
 WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
-Create, Connect and Scan, and the state staying 0; the runtime does not model that switch position.
+Create, Connect and Scan, and the state staying 0. The runtime answers so when the console profile's
+`wlan_switch` is 0 and neither Online play nor Local play is on (`adhocctl_start` in `src/rt/hle_network.c`).
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 
@@ -6005,8 +6049,10 @@ Every ShutdownStart these captures recorded while RUNNING (four of the six issue
 runtime's utility slot now refuses ShutdownStart during INIT and RUNNING with `0x80110001` for every dialog type, as
 the message dialog's measured rule does (`utility_shutdown_refused` in `src/rt/hle_utility.c`); for savedata, netconf
 and gamedata while RUNNING that agrees with these captures, and for game sharing while RUNNING it agrees with the
-[PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13); the other cells
-stay UNMEASURED. An acceptance-eligible run is needed before any of it is a measured claim (#1386).
+[PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). The refusals at
+SHUTDOWN and at NONE are measured for netconf and game sharing
+([captures of 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01)); the other cells stay UNMEASURED.
+An acceptance-eligible run is needed before any of the RUNNING answers is a measured claim (#1386).
 
 ### PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13
 
@@ -6031,6 +6077,42 @@ campaign directory.
 
 No netconf cell ran: the case runs netconf only if game sharing does not stick, so this capture shows nothing about
 the netconf dialog.
+
+### PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01
+
+`hle-utility-attended-netconf` (case 189, records `netconf-*`) and `hle-utility-attended-sharing` (case 190, records
+`sharing-*`), both in `tests/fixtures/psp_oracle/probe_hle_measure.c`, each ran once on 2026-12-01 (UTC) on the
+PSP-3000, one launch per boot, with the owner at the console and the WLAN switch on. Both were built from
+`52732dfa8` (branch `oracle/psp-night-20261130`), whose dialog section of `probe_hle_measure.c` differs from this
+tree's only in that it draws a frame under the dialog. Firmware: system software 6.61 (operator-declared); PSPLink
+v3.2.1, firmware word 0x06060110 in the game context; custom firmware ARK-5 with cIPL, version 5.2.0
+(operator-declared, not read by a tool). Each stream has 4 records and the done record, all
+PASS, and both envelopes are acceptance-eligible. The values below are the ones the owner published on #1386; the raw
+envelopes and host0 logs stay in the private campaign directory. Vblanks are counted from InitStart.
+
+| | Netconf, action 0 (boot 278) | Game sharing (boot 280) |
+| --- | --- | --- |
+| What the person did | Circle (Back) in the dialog | Circle as the dialog appeared; the dialog then showed a communication error |
+| INIT, RUNNING, FINISHED, SHUTDOWN, NONE at vblank | 0, 44, 185, 186, 188 | 0, 44, 150, 151, 153 |
+| Common result word (+0x1c) | 1 | `0x80110703` |
+| Sharing result word (+0x4c) | not part of the block | `0x80110703` |
+| ShutdownStart at FINISHED | 0 | 0 |
+| ShutdownStart at SHUTDOWN and at NONE | `0x80110001` | `0x80110001` |
+
+The calls are `sceUtilityNetconfInitStart`, `sceUtilityNetconfGetStatus`, `sceUtilityNetconfUpdate` and
+`sceUtilityNetconfShutdownStart`, and `sceUtilityGameSharingInitStart`, `sceUtilityGameSharingGetStatus`,
+`sceUtilityGameSharingUpdate` and `sceUtilityGameSharingShutdownStart`.
+
+What they do not show: one console and one run of each; no other netconf action; no access point selected and no
+receiver for the shared program; how long a dialog stays FINISHED before ShutdownStart, because the probe calls it at
+once.
+
+An earlier launch of case 189 (boot 276, `5ee0e15bb`) found two faults in the probe. A utility dialog draws only on
+top of a frame the program scans out, and standalone PSPLink scans none out, so the dialog ran behind a black screen
+where nobody could dismiss it. The probe then called ShutdownStart while the dialog was RUNNING. That call never
+returned, and the console left USB and powered itself off. This tree's probe no longer makes that call. It does not
+draw the frame yet, because the code of `52732dfa8` waits for the GE without a bound; the gamedata install case (191)
+needs that frame before it can run.
 
 ### PSP-HLE-SAVEDATA-NODATA-001 capture 2026-11-10
 
@@ -6090,6 +6172,15 @@ How to read it. Every other dialog went INIT, VISIBLE, QUIT, NONE, with InitStar
 
 Not shown: mode 10 DELETE of a missing save; what mode 2 LOAD returns after a button press; FILES on a directory
 the utility cannot read (the probe does not construct one); any of this in the XMB context.
+
+*Rerun of 2026-12-01 (UTC), boot 286, `fac96bf41` (branch `oracle/psp-night-20261130`), the same console and context.*
+That revision draws a frame at every poll, which this tree's does not do yet, so its last two dialogs show and a
+person can dismiss them. All 35 records were PASS and the envelope is
+acceptance-eligible. LOAD (mode 2) of the missing save said there was no data and offered only Back; after Circle it
+ended with `0x80110307`, INIT, VISIBLE, QUIT, FINISHED, NONE in 1338 polls. DELETE (mode 10) did the same and ended
+with `0x80110347` after 575 polls. Both are the codes the runtime already gives (`src/rt/savedata.c`). The owner
+published these on #1386 together with the statement that every unattended cell matched the shape of the capture above;
+the row stays `CAPTURED` until the rerun's own per-cell values are entered here.
 
 ### PSP-SAS-002 capture 2026-11-10
 

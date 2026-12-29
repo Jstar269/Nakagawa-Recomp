@@ -303,6 +303,13 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     const int f = s_scale;
     if ((e->w > e->h ? e->w : e->h) * f > NK_TEX_SCALE_MAX_DIM) return 0;
     NkGlyphSource src = { gl_format_of(s_ge->tex_fmt), is_vram(e->addr), 1 + (int)e->mip.max_level, f };
+    /* The rebuilt tile replaces level 0 only. A blend with another level still needs the chain. */
+    if (e->mip.max_level && !tex_lod_per_fragment(e->mip.mode)) {
+        uint32_t level;
+        int frac;
+        ge_tex_level_pick((int)(e->mip.bias * 16.0f), s_ge->tex_filter, e->mip.max_level, &level, &frac);
+        if (!level && !frac) src.mip_levels = 1;
+    }
     const NkGlyphVerdict sv = nk_glyph_source_check(&src);
     if (sv != NK_GLYPH_OK) {
         s_cnt_gl_refused[sv]++;

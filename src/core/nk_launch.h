@@ -228,6 +228,7 @@ typedef struct {
     char staged_executable_path[NK_MAX_PATH];
     char working_directory[NK_MAX_PATH];
     char iso_path[NK_MAX_PATH];
+    char disc_digest[65 + 40 + 8]; /* stamp, SHA-1 and CRC-32, in hex */
     char prepared_root[NK_MAX_PATH];
     char dataroot_path[NK_MAX_PATH];
     /* Resolved, manifest-owned filesystem.loose_content_roots transport for HLE.

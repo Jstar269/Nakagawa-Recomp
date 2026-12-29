@@ -74,6 +74,11 @@ uint32_t iso_physical_lba(uint32_t lba_or_token) {
     return 0;
 }
 
+int iso_digest(enum IsoDigestMode mode, uint8_t out[32]) {
+    (void)mode; (void)out;
+    return -1;
+}
+
 int iso_sector_count(uint32_t *out_sectors) {
     (void)out_sectors;
     return -1;

@@ -7,10 +7,11 @@
 
 #include "nk_disc_verify.h"
 
+#include "nk_shared_helpers.h"
+#ifndef NK_DISC_HASH_ONLY
 #include "nk_json.h"
 #include "nk_platform.h"
 #include "nk_psp_inflate.h"
-#include "nk_shared_helpers.h"
 #include "nk_types.h"
 
 #include <stdarg.h>
@@ -37,6 +38,8 @@ static void verify_status_clear(NkDiscExpandStatus *status) {
         status->message[0] = '\0';
     }
 }
+
+#endif
 
 /* ---- SHA-1 ------------------------------------------------------------- */
 
@@ -176,6 +179,7 @@ uint32_t nk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     return crc32_with_tables(table, crc, data, len);
 }
 
+#ifndef NK_DISC_HASH_ONLY
 /* ---- whole-image hash -------------------------------------------------- */
 
 bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
@@ -209,6 +213,8 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
         fclose(f);
         return verify_fail(status, NK_DISC_INTERNAL, "No memory was free to hash the disc image.");
     }
+    char before[65], after[65];
+    bool stamped = nk_shared_file_stamp(f, before);
     NkSha1 sha1;
     nk_sha1_init(&sha1);
     NkCrc32Tables crc_table;
@@ -238,6 +244,8 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
             break;
         }
     }
+    if (ok && stamped && nk_shared_file_stamp(f, after) && !strcmp(before, after) && (uint64_t)total == done)
+        memcpy(out->stamp, before, sizeof before);
     fclose(f);
     free(buffer);
     /* The file changed size while it was read: the hash is of no one image. */
@@ -1594,5 +1602,7 @@ void nk_disc_verification_to_entry(const NkDiscVerification *check, NkGameEntry 
     }
     memcpy(entry->content_sha1, check->digest.sha1, sizeof(entry->content_sha1));
     memcpy(entry->content_crc32, check->digest.crc32, sizeof(entry->content_crc32));
+    memcpy(entry->disc_stamp, check->digest.stamp, sizeof(entry->disc_stamp));
     entry->disc_verification = (uint32_t)check->tier;
 }
+#endif /* !NK_DISC_HASH_ONLY */

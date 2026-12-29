@@ -1938,6 +1938,148 @@ def _cell_rs_tail() -> list[int]:
     ]
 
 
+def _cell_rs_frame() -> list[int]:
+    """Resume at a PC (#2172): a TAIL transfer that hands on a live frame.
+
+    `rs_unframe` frees the frame this body allocated. A generated body leaves with its own entry $sp,
+    which for `rs_unframe` is below the frame, and the drain's owed restore gives the frame back. A
+    thread resumed in `rs_unframe` whose drain forgot it returns 16 bytes too low.
+    """
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _j(0x02, 0x00),                     # 0x08 j     rs_unframe (patched + relocated)
+        _i(0x09, ZERO, V0, 7),              # 0x0c addiu v0, zero, 7  (slot)
+    ]
+
+
+def _cell_rs_unframe() -> list[int]:
+    """The rest of `rs_frame`: a loop that parks, then its frame's end.
+
+    `rs_frame` and `rs_hop` enter it by `j`, and the campaign's `wrong-jump-target` mutant drops the first
+    word of a body entered so. The loop's counter is therefore set in the second word: from the seeded $t0
+    the loop would run about 2.8 billion times, and a run that never ends is not a kill.
+    """
+    return [
+        _i(0x09, V0, V0, 1),                # 0x00 addiu v0, v0, 1
+        _i(0x09, ZERO, T0, 3),              # 0x04 addiu t0, zero, 3
+        _i(0x2B, A0, V0, 0x2C),             # 0x08 sw    v0, 0x2c(a0)
+        _i(0x09, T0, T0, -1),               # 0x0c addiu t0, t0, -1
+        _i(0x05, T0, ZERO, -3),             # 0x10 bne   t0, zero, 0x08
+        _i(0x09, V0, V0, 1),                # 0x14 addiu v0, v0, 1  (slot)
+        _i(0x23, SP, RA, 12),               # 0x18 lw    ra, 12(sp)
+        _i(0x09, SP, SP, 16),               # 0x1c addiu sp, sp, 16 (not in the return slot)
+        JR_RA,                              # 0x20
+        NOP,                                # 0x24 (return slot)
+    ]
+
+
+def _cell_rs_jump() -> list[int]:
+    """Resume at a PC (#2172): `rs_frame` by a computed jump to a body that ends in a direct one.
+
+    The call's drain dispatches `rs_hop`, and that dispatch drains `rs_unframe` itself, so two chains
+    are on the host stack while `rs_unframe` parks: this body's restore in one, `rs_hop`'s in the other.
+    """
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _i(0x0F, 0, T0, 0),                 # 0x08 lui   t0, %hi(rs_hop)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x0c ori   t0, t0, %lo(rs_hop)
+        _r(T0, 0, 0, 0, 0x08),              # 0x10 jr    t0
+        _i(0x09, ZERO, V0, 9),              # 0x14 addiu v0, zero, 9  (slot)
+    ]
+
+
+def _computed_jump() -> list[int]:
+    """A `jr` through $t0 and nothing else; the target is patched in."""
+    return [
+        _i(0x0F, 0, T0, 0),                 # 0x00 lui   t0, %hi(target)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x04 ori   t0, t0, %lo(target)
+        _r(T0, 0, 0, 0, 0x08),              # 0x08 jr    t0
+        _i(0x09, ZERO, V0, 6),              # 0x0c addiu v0, zero, 6  (slot)
+    ]
+
+
+def _cell_rs_dive() -> list[int]:
+    """Resume at a PC (#2172): a computed jump to `rs_inner`, which calls.
+
+    A thread that parks in the leaf has a call's record above the one of the computed jump. While it is
+    restored every record is there already, so the innermost is not that of the frame being entered.
+    """
+    return _computed_jump()
+
+
+def _cell_rs_skip() -> list[int]:
+    """Resume at a PC (#2172): the same with a direct jump in between, `rs_tail`'s: two chains, then a call."""
+    return _computed_jump()
+
+
+def _cell_rs_deep() -> list[int]:
+    """Resume at a PC (#2172): a computed jump to `rs_over`, which calls `rs_dive`: one such frame on another."""
+    return _computed_jump()
+
+
+def _cell_rs_over() -> list[int]:
+    """The computed target of `rs_deep`: a frame that calls `rs_dive`."""
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _j(0x03, 0x00),                     # 0x08 jal   rs_dive (patched + relocated)
+        NOP,                                # 0x0c (slot)
+        _i(0x23, SP, RA, 12),               # 0x10 lw    ra, 12(sp)
+        _i(0x09, SP, SP, 16),               # 0x14 addiu sp, sp, 16 (not in the return slot)
+        JR_RA,                              # 0x18
+        NOP,                                # 0x1c (return slot)
+    ]
+
+
+def _cell_rs_far() -> list[int]:
+    """Resume at a PC (#2172): `rs_inner` by a `jalr`, so a run can leave its loop to the interpreter.
+
+    That loop's edge is a yield point there too (#6087). The thread then has the interpreter's frame on
+    the host stack, and may not be described as one in `rs_inner`'s translation.
+    """
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _i(0x0F, 0, T0, 0),                 # 0x08 lui   t0, %hi(rs_inner)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x0c ori   t0, t0, %lo(rs_inner)
+        _r(T0, 0, RA, 0, 0x09),             # 0x10 jalr  ra, t0
+        _i(0x09, ZERO, V0, 5),              # 0x14 addiu v0, zero, 5  (slot)
+        _i(0x23, SP, RA, 12),               # 0x18 lw    ra, 12(sp)
+        _i(0x09, SP, SP, 16),               # 0x1c addiu sp, sp, 16 (not in the return slot)
+        JR_RA,                              # 0x20
+        NOP,                                # 0x24 (return slot)
+    ]
+
+
+def _cell_rs_leap() -> list[int]:
+    """Resume at a PC (#2172): a computed jump to `rs_frame` whose outer chain owes no restore.
+
+    A body that loads its $sp owes none, so the one that gives `rs_frame`'s frame back is in the chain
+    of the dispatch alone. In `rs_jump` the outer chain's restore would hide the loss of that one.
+    """
+    return [
+        _i(0x09, SP, T1, 0),                # 0x00 addiu t1, sp, 0
+        _i(0x09, SP, SP, -16),              # 0x04 addiu sp, sp, -16
+        _i(0x2B, SP, T1, 8),                # 0x08 sw    t1, 8(sp)
+        _i(0x23, SP, SP, 8),                # 0x0c lw    sp, 8(sp)
+        _i(0x0F, 0, T0, 0),                 # 0x10 lui   t0, %hi(rs_frame)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x14 ori   t0, t0, %lo(rs_frame)
+        _r(T0, 0, 0, 0, 0x08),              # 0x18 jr    t0
+        NOP,                                # 0x1c (slot)
+    ]
+
+
+def _cell_rs_hop() -> list[int]:
+    """The computed target of `rs_jump`: it leaves by `j` to `rs_unframe`."""
+    return [
+        _i(0x09, V0, V0, 3),                # 0x00 addiu v0, v0, 3
+        _j(0x02, 0x00),                     # 0x04 j     rs_unframe (patched + relocated)
+        NOP,                                # 0x08 (slot)
+    ]
+
+
 def _cell_negpad() -> list[int]:
     """Scratch canvas for the fail-closed negative corpus.
 
@@ -2058,6 +2200,16 @@ CELLS: tuple[tuple[str, str, object], ...] = (
     ("rs_mid", "resume at a PC: the middle frame, two call sites of one callee", _cell_rs_mid),
     ("rs", "resume at a PC: three frames, a return PC that is also a loop head", _cell_rs),
     ("rs_tail", "resume at a PC: a TAIL transfer into a body that parks", _cell_rs_tail),
+    ("rs_frame", "resume at a PC: a TAIL transfer that hands on a live frame", _cell_rs_frame),
+    ("rs_unframe", "resume at a PC: the body that frees that frame", _cell_rs_unframe),
+    ("rs_jump", "resume at a PC: that frame handed on by a computed and a direct TAIL transfer", _cell_rs_jump),
+    ("rs_hop", "resume at a PC: the body between those two transfers", _cell_rs_hop),
+    ("rs_dive", "resume at a PC: a computed TAIL transfer to a body that calls", _cell_rs_dive),
+    ("rs_skip", "resume at a PC: a computed and a direct TAIL transfer, then a call", _cell_rs_skip),
+    ("rs_deep", "resume at a PC: a computed TAIL transfer below a computed one", _cell_rs_deep),
+    ("rs_over", "resume at a PC: the frame between those two", _cell_rs_over),
+    ("rs_far", "resume at a PC: rs_inner by a jalr", _cell_rs_far),
+    ("rs_leap", "resume at a PC: rs_frame by a computed TAIL transfer that owes no restore", _cell_rs_leap),
     ("negpad", "fail-closed negative corpus scratch", _cell_negpad),
     ("ret", "cosim return trampoline", _cell_ret),
     ("jal_pc_read", "jal to its own link", _cell_jal_pc_read),
@@ -2067,7 +2219,7 @@ CELLS: tuple[tuple[str, str, object], ...] = (
 # under test; the AOT/reference oracle enters its generated body directly.
 NON_ENTRY_CELLS = frozenset(
     {"link_leaf", "link_leaf_b", "ret", "negpad", "xstore", "xtailmid", "xread", "fpu_aot",
-     "rs_inner", "rs_mid",
+     "rs_inner", "rs_mid", "rs_unframe", "rs_hop",
      "xsibmid", "xsibpiece", "xnestmid", "xnestleaf", "rarewrite_callee", "rarewrite_target", "nonlocal_mid",
      "nonlocal_exit", "lj_f", "lj_g", "lj_set", "lj_jmp", "jrlow_leaf"}
 )
@@ -2197,6 +2349,9 @@ def build_text_segment() -> bytes:
         ("rs_mid", 0x18, 0x03, "rs_inner"),
         ("rs_inner", 0x10, 0x03, "link_leaf"),
         ("rs_tail", 0x04, 0x02, "rs_inner"),
+        ("rs_frame", 0x08, 0x02, "rs_unframe"),
+        ("rs_hop", 0x04, 0x02, "rs_unframe"),
+        ("rs_over", 0x08, 0x03, "rs_dive"),
     ):
         struct.pack_into("<I", text, layout[cell][0] + slot, _j(opcode, layout[target][0]))
 
@@ -2223,6 +2378,12 @@ def build_text_segment() -> bytes:
         ("jrslot", 0x0C, leaf_a),
         ("jrslot", 0x14, leaf_b),
         ("jrtail", 0x04, leaf_a),
+        ("rs_jump", 0x08, BASE + layout["rs_hop"][0]),
+        ("rs_dive", 0x00, BASE + layout["rs_inner"][0]),
+        ("rs_skip", 0x00, BASE + layout["rs_tail"][0]),
+        ("rs_deep", 0x00, BASE + layout["rs_over"][0]),
+        ("rs_far", 0x08, BASE + layout["rs_inner"][0]),
+        ("rs_leap", 0x10, BASE + layout["rs_frame"][0]),
         ("jrtail", 0x0C, leaf_b),
         # The PSP clears bits 1:0 of a jr/jalr target: each of these reaches the entry.
         ("jrlow", 0x0C, BASE + layout["jrlow_leaf"][0] + 2),
@@ -2588,6 +2749,11 @@ def manifest_header() -> bytes:
         f"#define COSIM_RS_INNER      0x{BASE + layout['rs_inner'][0]:08x}u",
         f"#define COSIM_RS_INNER_LOOP 0x{BASE + layout['rs_inner'][0] + 0x10:08x}u",
         f"#define COSIM_RS_INNER_RETURN 0x{BASE + layout['rs_inner'][0] + 0x18:08x}u",
+        f"#define COSIM_RS_DIVE       0x{BASE + layout['rs_dive'][0]:08x}u",
+        f"#define COSIM_RS_SKIP       0x{BASE + layout['rs_skip'][0]:08x}u",
+        f"#define COSIM_RS_DEEP       0x{BASE + layout['rs_deep'][0]:08x}u",
+        f"#define COSIM_RS_INNER_END  0x{BASE + layout['rs_inner'][0] + 4 * len(layout['rs_inner'][1]):08x}u",
+        f"#define COSIM_RS_FAR        0x{BASE + layout['rs_far'][0]:08x}u",
         f"#define COSIM_RS_TAIL       0x{BASE + layout['rs_tail'][0]:08x}u",
         f"#define COSIM_NEGPAD_WORDS  {len(layout['negpad'][1])}u",
         "",

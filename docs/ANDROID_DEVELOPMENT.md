@@ -191,8 +191,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 ## Online play (Experimental)
 
-The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose. The other
-permissions are [below](#permissions-5103).
+The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose and the
+opt-in update check can reach GitHub. The other permissions, `android.permission.REQUEST_INSTALL_PACKAGES` for the
+update's Install among them, are [below](#permissions-5103).
 
 [Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
 at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through
@@ -915,7 +916,8 @@ tags `nakagawa-title` and `nakagawa`, at the info level. The launcher also write
 earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a file that reaches
 1 MiB is set aside the same way. That file has every line even on a device whose firmware keeps
 no info lines in its system log. A title started from the launcher writes to the run log the
-launcher names in the same `logs` folder.
+launcher names in the same `logs` folder. A long run's log takes about 21 MiB of storage at most:
+its middle reads as zeros (#3750).
 
 `adb install --abi arm64-v8a` installs the arm64 libraries instead, which an x86_64 Google APIs
 image runs through its ARM translation layer: a functional check of the arm64 build, not a
@@ -1163,7 +1165,9 @@ needs route B.
   check that the pad stays below it. Tap Cross, Pause and Resume after each change.
   A handheld with its own buttons and a home screen fixed
   to landscape keeps one rotation, its home screen's (`HANDHELD_LANDSCAPE` in the log: 0 or 8, or
-  -1 on other devices, which follow the user's setting, #5470).
+  -1 on other devices, which follow the user's setting, #5470). Its games start in that rotation
+  too, with no turn in between (#6103): start one twenty times with the device held so that its
+  sensor reads the other way round.
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
   then do it once more. Before the presenter replaced a lost surface, the demo in the emulator
   kept running unseen and did not draw again after returning. With that change (the Lifecycle
@@ -1500,7 +1504,9 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 
 | Permission | What uses it | When Android asks | If it is refused |
 | --- | --- | --- | --- |
-| `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
+| `INTERNET` | Online play ([above](#online-play-experimental)), Local play, and the launcher's own requests: the update check and download, news, cover art and the cheat database | Never: granted at install | Not applicable |
+| `REQUEST_INSTALL_PACKAGES` | **Settings > Updates**: **Install** hands the checked download to Android's installer (`AppUpdate`) | At the first **Install**, on Android's own page for apps that may install others | The update isn't installed. The download stays, and the page says what to do |
+| `ACCESS_NETWORK_STATE` | **Settings > Updates**: whether the connection may charge for data (`AppUpdate.connectionMayCharge`), so **Download** asks first there | Never: granted at install | Not applicable; when Android can't say, **Download** asks |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
 | `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
@@ -1550,12 +1556,10 @@ home-network address isn't recognized, because the launcher looks up no name: us
 behind a VPN can have such an address too. Android doesn't block that connection, but the text can't show it, so the
 launcher asks there as well and says only that Online play *may* not reach the server.
 
-Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
-there yet, so Settings offers **Download cover art** and **Show news** only while one is stored On, to turn it off.
-The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
-Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
-Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet. Network state belongs with the
-first download on Android, and vibration with a rumble feature, which no platform has.
+The launcher's own requests, the update check, news, cover art and the cheat database among them, go over the system's
+HTTPS client (`HttpsGet`), each only once the player chooses it or turned it on
+([#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102)). Vibration and Wi-Fi multicast, which #5103 also
+names, are not declared: nothing uses them yet, and vibration belongs with a rumble feature, which no platform has.
 
 ## What the device and the stores read
 

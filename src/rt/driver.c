@@ -40,6 +40,7 @@
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#include "state_direct.h"
 #ifdef SR_LITE_TITLE_DISC_ID
 #include "iso.h"
 #endif
@@ -1195,6 +1196,11 @@ have_image:;
          * program keeps the open device. A run without the scheduler (below) opens the device
          * at its first audio call. */
         (void)sr_audio_init();
+#ifdef SR_SDL3VK
+        /* SR_DIRECT_STATE=1 (state_direct.h): the scheduler saves or loads the running guest. The
+         * headless gate and this file's own harnesses build without the subsystems it holds. */
+        sr_direct_state_install(1);
+#endif
 #ifdef NK_PORT_API
         /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
          * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
@@ -1280,6 +1286,9 @@ have_image:;
         nk_port_refuse_direct_run();
         driver_run_teardown();
         return driver_run_end(2, "a port's own code needs a run with the scheduler");
+#endif
+#ifdef SR_SDL3VK
+        sr_direct_state_install(0);   /* asked for: the game would start at its beginning and say nothing */
 #endif
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {

@@ -112,6 +112,42 @@ ahead of time without a load address and laid out only when the game loads it
   `PSP_SMEM_Low` does -- relocates the image with the project PRX loader, clears its
   BSS, binds the translation at that base and registers the module's exports. The
   bound image is the only dispatch and fetch authority for its range.
+  `sceKernelLoadModuleBufferUsbWlan` places a module from guest memory the same way
+  (#2640; PPSSPP-derived, not PSP-measured). The buffer must hold exactly the bytes of
+  a file the build translated, by size and SHA-256. The build records the decrypted
+  file, so a buffer that holds a module as the disc keeps it, encrypted, is refused.
+- **Second instance.** A module the game loads again while it is loaded gets a new UID
+  and an image of its own, as a PSP-3000 measures (PSP-HLE-MODULE-NOSTART-001 and
+  PSP-HLE-MODULE-RESULT-001, #3974).
+  Its one translation is bound to both images. The generated bodies name every address
+  through one base variable, so from the second image on that variable belongs to the
+  running guest thread: whatever enters a body from outside its module names the image
+  that holds it (`sr_module_enter`), and the scheduler swaps the variable with the
+  thread. Generated code does not change. A run that never loads a module twice pays one
+  test of a counter for each entry and one of a saved pointer for each return. Unloading
+  one instance leaves the others
+  bound and in place. What the second instance may do follows the kernel's module
+  manager and loader core, read from uOFW at
+  `f7b0623168842f02cddbdbf9437ac0c2380c51c8` (`modulemgr.c`, `ModuleRegisterLibraries`;
+  `loadcore.c`, `doRegisterLibrary`; `module.c`, `sceKernelAssignModule`) and not
+  measured; PPSSPP has none of these checks:
+  - A loaded module whose attribute is exactly `0x0002` (a single load and nothing else)
+    refuses another module of its internal name with `0x80020139`.
+  - A started instance holds the module's library names. Another instance loads, but its
+    start is refused with `0x8002013B` and runs nothing until the holder has stopped.
+  - A module with no named library starts beside itself (measured), and so does one whose
+    libraries are all weak (attribute `0x0002` of the library); those stay with the
+    instance that registered them first.
+
+  An import of the module's functions runs the started instance that holds the library. An
+  import of one of its variables stays with the first loaded instance and passes to the next
+  one when that unloads. Two other designs cost more:
+  - *A base for each instance in generated code* (a second compiled copy, or a base read
+    through `CpuState`) changes the code of every runtime-placed module. A copy also has
+    to be chosen when the game is built, and doubles that module's compile time and size.
+  - *The interpreter for the second image* would run only what the interpreter floor
+    covers, so a second instance would stop at its first unsupported instruction, after
+    the game was told that the load succeeded.
 - **Lifecycle.** `module_start` and `module_stop` each run with the module's own `$gp`
   on a scheduler-managed guest thread of their own, which gets a copy of the
   `arglen`/`argp` block on its stack; the caller waits for that thread, the runtime
@@ -131,7 +167,8 @@ ahead of time without a load address and laid out only when the game loads it
   frees the image. When two resident modules export one NID, each keeps its own
   registration: a second provider that is only loaded, fails to start or unloads leaves
   the running one linked (#5333). Of two started providers the later loaded one answers,
-  which is not measured. PSP-3000 measurement #1106
+  which is not measured; two instances of one module follow the rule under Second instance.
+  PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain
   intact; a ready/running continuation into the image is refused with a named
   synthetic `NOT_IMPLEMENTED` result. The entries' results follow pspautotests recordings made
@@ -146,16 +183,21 @@ ahead of time without a load address and laid out only when the game loads it
 - **Memory policy.** Nothing is reserved for modules at build time and modules need
   not fit together; a main image must lie inside user memory, and a load the
   partition cannot hold fails at run time with `SCE_KERNEL_ERROR_NO_MEMORY`.
+  The runtime's own tables are not the PSP's memory: a full one is a named boundary, or
+  stops the run by name, and is never reported as `NO_MEMORY` (#4614).
 - **Named boundaries.** A module the build did not translate, a staged file that is
-  not the translated one, a module codegen could not translate (for example one
-  with GPREL16 relocations), a second live instance of one translation, and a load
-  option asking for another partition fail closed with `SCE_KERNEL_ERROR_NOTIMP` and
-  a `GUEST_MODULE_BOUNDARY` line. A relocatable module with `PSP_SMEM_High`
+  not the translated one, a buffer that holds no translated file, a module codegen
+  could not translate (for example one with GPREL16 relocations), a second instance of
+  a fixed-address module, and a load option asking for another partition fail closed
+  with `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY` line. So does a second
+  instance once 16 modules have been loaded twice in a run, and a module whose variables
+  the linker has no room for. A relocatable module with `PSP_SMEM_High`
   placement is placed through `alloc_block_high`, and is refused only when the
   partition base lies below the runtime stacks.
 
-Remaining work on this path: one translation binds one live
-image, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
+Remaining work on this path: the kernel's rule that a library name is registered once is
+applied to two instances of one module but not to two different modules, fixed
+`PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near
 the top of user memory instead of partition blocks, so the allocator neither
 counts nor avoids them. Package-local `sceKernelLoadExec` is limited to required,

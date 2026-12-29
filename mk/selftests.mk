@@ -485,8 +485,8 @@ dialog-ui-selftest:
 # unset and must never be committed. No game inputs required.
 
 atrac3p-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_selftest.exe \
 		tests/native/atrac3p_selftest.c $(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
 	$(BUILD_DIR)/atrac3p_selftest.exe
@@ -499,8 +499,8 @@ atrac3p-selftest:
 # no fixtures required. With NK_PCM_WAV_DIR=<dir> it also writes the decoded canary
 # PCM there as WAV files (tests/native/pcm_wav_dump.c), to listen to while debugging.
 atrac3p-bridge-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil -Itests/native $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil -Itests/native $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_bridge_selftest.exe \
 		tests/native/atrac3p_bridge_selftest.c src/rt/atrac3p_bridge.c src/rt/perf.c tests/native/pcm_wav_dump.c \
 		$(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
@@ -515,8 +515,8 @@ atrac3p-bridge-selftest:
 ATRAC3P_TITLE ?= place_game_here/EXTRACTED/PSP_GAME/USRDIR/data/sound/bgm/bgm_title.sgb
 
 atrac3p-title-accept:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_title_accept.exe \
 		src/rt/atrac3p_title_accept.c src/rt/atrac3p_bridge.c src/rt/perf.c \
 		$(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
@@ -908,7 +908,9 @@ PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/driver.o $(HLE_OBJS) $(BUIL
 # pattern the executable HLE harness uses), so the player's source boundary stays testable
 # without mounting an image.  Kept as a second pass rather than folded into the list above
 # so the canonical filter-out tail stays byte-identical for tools/test_build_truth.py.
-PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_mods.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
+# state_direct.o, which driver.c alone starts, goes with driver.o: it calls every HLE file, the
+# focused link below has six, and the Windows linker asks for those names though nothing uses it.
+PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_mods.o $(BUILD_DIR)/iso_unavailable.o $(BUILD_DIR)/state_direct.o,$(PSMF_MEDIA_RUNTIME_OBJS))
 
 # The link's object list goes through a response file. The shell silently drops the tail of a
 # command longer than about 8191 bytes, and an absolute BUILD_ROOT puts 55 object paths on the
@@ -1064,7 +1066,7 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 
 # The shared inputs, in link order: every runtime source, then the objects other rules build.
 HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
-	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
+	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/vfpu_tables.c \
 	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c
 HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
@@ -1107,8 +1109,8 @@ endef
 
 # The thread selftest and its variants (the dialog renderer's, the AOT boundary's) each keep their
 # own objects, so switching between them relinks without recompiling.
-HLE_THREAD_SELFTEST_CFLAGS = $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
-	$(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_THREAD_SELFTEST_CFLAGS = $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
+	$(HLE_SELFTEST_CODE_FLAGS)
 HLE_THREAD_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/$(basename $(notdir $(HLE_THREAD_SELFTEST_BIN)))$(if $(HLE_AOT_BOUNDARY_DEFINE),-aot-boundary)
 HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SELFTEST_LINK_INPUTS)
 HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
@@ -1193,7 +1195,7 @@ hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAK
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
 # Each configuration compiles its objects beside the others' (see hle-thread-selftest-build); its
 # compile record runs the configuration tool first and holds the header it writes.
-HLE_TITLE_SELFTEST_CFLAGS = $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_TITLE_SELFTEST_CFLAGS = $(HLE_INCLUDES) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_SELFTEST_CODE_FLAGS)
 HLE_TITLE_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/hle-title-$(HLE_TITLE_CONFIG)
 HLE_TITLE_SELFTEST_INPUTS := tests/native/hle_thread_selftest.c $(HLE_SELFTEST_LINK_INPUTS)
 HLE_TITLE_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_TITLE_SELFTEST_OBJ_DIR),$(HLE_TITLE_SELFTEST_INPUTS))
@@ -1254,14 +1256,14 @@ $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER)
 #   -Wno-infinite-recursion: a generated guest loop in smoke_recomp_0.c ends in a dead tail call after an unconditional branch.
 #   -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign: FFmpeg n4.4 ATRAC3/ATRAC3+ subset sources in src/rt/atrac3p; import deltas are documented there.
 $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) -DSR_PSP_ORACLE_SMOKE \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) -DSR_PSP_ORACLE_SMOKE \
 		-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers \
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
 		-I"$(PSP_ORACLE_SMOKE_DIR)" $(LDFLAGS) \
 		$(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o "$(PSP_ORACLE_SMOKE_EXE)" \
 		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
-		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
+		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c \
 		"$(PSP_ORACLE_SMOKE_DIR)/smoke_entry.c" "$(PSP_ORACLE_SMOKE_DIR)/smoke_recomp_0.c" $(LIBS)
@@ -1473,6 +1475,12 @@ HIDDEN_WINDOW_TARGETS := \
 	gpu-texscale-selftest \
 	vram-view-identity-selftest
 $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
+
+# Mesa's software Vulkan driver compiles every pipeline with LLVM, which is nearly all of a run's time there. Without LLVM's
+# optimization passes (GALLIVM_PERF=nopt) gpu-coherence-selftest's write-mask leg took a fifth of the time and drew the same
+# pixels. No other driver reads the variable, and one set in the shell stays. Hosted CI runs the two targets named here on
+# that driver as well.
+$(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export GALLIVM_PERF ?= nopt
 
 # gpu-coherence-selftest — Vulkan-backed production-path regression for CPU writes that
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
@@ -1702,6 +1710,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 4 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case wide-stride
@@ -1723,6 +1737,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --twin native --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
+	$(GPU_COHERENCE_RUN) --scale 1 --case mip-scale --twin-key off --tex-scale 2
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-scale --twin-key off --tex-scale 2
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-sheet
@@ -2275,10 +2291,9 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
 # sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
-# psp.frag's integer texel path off, so a linear texel comes from the sampler, 12 calls exactly one texel
+# psp.frag's integer texel path off, so a line's filter is picked from derivatives that a line's pixels don't have, 12 calls exactly one texel
 # per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
-# its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
-# with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
+# its vertices' texture coordinates, and 15 sends clear-mode lines back to ge.c (#3249). Each builds its
 # own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the
 # target with status 77.
 gpu-line-mutants: shader-verify $(RT_GE_O)
@@ -2294,11 +2309,11 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
 			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
-			11) kill="lines\]: tex-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			11) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \
-			15) kill="lines\]: clear-8888 list took the software fallback for 0 primitives";; \
+			15) kill="lines\]: clear-8888 list took the software fallback for 160 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \
@@ -2456,6 +2471,8 @@ gpu-mips-selftest: shader-verify $(RT_GE_O)
 	@$(call gpu_mips_run,--scale 4,scale 4)
 	@$(call gpu_mips_run,--scale 2,scale 2)
 	@$(call gpu_mips_run,--scale 1,scale 1)
+	@$(call gpu_mips_run,--scale 1 --ace '$(GPU_MIPS_LINE);af=0;texscale=2',guest mips 1)
+	@$(call gpu_mips_run,--scale 4 --ace '$(GPU_MIPS_LINE);af=0;texscale=2',guest mips 4)
 	@$(call gpu_mips_run,--scale 4 --ace '$(GPU_MIPS_LINE);af=16;mips=on',scale 4 af 16)
 	@$(call gpu_mips_run,--scale 4 --ace '$(GPU_MIPS_LINE);af=0',scale 4 mips off)
 
@@ -2672,9 +2689,10 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 # one colour (shallow, steep, four texels, two) draw without a ribbed row; a rewritten page draws its
 # new tile, never the old, also when the rewrite misses the bytes the cache's content hash samples; more new rectangles than the per-present count are rebuilt over two presents;
 # no guest byte changes. At render scale 1 the setting is idle. The key off is byte-identical: one scene drawn
-# in an authentic run, in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and
-# decodes nothing and has one picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the
-# hash can tell. In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
+# in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and decodes nothing and has one
+# picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the hash can tell. An authentic run rebuilds
+# nothing either; above 1x its picture is another, because Ace filters finer there (ge_gpu.c psp_exact). At 1x an Ace run
+# with every option off must draw the authentic run's picture, bit for bit. In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
 # not vacuous. Exit 77 (SKIP) without Vulkan.
 GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_SELFTEST -DSR_GPU_GLYPH_SELFTEST \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
@@ -2701,9 +2719,19 @@ gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	done; \
 	h() { grep -a '^GLYPH-SCENE-HASH ' $(BUILD_DIR)/gpu_glyph_scene_$$1.log; }; \
 	a=$$(h authentic); b=$$(h absent); c=$$(h off); d=$$(h on); \
-	if [ -z "$$a" ] || [ "$$a" != "$$b" ] || [ "$$a" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (authentic '$$a', no key '$$b', glyphs=off '$$c')"; exit 1; fi; \
-	if [ -z "$$d" ] || [ "$$d" = "$$a" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
-	echo "PASS gpu-glyph-selftest key-off: the same picture authentic, with no glyphs key and with glyphs=off ($$a); glyphs=on differs ($$d)"
+	if [ -z "$$a" ] || [ -z "$$b" ] || [ "$$b" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (no key '$$b', glyphs=off '$$c'; authentic '$$a')"; exit 1; fi; \
+	if [ -z "$$d" ] || [ "$$d" = "$$b" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
+	echo "PASS gpu-glyph-selftest key-off: the same picture with no glyphs key and with glyphs=off ($$b); glyphs=on differs ($$d)"
+	@for run in "authentic:--authentic" "absent:--scene-hash --glyphs absent"; do \
+		name=$${run%%:*}; args=$${run#*:}; rc=0; \
+		$(BUILD_DIR)/gpu_glyph_selftest.exe $$args --scale 1 > $(BUILD_DIR)/gpu_glyph_scene1_$$name.log 2>&1 || rc=$$?; \
+		if [ $$rc -eq 77 ]; then echo "SKIP gpu-texscale gpu-glyph-selftest scene $$name at 1x (exit 77; the reason is printed above)"; exit 0; \
+		elif [ $$rc -ne 0 ]; then cat $(BUILD_DIR)/gpu_glyph_scene1_$$name.log; echo "FAIL gpu-glyph-selftest scene $$name at 1x (exit $$rc)"; exit $$rc; fi; \
+	done; \
+	h() { grep -a '^GLYPH-SCENE-HASH ' $(BUILD_DIR)/gpu_glyph_scene1_$$1.log; }; \
+	a=$$(h authentic); b=$$(h absent); \
+	if [ -z "$$a" ] || [ "$$a" != "$$b" ]; then echo "FAIL gpu-glyph-selftest all off at 1x: an Ace run with every option off draws another picture ('$$b') than an authentic one ('$$a')"; exit 1; fi; \
+	echo "PASS gpu-glyph-selftest all off at 1x: an Ace run with every option off draws an authentic run's picture ($$a)"
 
 # gpu-glyph-mutant - the selftest above built with one guard removed per build, each of which must fail
 # the cell that names it: no entry-content check on a bound tile (rewrite), tiles keyed on the cache's sampled
@@ -3077,7 +3105,7 @@ selftest:
 # the backend this build selects: Media Foundation on Windows, the FFmpeg subset where
 # H264_FFMPEG=1. With neither, h264_null.c fails closed and the decode cases report SKIP.
 videocodec-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(H264_SUB_OBJS)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/videocodec_selftest.exe \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/videocodec_selftest.exe \
 		tests/native/videocodec_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c \
 		src/rt/psmf_producer.c src/rt/h264_null.c src/rt/h264_mf.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) $(PSMF_MEDIA_LIBS) -lm

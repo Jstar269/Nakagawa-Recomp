@@ -4259,7 +4259,8 @@ jobs:
     # 13 to 22 minutes there) and the slowest passes of player and cosim (13.6 and 16.0)
     # were closer to their limits than to half of them: each limit is now about
     # twice its group's slowest successful run, routes 50, cosim 35, player 30. The launcher's
-    # 699 window tests then took 22 minutes and player ran into its 30 (#6159), so it has 60.
+    # 699 window tests then took 22 minutes and player ran into its 30 (#6159), so it has 60;
+    # routes has 85, since its passes took up to 44.2 minutes then (#6195).
     # smoke-ladder-fuzz holds 45 more than its 75 for the package tests of a nightly or manual run (#5734), so 120.
     strategy:
       fail-fast: false
@@ -4276,7 +4277,7 @@ jobs:
             timeout: 85
           - group: routes
             parts: [routes]
-            timeout: 50
+            timeout: 85
           - group: cosim
             parts: [cosim]
             timeout: 35

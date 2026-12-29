@@ -10,7 +10,7 @@
  * encode and write); each kind is taken only by its own take call.
  */
 #include "tex_scale.h"
-#include "tex_mips.h"   /* the levels a texture pack's image does not bring */
+#include "tex_mips.h"   /* a level's size, and the levels a texture pack's image does not bring */
 
 #include "../../../third_party/xbrz/xbrz.h"
 #include "../vfpu_tables.h"   /* sr_vfpu_hmac_sha256: the soft-shadow texture digest */
@@ -179,11 +179,26 @@ static inline int edge(int i, int n, int clamp) {
     return i < 0 ? i + n : i;
 }
 
-int nk_tex_scale_image(const uint32_t *rgba, int w, int h, int factor, int clamp_u, int clamp_v,
-                       uint32_t *out) {
+/* Stack the levels vertically. Each has its own two rows and columns of neighbours
+ * on every side, so the one xBRZ pass sees each level as if it were alone. */
+static int atlas_height(int h, unsigned levels) {
+    int rows = 0;
+    for (unsigned l = 0; l < levels; l++) rows += nk_tex_mips_dim(h, l) + 2 * PAD;
+    return rows;
+}
+
+size_t nk_tex_scale_texels(int w, int h, unsigned levels) {
+    size_t n = 0;
+    for (unsigned l = 0; l < levels; l++)
+        n += (size_t)nk_tex_mips_dim(w, l) * nk_tex_mips_dim(h, l);
+    return n;
+}
+
+static int scale_chain(const uint32_t *rgba, int w, int h, int factor, int clamp_u, int clamp_v,
+                       unsigned levels, uint32_t *out) {
     if (factor < 2 || factor > NK_TEX_SCALE_MAX || w <= 0 || h <= 0) return 0;
-    const int pw = w + 2 * PAD, ph = h + 2 * PAD;
-    uint32_t *src = (uint32_t *)malloc((size_t)pw * (size_t)ph * sizeof(uint32_t));
+    const int pw = w + 2 * PAD, ph = atlas_height(h, levels);
+    uint32_t *src = (uint32_t *)calloc((size_t)pw * ph, sizeof(uint32_t));
     uint32_t *big = (uint32_t *)malloc((size_t)pw * (size_t)ph * (size_t)factor * (size_t)factor *
                                        sizeof(uint32_t));
     if (!src || !big) {
@@ -191,24 +206,38 @@ int nk_tex_scale_image(const uint32_t *rgba, int w, int h, int factor, int clamp
         free(big);
         return 0;
     }
-    for (int y = 0; y < ph; y++) {
-        const uint32_t *row = rgba + (size_t)edge(y - PAD, h, clamp_v) * (size_t)w;
-        for (int x = 0; x < pw; x++)
-            src[(size_t)y * pw + x] = swap_rb(row[edge(x - PAD, w, clamp_u)]);
-    }
-    /* Only the rows kept below: xBRZ still reads the pad rows around the stripe as neighbours. */
-    int ok = nk_xbrz_scale(factor, src, big, pw, ph, NULL, PAD, PAD + h);
-    if (ok) {
-        const size_t bw = (size_t)pw * (size_t)factor, ow = (size_t)w * (size_t)factor;
-        for (size_t y = 0; y < (size_t)h * (size_t)factor; y++) {
-            const uint32_t *in = big + (y + (size_t)PAD * factor) * bw + (size_t)PAD * factor;
-            uint32_t *o = out + y * ow;
-            for (size_t x = 0; x < ow; x++) o[x] = swap_rb(in[x]);
+    int top = 0;
+    for (unsigned l = 0; l < levels; l++) {
+        const int lw = nk_tex_mips_dim(w, l), lh = nk_tex_mips_dim(h, l);
+        for (int y = 0; y < lh + 2 * PAD; y++) {
+            const uint32_t *row = rgba + (size_t)edge(y - PAD, lh, clamp_v) * lw;
+            for (int x = 0; x < lw + 2 * PAD; x++)
+                src[(size_t)(top + y) * pw + x] = swap_rb(row[edge(x - PAD, lw, clamp_u)]);
         }
+        rgba += (size_t)lw * lh;
+        top += lh + 2 * PAD;
+    }
+    int ok = nk_xbrz_scale(factor, src, big, pw, ph, NULL, PAD, ph - PAD);
+    top = PAD;
+    for (unsigned l = 0; ok && l < levels; l++) {
+        /* Vulkan halves the scaled size. Once a guest axis reaches one texel,
+         * its repeated copies may need fewer than factor samples. */
+        const unsigned ow = nk_tex_mips_dim(w * factor, l), oh = nk_tex_mips_dim(h * factor, l);
+        const size_t bw = (size_t)pw * factor;
+        for (unsigned y = 0; y < oh; y++) {
+            const uint32_t *in = big + (y + (size_t)top * factor) * bw + PAD * factor;
+            for (unsigned x = 0; x < ow; x++) *out++ = swap_rb(in[x]);
+        }
+        top += nk_tex_mips_dim(h, l) + 2 * PAD;
     }
     free(src);
     free(big);
     return ok;
+}
+
+int nk_tex_scale_image(const uint32_t *rgba, int w, int h, int factor, int clamp_u, int clamp_v,
+                       uint32_t *out) {
+    return scale_chain(rgba, w, h, factor, clamp_u, clamp_v, 1, out);
 }
 
 /* ---- jobs ---------------------------------------------------------------------------------- */
@@ -220,9 +249,9 @@ typedef struct {
     uint64_t seq;
     uint64_t serial, hash;
     int w, h, factor, clamp_u, clamp_v;
-    int image_w, image_h, levels;   /* the result: a scale's w*factor x h*factor, one level */
+    int image_w, image_h, levels;   /* the result: a scale's w*factor x h*factor */
     int given;       /* an image job (nk_tex_scale_submit_image): the levels dst holds from the start */
-    uint32_t *src;   /* w x h, owned while QUEUED/RUNNING; NULL for an image job */
+    uint32_t *src;   /* the texture's levels, one after another, owned while QUEUED/RUNNING; NULL for an image job */
     uint32_t *dst;   /* the result, owned while DONE; an image job's from the start */
     int failed;
     uint64_t host;   /* host bytes counted against NK_TEX_SCALE_HOST_MB while the slot is not FREE */
@@ -260,12 +289,19 @@ uint64_t nk_tex_scale_image_bytes(int w, int h, int levels) {
     return texels * 4u;
 }
 
+/* Host bytes of a scale's job: its texture, its result, and scale_chain's two padded buffers, live while it runs. */
+static uint64_t chain_bytes(int w, int h, int factor, unsigned levels) {
+    if (factor < 2 || factor > NK_TEX_SCALE_MAX || w <= 0 || h <= 0 ||
+        w > NK_TEX_SCALE_MAX_DIM / factor || h > NK_TEX_SCALE_MAX_DIM / factor ||
+        !levels || (levels > 1 && levels > nk_tex_mips_levels(w, h)))
+        return 0;
+    const uint64_t padded = (uint64_t)(w + 2 * PAD) * atlas_height(h, levels);
+    return 4u * (nk_tex_scale_texels(w, h, levels) + nk_tex_scale_texels(w * factor, h * factor, levels) +
+                 padded * (1u + factor * factor));
+}
+
 uint64_t nk_tex_scale_job_bytes(int w, int h, int factor) {
-    if (factor < 2 || factor > NK_TEX_SCALE_MAX || w <= 0 || h <= 0) return 0;
-    /* nk_tex_scale_image's padded source and xBRZ's padded result, live while the job runs */
-    const uint64_t padded = (uint64_t)(w + 2 * PAD) * (uint64_t)(h + 2 * PAD) * 4u *
-                            (1u + (uint64_t)factor * (uint64_t)factor);
-    return (uint64_t)w * (uint64_t)h * 4u * (1u + (uint64_t)factor * (uint64_t)factor) + padded;
+    return chain_bytes(w, h, factor, 1);
 }
 
 /* A scale job's work, touching no shared state (a worker runs it outside s_mx): the result, or
@@ -283,9 +319,9 @@ static uint32_t *scale_job_pixels(const Job *j, uint64_t *spent) {
         *spent = SDL_GetTicksNS() - t0;
         return j->dst;
     }
-    const size_t n = (size_t)j->w * (size_t)j->h * (size_t)j->factor * (size_t)j->factor;
+    const size_t n = nk_tex_scale_texels(j->w * j->factor, j->h * j->factor, j->levels);
     uint32_t *dst = (uint32_t *)malloc(n * sizeof(uint32_t));
-    if (dst && !nk_tex_scale_image(j->src, j->w, j->h, j->factor, j->clamp_u, j->clamp_v, dst)) {
+    if (dst && !scale_chain(j->src, j->w, j->h, j->factor, j->clamp_u, j->clamp_v, j->levels, dst)) {
         free(dst);
         dst = NULL;
     }
@@ -439,28 +475,32 @@ static Job *room_for(uint64_t host) {
 }
 
 int nk_tex_scale_can_submit(int w, int h, int factor) {
-    if (factor < 2 || factor > NK_TEX_SCALE_MAX || w <= 0 || h <= 0) return 0;
-    if (!ensure_started()) return 0;
-    SDL_LockMutex(s_mx);
-    /* A scale's figure, more than a finished image's: told yes, either submit is taken. */
-    const int room = room_for(nk_tex_scale_job_bytes(w, h, factor)) != NULL;
-    SDL_UnlockMutex(s_mx);
-    return room;
+    return nk_tex_scale_can_submit_chain(w, h, factor, 1);
+}
+
+int nk_tex_scale_can_submit_chain(int w, int h, int factor, unsigned levels) {
+    const uint64_t host = chain_bytes(w, h, factor, levels);
+    return host && nk_tex_scale_can_submit_work(host);
 }
 
 int nk_tex_scale_submit(uint64_t serial, uint64_t hash, const uint32_t *rgba, int w, int h,
                         int factor, int clamp_u, int clamp_v) {
-    if (factor < 2 || factor > NK_TEX_SCALE_MAX || w <= 0 || h <= 0) return 0;
-    if (!ensure_started()) return 0;
+    return nk_tex_scale_submit_chain(serial, hash, rgba, w, h, factor, clamp_u, clamp_v, 1);
+}
+
+int nk_tex_scale_submit_chain(uint64_t serial, uint64_t hash, const uint32_t *rgba, int w, int h,
+                              int factor, int clamp_u, int clamp_v, unsigned levels) {
+    const uint64_t host = chain_bytes(w, h, factor, levels);
+    if (!host || !rgba || !ensure_started()) return 0;
     SDL_LockMutex(s_mx);
-    const uint64_t host = nk_tex_scale_job_bytes(w, h, factor);
     Job *j = room_for(host);
     if (!j) {
         s_stats.refused_full++;
         SDL_UnlockMutex(s_mx);
         return 0;
     }
-    j->src = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+    const size_t bytes = nk_tex_scale_texels(w, h, levels) * sizeof(uint32_t);
+    j->src = (uint32_t *)malloc(bytes);
     if (!j->src) {
         SDL_UnlockMutex(s_mx);
         return 0;
@@ -469,13 +509,13 @@ int nk_tex_scale_submit(uint64_t serial, uint64_t hash, const uint32_t *rgba, in
     j->host = host;
     j->run = NULL;
     j->ctx = NULL;
-    memcpy(j->src, rgba, (size_t)w * (size_t)h * sizeof(uint32_t));
+    memcpy(j->src, rgba, bytes);
     j->serial = serial;
     j->hash = hash;
     j->w = w; j->h = h; j->factor = factor;
     j->clamp_u = clamp_u; j->clamp_v = clamp_v;
     j->image_w = w * factor; j->image_h = h * factor;
-    j->levels = 1;
+    j->levels = (int)levels;
     j->given = 0;
     j->dst = NULL;
     j->failed = 0;
@@ -653,13 +693,18 @@ int nk_tex_scale_on_worker(void) {
     return 0;
 }
 
-int nk_tex_scale_take(NkTexScaleResult *out) {
+int nk_tex_scale_take(NkTexScaleResult *out) { return nk_tex_scale_take_fit(out, UINT64_MAX); }
+
+int nk_tex_scale_take_fit(NkTexScaleResult *out, uint64_t limit) {
     memset(out, 0, sizeof(*out));
     if (!s_started) return 0;
+    int larger = 0;
     SDL_LockMutex(s_mx);
     for (;;) {
         Job *j = oldest_of(JOB_DONE, 1);
         if (!j) break;
+        larger = !j->failed && j->dst && nk_tex_scale_image_bytes(j->image_w, j->image_h, j->levels) > limit;
+        if (larger) break;
         j->state = JOB_FREE;
         const uint64_t host = j->host;
         s_host_bytes = host > s_host_bytes ? 0 : s_host_bytes - host;
@@ -679,7 +724,7 @@ int nk_tex_scale_take(NkTexScaleResult *out) {
         return 1;
     }
     SDL_UnlockMutex(s_mx);
-    return 0;
+    return -larger;
 }
 
 void nk_tex_scale_release(NkTexScaleResult *res) {

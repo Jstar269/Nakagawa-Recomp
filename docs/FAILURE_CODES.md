@@ -539,11 +539,15 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
 | `UPDATE_INSTALL_PATH` | player | The path of the new version's folder, or of a file in it, is too long. |
+| `UPDATE_INSTALL_PERMISSION` | player | Android: the player was sent to the setting that lets Nakagawa install its update; Install works once it is on. |
+| `UPDATE_INSTALL_CANCELLED` | player | Android: the player declined the update on Android's prompt. Nothing was changed. |
+| `UPDATE_INSTALL_NOT_THIS_APP` | player | Android: the downloaded APK is not this app, or another certificate signed it (a debug or self-built copy is), so Android would not install it over this copy. |
+| `UPDATE_INSTALL_REFUSED` | player | Android did not install the update, or Nakagawa's window was not open to ask from. Nothing was changed. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
-| `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |
+| `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, the Linux archive or the Android APK; the code keeps its first name). |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
-| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows and Linux x86-64. |
+| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows, Linux and Android, Install on Windows, Linux x86-64 and Android. |
 | `UPDATE_PROXY_SIGN_IN` | player | The network's proxy asks for a sign-in (HTTP 407), which Nakagawa cannot give. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |

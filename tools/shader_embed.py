@@ -110,7 +110,8 @@ def compile_shader(
 #  - clip-space depth runs from -1 to 1, and `precise` goes: neither language has it, and the
 #    vertex route it keeps in step with (psp_tnl.vert) is the Vulkan renderer's;
 #  - dFdxFine and dFdyFine become dFdx and dFdy, whose precision the driver chooses;
-#  - bitfieldExtract, which neither language has, becomes GL_BITS_AT below.
+#  - bitfieldExtract, umulExtended and ldexp, which neither language has, become the functions of
+#    GL_BITS_AT and GL_WIDE below.
 # A `flat` varying comes from a triangle's first vertex on Vulkan and from its last on OpenGL, so an
 # OpenGL renderer submits B, C, A: psp.frag reads v_vtxa as vertex A.
 # Each rewrite must apply exactly as often as it says, so an edit that adds or removes a match is
@@ -128,20 +129,31 @@ GL_BITS_AT = "".join(
     f"{kind} bits_at({kind} value, int offset, int bits) {{\n"
     f"    return bits == 0 ? {zero} : (value << (32 - offset - bits)) >> (32 - bits);\n}}\n"
     for kind, zero in (("int", "0"), ("uint", "0u")))
+# GLSL 4.50's umulExtended for two values at once, from 16-bit halves whose products and sums fit in
+# 32 bits, and its ldexp for a value whose result stays a normal number.
+GL_WIDE = (
+    "void umul_wide(uvec2 a, uvec2 b, out uvec2 hi, out uvec2 lo) {\n"
+    "    uvec2 al = a & 0xFFFFu, ah = a >> 16, bl = b & 0xFFFFu, bh = b >> 16;\n"
+    "    uvec2 m = ah * bl + (al * bl >> 16), n = al * bh + (m & 0xFFFFu);\n"
+    "    hi = ah * bh + (m >> 16) + (n >> 16);\n"
+    "    lo = a * b;\n}\n"
+    "float scaled(float value, int by) { return value * uintBitsToFloat(uint(by + 127) << 23); }\n")
 GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
     "vert": (
         (r"^#version 450\n", "", 1),
-        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 7),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 8),
         (r"^precise gl_Position;\n", "", 1),
         (r"in_pos\.z \* \(1\.0 / 65535\.0\)", "in_pos.z * (2.0 / 65535.0) - 1.0", 1),
     ),
     "frag": (
-        (r"^#version 450\n", GL_BITS_AT, 1),
-        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 7),
+        (r"^#version 450\n", GL_BITS_AT + GL_WIDE, 1),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 8),
         (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
         (r"^layout\(push_constant\) uniform ", "layout(std140) uniform ", 1),
         (r"\bdFd([xy])Fine\(", r"dFd\1(", 4),
         (r"\bbitfieldExtract\(", "bits_at(", 6),
+        (r"\bumulExtended\(", "umul_wide(", 1),
+        (r"\bldexp\(", "scaled(", 1),
     ),
 }
 

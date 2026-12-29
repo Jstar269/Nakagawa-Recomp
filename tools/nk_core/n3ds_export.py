@@ -407,8 +407,12 @@ def users_own_size(destination: Path, places: Collection[str] = ()) -> int:
                if path.is_file())
 
 
-def _take_users_own(destination: Path, partial: Path, places: Collection[str]) -> None:
-    """Copy the user's own files from the last export into the new one, each to the same place."""
+def _take_users_own(destination: Path, partial: Path, places: Collection[str]) -> list[Path]:
+    """Copy the user's own files from the last export into the new one, each to the same place.
+
+    Returns their places. Each copy is on the drive before its read-only mark comes along.
+    """
+    taken: list[Path] = []
     for relative in users_own(destination, places):
         source, target = destination / relative, partial / relative
         folder = source.is_dir()
@@ -425,7 +429,11 @@ def _take_users_own(destination: Path, partial: Path, places: Collection[str]) -
                 "Move it out of the export folder, then build again.",
             )
         if not folder:
-            shutil.copy2(source, target)
+            shutil.copyfile(source, target)
+            _flush_file(target)
+            shutil.copystat(source, target)
+        taken.append(relative)
+    return taken
 
 
 def _replaced_mark(previous: Path) -> Path:
@@ -439,10 +447,56 @@ def _replaced_mark(previous: Path) -> Path:
 
 
 def _make_deletable(folder: Path) -> None:
-    """Clear the read-only flag that came along with a user's file; Windows would keep the file."""
-    for path in (folder, *folder.rglob("*")):
-        if not _is_link(path):
-            path.chmod(path.stat().st_mode | (stat.S_IRWXU if path.is_dir() else stat.S_IWUSR))
+    """Clear the read-only flag that came along with a user's file; Windows would keep the file.
+
+    A link, a folder junction included, is left as it is and not gone below: what it points to is
+    outside the folder (#6084).
+    """
+    if _is_link(folder):
+        return
+    folder.chmod(folder.stat().st_mode | (stat.S_IRWXU if folder.is_dir() else stat.S_IWUSR))
+    if folder.is_dir():
+        for path in folder.iterdir():
+            _make_deletable(path)
+
+
+def _flush_file(path: Path) -> None:
+    """Have the drive hold ``path``'s bytes, not only its cache (#6084)."""
+    with path.open("r+b") as opened:
+        os.fsync(opened.fileno())
+
+
+def _flush_folder(path: Path) -> None:
+    """Have the drive hold the names in ``path``. Windows has no handle on a folder for this."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _size_text(size: int) -> str:
+    for unit, factor in (("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)):
+        if size >= factor:
+            return f"{size / factor:.1f} {unit}"
+    return f"{size} B"
+
+
+def _folder_size(folder: Path) -> int:
+    """The bytes of the files in ``folder``, not counting what a link points to."""
+    total = 0
+    for path in folder.iterdir():
+        if _is_link(path):
+            continue
+        total += _folder_size(path) if path.is_dir() else path.stat().st_size
+    return total
+
+
+#: The note for an export no build deletes (#6084, the owner's wording of 2026-12-28).
+EARLIER_EXPORT_KEPT = ("An earlier export was kept in {folder} ({size}). "
+                       "Check it for saves or other files you want before deleting it.")
 
 
 def _restore_stopped_swap(destination: Path, move: Callable[[Path, Path], None]) -> None:
@@ -462,14 +516,26 @@ def write_sd_folder(content: SdContent, destination: Path,
     """
     parent = destination.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def name_kept(folder: Path) -> None:
+        try:
+            kept = _size_text(_folder_size(folder))
+        except OSError:
+            kept = "size not read"
+        log("N3DS_EARLIER_EXPORT_KEPT: " + EARLIER_EXPORT_KEPT.format(folder=folder, size=kept))
+
     _restore_stopped_swap(destination, move)
     for leftover in parent.glob(f".{destination.name}.p*-*"):
         if ".previous-" in leftover.name and not _replaced_mark(leftover).exists():
-            # The user made the folder again after a stopped swap.
-            log(f"N3DS_EARLIER_EXPORT_KEPT: {leftover}")
+            # The user made the folder again after a stopped swap, or a build was stopped after its
+            # swap and before its mark.
+            name_kept(leftover)
             continue
         # One that a program still has open waits for the next build.
         with contextlib.suppress(OSError):
+            if _is_link(leftover):  # the export folder the user made a link: only the link goes
+                leftover.unlink()
+                continue
             _make_deletable(leftover)
             shutil.rmtree(leftover)
     for mark in parent.glob(f".{destination.name}.replaced-*"):
@@ -488,7 +554,8 @@ def write_sd_folder(content: SdContent, destination: Path,
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
         (partial / EXPORT_LIST).write_text(json.dumps(places, indent=1) + "\n", encoding="utf-8")
-        _take_users_own(destination, partial, places)
+        _flush_file(partial / EXPORT_LIST)
+        taken = _take_users_own(destination, partial, places)
         size = sum(path.stat().st_size for path in (partial / "sd").rglob("*") if path.is_file())
         if destination.exists():
             move(destination, previous)
@@ -499,14 +566,32 @@ def write_sd_folder(content: SdContent, destination: Path,
                 move(previous, destination)
             raise
         if previous.exists():
-            with contextlib.suppress(OSError):  # without its mark it is kept
+            # The user's files and the swap reach the drive before the mark lets the old export go.
+            # Each folder on the way to a file holds the name of the next one.
+            try:
+                for folder in sorted({destination / above for relative in taken for above in relative.parents}
+                                     | {destination, parent}):
+                    _flush_folder(folder)
                 mark.touch()
+            except OSError:
+                if not mark.exists():   # with its mark there, the next build deletes it
+                    name_kept(previous)
+                return size
+            # The new export is whole on the drive from here. Without its mark there, an old one
+            # that a power cut left half deleted would be named as whole: the next build takes it.
+            try:
+                _flush_folder(parent)
+            except OSError:
+                return size
     finally:
         shutil.rmtree(partial, ignore_errors=True)
     if not mark.exists():
         return size
     with contextlib.suppress(OSError):
-        _make_deletable(previous)
+        if _is_link(previous):
+            previous.unlink()
+        else:
+            _make_deletable(previous)
     shutil.rmtree(previous, ignore_errors=True)
     if not previous.exists():
         with contextlib.suppress(OSError):

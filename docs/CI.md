@@ -269,6 +269,7 @@ limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `ro
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
 yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
+Windows `routes` has 85 since #6195: it passed in 42.8 and 44.2 minutes with #6159, close to its 50.
 A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers. Since #5734 the Windows
 `smoke-ladder-fuzz` group holds 120, its 75 and 45 for the package tests its `smoke` part runs nightly and on a manual run.
@@ -824,8 +825,9 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. A 40-pixel line that runs exactly between two pixels must be drawn,
-1000 strips with their corners on halves of a pixel must have no gap, and the pixel of a line shorter
+segments both leave is drawn twice. It also holds the 80 lines and strips of PSP-GE-EXACT-008 (#6057). A
+40-pixel line that runs exactly between two pixels must be drawn, 1000 strips with their corners on halves
+of a pixel must draw the pixels whose diamonds their segments leave, worked out a second way, and the pixel of a line shorter
 than a tenth of a pixel must lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds
 the Vulkan renderer to the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
@@ -1288,7 +1290,7 @@ line, depth along the line, the major-axis choice, the footprint's filter pick, 
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
-its texel point, and a clear-mode line drawn on the GPU with a sprite's clear state).
+its texel point, and clear-mode lines sent back to `ge.c`).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1545,8 +1547,8 @@ what `windows_runtime` tests. Its packages come as that job's do: current MSYS2 
 `setup-msys2`'s own cache. It has no compiler cache.
 
 Not required: `ci_required` neither needs nor reads it. It runs on the nightly schedule and on a manual
-run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. No hosted
-run has measured the job yet.
+run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. The first
+nightly run, on 28 December 2026, was green and took 17 minutes.
 
 It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
 part) and shows nothing about a real graphics card's driver.
@@ -1941,6 +1943,10 @@ A test that needs a tool the runners do not install, such as the `unicorn` packa
 compiler, says `NOT_RUN:` instead. Hosted CI runs it only where a step installs the tool, such as
 `native_tools`' `translation` part.
 Any other skip fails the shard too unless it is allowed ([Tests that may skip](#tests-that-may-skip)).
+
+The display smoke's save-state gate (`display-smoke-direct-state-run`) has the same two tiers. It saves at three points and loads twelve changed files
+in every run; a nightly or manual run, which it knows by `GITHUB_EVENT_NAME`, and `NK_TEST_TIER=full` save at about
+ninety. A merge-queue group runs the short form.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -3467,7 +3473,7 @@ developer runs locally, without private inputs:
   validates the guest ProgramImage, generates a public AOT package, launches it
   through the headless production runtime, and checks all seven named
   guest-service cases for each manifest. It runs in the `routes` part, in the
-  `routes` group (50 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
+  `routes` group (85 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
   builds and runtime launches. The guest bytes are built from the fixture's own
   `main.c` and `Makefile` by the profile-zero steps of the `guest_fixtures` job (pinned PSPDEV, checked
   against the committed `tests/fixtures/profile_zero/prebuilt/SHA256SUMS`) and downloaded

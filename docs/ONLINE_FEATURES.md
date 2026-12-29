@@ -96,9 +96,10 @@ nothing in the launcher or in a game connects, listens or sends, on the internet
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
-version. Check and Download work on Windows and, through the system's libcurl, on Linux; Install works on Windows
-and, through the system's tar, on Linux x86-64 (all three Experimental on Linux until run on a real Linux
-desktop). Elsewhere the player says so and points to the release page. It
+version. Check and Download work on Windows, through the system's libcurl on Linux, and through the system's own
+HTTPS client on Android; Install works on Windows, through the system's tar on Linux x86-64, and through the system
+installer on Android (Experimental on Linux until run on a real Linux desktop, and on Android until run on a
+device). Elsewhere the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
@@ -164,6 +165,19 @@ already are.
   links, a file written through a link, a tree nested 32 folders deep, a setuid player owned by another
   user, installed as a user namespace's root where the host allows one) with the system's own tar:
   `test_linux_install` in `tests/native/test_update_check.c`.
+- **Android (Experimental, #5102 parts 4 and 5).** The same check and download run over `HttpsURLConnection`
+  (`HttpsGet.java`, reached from `package_builder.c` through JNI): one anonymous request per hop, no redirects
+  followed by Java, the same host rule as Windows. A canceled request ends within about a tenth of a second, also
+  while the network holds it (#5211). The verified asset is the release's
+  `nakagawa-recomp-<version>-android-arm64.apk`. On a connection Android calls metered, or can't tell about,
+  DOWNLOAD first asks "This connection may charge for data. Download the update anyway?" and CANCEL fetches nothing
+  (#5103). INSTALL hands it to the system installer through a
+  `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
+  Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
+  Nakagawa to install apps; refusing leaves the app as it is. A file that fails a check is refused and removed.
+  Android 11 closes an app that gets this permission, so the card says what to do then. Android ends the whole app to
+  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs. The
+  new version removes the APK it was installed from when it starts.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
   without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
@@ -1029,8 +1043,9 @@ cover art again before release.
    **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
    the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
    the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give
-   it a libcurl of their own and send nothing. Not built: Android's client, which plugs into the same rule
-   (`package_http_open_following`).
+   it a libcurl of their own and send nothing. **Built** on Android (Experimental, #5102): `HttpsURLConnection`
+   behind JNI (`HttpsGet.java`), plugged into the same rule (`package_http_open_following`), GET only as on Linux.
+   Not built: macOS, where the player has no HTTPS transport.
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
    `tests/native/test_player_ui.py`, on recorded and synthetic answers, never the internet.

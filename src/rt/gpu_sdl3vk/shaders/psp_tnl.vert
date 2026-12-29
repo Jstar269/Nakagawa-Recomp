@@ -47,7 +47,7 @@ layout(location = 6) in uint  in_param;    /* record index, relative to gl_Insta
 
 /* GeTnlParams, as 32-bit words. Offsets (in words) follow the C struct. */
 layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; } tnl;
-#define P_WORDS    272
+#define P_WORDS    273
 #define P_WORLD    0
 #define P_VIEW     12
 #define P_PROJ     24
@@ -70,6 +70,7 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
 #define P_SPECEXP  174
 #define P_SEPARATE 175
 #define P_LIGHT    176
+#define P_WHOLEDEPTH 272
 #define L_WORDS    24     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3], spot, dir[3], exp, cut */
 
 layout(location = 0) noperspective out vec2  v_uv;
@@ -79,6 +80,7 @@ layout(location = 3) noperspective out vec4  v_color;
 layout(location = 4) flat out uvec4 v_uvbox;
 layout(location = 6) flat out vec2 v_vtxa;
 layout(location = 5) noperspective out vec3 v_highlight;
+layout(location = 7) flat out uvec4 v_plane[3];
 
 precise gl_Position;
 
@@ -224,6 +226,18 @@ float line_end_grid(float from_centre, float centre) {
     return s;
 }
 
+/* ge_shared.h ge_mapped_depth. Align both terms to the larger exponent. */
+float f24(float x) { return uintBitsToFloat(floatBitsToUint(x) & 0xffffff00u); }
+
+float mapped_depth(float z, float w, float scale, float centre) {
+    precise float ndc = f24(f24(z) * f24(div_rn(1.0, f24(w))));
+    precise float scaled = f24(ndc * scale);
+    uint e = clamp(floatBitsToUint(max(abs(scaled), abs(centre))) >> 23, 26u, 226u);
+    float bit = uintBitsToFloat((e - 15u) << 23), per = uintBitsToFloat((269u - e) << 23);
+    precise float sum = trunc(scaled * per) + trunc(centre * per);
+    return f24(sum * bit);
+}
+
 void main() {
     s_base = (in_param + uint(gl_InstanceIndex)) * uint(P_WORDS);
     const float k_inv255 = uintBitsToFloat(0x3b808081u);   /* 1.0f / 255.0f */
@@ -339,15 +353,14 @@ void main() {
 
     /* project_corner_cvtx */
     float inv_w = div_rn(1.0, clip.w);
-    precise float ndcx = clip.x * inv_w, ndcy = clip.y * inv_w, ndcz = clip.z * inv_w;
-    precise float sx = ndcx * pf(P_VP + 0) + pf(P_VP + 3) - pf(P_OFF + 0);
-    precise float sy = ndcy * pf(P_VP + 1) + pf(P_VP + 4) - pf(P_OFF + 1);
-    if (inv_w == 1.0) {
-        precise float fx = clip.x * pf(P_VP + 0), fy = clip.y * pf(P_VP + 1);
-        sx = line_end_grid(fx, pf(P_VP + 3)) - pf(P_OFF + 0);
-        sy = line_end_grid(fy, pf(P_VP + 4)) - pf(P_OFF + 1);
-    }
-    precise float szr = ndcz * pf(P_VP + 2) + pf(P_VP + 5);
+    float corner = uintBitsToFloat((floatBitsToUint(inv_w) + 0x40u) & 0xFFFFFF80u);   /* ge_corner_rw */
+    precise float ndcx = clip.x * corner, ndcy = clip.y * corner;
+    precise float fx = ndcx * pf(P_VP + 0), fy = ndcy * pf(P_VP + 1);
+    precise float sx = line_end_grid(fx, pf(P_VP + 3)) - pf(P_OFF + 0);
+    precise float sy = line_end_grid(fy, pf(P_VP + 4)) - pf(P_OFF + 1);
+    /* ge_shared.h ge_whole_depth, for a depth buffer that keeps it */
+    precise float ndcz = clip.z * inv_w, scaled = ndcz * pf(P_VP + 2), whole = scaled + pf(P_VP + 5);
+    precise float szr = pu(P_WHOLEDEPTH) != 0u ? whole : mapped_depth(clip.z, clip.w, pf(P_VP + 2), pf(P_VP + 5));
     float sz = szr < 0.0 ? 0.0 : szr > 65535.0 ? 65535.0 : szr;
     precise float uw = u * inv_w, vw = tv * inv_w;
 
@@ -359,6 +372,7 @@ void main() {
                        1.0);
     v_uv    = vec2(uw, vw);
     v_rw    = inv_w;
+    v_plane[2].w = 1u;   /* no CPU planes on this path */
     v_fog   = fog;
     v_color = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
                    div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
