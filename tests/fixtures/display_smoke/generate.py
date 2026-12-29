@@ -3614,7 +3614,8 @@ def _offscreen_run(command: list[str], env: dict[str, str | None], limit: float 
     })
     for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
                 "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK", "SR_DIRECT_STATE", "SR_DETERMINISTIC_SLICE_US",
-                "SR_GE_TIMING"):
+                "SR_GE_TIMING", "SR_WAIT_TIMING", "SR_NO2DZ", "SR_ALLOC_MAX", "SR_DIRECT_STATE_SKIP",
+                "SR_DIRECT_STATE_INSIDE", "SR_DIRECT_STATE_IMAGE"):
         run_env.pop(key, None)
     for key, value in env.items():
         if value is None:
