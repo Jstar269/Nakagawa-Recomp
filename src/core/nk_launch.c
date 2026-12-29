@@ -3478,6 +3478,12 @@ static bool launch_relays_output(NkLaunchSession *session) {
 }
 
 static NkResult launch_start_child(NkLaunchSession *session) {
+    if (nk_platform_external_path_too_long(session->executable_path, false) ||
+        nk_platform_external_path_too_long(session->working_directory, false)) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "Choose a shorter game folder so the game program path fits in 259 characters.");
+        return NK_ERROR_PATH_TOO_LONG;
+    }
     if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
         snprintf(session->last_error, sizeof(session->last_error),
                  "iso_path is not NUL-terminated within its native field.");

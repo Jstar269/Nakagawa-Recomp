@@ -62,8 +62,6 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
         3, "its own wide-character file calls and POSIX feature macros"),
     "src/core/nk_disc_expand_main.c": (
         2, "a tool with its own UTF-16 argv; it keeps the console code page as it is"),
-    "src/core/nk_input_profile.c": (
-        2, "durable profile replacement still uses direct Win32 file operations"),
     "src/core/nk_iso.c": (
         3, "its own wide-character file operation outside nk_fopen_utf8"),
     "src/core/nk_library.c": (

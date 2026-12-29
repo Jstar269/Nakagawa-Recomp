@@ -14,10 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
-#endif
-
 /* -----------------------------------------------------------------------------
  * String Helpers
  * -------------------------------------------------------------------------- */
@@ -2395,6 +2391,7 @@ static NkResult profile_document_write(
     /* A profile a newer player saved is never replaced, and an older one is kept
        as <file>.v<n>.bak before this one replaces it (nk_user_data_schema.h). A file of a
        schema this build reads is not a newer player's, also when this document needs less. */
+    if (strlen(file_path) >= NK_MAX_PATH) return NK_ERROR_PATH_TOO_LONG;
     const int schema = nk_input_profile_file_needs_schema(doc);
     long found_version = nk_user_data_file_version(file_path, NK_INPUT_PROFILE_MAX_FILE_BYTES);
     const long replaces = found_version > schema &&
@@ -2460,27 +2457,11 @@ static NkResult profile_document_write(
         return NK_ERROR_IO;
     }
 
-#if defined(_WIN32) || defined(_WIN64)
-    WCHAR wtmp[32768], wtarget[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp_path, -1, wtmp, 32768) <= 0 ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file_path, -1, wtarget, 32768) <= 0) {
+    if (nk_rename_utf8(tmp_path, file_path) != 0) {
         nk_remove_utf8(tmp_path);
-        diag_set(diag_buf, diag_buf_sz, "failed UTF-8 conversion for path '%s'", file_path);
-        return NK_ERROR_IO;
-    }
-
-    if (!MoveFileExW(wtmp, wtarget, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(wtmp);
-        diag_set(diag_buf, diag_buf_sz, "atomic replace failed for '%s'", file_path);
-        return NK_ERROR_IO;
-    }
-#else
-    if (rename(tmp_path, file_path) != 0) {
-        remove(tmp_path);
         diag_set(diag_buf, diag_buf_sz, "atomic rename failed from '%s' to '%s'", tmp_path, file_path);
         return NK_ERROR_IO;
     }
-#endif
 
     return NK_OK;
 }

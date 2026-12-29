@@ -2589,6 +2589,12 @@ static bool posix_child_spawn(
     return true;
 }
 
+bool nk_platform_external_path_too_long(const char *path, bool build) {
+    /* Also exercise the Windows preflight with ASCII fixtures on Linux. */
+    return nk_platform_host_kind() == NK_HOST_WINDOWS && path &&
+           strlen(path) > (build ? 247u : 259u);
+}
+
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
     (void)is_directory;
     if (!path || !*path) return false;

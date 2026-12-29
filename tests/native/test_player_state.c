@@ -89,7 +89,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <process.h>
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <winioctl.h>
 #include <aclapi.h>
 #include <wchar.h>
@@ -165,7 +165,7 @@ static bool test_cancel_always(void *user) {
 }
 
 static void write_file(const char *path) {
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite("fixture", 1, 7, file) == 7);
     assert(fclose(file) == 0);
@@ -328,7 +328,7 @@ static void test_bounded_iso_snd0_cancel(const char *path) {
 }
 
 static void write_binary_file(const char *path, const unsigned char *bytes, size_t size) {
-    FILE *file = fopen(path, "wb");
+    FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
     assert(fwrite(bytes, 1, size, file) == size);
     assert(fclose(file) == 0);
@@ -20578,7 +20578,7 @@ static void removal_test_tree(const char *dir, const char *name, size_t bytes) {
     char file[NK_MAX_PATH * 2];
     assert(nk_platform_mkdir_p(dir));
     removal_test_path(file, sizeof(file), dir, name, NULL, NULL);
-    FILE *out = fopen(file, "wb");
+    FILE *out = nk_fopen_utf8(file, "wb");
     assert(out != NULL);
     for (size_t i = 0; i < bytes; ++i) assert(fputc('x', out) != EOF);
     assert(fclose(out) == 0);
@@ -22138,7 +22138,7 @@ static void test_factory_reset_delete_long_paths(void) {
         assert(nk_platform_resolve_path(NK_PATH_SAVES, saves, sizeof(saves)));
         delete_test_long_file(image, sizeof(image), saves, cases[i].name, cases[i].length,
                               cases[i].offline);
-        /* No manifest gives this program long paths. */
+        /* Here the test host refuses long paths. */
         assert(nk_platform_path_exceeds_limit(image, false) == (cases[i].length >= 260u));
         if (cases[i].in_library)
             delete_fixture_copy(f->app->games[0].iso_path, sizeof(f->app->games[0].iso_path), image);
@@ -22183,8 +22183,7 @@ static void test_factory_reset_delete_long_paths(void) {
 }
 
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
-   MAX_PATH. The player has no long-path manifest and a default Windows install
-   has long paths off, so the plain path API could neither list nor delete the
+   MAX_PATH. With long paths off, the plain path API could neither list nor delete the
    tree: removal failed after deleting the cache's ownership marker, leaving a
    game that could neither rebuild nor be removed. The tree is made here with
    extended-length paths, as the package build makes it. */
@@ -22511,6 +22510,22 @@ static void test_setup_keeps_leftover_saves_over_the_limit(void) {
     assert(deep_there(save));
     deep_remove("setup6040");
     printf("PASS: a disc's setup keeps leftover saves whose path is over MAX_PATH\n");
+}
+
+static void test_windows_path_limits(void) {
+    /* Conversion only. No test contacts a network share. */
+    WCHAR unc[512];
+    assert(nk_win32_path("//server/share/a/../b", unc, 512));
+    assert(nk_win32_extend(unc, 512, true) && !wcscmp(unc, L"\\\\?\\UNC\\server\\share\\b"));
+    assert(nk_win32_extend(unc, 512, true) && !wcscmp(unc, L"\\\\?\\UNC\\server\\share\\b"));
+    test_remove_tree_deeper_than_max_path();
+    test_a_path_over_the_limit_is_not_missing();
+    nk_platform_test_classic_limits(true);
+    test_removal_keeps_saves_it_cannot_back_up_for_their_path();
+    test_a_backup_names_the_path_that_is_too_long();
+    test_removal_names_the_length_and_asks_nothing();
+    test_setup_keeps_leftover_saves_over_the_limit();
+    nk_platform_test_classic_limits(false);
 }
 #endif
 
@@ -24967,7 +24982,7 @@ static void test_saves_on_a_ready_shared_stick(void) {
                                     sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "STICK_IN_USE") != NULL && backup[0] == '\0');
     assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
-    removal_test_path(pick_root, sizeof(pick_root), native_test_get_root(), "pick2744", NULL,
+    removal_test_path(pick_root, sizeof(pick_root), s.f.data_root, "pick2744", NULL,
                       NULL);
     snprintf(relative, sizeof(relative), "SAVEDATA/%sDATA00/PARAM.SFO", "SVS02744");
     stick_test_sfo(pick_root, relative);
@@ -31139,7 +31154,6 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
     char deep[NK_MAX_PATH];
     for (unsigned pass = 0u; pass < 4u; ++pass) {
         const unsigned deleting = pass % 2u;
-        const bool long_folder = pass >= 2u;
         const size_t saves_length = saves_lengths[pass / 2u];
         StickFixture s;
         SavesTestLeft seen = {0};
@@ -31161,12 +31175,6 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         for (size_t i = 0; used < wanted; ++i, ++used)
             deep[used] = i % 60u == 59u && used + 1u < wanted ? nk_platform_path_separator() : 'd';
         deep[used] = '\0';
-        if (long_folder && nk_platform_path_exceeds_limit(deep, true)) {
-            /* Windows, where a program has to declare long paths; neither this one nor the launcher does. */
-            note_case_not_run("a removal's message with a saves folder of 340 characters: this host "
-                              "makes no folder with so long a path");
-            break;
-        }
         assert(nk_platform_mkdir_p(deep) && nk_platform_set_app_data_dir_override(deep));
         stick_fixture_make(&s, "SVN05807");
         assert(strlen(s.f.saves_root) == saves_length);
@@ -31215,9 +31223,94 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         }
         assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
         stick_fixture_free(&s);
+        if (pass == 2u) test_saves_on_a_ready_shared_stick();
         assert(nk_platform_set_app_data_dir_override(NULL));
     }
     printf("PASS: saves: a removal counts the saves left aside that its message does not name\n");
+}
+
+/* Windows 11 measurements in #6050, in UTF-16 units for these ASCII names.
+   A listing adds two characters. Exercise both sides of all three old limits. */
+static void test_long_player_paths(void) {
+    char dir[NK_MAX_PATH], file[NK_MAX_PATH * 2], reason[1024];
+    const char sep = nk_platform_path_separator();
+    const size_t lengths[] = {246, 247, 248, 256, 257, 258, 340, 480};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        size_t used = (size_t)snprintf(dir, sizeof(dir), "%s%c", native_test_get_root(), sep);
+        assert(used < lengths[i]);
+        while (used < lengths[i]) {
+            dir[used] = used % 80u == 0 && used + 1u < lengths[i] ? sep : 'p';
+            ++used;
+        }
+        dir[used] = '\0';
+        assert(!nk_platform_path_exceeds_limit(dir, true) && nk_platform_mkdir_p(dir));
+        snprintf(file, sizeof(file), "%s%cx", dir, sep);
+        assert(!nk_platform_path_exceeds_limit(file, false));
+        FILE *out = nk_platform_fopen_private(file, "wbx");
+        assert(out && fputc('x', out) == 'x' && nk_platform_sync_file(out) && !fclose(out));
+        assert(nk_platform_sync_dir(dir) && nk_platform_get_file_size(file) == 1);
+        uint64_t space;
+        assert(nk_platform_available_disk_bytes(dir, &space));
+        assert(saves_test_entries_named(dir, "x") == 1 && saves_test_has_text(file, "x"));
+        assert(nk_remove_utf8(file) == 0);
+    }
+
+    NkInputProfileFile *profile = malloc(sizeof(*profile));
+    assert(profile);
+    nk_input_profile_file_init_default(profile);
+    snprintf(file, sizeof(file), "%s%cprofile.json", dir, sep);
+    assert(nk_input_profile_file_save(profile, file, reason, sizeof(reason)) == NK_OK);
+    assert(nk_input_profile_file_save(profile, file, reason, sizeof(reason)) == NK_OK);
+    free(profile);
+    NkLibrary *library = malloc(sizeof(*library));
+    assert(library);
+    nk_library_init(library);
+    snprintf(file, sizeof(file), "%s%clibrary.json", dir, sep);
+    assert(nk_library_save(library, file) == NK_OK && nk_library_save(library, file) == NK_OK);
+    strcat(file, ".bak");
+    assert(nk_library_load(library, file) == NK_OK);
+    free(library);
+
+    /* #2875: the package fits but its executable exceeds the player's own limit. */
+    NkTitleEntrySnapshot title = {0};
+    assert(nk_title_catalog_find_by_id("synthetic-allegrex-v1", &title));
+    NkGameEntry game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", title.entry.primary_disc_id);
+    nk_title_catalog_snapshot_release(&title);
+    strcpy(game.title_id, "synthetic-allegrex-v1");
+    strcpy(game.selected_executable, "EBOOT.BIN");
+    snprintf(file, sizeof(file), "%s%cpackages%c%s%csynthetic-allegrex-v1.exe",
+             dir, sep, sep, game.disc_id, sep);
+    assert(strlen(file) >= NK_MAX_PATH);
+    write_runtime_package_fixture(dir, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+                                  "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
+    assert(nk_launch_validate_runtime_package(dir, &game, NULL, reason, sizeof(reason)) ==
+           NK_RUNTIME_PACKAGE_OK);
+    NkRuntimePackageInfo info;
+    assert(player_runtime_package_status_check(dir, &game, NULL, &info, reason, sizeof(reason)) ==
+           NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+    assert(strstr(reason, "Package paths exceed the player path limit.") != NULL);
+    assert(strstr(reason, "shorter location") != NULL);
+    assert(strstr(reason, "build it from the library") == NULL);
+    assert(nk_platform_remove_tree(dir, NULL));
+
+    NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_WINDOWS);
+    dir[340] = '\0';
+    assert(nk_platform_remove_tree(dir, NULL));
+    PackageBuildSession *session = calloc(1, sizeof(*session));
+    assert(session);
+    package_builder_init_session(session, game.disc_id, "Long paths");
+    assert(package_builder_start(session, "absent", "absent", dir, dir) == NK_ERROR_PATH_TOO_LONG);
+    assert(session->is_failed && !session->is_building && nk_platform_path_missing(dir));
+    assert(strstr(session->failure_boundary, "build") && strstr(session->failure_boundary, "247"));
+    free(session);
+    NkLaunchSession launch = {0};
+    strcpy(launch.executable_path, dir);
+    assert(nk_launch_start(&launch) == NK_ERROR_PATH_TOO_LONG);
+    assert(!launch.is_running && strstr(launch.last_error, "259"));
+    nk_platform_test_set_host_kind(host);
+    puts("PASS: long player paths, package status and build refusal");
 }
 
 /* #4946 on a READY shared stick: the units the restore read are gone when its backup looks, so
@@ -60867,6 +60960,18 @@ static int run_player_state_test(int argc, char **argv) {
         test_graphics_preset_fsr1_refusal();
         return 0;
     }
+#if defined(NK_SAVES_TEST_SEAMS) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (argc == 2 && strcmp(argv[1], "--long-paths") == 0) {
+        native_test_create_root("long-paths");
+        native_test_isolate_user_data_roots();
+        test_long_player_paths();
+        test_saves_ready_stick_removal_counts_the_saves_it_does_not_name();
+#if defined(_WIN32) || defined(_WIN64)
+        test_windows_path_limits();
+#endif
+        return 0;
+    }
+#endif
     if (argc == 2 && strcmp(argv[1], "--texture-pack-paths") == 0) {
         native_test_create_root("texture-pack-paths");
         native_test_isolate_user_data_roots();
@@ -61015,12 +61120,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_subvolume_is_not_a_drive();
 #endif
 #if defined(_WIN32) || defined(_WIN64)
-    test_remove_tree_deeper_than_max_path();
-    test_a_path_over_the_limit_is_not_missing();
-    test_removal_keeps_saves_it_cannot_back_up_for_their_path();
-    test_a_backup_names_the_path_that_is_too_long();
-    test_removal_names_the_length_and_asks_nothing();
-    test_setup_keeps_leftover_saves_over_the_limit();
+    test_windows_path_limits();
 #endif
     test_remove_from_library_deletes_what_nakagawa_built();
     test_removal_takes_every_enhanced_build();
@@ -61163,6 +61263,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_removal_way_back_has_its_own_time();
     test_saves_removal_counts_a_move_done_in_the_wait();
     test_saves_removal_never_replaces_on_its_way_back();
+    test_long_player_paths();
     test_saves_ready_stick_removal_counts_the_saves_it_does_not_name();
     test_saves_ready_stick_restore_needs_its_backup();
     test_saves_ready_stick_restore_stops_part_way();
@@ -68711,57 +68812,6 @@ static int run_player_state_test(int argc, char **argv) {
         g_fixture_runtime_extra = "";
         g_fixture_report_extra = "";
 
-        /* The library's status check validates with an info struct (#2875 review): a
-           package whose paths the player cannot hold is INCOMPATIBLE there, not first at
-           launch, and the reason names what fixes it. Passing no info would report OK. */
-        {
-            char long_root[1024];
-            char long_base[NK_MAX_PATH + 32];
-            snprintf(long_base, sizeof(long_base), "%s/tps_long_package", run_scratch_root());
-            assert(nk_platform_mkdir_p(long_base));
-            assert(nk_platform_absolute_path(long_base,
-                                             long_root, sizeof(long_root)));
-            /* <root>/packages/<DISC_ID> fits NK_MAX_PATH; the executable inside does not. */
-            const size_t root_length = 480u;
-            assert(strlen(long_root) + 16u < root_length);
-            while (strlen(long_root) < root_length) {
-                size_t used = strlen(long_root);
-                size_t segment = root_length - used - 1u;
-                if (segment > 120u) segment = 120u;
-                long_root[used] = nk_platform_path_separator();
-                memset(long_root + used + 1u, 'p', segment);
-                long_root[used + 1u + segment] = '\0';
-            }
-            char long_exe_path[1400];
-            snprintf(long_exe_path, sizeof(long_exe_path), "%s%cpackages%c%s%c%s", long_root,
-                     nk_platform_path_separator(), nk_platform_path_separator(),
-                     cached_disc_id, nk_platform_path_separator(), "synthetic-allegrex-v1.exe");
-            assert(strlen(long_exe_path) >= NK_MAX_PATH);
-            if (!nk_platform_mkdir_p(long_root) ||
-                nk_platform_path_exceeds_limit(long_exe_path, false)) {
-                printf("[PLAYER_STATE_TEST] long package path status check NOT_RUN: this host "
-                       "limits paths to MAX_PATH\n");
-            } else {
-                write_runtime_package_fixture(long_root, cached_disc_id,
-                                              "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
-                                              "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
-                assert(nk_launch_validate_runtime_package(long_root, &game, NULL, reason,
-                                                          sizeof(reason)) ==
-                       NK_RUNTIME_PACKAGE_OK);
-                NkRuntimePackageInfo long_info;
-                assert(player_runtime_package_status_check(long_root, &game, NULL, &long_info, reason,
-                                                           sizeof(reason)) ==
-                       NK_RUNTIME_PACKAGE_INCOMPATIBLE);
-                assert(strstr(reason, "Package paths exceed the player path limit.") != NULL);
-                assert(strstr(reason, "shorter location") != NULL);
-                assert(strstr(reason, "build it from the library") == NULL);
-                remove_runtime_package_fixture(long_root, cached_disc_id,
-                                               "synthetic-allegrex-v1");
-                printf("[PLAYER_STATE_TEST] long package path is INCOMPATIBLE at the status "
-                       "check PASSED\n");
-            }
-        }
-
         write_runtime_package_fixture(validation_root, cached_disc_id,
                                       "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
                                       "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
@@ -72479,7 +72529,9 @@ static int run_player_state_test(int argc, char **argv) {
     test_factory_reset_delete_unread();
     test_factory_reset_delete_keeps_link_target();
 #if defined(_WIN32) || defined(_WIN64)
+    nk_platform_test_classic_limits(true);
     test_factory_reset_delete_long_paths();
+    nk_platform_test_classic_limits(false);
 #endif
     test_delete_safety(NULL);
     {

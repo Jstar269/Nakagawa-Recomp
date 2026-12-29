@@ -138,7 +138,7 @@ bool nk_platform_dir_usable(const char *path);
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
  * gone. An entry of any kind, a directory included, is not missing. Win32 gives the same two
  * errors for a path over MAX_PATH that is there, so such a path is asked for in the extended
- * form (#6040): not missing, though the plain file calls can't open it. */
+ * form (#6040). */
 bool nk_platform_path_missing(const char *path);
 /* Inspect the final component without following links or junctions. Callers
  * checking a relative path must inspect its parents first. MISSING is the
@@ -959,12 +959,19 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
 bool nk_platform_file_clock_past(uint64_t changed);
 
 /* Whether `path` is longer than the file APIs this process uses accept, so a
- * create or open of it fails for its length alone. On Win32 that is MAX_PATH
- * (260 with the terminator; 248 for a new directory) unless the process has
- * long paths enabled; on POSIX, PATH_MAX. A caller may ask after a create or
+ * create or open of it fails for its length alone. Windows uses extended
+ * names even with long paths off. A caller may ask after a create or
  * open failed, to tell a too-long path apart from a damaged input, or before it
  * creates anything, as Bring In does for every path it would write (#3854). */
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory);
+
+/* External tools lack our path conversion. Make creates folders and the game
+ * loads libraries under its own manifest. */
+bool nk_platform_external_path_too_long(const char *path, bool build);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+void nk_platform_test_classic_limits(bool on);
+#endif
 
 /* Process handle abstraction */
 typedef struct {
