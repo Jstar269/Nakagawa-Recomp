@@ -555,13 +555,16 @@ int main(void) {{
             effect = codegen.vfpu_effect(0x5300, word)[0]
             return re.findall(r"float (_[mv][0-9_]+)=sr_vfpu_sop\([^;]*\);(?: s->v\[\d+\]=(_[mv][0-9_]+);)?", effect)
 
-        for n, over, apart in ((2, 0xF0080080, 0xF0080084), (3, 0xF008C040, 0xF008C004), (4, 0xF008C0C0, 0xF008C084)):
+        for n, over, apart in ((2, 0xF0080080, 0xF0080084), (3, 0xF008C040, 0xF008C004), (4, 0xF008C0C0, 0xF008C084),
+                               (4, 0xF008C088, 0xF008C084)):   # the last one lies over T
             lanes = [f"_m{a}_{b}" for b in reversed(range(n)) for a in reversed(range(n))]
             with self.subTest(form="vmmul", n=n):
                 self.assertEqual(steps(over), [(lane, lane) for lane in lanes])
                 self.assertEqual(steps(apart), [(lane, "") for lane in sorted(lanes)])
         for form, n, over, apart in (("vtfm2.p", 2, 0xF0880080, 0xF0880084), ("vtfm3.t", 3, 0xF108C040, 0xF108C004),
-                                     ("vtfm4.q", 4, 0xF188C0C0, 0xF188C084), ("vhtfm4.q", 4, 0xF1898001, 0xF1848008)):
+                                     ("vtfm4.q", 4, 0xF188C0C0, 0xF188C084), ("vhtfm4.q", 4, 0xF1898001, 0xF1848008),
+                                     ("vtfm4.q over T", 4, 0xF188C088, 0xF188C084),
+                                     ("vhtfm2.p over the constant's column", 2, 0xF09C2101, 0xF09C2104)):
             lanes = [f"_v{i}" for i in range(n)]
             with self.subTest(form=form):
                 self.assertEqual(steps(over), [(lane, lane) for lane in reversed(lanes)])

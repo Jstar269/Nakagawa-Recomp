@@ -812,12 +812,13 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
   including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
   With prefixes, `vcmp` updates only lanes supplied by both operands and leaves CC alone if none qualify.
-  When the destination lies over an operand, a PSP writes one part of it before it reads the next, and so do both
-  lanes. `vtfm` writes from the last lane down, `vmmul` the last lane of every column before the next lane, and `vmscl`
-  and `vmmov` one column at a time from the last. A PSP recorded this at every width without a prefix (issue #40;
-  `vmmov.q` in `PSP-VFPU-PREFIX-004`) and for the `.q` forms and `vmmov.t` under prefixes (`PSP-VFPU-PREFIX-004`, which
-  also has `vrcp.q` and `vdiv.q`, last lane first). By extension the same order holds for `vhtfm`, for the other widths
-  under a prefix, and for the other functions whose prefix reaches the last lane alone.
+  When the destination of `vtfm`, `vmmul`, `vmscl` or `vmmov` lies over an operand, a PSP writes one part of it before
+  it reads the next, and so do both lanes. `vtfm` writes from the last lane down, `vmmul` the last lane of every column
+  before the next lane, and `vmscl` and `vmmov` one column at a time from the last. A PSP recorded this at every width
+  without a prefix (issue #40; `vmmov.q` in `PSP-VFPU-PREFIX-004`) and for the `.q` forms and `vmmov.t` under prefixes
+  (`PSP-VFPU-PREFIX-004`, which also has `vrcp.q` and `vdiv.q`, last lane first). By extension the same order holds for
+  `vhtfm`, for the other widths under a prefix, for a matrix product written into a transposed matrix, and for the other
+  functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.

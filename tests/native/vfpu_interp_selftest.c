@@ -409,6 +409,9 @@ static int check_prefix_rest(void) {
     s.vfpuCtrl[0] = 0x1002; /* constant 2 */
     bad |= check_rest(s, 0xd0360400, 0, 0x3f800000);
     bad |= check_rest(s, 0xd0370400, 0, 0x3f800000);
+    s.vfpuCtrl[0] = 0xe5; /* y is past the width: +0, not vlgb.s of 0 */
+    bad |= check_rest(s, 0xd0360400, 0, 0);
+    bad |= check_rest(s, 0xd0370400, 0, 0);
     for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++) {
         const uint32_t w = order[i].w;
         const int lane = order[i].lane;

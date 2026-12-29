@@ -432,7 +432,9 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         words["PSP-VFPU-TRANSCENDENTAL-001"] = {named["vrexp2-s-measured"]}
         words["PSP-VFPU-RESERVED-001"] = {0xD03A8008}
         words["PSP-VFPU-WIDEDOT-001"] = {word for _, word in gen.WIDE_DOT_WORDS}
-        words["issue-40-group-b"] = set(census.OVERLAP_RECORDED_WORDS)
+        cells = (ROOT / "tests/native/vfpu_interp_selftest.c").read_text(encoding="utf-8").split(
+            "static int check_vfpu_overlap_cells_measured(void) {", 1)[1].split("\n    };\n", 1)[0]
+        words["issue-40-group-b"] = {int(word, 16) for word in re.findall(r"\{0x([0-9a-f]{8})u, 0x[0-9a-f]{8}u\}", cells)}
         # Group A names vdot.t and vhdp.t without their registers. Each of the two has a single row.
         words["issue-40-group-a"] = {0x64818008, 0x66018008}
         return words
@@ -454,7 +456,9 @@ class VfpuCoverageCensusTests(unittest.TestCase):
                               f"{row['canonical_word']} names {record}, which ran no word of that row")
             named |= records
         self.assertEqual(named, set(rows))
-        self.assertEqual(set(census.REST_RECORDED_WORDS), self._recorded_words()["PSP-VFPU-PREFIX-004"])
+        recorded = self._recorded_words()
+        self.assertEqual(set(census.REST_RECORDED_WORDS), recorded["PSP-VFPU-PREFIX-004"])
+        self.assertEqual(sorted(census.OVERLAP_RECORDED_WORDS), sorted(recorded["issue-40-group-b"]))
 
     def test_differential_evidence_names_real_selftest_checks(self):
         source = (ROOT / "tests" / "native" / "vfpu_interp_selftest.c").read_text(encoding="utf-8")
