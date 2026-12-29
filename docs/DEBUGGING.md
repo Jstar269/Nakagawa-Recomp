@@ -153,6 +153,16 @@ reordering and triangle acceptance; `assembly` is the accepted screen-space proj
 is an additional front-end stage. These timers add measurement overhead and are for attribution
 runs, not absolute cadence claims.
 
+For a game-free comparison on Linux, run
+`make CC=gcc BUILD_DIR=build/ge ge-cpu-profile-validate-selftest`, then
+`taskset -c 0 build/ge/ge_cpu_profile_validate_selftest --frontend 10`.
+Pick an available core. Each round times 40 runs of 160 small draws with matrix uploads,
+skinning, lighting and clipping. A triangle hook takes the result before rasterization.
+`ns` covers all 6,400 draws. Compare medians for each row spacing (`stride` in vertices)
+on the same core. The 256-wide case tests cache conflicts. The selftest checks that each
+indexed corner needs one transform per draw and that both layouts give the same colour
+and depth. The benchmark allows at most 200 list checks per 160 draws on average.
+
 `ge_cpu_profile_validate()` checks a `ge_cpu_profile_get()` snapshot against the relations the GE's
 own counting code establishes: sub-phase time inside list time, phase calls against their
 command counters, the coarse and sparse profiles' per-draw counts against each other, the sparse
