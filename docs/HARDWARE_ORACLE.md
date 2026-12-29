@@ -1884,6 +1884,93 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 run of `hle-net-args` (2026-12-29 UTC)**: one PSP-3000, WLAN switch on, game context, one launch on boot
+  495, case 230 in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible:
+  25 records and the done record, all PASS. Nothing is sent, and every address is made up. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-NET-ARGS-001` | `netarg-switch-begin`, `netarg-load`, `netarg-ether-preinit`, `netarg-init`, `netarg-ether-0`, `netarg-ether-1`, `netarg-ether-2`, `netarg-ether-3`, `netarg-ether-4`, `netarg-ether-5`, `netarg-ether-6`, `netarg-ether-7`, `netarg-ether-8`, `netarg-ether-9`, `netarg-ntostr`, `netarg-before-init`, `netarg-initargs`, `netarg-ctl-init`, `netarg-handlers`, `netarg-delete`, `netarg-term-held`, `netarg-reinit`, `netarg-types`, `netarg-teardown`, `netarg-switch-end`, `hle-net-args-done` (boot 495) | the WLAN switch off; a second Init (pspautotests has `0x80410B07`); what a handler is told; the XMB context; another console | MEASURED: 25 records and the done record, all PASS |
+
+  What it establishes (#6094) for the ad hoc control library:
+
+  | Call | Answer |
+  | --- | --- |
+  | AddHandler, DelHandler, GetState before `sceNetAdhocctlInit`, and after Term | `0x80410B08`; Term itself 0 |
+  | `sceNetAdhocctlInit`: a stack of 0xBFF bytes | `0x80410B13` |
+  | the same: a priority of 0, 0x78 or 0x80; 0x0F and 0x70 are accepted | `0x80020193` |
+  | the same: a product type of 3 or -1; 0, 1 and 2 are accepted | `0x80410B04` |
+  | two of them wrong | the stack is checked first, then the type, then the priority |
+  | AddHandler | the ids 0, 1, 2, 3, then `0x80410B12`; a NULL handler `0x80410B04`; a freed id is given again, the lowest first |
+  | DelHandler of an id without a handler | `0x80410B06` |
+  | Term with handlers left | 0, and they are gone after the next Init |
+
+  For the two text calls, `sceNetInit` or not:
+
+  - `sceNetEtherNtostr` returns 0x11, the length of the text.
+  - `sceNetEtherStrton` refuses nothing. For each of six bytes it takes two characters and skips the third, whatever it
+    is. A digit counts 0 to 9, a letter its place in the alphabet from A = 10 on in either case, and any other
+    character 9999999. The byte is the low byte of 16 x the first + the second, and the last value is returned whole:
+    0xAB for an address that ends in `ab`, 0x0A21FE6F when the text ends early, 0x098967FA for a blank and a 0.
+- **PSP-3000 run of `hle-font-calls` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 499, case 250 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 74 records and the
+  done record, all PASS. The library is the one a game carries, from the maintainer's own copy; the fonts are the console's.
+  The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-FONT-CALLS-001` | `font-*` (boot 499) | a glyph added in 4 bits a pixel; Korean letters of several parts; the shadow picture; a fault in the font file; another console | MEASURED: 74 records and the done record, all PASS |
+
+  What it establishes (#6094, #6231). Sizes are what the library asks the program's allocator for.
+
+  | Call | On the PSP |
+  | --- | --- |
+  | `sceFontNewLib` for `f` fonts | blocks of 0x4C, 0x4C n, 0x230 n and 0xBD0 bytes with n = min(f, 9); 0 fonts are accepted; the handle is the first block; a first allocation that fails gives 0 and `0x80460001` |
+  | `sceFontDoneLib` | 0; frees the 4th, 2nd, 3rd and 1st block |
+  | `sceFontOpen` | every open gives a handle of its own and takes one of the library's places, the same font again too. After as many opens as the library has fonts, 9 at most: `0x80460009`. Index 18 and -1: `0x80460003` |
+  | its memory | mode 1 one block for the whole file (0x10E00 bytes for index 1), mode 0 nine blocks, from memory one of 0x0C bytes. The same font again in the same mode takes none: the handles share it, and the last one's close frees it |
+  | `sceFontClose` of a closed font | 0, and frees nothing |
+  | `sceFontGetFontInfo` | writes 0x105 bytes; at 0x54 the number of character pointers (324 for `ltn0`), at 0x58 0; the texts are filled up with zeros. For a font from memory all style numbers are 0 and only the first byte of each text is written. It still answers for a closed font |
+  | `sceFontGetCharInfo` | writes 0x3C bytes; at 0x38 the shadow flags of the character's record: bits 48-49 << 5, bits 50-51 << 3, bits 52-54. Only 16 bits of the code count. The codes 0, 1 and 0x0A give zeros, 0x3042 and 0xFFFF the `_` |
+
+  `sceFontGetCharGlyphImage`, 8 bits a pixel:
+
+  - **The letter is added to what the buffer holds**, byte by byte, and stops at 255. Where the letter has no ink the
+    buffer stays as it was. A second letter over the first and a buffer filled with 0x5A give this to the last byte.
+  - The formats 0 and 2 draw; 1, 3 and 4 answer 0 and draw nothing.
+  - A row is cut at the buffer's width, not at its bytes per line: with fewer bytes per line rows run into each other,
+    and with 0 all of them are added on top of each other.
+  - Half a pixel in x changes the picture, half a pixel in y does not. A width or height of 0 and a place outside the
+    buffer draw nothing and answer 0.
+- **PSP-3000 run of `hle-utility-args` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 501, case 232
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 13 records
+  and the done record, all PASS. A launch on boot 491 gave the same values; the link to the PC was lost after it, so it
+  does not count. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-UTILITY-ARGS-001` | `utilarg-none-savedata`, `utilarg-none-msg`, `utilarg-none-osk`, `utilarg-none-netconf`, `utilarg-none-gamedata`, `utilarg-none-sharing`, `utilarg-size-savedata`, `utilarg-size-msg`, `utilarg-size-osk`, `utilarg-size-netconf`, `utilarg-size-gamedata`, `utilarg-size-sharing`, `utilarg-opened`, `hle-utility-args-done` (boot 501) | what a dialog that has run answers afterwards; a size that a dialog accepts; the XMB context; another console | MEASURED: 13 records and the done record, all PASS |
+
+  What it establishes (#6094, #1386), for the savedata, message, keyboard, network, data install and game sharing
+  dialogs alike: with no dialog started, GetStatus, Update and ShutdownStart answer `0x80110005`. InitStart with a
+  parameter size of 0, 0x10, 0x804, 0x1000, 0x8000 or 0x10000 answers `0x80110004` and opens nothing; GetStatus and
+  ShutdownStart after it still answer `0x80110005`.
+- **PSP-3000 run of `hle-utility-busy` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 493, case 234
+  in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 25 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-UTILITY-BUSY-001` | `utilbusy-init-msg`, `utilbusy-init-osk`, `utilbusy-init-netconf`, `utilbusy-init-gamedata`, `utilbusy-init-sharing`, `utilbusy-init-savedata`, `utilbusy-running-msg`, `utilbusy-running-osk`, `utilbusy-running-netconf`, `utilbusy-running-gamedata`, `utilbusy-running-sharing`, `utilbusy-running-savedata`, `utilbusy-finished-msg`, `utilbusy-finished-osk`, `utilbusy-finished-netconf`, `utilbusy-finished-gamedata`, `utilbusy-finished-sharing`, `utilbusy-finished-savedata`, `utilbusy-after-msg`, `utilbusy-after-osk`, `utilbusy-after-netconf`, `utilbusy-after-gamedata`, `utilbusy-after-sharing`, `utilbusy-after-savedata`, `utilbusy-dialog`, `hle-utility-busy-done` (boot 493) | another dialog than savedata as the active one; an InitStart with a size that is accepted; Update and ShutdownStart of another dialog at status 1 and 2; the XMB context; another console | MEASURED: 25 records and the done record, all PASS |
+
+  What it establishes (#6094, #1386), with a savedata dialog (GETSIZE of a save that does not exist) as the active one:
+
+  | The savedata dialog's status | InitStart of any of the six, size 0x10 | The other five dialogs |
+  | --- | --- | --- |
+  | 1, 2 or 3 | `0x80110001`: the active dialog is checked before the size | GetStatus `0x80110005`; at status 3 Update and ShutdownStart too |
+  | ended (0) | `0x80110004`, the size | GetStatus, Update and ShutdownStart `0x80110005` |
+
+  No call changed the savedata dialog's status. Its own result was `0x80110327`, and it made no folder.
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -5891,11 +5978,11 @@ not expected PSP values.
 | `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 280, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
-| `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `NOT_RUN` | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. No hardware result is claimed. Game context. |
+| `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 495, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record) | #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. Game context. |
-| `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `NOT_RUN` | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, the probe asks it to end and stops. No hardware result is claimed. Game context. |
+| `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 501, game context, `0b1f13fec51a`; 13 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, the probe asks it to end and stops. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | `NOT_RUN` | Case 233 needs the pinned PSPSDK for `pspimpose.h`. #6094: `sceImposeSetLanguageMode`, with the first language and button put back after every cell. Run only with the console owner's yes. No hardware result is claimed. Game context. |
-| `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | `NOT_RUN` | Built #6094 case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. No hardware result is claimed. Game context. |
+| `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 493, game context, `0b1f13fec51a`; 25 records and the done record, all PASS, acceptance-eligible) | Built #6094 case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. Game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-libc-pointers` | `PSP-HLE-LIBC-PTR-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 451, XMB context, `ff69de1c469a`; 4 records and the done record, acceptance-eligible) | #6094, case 236: whether `sceKernelLibcTime`, `sceKernelLibcGettimeofday` and `sceKernelGetModuleIdByAddress` take an uncached or a kernel address of the probe's own memory. |
 | `hle-async-pools` | `PSP-HLE-ASYNC-POOLS-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 453, XMB context, `5b7d53ad7214`; 25 records and the done record, all PASS, acceptance-eligible) | Built case 291. #5868: what `sceIoWaitAsync`, `sceIoPollAsync`, `sceIoGetAsyncStat` and `sceIoWaitAsyncCB` answer after the result of a read on `flash0:` was collected, and what the descriptor allows before that. #2397: where fixed and variable pools place their blocks, in which order they give freed ones out, and what they answer to bad frees and to a request that never fits. No hardware result is claimed. Menu or game context. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
@@ -5919,7 +6006,7 @@ not expected PSP values.
 | `wait-kinds` | `PSP-WAIT-KINDS-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 426, game context, `f80526efb170`; 50 records and the done record, acceptance-eligible) | #6092: delays with callbacks or a system clock, timed waits for an event flag, a message box and a thread's end, alarms and VTimer handlers for 10 and 500 microseconds, and a semaphore round trip with and without a limit, at 222 and 333 MHz. The numbers are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `cpu-loops` | `PSP-CPU-COSTS-003` | `NOT_RUN` | #6092: what 142 kinds of instruction and memory access and five short calls cost, from loops that last one reading of system time (`cpu-costs` could tell only 29 of its 110 rows from the price of a reading). Integer, branches, loads and stores that hit, miss and go past the cache, FPU, VFPU, five calls, at 222 and 333 MHz. Case 248, 300 records and the done record. It also runs in the menu |
 | `io-times` | `PSP-IO-TIMES-001` | `NOT_RUN` | #6092: how long the Memory Stick and the flash take to answer: reads, writes, opens, seeks and queued reads, two readers at once, and what the other threads can do meanwhile. The runtime charges a disc read a synthetic time and a Memory Stick read none. The disc needs a UMD in the drive and is not asked here. |
-| `hle-font-calls` | `PSP-HLE-FONT-CALLS-001` | `NOT_RUN` | #6094: the eight `sceLibFont` calls Hot Shots Tennis makes, asked of a game's font library: limits, missing characters, small image buffers, and a closed font's info and second close. |
+| `hle-font-calls` | `PSP-HLE-FONT-CALLS-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 499, game context, `0b1f13fec51a`; 74 records and the done record, all PASS, acceptance-eligible) | #6094: the eight `sceLibFont` calls Hot Shots Tennis makes, asked of a game's font library: limits, missing characters, small image buffers, and a closed font's info and second close. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-font-faults` | `PSP-HLE-FONT-CALLS-002` | `CAPTURED` (2026-12-26, PSP-3000, boot 408, `a5d6c0abb94c`; 25 records, then the console hung). **NEVER RUN IT AGAIN** | #6094: the same calls on a game's font library, with handles and buffers a library may use unchecked. A font passed as the library hung the PSP until a power cycle. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |

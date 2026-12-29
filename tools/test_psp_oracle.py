@@ -5480,6 +5480,14 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-29 (UTC) hle-utility-busy run of 0b1f13fec51a (#6094, #1386, boot 493, game context).
+                "PSP-HLE-UTILITY-BUSY-001",
+                # The 2026-12-29 (UTC) hle-utility-args run of 0b1f13fec51a (#6094, #1386, boot 501, game context).
+                "PSP-HLE-UTILITY-ARGS-001",
+                # The 2026-12-29 (UTC) hle-font-calls run of 0b1f13fec51a (#6094, #6231, boot 499, game context).
+                "PSP-HLE-FONT-CALLS-001",
+                # The 2026-12-29 (UTC) hle-net-args run of 0b1f13fec51a (#6094, boot 495, game context).
+                "PSP-HLE-NET-ARGS-001",
                 # The 2026-12-26 (UTC) thread-time and module-calls runs (#6094, boots 438, 442, 440, 412 and 450).
                 "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002", "PSP-HLE-MODULE-CALLS-001",
                 "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
@@ -26158,11 +26166,11 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "MEASURED"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
-            ("hle-net-args", "PSP-HLE-NET-ARGS-001", "NOT_RUN"),
+            ("hle-net-args", "PSP-HLE-NET-ARGS-001", "MEASURED"),
             ("hle-user-misc", "PSP-HLE-USER-MISC-001", "MEASURED"),
-            ("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", "NOT_RUN"),
+            ("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", "MEASURED"),
             ("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", "NOT_RUN"),
-            ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "NOT_RUN"),
+            ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "MEASURED"),
             ("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", "MEASURED"),
             ("hle-async-pools", "PSP-HLE-ASYNC-POOLS-001", "MEASURED"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
@@ -26176,7 +26184,7 @@ class Record20261015Tests(unittest.TestCase):
             ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
             ("cpu-loops", "PSP-CPU-COSTS-003", "NOT_RUN"),
             ("io-times", "PSP-IO-TIMES-001", "NOT_RUN"),
-            ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
+            ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "MEASURED"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
