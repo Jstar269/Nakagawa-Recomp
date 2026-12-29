@@ -57592,6 +57592,19 @@ static void memstick_unlistable_save_stops_the_move(const NkGameEntry *game, con
         memstick_restart_end(&session, paths);
     }
 }
+
+/* #6193: change one byte after the first check, just as the old folder moves aside. */
+static const char *s_old_folder_to_change;
+
+static bool memstick_change_before_removal(const char *from, const char *to, uint64_t now_ms) {
+    (void)to;
+    (void)now_ms;
+    if (s_old_folder_to_change && !strcmp(from, s_old_folder_to_change)) {
+        stick_test_file(from, "PSP/SAVEDATA/COMMON01/DATA.BIN", "This game's copy");
+        s_old_folder_to_change = NULL;
+    }
+    return false;
+}
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -58247,6 +58260,21 @@ static void test_memstick_stock_restart(const char *self) {
     assert(player_review_move(&app->move, PLAYER_MOVE_USE));
     assert(player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
     assert(run_log_contains(file, "the newer copy"));
+
+#if defined(NK_SAVES_TEST_SEAMS)
+    /* #6193: stop after the live save moves aside. Opening Saves puts it back. */
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    player_saves_test_stop_at_rename(2u);
+    assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    player_saves_test_stop_at_rename(0u);
+    assert(nk_platform_path_missing(file));
+    PlayerSaveUnitSummary summary;
+    (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+    assert(summary.place == PLAYER_SAVES_SHARED_STICK);
+    assert(saves_test_has_text(file, "the newer copy"));
+#endif
+
     memstick_old_files_unchanged(common, 2u);
     memstick_old_file(&added, own, "EXTRA.BIN", "not copied");
     assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
@@ -58254,6 +58282,19 @@ static void test_memstick_stock_restart(const char *self) {
     assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
     memstick_old_files_unchanged(common, 2u);
     memstick_old_files_unchanged(&added, 1u);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    assert(nk_remove_utf8(added.path) == 0);
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(player_review_move(&app->move, PLAYER_MOVE_REMOVE));
+    s_old_folder_to_change = own;
+    g_nk_platform_test_move_held = memstick_change_before_removal;
+    assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    g_nk_platform_test_move_held = NULL;
+    assert(!s_old_folder_to_change);
+    assert(saves_test_has_text(common[0].path, "This game's copy"));
+    assert(saves_test_has_text(file, "the newer copy"));
+#endif
 
     /* #5946: a third old folder holds this game's losing version too, and its copy, the later one,
        is the one kept. The notice names both folders, and this game's Saves card lists the copy. */

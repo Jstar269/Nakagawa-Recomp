@@ -10238,6 +10238,15 @@ done:
     free(previous_root);
 }
 
+extern void sr_hle_test_set_open_miss_hook(void (*hook)(void));
+
+static void take_last_fd_on_open_miss(void) {
+    CpuState cpu;
+    fd_set_path(&cpu, 0x09011000u, "ms0:/NAKAGAWA_FD_SLOT_00.TXT");
+    cpu.r[5] = 1u;
+    expect(sr_hle_test_io_open(&cpu) == 3u, "#6193 another open takes the last free slot");
+}
+
 static void test_fd_namespace(void) {
     enum {
         FD_KIND_STD = 1,
@@ -11178,10 +11187,22 @@ static void test_fd_namespace(void) {
     cpu.r[4] = async_fd;
     expect(sr_hle_test_io_close_async(&cpu) == 0u,
            "async close releases the ordinary descriptor through shared teardown");
+    /* PSP-HLE-ASYNC-POOLS-001 (as-close). Reuse before collection is a runtime check. */
+    sr_hle_test_io_async_import_boundary();
+    sr_hle_test_io_async_import_boundary();
+    expect(sr_hle_test_fd_kind(async_fd) == 0, "#6193 the close finished before the next open");
+    fd_set_path(&cpu, path_addr, result_guest);
+    cpu.r[5] = 1u;
+    const uint32_t other_fd = sr_hle_test_io_open(&cpu);
+    expect(other_fd == 4u, "#6193 an open skips a closed descriptor with an unread result");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = async_fd;
-    expect(sr_hle_test_io_wait_async(&cpu) == 0u,
+    cpu.r[5] = payload_addr;
+    expect(sr_hle_test_io_wait_async(&cpu) == 0u && MEM_R32(payload_addr) == 0u &&
+               MEM_R32(payload_addr + 4u) == 0u,
            "async close completes before descriptor reuse");
+    cpu.r[4] = other_fd;
+    expect(sr_hle_test_io_close(&cpu) == 0u, "#6193 close the intervening file");
     fd_set_path(&cpu, path_addr, result_guest);
     expect(sr_hle_test_io_open(&cpu) == 3u,
            "a descriptor released by async close is available for reuse");
@@ -11235,6 +11256,16 @@ static void test_fd_namespace(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = open_fds[0];
     expect(sr_hle_test_io_close(&cpu) == 0u, "closing slot 0 frees it for reallocation");
+    /* PSP-HLE-IO-NAMES-001: a missing file needs a slot for its error. Fill the last
+     * slot after lookup or the ordinary open refuses first. Exhaustion is a runtime check. */
+    fd_set_path(&cpu, path_addr, "ms0:/NAKAGAWA_FD_MISSING.TXT");
+    cpu.r[5] = 1u;
+    sr_hle_test_set_open_miss_hook(take_last_fd_on_open_miss);
+    expect(sr_hle_test_io_open_async(&cpu) == SCE_KERNEL_ERROR_TOO_MANY_OPEN_FILES,
+           "#6193 a missing file has no slot for its async result");
+    sr_hle_test_set_open_miss_hook(NULL);
+    cpu.r[4] = open_fds[0];
+    expect(sr_hle_test_io_close(&cpu) == 0u, "#6193 the last file still closes");
     fd_set_path(&cpu, path_addr, "ms0:/NAKAGAWA_FD_REALLOC.TXT");
     uint32_t realloc_fd = sr_hle_test_io_open(&cpu);
     expect(realloc_fd == 3u, "allocation immediately reuses the freed slot");
@@ -28445,7 +28476,6 @@ static long hle_test_host_file_size(const char *path) {
  * MUTANT: the second try creates by mode (w+b) instead of MS0_OPEN_NEW -- the held file, or the
  *   one made in between, is emptied.
  * MUTANT: the legacy import creates its destination by mode -- the stick's own file is replaced. */
-extern void sr_hle_test_set_open_miss_hook(void (*hook)(void));
 static char s_open_miss_path[512];
 static int s_open_miss_runs;
 static const char k_open_miss_bytes[] = "bytes the game wrote before";

@@ -6725,6 +6725,24 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual("pick_taken what=save" in str(run["stdout"]), stage == "use")
                     self.assertEqual(run["save_fixture"], {})
 
+    def test_a_late_save_picker_answer_is_dropped_on_the_same_games_page(self) -> None:
+        """#6193: Back ends the request even if the same game's Saves page opens again."""
+        with tempfile.TemporaryDirectory(prefix="same-game-save-pick-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                 "KEY_RETURN", "WAIT_LAID_OUT=60000", f"PICK_HELD=0:{picked}", "WAIT_LAID_OUT=60000"),
+                dedicated_data_root=True, save_fixture={})
+        self.assertIn("pick_held request=0 answered", str(run["stdout"]))
+        self.assertIn("PICK_DROPPED: a late save picker reply was not used "
+                      "(the screen that asked for it was left)", str(run["stderr"]))
+        self.assertNotIn("pick_taken what=save", str(run["stdout"]))
+        self.assertEqual(run["save_fixture"], {})
+        self.assertEqual(self.screens(run)[-1], ("library", "8"))
+
     def test_a_late_save_picker_answer_adds_nothing_to_another_games_page(self) -> None:
         """#4651: Add a save is asked for one game and answered when another game's Saves page is
         showing, with no request of its own. Nothing is added to either."""
