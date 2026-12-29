@@ -694,7 +694,9 @@ channels. A sheet of levels has no such view.
 
 A replacement of another size, a
 scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
-anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7
+anisotropically; `gpu-ace-selftest` holds that in pixels. The sampler's footprint comes from the interpolated coordinate, not from one the
+shader has worked on: beside a triangle's edge Intel's compiler gave a wrong one for that, and 16x filtering drew a grey diagonal through an
+enlarged picture (#6049, `gpu-mips-selftest`). `cfg.x` bits 3 to 7
 carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's
 blend of two flat levels is measured, that order is not.
 

@@ -23114,12 +23114,13 @@ typedef struct { uint8_t sprite; float x0, y0, x1, y1, u0, v0, u1, v1, z; } SpmP
 #define SPM_SPRITE { 1, 240, 140, 440, 260, -20.25f, -7.75f, 60.5f, 40.0f, 0 }
 static const struct SpmCell {
     const char *name;
-    int through, levels;                   /* through mode; the texture of mip-span with its automatic level */
+    int through, levels;                   /* through mode; 1 the texture of mip-span with its automatic level, 2 the same with random texels */
     uint32_t need;                         /* NEED_ bits of the key at 1x */
     SpmPrim prim[4];
     uint32_t cmd[4];                       /* command words after the common state */
 } k_spm_cells[] = {
     { "planes",          0, 0, NEED_PLANES, { SPM_PLANES }, { 0 } },
+    { "planes-negative", 0, 0, NEED_PLANES, { { 0, 20, 10, 220, 130, -103.0f, -57.0f, 130.0f, 110.0f, 0 } }, { 0 } },
     { "far",             0, 0, NEED_FAR, { SPM_FAR }, { 0 } },
     { "planes-far",      0, 0, NEED_PLANES | NEED_FAR, { SPM_PLANES, SPM_FAR }, { 0 } },
     { "planes-cut",      0, 0, NEED_PLANES | NEED_CUT, { SPM_PLANES, SPM_CUT }, { 0 } },
@@ -23128,6 +23129,7 @@ static const struct SpmCell {
     { "through",         1, 0, NEED_CUT | NEED_SPRITE,
                          { { 0, 20, 10, 220, 130, -20.21875f, -7.71875f, 79.78125f, 52.28125f, 0 }, SPM_SPRITE }, { 0 } },
     { "level",           0, 1, NEED_PLANES | NEED_SPAN, { SPM_PLANES }, { 0 } },
+    { "level-negative",  0, 2, NEED_PLANES | NEED_SPAN, { { 0, 20, 10, 220, 130, -303.0f, -257.0f, 330.0f, 210.0f, 0 } }, { 0 } },
     { "level-sprite",    0, 1, NEED_PLANES | NEED_SPAN | NEED_SPRITE | NEED_FOOT, { SPM_PLANES, SPM_SPRITE }, { 0 } },
     { "level-cut-off",   0, 1, NEED_PLANES | NEED_SPAN | NEED_CUT_OFF, { { 0, -40, 10, 700, 400, 3.0f, 5.0f, 230.0f, 170.0f, 0 } }, { 0 } },
     /* The sprite at view depth 0 has the depth 32768, just outside the range. */
@@ -23149,6 +23151,10 @@ static const struct { int fault; const char *cell; } k_spm_faults[] = {
 static uint32_t spm_list(const struct SpmCell *c, int linear) {
     static const MspCell levels = { "auto", MSP_WALL, 0u, 0u, 0x004u, 0.0f, 0, 0u, 0 };
     if (c->levels) (void)msp_list(&levels);   /* its texture */
+    for (uint32_t level = 0; c->levels == 2 && level < 4u; level++) {
+        uint32_t *t = (uint32_t *)SR_HOST(MSP_TEX + level * 0x4000u);
+        for (uint32_t i = 0; i < (64u >> level) * (64u >> level); i++) t[i] = wrap_hash(0x5BEC2000u + (level << 16) + i);
+    }
     uint32_t *texel = (uint32_t *)SR_HOST(SPM_TEXEL);
     for (uint32_t i = 0; i < 64u * 64u; i++) texel[i] = wrap_hash(0x5BEC1A1u + i);
     StpList l;

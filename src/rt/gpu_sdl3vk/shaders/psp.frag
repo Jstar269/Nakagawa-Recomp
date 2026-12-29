@@ -683,8 +683,15 @@ void main() {
                  * magnification as the rest of the primitive instead of a zero footprint. */
                 vec2 gdx = duv_dx / (lod_scale * pc.texsize.xy), gdy = duv_dy / (lod_scale * pc.texsize.xy);
                 t = textureGrad(u_tex, uv / pc.texsize.xy, gdx, gdy) * 255.0;
+            } else if (finer && (flags & 64) == 0) {
+                /* The interpolated coordinate itself: its rounding to 1/4096 only serves the rules that floor. The sampler takes its
+                 * footprint from the neighbours' coordinates, and Intel's compiler gives a wrong one beside a triangle's edge when they were
+                 * worked on before (#6049: a dark texel came out grey under 16x filtering). */
+                t = texture(u_tex, v_uv / rw / pc.texsize.xy) * 255.0;
             } else {
-                t = texture(u_tex, uv / pc.texsize.xy) * 255.0;
+                vec2 u0 = v_uv / rw;
+                vec2 gs = 1.0 / (rw * lod_scale * pc.texsize.xy);
+                t = textureGrad(u_tex, uv / pc.texsize.xy, (duv_dx - u0 * drw_dx) * gs, (duv_dy - u0 * drw_dy) * gs) * 255.0;
             }
             if (rtt_near) t = texelFetch(u_tex, rtt_c0, 0) * 255.0;
             if (rtt_one)
