@@ -3413,6 +3413,8 @@ class PackageCacheTests(unittest.TestCase):
                     folder.mkdir(parents=True)
                     os.utime(folder, (index + 1, index + 1))
                 with self.subTest(name, link=link.__name__):
+                    with link(cache_root):
+                        self.assertEqual(prune(cache_root, **keep_one), (0, 0))
                     with link(parent):
                         self.assertEqual(prune(cache_root, **keep_one), (0, 0))
                     with link(folders[0]):
@@ -3456,10 +3458,98 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual(objects.clear(), 2)
                 self.assertEqual([path for path in objects.root.rglob("*") if path.is_file()], [])
 
+    def test_package_walks_refuse_linked_folders(self) -> None:
+        """#5447: a Windows junction has a directory mode and a mount point reparse tag."""
+        for link in (self._junction_mark, self._real_link):
+            package, key = self._completed_package(link.__name__)
+            staging = self.root / (link.__name__ + "-copy")
+            for folder in (package, package / "assets"):
+                with link(folder):
+                    with self.subTest("validate", folder=folder):
+                        self.assertFalse(package_cache.validate_package_cache(package)[0])
+                        self.assertFalse(package_cache.validate_completion_manifest(package)[0])
+                    if folder != package:
+                        with self.subTest("resolve", folder=folder), self.assertRaises(package_cache.PackageCacheError):
+                            package_cache._resolve_within(package, "assets/nested.bin")
+                    with self.subTest("record", folder=folder), self.assertRaises(package_cache.PackageCacheError):
+                        package_cache.write_completion_manifest(package, key, title_input_identity=self.identity)
+                    with self.subTest("size", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._package_tree_file_bytes(package)
+                    with self.subTest("outputs", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._package_build_output_paths(package)
+                    with self.subTest("copy", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._copy_package_tree_with_space_diagnostics(package, staging / folder.name, self.root, 0)
+                    with self.subTest("no copy", folder=folder):
+                        self.assertFalse((staging / folder.name / "assets" / "nested.bin").exists())
+            stage, key = self._aot_stage(link.__name__ + "-stage")
+            with self.subTest("stage", link=link.__name__), link(stage):
+                self.assertEqual(self._stage_decision(stage, key).code, package_cache.AOT_STAGE_RECORD_MISSING)
+
+    def test_cleanup_rechecks_folders_after_listing_build_outputs(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            root = self.root / link.__name__
+            folder = root / "staged-inputs" / "nested"
+            for parent in (folder, folder.parent):
+                folder.mkdir(parents=True, exist_ok=True)
+                with self.subTest("empty", parent=parent), link(parent):
+                    nk_cli._remove_package_build_outputs(root, "test", frozenset())
+                    self.assertTrue(folder.is_dir())
+            with self.subTest("root", root=root), link(root), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._remove_package_build_outputs(root, "test", frozenset())
+            folder.mkdir(parents=True, exist_ok=True)
+            output = folder / "file.o"
+            output.write_bytes(b"keep")
+            outputs = nk_cli._package_build_output_paths(root)
+            with self.subTest("listed", link=link.__name__), link(folder.parent):
+                with self.assertRaises(nk_cli.PackageBuildError):
+                    nk_cli._remove_package_build_outputs(root, "test", outputs)
+                self.assertEqual(output.read_bytes(), b"keep")
+
+    def test_linked_module_cache_is_never_emptied(self) -> None:
+        from test_iso_parity import build_plain_mips_elf
+
+        for link in (self._junction_mark, self._real_link):
+            cache = self.root / link.__name__
+            modules = cache / "modules"
+            modules.mkdir(parents=True)
+            keep = modules / "old.prx"
+            keep.write_bytes(b"keep")
+            manifest = {"modules": [{"role": "guest-prx", "required": True, "name": "new.prx"}]}
+            (cache / "new.prx").write_bytes(build_plain_mips_elf())
+            with self.subTest(link=link.__name__), link(modules):
+                with self.assertRaisesRegex(nk_cli.PackageBuildError, "link"):
+                    nk_cli._copy_optional_modules(self.root / "unused.iso", manifest, cache, cache)
+                self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_android_library_cache_refuses_a_linked_folder(self) -> None:
+        from test_android_build import _arm64_library, _fake_apk
+
+        apk = _fake_apk(self.root / "app.apk", {nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
+        folder = nk_cli._android_sdl3_from_apk(apk, self.root)
+        for link in (self._junction_mark, self._real_link):
+            with self.subTest(link=link.__name__), link(folder), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._android_sdl3_from_apk(apk, self.root)
+
+    def test_source_digest_skips_linked_folders(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            root = self.root / link.__name__
+            self._digest_tree(root)
+            for relative in ("mk", "src/rt", "src", "src/rt/sub", "assets/vfpu"):
+                folder = root / relative
+                folder.mkdir(parents=True, exist_ok=True)
+                with self.subTest(folder=folder), link(folder):
+                    before = package_cache.source_tree_digest(root)
+                    name = {"mk": "extra.mk", "src": "rt/other.h"}.get(relative, "extra.h")
+                    (folder / name).write_bytes(b"outside")
+                    self.assertEqual(package_cache.source_tree_digest(root), before)
+
     def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
         for link in (self._junction_mark, self._real_link):
             user_root = self.root.resolve() / link.__name__
             path = package_cache.write_local_title_input_identity(user_root, self.identity)
+            for folder in (path.parent, path.parent.parent):
+                with self.subTest("read", folder=folder), link(folder):
+                    self.assertIsNone(package_cache.read_local_title_input_identity(user_root, path.parent.name))
             path.unlink()
             for folder in (path.parent, path.parent.parent):
                 with self.subTest(folder.name, link=link.__name__), link(folder):
@@ -3483,8 +3573,11 @@ class PackageCacheTests(unittest.TestCase):
         stages = {package_cache.aot_stage_cache_key(key)}
         references = nk_cli._installed_package_cache_references
         self.assertEqual(references(cache_root), ({entry}, stages))
+        export = nk_cli.android_export_root(user_root, "TEST00001")
+        export.mkdir(parents=True)
         for link in (self._junction_mark, self._real_link):
-            for path in (cache_root, package.parent, package):
+            for path in (cache_root.parent.parent, cache_root.parent, cache_root, package.parent, package,
+                         export, export.parent, export.parent.parent):
                 with self.subTest(path.name, link=link.__name__), link(path):
                     self.assertIsNone(references(cache_root))
             with self.subTest("entry", link=link.__name__), link(entry):
@@ -3885,6 +3978,9 @@ class PackageCacheTests(unittest.TestCase):
         valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
         self.assertTrue(valid, reason)
         nk_cli._require_packaged_modules(package_dir, package)
+        for link in (self._junction_mark, self._real_link):
+            with self.subTest(link=link.__name__), link(modules), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._require_packaged_modules(package_dir, package)
 
         (modules / "STAGE.MAP").unlink()
         package_cache.write_completion_manifest(

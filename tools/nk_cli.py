@@ -1729,7 +1729,7 @@ def _copy_optional_modules(iso_path: Path, manifest: dict, cache_dir: Path,
                if module.get("role") == "guest-prx" and module.get("required", False)]
     if not modules:
         return None
-    output = cache_dir / "modules"
+    output = _require_package_directory(cache_dir, cache_dir / "modules", "Module cache")
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     # This folder persists between builds, and the package ships every file in it: a
     # module an earlier manifest required, or a copy an interrupted build left, would
@@ -2206,8 +2206,9 @@ def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
             f"ANDROID_APK_UNUSABLE: {ANDROID_APK_SDL3_MEMBER} in {apk} is unusable: {refusal}."
         )
     digest = hashlib.sha256(data).hexdigest()
-    cache_root = _require_child(user_root, user_root / "cache" / "android-sdl3", "SDL3 cache")
-    folder = cache_root / digest[:32]
+    folder = _require_package_directory(
+        user_root, user_root / "cache" / "android-sdl3" / digest[:32], "SDL3 cache",
+    )
     library = folder / "libSDL3.so"
     if library.is_file() and not library.is_symlink() and \
             package_cache.sha256_file(library) == digest:
@@ -2672,20 +2673,20 @@ def _installed_package_cache_references(
     case pruning is skipped instead of risking an entry the installed package
     still needs for repair.
     """
-    if _is_link(cache_dir):
-        return None
-    cache_dir = cache_dir.resolve(strict=False)
+    cache_dir = cache_dir.absolute()
     disc_id = cache_dir.name.upper()
     try:
         user_root = cache_dir.parents[2]
     except IndexError:
+        return None
+    if package_cache.has_link(user_root, cache_dir):
         return None
     # The PC's packages, and the disc's Android export, whose cache entry a PC build
     # would otherwise prune.
     package_dirs: list[Path] = []
     for packages_root in (user_root / "packages",
                           android_export_root(user_root, disc_id) / "packages"):
-        if _is_link(packages_root):
+        if package_cache.has_link(user_root, packages_root):
             return None
         if not packages_root.is_dir():
             continue
@@ -2729,7 +2730,7 @@ def _installed_package_cache_references(
             return None
         entry = package_cache.cache_entry_root(cache_dir, cache_key)
         if entry.is_dir() and not _is_link(entry):
-            protected_entries.add(entry)
+            protected_entries.add(entry.resolve(strict=False))
         try:
             protected_stages.add(package_cache.aot_stage_cache_key(cache_key))
         except package_cache.PackageCacheError:
@@ -3082,7 +3083,7 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
 def _package_tree_file_bytes(root: Path) -> int:
     """Count package file bytes without following links or overflowing uint64."""
     max_bytes = (1 << 64) - 1
-    if root.is_symlink() or not root.is_dir():
+    if _is_link(root) or not root.is_dir():
         raise PackageBuildError("Package output is not a safe directory for disk-space checks.")
     total = 0
     def fail_walk(error: OSError) -> None:
@@ -3093,8 +3094,8 @@ def _package_tree_file_bytes(root: Path) -> int:
     ):
         parent = Path(parent_text)
         for name in directories:
-            if (parent / name).is_symlink():
-                raise PackageBuildError("Package output contains a symlink; disk-space check refused.")
+            if _is_link(parent / name):
+                raise PackageBuildError("Package output contains a link.")
         for name in filenames:
             path = parent / name
             if path.is_symlink() or not path.is_file():
@@ -3187,9 +3188,8 @@ def _copy_package_tree_with_space_diagnostics(
     try:
         staging_dir.mkdir(parents=True)
         directories.append((package_dir, staging_dir))
-        for source in sorted(package_dir.rglob("*")):
-            if source.is_symlink():
-                raise PackageBuildError("Package copy source contains a symlink.")
+        error = PackageBuildError("Package copy source contains a link.")
+        for source in sorted(package_cache.tree_entries(package_dir, link_error=error)):
             relative = source.relative_to(package_dir)
             destination = staging_dir / relative
             if source.is_dir():
@@ -4916,9 +4916,8 @@ def _package_build_output_paths(root: Path) -> frozenset[str]:
     write (a guest PRX may carry any disc file name, ``STAGE.MAP`` included).
     """
     outputs: set[str] = set()
-    for path in root.rglob("*"):
-        if path.is_symlink():
-            raise PackageBuildError("Package build output contains a symlink; refusing to clean it.")
+    error = PackageBuildError("Package build output contains a link.")
+    for path in package_cache.tree_entries(root, link_error=error):
         if path.is_file():
             outputs.add(path.relative_to(root).as_posix())
     return frozenset(outputs)
@@ -4937,10 +4936,12 @@ def _remove_package_build_outputs(
     """
     removed = 0
     removed_bytes = 0
+    if _is_link(root):
+        raise PackageBuildError("Package build output contains a link.")
     for relative in sorted(build_outputs):
         path = root / relative
-        if path.is_symlink():
-            raise PackageBuildError("Package build output contains a symlink; refusing to clean it.")
+        if package_cache.has_link(root, path):
+            raise PackageBuildError("Package build output contains a link.")
         if not path.is_file():
             continue
         name = path.name
@@ -4961,10 +4962,10 @@ def _remove_package_build_outputs(
             path.unlink()
             removed += 1
     staged_inputs = root / "staged-inputs"
-    if staged_inputs.is_dir() and not staged_inputs.is_symlink():
+    if not _is_link(staged_inputs) and staged_inputs.is_dir():
         # Only folders the cleanup emptied go; anything left was not the build's.
         for folder in sorted(
-            (p for p in staged_inputs.rglob("*") if p.is_dir() and not p.is_symlink()),
+            (p for p in package_cache.tree_entries(staged_inputs) if p.is_dir()),
             key=lambda p: len(p.parts), reverse=True,
         ):
             if not any(folder.iterdir()):
@@ -5098,7 +5099,7 @@ def _require_packaged_modules(package_dir: Path, package_json: dict) -> None:
         if not isinstance(name, str):
             raise PackageBuildError("Generated package lists an invalid guest module.")
         path = package_dir / "modules" / name
-        if path.is_symlink() or not path.is_file():
+        if package_cache.has_link(package_dir, path) or not path.is_file():
             raise PackageBuildError(f"Package guest module is missing: modules/{name}")
         if package_cache.sha256_file(path) != module.get("sha256"):
             raise PackageBuildError(f"Package guest module differs from its input: modules/{name}")

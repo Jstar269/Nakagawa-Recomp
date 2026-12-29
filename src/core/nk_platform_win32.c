@@ -999,7 +999,8 @@ bool nk_platform_random_bytes(void *out, size_t n) {
 }
 
 /* FlushFileBuffers answers one of these when the file system has no flush for a directory,
-   as fsync answers EINVAL on POSIX. Any other error is a flush that failed. */
+   as fsync answers EINVAL on POSIX. Any other error is a flush that failed. Measured on
+   Windows 11 (#5447): NTFS flushes, a folder of an SMB share answers ERROR_INVALID_FUNCTION. */
 static bool win32_directory_flush_unsupported(DWORD error) {
     return error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
            error == ERROR_INVALID_PARAMETER;
