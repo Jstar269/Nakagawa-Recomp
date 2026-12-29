@@ -7278,10 +7278,27 @@ static int g_refuse;
 #include "nk_platform_posix.c"
 #undef syscall
 
-/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump. */
+/* Whether the run's folder is on a file system that gives blocks back at all, asked with a file
+   of its own: a run log that stopped for any other reason is a failure. */
+static int gives_blocks_back(void) {
+    char path[4096], block[8192] = {1};
+    snprintf(path, sizeof(path), "%s/punch", getenv("NK_ANDROID_APP_DIR"));
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int given = fd >= 0 && write(fd, block, sizeof(block)) == (ssize_t)sizeof(block) &&
+                syscall(SYS_fallocate, fd, NK_FALLOC_FL_PUNCH_HOLE | NK_FALLOC_FL_KEEP_SIZE, (off_t)0,
+                        (off_t)4096) == 0;
+    int why = errno;
+    if (fd >= 0) close(fd);
+    unlink(path);
+    return given || why != EOPNOTSUPP;
+}
+
+/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump.
+   77: this file system gives no blocks back. */
 int main(int argc, char **argv) {
     (void)argc;
     g_refuse = atoi(argv[1]);
+    if (!g_refuse && !gives_blocks_back()) return 77;
     const long lines = atol(argv[2]), every = atol(argv[3]);
     if (!nk_platform_host_startup("nakagawa-title")) return 2;
     for (long i = 0; i < lines; ++i) {
@@ -7340,10 +7357,10 @@ class AndroidRunLogBoundTests(unittest.TestCase):
                            "PROBE_SYSTEM_LOG": str(system)}
             ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
                                  capture_output=True, timeout=120)
+            if ran.returncode == 77:
+                self.skipTest("this file system gives no blocks back")
             self.assertEqual(ran.returncode, 0, ran.stderr)
             said = system.read_text(encoding="utf-8") if system.exists() else ""
-            if not arguments[0] and "NK_RUN_LOG_STOPPED" in said:
-                self.skipTest("this file system gives no blocks back")
             return log.read_bytes(), log.stat().st_blocks * 512, said
 
     @staticmethod
