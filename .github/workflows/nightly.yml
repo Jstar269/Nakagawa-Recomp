@@ -151,6 +151,7 @@ env:
     mkdir -p "$layout"
     cp -R "$bundle/." "$layout/"
     "$PYTHON" -c 'import sys; from pathlib import Path; sys.path.insert(0, "tools"); import stage_install; stage_install.export_source(Path.cwd(), Path(sys.argv[1]))' "$layout/source"
+    "$PYTHON" tools/stage_install.py --assets-once "$layout"
     cp LICENSE NOTICE.md CREDITS.md recomplauncher.json "$layout/"
     cp -R "$layout/bin/THIRD_PARTY_NOTICES" "$layout/bin/THIRD_PARTY_NOTICES.txt" \
       "$layout/bin/SOURCE.txt" "$layout/bin/RELINK.md" "$layout/"
@@ -161,7 +162,7 @@ env:
       echo "Nakagawa Recomp, nightly dev build ${NIGHTLY_DATE:?}, commit ${NIGHTLY_SHORT:?}"
       echo
       echo "An automatic build of the newest code. Nobody has tested it, so things can be broken."
-      echo "Extract everything into a new folder. This can take a few minutes."
+      echo "Extract everything into a new folder."
       echo "Open the bin folder and run $player."
       echo "Your games, saves and settings for this build stay in the folder bin/data."
       echo "To play a PSP game, you need your own copy."
@@ -169,27 +170,32 @@ env:
 
   # The two scans of docs/PREVIEW_RELEASE.md ("Before a maintainer treats the zip as publishable"): no file
   # of a game's or a key's kind, and no private path or build folder outside source/. toolchain.json is
-  # the record of the hosted machine's tools and names their folders, in the release as well.
+  # the record of the hosted machine's tools and names their folders, in the release as well. The Windows ZIP
+  # holds two archives of its own (#4266): their files are scanned as well.
   #   python -c "$NK_NIGHTLY_SCAN" PACKAGE BUILD-FOLDER...
   NK_NIGHTLY_SCAN: |
-    import re, sys
+    import re, sys, zipfile
     from pathlib import Path
     package = Path(sys.argv[1])
     forbidden = re.compile(r"\.(iso|prx|elf|pbp|cso|sfo|bin|edat|pmf|at3|vag|gim|psar|chd|dax|sav|key|pgf|pgd)$", re.I)
     private = re.compile(rb"[A-Z]:([\\/][^\r\n]*)?[\\/](private|\.codex)([\\/]|$)", re.I | re.M)
     roots = {spelling.lower().encode() for root in sys.argv[2:] if root
              for spelling in (root, root.replace("\\", "/"), root.replace("/", "\\"), root.replace("\\", "\\\\"))}
-    files = [path for path in package.rglob("*") if path.is_file()]
+    files = [(path.relative_to(package).as_posix(), path.read_bytes) for path in package.rglob("*") if path.is_file()]
+    for pack in ("source.zip", "prereqs/build-tools.zip"):
+        if (package / pack).is_file():
+            held = zipfile.ZipFile(package / pack)
+            files += [(entry.filename, lambda held=held, entry=entry: held.read(entry))
+                      for entry in held.infolist() if not entry.is_dir()]
     if len(files) < 1000 or not roots:
         sys.exit(f"NIGHTLY_SCAN_EMPTY: {len(files)} files, {len(roots)} build folders")
     problems = []
-    for path in files:
-        name = path.relative_to(package).as_posix()
+    for name, read in files:
         if forbidden.search(name) and not re.match(r"bin/font/nk[^/]*\.pgf$", name):
             problems.append(f"NIGHTLY_FORBIDDEN_FILE: {name}")
         if name.startswith("source/"):
             continue
-        data = path.read_bytes()
+        data = read()
         folded = data.lower()
         if private.search(data) or name != "toolchain.json" and any(root in folded for root in roots):
             problems.append(f"NIGHTLY_PRIVATE_PATH: {name}")
@@ -198,11 +204,11 @@ env:
 
   # A source-owned title for the check: the display guest of tools/test_player_package_route.py on a made-up
   # disc, and its manifest in the package's own data folder, where the player and the build look for titles.
-  #   python -c "$NK_NIGHTLY_TITLE" PACKAGE FOLDER
+  #   python -c "$NK_NIGHTLY_TITLE" SOURCE PACKAGE FOLDER
   NK_NIGHTLY_TITLE: |
     import json, subprocess, sys
     from pathlib import Path
-    source, data, folder = Path(sys.argv[1], "source"), Path(sys.argv[1], "bin", "data"), Path(sys.argv[2])
+    source, data, folder = Path(sys.argv[1]), Path(sys.argv[2], "bin", "data"), Path(sys.argv[3])
     sys.path.insert(0, str(source / "tools"))
     import test_player_package_route as route
     subprocess.run([sys.executable, str(source / "tests/fixtures/display_smoke/generate.py"), "generate",
@@ -238,7 +244,6 @@ env:
     package="$temp/unpacked/$root"
     (cd "$package" && sha256sum --quiet --check --strict SHA256SUMS.txt)
     test -f "$package/bin/portable.txt"
-    test -f "$package/source/tools/nk_cli.py"
     ls -l "$package"
 
     echo "The build ran on a hosted machine with these same folders."
@@ -246,7 +251,14 @@ env:
 
     work="$temp/work"
     mkdir -p "$work/user" "$work/tmp"
-    PYTHONDONTWRITEBYTECODE=1 python -c "$NK_NIGHTLY_TITLE" "$package" "$work/title"
+    source="$package/source"
+    if [ -f "$package/source.zip" ]; then
+      # A copy for the title below: the package's own archives are left for the player to unpack.
+      source="$work/source"
+      cp -R "$package/source" "$source"
+      python -m zipfile -e "$package/source.zip" "$work"
+    fi
+    PYTHONDONTWRITEBYTECODE=1 python -c "$NK_NIGHTLY_TITLE" "$source" "$package" "$work/title"
     clean=(env -i HOME="$work/user" SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy)
     if [ "$kind" = windows-x64 ]; then
       # The player also looks for tools in MSYS2's default folder, whatever PATH says.
@@ -282,6 +294,7 @@ env:
     fi
     grep -Fq "PREPARE_RESULT status=PASS disc_id=$disc" prepare.log
     test -s "$package/bin/data/packages/$disc/package.json"
+    test -f "$package/source/tools/nk_cli.py"
     written="$(find "$work/user" -iname '*nakagawa*')"
     if [ -n "$written" ]; then
       printf 'NIGHTLY_NOT_PORTABLE: %s\n' "$written" >&2

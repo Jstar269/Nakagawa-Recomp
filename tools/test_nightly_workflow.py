@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -213,6 +214,21 @@ class NightlyScanTests(unittest.TestCase):
                 (self.package / name).unlink()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(f"{code}: {name}", result.stdout)
+
+    def test_the_files_inside_the_two_archives_are_scanned(self) -> None:
+        (self.package / "prereqs").mkdir()
+        for pack, member, data, found in (
+                ("source.zip", "source/tools/game.iso", b"", "NIGHTLY_FORBIDDEN_FILE: source/tools/game.iso"),
+                ("source.zip", "source/note.txt", b"C:/me/private/x", None),
+                ("prereqs/build-tools.zip", "prereqs/a/user.key", b"", "NIGHTLY_FORBIDDEN_FILE: prereqs/a/user.key"),
+                ("prereqs/build-tools.zip", "prereqs/a.txt", b"C:/me/private/x", "NIGHTLY_PRIVATE_PATH: prereqs/a.txt")):
+            with self.subTest(pack=pack, member=member):
+                with zipfile.ZipFile(self.package / pack, "w", zipfile.ZIP_DEFLATED) as held:
+                    held.writestr(member, data)
+                result = self.scan()
+                (self.package / pack).unlink()
+                self.assertEqual(result.returncode, 1 if found else 0, result.stdout + result.stderr)
+                self.assertIn(found or "status=PASS files=1002", result.stdout)
 
     def test_an_empty_package_is_no_pass(self) -> None:
         for path in (self.package / "source").iterdir():
