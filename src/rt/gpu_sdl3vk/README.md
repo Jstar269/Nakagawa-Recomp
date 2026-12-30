@@ -166,8 +166,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
   `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK` and optimised (`-O`): NVIDIA's compiler
-  (driver 621.47) now and then crashed while it built the unoptimised one (#6291). Each fragment loads the
-  target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
+  (driver 621.47) now and then crashed while it built the unoptimised one (#6291). A fragment that is
+  still there after the alpha and color tests loads the target as a storage image, blends where the
+  state asks for it, and stores what the tests allow, all inside a pixel-ordered interlock, so
   overlapping primitives match `ge.c`, and a stencil state that reads its own writes keeps its
   overlapping primitives in one batch (#3244; a depth-blind pair still splits, and a list that
   also holds a batch the interlock refuses records the two in separate ops). These batches
@@ -175,7 +176,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   a barrier at each switch, and the op takes no snapshot copy. The variant tests depth early.
   A run of these batches that holds one that writes depth and may still kill a fragment in the
   shader (the alpha test, the color test, the transform-mode depth range when it is narrower
-  than 0–65535, or a stencil-fail KEEP) tests and writes depth in the shader instead, inside the
+  than 0–65535, a fragment outside its clipped triangle, or a stencil-fail KEEP) tests and writes depth in the shader instead, inside the
   interlock and after those kills: the run's box of the D16 depth image is copied into a storage
   buffer before its pass and back after it, bit for bit, and its pipelines test no depth. With
   depth=32 (#2051) the depth image is D32, which that copy does not pack, so such an op keeps

@@ -305,7 +305,7 @@ def verify_glslc(
             continue
         if tuple(entry.get("defines", ())) != DEFINES.get(Path(entry.get("embedded", "")), ()):
             errors.append(f"{entry.get('embedded', '?')}: recorded defines differ from the build contract")
-        if tuple(entry.get("options", ())) != OPTIONS.get(Path(entry.get("embedded", "")), ()):
+        if entry.get("options", []) != list(OPTIONS.get(Path(entry.get("embedded", "")), ())):
             errors.append(f"{entry.get('embedded', '?')}: recorded options differ from the build contract")
         checks = (
             ("source SHA-256", sha256(source_data), entry.get("source_sha256")),

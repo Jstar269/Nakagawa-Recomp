@@ -983,11 +983,20 @@ class DstReadVariantTests(unittest.TestCase):
         default = [op for op, _ in spirv_instructions("psp_frag.inc")]
         self.assertGreater(default.count(SPV_OP_FUNCTION_CALL), 0)
 
-    def test_a_manifest_without_the_option_is_refused(self) -> None:
-        manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
-        for entry in manifest["shaders"]:
-            entry.pop("options", None)
+    def test_a_manifest_without_exactly_the_option_is_refused(self) -> None:
+        for options in ([], ["-Os"], {"-O": False}, "-O", None):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as temp:
+                manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
+                entry = next(e for e in manifest["shaders"] if e["embedded"] == "psp_frag_rmw.inc")
+                entry["options"] = options
+                path = Path(temp) / "shader_manifest.json"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                errors = shader_embed.verify(shader_embed.GPU_DIR, path)
+                self.assertEqual(errors, ["psp_frag_rmw.inc: recorded options differ from the build contract"])
         with tempfile.TemporaryDirectory() as temp:
+            manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
+            for entry in manifest["shaders"]:
+                entry.pop("options", None)
             path = Path(temp) / "shader_manifest.json"
             path.write_text(json.dumps(manifest), encoding="utf-8")
             errors = shader_embed.verify(shader_embed.GPU_DIR, path)
