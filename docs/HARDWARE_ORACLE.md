@@ -6658,7 +6658,7 @@ vfpu-prefix-rest-done
 
 ## Pending PSP-3000 measurement campaign
 
-The following fifty source-owned cases are in the PSP-3000 / 6.61 measurement
+The following source-owned cases are in the PSP-3000 / 6.61 measurement
 registry; the status column distinguishes measured, captured-only and pending evidence.
 Six were measured by the 2026-10-10 campaign on `f6ccfb33`; `ge-break-continue`
 was measured by its acceptance-eligible 2026-10-15 re-run on `c642039a` after two
@@ -6675,13 +6675,14 @@ built from `probe_hle_issues.c`, were observed from `da97b2c0` on 2026-10-24
 without a runner envelope, so they were not acceptance-eligible; `hle-intr-cells`
 was measured on 2026-10-29 from `77a1a5e3`, together with the new `intr-cause` (120), and
 `hle-issues-batch` on 2026-11-10 from `979c6a1dd`.
-These ten probes run as single launches outside the campaign queue
+These probes and `rtc-zero` (313) run as single launches outside the campaign queue
 (`CAMPAIGN_QUEUE_CASES`); the manifest distinguishes measured, captured and
 not-run states. Their parsers check record order, scalar fields and completion,
 not expected PSP values.
 
 | Case | Evidence id | Hardware status | Contract being measured |
 | --- | --- | --- | --- |
+| `rtc-zero` | `PSP-RTC-ZERO-001` | `NOT_RUN` | #6326, case 313. `sceRtcGetTime_t` for 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 at 12:34:56. The all-zero date also goes to Time64, GetTick, CheckValid and GetDosTime. pspautotests `tests/rtc/convert.expected` already records GetWin32FileTime for that date. |
 | `kernel-alarm` | `PSP-ALARM-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Alarm creation with a null handler and zero clock; alarm-table exhaustion capped at 1024 pending alarms; cancel after one-shot fire, repeat cancel, unknown UID; handler-return re-arm base; interrupt state and a bounded blocking call in an alarm handler. |
 | `thread-scheduler` | `PSP-THREAD-003` | `MEASURED` (2026-10-10, `f6ccfb33`) | Suspend UID 0 and self; resume UID 0; invalid ready-queue priority; ready-thread ordering after rotation; a timed wait expiring while its thread is suspended. |
 | `wait-outcomes` | `PSP-WAIT-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Semaphore and event-flag signal/cancel before the timeout deadline, followed by dispatch after that deadline. |

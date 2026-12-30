@@ -2316,7 +2316,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.title_index = 3u;
         title.host = NK_HOST_ANDROID;
         title.build_unavailable = true;
-        title.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+        title.inbox_folder = "Android/data/io.github.jstar269.nakagawa.nightly/files/package-import";
         title.inbox_folder_shown = g_android_folder_shown;
         title.android_file_offered = true;
         if (g_android_file_working) {
@@ -27453,7 +27453,7 @@ static int draw_top_of(const NkUiDrawList *draw, NkUiId id) {
    phone's and a handheld's window, at every text size.
    Failing before: the path was drawn whatever Developer mode said. */
 static void test_android_inbox_folder_needs_developer_mode(void) {
-    static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+    static const char folder[] = "Android/data/io.github.jstar269.nakagawa.nightly/files/package-import";
     static char dump[CASE_DUMP_CAP];
     static const struct { int w, h; } windows[] = {
         {800, 360}, {960, 540}, {640, 480}, {1280, 720}, {1280, 800}};

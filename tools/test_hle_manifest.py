@@ -2447,6 +2447,7 @@ class LiveManifestTests(unittest.TestCase):
         "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
                                     "0x%08x (0x%08x, not PSP-measured)",
         "h_RtcGetDosTime": "PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year outside 1980-2107",
+        "h_RtcGetTime_t": "PPSSPP-derived, not PSP-measured: sceRtcGetTime_t with the all-zero date",
         "h_RtcParseDateTime": "PPSSPP-derived, not PSP-measured: sceRtcParseDateTime with a fraction, an RFC 2822 "
                               "time zone or a first word that is no weekday",
         "h_HtmlViewerInit": "PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "

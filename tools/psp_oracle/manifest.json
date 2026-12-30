@@ -6927,6 +6927,25 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-RTC-ZERO-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Case 313 has not run on a PSP.",
+        "group": "kernel",
+        "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+        "prx": "rtc_zero.prx",
+        "apis": ["sceRtcGetTime_t", "sceRtcGetTime64_t", "sceRtcGetTick", "sceRtcCheckValid", "sceRtcGetDosTime"],
+        "diagnostic_case_ids": ["rtc-zero"],
+        "case_ids": [
+          "rtc-time-zero", "rtc-time-zero-year", "rtc-time-year-one", "rtc-time-zero-hms",
+          "rtc-time64-zero", "rtc-tick-zero", "rtc-valid-zero", "rtc-dos-zero", "rtc-zero-done"
+        ],
+        "invariant": "Record each return code, all output words and the following guard. CheckValid has no output. No expected values.",
+        "issues": [6326],
+        "risk": "Low. Only scalar RTC calls on probe buffers in XMB or game context.",
+        "reset": "one PRX launch"
+      },
+      {
         "id": "PSP-KERNEL-PARTITION-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

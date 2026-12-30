@@ -424,11 +424,15 @@ settings.
 | `plan` | names the build, and ends the run when the newest nightly already is `main`'s head | read |
 | `windows`, `linux` | build the player with the steps of the release's candidate jobs and write the package | read |
 | `check_windows`, `check_linux` | unpack the finished package on a fresh machine, scan it, start it and build a title with it | read |
+| `android` | builds the unsigned arm64 APK and checks its libraries and alignment | read |
+| `sign_android` | checks the app ID, labels and version, signs the APK and checks its certificate and alignment | `nightly-android` environment only |
 | `attest` | GitHub's build attestation of the checked files | `attestations` and `id-token: write` |
 | `publish` | renews the pre-release `nightly` | `contents: write` |
 
-The two jobs with rights check nothing out and run no code of the project. The workflow reads no secret, variable or
-environment. Only one run goes at a time, and a new one waits for it.
+The signer, attestation and publishing jobs check nothing out and run no project code.
+Only the signer sees the [nightly key](RELEASE_SIGNING.md#the-key-for-nightly-android-apps).
+Until both secrets and the fingerprint are present, it leaves Android out and the desktop jobs can publish.
+Once configured, a failed build, sign or check stops publication. Only one run goes at a time.
 
 ### Quick and full checks
 
