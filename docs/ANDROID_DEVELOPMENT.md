@@ -776,7 +776,7 @@ of the Windows runtime DLLs a PC package does. `CC`, `ANDROID_SDL3_INCLUDE` and
 `ANDROID_SDL3_LIBDIR` set in the environment (the developer route above) are used when the
 command names no NDK or APK.
 
-**What needs another build (#6315)**
+##### What needs another build (#6315)
 
 | Part | Android support | Source |
 | --- | --- | --- |
