@@ -99,6 +99,7 @@ typedef struct {
     char title_id[NK_TITLE_ID_MAX_CHARS + 1u];
     uint64_t iso_size_bytes;
     NkGameSupportStatus status;
+    bool needs_disc_setup; /* Collection preview. iso_path still names the original file. */
     bool is_experimental;
     bool learn_from_play;
     uint32_t executable_eboot_kind;

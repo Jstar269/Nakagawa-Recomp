@@ -377,6 +377,7 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         write_json_string_field(f, "title_id", g->title_id);
         fprintf(f, "      \"iso_size_bytes\": %llu,\n", (unsigned long long)g->iso_size_bytes);
         fprintf(f, "      \"status\": %d,\n", (int)g->status);
+        if (g->needs_disc_setup) fprintf(f, "      \"needs_disc_setup\": true,\n");
         if (g->learn_from_play) fprintf(f, "      \"learn_from_play\": true,\n");
         fprintf(f, "      \"is_experimental\": %s,\n", g->is_experimental ? "true" : "false");
         fprintf(f, "      \"executable_eboot_kind\": %u,\n", (unsigned)g->executable_eboot_kind);
@@ -413,19 +414,24 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
 
     /* Promote the temp file over the target, keeping the previous file as .bak. */
 #if defined(_WIN32) || defined(_WIN64)
-    WCHAR wtmp[32768];
-    WCHAR wtarget[32768];
-    WCHAR wbak[32768];
+    /* Save also runs on a worker. Keep the four full Win32 paths off its stack. */
+    WCHAR (*paths)[32768] = malloc(4 * sizeof(*paths));
+    if (!paths) {
+        (void)nk_remove_utf8(tmp_path);
+        return NK_ERROR_IO;
+    }
+    WCHAR *wtmp = paths[0], *wtarget = paths[1], *wbak = paths[2];
     if (!nk_win32_path(tmp_path, wtmp, 32768) ||
         !nk_win32_path(target, wtarget, 32768) ||
         !nk_win32_path(bak_path, wbak, 32768)) {
+        free(paths);
         return NK_ERROR_IO;
     }
 
     if (nk_platform_file_exists(target)) {
         /* As below: the copy takes the backup's place only when it is whole. A copy that fails
            leaves the last backup as it was, and the library is still saved. */
-        WCHAR copy[32768];
+        WCHAR *copy = paths[3];
         int n = swprintf(copy, 32768, L"%ls.new", wbak);
         if (n > 0 && n < 32768 &&
             (!CopyFileW(wtarget, copy, FALSE) ||
@@ -434,15 +440,18 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         if (!ReplaceFileW(wtarget, wtmp, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
             if (!MoveFileExW(wtmp, wtarget, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DeleteFileW(wtmp);
+                free(paths);
                 return NK_ERROR_IO;
             }
         }
     } else {
         if (!MoveFileExW(wtmp, wtarget, MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(wtmp);
+            free(paths);
             return NK_ERROR_IO;
         }
     }
+    free(paths);
 #else
     if (nk_platform_file_exists(target)) {
         /* Copy through a temporary file and promote it only after a complete,
@@ -806,13 +815,16 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "learn_from_play") == 0 ||
+                           strcmp(key, "needs_disc_setup") == 0 ||
                            strcmp(key, "is_experimental") == 0 ||
                            strcmp(key, "executable_boot_fallback") == 0) {
                     bool value;
                     next_p = parse_bool_val(p, &value);
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
-                    if (strcmp(key, "is_experimental") == 0) {
+                    if (strcmp(key, "needs_disc_setup") == 0) {
+                        entry.needs_disc_setup = value;
+                    } else if (strcmp(key, "is_experimental") == 0) {
                         entry.is_experimental = value;
                     } else if (strcmp(key, "learn_from_play") == 0) {
                         entry.learn_from_play = value;

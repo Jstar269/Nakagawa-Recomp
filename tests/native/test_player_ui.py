@@ -4264,8 +4264,7 @@ class NativePlayerUiTests(unittest.TestCase):
         stdout = run["stdout"]
         assert isinstance(stdout, str)
         self.assert_next_ui_active(stdout)
-        statuses = {int(i) for i in re.findall(r"next_ui_library_status index=(\d+)", stdout)}
-        self.assertTrue(set(range(300)) <= statuses, "every saved title is in the launcher")
+        self.assertRegex(stdout, r"library_grid frame=0 matches=300 total=300 shown=SCAL00000")
 
         first_page = stdout.split("[PLAYER_UI_TEST] wait_ms result=PASS", 1)[0]
         checked_first = {int(i) for i in re.findall(r"package_check index=(\d+)", first_page)}
@@ -4284,6 +4283,14 @@ class NativePlayerUiTests(unittest.TestCase):
         checked = {int(i) for i in re.findall(r"package_check index=(\d+)", stdout)}
         self.assertIn(selected, checked)
         self.assertNotIn(299, checked, "the last page was never shown, so never checked")
+
+        # Cards acquire a status on demand. Visit all 30 pages in a separate run so
+        # we can still prove above that an unseen page never schedules a disc check.
+        sweep = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000",) + ("KEY_PAGEDOWN", "WAIT_LAID_OUT=5000") * 29,
+            library_titles=300, width=960, height=540, settings={"text_size": 150}, timeout=180.0)
+        statuses = {int(i) for i in re.findall(r"next_ui_library_status index=(\d+)", str(sweep["stdout"]))}
+        self.assertEqual(statuses, set(range(300)), "every saved title is in the launcher")
 
     def test_next_ui_backspace_and_the_mouse_back_button_go_back(self) -> None:
         """Backspace and the mouse's back button (X1) are Back, as Esc is: from
@@ -6099,16 +6106,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("Factory reset: moved", refused["stdout"])
 
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
-        click = self.run_player("library", self.news_click(0x1002))
-        self.assert_next_ui_active(click["stdout"])
-        frames = click["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["picker"], "1", "a click on the add card opens the picker")
-        # The focus graph needs one laid-out frame before arrows can move.
-        keys = self.run_player("library", ("WAIT_LAID_OUT=5000", "KEY_UP", "KEY_RIGHT", "KEY_RETURN"))
-        frames = keys["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["picker"], "1", "arrow keys reach the add card")
+        for method, to_add, choose in (
+            ("mouse", self.news_click(0x1002), self.news_click(0x4801)),
+            ("keyboard", ("WAIT_LAID_OUT=5000", "KEY_UP", "KEY_RIGHT", "KEY_RETURN"),
+             ("WAIT_LAID_OUT=5000", "KEY_DOWN", "KEY_RETURN")),
+        ):
+            with self.subTest(method=method):
+                run = self.next_ui_run(
+                    "library", (*to_add, "WAIT_VIEW=inspecting,5000", *choose),
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                frames = run["frames"]
+                self.assertIn(("inspecting", "0"), [(f["view"], f["picker"]) for f in frames])
+                for label in ("Add files or a folder", "Choose a folder", "Choose files"):
+                    self.assertIn(label, run["stdout"])
+                self.assertEqual(frames[-1]["picker"], "1", "the chosen source opens its picker")
 
     @staticmethod
     def screens(run: dict[str, object]) -> list[tuple[str, str]]:
@@ -8181,9 +8192,9 @@ class NativePlayerUiTests(unittest.TestCase):
             ("F12", ("KEY_F12",), "", "NONE", "0"),
             ("Select + R", ("PAD_BACK_HOLD", "PAD_RIGHT_SHOULDER", "PAD_BACK_UP"), "", "NONE", "0"),
             ("disc", (disc,), "error", "SOURCE_NOT_FOUND", "1"),
-            ("folder", (folder,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("folder", (folder,), "inspecting", "NONE", "1"),
             ("long path", (long_path,), "error", "DISC_PATH_TOO_LONG", "0"),
-            ("two discs", batch, "error", "SOURCE_NOT_FOUND", "2"),
+            ("two discs", batch, "inspecting", "NONE", "2"),
         )
         for view, opening, settings, page in openings:
             for name, action, after, error, waiting in cases:
@@ -8198,8 +8209,9 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(during[-1]["drop_pending"], waiting)
                     self.assertEqual(frames[-1]["view"], after or page)
                     self.assertEqual(frames[-1]["error"], error)
-                    # Only the first of several opens; the others wait for the library, as always.
-                    self.assertEqual(frames[-1]["drop_pending"], "1" if waiting == "2" else "0")
+                    self.assertEqual(frames[-1]["drop_pending"], "0")
+                    if after == "inspecting":
+                        self.assertEqual(frames[-1]["collection_skipped"], waiting)
             with self.subTest(view=view, action="F12 after the answer"):
                 run = self.next_ui_run(
                     view, (*opening, "KEY_ESCAPE", "WAIT_MS=200", "KEY_F12", "WAIT_MS=100"),
@@ -14101,18 +14113,17 @@ class NativePlayerUiTests(unittest.TestCase):
         self.saved_profile(saved)
 
     def test_next_ui_controls_a_dropped_file_kept_back_opens_later(self) -> None:
-        """#5915 with #5909: the page keeps the first dropped file back once, to say that a change
-        wasn't saved. That file is not lost: it opens when the library shows again, or before a
-        second file that is dropped. When none of them is a disc image the library says so."""
+        """Controls keeps the first drop while it reports an unsaved change. A later
+        drop opens one review of both inputs. Only disc images count in that review."""
         env = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
         change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
         to_library = ("KEY_ESCAPE", "WAIT_MS=150", "KEY_ESCAPE", "WAIT_MS=250")
         again = "DROP_FILE=Z:/dropped/"
-        for first, then, view, pending, notice, opens in (
-            ("a.iso", to_library, "error", "0", "none", ["a.iso"]),
-            ("a.iso", (f"{again}b.iso", "WAIT_MS=200"), "error", "1", "summary", ["a.iso"]),
-            ("a.txt", (f"{again}b.iso", "WAIT_MS=200"), "error", "0", "summary", ["b.iso"]),
-            ("a.txt", (f"{again}b.txt", "WAIT_MS=200"), "library", "0", "summary", []),
+        for first, then, view, skipped, opens in (
+            ("a.iso", to_library, "error", "0", ["a.iso"]),
+            ("a.iso", (f"{again}b.iso", "WAIT_LAID_OUT=5000"), "inspecting", "2", []),
+            ("a.txt", (f"{again}b.iso", "WAIT_LAID_OUT=5000"), "inspecting", "1", []),
+            ("a.txt", (f"{again}b.txt", "WAIT_LAID_OUT=5000"), "inspecting", "0", []),
         ):
             with self.subTest(first=first, then=then[0]):
                 run = self.next_ui_run(
@@ -14125,7 +14136,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(kept[0]["drop_pending"], "1")
                 last = frames[-1]
                 self.assertEqual((last["view"], last["drop_pending"], last["drop_notice"]),
-                                 (view, pending, notice))
+                                 (view, "0", "none"))
+                self.assertEqual(last["collection_skipped"], skipped)
                 self.assertEqual(
                     re.findall(r"ISO Selected: Z:/dropped/(\S+)", str(run["stdout"])), opens)
 
@@ -16632,6 +16644,86 @@ class NativePlayerUiTests(unittest.TestCase):
         _, focus, requests, _ = self.update_question_run(settings=settings)
         self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
 
+    def test_one_game_folder_by_touch_and_keyboard(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            create_test_iso_with_executables(folder / "Only.iso", build_plain_mips_elf(),
+                                             disc_id="TEST85000", title="Only game")
+            layout = "WAIT_LAID_OUT=15000"
+            for touch in (True, False):
+                with self.subTest(touch=touch):
+                    def press(element: int) -> tuple[str, ...]:
+                        if touch:
+                            return (f"MOUSE_ON={element}", "TOUCH_DOWN", "TOUCH_UP")
+                        return ("KEY_RETURN",)
+
+                    run = self.update_question_run(
+                        layout, *press(0x67000013), f"PICK_FILE={folder}",
+                        "WAIT_VIEW=inspecting,15000", layout, *press(0x4801),
+                        layout, *press(0x4801), "WAIT_VIEW=library,15000", layout,
+                        width=412 if touch else 960, height=915 if touch else 544,
+                        settings={"welcome_done": False, "text_size": 200, "performance_mode": True},
+                        extra_args=("--empty",), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})[0]
+                    self.assertIn("Add 1 game", run["stdout"])
+                    self.assertIn("Added 1 game.", run["stdout"])
+                    self.assertEqual([g["disc_id"] for g in run["library"]["games"]], ["TEST85000"])
+                    self.assertEqual(run["frames"][-1]["view"], "library")
+
+    def test_folder_from_welcome_and_cancel_during_search(self) -> None:
+        """#6316: real picker callback, worker, review and persisted library, with two inputs."""
+        layout = "WAIT_LAID_OUT=15000"
+
+        def press(mouse: bool, element: int) -> tuple[str, ...]:
+            if mouse:
+                return (f"MOUSE_ON={element}", "MOUSE_DOWN", "MOUSE_UP")
+            return ("PAD_SOUTH",)
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            child = folder / "More"
+            child.mkdir()
+            ids = {f"TEST8{i:04d}" for i in range(50)}
+            for i, disc in enumerate(sorted(ids)):
+                create_test_iso_with_executables(
+                    (child if i % 2 else folder) / f"{disc}.iso", build_plain_mips_elf(),
+                    disc_id=disc, title=f"Folder game {i}")
+            shutil.copyfile(folder / "TEST80000.iso", child / "Copy.iso")
+            (folder / "Broken.iso").write_bytes(b"broken")
+            for mouse in (False, True):
+                with self.subTest(mouse=mouse, cancel=False):
+                    confirm = press(mouse, 0x4801)
+                    run = self.update_question_run(
+                        layout, *press(mouse, 0x67000013), f"PICK_FILE={folder}",
+                        "WAIT_VIEW=inspecting,15000", layout, *confirm, layout, *confirm,
+                        "WAIT_VIEW=library,15000", layout, extra_args=("--empty",), settings={"welcome_done": False},
+                        env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})[0]
+                    frames = run["frames"]
+                    self.assertIn("50", {f["review_selected"] for f in frames})
+                    self.assertTrue(any(f["collection_added"] == "50" for f in frames))
+                    self.assertIn("Add 50 games", run["stdout"])
+                    self.assertIn("Added 50 games. Duplicates: 1. Couldn't read: 1.",
+                                  " ".join(run["stdout"].split()))
+                    self.assertEqual(frames[-1]["view"], "library")
+                    records = run["library"]["games"]
+                    self.assertCountEqual([game["disc_id"] for game in records], ids)
+                    self.assertTrue(all(game["needs_disc_setup"] for game in records))
+
+            # Enough work to leave several input frames even on a cached filesystem.
+            for i in range(200):
+                shutil.copyfile(folder / "TEST80000.iso", child / f"Copy{i}.iso")
+            for mouse in (False, True):
+                with self.subTest(mouse=mouse, cancel=True):
+                    cancel = press(True, 0x620030A9) if mouse else ("PAD_EAST",)
+                    run = self.update_question_run(
+                        layout, f"DROP_FILE={folder}", "WAIT_VIEW=searching,15000",
+                        *cancel, "WAIT_VIEW=library,15000", layout,
+                        extra_args=("--empty",), settings={"welcome_done": False})[0]
+                    frames = run["frames"]
+                    self.assertTrue(any(int(f["looking_found"]) > 0 for f in frames))
+                    self.assertFalse(any(int(f["collection_added"]) for f in frames))
+                    self.assertEqual(frames[-1]["view"], "library")
+                    self.assertFalse((run["library"] or {}).get("games"))
+
     def test_welcome_touch_opens_a_playable_demo_or_looks_around(self) -> None:
         """#6187: tap the real buttons with and without the two bundled packages."""
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -16671,14 +16763,14 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_the_run_that_showed_welcome_asks_nothing_over_the_library(self) -> None:
         """#6152: LOOK AROUND, held or repeated, opens the library without a question. The
         next start asks about newer versions, for a player whom the setup has not asked."""
-        for steps in (1, 2):
+        for steps in (2, 3):
             with self.subTest(steps=steps):
                 run, _, requests, _ = self.update_question_run(
                     *(("KEY_RIGHT", "WAIT_MS=100") * steps), "KEY_RETURN_HOLD",
                     "WAIT_MS=800", "KEY_RETURN_REPEAT", "KEY_RETURN_REPEAT", "WAIT_MS=200",
                     settings={"welcome_done": False})
                 trail = self.focus_trail(run)
-                self.assertIn(str(0x67000010), trail)
+                self.assertIn(str(0x67000013), trail)
                 self.assertNotIn(self.NICKNAME_KEY_Q, trail)
                 self.assertNotIn(self.UPDATE_QUESTION_YES, trail)
                 self.assertEqual(requests, [])
@@ -16697,7 +16789,7 @@ class NativePlayerUiTests(unittest.TestCase):
             create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="UCUS98701",
                                              title="Synthetic Disc")
             run = self.update_question_run(
-                *(("KEY_RIGHT", "WAIT_MS=100") * 2), "KEY_RETURN", "WAIT_LAID_OUT=5000", f"DROP_FILE={disc}",
+                *(("KEY_RIGHT", "WAIT_MS=100") * 3), "KEY_RETURN", "WAIT_LAID_OUT=5000", f"DROP_FILE={disc}",
                 "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", settings={"welcome_done": False}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})[0]
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -17679,10 +17771,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(statuses, run["stdout"])
         self.assertEqual(statuses[-1], "Needs setup", statuses)
 
-    def test_several_dropped_files_open_one_disc_and_say_what_happened(self) -> None:
-        # The real SDL drop events through the player's event loop: two disc images and a text
-        # file. The first image opens, the other waits in the queue, and the library will say
-        # what was skipped (#2007).
+    def test_add_game_accepts_a_drop_on_the_source_chooser(self) -> None:
+        run = self.run_player(
+            "library",
+            ("WAIT_LAID_OUT=5000", "MOUSE_ON=4098", "MOUSE_DOWN", "MOUSE_UP",
+             "WAIT_VIEW=inspecting,5000", "WAIT_LAID_OUT=5000",
+             "DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso", "DROP_FILE=Z:/dropped/second.iso",
+             "DROP_COMPLETE", "WAIT_LAID_OUT=5000"),
+        )
+        self.assertEqual(run["frames"][-1]["collection_skipped"], "2")
+        self.assertEqual(run["frames"][-1]["drop_pending"], "0")
+
+    def test_several_dropped_files_open_one_review(self) -> None:
+        # Two missing images appear together. The text file is not a candidate (#6316).
         run = self.run_player(
             "library",
             (
@@ -17697,29 +17798,30 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["drop_pending"], "0")
-        self.assertEqual(frames[-1]["drop_pending"], "1")
-        self.assertEqual(frames[-1]["drop_notice"], "summary")
-        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")  # the first image was looked at
+        self.assertEqual(frames[-1]["drop_pending"], "0")
+        self.assertEqual(frames[-1]["view"], "inspecting")
+        self.assertEqual(frames[-1]["collection_skipped"], "2")
+        self.assertEqual(frames[-1]["error"], "NONE")
 
     def test_a_drag_without_a_file_keeps_the_discs_that_wait(self) -> None:
-        """#5909: three discs are dropped, the first one's card is open, and something is dragged over
-        the window and out again: SDL sends a begin and a complete with no file. The other two still
-        wait and open in turn. A disc dropped then waits behind them, not over the open card.
-        Failing before: the begin emptied the list."""
+        """#5909: an empty drag keeps the three discs on the review page.
+        A later drop waits for that page to close."""
         three = ("DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso", "DROP_FILE=Z:/dropped/second.iso",
                  "DROP_FILE=Z:/dropped/third.iso", "DROP_COMPLETE", "WAIT_MS=100")
         run = self.next_ui_run("library", (*three, "DROP_BEGIN", "WAIT_MS=50", "DROP_COMPLETE", "WAIT_MS=100"))
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["error"]), ("2", "SOURCE_NOT_FOUND"))
+        self.assertEqual((frames[-1]["view"], frames[-1]["collection_skipped"]), ("inspecting", "3"))
+        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["error"]), ("0", "NONE"))
         run = self.next_ui_run("library", (*three, "DROP_FILE=Z:/dropped/fourth.iso", "WAIT_MS=100",
                                            "KEY_ESCAPE", "WAIT_MS=200"))
         frames = run["frames"]
         assert isinstance(frames, list)
         waiting = [frame["drop_pending"] for frame in frames]
         changes = [n for i, n in enumerate(waiting) if i == 0 or waiting[i - 1] != n]
-        self.assertEqual(changes[-3:], ["2", "3", "2"], "it waits, then the second disc opens")
-        self.assertEqual(frames[-1]["view"], "error", "the second disc was looked at after the first")
+        self.assertEqual(changes[-3:], ["0", "1", "0"], "the fourth waits for the review")
+        self.assertTrue(any(f["collection_skipped"] == "3" and f["drop_pending"] == "1" for f in frames))
+        self.assertEqual((frames[-1]["view"], frames[-1]["error"]), ("error", "SOURCE_NOT_FOUND"))
 
     def test_bracketed_drop_waits_for_complete_before_opening_a_disc(self) -> None:
         # When SDL delivers a bracketed drop across multiple frames, the frame loop must not open
@@ -17744,10 +17846,10 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(frame["view"], "library", frame)
             self.assertEqual(frame["error"], "NONE", frame)
             self.assertEqual(frame["drop_notice"], "none", frame)
-        self.assertEqual(frames[-1]["view"], "error")
-        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+        self.assertEqual(frames[-1]["view"], "inspecting")
+        self.assertEqual(frames[-1]["error"], "NONE")
         self.assertEqual(frames[-1]["drop_pending"], "0")
-        self.assertEqual(frames[-1]["drop_notice"], "summary")
+        self.assertEqual(frames[-1]["collection_skipped"], "1")
 
     def test_a_lone_dropped_file_opens_and_gets_no_summary(self) -> None:
         run = self.run_player("library", ("DROP_FILE=Z:/dropped/only.iso", "WAIT_MS=100"))
@@ -20512,21 +20614,23 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
 
     def test_a_dropped_disc_waits_for_an_open_question(self) -> None:
-        """#5909: the first of two dropped discs is closed, and "Add this game build?" is asked over the
-        library. The second disc's card opens after the answer. Opened at once, it would end the
-        question with Cancel."""
+        """A separate drop waits for the review and then the Add this game build question.
+        Opening the last disc too early would answer Cancel for the player."""
         run = self.next_ui_run(
             "library", ("WAIT_MS=500", "DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso",
-                        "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE", "WAIT_MS=100",
-                        "ASSERT_VIEW=error", "ASK_ADD_BUILD=import", "KEY_ESCAPE", "WAIT_MS=300",
+                        "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE", "WAIT_LAID_OUT=5000",
+                        "ASSERT_VIEW=inspecting", "DROP_FILE=Z:/dropped/third.iso",
+                        "ASK_ADD_BUILD=import", "KEY_ESCAPE", "WAIT_MS=300",
                         "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=300"),
             wait_background=True, library_titles=1, timeout=120.0)
         frames = run["frames"]
         assert isinstance(frames, list)
+        self.assertIn(("2", "1"), [(f["collection_skipped"], f["drop_pending"]) for f in frames])
         self.assertIn(("1", self.ADD_BUILD_VIEW[1]),
                       [(f["drop_pending"], f["next_route"]) for f in frames],
-                      "the second disc waits behind the question")
+                      "the third disc waits behind the question")
         self.assertEqual((frames[-1]["view"], frames[-1]["drop_pending"]), ("error", "0"))
+        self.assertEqual(re.findall(r"ISO Selected: Z:/dropped/(\S+)", str(run["stdout"])), ["third.iso"])
 
     def test_a_disc_pick_survives_the_end_of_a_builds_check(self) -> None:
         """#5909: Add disc is pressed while a finished build is still being checked, and the check ends

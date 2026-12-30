@@ -379,6 +379,7 @@ add_executable(test_player_state
     src/player/cover_art.c
     src/player/input_settings.c
     src/player/iso_reader.c
+    src/player/player_collection.c
     src/player/package_builder.c
     src/player/setup_staging.c
     src/core/nk_adhoc_lan_host.c
@@ -1173,6 +1174,7 @@ if(BUILD_PLAYER)
         src/player/player_state.c
         src/player/input_settings.c
         src/player/iso_reader.c
+        src/player/player_collection.c
         src/player/setup_staging.c
         src/player/package_builder.c
         src/core/nk_disc_chd.c

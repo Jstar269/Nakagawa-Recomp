@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include "nk_shared_helpers.h"
 #include <SDL3/SDL_system.h>
+static void player_host_pick_game_folder(SDL_DialogFileCallback callback, void *userdata);
 #endif
 
 void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
@@ -77,7 +78,13 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
     };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
-    if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
+    if (what == PLAYER_HOST_PICK_GAMES) {
+#if defined(__ANDROID__)
+        player_host_pick_game_folder(callback, userdata);
+#else
+        SDL_ShowOpenFolderDialog(callback, userdata, window, start_folder, false);
+#endif
+    } else if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
         /* A save is a folder (SAVEDATA/<ID>), and so is a texture pack: the folder picker. */
         SDL_ShowOpenFolderDialog(callback, userdata, window, start_folder, false);
     } else if (what == PLAYER_HOST_PICK_FONTS) {
@@ -103,7 +110,7 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, false);
     } else {
         SDL_ShowOpenFileDialog(callback, userdata, window, disc_filters, 2,
-                               start_folder, false);
+                               start_folder, true);
     }
 }
 
@@ -671,19 +678,49 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
 #endif
 }
 
-bool player_host_disc_document(const char *uri, char *path, size_t capacity,
-                               char *name, size_t name_size) {
 #if defined(__ANDROID__)
-    int64_t size = -1;
-    int refused = 0;
-    char *display = player_host_document_metadata(uri, &size, &refused);
-    PlayerStageImportOptions options = {0};
-    bool named = !refused && player_stage_prepare_document(uri, display, size, false, &options,
-                                                            name, name_size, NULL, 0);
-    free(display);
-    const char *suffix = named ? strrchr(name, '.') : NULL;
-    if (!suffix || strcasecmp(suffix, ".iso") != 0) return false;
+static SDL_DialogFileCallback folder_reply;
+static void *folder_user;
 
+static void game_folder(bool start) {
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    jobject activity;
+    jmethodID method = player_host_launcher_method(env, 4, "gameFolder", "(Z)[[B", &activity);
+    bool failed = true;
+    if (method) {
+        jobjectArray answer = (*env)->CallObjectMethod(env, activity, method, (jboolean)start);
+        if (!(*env)->ExceptionCheck(env)) {
+            if (!answer) failed = false;
+            else {
+                char *text = player_host_metadata_text(env, answer, 0);
+                if (text) {
+                    const char *paths[] = {*text ? text : NULL, NULL};
+                    failed = !strcmp(text, "failed");
+                    if (!failed) {
+                        folder_reply(folder_user, paths, 0);
+                        folder_reply = NULL;
+                    }
+                    free(text);
+                }
+            }
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    if (failed) {
+        SDL_SetError("Android could not open the folder picker.");
+        folder_reply(folder_user, NULL, 0);
+        folder_reply = NULL;
+    }
+}
+
+static void player_host_pick_game_folder(SDL_DialogFileCallback callback, void *userdata) {
+    folder_reply = callback;
+    folder_user = userdata;
+    game_folder(true);
+}
+
+static bool player_host_keep_disc(const char *uri, int64_t size, char *path, size_t capacity) {
     /* A URI can exceed the library's path limit. A display name can name several discs. */
     NkSha256 hash;
     uint8_t digest[32];
@@ -698,6 +735,77 @@ bool player_host_disc_document(const char *uri, char *path, size_t capacity,
     if (fd < 0) return false;
     close(fd);
     return true;
+}
+
+/* Only LauncherActivity.walkGames calls back, on this same worker thread. */
+static _Thread_local PlayerDocumentVisit document_visit;
+static _Thread_local void *document_context;
+
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_gameDocument(
+    JNIEnv *env, jclass cls, jobjectArray row) {
+    (void)cls;
+    if (!document_visit) return JNI_FALSE;
+    if (!row) return document_visit(document_context, NULL, NULL);
+    char *name = player_host_metadata_text(env, row, 1);
+    char *uri = player_host_metadata_text(env, row, 0);
+    bool ok = true;
+    if (!uri || !name || player_collection_candidate(name)) {
+        char path[NK_MAX_PATH];
+        bool readable = uri && name && player_host_keep_disc(uri, -1, path, sizeof(path));
+        ok = document_visit(document_context, readable ? path : NULL, name ? name : "?");
+    }
+    free(uri);
+    free(name);
+    return ok;
+}
+#endif
+
+void player_host_poll_game_folder(void) {
+#if defined(__ANDROID__)
+    if (folder_reply) game_folder(false);
+#endif
+}
+
+bool player_host_walk_documents(const char *uri, PlayerDocumentVisit visit, void *ctx) {
+#if defined(__ANDROID__)
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    jobject activity;
+    jmethodID method = player_host_launcher_method(env, 8, "walkGames", "(Ljava/lang/String;)Z", &activity);
+    if (!method) return false;
+    jstring address = nk_platform_android_new_string(env, uri, "the folder address", true);
+    document_visit = visit;
+    document_context = ctx;
+    bool ok = address && (*env)->CallBooleanMethod(env, activity, method, address);
+    document_visit = NULL;
+    document_context = NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        ok = false;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return ok;
+#else
+    (void)uri;
+    (void)visit;
+    (void)ctx;
+    return false;
+#endif
+}
+
+bool player_host_disc_document(const char *uri, char *path, size_t capacity,
+                               char *name, size_t name_size) {
+#if defined(__ANDROID__)
+    int64_t size = -1;
+    int refused = 0;
+    char *display = player_host_document_metadata(uri, &size, &refused);
+    PlayerStageImportOptions options = {0};
+    bool named = !refused && player_stage_prepare_document(uri, display, size, false, &options,
+                                                            name, name_size, NULL, 0);
+    free(display);
+    const char *suffix = named ? strrchr(name, '.') : NULL;
+    if (!suffix || strcasecmp(suffix, ".iso") != 0) return false;
+
+    return player_host_keep_disc(uri, size, path, capacity);
 #else
     (void)uri;
     (void)path;

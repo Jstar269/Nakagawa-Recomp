@@ -157,6 +157,11 @@ void nk_disc_set_chd_backend(const NkDiscChdBackend *backend);
 NkDiscFormat nk_disc_format_from_magic(const uint8_t *bytes, size_t length);
 /* The same, read from a file. NONE when the file cannot be read. */
 NkDiscFormat nk_disc_image_format(const char *path);
+
+/* Look up title and art without expanding the whole image. The reader is borrowed. */
+struct NkIsoReader;
+typedef bool (*NkDiscPreviewFn)(struct NkIsoReader *reader, void *ctx);
+bool nk_disc_preview(const char *path, NkDiscFormat format, NkDiscPreviewFn visit, void *ctx);
 /* "cso", "zso", "chd", or "" for NONE. */
 const char *nk_disc_format_extension(NkDiscFormat format);
 

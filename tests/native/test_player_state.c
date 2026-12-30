@@ -5911,7 +5911,9 @@ static void test_disc_check_after_add(void) {
         int index = player_app_find_added_game(other, &retail_game);
         assert(index >= 0 && other->games[index].disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
         char *before = read_text_file(path);
-        PlayerSettings settings = other->settings;
+        /* A full title settings table is nearly 800 KiB on Windows. */
+        static PlayerSettings settings;
+        settings = other->settings;
         write_text_file(dat_path, "<datafile>");
         assert(!player_app_disc_list_change(other, dat_path));
         assert(strstr(other->disc_list_note, NK_DISC_DAT_NOT_DATAFILE));
@@ -6262,20 +6264,24 @@ static void test_disc_check_after_add(void) {
     snprintf(missing.iso_path, sizeof(missing.iso_path), "not-added.iso");
     assert(player_app_find_added_game(app, &missing) == -1);
 
-    /* A queue that is full says so on the library's line. */
+    /* Grow the real queue all the way to its limit, then try one more image. */
+    player_app_disc_check_cancel(app);
+    app->library.count = 1;
+    GameRecord *queued = &app->library.entries[0];
+    *queued = translated;
     for (int i = 0; i < PLAYER_DISC_CHECK_QUEUE; i++) {
-        snprintf(app->disc_check.queue[i].disc_id, sizeof(app->disc_check.queue[i].disc_id),
-                 "TEST7%04d", 1000 + i);
-        snprintf(app->disc_check.queue[i].iso_path, sizeof(app->disc_check.queue[i].iso_path),
-                 "queued-%d.iso", i);
+        snprintf(queued->iso_path, sizeof(queued->iso_path), "queued-%d.iso", i);
+        assert(player_app_disc_check_queue(app, queued));
     }
-    app->disc_check.count = PLAYER_DISC_CHECK_QUEUE;
+    assert(app->disc_check.count == PLAYER_DISC_CHECK_QUEUE);
+    assert(!strcmp(app->disc_check.queue[0].iso_path, "queued-0.iso"));
+    *queued = translated;
     assert(!player_app_disc_check_queue(app, &translated));
     assert(player_app_disc_check_line(app, line, sizeof(line), &offers_cancel) &&
            strcmp(line, "Some disc images were not checked") == 0);
     player_app_disc_check_cancel(app);
     player_app_disc_check_hide_note(app);
-    assert(app->disc_check.count == 0);
+    assert(app->disc_check.count == 0 && !app->disc_check.queue);
 
     remove(path);
     remove(retail_iso);
@@ -7347,7 +7353,7 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_add(app, upper);
     player_app_drop_finish(app);
     assert(strstr(app->drop_notice, "4 files were dropped") != NULL);
-    assert(strstr(app->drop_notice, "3 disc images open one at a time") != NULL);
+    assert(strstr(app->drop_notice, "3 disc images to review") != NULL);
     assert(strstr(app->drop_notice, "notes.txt") != NULL);
     assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, one) == 0);
     /* Leaving the library for the first image does not drop the summary... */
@@ -7382,7 +7388,7 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_begin(app);
     for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX + 4u; i++) player_app_drop_add(app, one);
     player_app_drop_finish(app);
-    assert(strstr(app->drop_notice, "Only the first 16 were looked at") != NULL);
+    assert(strstr(app->drop_notice, "Only the first 4096 were looked at") != NULL);
     assert(strstr(app->drop_notice, "drop the other 4 again") != NULL);
     drop_open_all(app);
 
@@ -7547,7 +7553,7 @@ static void test_a_new_drop_keeps_the_waiting_files(void) {
     player_app_drop_add(app, "/drops/cover.png");
     assert(!player_app_drop_finish(app));
     assert(strstr(app->drop_notice, "6 files were dropped") != NULL);
-    assert(strstr(app->drop_notice, "4 disc images open one at a time") != NULL);
+    assert(strstr(app->drop_notice, "4 disc images to review") != NULL);
     assert(strstr(app->drop_notice, "Skipped 2 files that are not a disc image (notes.txt and more)") != NULL);
     for (unsigned i = 2u; i <= 4u; i++) {
         snprintf(name, sizeof(name), "/drops/%u.iso", i);
@@ -7568,7 +7574,7 @@ static void test_a_new_drop_keeps_the_waiting_files(void) {
     }
     assert(!player_app_drop_finish(app));
     assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
-    assert(strstr(app->drop_notice, "Only 16 files can wait at a time, so 2 didn't fit. Drop the rest again.") != NULL);
+    assert(strstr(app->drop_notice, "Only 4096 files can wait at a time, so 2 didn't fit. Drop the rest again.") != NULL);
     assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/5.iso") == 0);
     drop_open_all(app);
 
@@ -7768,9 +7774,10 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     for (unsigned i = 0; i < PLAYER_DROP_QUEUE_MAX + 1u; i++) player_app_drop_add(app, good);
     player_app_drop_add(app, big);
     player_app_drop_finish(app);
-    assert(strstr(app->drop_notice, "Only the first 16 were looked at") != NULL);
+    assert(strstr(app->drop_notice, "Only the first 4096 were looked at") != NULL);
     assert(strstr(app->drop_notice, "drop the other 1 again") != NULL);
     assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
+    player_app_drop_discard(app, "test complete");
     free(app);
     printf("[PLAYER_STATE_TEST] dropped file with a long path is refused by name PASS\n");
 }
@@ -33077,6 +33084,7 @@ static void test_removal_of_many_files_stops_and_resumes(void) {
     app->request_launch = true;
     app->request_launch_index = 1;
     assert(player_app_take_launch_request(app, false) == -1 && !app->request_launch);
+    app->disc_check.queue = app->disc_check.first;
     snprintf(app->disc_check.queue[0].disc_id, sizeof(app->disc_check.queue[0].disc_id), "RMV01305");
     app->disc_check.count = 1;
     PlayerDiscCheckItem item;
@@ -50995,7 +51003,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"online_play_asked_card", NULL}, {"local_play_consent_card", NULL}, {"local_play_asked_card", NULL},
     {"local_play_ask_again", NULL},
     {"enhanced", NULL}, {"title_play", NULL},   /* authentic_changed_settings makes these two */
-    {"texture_packs", NULL}, {"picker_folder", NULL},
+    {"texture_packs", NULL}, {"picker_folder", NULL}, {"collection_folder", "\"Games\""},
     {"resolution_scale", "4"}, {"present_scaling", "\"integer\""}, {"graphics_preset", "\"ultra\""},
     {"fps_cap", "0"}, {"vsync", "false"}, {"fullscreen", "true"}, {"launcher_fullscreen", "true"},
     {"launcher_window_maximized", "true"}, {"launcher_window_position_valid", "true"},
@@ -54316,6 +54324,7 @@ static void test_content_uri_cleanup_rules(void) {
     assert(!player_stage_clean_unused_imports(library, test_imports_wanted, path));
     assert(nk_platform_file_exists(path));
     t.app->imports_cleanup_due = true;
+    t.app->disc_check.queue = t.app->disc_check.first;
     snprintf(t.app->disc_check.queue[0].iso_path, sizeof(t.app->disc_check.queue[0].iso_path),
              "%s", path);
     t.app->disc_check.count = 1;
@@ -55689,8 +55698,8 @@ static void test_android_file_job_refuses_a_disc(void) {
         bundle_test_tree_digest(g_test_android_inbox, before);
         assert(!player_android_file_run(&job, error, sizeof(error)));
         bundle_test_tree_digest(g_test_android_inbox, after);
-        assert(strcmp(error, "This is a disc image. Choose the .nkandroid file that Build for "
-                             "Android makes on a computer.") == 0);
+        assert(strcmp(error, "This is a disc image. Choose the .nkandroid file you built "
+                             "for Android on a computer.") == 0);
         assert(t.copy_calls == 1u && t.unpack_calls == 0u && strcmp(before, after) == 0);
         assert(test_android_file_left_over(dest) == 0u);
     }
@@ -62036,6 +62045,7 @@ static void test_cover_art_eligible(void) {
     assert(player_app_cover_art_eligible(app, 0));
     app->disc_check.count = 1;
     app->disc_check.running = true;
+    app->disc_check.queue = app->disc_check.first;
     memcpy(app->disc_check.queue[0].disc_id, game->disc_id, 10);
     assert(!player_app_cover_art_eligible(app, 0));
     app->disc_check.count = 0;
@@ -62074,6 +62084,236 @@ static void test_cover_art_eligible(void) {
     free(app);
 }
 
+/* The CHD adapter supplies sectors, like the fake backend in the disc tests.
+   No title or icon lookup should touch the executable at sector 22. */
+static bool collection_chd_open(const char *path, void **handle, uint64_t *size, uint32_t *block,
+                                uint8_t *digest, NkDiscExpandStatus *status) {
+    (void)digest;
+    (void)status;
+    *handle = nk_fopen_utf8(path, "rb");
+    *size = 23 * 2048;
+    *block = 2048;
+    return *handle != NULL;
+}
+
+static bool collection_chd_read(void *file, uint32_t index, uint8_t *dst, NkDiscExpandStatus *status) {
+    (void)status;
+    assert(index < 22);
+    return fseek(file, (long)index * 2048, SEEK_SET) == 0 && fread(dst, 1, 2048, file) == 2048;
+}
+
+static void collection_chd_close(void *file) {
+    fclose(file);
+}
+
+static void collection_wait(PlayerApp *app) {
+    while (app->collection.work) player_collection_poll(app);
+}
+
+static bool collection_documents(const char *uri, PlayerDocumentVisit visit, void *ctx) {
+    char path[NK_MAX_PATH];
+    assert(!strcmp(uri, "content://test/tree"));
+    test_content_uri_path(path, native_test_get_root(), "phone.iso");
+    return visit(ctx, path, "On phone.iso") && visit(ctx, NULL, "Offline.iso");
+}
+
+/* Stored CSO and ZSO blocks as in docs/SETUP.md, "Compressed disc images".
+   Leave the last block unreadable. The PSN fixture has only a package header,
+   a PARAM.SFO and the NPUMDIMG marker described in "Encrypted executables". */
+static void test_collection_formats(PlayerApp *app) {
+    static const NkDiscChdBackend chd = {collection_chd_open, collection_chd_read, collection_chd_close};
+    char files[5][NK_MAX_PATH], long_name[NK_MAX_PATH + 16];
+    const char *paths[] = {files[0], files[1], files[2], files[3], files[4], long_name};
+    uint8_t bytes[120 + 23 * 2048] = {0};
+    for (int i = 0; i < 3; i++) {
+        test_content_uri_path(files[i], native_test_get_root(), i == 0 ? "a.cso" : i == 1 ? "b.zso" : "c.chd");
+        write_player_package_preflight_iso(files[i], i == 0 ? "TEST02001" : i == 1 ? "TEST02002" : "TEST02003",
+                                           "Compressed", false);
+        FILE *file = nk_fopen_utf8(files[i], "rb");
+        assert(file && fread(bytes + 120, 2048, 23, file) == 23);
+        fclose(file);
+        if (i == 2) {
+            memcpy(bytes + 120, "MComprHD", 8);
+            write_binary_file(files[i], bytes + 120, 23 * 2048);
+        } else {
+            memcpy(bytes, i == 0 ? "CISO" : "ZISO", 4);
+            test_put_le32(bytes + 4, 24);
+            test_put_le32(bytes + 8, 23 * 2048);
+            test_put_le32(bytes + 16, 2048);
+            bytes[20] = 1;
+            for (unsigned j = 0; j < 23; j++)
+                test_put_le32(bytes + 24 + j * 4, 0x80000000u | (120 + j * 2048));
+            write_binary_file(files[i], bytes, sizeof(bytes));
+        }
+    }
+    test_content_uri_path(files[3], native_test_get_root(), "game.pbp");
+    memset(bytes, 0, sizeof(bytes));
+    memcpy(bytes, "\0PBP", 4);
+    test_put_le32(bytes + 8, 40);
+    uint32_t end = 40 + (uint32_t)build_player_test_param_sfo(bytes + 40, 256, "TEST02004", "Package");
+    test_put_le32(bytes + 12, end);
+    const uint8_t colour[4] = {210, 90, 50, 255};
+    end += (uint32_t)test_png_2x2(bytes + end, colour);
+    for (int i = 16; i < 40; i += 4) test_put_le32(bytes + i, end);
+    memcpy(bytes + end, "NPUMDIMG", 8);
+    write_binary_file(files[3], bytes, end + 256);
+    test_content_uri_path(files[4], native_test_get_root(), "unreadable");
+    assert(nk_platform_mkdir_p(files[4]));
+    char child[NK_MAX_PATH];
+    test_content_uri_path(child, files[4], "readme");
+    write_text_file(child, "Not a game");
+    memset(long_name, 'a', NK_MAX_PATH);
+    strcpy(long_name + NK_MAX_PATH, ".iso");
+    nk_platform_test_break_listing("unreadable");
+    nk_disc_set_chd_backend(&chd);
+    assert(player_collection_start(app, paths, 6));
+    collection_wait(app);
+    nk_disc_set_chd_backend(NULL);
+    nk_platform_test_break_listing(NULL);
+    PlayerCollection *list = &app->collection;
+    assert(list->found == 4 && list->skipped == 2 && list->count == 6);
+    assert(!strcmp(list->rows[3]->game.title_name, "Package"));
+    NkIsoImageData icon, background;
+    nk_iso_read_game_art(files[3], NK_ISO_ART_ICON, &icon, &background);
+    assert(icon.status == NK_ICON_OK && icon.width == 2 && icon.height == 2);
+    free(icon.data);
+    player_collection_tick(app, 1);
+    assert(list->selected == 3 && !list->rows[1]->ticked);
+    player_collection_close(app);
+}
+
+/* #6316. Synthetic PSP_GAME/PARAM.SFO and EBOOT.BIN, as in docs/CODE_TOUR.md,
+   "The user adds a disc". No game data. */
+static void test_collection(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    char root[NK_MAX_PATH], sub[NK_MAX_PATH], file[NK_MAX_PATH], id[16], name[32];
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    test_collection_formats(app);
+    assert(!app->settings.collection_folder[0]);
+    test_content_uri_path(root, native_test_get_root(), "games");
+    test_content_uri_path(sub, root, "more");
+    assert(nk_platform_mkdir_p(sub));
+    player_app_drop_begin(app);
+    for (int i = 0; i < 900; i++) {
+        snprintf(id, sizeof(id), "TEST%05d", i);
+        snprintf(name, sizeof(name), "Game %d.ISO", i);
+        test_content_uri_path(file, i % 2 ? root : sub, name);
+        write_player_package_preflight_iso(file, id, name, false);
+        player_app_drop_add(app, file);
+    }
+    assert(player_app_drop_finish_paths(app));
+    assert(app->drop_count == 900 && !app->drop_not_taken);
+    assert(app->drop_capacity == 1024 && app->drop_paths != app->first_drop);
+    player_app_drop_discard(app, "test complete");
+    assert(app->drop_paths == app->first_drop);
+    test_content_uri_path(file, root, "another.iso");
+    write_player_package_preflight_iso(file, "TEST00003", "Copy", false);
+    test_content_uri_path(file, root, "broken.cso");
+    write_text_file(file, "CISO");
+    test_content_uri_path(file, root, "empty.iso");
+    write_text_file(file, "");
+    test_content_uri_path(file, root, "notes.txt");
+    write_text_file(file, "ignore");
+#ifndef _WIN32
+    test_content_uri_path(file, sub, "loop");
+    assert(symlink(root, file) == 0);
+#endif
+    test_content_uri_path(app->library.library_path, native_test_get_root(), "library.json");
+    test_content_uri_path(app->settings_path, native_test_get_root(), "collection-settings.json");
+    app->settings.build_when_added = true;
+    const char *paths[] = {root};
+    PlayerCollection *list = &app->collection;
+    assert(player_collection_start(app, paths, 1));
+    while (!list->found && list->phase == PLAYER_COLLECTION_LOOKING) player_collection_poll(app);
+    assert(list->phase == PLAYER_COLLECTION_LOOKING && list->found && list->selected == list->found);
+    player_collection_close(app);
+    collection_wait(app);
+    assert(!app->game_count && !nk_platform_file_exists(app->library.library_path));
+
+    clock_t start = clock();
+    assert(player_collection_start(app, paths, 1));
+    assert(list->phase == PLAYER_COLLECTION_LOOKING);
+    collection_wait(app);
+    clock_t review = clock();
+    fprintf(stderr, "Collection: %zu rows, %s\n", list->count, list->line);
+    assert(list->phase == PLAYER_COLLECTION_REVIEW && list->count == 903);
+    assert(list->found == 900 && list->selected == 900);
+    assert(list->duplicates == 1 && list->skipped == 2);
+    player_collection_tick(app, SIZE_MAX);
+    assert(!list->selected && !player_collection_add(app));
+    player_collection_tick(app, SIZE_MAX);
+    assert(player_collection_add(app));
+    collection_wait(app);
+    clock_t saved = clock();
+    assert(list->phase == PLAYER_COLLECTION_RESULT && list->added == 900);
+    assert(!strcmp(list->line, "Added 900 games. Duplicates: 1. Couldn't read: 2."));
+    assert(!app->rebuild_queue.count && !app->added_game_count && app->game_count == 900);
+    test_content_uri_path(file, native_test_get_root(), "library.json");
+    assert(nk_library_load(&app->library, file) == NK_OK && app->library.count == 900);
+    assert(app->library.entries[0].needs_disc_setup && !app->library.entries[0].content_sha1[0]);
+    const char *labels[900];
+    clock_t loaded = clock();
+    for (int i = 0; i < 100; i++) player_app_image_labels(app, labels, 900);
+    printf("900 games, CPU ms: scan %.2f, add and sync %.2f, reload %.2f, image labels per frame %.3f\n",
+           (review-start)*1000.0/CLOCKS_PER_SEC, (saved-review)*1000.0/CLOCKS_PER_SEC,
+           (loaded-saved)*1000.0/CLOCKS_PER_SEC, (clock()-loaded)*10.0/CLOCKS_PER_SEC);
+    player_collection_tick(app, SIZE_MAX);
+    assert(!list->selected);
+    size_t i = 0;
+    while (i < list->count && list->rows[i]->reason) i++;
+    assert(i < list->count);
+    player_collection_tick(app, i);
+    assert(list->selected == 1 && player_collection_setup(app));
+    collection_wait(app);
+    assert(list->phase == PLAYER_COLLECTION_DONE && list->added == 1);
+    assert(!list->rows[i]->game.needs_disc_setup);
+    assert(app->rebuild_queue.count == 1);
+    player_collection_close(app);
+
+    test_content_uri_path(file, sub, "new.iso");
+    write_player_package_preflight_iso(file, "TEST00900", "New", false);
+    /* Reloading settings also selects the process-wide offline file. */
+    char offline[NK_OFFLINE_FILE_MAX];
+    strcpy(offline, nk_offline_file());
+    app->settings.collection_folder[0] = 0;
+    assert(player_app_load_settings(app, NULL) == NK_OK);
+    assert(nk_offline_use_file(offline));
+    paths[0] = app->settings.collection_folder;
+    assert(!strcmp(paths[0], root) && player_collection_start(app, paths, 1));
+    collection_wait(app);
+    assert(list->found == 1 && list->selected == 1 && list->duplicates == 900);
+    /* A library changed by another writer cannot be replaced by our snapshot. */
+    test_content_uri_path(app->library.library_path, native_test_get_root(), "newer-library.json");
+    write_text_file(app->library.library_path, "{\"schema_version\":999,\"games\":[]}");
+    assert(player_collection_add(app));
+    collection_wait(app);
+    assert(list->phase == PLAYER_COLLECTION_DONE && !list->added && app->game_count == 900);
+    assert(!strcmp(list->line, "Couldn't save the library."));
+    test_content_uri_path(app->library.library_path, native_test_get_root(), "library.json");
+    player_collection_close(app);
+    NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    app->walk_documents = collection_documents;
+    test_content_uri_path(file, native_test_get_root(), "phone.iso");
+    write_player_package_preflight_iso(file, "TEST00901", "Phone", false);
+    paths[0] = "content://test/tree";
+    assert(player_collection_start(app, paths, 1));
+    collection_wait(app);
+    assert(list->found == 1 && list->skipped == 1);
+    assert(!strcmp(list->rows[0]->game.document_name, "On phone.iso"));
+    assert(player_collection_add(app));
+    collection_wait(app);
+    assert(list->added == 1 && player_collection_setup(app));
+    collection_wait(app);
+    assert(list->added == 1 && app->rebuild_queue.count == 1);
+    assert(nk_library_find_by_disc_id(&app->library, "TEST00901"));
+    nk_platform_test_set_host_kind(host);
+    player_collection_shutdown(app);
+    puts("[PLAYER_STATE_TEST] collection PASS");
+    free(app);
+}
+
 static int run_player_state_test(int argc, char **argv) {
     /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
     (void)nk_platform_init_utf8_main(&argc, &argv);
@@ -62083,6 +62323,12 @@ static int run_player_state_test(int argc, char **argv) {
     package_builder_msys_default_prefix = NULL;
 #endif
     nk_ps_set_env("MSYS_PATH", NULL);
+    if (argc == 2 && strcmp(argv[1], "--collection") == 0) {
+        native_test_create_root("collection");
+        native_test_isolate_user_data_roots();
+        test_collection();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--showcase") == 0) {
         native_test_create_root("showcase");
         native_test_isolate_user_data_roots();
@@ -62783,6 +63029,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_user_folders_open_from_settings();
     test_drop_summary_shortens_a_skipped_name_between_characters();
     test_a_cancel_says_so_on_the_library();
+    test_collection();
     test_dropped_files_are_queued_and_summarised();
     test_disc_sentences_name_every_accepted_format();
     test_unfinished_drop_waits_until_finished();
@@ -68475,7 +68722,7 @@ static int run_player_state_test(int argc, char **argv) {
                 "\"nickname_asked\": true, \"discord_presence\": true, "
                 "\"achievements_enabled\": true, \"download_cover_art\": true}";
             const size_t settings_len = strlen(test_settings_path);
-            PlayerSettings chosen;
+            static PlayerSettings chosen;  /* keep the test runner stack small */
             NkRuntimeConfig config;
             assert(settings_len + sizeof(boot_suffix) <= sizeof(boot_path));
             memcpy(boot_path, test_settings_path, settings_len);
@@ -70992,7 +71239,8 @@ static int run_player_state_test(int argc, char **argv) {
         /* Launch 2 in the same process: same save root, and the child sees
            the savedata the first launch wrote. This one joins a Local play room. */
         assert(!rep->running_local_play);
-        const PlayerSettings without_room = rep->settings;
+        static PlayerSettings without_room;
+        without_room = rep->settings;
         rep->settings.local_play = true;
         snprintf(rep->settings.local_play_address, sizeof(rep->settings.local_play_address),
                  "192.168.1.20");

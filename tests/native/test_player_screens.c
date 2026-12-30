@@ -15,6 +15,7 @@
 #include "launcher_themes.h"
 
 #include <ctype.h>
+#include <time.h>
 #include <math.h>
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
 #include <stdarg.h>
@@ -2612,7 +2613,7 @@ static FlowCase g_flow_case;
 
 static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_START || which == FLOW_WELCOME)
-        return player_ui_screen_welcome(ui, g_flow_width, g_flow_height, which == FLOW_START,
+        return player_ui_screen_welcome(ui, g_flow_width, g_flow_height, which == FLOW_START, false,
             &(PlayerUiTitle){.is_demo = true, .primary_action = PLAYER_UI_PRIMARY_PLAY,
                              .primary_action_enabled = true}, 1);
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
@@ -3186,6 +3187,58 @@ static void test_library_centres_in_a_wide_window(void) {
 
 /* The library's SORT button names the sort and asks for the next one; there
    is none without games or without a sort. */
+static void test_collection_screen(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a context for the collection");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    PlayerUiCollectionModel review = {
+        .line = "Found 1 game.", .button = "Add 1 game", .selected = true,
+        .width = 1280, .height = 800, .count = 1,
+        .rows = {{.title = "Test game", .file = "Test.iso", .ticked = true, .index = 42}}
+    };
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_collection(ui, &review);
+    (void)end_frame(ui);
+    NkUiRect box, tick;
+    CHECK(nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003006u), &box) &&
+          nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003007u), &tick) &&
+          tick.x == box.x && tick.y == box.y && tick.w == box.w && tick.h == box.h,
+          "the check symbol uses the entire square regardless of font");
+    NkUiEvent activate = {.type = NK_UI_EV_ACTIVATE, .down = true};
+    nk_ui_focus(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003002u));
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    PlayerUiAction action = player_ui_screen_collection(ui, &review);
+    (void)end_frame(ui);
+    CHECK(g_ended_ok && action.kind == PLAYER_UI_ACTION_COLLECTION &&
+          action.choice_index == PLAYER_UI_COLLECTION_TICK && action.title_index == 42,
+          "confirm toggles the game's own row");
+
+    PlayerUiTitle *games = calloc(900, sizeof(*games));
+    CHECK(games != NULL, "allocate the large library");
+    if (games) {
+        for (int i = 0; i < 900; i++) games[i] = k_titles[0];
+        PlayerUiLibraryModel model = {.titles = games, .title_count = 900,
+                                      .logical_width = 1280, .logical_height = 800};
+        model.page_size = player_ui_library_page_size(1280, 800, &model.columns);
+        clock_t start = clock();
+        for (size_t i = 0; i < 100; i++) {
+            model.page_index = i % (900 / model.page_size + 1);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_library(ui, &model);
+            (void)end_frame(ui);
+            CHECK(g_ended_ok, "draw one page of 900 games");
+        }
+        printf("900 games, headless library CPU ms/frame: %.3f\n",
+               (clock() - start) * 10.0 / CLOCKS_PER_SEC);
+        free(games);
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_library_sort_button(void) {
     NkUiConfig config;
     NkUi *ui;
@@ -3488,7 +3541,7 @@ static void test_library_empty_card_holds_its_buttons(float word_scale) {
             nk_ui_begin(ui, 0.0);
             (void)player_ui_screen_library(ui, &model);
             wizard_need = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP), start);
-            add_need = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC), choose);
+            add_need = nk_ui_button_width(ui, NK_UI_STR(COLLECTION_SOURCE), choose);
             (void)end_frame(ui);
         }
         const bool drawn = nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, &wizard) &&
@@ -12789,11 +12842,11 @@ static void test_welcome_touch(void) {
                 nk_ui_push_event(ui, &press);
             }
             nk_ui_begin(ui, 1 + i * 0.1);
-            PlayerUiAction a = player_ui_screen_welcome(ui, 1280, 720, false, titles, demos ? 3 : 2);
+            PlayerUiAction a = player_ui_screen_welcome(ui, 1280, 720, false, false, titles, demos ? 3 : 2);
             (void)end_frame(ui);
             if (a.kind != PLAYER_UI_ACTION_NONE) picked = a;
             if (i != 1) continue;
-            CHECK(nk_ui_focused(ui) == add, "Add is first with or without demos");
+            CHECK(nk_ui_focused(ui) == add + 3, "Choose a folder is first with or without demos");
             CHECK(nk_ui_element_rect(ui, add + 1, &box) == demos, "only offer a playable demo");
             CHECK(nk_ui_element_rect(ui, add + (demos ? 1 : 2), &box), "tap target exists");
         }
@@ -12802,7 +12855,7 @@ static void test_welcome_touch(void) {
         if (demos) CHECK(picked.title_index == 2, "skip an unavailable demo and a regular game");
         titles[0].package_state = PLAYER_UI_PACKAGE_CHECKING;
         nk_ui_begin(ui, 2);
-        (void)player_ui_screen_welcome(ui, 1280, 720, false, titles, 2);
+        (void)player_ui_screen_welcome(ui, 1280, 720, false, false, titles, 2);
         (void)end_frame(ui);
         CHECK(nk_ui_element_rect(ui, add + 1, &box), "a demo that is still being checked holds its button's place");
         titles[0].package_state = PLAYER_UI_PACKAGE_MISSING;
@@ -12850,7 +12903,7 @@ static void test_opening(void) {
             marks++;
         }
         CHECK(marks == (i >= 10 ? 5 : nk_ui_art_n1_mark()->count), "one mark throughout");
-        if (i == 4) CHECK(nk_ui_focused(ui) == NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 16u), "Add first");
+        if (i == 4) CHECK(nk_ui_focused(ui) == NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 19u), "Choose a folder first");
         if (i == 6) CHECK(fabsf(o.level - 0.93f) < 1e-5f && nk_ui_in_motion(ui), "one wave step");
         if (i == 11) CHECK(!o.moving && !nk_ui_in_motion(ui), "glide stops requesting frames");
     }
@@ -12869,10 +12922,10 @@ static void test_opening(void) {
     nk_ui_begin(ui, 8.1);
     (void)draw_flow_case(ui, FLOW_WELCOME);
     {
-        static const char *const words[] = {"Add a game", "Try a demo", "Look around"};
+        static const char *const words[] = {"Add one game", "Try a demo", "Look around", "Choose a folder"};
         const NkUiDrawList *welcome = nk_ui_end(ui);
         CHECK(welcome, "welcome before setup");
-        for (uint32_t i = 0; welcome && i < 3u; i++) {
+        for (uint32_t i = 0; welcome && i < 4u; i++) {
             CHECK(draw_text_is(welcome, NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 0x10u + i), words[i]),
                   "each welcome button says what it does");
         }
@@ -21291,6 +21344,8 @@ typedef struct {
     SDL_Renderer *renderer;
     SDL_Surface *surface;
     const char *directory;
+    const PlayerUiCollectionModel *collection;
+    bool welcome;
 } CaptureRig;
 
 /* Lays the screen out twice (the focus graph uses the previous frame's
@@ -21311,7 +21366,14 @@ static bool capture_one(CaptureRig *rig, const char *name,
     if (written <= 0 || (size_t)written >= sizeof(path)) return false;
     for (int frame = 0; frame < 2; ++frame) {
         nk_ui_begin(rig->ui, 37.0);
-        if (flow != FLOW_NONE) {
+        if (rig->collection) {
+            const PlayerUiCollectionModel *model = rig->collection;
+            if (rig->welcome)
+                (void)player_ui_screen_welcome(rig->ui, model->width, model->height,
+                                               false, model->performance, library->titles, library->title_count);
+            else
+                (void)player_ui_screen_collection(rig->ui, model);
+        } else if (flow != FLOW_NONE) {
             (void)draw_flow_case(rig->ui, flow);
         } else if (library != NULL) {
             (void)player_ui_screen_library(rig->ui, library);
@@ -21352,7 +21414,7 @@ static bool capture_scaled(const char *directory, const NkUiTextBackend *text,
     NkUiConfig config;
     NkUi *ui = NULL;
     NkUiSdlr *backend = NULL;
-    CaptureRig rig;
+    CaptureRig rig = {0};
     bool ok = false;
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
@@ -21432,7 +21494,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
     NkUiConfig config;
     NkUi *ui = NULL;
     NkUiSdlr *backend = NULL;
-    CaptureRig rig;
+    CaptureRig rig = {0};
     bool ok = false;
     char name[96];
     memset(&config, 0, sizeof(config));
@@ -21520,7 +21582,7 @@ static bool capture_enhanced_panel(const char *directory, const NkUiTextBackend 
     NkUiConfig config;
     NkUi *ui = NULL;
     NkUiSdlr *backend = NULL;
-    CaptureRig rig;
+    CaptureRig rig = {0};
     bool ok = false;
     char name[96];
     memset(&config, 0, sizeof(config));
@@ -21696,6 +21758,39 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
     PlayerUiLibraryModel library = {.titles = games, .title_count = (size_t)shot->count,
         .logical_width = shot->w, .logical_height = shot->h, .performance = shot->performance,
         .list = shot->list, .sort_label = "Recently played"};
+    if (!strncmp(shot->name, "folder-", 7)) {
+        bool review = strstr(shot->name, "-review-") != NULL;
+        PlayerUiCollectionModel model = {
+            .width = shot->w, .height = shot->h, .performance = shot->performance,
+            .choose = strstr(shot->name, "-choice-") != NULL, .drop_hint = shot->w > shot->h,
+            .looking = strstr(shot->name, "-search-") != NULL,
+            .result = strstr(shot->name, "-result-") != NULL, .selected = true
+        };
+        model.summary = model.result;
+        model.has_details = model.result || review;
+        model.line = model.choose ? NK_UI_STR(COLLECTION_SOURCE) :
+                     model.looking ? "Looking for games. Found 17." :
+                     review ? "Found 50 games. Duplicates: 1. Couldn't read: 1." :
+                              "Added 50 games. Duplicates: 1. Couldn't read: 1.";
+        if (review) model.button = "Add 50 games";
+        if (review || model.looking) {
+            model.next = true;
+            model.count = PLAYER_UI_COLLECTION_ROWS;
+            for (size_t i = 0; i < model.count; i++)
+                model.rows[i] = (PlayerUiCollectionRow){.title = names[i], .file = "Sample.iso",
+                                                       .icon = &icon, .index = i, .ticked = true};
+        }
+        bar->build = 0;
+        games[0].is_demo = true;
+        games[0].primary_action = PLAYER_UI_PRIMARY_PLAY;
+        games[0].primary_action_enabled = true;
+        rig.welcome = strstr(shot->name, "-welcome-") != NULL;
+        rig.collection = &model;
+        nk_ui_focus(rig.ui, rig.welcome ? NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 19u) :
+                    model.looking ? NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x0030a9u) : PLAYER_UI_ID_DISC_PRIMARY);
+        ok = capture_one(&rig, shot->name, &library, NULL);
+        goto done;
+    }
     if (!strncmp(shot->name, "game-", 5)) {
         bool setup = strstr(shot->name, "-new") != NULL;
         PlayerUiTitle game = k_titles[setup ? 1 : 0];
@@ -21839,7 +21934,7 @@ static int capture_screens(const char *directory) {
     PlayerUiTitleModel title;
     PlayerUiTitle title_fixture = k_titles[0];
     PlayerUiTitle setup_fixture = k_titles[4];
-    CaptureRig rig;
+    CaptureRig rig = {0};
     bool ok = false;
 
     /* --capture-dir asks for the captures, so a run that cannot write them fails. */
@@ -21970,6 +22065,17 @@ static int capture_screens(const char *directory) {
         {"tv", 1920, 1080, 100, 0, false, false}, {"compact", 960, 540, 100, 0, false, false},
         {"zoom-phone", 412, 915, 200, 0, false, false}
     };
+    static const char *const stages[] = {"welcome", "choice", "search", "review", "result"};
+    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j) {
+            char label[80];
+            LauncherShot shot = sizes[j];
+            snprintf(label, sizeof(label), "folder-%s-%s", stages[i], shot.name);
+            shot.name = label;
+            shot.count = 1;
+            if (!capture_launcher(directory, &text, &shot)) goto done;
+        }
+    }
     for (size_t i = 0; i < sizeof(surfaces) / sizeof(surfaces[0]); ++i) {
         for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j) {
             if (j >= 6 && i >= 6) continue;
@@ -27287,7 +27393,7 @@ static void test_screen_reader_words(void) {
         NkUiId id;
         const char *words;
     } cases[] = {
-        {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ADD, "Add game, Add a disc image you own"},
+        {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ADD, "Add game, Add files or a folder"},
         {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ITEM(6u), "Synthetic Profile, Ready, TEST00001"},
         {FLOW_WIZ_CHOOSE, PLAYER_UI_ID_WIZARD_PRIMARY, "Choose a disc image"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_RESOLUTION, "Resolution, 2x (960x544)"},
@@ -28609,7 +28715,7 @@ static void test_host_words_on_android(void) {
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
     CHECK(strstr(frame, "play on this device.") != NULL &&
-              strstr(frame, "Or drop a disc image onto this window.") != NULL &&
+              strstr(frame, "Or drop files or folders here.") != NULL &&
               strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
           "a PC's empty library shows its setup help, offers the drop and the demos");
     library.host = NK_HOST_ANDROID;
@@ -28813,7 +28919,7 @@ static void test_device_words(void) {
     const char *frame = library_frame_dump(ui, &library, NULL);
     CHECK(strstr(frame, "\"TEST THIS DEVICE\"") != NULL && strstr(frame, "THIS PC") == NULL,
           "the empty library's demos name the device");
-    CHECK(strstr(frame, "Or drop a disc image onto this window.") != NULL,
+    CHECK(strstr(frame, "Or drop files or folders here.") != NULL,
           "the drop goes by the host, whatever the form");
 
     wizard.step = WIZARD_STEP_SELECT_GAME;
@@ -31016,6 +31122,7 @@ int main(int argc, char **argv) {
     test_title_android_inbox_notice();
     test_library_centres_in_a_wide_window();
     test_library_sort_button();
+    test_collection_screen();
     test_library_find_box();
     test_library_find_box_is_the_shared_keyboard();
     test_library_find_box_fits();

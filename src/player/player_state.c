@@ -990,7 +990,7 @@ void player_app_sync_library(PlayerApp *app) {
     app->game_count = 0;
     for (int i = 0; i < app->library.count && i < MAX_LIBRARY_GAMES; i++) {
         const GameRecord *entry = &app->library.entries[i];
-        int match = player_showcase_image(app, entry->disc_id, entry->iso_path);
+        int match = entry->needs_disc_setup ? -1 : player_showcase_image(app, entry->disc_id, entry->iso_path);
         if (match < 0) {
             app->games[app->game_count++] = *entry;
         } else {
@@ -1798,7 +1798,22 @@ bool player_app_disc_check_queue(PlayerApp *app, const GameRecord *game) {
             return false;
         }
     }
-    if (check->count >= PLAYER_DISC_CHECK_QUEUE) {
+    if (!check->queue) {
+        check->queue = check->first;
+        check->capacity = (int)(sizeof(check->first) / sizeof(check->first[0]));
+    }
+    if (check->count == check->capacity && check->capacity < PLAYER_DISC_CHECK_QUEUE) {
+        int capacity = check->capacity * 2;
+        if (capacity > PLAYER_DISC_CHECK_QUEUE) capacity = PLAYER_DISC_CHECK_QUEUE;
+        PlayerDiscCheckItem *queue = malloc((size_t)capacity * sizeof(*queue));
+        if (queue) {
+            memcpy(queue, check->queue, (size_t)check->count * sizeof(*queue));
+            if (check->queue != check->first) free(check->queue);
+            check->queue = queue;
+            check->capacity = capacity;
+        }
+    }
+    if (check->count >= check->capacity) {
         player_dev_log_add(app, "disc check", "%s not checked: %d images are waiting already",
                            game->disc_id, check->count);
         snprintf(check->note, sizeof(check->note), "Some disc images were not checked");
@@ -1919,11 +1934,10 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
                ? results[result->result] : "UNKNOWN",
            nk_disc_tier_name(result->tier),
            (size_t)result->list < sizeof(lists) / sizeof(lists[0]) ? lists[result->list] : "none");
-    if (cancelled) {
+    if (cancelled || !check->count) {
         /* The library's Cancel: the checks waiting end too, even when the
            running one finished first. */
-        memset(check->queue, 0, sizeof(check->queue));
-        check->count = 0;
+        player_app_disc_check_cancel(app);
     }
     if (result->result == NK_DISC_VERIFY_HASHED || result->result == NK_DISC_VERIFY_LIST_UNUSABLE) {
         player_disc_check_record(app, &item, result);
@@ -1941,7 +1955,10 @@ void player_app_disc_check_cancel(PlayerApp *app) {
     if (app->disc_check.running) {
         app->disc_check.cancel_requested = true;
     } else {
-        memset(app->disc_check.queue, 0, sizeof(app->disc_check.queue));
+        PlayerDiscCheckState *check = &app->disc_check;
+        if (check->queue != check->first) free(check->queue);
+        check->queue = NULL;
+        check->capacity = 0;
         app->disc_check.count = 0;
     }
 }
@@ -2359,6 +2376,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->cheats = false;
     settings->cheat_db_downloaded = false;
     settings->picker_folder[0] = '\0';
+    settings->collection_folder[0] = '\0';
     settings->rebuild_prompt_version[0] = '\0';
     settings->developer_mode = false;
     settings->online_play = false;
@@ -3099,7 +3117,8 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         player_app_settings_init_default(&app->settings);
         return NK_ERROR_IO;
     }
-    snprintf(app->settings_path, sizeof(app->settings_path), "%s", target);
+    if (target != app->settings_path)
+        snprintf(app->settings_path, sizeof(app->settings_path), "%s", target);
 
     /* No settings yet only when the system says the name is missing. One it will not show
        (access refused, a link that leads nowhere, a folder of that name) may hold the
@@ -3598,6 +3617,9 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         cheat_db_downloaded;
 
     /* A folder that no longer fits is dropped, not cut short. */
+    const char *collection = nk_json_get_string(nk_json_obj_get(root, "collection_folder"));
+    if (collection && strlen(collection) < sizeof(app->settings.collection_folder))
+        strcpy(app->settings.collection_folder, collection);
     const char *picker_folder = nk_json_get_string(nk_json_obj_get(root, "picker_folder"));
     if (picker_folder && strlen(picker_folder) < sizeof(app->settings.picker_folder)) {
         snprintf(app->settings.picker_folder, sizeof(app->settings.picker_folder), "%s",
@@ -3998,6 +4020,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"cheats\": %s,\n", app->settings.cheats ? "true" : "false");
     fprintf(f, "  \"cheat_db_downloaded\": %s,\n",
             app->settings.cheat_db_downloaded ? "true" : "false");
+    player_settings_write_string(f, "collection_folder", app->settings.collection_folder);
     player_settings_write_string(f, "picker_folder", app->settings.picker_folder);
     player_settings_write_string(f, "rebuild_prompt_version",
                                  app->settings.rebuild_prompt_version);
@@ -9200,7 +9223,6 @@ static bool player_removal_waits(void *ctx) {
     return player_removal_step((PlayerRemovalWork *)ctx, PLAYER_REMOVAL_STARTING, 0);
 }
 
-static const char *player_path_base_name(const char *path);
 static void player_shorten_file_name(const char *name, char *out, size_t out_size);
 
 /* A disc copy the card said would go, and that stays. */
@@ -9622,7 +9644,8 @@ bool player_app_removal_running(const PlayerApp *app) {
 }
 
 bool player_app_page_is_held(const PlayerApp *app) {
-    return app && (app->removal.running || app->saves_job.running);
+    return app && (app->removal.running || app->saves_job.running ||
+                   app->collection.phase != PLAYER_COLLECTION_CLOSED);
 }
 
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
@@ -9792,6 +9815,9 @@ bool player_path_looks_like_disc_image(const char *path) {
 
 /* Forgets every file and count of the current batch, with its summary. */
 static void player_app_drop_reset(PlayerApp *app) {
+    if (app->drop_paths != app->first_drop) free(app->drop_paths);
+    app->drop_paths = app->first_drop;
+    app->drop_capacity = sizeof(app->first_drop) / sizeof(app->first_drop[0]);
     app->drop_count = 0;
     app->drop_next = 0;
     app->drop_opened = 0;
@@ -9826,8 +9852,8 @@ static void player_app_drop_first_file(PlayerApp *app) {
         player_app_drop_reset(app);
         return;
     }
-    if (app->drop_next > 0u) {
-        memmove(app->drop_paths[0], app->drop_paths[app->drop_next],
+    if (app->drop_next > 0u && waiting) {
+        memmove(app->drop_paths, app->drop_paths + app->drop_next,
                 waiting * sizeof(app->drop_paths[0]));
     }
     app->drop_opened += app->drop_next;
@@ -9839,7 +9865,7 @@ static void player_app_drop_first_file(PlayerApp *app) {
     app->drop_notice_visible = false;
 }
 
-static const char *player_path_base_name(const char *path) {
+const char *player_path_base_name(const char *path) {
     const char *name = path;
     for (const char *p = path; p && *p; p++) {
         if (*p == '/' || *p == '\\') name = p + 1;
@@ -9886,12 +9912,33 @@ void player_app_drop_add(PlayerApp *app, const char *path) {
         }
         return;
     }
-    if (app->drop_count < PLAYER_DROP_QUEUE_MAX) {
+    if (app->drop_count == app->drop_capacity && app->drop_capacity < PLAYER_DROP_QUEUE_MAX) {
+        size_t capacity = app->drop_capacity * 2;
+        if (capacity > PLAYER_DROP_QUEUE_MAX) capacity = PLAYER_DROP_QUEUE_MAX;
+        char (*paths)[NK_MAX_PATH] = malloc(capacity * sizeof(*paths));
+        if (paths) {
+            memcpy(paths, app->drop_paths, app->drop_count * sizeof(*paths));
+            if (app->drop_paths != app->first_drop) free(app->drop_paths);
+            app->drop_paths = paths;
+            app->drop_capacity = capacity;
+        }
+    }
+    if (app->drop_count < app->drop_capacity) {
         snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path);
         app->drop_count++;
     } else {
         app->drop_not_taken++;
     }
+}
+
+bool player_app_drop_finish_paths(PlayerApp *app) {
+    if (!app || !app->drop_active) return false;
+    if (app->drop_seen <= 1 || !app->drop_new) return player_app_drop_finish(app);
+    app->drop_active = false;
+    if (app->drop_too_long || app->drop_not_taken)
+        snprintf(app->drop_notice, sizeof(app->drop_notice), NK_UI_STR(COLLECTION_DROP_SKIPPED),
+                 app->drop_too_long + app->drop_not_taken, app->drop_long_name);
+    return !app->drop_joined;
 }
 
 bool player_app_drop_finish(PlayerApp *app) {
@@ -9947,8 +9994,7 @@ bool player_app_drop_finish(PlayerApp *app) {
                                      "so nothing was opened.");
         } else if (discs > 1) {
             used += (size_t)snprintf(out + used, cap - used,
-                                     " The %zu disc images open one at a time: add each "
-                                     "game, then the next one opens.", discs);
+                                     NK_UI_STR(COLLECTION_DROP), discs);
         }
         if (skipped > 0 && used < cap) {
             used += (size_t)snprintf(out + used, cap - used,
@@ -16607,6 +16653,8 @@ static bool player_app_run_package_build(PlayerApp *app, int game_index, bool sh
 }
 
 bool player_app_start_package_build(PlayerApp *app, int game_index) {
+    if (app && game_index >= 0 && game_index < app->game_count && app->games[game_index].needs_disc_setup)
+        return player_collection_pending(app, game_index) && player_collection_setup(app);
     return player_app_start_package_build_view(app, game_index, true, NULL, NULL, false, NULL);
 }
 
@@ -34132,6 +34180,24 @@ static bool player_build_queue_add(PlayerApp *app, int game_index, bool resume) 
     player_dev_log_add(app, "rebuild", "%s added to the build queue (%d of %d)",
                        game->disc_id, place, total);
     return player_rebuild_queue_start(app, 1, resume);
+}
+
+bool player_collection_queue(PlayerApp *app) {
+    PlayerCollection *list = &app->collection;
+    if (list->phase != PLAYER_COLLECTION_DONE || !list->selected) return false;
+    player_rebuild_queue_begin_run(app);
+    int added = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        const PlayerCollectionRow *row = list->rows[i];
+        if (!row->ticked || row->reason) continue;
+        const GameRecord *game = &row->game;
+        if (player_app_find_game_by_image(app, game->disc_id, game->iso_path) < 0) continue;
+        (void)player_app_disc_check_queue(app, game);
+        if (!title_page_can_build_here(nk_platform_host_kind())) continue;
+        if (player_rebuild_queue_add(app, game->disc_id, game->iso_path, PLAYER_QUEUE_BUILD)) added++;
+    }
+    if (!title_page_can_build_here(nk_platform_host_kind())) return true;
+    return player_rebuild_queue_start(app, added, true);
 }
 
 bool player_app_build_queue_add(PlayerApp *app, int game_index) {

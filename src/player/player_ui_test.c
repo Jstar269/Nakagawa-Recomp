@@ -33,6 +33,10 @@ bool g_ui_test_waiting_for_package_failure;
 char g_ui_test_wait_package_failure_disc[MAX_DISC_ID_LEN];
 unsigned g_ui_test_wait_package_failure_target;
 
+/* A search is an inspecting view with at least one selectable game already
+   published. Scripts can cancel it without guessing a disk speed. */
+#define UI_TEST_SEARCH_VISIBLE (UINT64_C(1) << 63)
+
 /* A view's name is the one the frame record prints (player_ui_test_view_name),
    so every view a record can report can be waited for or asserted. */
 static bool player_ui_test_parse_views(char *names, uint64_t *mask) {
@@ -43,6 +47,11 @@ static bool player_ui_test_parse_views(char *names, uint64_t *mask) {
         char *next = strchr(name, '|');
         if (next) *next++ = '\0';
         if (!name[0]) return false;
+        if (!strcmp(name, "searching")) {
+            parsed_mask |= UI_TEST_SEARCH_VISIBLE;
+            name = next;
+            continue;
+        }
         bool found = false;
         for (int view = VIEW_LIBRARY; view <= VIEW_ONLINE_CHECK; view++) {
             if (strcmp(name, player_ui_test_view_name((PlayerView)view)) == 0) {
@@ -72,6 +81,13 @@ static uint64_t player_ui_test_get_views(const SDL_Event *event) {
 
 static uint64_t player_ui_test_view_bit(PlayerView view) {
     return (unsigned)view < 64u ? UINT64_C(1) << (unsigned)view : 0u;
+}
+
+static uint64_t player_ui_test_visible_views(const PlayerApp *app) {
+    uint64_t views = player_ui_test_view_bit(app->active_view);
+    if (app->active_view == VIEW_INSPECTING && app->collection.phase == PLAYER_COLLECTION_LOOKING &&
+        app->collection.found) views |= UI_TEST_SEARCH_VISIBLE;
+    return views;
 }
 
 bool player_ui_test_parse_positive_u64(const char *text, uint64_t *value) {
@@ -1737,7 +1753,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "rebuild_reminder=%d rebuild_queue=%d rebuild_queue_active=%d "
            "rebuild_queue_paused=%d prompt_version=%s "
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
-           "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
+           "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s collection_skipped=%zu looking_found=%zu review_selected=%zu collection_added=%zu "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
            "news=%d news_count=%zu no_start_note=%d started_ms=%llu build_disc_check=%d\n",
@@ -1842,6 +1858,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->drop_count > app->drop_next ? app->drop_count - app->drop_next : (size_t)0,
            !app->drop_notice[0] ? "none"
                : strstr(app->drop_notice, "being set up") ? "busy" : "summary",
+           app->collection.phase == PLAYER_COLLECTION_REVIEW ? app->collection.skipped : (size_t)0,
+           app->collection.phase == PLAYER_COLLECTION_LOOKING ? app->collection.found : (size_t)0,
+           app->collection.phase == PLAYER_COLLECTION_REVIEW ? app->collection.selected : (size_t)0,
+           app->collection.phase == PLAYER_COLLECTION_RESULT ? app->collection.added : (size_t)0,
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_snd0_state_name(g_ui_test_next_ui),
            app->dev_log.inspect_layout ? 1 : 0, script_step,
@@ -2865,7 +2885,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_view) {
-        if (t->wait_view_mask & player_ui_test_view_bit(app->active_view)) {
+        if (t->wait_view_mask & player_ui_test_visible_views(app)) {
             printf("[PLAYER_UI_TEST] wait_view actual=%s result=PASS\n",
                    player_ui_test_view_name(app->active_view));
             t->waiting_for_view = false;
@@ -2934,6 +2954,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     }
     if (t->waiting_for_layout) {
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            !app->collection.work &&
             !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
             !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&
             !player_ui_nk_saves_job_runs(g_ui_test_next_ui) &&
@@ -3534,7 +3555,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_VIEW) {
             bool matches = (player_ui_test_get_views(&scripted_event) &
-                            player_ui_test_view_bit(app->active_view)) != 0;
+                            player_ui_test_visible_views(app)) != 0;
             printf("[PLAYER_UI_TEST] assert_view result=%s actual=%s\n",
                    matches ? "PASS" : "FAIL",
                    player_ui_test_view_name(app->active_view));

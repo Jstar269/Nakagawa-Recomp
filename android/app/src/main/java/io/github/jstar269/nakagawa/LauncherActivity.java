@@ -147,6 +147,57 @@ public class LauncherActivity extends SDLActivity {
         return metadata;
     }
 
+    // Synchronous callbacks on the collection worker. A null row checks Cancel.
+    private static native boolean gameDocument(byte[][] row);
+
+    private boolean walkGames(String address) {
+        Uri tree = Uri.parse(address);
+        try {
+            if (!DocumentsContract.isTreeUri(tree)) {
+                byte[][] metadata = queryImportMetadata(address);
+                return gameDocument(new byte[][] { address.getBytes(StandardCharsets.UTF_8),
+                        metadata == null ? null : metadata[0] });
+            }
+            NakagawaHost.keepGameFolder(tree);
+            SaveDocuments docs = new SaveDocuments(getContentResolver(), tree, new CancellationSignal());
+            var seen = new HashSet<String>();
+            var folders = new java.util.ArrayDeque<SaveTree.Entry>();
+            folders.add(docs.root());
+            while (!folders.isEmpty()) {
+                if (!gameDocument(null)) return false;
+                SaveTree.Entry folder = folders.remove();
+                if (!seen.add(folder.id)) continue;
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder.id);
+                try (Cursor cursor = docs.query(children)) {
+                    SaveDocuments.complete(cursor);
+                    while (cursor.moveToNext()) {
+                        if (!gameDocument(null)) return false;
+                        SaveTree.Entry entry;
+                        try {
+                            entry = SaveDocuments.entry(cursor);
+                        } catch (IOException bad) {
+                            String name = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME));
+                            if (!gameDocument(new byte[][] {null, SaveCopy.shown(name).getBytes(StandardCharsets.UTF_8)}))
+                                return false;
+                            continue;
+                        }
+                        if (entry.directory) folders.add(entry);
+                        else if (entry.name != null && !gameDocument(new byte[][] {
+                                docs.document(entry.id).toString().getBytes(StandardCharsets.UTF_8),
+                                entry.name.getBytes(StandardCharsets.UTF_8) })) return false;
+                    }
+                    SaveDocuments.complete(cursor);
+                } catch (IOException | RuntimeException denied) {
+                    if (!gameDocument(new byte[][] {null, SaveCopy.shown(folder.name).getBytes(StandardCharsets.UTF_8)}))
+                        return false;
+                }
+            }
+            return true;
+        } catch (IOException | RuntimeException denied) {
+            return false;
+        }
+    }
+
     /** A single, complete copy of the selected tree. Provider IDs are only lookup keys.
      * The native save writer still decides ownership, replacement and backup. */
     static final class SaveTree {
@@ -859,8 +910,36 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
+    private static final int GAME_FOLDER = 0x6fff;
+    private static volatile String sGameFolder;
+
+    // Null while the picker is open. Only the launcher thread takes the answer.
+    private byte[][] gameFolder(boolean start) {
+        if (start) {
+            sGameFolder = null;
+            runOnUiThread(() -> {
+                try {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                                  Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                    startActivityForResult(pick, GAME_FOLDER);
+                } catch (RuntimeException failure) {
+                    sGameFolder = "failed";
+                }
+            });
+        }
+        String answer = sGameFolder;
+        return answer == null ? null : new byte[][] {answer.getBytes(StandardCharsets.UTF_8)};
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == GAME_FOLDER) {
+            sGameFolder = resultCode == RESULT_CANCELED ? "" :
+                    resultCode == RESULT_OK && data != null && data.getData() != null ?
+                    data.getData().toString() : "failed";
+            return;
+        }
         if (copyFolderPicked(requestCode, resultCode, data)) return;
         synchronized (mSaveLock) {
             SaveRequest request = mSave;

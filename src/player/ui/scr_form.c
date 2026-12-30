@@ -789,7 +789,7 @@ PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wi
     if (home && games && !p->portrait) {
         if (mast_tool(ui, PLAYER_UI_ID_LIBRARY_ADD, p, SCR_ADD, NK_UI_STR(LIBRARY_ADD_GAME),
                       !compact)) result = PLAYER_UI_ACTION_ADD_DISC;
-        nk_ui_access_add(ui, PLAYER_UI_ID_LIBRARY_ADD, NK_UI_STR(LIBRARY_ADD_DISC_TITLE));
+        nk_ui_access_add(ui, PLAYER_UI_ID_LIBRARY_ADD, NK_UI_STR(COLLECTION_SOURCE));
     }
     if (title && p->portrait)
         nk_ui_spacer(ui, nk_ui_child_id(id, 4), sizing_grow(), sizing_fixed(1));

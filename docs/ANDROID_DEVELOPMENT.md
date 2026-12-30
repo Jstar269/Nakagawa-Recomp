@@ -26,8 +26,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
    Android asks for a permission only when a feature needs it: [each one and why](#permissions-5103).
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
-   Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
-   once the library lists games. Pick the image. Leave a picked ISO in place and keep its SD card inserted.
+   Choose **Add files or a folder**, then **Choose files**. Pick the image. Leave a picked ISO in place and keep its SD card inserted.
    If the app needs a copy, the page shows progress and **Cancel copying** before it checks the disc.
    Check the title and disc ID, then choose **Add to library** if offered: the
    game's page opens. Let any copying finish. A supported disc that is ready to
@@ -167,7 +166,7 @@ PY
    a test ID. Then run `python tools/nk_cli.py build-package TEST80006 --target android --android-apk app.apk`, with
    the path of the APK you installed in place of `app.apk`.
 2. Copy the ISO and `exports/android/TEST80006/TEST80006.nkandroid` from Nakagawa's data folder to Downloads on the
-   device. In the app, select **Choose a disc image**, pick the ISO and choose **Add to library**.
+   device. In the app, select **Add files or a folder**, then **Choose files**, pick the ISO and choose **Add to library**.
 3. On the game's page, select **Choose exported file**, pick the `.nkandroid` file, confirm with **Add** and choose
    **Import and play**.
 4. You should see a lit, checkered cube that turns on a dark background. The stick turns it, **Cross** plays a tone
@@ -1652,8 +1651,25 @@ give the same error for a moved file and unavailable storage. A cloud provider m
 Other formats and providers that cannot keep read access or seek use the checked copy.
 The launcher uses the provider's display name and checks its declared length when available.
 The disc wizard and the library's disc picker show the same copy and
-local write-check progress. In the library, use **Choose a disc image**: the button when it is empty, or the line on the
-**Add a disc image you own** card when it already lists games.
+local write-check progress. In the library, use **Add files or a folder**, then **Choose files**.
+
+**Adding a folder.** Choose **Choose a folder** on Welcome or under **Add files or a folder**.
+Allow Android to keep read access. Nakagawa opens seekable discs in place. Keep the card inserted.
+Review the ticks and add the games together. **Set up** checks the selected discs. Build the games on
+a computer. **Look again** checks the last folder only when you ask.
+
+**Device check for [#6316](https://github.com/Jstar269/Nakagawa-Recomp/issues/6316).**
+Use a fresh test profile and the same synthetic folder on internal storage and a removable card.
+
+1. Pick the folder on Welcome. Cancel during the search and check that no game was added.
+2. From the library, pick it again. Check the live count, title and icon where available.
+   Use touch, a controller and TalkBack to change a tick, restore it and add all 900 games.
+   Expect one duplicate and two unreadable files. Check their names under **Details**.
+   Check that no build starts and no ISO appears in the app's data folder.
+3. Force stop the app and reopen it. Check that an ISO in a subfolder opens without another grant.
+   Put one more image in the folder. Only **Look again** should find it. Add it and set up just that game.
+4. Remove the card or revoke access. Check that a read failure leaves the library intact.
+   Restore access with the picker. Repeat with several selected files and one unreadable child folder.
 
 **Choose font files** takes several documents in one pick, at most 64; a larger pick is refused
 whole, by its count, before anything is copied. Each picked PGF is copied to the launcher's own

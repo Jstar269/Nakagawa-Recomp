@@ -257,6 +257,9 @@ struct PlayerUiNk {
     bool settings_portrait;
     NkUiId settings_return;
     NkUiId section_focus, game_focus;
+    size_t collection_page;
+    bool collection_details, collection_setup;
+    PlayerCollectionPhase collection_phase;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
     PlayerUiGamePage game_page;
     /* Each sheet can be reached from more than one place. Remember the
@@ -1421,6 +1424,79 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             break;
     }
     return player_ui_screen_wizard(player->ui, &model);
+}
+
+static PlayerUiAction player_ui_collection(PlayerUiNk *player, PlayerApp *app, NkUiScale scale) {
+    const PlayerCollection *list = &app->collection;
+    PlayerUiCollectionModel m = {0};
+    if (player->collection_phase != list->phase) {
+        player->collection_phase = list->phase;
+        player->collection_page = 0;
+        player->collection_details = false;
+        player->collection_setup = false;
+        /* Confirm on a fresh result goes home. It must never start a build. */
+        nk_ui_focus(player->ui, list->phase == PLAYER_COLLECTION_LOOKING
+                        ? NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x0030a9u) : PLAYER_UI_ID_DISC_PRIMARY);
+    }
+    m.performance = app->settings.performance_mode;
+    m.drop_hint = nk_platform_host_kind() != NK_HOST_ANDROID;
+    m.choose = list->phase == PLAYER_COLLECTION_CHOOSE;
+    m.again = app->settings.collection_folder[0] != 0;
+    for (int i = 0; m.choose && i < app->game_count; i++) {
+        if (app->games[i].needs_disc_setup) m.pending = true;
+    }
+    m.looking = list->phase == PLAYER_COLLECTION_LOOKING;
+    m.saving = list->phase == PLAYER_COLLECTION_SAVING;
+    m.result = list->phase == PLAYER_COLLECTION_RESULT || list->phase == PLAYER_COLLECTION_DONE;
+    m.line = m.choose ? NK_UI_STR(COLLECTION_SOURCE) : list->line;
+    m.width = scale.logical_w;
+    m.height = scale.logical_h;
+    if (!m.saving && list->phase != PLAYER_COLLECTION_SETUP) {
+        m.can_setup = list->phase == PLAYER_COLLECTION_RESULT;
+        m.selected = list->selected != 0;
+        size_t games = m.result ? list->added : list->found;
+        m.summary = m.can_setup && list->found && !player->collection_setup;
+        if (games && !m.looking && !m.summary && (!m.result || m.can_setup)) m.button = list->button;
+        m.has_details = games && list->count > games;
+        m.details = games ? player->collection_details : list->count > 0;
+        m.previous = player->collection_page > 0;
+        size_t skip = player->collection_page * PLAYER_UI_COLLECTION_ROWS;
+        bool rows = m.details || (!m.summary && (!m.result || m.can_setup));
+        for (size_t i = 0; rows && i < list->count; i++) {
+            const PlayerCollectionRow *row = list->rows[i];
+            if ((row->reason != NULL) != m.details) continue;
+            if (skip) { skip--; continue; }
+            if (m.count == PLAYER_UI_COLLECTION_ROWS) { m.next = true; break; }
+            const GameRecord *game = &row->game;
+            PlayerUiCollectionRow *item = &m.rows[m.count++];
+            item->title = game->title_name;
+            item->file = game->document_name[0] ? game->document_name : game->iso_path;
+            item->reason = row->reason;
+            item->ticked = row->ticked;
+            item->index = i;
+            if (!item->reason) player_ui_art_get(player->art, game->iso_path, false, &item->icon, NULL);
+        }
+    }
+    PlayerUiAction action = player_ui_screen_collection(player->ui, &m);
+    if (action.kind == PLAYER_UI_ACTION_COLLECTION) {
+        switch (action.choice_index) {
+        case PLAYER_UI_COLLECTION_PICK_SETUP:
+            player->collection_setup = true;
+            player->collection_details = false;
+            player->collection_page = 0;
+            break;
+        case PLAYER_UI_COLLECTION_PREV: player->collection_page--; break;
+        case PLAYER_UI_COLLECTION_NEXT: player->collection_page++; break;
+        case PLAYER_UI_COLLECTION_DETAILS:
+            player->collection_details = !m.details;
+            player->collection_page = 0;
+            break;
+        default: return action;
+        }
+        nk_ui_scroll_to(player->ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), 0);
+        action.kind = PLAYER_UI_ACTION_NONE;
+    }
+    return action;
 }
 
 /* The game-found card's model: the inspected disc and its checks. The check
@@ -3333,6 +3409,8 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         return player_ui_render_developer_log(player, app, scale);
     }
     if (player_ui_disc_view(app->active_view)) {
+        if (app->collection.phase != PLAYER_COLLECTION_CLOSED)
+            return player_ui_collection(player, app, scale);
         return player_ui_render_disc(player, app, scale, now_s);
     }
     if (player_ui_settings_view(app->active_view)) {
@@ -7361,6 +7439,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STOP);
         out->primary_action_enabled = true;
         primary = PLAYER_UI_PRIMARY_STOP_GAME;
+    } else if (game->needs_disc_setup) {
+        out->primary_action_label = NK_UI_STR(COLLECTION_SETUP_ONE);
+        out->primary_action_enabled = true;
+        primary = PLAYER_UI_PRIMARY_BUILD;
     } else if (older && rebuild.rebuilding) {
         /* Its package is about to be replaced (or written for the first time,
            from the build queue); the package card says so. */
@@ -7412,7 +7494,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         bool building_this = app->build_session.is_building &&
             strcmp(app->build_session.disc_id, game->disc_id) == 0;
         /* While another version of the game builds, this one can still wait its turn. */
-        out->queue_add_offered = queue_place == 0 && primary == PLAYER_UI_PRIMARY_BUILD &&
+        out->queue_add_offered = !game->needs_disc_setup && queue_place == 0 && primary == PLAYER_UI_PRIMARY_BUILD &&
                                  (!building_this || (older && rebuild.other_building));
         out->queue_remove_offered = queue_place > 0 &&
             (!(older && rebuild.rebuilding) || player_app_build_checks_disc(app, game));
@@ -7425,7 +7507,12 @@ static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
                                   size_t count) {
     const bool can_build = title_page_can_build_here(nk_platform_host_kind());
     for (size_t i = 0u; i < count; ++i) {
-        (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
+        /* A status filter needs all cards. The usual view only needs demos,
+           the selected game and the rows in the scrolling window. */
+        player->titles[i].is_demo = app->games[i].is_showcase_package;
+        if (player->titles[i].is_demo || player->library_filter != PLAYER_UI_SHOW_ALL ||
+            (int)i == app->selected_game_index)
+            (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
     }
     player_app_image_labels(app, player->image_labels, (int)count);
 }
@@ -7609,6 +7696,9 @@ static void player_ui_library_page_art(PlayerUiNk *player, const PlayerApp *app,
     if (last > start + PLAYER_UI_ART_SLOTS) last = start + PLAYER_UI_ART_SLOTS;
     for (size_t i = start; i < last; ++i) {
         size_t index = model->grid[i];
+        if (player->library_filter == PLAYER_UI_SHOW_ALL && (int)index != app->selected_game_index)
+            (void)player_ui_fill_title(player, app, (int)index, false,
+                                       title_page_can_build_here(nk_platform_host_kind()), &player->titles[index]);
         player_ui_title_art(player, app, index, false, false);
         /* Prefetch icons outside the viewport without scheduling disc checks there. */
         if (i >= model->first_visible && i - model->first_visible < model->page_size)
@@ -8867,7 +8957,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                  showing_warning ? model.library_notice : "");
         if (intro) {
             action = player_ui_screen_welcome(player->ui, scale.logical_w, scale.logical_h,
-                                              opening->page == PLAYER_OPEN_START, player->titles,
+                                              opening->page == PLAYER_OPEN_START, app->settings.performance_mode, player->titles,
                                               app->vulkan_missing ? 0 : count);
             if (action.kind == PLAYER_UI_ACTION_WELCOME) {
                 opening->welcome = false;
@@ -8979,7 +9069,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.document_name = game->document_name;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
             player->snd0_index = (size_t)index;
-            if (can_build && !app->launch_pending && !app->is_game_running &&
+            if (can_build && !game->needs_disc_setup && !app->launch_pending && !app->is_game_running &&
                 !player_app_cached_game_has_runtime(app, game) &&
                 !player_app_runtime_package_check_pending(app, game) &&
                 !player_app_runtime_package_check_failed(app, game)) {

@@ -8,9 +8,9 @@
 #define WELCOME_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, (offset))
 #define WELCOME_MARK WELCOME_ID(0x000002u)
 #define WELCOME_ID_ROW WELCOME_ID(0x000008u)
-#define WELCOME_ID_ROW_SPAN 3u
+#define WELCOME_ID_ROW_SPAN 4u
 #define WELCOME_ID_CHOICE WELCOME_ID(0x000010u)
-#define WELCOME_ID_CHOICE_SPAN 3u
+#define WELCOME_ID_CHOICE_SPAN 4u
 
 PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, bool saved,
                               bool nickname) {
@@ -126,7 +126,7 @@ static void welcome_line(NkUi *ui, NkUiId id, const char *text, NkUiTextStyle st
     nk_ui_text(ui, id, text, &style);
 }
 
-PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start, bool performance,
                                         const PlayerUiTitle *titles, size_t count) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0, PLAYER_UI_PRIMARY_NONE);
@@ -134,11 +134,15 @@ PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
     NkUiLayout page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
     page.align_x = NK_UI_ALIGN_CENTER;
     page.padding_top = mark.y;
-    (void)nk_ui_waves_element(ui, WELCOME_ID(1u), (NkUiRect){0, 0, w, h}, 0);
+    if (performance)
+        nk_ui_page_background(ui, WELCOME_ID(1u), (NkUiRect){0, 0, w, h}, theme->surface, NULL, false);
+    else
+        (void)nk_ui_waves_element(ui, WELCOME_ID(1u), (NkUiRect){0, 0, w, h}, 0);
     if (!nk_ui_begin_container(ui, WELCOME_ID(3u), &page, NULL)) return result;
     nk_ui_shapes(ui, WELCOME_MARK, sizing_fixed(mark.w), sizing_fixed(mark.h), nk_ui_art_n1_mark());
     page.padding_top = (start ? 0.66f : 0.42f) * h - mark.y - mark.h;
-    page.gap = h * 0.025f;
+    page.gap = fminf(16, h * 0.025f);
+    page.scroll = !start;
     /* Sizes follow the page up to what a desktop monitor needs. */
     if (nk_ui_begin_container(ui, WELCOME_ID(4u), &page, NULL)) {
         if (start) {
@@ -153,7 +157,8 @@ PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
             welcome_line(ui, WELCOME_ID(7u), NK_UI_STR(ABOUT_INTRO),
                          nk_ui_type(NK_UI_TYPE_BODY_L, theme->welcome_intro),
                          fminf(fminf(h * 0.065f, w * 0.036f), 40), w);
-            const char *labels[] = {NK_UI_STR(WELCOME_ADD), NK_UI_STR(WELCOME_DEMO), NK_UI_STR(WELCOME_LOOK)};
+            const char *labels[] = {NK_UI_STR(WELCOME_ADD), NK_UI_STR(WELCOME_DEMO), NK_UI_STR(WELCOME_LOOK),
+                                    NK_UI_STR(COLLECTION_FOLDER)};
             /* The demo row uses title order, outside the sorted grid. A demo whose package
                check still runs holds the button's place, so nothing moves under a finger. */
             size_t demo = count;
@@ -165,21 +170,27 @@ PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
                 }
                 if (demo == count && titles[i].package_state == PLAYER_UI_PACKAGE_CHECKING) demo = i;
             }
-            int choices = demo < count ? 3 : 2;
-            int order[] = {0, demo < count ? 1 : 2, 2};
+            int choices = demo < count ? 4 : 3;
+            int order[] = {3, 0, demo < count ? 1 : 2, 2};
             uint32_t flags = NK_UI_BUTTON_WELCOME;
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_4);
             row.padding_top = h * 0.045f;
             float width = (choices - 1) * row.gap;
             for (int i = 0; i < choices; i++)
-                width += nk_ui_button_width(ui, labels[order[i]], flags | (i ? 0 : NK_UI_BUTTON_PRIMARY));
-            int columns = width > w ? choices - 1 : choices;
+                width += nk_ui_button_width(ui, labels[order[i]], flags | (i == 0 ? NK_UI_BUTTON_PRIMARY : 0));
+            float pair = nk_ui_button_width(ui, labels[3], flags | NK_UI_BUTTON_PRIMARY) +
+                         nk_ui_button_width(ui, labels[0], flags) + row.gap;
+            int columns = width < w - 32 ? choices : pair < w - 32 ? 2 : 1;
+            if (columns == 1) {
+                row.width = sizing_fixed(w - 40);
+                flags |= NK_UI_BUTTON_GROW;
+            }
             for (int first = 0; first < choices; first += columns) {
                 if (!nk_ui_begin_container(ui, WELCOME_ID_ROW + first, &row, NULL)) continue;
                 for (int j = first; j < first + columns && j < choices; j++) {
                     int i = order[j];
                     if (nk_ui_button(ui, WELCOME_ID_CHOICE + i, labels[i],
-                                     flags | (i ? 0 : NK_UI_BUTTON_PRIMARY))) {
+                                     flags | (i == 3 ? NK_UI_BUTTON_PRIMARY : 0))) {
                         result.kind = PLAYER_UI_ACTION_WELCOME;
                         result.choice_index = i;
                         if (i == 1) result.title_index = demo;

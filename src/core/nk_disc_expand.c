@@ -344,7 +344,7 @@ static uint64_t ciso_max_block_span(const NkCisoImage *image) {
     return (uint64_t)image->block_size * 2u + ((uint64_t)1u << image->align);
 }
 
-static bool ciso_open(NkDiscSource *source, NkDiscFormat format, NkCisoImage *image,
+static bool ciso_open(NkDiscSource *source, NkDiscFormat format, bool preview, NkCisoImage *image,
                       NkDiscExpandStatus *status) {
     uint8_t header[NK_CISO_HEADER_BYTES];
     uint32_t header_size;
@@ -412,6 +412,7 @@ static bool ciso_open(NkDiscSource *source, NkDiscFormat format, NkCisoImage *im
         return disc_fail(status, NK_DISC_TRUNCATED,
                          "This %s disc image ends inside its block index.", name);
     }
+    if (preview) return true; /* Read only the index pairs we need. */
     image->index = (uint32_t *)malloc((size_t)index_bytes);
     if (!image->index) return disc_fail(status, NK_DISC_INTERNAL, "Out of memory.");
     {
@@ -445,6 +446,75 @@ static void ciso_close(NkCisoImage *image) {
     image->index = NULL;
 }
 
+static bool ciso_block(NkDiscSource *source, NkCisoImage *image, uint32_t i,
+                       uint8_t *packed, uint8_t *plain, NkDiscExpandStatus *status) {
+    uint32_t local[2];
+    const uint32_t *pair;
+    if (image->index) {
+        pair = image->index + i;
+    } else {
+        uint8_t raw[8];
+        if (!source_read_at(source, NK_CISO_HEADER_BYTES + 4u * i, raw, sizeof(raw), status))
+            return false;
+        local[0] = read_le32(raw);
+        local[1] = read_le32(raw + 4);
+        pair = local;
+    }
+    uint64_t start = (uint64_t)(pair[0] & ~NK_CISO_PLAIN_FLAG) << image->align;
+    uint64_t end = (uint64_t)(pair[1] & ~NK_CISO_PLAIN_FLAG) << image->align;
+    if (start < NK_CISO_HEADER_BYTES + (image->block_count + 1u) * 4u ||
+        end < start || end > source->size || end - start > ciso_max_block_span(image))
+        return disc_fail(status, NK_DISC_INDEX_INVALID, "Invalid block index.");
+    size_t span = (size_t)(end - start);
+    uint64_t remaining = image->total_bytes - (uint64_t)i * image->block_size;
+    size_t want = remaining < image->block_size ? (size_t)remaining : image->block_size;
+    bool flag = (pair[0] & NK_CISO_PLAIN_FLAG) != 0u;
+    bool stored;
+    bool lz4;
+    if (image->format == NK_DISC_FORMAT_CSO && image->version == 2u) {
+        /* v2: a block as large as a whole block is stored; the flag picks
+           LZ4 over DEFLATE for the others. */
+        stored = span >= image->block_size;
+        lz4 = !stored && flag;
+    } else {
+        stored = flag;
+        lz4 = image->format == NK_DISC_FORMAT_ZSO;
+    }
+    if (!source_read_at(source, start, packed, span, status)) {
+        return false;
+    }
+    if (stored) {
+        if (span < want) {
+            return disc_fail(status, NK_DISC_BLOCK_CORRUPT,
+                           "Stored block %u of this disc image is shorter than a block.",
+                           (unsigned)i);
+        }
+        memcpy(plain, packed, want);
+    } else if (lz4) {
+        size_t produced = 0;
+        const char *why = "";
+        if (!lz4_block_decode(packed, span, plain, image->block_size, want, &produced, &why)) {
+            return disc_fail(status, NK_DISC_BLOCK_CORRUPT,
+                           "Block %u of this disc image is damaged: %s.", (unsigned)i, why);
+        }
+    } else {
+        size_t inflated_len = 0;
+        char why[128] = "";
+        /* Into the block buffer: a block that would inflate past a whole
+           block fails as an overflow, as the cap did. */
+        int rc = nk_psp_inflate_raw_into(packed, span, plain, image->block_size,
+                                         &inflated_len, NULL, why, sizeof(why));
+        /* A short last block may be padded to a whole block. */
+        if (rc != NK_INFLATE_OK || inflated_len < want ||
+            (inflated_len != want && inflated_len != image->block_size)) {
+            return disc_fail(status, NK_DISC_BLOCK_CORRUPT,
+                           "Block %u of this disc image is damaged: %s.", (unsigned)i,
+                           rc != NK_INFLATE_OK ? why : "it holds the wrong amount of data");
+        }
+    }
+    return true;
+}
+
 static bool ciso_expand(NkDiscSource *source, NkCisoImage *image, NkDiscSink *sink,
                         NkDiscExpandStatus *status) {
     size_t span_cap = (size_t)ciso_max_block_span(image);
@@ -457,60 +527,10 @@ static bool ciso_expand(NkDiscSource *source, NkCisoImage *image, NkDiscSink *si
         return disc_fail(status, NK_DISC_INTERNAL, "Out of memory.");
     }
     for (uint32_t i = 0; ok && i < image->block_count; i++) {
-        uint64_t start = ciso_offset(image, i);
-        size_t span = (size_t)(ciso_offset(image, i + 1u) - start);
         uint64_t remaining = image->total_bytes - (uint64_t)i * image->block_size;
         size_t want = remaining < image->block_size ? (size_t)remaining : image->block_size;
-        bool flag = (image->index[i] & NK_CISO_PLAIN_FLAG) != 0u;
-        bool stored;
-        bool lz4;
-        if (image->format == NK_DISC_FORMAT_CSO && image->version == 2u) {
-            /* v2: a block as large as a whole block is stored; the flag picks
-               LZ4 over DEFLATE for the others. */
-            stored = span >= image->block_size;
-            lz4 = !stored && flag;
-        } else {
-            stored = flag;
-            lz4 = image->format == NK_DISC_FORMAT_ZSO;
-        }
-        if (!source_read_at(source, start, packed, span, status)) {
-            ok = false;
-            break;
-        }
-        if (stored) {
-            if (span < want) {
-                ok = disc_fail(status, NK_DISC_BLOCK_CORRUPT,
-                               "Stored block %u of this disc image is shorter than a block.",
-                               (unsigned)i);
-                break;
-            }
-            ok = sink_write(sink, packed, want, status);
-        } else if (lz4) {
-            size_t produced = 0;
-            const char *why = "";
-            if (!lz4_block_decode(packed, span, plain, image->block_size, want, &produced, &why)) {
-                ok = disc_fail(status, NK_DISC_BLOCK_CORRUPT,
-                               "Block %u of this disc image is damaged: %s.", (unsigned)i, why);
-                break;
-            }
-            ok = sink_write(sink, plain, want, status);
-        } else {
-            size_t inflated_len = 0;
-            char why[128] = "";
-            /* Into the block buffer: a block that would inflate past a whole
-               block fails as an overflow, as the cap did. */
-            int rc = nk_psp_inflate_raw_into(packed, span, plain, image->block_size,
-                                             &inflated_len, NULL, why, sizeof(why));
-            /* A short last block may be padded to a whole block. */
-            if (rc != NK_INFLATE_OK || inflated_len < want ||
-                (inflated_len != want && inflated_len != image->block_size)) {
-                ok = disc_fail(status, NK_DISC_BLOCK_CORRUPT,
-                               "Block %u of this disc image is damaged: %s.", (unsigned)i,
-                               rc != NK_INFLATE_OK ? why : "it holds the wrong amount of data");
-                break;
-            }
-            ok = sink_write(sink, plain, want, status);
-        }
+        ok = ciso_block(source, image, i, packed, plain, status) &&
+             sink_write(sink, plain, want, status);
     }
     free(packed);
     free(plain);
@@ -602,6 +622,64 @@ static bool chd_expand(void *handle, uint64_t logical_bytes, uint32_t hunk_bytes
 
 /* ---- expansion --------------------------------------------------------- */
 
+typedef struct {
+    NkDiscSource source;
+    NkCisoImage ciso;
+    void *chd;
+    uint32_t block;
+    uint8_t *packed, *plain;
+    NkDiscExpandStatus status;
+} Preview;
+
+static bool preview_read(void *ctx, uint64_t pos, void *dst, uint32_t size) {
+    Preview *p = ctx;
+    while (size) {
+        uint32_t block = (uint32_t)(pos / p->block);
+        uint32_t at = (uint32_t)(pos % p->block);
+        uint32_t n = size < p->block - at ? size : p->block - at;
+        if (p->chd) {
+            if (!s_chd_backend->read_hunk(p->chd, block, p->plain, &p->status)) return false;
+        } else if (!ciso_block(&p->source, &p->ciso, block, p->packed, p->plain, &p->status)) {
+            return false;
+        }
+        memcpy(dst, p->plain + at, n);
+        dst = (uint8_t *)dst + n;
+        pos += n;
+        size -= n;
+    }
+    return true;
+}
+
+bool nk_disc_preview(const char *path, NkDiscFormat format, NkDiscPreviewFn visit, void *ctx) {
+    Preview p = {0};
+    uint64_t size;
+    bool ok = false;
+    if (!visit || !path || nk_platform_path_is_device(path)) return false;
+    if (format == NK_DISC_FORMAT_CHD) {
+        uint8_t digest[20];
+        if (!chd_open_checked(path, &p.chd, &size, &p.block, digest, &p.status)) return false;
+    } else {
+        if (!source_open(&p.source, path, &p.status)) return false;
+        if (!ciso_open(&p.source, format, true, &p.ciso, &p.status)) goto done;
+        p.block = p.ciso.block_size;
+        size = p.ciso.total_bytes;
+        p.packed = malloc((size_t)ciso_max_block_span(&p.ciso));
+        if (!p.packed) goto done;
+    }
+    p.plain = malloc(p.block);
+    if (p.plain) {
+        NkIsoReader *reader = nk_iso_reader_open_blocks(preview_read, &p, size);
+        if (reader) ok = visit(reader, ctx);
+        nk_iso_reader_close(reader);
+    }
+done:
+    if (p.chd) s_chd_backend->close(p.chd);
+    source_close(&p.source);
+    free(p.packed);
+    free(p.plain);
+    return ok;
+}
+
 bool nk_disc_expanded_size(const char *source_path, NkDiscFormat *out_format,
                            uint64_t *out_expanded_bytes, NkDiscExpandStatus *status) {
     NkDiscFormat format;
@@ -618,7 +696,7 @@ bool nk_disc_expanded_size(const char *source_path, NkDiscFormat *out_format,
         NkCisoImage image;
         bool ok;
         if (!source_open(&source, source_path, status)) return false;
-        ok = ciso_open(&source, format, &image, status);
+        ok = ciso_open(&source, format, false, &image, status);
         source_close(&source);
         if (!ok) return false;
         if (out_expanded_bytes) *out_expanded_bytes = image.total_bytes;
@@ -676,7 +754,7 @@ static bool disc_decode(const char *source_path, const char *out_path, bool comp
     format = nk_disc_image_format(source_path);
     if (format == NK_DISC_FORMAT_CSO || format == NK_DISC_FORMAT_ZSO) {
         if (!source_open(&source, source_path, status)) return false;
-        if (!ciso_open(&source, format, &image, status)) {
+        if (!ciso_open(&source, format, false, &image, status)) {
             source_close(&source);
             return false;
         }

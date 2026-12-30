@@ -500,6 +500,22 @@ While the game builds, choose how games look, set up a connected controller, cho
 language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
 when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
 
+### Adding a folder
+
+Choose **Choose a folder** on Welcome. Later, choose **Add files or a folder** in the library.
+Pick a folder or select several files. On a computer you can also drop them onto the window.
+Nakagawa looks in subfolders too. It leaves the files in place and reads the title and icon
+from each game it can identify in an ISO, CSO, ZSO, CHD or PBP. **Cancel** adds nothing.
+
+Clear any ticks you don't want, then choose **Add** with the number of games. The count leaves out
+games with the same disc ID, including games already in your library. Open **Details** for names
+and reasons. If a game needs a check to tell it apart, pick its file on its own.
+
+Adding games this way starts no builds. Keep all the ticks or choose a few games and select
+**Set up** to check the discs and queue builds on a computer. To do this later, choose
+**Add files or a folder**, then **Set up games**. Choose **Look again** there to check the last
+folder for new games. Nakagawa never watches the folder.
+
 On Windows, the picture and sound pause while you move or resize the game window.
 When you let go, the game picks up where it stopped.
 

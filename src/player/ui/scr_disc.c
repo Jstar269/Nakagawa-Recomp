@@ -12,6 +12,7 @@
 #include "scr_shared.h"
 
 #include <stdio.h>
+#include <math.h>
 
 #define DISC_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_DISC, (offset))
 #define DISC_ID_CHIPS DISC_ID(0x000001u)
@@ -24,6 +25,9 @@
 #define DISC_ID_TEXT DISC_ID(0x001000u)
 #define DISC_ID_TEXT_SPAN 0x1000u
 #define DISC_ID_GUIDE DISC_ID(0x000300u)
+
+#define DISC_ID_COLLECTION DISC_ID(0x003000u)
+#define DISC_ID_COLLECTION_SPAN 0x100u
 
 static PlayerUiAction disc_op(PlayerUiDiscOp op) {
     PlayerUiAction result;
@@ -302,4 +306,196 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     }
     scr_flow_end(ui, note, prompts, 3u);
     return result;
+}
+
+static PlayerUiAction collection_action(PlayerUiCollectionOp op, size_t index) {
+    PlayerUiAction answer = {0};
+    answer.kind = PLAYER_UI_ACTION_COLLECTION;
+    answer.choice_index = op;
+    answer.title_index = index;
+    return answer;
+}
+
+/* Keep the whole row tappable. The image comes from the same ICON0 cache as the library. */
+static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float width,
+                           const PlayerUiCollectionRow *item, bool looking) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width), sizing_fit(), 12);
+    row.align_y = NK_UI_ALIGN_CENTER;
+    row.padding_left = row.padding_right = 8;
+    row.padding_top = row.padding_bottom = 9;
+    if (item->reason) {
+        row.direction = NK_UI_LAYOUT_COLUMN;
+        row.align_y = NK_UI_ALIGN_START;
+        row.gap = 4;
+        if (nk_ui_begin_container(ui, id, &row, NULL)) {
+            NkUiTextStyle file = scr_type(NK_UI_FONT_BODY, p->caption, theme->muted);
+            file.wrap = true;
+            NkUiTextStyle reason = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
+            reason.wrap = true;
+            nk_ui_text(ui, id + 1, item->reason, &reason);
+            nk_ui_text(ui, id + 2, nk_ui_text_break_path(ui, item->file, &file, width - 16), &file);
+            nk_ui_end_container(ui);
+        }
+        return false;
+    }
+    nk_ui_register_button(ui, id, looking ? NK_UI_BUTTON_DISABLED : NK_UI_BUTTON_NOT_DEFAULT);
+    bool focus = nk_ui_button_focused(ui, id);
+    NkUiStyle style = {.corner_radius = 8, .fill_rgba =
+        focus || nk_ui_hovered(ui, id) ? theme->surface_high : 0};
+    if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
+    if (focus) nk_ui_focus_ring(ui, id, 8);
+    float icon = p->portrait ? 72 : 90;
+    NkUiImageArt art = {NULL, item->icon, 1};
+    nk_ui_image_art(ui, id + 1, sizing_fixed(icon), sizing_fixed(icon * 5 / 9), &art);
+    float box = fmaxf(24, nk_ui_text_scale(ui) * 20);
+    float room = width - icon - box - 40;
+    NkUiLayout name = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), 0);
+    if (nk_ui_begin_container(ui, id + 2, &name, NULL)) {
+        NkUiTextStyle text = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
+        text.wrap = true;
+        nk_ui_text(ui, id + 3, nk_ui_text_clamp(ui, item->title, &text, room, 2), &text);
+        nk_ui_end_container(ui);
+    }
+    NkUiLayout check = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(box), sizing_fixed(box), 0);
+    check.align_x = check.align_y = NK_UI_ALIGN_CENTER;
+    NkUiStyle mark = {.corner_radius = 5, .border_width = 1,
+                      .border_rgba = item->ticked ? theme->accent_dark : theme->muted,
+                      .fill_rgba = item->ticked ? theme->accent_dark : theme->surface};
+    if (nk_ui_begin_container(ui, id + 4, &check, &mark)) {
+        if (item->ticked) {
+            /* A fallback font can leave a narrow checkmark against the left edge. */
+            static const NkUiShape strokes[] = {
+                {NK_UI_SHAPE_POLY, 0, 0, 4, {3,12, 5,10, 11,16, 9,18}},
+                {NK_UI_SHAPE_POLY, 0, 0, 4, {7,16, 19,4, 21,6, 9,18}}
+            };
+            static const NkUiShapeArt tick = {0, 0, 24, 24, strokes, 2};
+            nk_ui_symbol(ui, id + 5, &tick, box, theme->ink);
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+    nk_ui_access_set(ui, id, item->title);
+    nk_ui_access_add(ui, id, item->ticked ? NK_UI_STR(LIBRARY_SELECTED) : NK_UI_STR(COLLECTION_NOT_SELECTED));
+    nk_ui_access_add(ui, id, item->file);
+    return !looking && nk_ui_take_activation(ui, id);
+}
+
+PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionModel *m) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    PlayerUiAction answer = {0};
+    const NkUiId base = DISC_ID_COLLECTION;
+    float z = nk_ui_text_scale(ui);
+    NkUiPageSize p = nk_ui_page(m->width, m->height, z);
+    float width = fminf(m->width - 2 * p.inset, 760 * p.base * sqrtf(z));
+    nk_ui_page_background(ui, base + 112, (NkUiRect){0,0,m->width,m->height},
+                          theme->surface, NULL, !m->performance);
+    NkUiLayout page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
+    page.align_x = NK_UI_ALIGN_CENTER;
+    if (!nk_ui_begin_container(ui, base + 113, &page, NULL)) return answer;
+    NkUiLayout bar = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p.bar), 0);
+    bar.padding_left = p.inset;
+    bar.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_begin_container(ui, base + 114, &bar, NULL)) {
+        scr_brand(ui, base + 115, &p, m->width > 260 * z, false);
+        nk_ui_end_container(ui);
+    }
+    scr_rule(ui, base + 116, false, theme->line);
+    NkUiLayout body = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), p.gap);
+    body.align_x = NK_UI_ALIGN_CENTER;
+    body.scroll = body.scroll_bar = true;
+    body.padding_top = body.padding_bottom = p.gap;
+    if (!m->count && !m->button) body.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_begin_container(ui, base + 128, &body, NULL)) {
+        NkUiLayout content = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), p.gap);
+        if (nk_ui_begin_container(ui, base + 117, &content, NULL)) {
+            NkUiTextStyle heading = scr_type(NK_UI_FONT_DISPLAY_BOLD, p.name, theme->paper);
+            heading.wrap = true;
+            nk_ui_text(ui, base + 118, m->line, &heading);
+            if (m->choose) {
+                if (scr_command(ui, PLAYER_UI_ID_DISC_PRIMARY, &p, SCR_ADD, NK_UI_STR(COLLECTION_FOLDER),
+                                width, NK_UI_BUTTON_PRIMARY, false))
+                    answer = collection_action(PLAYER_UI_COLLECTION_FOLDER, 0);
+                if (scr_command(ui, base + 160, &p, SCR_GAMES, NK_UI_STR(FLOW_INPUT_CHOOSE_FILES),
+                                width, 0, false))
+                    answer = collection_action(PLAYER_UI_COLLECTION_FILES, 0);
+                if (m->drop_hint) {
+                    NkUiTextStyle hint = scr_type(NK_UI_FONT_BODY, p.body, theme->muted);
+                    hint.wrap = true;
+                    nk_ui_text(ui, base + 119, NK_UI_STR(LIBRARY_DROP_DISC_HINT), &hint);
+                }
+                if (m->again && scr_row(ui, base + 161, &p, NK_UI_STR(COLLECTION_AGAIN),
+                                        NULL, NULL, width, SCR_LINK, 0, SCR_FIND))
+                    answer = collection_action(PLAYER_UI_COLLECTION_AGAIN, 0);
+                if (m->pending && scr_row(ui, base + 162, &p, NK_UI_STR(COLLECTION_PENDING),
+                                          NULL, NULL, width, SCR_LINK, 0, SCR_BOX))
+                    answer = collection_action(PLAYER_UI_COLLECTION_PENDING, 0);
+            }
+            if (m->summary && m->selected &&
+                scr_row(ui, base + 163, &p, NK_UI_STR(COLLECTION_PENDING), NULL, NULL,
+                        width, SCR_LINK, 0, SCR_BOX))
+                answer = collection_action(PLAYER_UI_COLLECTION_PICK_SETUP, 0);
+            struct Choice { PlayerUiCollectionOp op; const char *label; } choices[] = {
+                {PLAYER_UI_COLLECTION_TICK, m->button ? (m->selected ? NK_UI_STR(COLLECTION_CLEAR) :
+                                                                      NK_UI_STR(COLLECTION_SELECT)) : NULL},
+                {PLAYER_UI_COLLECTION_DETAILS, m->has_details ? (m->details ? NK_UI_STR(BUILD_HIDE_DETAILS) :
+                                                                             NK_UI_STR(ERROR_DETAILS)) : NULL},
+                {PLAYER_UI_COLLECTION_PREV, m->previous ? NK_UI_STR(LIBRARY_PREVIOUS) : NULL},
+                {PLAYER_UI_COLLECTION_NEXT, m->next ? NK_UI_STR(LIBRARY_NEXT) : NULL}
+            };
+            NkUiLayout tools = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 8);
+            NkUiFlowRow flow;
+            if ((m->button || m->has_details || m->previous || m->next) &&
+                nk_ui_flow_begin(ui, &flow, base + 176, &tools, width)) {
+                for (size_t i = 0; i < sizeof(choices)/sizeof(choices[0]); i++) {
+                    if (!choices[i].label) continue;
+                    NkUiTextStyle label = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p.body, theme->paper);
+                    nk_ui_flow_item(ui, &flow, ceilf(nk_ui_text_width(ui, choices[i].label, &label)) + 18);
+                    if (scr_command(ui, base + 164 + i, &p, SCR_NONE, choices[i].label, 0, 0, true))
+                        answer = collection_action(choices[i].op, SIZE_MAX);
+                }
+                nk_ui_flow_end(ui, &flow);
+            }
+            NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 0);
+            if (m->count && nk_ui_begin_container(ui, base + 120, &rows, NULL)) {
+                for (size_t i = 0; i < m->count; i++) {
+                    NkUiId id = base + i * 16;
+                    scr_rule(ui, id + 1, false, theme->line);
+                    if (collection_row(ui, id + 2, &p, width, &m->rows[i], m->looking))
+                        answer = collection_action(PLAYER_UI_COLLECTION_TICK, m->rows[i].index);
+                }
+                nk_ui_end_container(ui);
+            }
+            nk_ui_end_container(ui);
+        }
+        nk_ui_end_container(ui);
+    }
+    if (!m->saving) {
+        scr_rule(ui, base + 121, false, theme->line);
+        bool stack = m->button && width < 250 * z;
+        NkUiLayout foot = layout_make(stack ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
+                                      sizing_fixed(width), sizing_fit(), 10);
+        foot.padding_top = foot.padding_bottom = p.gap;
+        foot.align_x = NK_UI_ALIGN_CENTER;
+        if (nk_ui_begin_container(ui, base + 122, &foot, NULL)) {
+            if (m->button && scr_command(ui, PLAYER_UI_ID_DISC_PRIMARY, &p, SCR_NONE, m->button,
+                                        stack ? width : width * .62f, m->selected ? NK_UI_BUTTON_PRIMARY :
+                                        NK_UI_BUTTON_DISABLED, false))
+                answer = collection_action(m->result ? PLAYER_UI_COLLECTION_SETUP : PLAYER_UI_COLLECTION_ADD, 0);
+            /* Keep a press that began on Cancel out of Add when the search finishes. */
+            NkUiId close = m->looking || m->button || m->choose ? base + 169 : PLAYER_UI_ID_DISC_PRIMARY;
+            if (scr_command(ui, close, &p, SCR_NONE, m->result ? NK_UI_STR(LIBRARY_DONE) : NK_UI_STR(DISC_CANCEL),
+                            m->button && !stack ? width * .38f - 10 : width,
+                            m->result && !m->button ? NK_UI_BUTTON_PRIMARY : 0, false))
+                answer = collection_action(PLAYER_UI_COLLECTION_CLOSE, 0);
+            nk_ui_access_add(ui, close, m->line);
+            for (size_t i = 0; m->details && i < m->count; i++) {
+                nk_ui_access_add(ui, close, m->rows[i].file);
+                nk_ui_access_add(ui, close, m->rows[i].reason);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    nk_ui_end_container(ui);
+    return answer;
 }

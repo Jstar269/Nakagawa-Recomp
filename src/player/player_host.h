@@ -33,7 +33,8 @@ bool player_host_present(SDL_Renderer *renderer);
 
 /* What a file picker is for; each kind has its own filters. */
 typedef enum {
-    PLAYER_HOST_PICK_DISC = 0,  /* a disc image or PSN package; one file */
+    PLAYER_HOST_PICK_DISC = 0,  /* disc images or PSN packages */
+    PLAYER_HOST_PICK_GAMES,     /* one folder and its subfolders */
     PLAYER_HOST_PICK_FONTS,     /* the PSP .pgf fonts; any number, one folder */
     PLAYER_HOST_PICK_SAVE,      /* Add a save (#1883): one save's folder, a folder picker */
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
@@ -52,6 +53,9 @@ typedef enum {
 void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                              const char *start_folder,
                              SDL_DialogFileCallback callback, void *userdata);
+
+void player_host_poll_game_folder(void);
+bool player_host_walk_documents(const char *uri, PlayerDocumentVisit visit, void *ctx);
 
 /* A document tree cannot be passed to the native save writer. The host owns
  * the prepared copy until RELEASE, including while the player asks Replace. */

@@ -38,7 +38,7 @@
 
 /* The most dropped disc images the player queues from one drop; the summary says when
    more arrived. */
-#define PLAYER_DROP_QUEUE_MAX 16u
+#define PLAYER_DROP_QUEUE_MAX NK_MAX_GAMES
 
 /* The most save folders one run's notice names as refused by save recovery (#4584); the notice
    says how many more there were. */
@@ -822,6 +822,7 @@ typedef struct {
        the next one opens. Empty on a first run: the pickers then open at the
        Desktop (player_app_picker_start_folder). */
     char picker_folder[MAX_PATH_LEN];
+    char collection_folder[NK_MAX_PATH]; /* Look again, only on request */
     /* The player version whose "built by an older Nakagawa" prompt was shown
        (Rebuild all or Later), so it shows once per update. Empty until then. */
     char rebuild_prompt_version[32];
@@ -1637,7 +1638,7 @@ typedef struct {
    disc list the user imported; the result goes into its library record. One
    image at a time. The library's line shows the progress, and its Cancel stops
    the check and the ones waiting (the games stay, unchecked). */
-#define PLAYER_DISC_CHECK_QUEUE 16
+#define PLAYER_DISC_CHECK_QUEUE NK_MAX_GAMES
 
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
@@ -1646,7 +1647,9 @@ typedef struct {
 
 typedef struct {
     /* The images waiting, in order; while running, the first is being hashed. */
-    PlayerDiscCheckItem queue[PLAYER_DISC_CHECK_QUEUE];
+    PlayerDiscCheckItem first[16];
+    PlayerDiscCheckItem *queue; /* first, or larger storage for a batch */
+    int capacity;
     int count;
     bool running;
     bool cancel_requested;
@@ -1774,7 +1777,39 @@ typedef struct {
     char summary[2 * NK_MAX_PATH + 256];
 } PlayerMovePage;
 
+typedef struct PlayerCollectionWork PlayerCollectionWork;
+typedef struct {
+    GameRecord game;
+    const char *reason; /* NULL for a selectable game */
+    bool ticked;
+    bool profile_refused;
+    char error[256];
+} PlayerCollectionRow;
+
+typedef enum {
+    PLAYER_COLLECTION_CLOSED, PLAYER_COLLECTION_CHOOSE, PLAYER_COLLECTION_LOOKING,
+    PLAYER_COLLECTION_REVIEW, PLAYER_COLLECTION_SAVING, PLAYER_COLLECTION_RESULT,
+    PLAYER_COLLECTION_SETUP, PLAYER_COLLECTION_DONE
+} PlayerCollectionPhase;
+
+typedef struct {
+    PlayerCollectionWork *work;
+    PlayerCollectionPhase phase;
+    PlayerCollectionRow **rows;
+    size_t count, capacity, found, selected, skipped, duplicates, added;
+    char folder[NK_MAX_PATH];
+    char line[192], button[64];
+} PlayerCollection;
+
+/* A document provider runs on the worker. Visit passes a stable, reopenable disc
+   path and a display name, or NULL and the name on failure. False stops the walk. */
+typedef bool (*PlayerDocumentVisit)(void *ctx, const char *path, const char *name);
+typedef bool (*PlayerDocumentWalk)(const char *uri, PlayerDocumentVisit visit, void *ctx);
+
 struct PlayerApp {
+    PlayerCollection collection;
+    bool request_game_folder;
+    PlayerDocumentWalk walk_documents;
     PlayerView active_view;
     /* The removal a worker of main.c runs, from player_app_removal_begin to _finish. */
     struct {
@@ -2343,10 +2378,10 @@ struct PlayerApp {
     char data_folder_notice[4u * NK_MAX_PATH + 192u]; /* NK_DATA_LAYOUT_NOTICE_MAX */
 
     /* Files dropped on the window together (#2007): SDL sends them one event at a
-     * time between a begin and a complete. Several are gathered in a batch, the
-     * disc images among them wait in `drop_paths` to open one after another, and
-     * drop_notice is the one summary the library shows until the batch is done. */
-    char drop_paths[PLAYER_DROP_QUEUE_MAX][NK_MAX_PATH];
+     * time between a begin and a complete. The files and folders wait together for the collection worker. */
+    char first_drop[16][NK_MAX_PATH];
+    char (*drop_paths)[NK_MAX_PATH];
+    size_t drop_capacity;
     size_t drop_count;       /* queued disc images, in drop order */
     size_t drop_next;        /* the next queued image to open */
     size_t drop_opened;      /* this batch's disc images opened before a later drop joined it */
@@ -2547,6 +2582,23 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
+
+/* Start copies its paths. Poll on the main thread publishes rows
+   while looking and adopts one saved library after Add. Read rows until close,
+   except during SAVING and SETUP when the worker owns them. Only Setup checks
+   whole discs and requests builds. The worker can also call candidate.
+   Cancel discards a search without waiting. Only shutdown joins unfinished work. */
+const char *player_path_base_name(const char *path);
+bool player_collection_candidate(const char *name);
+bool player_collection_start(PlayerApp *app, const char *const *paths, size_t count);
+void player_collection_poll(PlayerApp *app);
+void player_collection_tick(PlayerApp *app, size_t index); /* SIZE_MAX toggles all */
+bool player_collection_add(PlayerApp *app);
+bool player_collection_pending(PlayerApp *app, int index); /* -1 for all previews */
+bool player_collection_queue(PlayerApp *app);
+bool player_collection_setup(PlayerApp *app); /* explicit build queue request */
+void player_collection_close(PlayerApp *app);
+void player_collection_shutdown(PlayerApp *app);
 /* Android draws the start mark between these two parts of player_app_init. */
 void player_app_init_profile(PlayerApp *app);
 void player_app_init_data(PlayerApp *app);
@@ -3469,6 +3521,8 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
 void player_app_drop_begin(PlayerApp *app);
 void player_app_drop_add(PlayerApp *app, const char *path);
 bool player_app_drop_finish(PlayerApp *app);
+/* Seal a mixed drop for the folder worker. Never open a path on the event thread. */
+bool player_app_drop_finish_paths(PlayerApp *app);
 /* After a finish that was false: whether the files joined a batch of which none has opened yet, on
    the Controls page. That page can keep the first drop back to say that a change was not saved
    (#5915), and then the next drop opens the batch, as a drop on any page does. */

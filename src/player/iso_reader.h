@@ -27,6 +27,14 @@ typedef struct {
     char legacy_disc_id[MAX_DISC_ID_LEN];
 } IsoInspectResult;
 
+bool iso_populate_game(GameRecord *game, const char *iso_path, const char *source_image_path,
+                       const IsoInspectResult *result, const char *profile_root, bool profile_refused,
+                       char *error, size_t error_len);
+
+/* Read the title for a collection. A non-NULL answer explains a refusal.
+   The art worker asks for the icon separately, only for visible rows. */
+const char *iso_preview_game(GameRecord *game);
+
 /* Inspects a raw PSP ISO9660 disc image directly */
 bool iso_inspect_file(const char *iso_path, IsoInspectResult *out_result);
 

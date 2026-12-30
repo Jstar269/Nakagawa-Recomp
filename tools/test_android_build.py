@@ -2367,10 +2367,13 @@ class DiscProbe {
         String name;
         static Uri parse(String s) { Uri u = new Uri(); u.name = s; return u; }
         String getAuthority() {
-            return name.startsWith("cloud:") ? "cloud.test" : "com.android.externalstorage.documents";
+            return name.startsWith("cloud:") || name.startsWith("tree:") ? "cloud.test" : "com.android.externalstorage.documents";
         }
     }
-    static class DocumentsContract { static String getDocumentId(Uri u) { return u.name; } }
+    static class DocumentsContract {
+        static String getDocumentId(Uri u) { return u.name; }
+        static boolean isTreeUri(Uri u) { return u.name.startsWith("tree:"); }
+    }
     static class StorageManager {}
     static class StorageVolume {
         String getUuid() { return "CARD"; }
@@ -2428,6 +2431,9 @@ class DiscProbe {
         assert openDisc(key, "primary:game.iso", 99) < 0 && !grant;
         assert openDisc(key, "primary:game.iso", -1) == 7 && grant;
         grant = false;
+        assert openDisc(key, "tree:child", -1) == 7 && !grant && saved.equals("tree:child");
+        assert openDisc(key, null, -1) == 7 && !grant;
+        grant = false;
         state = "card";
         assert openDisc(key, uri, 99) < 0 && !grant;
         assert openDisc(key, uri, 8192) == 7 && grant && saved.equals(uri);
@@ -2477,7 +2483,8 @@ int nk_android_open_disc(const char *key, const char *uri, int64_t size) {
     return open(source, O_RDONLY);
 }
 """
-        for text, signature in ((host, "bool player_host_disc_document("),
+        for text, signature in ((host, "static bool player_host_keep_disc("),
+                                (host, "bool player_host_disc_document("),
                                 (posix, "FILE *nk_platform_open_regular_file("),
                                 (posix, "const char *nk_android_disc_error(")):
             code += _between(text, signature, "\n}\n") + "\n}\n"
@@ -2725,7 +2732,8 @@ int main(int argc, char **argv) {
         poll = main.split("static void content_import_poll(PlayerApp *app) {", 1)[1].split("\n}", 1)[0]
         for ended in (shutdown, poll):
             self.assertIn("s_content_import = NULL;\n    app->disc_copy_running = false;", ended)
-        self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);", main)
+        self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist, false);", main)
+        self.assertIn("memcpy(next, files[i], n);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("        pick = player_font_pick_from_list(filelist);\n", main)
         self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
@@ -3703,6 +3711,8 @@ _SAVE_ROUTE_JAVA = r"""
 class Log { static void w(String tag, String text) { } }
 class NakagawaHost {
     static final String TAG = "";
+    static Uri kept;
+    static void keepGameFolder(Uri tree) { kept = tree; }
 // REASON
 }
 class CancellationSignal { void cancel() { } }
@@ -3716,6 +3726,8 @@ class Bundle {
 class Uri {
     final String tree, id;
     final boolean children;
+    static Uri parse(String tree) { return new Uri(tree, "root", false); }
+    public String toString() { return tree + "/" + id; }
     Uri(String tree, String id, boolean children) { this.tree = tree; this.id = id; this.children = children; }
 }
 
@@ -3723,6 +3735,7 @@ class Intent {
     static final String ACTION_OPEN_DOCUMENT_TREE = "open tree";
     static final int FLAG_GRANT_READ_URI_PERMISSION = 1;
     static final int FLAG_GRANT_WRITE_URI_PERMISSION = 2;
+    static final int FLAG_GRANT_PERSISTABLE_URI_PERMISSION = 64;
     final String action;
     Uri data;
     Intent(String action) { this.action = action; }
@@ -3741,6 +3754,7 @@ class DocumentsContract {
     static Uri createDocument(ContentResolver r, Uri p, String t, String n) { throw new AssertionError(); }
     static String getDocumentId(Uri u) { throw new AssertionError(); }
     static final String EXTRA_LOADING = "loading", EXTRA_ERROR = "error";
+    static boolean isTreeUri(Uri tree) { return true; }
     static String getTreeDocumentId(Uri tree) { return "root"; }
     static Uri buildDocumentUriUsingTree(Uri tree, String id) { return new Uri(tree.tree, id, false); }
     static Uri buildChildDocumentsUriUsingTree(Uri tree, String id) { return new Uri(tree.tree, id, true); }
@@ -3813,6 +3827,8 @@ class ContentResolver {
 
     Cursor query(Uri uri, String[] columns, String a, String[] b, String c, CancellationSignal signal) {
         if (!uri.children) return new Cursor(columns, row(uri.tree, uri.id));
+        if (uri.tree.equals("games") && uri.id.equals("nested"))
+            return new Cursor(columns, row(uri.tree, "root"), row(uri.tree, "data"));
         if (!uri.id.equals("root")) return new Cursor(columns, row(uri.tree, "data"));
         Cursor files = new Cursor(columns, row(uri.tree, "param"), row(uri.tree, "nested"));
         files.closing = folderCopied;
@@ -3858,6 +3874,13 @@ class SDLActivity {
 
 public class SaveRoute extends SDLActivity {
     private static volatile SaveRoute sCurrent;
+    private static final List<String> found = new ArrayList<>();
+    private static boolean stop;
+    private static boolean gameDocument(byte[][] row) {
+        if (row != null) found.add(new String(row[0], StandardCharsets.UTF_8));
+        return !stop;
+    }
+    private byte[][] queryImportMetadata(String address) { throw new AssertionError(address); }
 // ROUTE
     /** The native half (_SAVE_ROUTE_C). A state is: question, its save, its folder, waiting, error code. */
     private static native void openLibrary(String... discs);
@@ -3947,6 +3970,10 @@ public class SaveRoute extends SDLActivity {
         System.load(args[0]);
         SaveRoute activity = new SaveRoute();
         sCurrent = activity;
+        if (!activity.walkGames("games") || !NakagawaHost.kept.tree.equals("games")
+                || !found.equals(List.of("games/param", "games/data"))) throw new AssertionError(found);
+        stop = true;
+        if (activity.walkGames("games") || found.size() != 2) throw new AssertionError("Cancel");
         activity.mSaveInbox = new File(args[1], "save-import");
         // Only the second game has saves of the picked names, so a question is about that game.
         openLibrary("TEST00006", "TEST00005");
@@ -4307,6 +4334,7 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
                     ).read_text(encoding="utf-8")
         route = _between(launcher, "    /** A single, complete copy of the selected tree.",
                          "    /** Android 13 (API 33) asks the user for notifications")
+        route += _java_method(launcher, "    private boolean walkGames(")
         route += _SAVE_COPY_PROBE.split("    /** Documents in memory", 1)[0]
         if mutate:
             self.assertEqual(route.count(mutate[0]), 1)

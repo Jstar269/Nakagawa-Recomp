@@ -492,6 +492,14 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
 static float library_empty_card_width(NkUi *ui, float content_width) {
     float scale = nk_ui_text_scale(ui);
     float width = LIBRARY_EMPTY_CARD_WIDTH * (scale > 1.0f ? scale : 1.0f);
+    /* At larger type use spare width before spending a second row above the demos. */
+    if (scale > 1) {
+        float actions = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP),
+                                            NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE) +
+                        NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(COLLECTION_SOURCE),
+                                            NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT);
+        width = fmaxf(width, actions + LIBRARY_EMPTY_CARD_PAD_X);
+    }
     return width < content_width ? width : content_width;
 }
 
@@ -517,7 +525,7 @@ static float library_empty_card_height(NkUi *ui, float card_width,
     const float buttons = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP),
                                              NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE) +
                           NK_UI_SPACE_3 +
-                          nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC),
+                          nk_ui_button_width(ui, NK_UI_STR(COLLECTION_SOURCE),
                                              NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT);
     const float inner = card_width - LIBRARY_EMPTY_CARD_PAD_X;
     const float rows = buttons > inner ? 2.0f : 1.0f;
@@ -593,8 +601,8 @@ static PlayerUiAction library_empty(NkUi *ui, float content_width, float room,
                                      start)) {
                         result = action(PLAYER_UI_ACTION_START_WIZARD, 0u, PLAYER_UI_PRIMARY_NONE);
                     }
-                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC), choose));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(LIBRARY_CHOOSE_DISC),
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(COLLECTION_SOURCE), choose));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(COLLECTION_SOURCE),
                                      choose)) {
                         result = action(PLAYER_UI_ACTION_ADD_DISC, 0u, PLAYER_UI_PRIMARY_NONE);
                     }
@@ -1086,7 +1094,7 @@ static PlayerUiAction library_heading(NkUi *ui, const PlayerUiLibraryModel *m,
         nk_ui_access_set(ui, PLAYER_UI_ID_LIBRARY_FIND, NK_UI_STR(LIBRARY_FIND));
         if (scr_command(ui, PLAYER_UI_ID_LIBRARY_ADD, p, SCR_ADD, NULL, p->target, tool, true))
             result.kind = PLAYER_UI_ACTION_ADD_DISC;
-        nk_ui_access_set(ui, PLAYER_UI_ID_LIBRARY_ADD, NK_UI_STR(LIBRARY_ADD_DISC_TITLE));
+        nk_ui_access_set(ui, PLAYER_UI_ID_LIBRARY_ADD, NK_UI_STR(COLLECTION_SOURCE));
     }
     if (many && m->sort_label && !phone && !paged) {
         bool label = !phone && room > 615 && !paged;

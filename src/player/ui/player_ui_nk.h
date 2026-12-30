@@ -114,6 +114,7 @@ typedef enum {
     PLAYER_UI_ACTION_NONE = 0,
     PLAYER_UI_ACTION_OPEN_TITLE,
     PLAYER_UI_ACTION_ADD_DISC,
+    PLAYER_UI_ACTION_COLLECTION,
     PLAYER_UI_ACTION_PAGE_PREVIOUS,
     PLAYER_UI_ACTION_PAGE_NEXT,
     PLAYER_UI_ACTION_BACK,
@@ -743,6 +744,33 @@ typedef enum {
 } PlayerUiDiscOp;
 
 #define PLAYER_UI_DISC_CHECKS 10u
+
+typedef enum {
+    PLAYER_UI_COLLECTION_CLOSE, PLAYER_UI_COLLECTION_FOLDER, PLAYER_UI_COLLECTION_FILES,
+    PLAYER_UI_COLLECTION_AGAIN, PLAYER_UI_COLLECTION_TICK, PLAYER_UI_COLLECTION_ADD,
+    PLAYER_UI_COLLECTION_SETUP, PLAYER_UI_COLLECTION_DETAILS, PLAYER_UI_COLLECTION_PREV,
+    PLAYER_UI_COLLECTION_NEXT, PLAYER_UI_COLLECTION_PENDING, PLAYER_UI_COLLECTION_PICK_SETUP
+} PlayerUiCollectionOp;
+
+#define PLAYER_UI_COLLECTION_ROWS 6u
+typedef struct {
+    const char *title, *file, *reason;
+    const struct NkUiImage *icon;
+    bool ticked;
+    size_t index;
+} PlayerUiCollectionRow;
+
+typedef struct {
+    const char *line, *button;
+    bool choose, again, pending, looking, saving, result, can_setup, selected;
+    bool previous, next, details, has_details;
+    bool performance, drop_hint, summary;
+    size_t count;
+    PlayerUiCollectionRow rows[PLAYER_UI_COLLECTION_ROWS];
+    float width, height;
+} PlayerUiCollectionModel;
+
+PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionModel *model);
 
 typedef struct {
     PlayerUiDiscKind kind;
@@ -2338,7 +2366,7 @@ PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, 
 bool player_ui_skip_start(PlayerOpening *opening);
 void player_ui_opening_frame(PlayerOpening *opening, NkUi *ui, NkUiScale scale, double now,
                              bool reduce, int destination);
-PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start, bool performance,
                                         const PlayerUiTitle *titles, size_t count);
 /* Which of the setup's chips (GAME is 0, PLAY the last) a wizard step belongs to. */
 int player_ui_wizard_chip(int step);
