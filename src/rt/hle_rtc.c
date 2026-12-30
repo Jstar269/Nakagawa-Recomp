@@ -322,7 +322,8 @@ static uint32_t h_RtcGetTime64_t(CpuState *s) {
  *     what the fields give when a month of 0 reads as January, a month of 13 as December and
  *     every other field is added as it stands. They are answered as exact dates (rtc_time_t_cell):
  *     the same out-of-range field at any other date is not measured.
- * Not measured, so each stops the run by name: every other date with a field out of range (a
+ * The all-zero date uses PPSSPP until case 313 runs on a PSP.
+ * Each of these still stops the run by name: every other date with a field out of range (a
  * year outside 1..9999 among them), a valid date before 1601, and a NULL or unmapped pointer.
  * Valid dates from 2038-01-19 03:14:08 to 2106-02-07 06:28:15 keep the conversion they had: where
  * in that range the PSP begins to refuse is not measured. */
@@ -355,6 +356,19 @@ static uint32_t h_RtcGetTime_t(CpuState *s) {
     const uint32_t year = MEM_R16(A0 + 0u), month = MEM_R16(A0 + 2u), day = MEM_R16(A0 + 4u);
     const uint32_t hour = MEM_R16(A0 + 6u), minute = MEM_R16(A0 + 8u), second = MEM_R16(A0 + 10u);
     const uint32_t microsecond = MEM_R32(A0 + 12u);
+    /* PPSSPP-derived, not PSP-measured (derived-translated). hrydgard/ppsspp
+     * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceRtc.cpp, sceRtcGetTime_t.
+     * days_from_civil gives -719560 days. __RtcPspTimeToTicks wraps the microseconds
+     * modulo 2^64 before the conversion to seconds keeps the low 32 bits. */
+    if ((year | month | day | hour | minute | second | microsecond) == 0u) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceRtcGetTime_t with the all-zero date\n");
+        }
+        MEM_W32(A1, 0x7e0209edu);
+        return 0;
+    }
     if (year < 1u || year > 9999u || month < 1u || month > 12u || day < 1u ||
         day > rtc_days_in_month(year, month) || hour > 23u || minute > 59u || second > 59u ||
         microsecond > 999999u) {
