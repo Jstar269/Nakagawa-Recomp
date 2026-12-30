@@ -658,6 +658,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_READY=<timeout ms>: until a frame drawn after this step is laid out and every
+       NK_UI_BUTTON_FINAL button it drew takes a press begun now. On a busy computer a fixed wait
+       can end while a slow frame still dates the next press inside the first second. */
+    if (strncmp(token, "WAIT_READY=", 11) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 11, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_READY;
+        event->user.timestamp = timeout;
+        return 1;
+    }
     /* KEY_DOWN_TO/PAD_DOWN_TO/KEY_UP_TO=<control id>,<most presses>: one press a
        laid-out frame until that control has the focus. A new row does not change
        the test; without the control in reach the run fails by name. */
@@ -2724,8 +2736,11 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
 }
 
-void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs) {
-    t->build_check_runs = build_check_runs;
+void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_check_round,
+                              uint64_t package_status_round, bool player_count_runs) {
+    t->build_check_runs = build_check_round != 0u;
+    t->build_check_round = build_check_round;
+    t->package_status_round = package_status_round;
     t->player_count_runs = player_count_runs;
 }
 
@@ -2757,7 +2772,12 @@ static bool player_ui_test_build_disc_held(void) {
 
 static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
     unsigned late = 0;
-    if (t->build_check_runs) late |= PLAYER_UI_TEST_LATE_BUILD_CHECK;
+    /* Only checks from rounds already running or queued when the wait's time ended keep it open:
+       a periodic rescan that starts later says nothing about whether the launcher caught up. */
+    if (t->build_check_runs &&
+        (!t->wait_deadline_seen || t->build_check_round <= t->wait_build_check_round)) {
+        late |= PLAYER_UI_TEST_LATE_BUILD_CHECK;
+    }
     if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
     if (app->active_view == VIEW_BUILD_CACHE &&
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
@@ -2930,6 +2950,22 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             ui_test_block_script = true;
         }
     }
+    if (t->waiting_for_ready) {
+        if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui) &&
+            player_ui_nk_test_finals_ready(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_ready result=PASS frame=%d\n", t->frame);
+            t->waiting_for_ready = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ready result=FAIL frame=%d\n",
+                    t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
     if (SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 0) != 0) {
         fprintf(stderr, "[PLAYER_UI_TEST] disc_check_shown result=FAIL library_frames=%d frame=%d\n",
                 SDL_GetAtomicInt(&s_ui_test_disc_check_frames), t->frame);
@@ -3059,6 +3095,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_time) {
+        if (!t->waiting_for_time_only && ui_test_now >= t->wait_deadline &&
+            !t->wait_deadline_seen) {
+            t->wait_deadline_seen = true;
+            t->wait_build_check_round = t->package_status_round;
+        }
         const unsigned late = t->waiting_for_time_only ? 0u : player_ui_test_wait_ms_late(t, app);
         if (late) t->wait_late_frame = t->frame;
         /* The result can come at the start of this frame, before its picture is drawn, so the wait
@@ -3388,6 +3429,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->waiting_for_time = true;
             t->waiting_for_time_only = scripted_event.user.timestamp != 0;
             t->wait_late_frame = -1;
+            t->wait_deadline_seen = false;
+            t->wait_build_check_round = 0u;
             printf("[PLAYER_UI_TEST] wait_ms=%u started\n",
                    scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
@@ -3395,6 +3438,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_READY) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_ready = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
             if (!player_app_removal_running(app)) {
@@ -3892,6 +3940,15 @@ static void player_ui_test_report_leave_text(void) {
     fflush(stdout);
 }
 
+/* NK_UI_TEST_FRAME_DELAY_MS waits between frames, standing in for a busy computer (#6280). */
+static void player_ui_test_delay_frame(void) {
+    const char *text = getenv("NK_UI_TEST_FRAME_DELAY_MS");
+    uint64_t delay_ms = 0;
+    if (text && player_ui_test_parse_positive_u64(text, &delay_ms) && delay_ms <= 5000u) {
+        SDL_Delay((Uint32)delay_ms);
+    }
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
@@ -3916,6 +3973,8 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
             printf("[PLAYER_UI_TEST] screenshot=%s width=%d height=%d\n",
                    captured ? "PASS" : "FAIL", app->window_width, app->window_height);
             if (!captured) t->failed = true;
+        } else {
+            player_ui_test_delay_frame();
         }
     }
 }

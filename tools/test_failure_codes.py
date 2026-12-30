@@ -1729,10 +1729,10 @@ class LiveCodeTests(unittest.TestCase):
 class CitedRecordTests(unittest.TestCase):
     """A PSP record that a source or a page cites has its row in ``tools/psp_oracle/manifest.json``."""
 
-    #: Cited records that have no row: older runs, a program that prints an id of its own, the host's stand-in for a
-    #: probe, and PSP-GE-EXACT-007, whose row comes with the other PSP records of 29 December 2026.
+    #: Cited records that have no row: older runs, a program that prints an id of its own and the host's stand-in for a
+    #: probe.
     WITHOUT_ROW = frozenset({
-        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-GE-EXACT-007", "PSP-HLE-MODULE-RESULT-001",
+        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001",
         "PSP-MPEG-001", "PSP-REGISTRY-002", "PSP-SAS-001", "PSP-THREAD-K0-001", "PSP-VFPU-001",
     })
 

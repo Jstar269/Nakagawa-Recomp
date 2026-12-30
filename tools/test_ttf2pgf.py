@@ -1740,7 +1740,7 @@ class ReaderRoundTripTests(unittest.TestCase):
         lines = self._read_back(conversion.image, probe)
         self.assertEqual(lines[0], "open ok")
         font = bytes.fromhex(lines[1].removeprefix("font "))
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], 0x7E - 0x41 + 1)
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(glyphs), "the letters, not the codes")
         records = lines[2:]
         for index, code in enumerate(probe):
             char_line = records[index * 2].split(" ")
@@ -1815,7 +1815,7 @@ class ReaderRoundTripTests(unittest.TestCase):
         font = bytes.fromhex(lines[1].removeprefix("font "))
         name = b"Nakagawa Open Korean"
         self.assertEqual(font[0x7C : 0x7C + len(name)], name)
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], last - first + 1)
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(codes), "the letters, not the codes")
         records = lines[2:]
         for index, code in enumerate(probes):
             char_line = records[index * 2].split(" ")

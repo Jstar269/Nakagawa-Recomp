@@ -20,7 +20,6 @@
 #define PGF_REV3_HEADER_SIZE 412u
 #define PGF_MAX_IMAGE_SIZE (16u * 1024u * 1024u)
 #define PGF_MAX_COUNT 1048576u
-#define PGF_MAX_SAMPLES 65536u
 #define PGF_MAX_GLYPH_EDGE 127u
 #define PGF_COMPOSITE_PARTS 3u
 /* A composite part whose code is 0 (and absent from the map) has no component. */
@@ -30,6 +29,7 @@
 #define PGF_FONT_INFO_SIZE 0x108u
 #define PGF_CHAR_INFO_SIZE 0x3cu
 #define PGF_GLYPH_IMAGE_SIZE 0x18u
+#define PGF_SHADOW_PREFIX_SIZE 6u
 
 enum {
     PGF_TABLE_DIMENSION = 0,
@@ -37,6 +37,12 @@ enum {
     PGF_TABLE_Y_ADJUSTMENT = 2,
     PGF_TABLE_ADVANCE = 3,
     PGF_TABLE_COUNT = 4
+};
+
+/* The pixel formats a PSP draws letters in, out of SceFontPixelFormatCode's five. */
+enum {
+    PGF_PIXEL_4 = 0, /* two pixels a byte, the even column in the low nibble */
+    PGF_PIXEL_8 = 2
 };
 
 struct PGF {
@@ -77,7 +83,7 @@ typedef struct PgfGlyph {
     uint32_t row_order;
     uint32_t shadow_offset;
     uint32_t shadow_id;
-    uint32_t shadow_row_order;
+    uint32_t shadow_flags;
     uint32_t composite;
     uint32_t component[PGF_COMPOSITE_PARTS];
     int32_t dimension_width;
@@ -89,11 +95,6 @@ typedef struct PgfGlyph {
     int32_t advance_x;
     int32_t advance_y;
 } PgfGlyph;
-
-typedef struct PgfDirtySpan {
-    uint32_t address;
-    uint32_t size;
-} PgfDirtySpan;
 
 static uint16_t pgf_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -341,6 +342,10 @@ static int pgf_primary_glyph(const PGF *p, uint32_t glyph_id, PgfGlyph *glyph) {
        unmeasured and refused. */
     flags = pgf_get_bits(p->image + absolute, available, 44, 4, &valid);
     if (!valid || (flags & 8u) == 0u) return 0;
+    /* The three fields a PSP packs into one number for the letter's shadow (PGF_SPEC.md 3.5). */
+    field = pgf_get_bits(p->image + absolute, available, 48, 7, &valid);
+    if (!valid) return 0;
+    glyph->shadow_flags = (field & 3u) << 5 | (field >> 2 & 3u) << 3 | field >> 4;
     glyph->shadow_id = pgf_get_bits(p->image + absolute, available, 55, 9, &valid);
     if (!valid) return 0;
 
@@ -422,42 +427,27 @@ static int pgf_resolve_composite(const PGF *p, PgfGlyph *glyph) {
     return 1;
 }
 
+/* A shadow identifier names an entry of the shadow map. The reader draws no shadows, but refuses a
+   font whose shadow record would lie outside the file or inside the letter's own (PGF_SPEC.md 3.5).
+   An entry naming character 0, absent from the map, names no shadow: console font files carry such
+   entries (PGF_SPEC.md 3.3). */
+static int pgf_shadow_is_sound(const PGF *p, const PgfGlyph *glyph) {
+    uint32_t code;
+    uint32_t mapped_glyph;
+    size_t behind = p->size - glyph->record_offset;
+
+    if (glyph->shadow_id == 0u) return 1;
+    if (glyph->shadow_id > p->shadow_count) return 0;
+    code = pgf_u16(p->image + p->shadow_map_offset + ((size_t)glyph->shadow_id - 1u) * 2u);
+    if (!pgf_map_entry(p, code, &mapped_glyph)) return code == 0u;
+    if (glyph->shadow_offset < glyph->record_size || glyph->shadow_offset > behind) return 0;
+    /* Project decision, unmeasured on a PSP: an offset to the very end names an absent record. */
+    return glyph->shadow_offset == behind || behind - glyph->shadow_offset >= PGF_SHADOW_PREFIX_SIZE;
+}
+
 static int pgf_checked_glyph(const PGF *p, uint32_t glyph_id, PgfGlyph *glyph,
                              int allow_composite) {
-    uint32_t shadow_code;
-    uint32_t mapped_glyph;
-    uint64_t target;
-    int valid;
-
-    if (!pgf_primary_glyph(p, glyph_id, glyph)) return 0;
-    if (glyph->shadow_id != 0u) {
-        if (glyph->shadow_id > p->shadow_count) return 0;
-
-        shadow_code = pgf_u16(p->image + p->shadow_map_offset +
-                              ((size_t)glyph->shadow_id - 1u) * 2u);
-        if (!pgf_map_entry(p, shadow_code, &mapped_glyph)) {
-            /* A shadow entry naming character 0, absent from the map, names no shadow glyph:
-             * console font files carry such entries (PGF_SPEC.md 3.3). The record is used with
-             * no shadow and no shadow record is read; any other unmapped code is refused. */
-            if (shadow_code != 0u) return 0;
-            glyph->shadow_row_order = 0u;
-        } else {
-            if (glyph->shadow_offset < glyph->record_size) return 0;
-            target = (uint64_t)glyph->record_offset + glyph->shadow_offset;
-            if (target < glyph->record_offset || target > p->size) return 0;
-            if (target == p->size) {
-                /* Project decision, unmeasured on PSP: treat an EOF target as an absent
-                 * optional prefix and keep the read bounded. */
-                glyph->shadow_row_order = 0u;
-            } else {
-                if (p->size - (size_t)target < 6u) return 0;
-                glyph->shadow_row_order = pgf_get_bits(p->image + (size_t)target,
-                                                        p->size - (size_t)target,
-                                                        42, 2, &valid);
-                if (!valid) return 0;
-            }
-        }
-    }
+    if (!pgf_primary_glyph(p, glyph_id, glyph) || !pgf_shadow_is_sound(p, glyph)) return 0;
     if (glyph->row_order != 3u) return 1;
     /* A composite component is always a leaf raster record, so a self-reference,
      * a mutual reference, or any longer cycle is refused here instead of
@@ -847,6 +837,8 @@ static int pgf_guest_write(uint32_t address, const void *bytes, size_t size) {
     if (size != 0u) memcpy(SR_HOST(address), bytes, size);
 #ifdef SR_SDL3VK
     sr_guest_vram_write_commit_bytes(address, (uint32_t)size);
+#else
+    sr_gpu_vram_dirty(address, (uint32_t)size);
 #endif
     return 1;
 }
@@ -986,8 +978,7 @@ void pgf_get_font_info(const PGF *p, uint32_t guest_info) {
     }
     pgf_put_u16(output + 0x50u, pgf_u16(p->image + 0xfcu));
     pgf_put_u16(output + 0x52u, pgf_u16(p->image + 0xfeu));
-    pgf_put_u32(output + 0x54u, p->char_map_count);
-    pgf_put_u32(output + 0x58u, p->shadow_count);
+    pgf_put_u32(output + 0x54u, p->glyph_count); /* the letters, not the codes of the map */
     for (i = 0; i < 4u; ++i) {
         int32_t value = pgf_i32(p->image + 0x24u + i * 4u);
         pgf_put_u32(output + 0x5cu + i * 4u, pgf_fixed_binary32(value));
@@ -1008,6 +999,18 @@ void pgf_get_font_info(const PGF *p, uint32_t guest_info) {
     (void)pgf_guest_write(guest_info, output, sizeof(output));
 }
 
+uint32_t pgf_memory_sizes(const PGF *p, uint32_t tables[PGF_TABLES]) {
+    size_t after_shadows = p->subcharmap_offset != 0u ? p->subcharmap_offset : p->char_map_offset;
+    unsigned i;
+    for (i = 0; i < PGF_TABLE_COUNT; ++i) tables[i] = (uint32_t)p->metric_counts[i] * 8u;
+    tables[4] = (uint32_t)(after_shadows - p->shadow_map_offset);
+    tables[5] = p->subcharmap_count * 4u;
+    tables[6] = (uint32_t)(p->char_map_offset - after_shadows) - tables[5];
+    tables[7] = (uint32_t)(p->char_pointer_offset - p->char_map_offset);
+    tables[8] = (uint32_t)(p->glyph_data_offset - p->char_pointer_offset);
+    return (uint32_t)p->size;
+}
+
 static void pgf_fill_char_info(const PgfGlyph *glyph, uint8_t output[PGF_CHAR_INFO_SIZE]) {
     int64_t descender = (int64_t)glyph->y_base - (int64_t)glyph->dimension_height;
     memset(output, 0, PGF_CHAR_INFO_SIZE);
@@ -1025,7 +1028,7 @@ static void pgf_fill_char_info(const PgfGlyph *glyph, uint8_t output[PGF_CHAR_IN
     pgf_put_u32(output + 0x2cu, (uint32_t)glyph->y_top);
     pgf_put_u32(output + 0x30u, (uint32_t)glyph->advance_x);
     pgf_put_u32(output + 0x34u, (uint32_t)glyph->advance_y);
-    pgf_put_u16(output + 0x38u, (uint16_t)glyph->shadow_row_order);
+    pgf_put_u16(output + 0x38u, (uint16_t)glyph->shadow_flags);
     pgf_put_u16(output + 0x3au, (uint16_t)glyph->shadow_id);
 }
 
@@ -1046,16 +1049,10 @@ static int pgf_get_glyph_by_id(const PGF *p, int glyph_id, PgfGlyph *glyph) {
     return pgf_checked_glyph(p, (uint32_t)glyph_id, glyph, 1);
 }
 
-static int pgf_floor_64(int32_t value, int64_t *integer, uint32_t *fraction) {
+/* `value` in 1/64 pixels, rounded down to a whole pixel. */
+static int64_t pgf_floor_64(int32_t value) {
     int64_t quotient = (int64_t)value / 64;
-    int64_t remainder = (int64_t)value % 64;
-    if (remainder < 0) {
-        --quotient;
-        remainder += 64;
-    }
-    *integer = quotient;
-    *fraction = (uint32_t)remainder;
-    return 1;
+    return (int64_t)value % 64 < 0 ? quotient - 1 : quotient;
 }
 
 static int pgf_nibble(const PGF *p, size_t bitmap_offset, uint64_t nibble_index,
@@ -1121,20 +1118,7 @@ static uint8_t pgf_source_sample(const PgfGlyph *glyph,
     return samples[(size_t)index];
 }
 
-static uint8_t pgf_interpolated_sample(const PgfGlyph *glyph,
-                                      const uint8_t samples[PGF_MAX_GLYPH_EDGE * PGF_MAX_GLYPH_EDGE],
-                                      uint32_t fx, uint32_t fy,
-                                      uint32_t ox, uint32_t oy) {
-    int upper = (int)fx * pgf_source_sample(glyph, samples,
-                                           (int64_t)ox - 1, (int64_t)oy - 1) +
-                (int)(64u - fx) * pgf_source_sample(glyph, samples, ox, (int64_t)oy - 1);
-    int lower = (int)fx * pgf_source_sample(glyph, samples,
-                                           (int64_t)ox - 1, oy) +
-                (int)(64u - fx) * pgf_source_sample(glyph, samples, ox, oy);
-    return (uint8_t)((upper * (int)fy + lower * (int)(64u - fy)) / 4096);
-}
-
-/* Format 2 (PGF_SPEC.md 3.10, [C12]): the source coverage is 17 times the packed nibble.
+/* PGF_SPEC.md 3.10, [C12]: the source coverage is 17 times the packed nibble.
    The preceding column contributes fx/64 of its coverage rounded down and the current
    column (64 - fx)/64 of its coverage rounded up, so the last source column reaches one
    more output column. The row is the integer source row: the vertical fraction takes no
@@ -1148,271 +1132,140 @@ static uint8_t pgf_coverage_sample(const PgfGlyph *glyph,
     return (uint8_t)((fx * previous) / 64u + ((64u - fx) * current + 63u) / 64u);
 }
 
-static int pgf_guest_row_span(uint32_t base, uint64_t row_offset,
-                              uint64_t byte_offset, uint64_t byte_count,
-                              uint32_t *address) {
-    uint64_t start = (uint64_t)base + row_offset + byte_offset;
-    uint64_t end = start + byte_count;
-    if (byte_count == 0u || start > UINT32_MAX || end > 0x100000000ULL ||
-        byte_count > UINT32_MAX || g_mem == NULL ||
-        !sr_guest_span_writable((uint32_t)start, (uint32_t)byte_count)) {
+/* A letter as it goes into the buffer: coverage over its footprint, which is one column wider than
+   its bitmap when the position has a horizontal fraction. */
+typedef struct PgfLetter {
+    uint32_t width;
+    uint32_t height;
+    uint8_t coverage[PGF_MAX_GLYPH_EDGE + 1u][PGF_MAX_GLYPH_EDGE + 1u];
+} PgfLetter;
+
+/* Put one raster record into the letter. Where the parts of a composite overlap, the larger
+   coverage counts. Returns 0 for a record that has nothing to draw. */
+static int pgf_letter_add(const PGF *p, const PgfGlyph *glyph, uint32_t fx, PgfLetter *letter) {
+    uint8_t samples[PGF_MAX_GLYPH_EDGE * PGF_MAX_GLYPH_EDGE];
+    uint32_t width = glyph->width + (fx != 0u ? 1u : 0u);
+    uint32_t x;
+    uint32_t y;
+
+    if (glyph->width == 0u || glyph->height == 0u ||
+        glyph->width > PGF_MAX_GLYPH_EDGE || glyph->height > PGF_MAX_GLYPH_EDGE ||
+        (glyph->row_order != 1u && glyph->row_order != 2u)) {
         return 0;
     }
-    *address = (uint32_t)start;
+    pgf_decode_bitmap(p, glyph, samples);
+    for (y = 0; y < glyph->height; ++y) {
+        for (x = 0; x < width; ++x) {
+            uint8_t coverage = pgf_coverage_sample(glyph, samples, fx, x, y);
+            if (letter->coverage[y][x] < coverage) letter->coverage[y][x] = coverage;
+        }
+    }
+    if (letter->width < width) letter->width = width;
+    if (letter->height < glyph->height) letter->height = glyph->height;
     return 1;
 }
 
-static void pgf_store_pixel(uint32_t address, uint32_t x, uint32_t format,
-                            uint8_t sample, int combine) {
-    uint8_t *destination = SR_HOST(address);
-    uint8_t old;
-    if (format == 0u || format == 1u) {
-        uint8_t shift = (uint8_t)(((x & 1u) ^ (format == 1u ? 1u : 0u)) * 4u);
-        uint8_t mask = (uint8_t)(0x0fu << shift);
-#ifdef SR_SDL3VK
-        old = sr_r8(address);
-#else
-        old = *destination;
-#endif
-        if (combine && (uint8_t)((old >> shift) & 0x0fu) > (uint8_t)(sample & 0x0fu)) {
-            sample = (uint8_t)((old >> shift) & 0x0fu);
+static int pgf_compose_letter(const PGF *p, const PgfGlyph *glyph, uint32_t fx, PgfLetter *letter) {
+    unsigned part;
+    memset(letter, 0, sizeof(*letter));
+    if (!glyph->composite) return pgf_letter_add(p, glyph, fx, letter);
+    for (part = 0; part < PGF_COMPOSITE_PARTS; ++part) {
+        PgfGlyph component;
+        if (glyph->component[part] == PGF_COMPONENT_NONE) continue;
+        if (!pgf_checked_glyph(p, glyph->component[part], &component, 0) ||
+            !pgf_letter_add(p, &component, fx, letter)) {
+            return 0;
         }
-        *destination = (uint8_t)((old & (uint8_t)~mask) |
-                                 ((uint8_t)(sample & 0x0fu) << shift));
-    } else if (format == 2u) {
-#ifdef SR_SDL3VK
-        old = sr_r8(address);
-#else
-        old = *destination;
-#endif
-        if (combine && old > sample) sample = old;
-        *destination = sample;
-    } else {
-#ifdef SR_SDL3VK
-        old = sr_r8(address);
-#else
-        old = destination[0];
-#endif
-        if (combine && old > sample) sample = old;
-        destination[0] = sample;
-        destination[1] = sample;
-        destination[2] = sample;
-        if (format == 4u) destination[3] = sample;
     }
+    return 1;
 }
 
-/* Everything one destination needs, derived once from the guest image record. */
+/* Where a draw goes, from the guest's glyph image record. */
 typedef struct PgfTarget {
     uint32_t format;
     int64_t base_x;
     int64_t base_y;
-    uint32_t fraction_x;
-    uint32_t fraction_y;
-    uint32_t buffer_width;
-    uint32_t buffer_height;
+    uint32_t fraction_x; /* in 1/64 pixels; a vertical fraction changes nothing */
+    uint32_t width;
+    uint32_t height;
     uint32_t bytes_per_line;
-    uint32_t buffer_address;
-    uint64_t addressable_width;
-    uint64_t unit_bytes;
+    uint32_t buffer;
 } PgfTarget;
-
-/* The clipped, fully validated placement of one glyph or composite component. */
-typedef struct PgfPlan {
-    uint32_t first_x;
-    uint32_t last_x;
-    uint32_t first_row;
-    uint32_t row_count;
-    uint32_t dirty_count;
-    PgfDirtySpan dirty[PGF_MAX_GLYPH_EDGE + 1u];
-} PgfPlan;
 
 static PgfDrawStatus pgf_read_target(uint32_t guest_image, PgfTarget *target) {
     uint8_t image[PGF_GLYPH_IMAGE_SIZE];
-    uint16_t buffer_width;
-    uint16_t buffer_height;
-    uint16_t bytes_per_line;
+    int32_t x;
 
     if (!pgf_guest_read(guest_image, image, sizeof(image))) return PGF_DRAW_BAD_IMAGE;
     target->format = pgf_u32(image);
-    target->base_x = 0;
-    target->base_y = 0;
-    target->fraction_x = 0;
-    target->fraction_y = 0;
-    (void)pgf_floor_64(pgf_i32(image + 4u), &target->base_x, &target->fraction_x);
-    (void)pgf_floor_64(pgf_i32(image + 8u), &target->base_y, &target->fraction_y);
-    buffer_width = pgf_u16(image + 0x0cu);
-    buffer_height = pgf_u16(image + 0x0eu);
-    bytes_per_line = pgf_u16(image + 0x10u);
-    target->buffer_width = buffer_width;
-    target->buffer_height = buffer_height;
-    target->bytes_per_line = bytes_per_line;
-    target->buffer_address = pgf_u32(image + 0x14u);
-    if (target->format > 4u) return PGF_DRAW_BAD_IMAGE;
-    if (buffer_width == 0u || buffer_height == 0u || bytes_per_line == 0u) {
-        return PGF_DRAW_NOTHING;
-    }
-    if (target->buffer_address == 0u) return PGF_DRAW_BAD_IMAGE;
-    if (target->format <= 1u) {
-        target->addressable_width = (uint64_t)bytes_per_line * 2u;
-        target->unit_bytes = 1u;
-    } else if (target->format == 2u) {
-        target->addressable_width = bytes_per_line;
-        target->unit_bytes = 1u;
-    } else if (target->format == 3u) {
-        target->addressable_width = bytes_per_line / 3u;
-        target->unit_bytes = 3u;
-    } else {
-        target->addressable_width = bytes_per_line / 4u;
-        target->unit_bytes = 4u;
-    }
-    return target->addressable_width != 0u ? PGF_DRAW_DONE : PGF_DRAW_NOTHING;
+    x = pgf_i32(image + 4u);
+    target->base_x = pgf_floor_64(x);
+    target->fraction_x = (uint32_t)((int64_t)x - target->base_x * 64);
+    target->base_y = pgf_floor_64(pgf_i32(image + 8u));
+    target->width = pgf_u16(image + 0x0cu);
+    target->height = pgf_u16(image + 0x0eu);
+    target->bytes_per_line = pgf_u16(image + 0x10u);
+    target->buffer = pgf_u32(image + 0x14u);
+    /* A PSP draws in two formats only. For every other number it answers 0 and draws nothing. */
+    if (target->format != PGF_PIXEL_4 && target->format != PGF_PIXEL_8) return PGF_DRAW_NOTHING;
+    if (target->width == 0u || target->height == 0u) return PGF_DRAW_NOTHING;
+    return target->buffer != 0u ? PGF_DRAW_DONE : PGF_DRAW_BAD_IMAGE;
 }
 
-/* Preflight one component: validate every byte it may touch, and record the
-   clipped pixel interval and the dirty spans, before any pixel is written. */
-static PgfDrawStatus pgf_plan_component(const PgfTarget *target, const PgfGlyph *glyph,
-                                        PgfPlan *plan) {
-    uint64_t writable_width;
-    uint64_t footprint_width;
-    uint64_t footprint_height;
-    uint64_t actual_x0;
-    uint64_t actual_x1;
-    uint64_t dirty_x0;
-    uint64_t dirty_x1;
-    int64_t pixel_x1;
-    int64_t first_y;
-    int64_t last_y;
-    int64_t y;
+static uint8_t pgf_add(uint32_t old, uint32_t ink, uint32_t most) {
+    return (uint8_t)(old + ink < most ? old + ink : most);
+}
 
-    if (glyph->width == 0u || glyph->height == 0u ||
-        glyph->width > PGF_MAX_GLYPH_EDGE || glyph->height > PGF_MAX_GLYPH_EDGE ||
-        (uint64_t)glyph->width * glyph->height > PGF_MAX_SAMPLES ||
-        (glyph->row_order != 1u && glyph->row_order != 2u)) {
-        return PGF_DRAW_NOTHING;
-    }
-    writable_width = target->buffer_width < target->addressable_width ?
-                     target->buffer_width : target->addressable_width;
-    footprint_width = glyph->width + (target->fraction_x != 0u ? 1u : 0u);
-    /* Format 2 draws the integer source row, so its footprint is h rows whatever the
-       vertical fraction (PGF_SPEC.md 3.10); the row interval, the validated bytes, and the
-       dirty spans below all follow from this one height. */
-    footprint_height = glyph->height +
-                       (target->fraction_y != 0u && target->format != 2u ? 1u : 0u);
-    actual_x0 = target->base_x < 0 ? 0u : (uint64_t)target->base_x;
-    pixel_x1 = target->base_x + (int64_t)footprint_width;
-    actual_x1 = pixel_x1 < 0 ? 0u : (uint64_t)pixel_x1;
-    if (actual_x1 > writable_width) actual_x1 = writable_width;
-    if (actual_x0 >= actual_x1) return PGF_DRAW_NOTHING;
-
-    first_y = target->base_y < 0 ? 0 : target->base_y;
-    last_y = target->base_y + (int64_t)footprint_height;
-    if (last_y > (int64_t)target->buffer_height) last_y = target->buffer_height;
-    plan->first_x = (uint32_t)actual_x0;
-    plan->last_x = (uint32_t)actual_x1;
-    plan->first_row = (uint32_t)(first_y - target->base_y);
-    plan->row_count = last_y > first_y ? (uint32_t)(last_y - first_y) : 0u;
-    plan->dirty_count = 0u;
-
-    /* The dirty span of each row starts at actual_x0 and ends at or past actual_x1 (the
-       addressable width is at least the writable width), and every row has one, so checking the
-       dirty spans checks every byte a pixel is written to. */
-    dirty_x0 = target->base_x < 0 ? 0u : (uint64_t)target->base_x;
-    dirty_x1 = pixel_x1 < 0 ? 0u : (uint64_t)pixel_x1;
-    if (dirty_x1 > target->addressable_width) dirty_x1 = target->addressable_width;
-    if (dirty_x0 < dirty_x1) {
-        for (y = first_y; y < last_y && plan->dirty_count < PGF_MAX_GLYPH_EDGE + 1u; ++y) {
-            uint64_t row_offset = (uint64_t)y * target->bytes_per_line;
-            uint64_t first_unit = dirty_x0 / (target->format <= 1u ? 2u : 1u);
-            uint64_t last_unit = (dirty_x1 + (target->format <= 1u ? 1u : 0u)) /
-                                 (target->format <= 1u ? 2u : 1u);
-            uint64_t byte_start = first_unit * target->unit_bytes;
-            uint64_t byte_count = (last_unit - first_unit) * target->unit_bytes;
-            uint32_t address;
-            if (byte_count == 0u || byte_count > UINT32_MAX ||
-                !pgf_guest_row_span(target->buffer_address, row_offset, byte_start,
-                                    byte_count, &address)) {
-                return PGF_DRAW_BAD_BUFFER;
-            }
-            plan->dirty[plan->dirty_count].address = address;
-            plan->dirty[plan->dirty_count].size = (uint32_t)byte_count;
-            ++plan->dirty_count;
+/* Add ink to the buffer's columns `left` to `right`; `row` starts at the byte that holds `left`. */
+static void pgf_add_ink(uint32_t format, uint8_t *row, uint32_t left, uint32_t right, const uint8_t *ink) {
+    uint32_t x;
+    for (x = left; x < right; ++x, ++ink) {
+        if (format == PGF_PIXEL_8) {
+            uint8_t *pixel = row + (x - left);
+            *pixel = pgf_add(*pixel, *ink, 255u);
+        } else {
+            uint8_t *pair = row + (x / 2u - left / 2u);
+            uint32_t shift = (x & 1u) * 4u;
+            uint8_t sum = pgf_add(*pair >> shift & 15u, *ink >> 4, 15u);
+            *pair = (uint8_t)((*pair & 0xf0u >> shift) | (uint32_t)sum << shift);
         }
     }
-    return PGF_DRAW_DONE;
 }
 
-/* Write one planned component's pixels, then report its dirty spans. */
-static void pgf_blit_component(const PGF *p, const PgfTarget *target,
-                               const PgfGlyph *glyph, const PgfPlan *plan,
-                               int combine) {
-    uint8_t samples[PGF_MAX_GLYPH_EDGE * PGF_MAX_GLYPH_EDGE];
-    uint32_t row;
-
-    for (row = 0; row < plan->dirty_count; ++row) {
-#ifdef SR_SDL3VK
-        sr_guest_vram_write_prepare_bytes(plan->dirty[row].address,
-                                          plan->dirty[row].size);
-#endif
-    }
-    pgf_decode_bitmap(p, glyph, samples);
-    for (row = 0; row < plan->row_count; ++row) {
-        int64_t y = target->base_y + (int64_t)(plan->first_row + row);
-        uint32_t x;
-        for (x = plan->first_x; x < plan->last_x; ++x) {
-            uint32_t ox = (uint32_t)((int64_t)x - target->base_x);
-            uint32_t oy = plan->first_row + row;
-            uint8_t sample = target->format == 2u ?
-                             pgf_coverage_sample(glyph, samples, target->fraction_x,
-                                                 ox, oy) :
-                             pgf_interpolated_sample(glyph, samples,
-                                                     target->fraction_x,
-                                                     target->fraction_y,
-                                                     ox, oy);
-            uint64_t byte_offset = target->format <= 1u ?
-                                   x / 2u : (uint64_t)x * target->unit_bytes;
-            uint64_t address64 = (uint64_t)target->buffer_address +
-                                 (uint64_t)y * target->bytes_per_line + byte_offset;
-            pgf_store_pixel((uint32_t)address64, x, target->format, sample, combine);
-        }
-    }
-    for (row = 0; row < plan->dirty_count; ++row) {
-#ifdef SR_SDL3VK
-        sr_guest_vram_write_commit_bytes(plan->dirty[row].address,
-                                         plan->dirty[row].size);
-#else
-        sr_gpu_vram_dirty(plan->dirty[row].address, plan->dirty[row].size);
-#endif
-    }
-}
-
+/* Add the letter to what the buffer holds (PGF_SPEC.md 3.11). A row ends at the buffer's width, not at
+   its bytes per line: with fewer bytes per line the rows run into each other. */
 static PgfDrawStatus pgf_draw(const PGF *p, const PgfGlyph *glyph, const PgfTarget *target) {
-    PgfPlan plans[PGF_COMPOSITE_PARTS];
-    PgfGlyph parts[PGF_COMPOSITE_PARTS];
-    PgfDrawStatus status;
-    unsigned part;
-    int drawn = 0;
+    const uint32_t per_byte = target->format == PGF_PIXEL_4 ? 2u : 1u;
+    PgfLetter letter;
+    int64_t left = target->base_x > 0 ? target->base_x : 0;
+    int64_t top = target->base_y > 0 ? target->base_y : 0;
+    int64_t right;
+    int64_t bottom;
+    int64_t y;
+    uint64_t start;
+    uint32_t bytes;
 
-    if (!glyph->composite) {
-        status = pgf_plan_component(target, glyph, &plans[0]);
-        if (status != PGF_DRAW_DONE) return status;
-        pgf_blit_component(p, target, glyph, &plans[0], 0);
-        return PGF_DRAW_DONE;
+    if (!pgf_compose_letter(p, glyph, target->fraction_x, &letter)) return PGF_DRAW_NOTHING;
+    right = target->base_x + (int64_t)letter.width;
+    bottom = target->base_y + (int64_t)letter.height;
+    if (right > (int64_t)target->width) right = target->width;
+    if (bottom > (int64_t)target->height) bottom = target->height;
+    if (left >= right || top >= bottom) return PGF_DRAW_NOTHING;
+
+    start = (uint64_t)target->buffer + (uint64_t)left / per_byte;
+    bytes = ((uint32_t)right + per_byte - 1u) / per_byte - (uint32_t)left / per_byte;
+    /* Every row is checked before the first one is written. */
+    for (y = top; y < bottom; ++y) {
+        uint64_t address = start + (uint64_t)y * target->bytes_per_line;
+        if (address > UINT32_MAX || !pgf_guest_span((uint32_t)address, bytes, 1)) return PGF_DRAW_BAD_BUFFER;
     }
-    /* Every component is preflighted before the first pixel is written, so a
-       component that cannot be placed leaves the whole draw untouched. */
-    for (part = 0; part < PGF_COMPOSITE_PARTS; ++part) {
-        if (glyph->component[part] == PGF_COMPONENT_NONE) continue;
-        if (!pgf_checked_glyph(p, glyph->component[part], &parts[part], 0)) {
-            return PGF_DRAW_NOTHING;
-        }
-        status = pgf_plan_component(target, &parts[part], &plans[part]);
-        if (status != PGF_DRAW_DONE) return status;
-    }
-    /* The first present component is written as it is; the later ones combine with it. */
-    for (part = 0; part < PGF_COMPOSITE_PARTS; ++part) {
-        if (glyph->component[part] == PGF_COMPONENT_NONE) continue;
-        pgf_blit_component(p, target, &parts[part], &plans[part], drawn);
-        drawn = 1;
+    for (y = top; y < bottom; ++y) {
+        uint32_t address = (uint32_t)(start + (uint64_t)y * target->bytes_per_line);
+        uint8_t row[PGF_MAX_GLYPH_EDGE + 1u];
+        (void)pgf_guest_read(address, row, bytes);
+        pgf_add_ink(target->format, row, (uint32_t)left, (uint32_t)right,
+                    &letter.coverage[y - target->base_y][left - target->base_x]);
+        (void)pgf_guest_write(address, row, bytes);
     }
     return PGF_DRAW_DONE;
 }

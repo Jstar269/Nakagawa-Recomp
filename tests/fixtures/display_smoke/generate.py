@@ -5427,12 +5427,15 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x2B, A0, ZERO, 0), _i(0x09, A0, A0, 4))
     asm.branch(0x05, A0, A1, "font_clears")
     asm.emit(_r(RA, 0, 0, 0, 0x08), 0)
-    # What the library asks for memory with: the next piece, and none comes back.
+    # What the library asks for memory with: the next piece. The writer closes first what it opened last, so the
+    # lowest piece that comes back is the next one again.
     asm.label("font_room")
     asm.li(T1, BASE + DIRECT_DATA_VADDR + at["font_next"])
     asm.emit(_i(0x23, T1, V0, 0), _r(V0, A1, T0, 0, 0x21), _r(RA, 0, 0, 0, 0x08), _i(0x2B, T1, T0, 0))
     asm.label("font_given_back")
-    asm.emit(_r(RA, 0, 0, 0, 0x08), _r(ZERO, ZERO, V0, 0, 0x21))
+    asm.li(T1, BASE + DIRECT_DATA_VADDR + at["font_next"])
+    asm.emit(_i(0x23, T1, T0, 0), _r(A1, T0, T2, 0, 0x2B), _r(A1, T2, T0, 0, 0x0B),   # sltu, movn
+             _r(ZERO, ZERO, V0, 0, 0x21), _r(RA, 0, 0, 0, 0x08), _i(0x2B, T1, T0, 0))
 
     # asker: one dialog after another, each from its start to its end. Nobody is at the window, so each has the
     # answer it has then. It writes a save again and again and never reads one: a state does not hold the

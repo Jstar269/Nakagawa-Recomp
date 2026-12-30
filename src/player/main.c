@@ -5871,6 +5871,7 @@ typedef struct {
     int game_index;
     uint64_t cache_generation;
     uint64_t build_session_generation;
+    uint64_t round;
     bool force;
     bool prior_status_valid;
     bool prior_identity_valid;
@@ -6117,7 +6118,8 @@ static bool player_package_status_start_next(
     const char build_check_disc_id[MAX_DISC_ID_LEN],
     uint64_t build_check_session_generation,
     uint64_t build_check_cache_generation,
-    bool *build_check_pending) {
+    bool *build_check_pending,
+    uint64_t package_status_round) {
     if (!app || !job_slot || *job_slot) return false;
     if (player_app_removal_running(app)) return false; /* its packages are being deleted */
     (void)build_check_cache_generation;
@@ -6129,6 +6131,7 @@ static bool player_package_status_start_next(
     if (!job) return false;
     job->game_index = index;
     job->cache_generation = app->runtime_package_cache_generation;
+    job->round = package_status_round;
     job->force = force_requested[index];
     job->game = app->games[index];
     if (job->game.enhancement_package_id[0]) {
@@ -9364,6 +9367,7 @@ struct PlayerRun {
     uint64_t last_package_cache_generation;
     int last_package_selection;
     uint64_t last_package_scan_tick;
+    uint64_t package_status_round;
     char build_check_disc_id[MAX_DISC_ID_LEN];
     uint64_t build_check_session_generation;
     uint64_t build_check_cache_generation;
@@ -12773,6 +12777,7 @@ static void player_loop_start(PlayerRun *run) {
     player_ui_test_attach_start_pads(&run->ui_test);
     player_pad_rescan(run, 0);
     player_pad_setup_offer(run);
+    run->package_status_round = 1u;
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
     run->last_package_cache_generation =
@@ -12783,7 +12788,7 @@ static void player_loop_start(PlayerRun *run) {
         app, run->next_ui, &run->package_status_job, run->package_status_requested,
         run->package_status_force_requested, run->build_check_disc_id,
         run->build_check_session_generation, run->build_check_cache_generation,
-        &run->build_check_pending);
+        &run->build_check_pending, run->package_status_round);
 
     /* A Rebuild all queue the last session left resumes, and a scan says which
        games an older Nakagawa built (the prompt follows it once per update). */
@@ -12869,14 +12874,20 @@ static void player_frame_begin(PlayerRun *run) {
     /* A worker that could not queue its own completion has no other way
        to report it; apply its result before anything reads the pending
        state this frame. */
+    const bool package_status_was_running = run->package_status_job != NULL;
     player_package_status_recover_lost_handoff(
         app, &run->package_status_job, run->package_status_requested,
         run->package_status_force_requested, run->build_check_disc_id,
         &run->build_check_session_generation,
         &run->build_check_cache_generation,
         &run->build_check_pending);
+    if (package_status_was_running && !run->package_status_job) {
+        run->last_package_scan_tick = SDL_GetTicks();
+    }
     if (player_ui_test_active(&run->ui_test)) {
-        player_ui_test_note_work(&run->ui_test, run->package_status_job != NULL, s_count_job != NULL);
+        player_ui_test_note_work(&run->ui_test,
+                                 run->package_status_job ? run->package_status_job->round : 0u,
+                                 run->package_status_round, s_count_job != NULL);
         player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
                                    run->package_status_job != NULL || s_cheat_db_job != NULL);
     }
@@ -13079,6 +13090,9 @@ static void player_frame_events(PlayerRun *run) {
                             &run->build_check_session_generation,
                             &run->build_check_cache_generation,
                             &run->build_check_pending);
+                        if (!run->package_status_job) {
+                            run->last_package_scan_tick = SDL_GetTicks();
+                        }
                     } else if (run->psn_job && event.user.data1 == run->psn_job) {
                         if (event.user.code == PLAYER_STAGING_EVENT_PROGRESS) {
                             sync_psn_progress(app, run->psn_job);
@@ -13479,11 +13493,14 @@ static void player_frame_requests(PlayerRun *run) {
     /* The periodic re-check waits for 2 s with no check running. Counted from
        the previous rescan instead, a check that took 2 s or more (a large
        package, a loaded host) found the next one already queued when it ended,
-       so the launcher re-checked back to back and never went idle. */
+       so the launcher re-checked back to back and never went idle. When a check
+       finishes between frames, its completion also resets last_package_scan_tick
+       so slow frames still give the launcher 2 s of quiet before a new round. */
     uint64_t package_scan_now = SDL_GetTicks();
     if (run->package_status_job) {
         run->last_package_scan_tick = package_scan_now;
     } else if (package_scan_now - run->last_package_scan_tick >= 2000) {
+        run->package_status_round++;
         player_package_status_queue_all(
             app, run->package_status_requested,
             run->package_status_force_requested);
@@ -13577,7 +13594,7 @@ static void player_frame_requests(PlayerRun *run) {
             app, run->next_ui, &run->package_status_job, run->package_status_requested,
             run->package_status_force_requested, run->build_check_disc_id,
             run->build_check_session_generation, run->build_check_cache_generation,
-            &run->build_check_pending);
+            &run->build_check_pending, run->package_status_round);
     }
     player_ui_opening(run->next_ui)->loading = run->package_status_job != NULL;
     if (run->package_status_job) {

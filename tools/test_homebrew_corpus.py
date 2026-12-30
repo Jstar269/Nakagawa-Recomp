@@ -789,9 +789,11 @@ class CubeFrameChecksTests(unittest.TestCase):
                 check_cube_frames(frames)
 
 
-def picture(drawn: int, shade: int = 255) -> bytes:
-    """A black 480x272 picture with ``drawn`` grey pixels."""
-    return bytes((shade,)) * 3 * drawn + bytes(3 * (WIDTH * HEIGHT - drawn))
+def picture(drawn: int, shade: int = 255, *, offset: int = 0, background: int = 0) -> bytes:
+    """A 480x272 picture on ``background`` with ``drawn`` grey pixels starting at ``offset``."""
+    return (bytes((background,)) * 3 * offset
+            + bytes((shade,)) * 3 * drawn
+            + bytes((background,)) * 3 * (WIDTH * HEIGHT - offset - drawn))
 
 
 class SmokeCheckTests(unittest.TestCase):
@@ -805,10 +807,11 @@ class SmokeCheckTests(unittest.TestCase):
     LOAD = ("savedata: LOAD stick/A (8 bytes) -> buf=0x089321e0 cap=32 first=73636f72\n"
             "SavedataUpdate: FINISHED result=0x00000000 written to 0x09fbf7bc\n")
 
-    def refused(self, boundary: str, check, evidence) -> None:
+    def refused(self, boundary: str, check, evidence) -> homebrew_corpus.SmokeFailure:
         with self.assertRaises(homebrew_corpus.SmokeFailure) as caught:
             check(evidence)
         self.assertEqual(caught.exception.boundary, boundary)
+        return caught.exception
 
     def test_a_blank_or_missing_picture_is_not_a_frame(self) -> None:
         check, evidence = homebrew_corpus.check_nonblank_frame, homebrew_corpus.RunEvidence
@@ -827,8 +830,43 @@ class SmokeCheckTests(unittest.TestCase):
         # Nothing new while it is held, whatever changes after the release; and a torn picture is not news.
         self.refused("PICTURE_UNCHANGED", check, evidence(self.PRESS, still | {12: idle, 14: torn, 22: held}))
         self.refused("PICTURE_UNCHANGED", check, evidence(self.PRESS, still))
+        # Half-drawn pictures never seen before the press still do not count as a change.
+        new_torn, blank = picture(100), picture(0)
+        unchanged = self.refused("PICTURE_UNCHANGED", check,
+                                 evidence(self.PRESS, still | {12: new_torn, 14: blank, 16: idle}))
+        self.assertIn("only 0 of 3", unchanged.detail)
+        # Most pictures before the press may be half drawn, as long as the fullest appears at least twice
+        # and the others only lack pixels it has.
+        mostly_torn = {2: picture(100), 4: idle, 6: picture(150), 8: picture(200), 10: idle}
+        self.assertEqual(check(evidence(self.PRESS, mostly_torn | {12: held, 14: held, 16: idle})),
+                         "2 of 3 pictures changed while the button was held")
+        # A different colour at already-drawn positions counts as a change.
+        recoloured = picture(300, shade=128)
+        self.assertEqual(check(evidence(self.PRESS, still | {12: recoloured, 14: recoloured, 16: idle})),
+                         "2 of 3 pictures changed while the button was held")
+        # Too few pictures, only one complete picture, or extra/moved pixels are refused with both counts.
+        too_few = self.refused("PICTURE_NOT_STILL", check, evidence(self.PRESS, {2: idle, 4: idle, 6: idle}))
+        self.assertIn("3 pictures before the press (3 the same)", too_few.detail)
+        once = self.refused("PICTURE_NOT_STILL", check,
+                            evidence(self.PRESS, {2: picture(100), 4: picture(150), 6: idle, 8: picture(200), 10: blank}))
+        self.assertIn("1 of 5 matched the fullest, 0 had pixels it lacked", once.detail)
         moving = {vblank: picture(300 + vblank) for vblank in range(2, 20, 2)}
-        self.refused("PICTURE_NOT_STILL", check, evidence(self.PRESS, moving))
+        growing = self.refused("PICTURE_NOT_STILL", check, evidence(self.PRESS, moving))
+        self.assertIn("1 of 5 matched the fullest, 0 had pixels it lacked", growing.detail)
+        shifted = picture(300, offset=50)
+        extra = self.refused("PICTURE_NOT_STILL", check,
+                             evidence(self.PRESS, {2: idle, 4: idle, 6: shifted, 8: idle, 10: idle}))
+        self.assertIn("4 of 5 matched the fullest, 1 had pixels it lacked", extra.detail)
+        alternating = self.refused("PICTURE_NOT_STILL", check,
+                                   evidence(self.PRESS, {2: idle, 4: shifted, 6: idle, 8: shifted}))
+        self.assertIn("2 of 4 matched the fullest, 2 had pixels it lacked", alternating.detail)
+        # Non-black background behaves the same way.
+        grey_idle, grey_torn, grey_held = (picture(n, background=128) for n in (300, 150, 500))
+        grey_before = {2: grey_torn, 4: grey_idle, 6: picture(100, background=128), 8: grey_torn, 10: grey_idle}
+        self.assertEqual(check(evidence(self.PRESS, grey_before | {12: grey_held, 14: grey_held, 16: grey_idle})),
+                         "2 of 3 pictures changed while the button was held")
+        self.refused("PICTURE_UNCHANGED", check,
+                     evidence(self.PRESS, grey_before | {12: picture(50, background=128), 14: grey_idle}))
 
     def test_silence_is_not_audio_output(self) -> None:
         def log(silent: int, peak: int) -> str:

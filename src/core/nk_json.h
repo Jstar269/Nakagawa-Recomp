@@ -39,6 +39,7 @@ typedef struct {
 
 struct NkJsonNode {
     NkJsonType type;
+    bool str_cut; /* true when a JSON string value held a decoded \u0000 and ended there */
     union {
         bool bool_val;
         NkJsonNumber num;
@@ -95,7 +96,8 @@ size_t nk_json_utf8_encode(uint32_t cp, char out[4]);
  * reading something else: a number token of 64 bytes or more (never cut to a
  * different number) and an object key holding \u0000 (a C-string key would be
  * cut at the NUL and match or duplicate another key). A
- * string value holding \u0000 ends at the NUL, as nk_json_decode_escape says.
+ * string value holding \u0000 ends at the NUL, as nk_json_decode_escape says;
+ * nk_json_get_whole_string returns NULL for such a string so a reader can refuse it.
  * Every key and string the reader allocates, its growth buffers and error paths
  * included, is zeroed before it is released (nk_json_free too), so text such as
  * a key file's hex values does not stay readable in freed heap. */
@@ -119,6 +121,9 @@ bool nk_json_is_array(const NkJsonNode *node);
 bool nk_json_is_object(const NkJsonNode *node);
 
 const char *nk_json_get_string(const NkJsonNode *node);
+/* Like nk_json_get_string, but returns NULL when the string value held a
+ * decoded \u0000 and ended there. */
+const char *nk_json_get_whole_string(const NkJsonNode *node);
 bool nk_json_get_bool(const NkJsonNode *node, bool *out_val);
 bool nk_json_get_number(const NkJsonNode *node, double *out_val);
 bool nk_json_get_int64(const NkJsonNode *node, int64_t *out_val);

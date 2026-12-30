@@ -42,7 +42,7 @@ typedef struct TestGlyph {
     int32_t adjustment_y;
     uint32_t row_order;
     uint32_t shadow_id;
-    uint32_t shadow_row_order;
+    uint32_t shadow_flags; /* the record's bits 48-54 */
     uint16_t composite[3];
     int32_t inline_pairs[3][2];
     uint8_t bitmap[256];
@@ -377,6 +377,7 @@ static int test_build_font(TestFont *font, const TestConfig *config) {
            advance group is indexed, as in every console font (PGF_SPEC.md 3.5). */
         test_set_field(font->bytes + record_offset, record_size, 44u, 3u, glyph->flags);
         test_set_field(font->bytes + record_offset, record_size, 47u, 1u, 1u);
+        test_set_field(font->bytes + record_offset, record_size, 48u, 7u, glyph->shadow_flags);
         test_set_field(font->bytes + record_offset, record_size, 55u, 9u, glyph->shadow_id);
         cursor_at = record_offset + 8u;
         for (group = 0; group < 3u; ++group) {
@@ -410,8 +411,6 @@ static int test_build_font(TestFont *font, const TestConfig *config) {
                 if (!test_reserve(font, shadow_at - current_end, &cursor_at)) return 0;
             }
             if (!test_reserve(font, 6u, &cursor_at)) return 0;
-            test_set_field(font->bytes + shadow_at, 6u, 42u, 2u,
-                          glyph->shadow_row_order);
         }
         test_set_bits(font->bytes + font->char_pointer_offset,
                       length, glyph_id, config->char_pointer_bits,
@@ -446,6 +445,24 @@ static void test_set_image(uint32_t format, int32_t x, int32_t y,
     test_put_u16(record + 0x10u, bytes_per_line);
     test_put_u16(record + 0x12u, 0xbeefu);
     test_put_u32(record + 0x14u, buffer);
+}
+
+/* `clear` empty bytes for a letter, and bytes up to `size` that it must not touch. */
+static void test_clear(uint8_t *buffer, size_t clear, size_t size) {
+    memset(buffer, 0, clear);
+    memset(buffer + clear, 0xee, size - clear);
+}
+
+/* Exactly `rows` spans of `bytes` were reported, one a line from the start of the buffer. */
+static int test_dirty_rows(size_t rows, uint32_t bytes, uint32_t bytes_per_line) {
+    size_t row;
+    for (row = 0; row < rows && row < dirty_count; ++row) {
+        if (dirty_spans[row].address != TEST_BUFFER_ADDR + (uint32_t)row * bytes_per_line ||
+            dirty_spans[row].size != bytes) {
+            return 0;
+        }
+    }
+    return dirty_count == rows;
 }
 
 static void test_open_headers_and_sections(void) {
@@ -823,7 +840,7 @@ static void test_maps_pointers_and_metrics(void) {
         pgf = test_open(&font);
         CHECK(pgf != NULL);
         CHECK(pgf_get_char_info(pgf, 65, 0, TEST_INFO_ADDR));
-        memset(test_guest(TEST_BUFFER_ADDR), 0xee, 4u);
+        test_clear(test_guest(TEST_BUFFER_ADDR), 1u, 4u);
         test_reset_dirty();
         test_set_image(2u, 0, 0, 1u, 1u, 1u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph_by_id(pgf, 0, TEST_IMAGE_ADDR));
@@ -846,6 +863,7 @@ static void test_maps_pointers_and_metrics(void) {
                    font.size - font.glyph_record_offsets[0], 44u, 1u, 1u);
     test_set_field(font.bytes + font.glyph_record_offsets[0],
                    font.size - font.glyph_record_offsets[0], 48u, 7u, 0x7fu);
+    test_put_u16(expected + 0x38u, 0x7fu); /* the shadow flags: these seven bits, and nothing else */
     pgf = test_open(&font);
     CHECK(pgf != NULL);
     CHECK(pgf_get_char_info(pgf, 65, 0, TEST_INFO_ADDR));
@@ -978,18 +996,24 @@ static void test_shadow_and_character_info(void) {
     config.shadow_codes[0] = 65u;
     config.shadow_codes[1] = 66u;
     config.glyphs[0].shadow_id = 1u;
-    config.glyphs[0].shadow_row_order = 2u;
     config.glyphs[1].shadow_id = 2u;
-    config.glyphs[1].shadow_row_order = 3u;
+    /* The record's bits 48-49, 50-51 and 52-54. A PSP reports these three numbers for 'A', the
+       space and '_' of its Latin font (PSP-HLE-FONT-CALLS-001), with and without a shadow. */
+    config.glyphs[0].shadow_flags = 2u | 2u << 2 | 1u << 4;
+    config.glyphs[1].shadow_flags = 2u | 0u << 2 | 6u << 4;
+    config.glyphs[2].shadow_flags = 2u | 1u << 2 | 6u << 4;
     CHECK(test_build_font(&font, &config));
     pgf = test_open(&font);
     CHECK(pgf != NULL);
     CHECK(pgf_get_char_info(pgf, 65, 0, TEST_INFO_ADDR));
-    CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x38u) == 2u);
+    CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x38u) == 0x51u);
     CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x3au) == 1u);
     CHECK(pgf_get_char_info(pgf, 66, 0, TEST_INFO_ADDR));
-    CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x38u) == 3u);
+    CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x38u) == 0x46u);
     CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x3au) == 2u);
+    CHECK(pgf_get_char_info(pgf, 67, 0, TEST_INFO_ADDR));
+    CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x38u) == 0x4eu);
+    CHECK(test_u16(test_guest(TEST_INFO_ADDR) + 0x3au) == 0u);
     pgf_close(pgf);
 
     test_default_config(&config);
@@ -1048,8 +1072,8 @@ static void test_shadow_and_character_info(void) {
     CHECK(test_open(&font) == NULL);
 
     /* A shadow entry naming character 0, which the map does not hold, names no shadow:
-       console fonts carry such entries. No shadow record is read, so even an offset that
-       would be refused for a real shadow is not followed, and the row order reads 0. */
+       console fonts carry such entries. Even an offset that would be refused for a real
+       shadow is not looked at. */
     test_default_config(&config);
     config.shadow_count = 1u;
     config.shadow_codes[0] = 0u;
@@ -1149,8 +1173,8 @@ static void test_composite_config(TestConfig *config) {
 }
 
 static void test_composite_glyphs(void) {
-    /* Format 2 holds 8-bit coverage, 17 times the packed nibble (PGF_SPEC.md 3.10), and
-       the later components maximise on that byte. The component coverage rows are
+    /* Format 2 holds 8-bit coverage, 17 times the packed nibble (PGF_SPEC.md 3.10); where
+       components overlap, the larger one counts. The component coverage rows are
        (68,17)/(0,0), (0,102)/(0,51) and (119,0)/(0,34). */
     static const uint8_t expected[4] = {119u, 102u, 0u, 51u};
     /* fx = 32: the component rows become (34,43,8)/(0,0,0), (0,51,51)/(0,26,25) and
@@ -1158,22 +1182,21 @@ static void test_composite_glyphs(void) {
        current column's half rounded up. */
     static const uint8_t expected_half[6] = {60u, 59u, 51u, 0u, 26u, 25u};
     /* The larger-area variant: its second component is 3 by 2 with coverage rows
-       (0,102,153)/(0,51,0), drawn over a destination prefilled with 16. */
-    static const uint8_t expected_wide[16] = {119u, 102u, 153u, 16u,
-                                              0u, 51u, 16u, 16u,
+       (0,102,153)/(0,51,0). It is added to a destination prefilled with 16. */
+    static const uint8_t expected_wide[16] = {135u, 118u, 169u, 16u,
+                                              16u, 67u, 16u, 16u,
                                               16u, 16u, 16u, 16u,
                                               16u, 16u, 16u, 16u};
     /* The same variant at fx = fy = 32: the second component's rows become
        (0,51,128,76)/(0,26,25,0), and the vertical fraction adds no row. */
-    static const uint8_t expected_wide_half[20] = {60u, 59u, 128u, 76u, 16u,
-                                                   0u, 26u, 25u, 16u, 16u,
+    static const uint8_t expected_wide_half[20] = {76u, 75u, 144u, 92u, 16u,
+                                                   16u, 42u, 41u, 16u, 16u,
                                                    16u, 16u, 16u, 16u, 16u,
                                                    16u, 16u, 16u, 16u, 16u};
     TestConfig config;
     TestFont font;
     PGF *pgf;
     uint8_t *buffer = test_guest(TEST_BUFFER_ADDR);
-    unsigned span;
 
     test_composite_config(&config);
     CHECK(test_build_font(&font, &config));
@@ -1193,91 +1216,66 @@ static void test_composite_glyphs(void) {
     CHECK(test_u32(test_guest(TEST_INFO_ADDR) + 0x00u) == 2u);
     CHECK((int32_t)test_u32(test_guest(TEST_INFO_ADDR) + 0x30u) == 384);
 
-    /* fx = fy = 0: three components overlay, the first one overwriting. */
-    memset(buffer, 0xee, sizeof(expected_half));
+    /* fx = fy = 0: three components make one letter, reported row by row. */
+    test_clear(buffer, sizeof(expected), sizeof(expected) + 2u);
     test_reset_dirty();
     test_set_image(2u, 0, 0, 2u, 2u, 2u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, expected, sizeof(expected)) == 0);
-    CHECK(dirty_count == 6u);
-    CHECK(dirty_spans[0].address == TEST_BUFFER_ADDR && dirty_spans[0].size == 2u);
-    CHECK(dirty_spans[1].address == TEST_BUFFER_ADDR + 2u && dirty_spans[1].size == 2u);
-    CHECK(dirty_spans[2].address == TEST_BUFFER_ADDR && dirty_spans[2].size == 2u);
-    CHECK(dirty_spans[3].address == TEST_BUFFER_ADDR + 2u && dirty_spans[3].size == 2u);
-    CHECK(dirty_spans[4].address == TEST_BUFFER_ADDR && dirty_spans[4].size == 2u);
-    CHECK(dirty_spans[5].address == TEST_BUFFER_ADDR + 2u && dirty_spans[5].size == 2u);
     CHECK(buffer[4] == 0xeeu && buffer[5] == 0xeeu);
+    CHECK(test_dirty_rows(2u, 2u, 2u));
 
     /* fx = 32: every component grows one footprint column. */
-    memset(buffer, 0xee, 12u);
+    test_clear(buffer, sizeof(expected_half), 12u);
     test_reset_dirty();
     test_set_image(2u, 32, 0, 3u, 2u, 3u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, expected_half, sizeof(expected_half)) == 0);
     CHECK(buffer[6] == 0xeeu && buffer[7] == 0xeeu && buffer[8] == 0xeeu);
-    CHECK(dirty_count == 6u);
-    for (span = 0; span < 6u; ++span) {
-        CHECK(dirty_spans[span].address == TEST_BUFFER_ADDR + (span & 1u) * 3u &&
-              dirty_spans[span].size == 3u);
-    }
+    CHECK(test_dirty_rows(2u, 3u, 3u));
 
-    /* fy = 32 in format 2: every component keeps the integer source row and its own
-       height, so the bytes and the six dirty rows are those of the integer draw and the
-       third buffer row is not reached. */
-    memset(buffer, 0xee, 12u);
+    /* fy = 32: the integer source rows and their number stay, so the bytes and the two dirty
+       rows are those of the integer draw and the third buffer row is not reached. */
+    test_clear(buffer, sizeof(expected), 12u);
     test_reset_dirty();
     test_set_image(2u, 0, 32, 2u, 3u, 2u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, expected, sizeof(expected)) == 0);
     CHECK(buffer[4] == 0xeeu && buffer[5] == 0xeeu && buffer[6] == 0xeeu);
-    CHECK(dirty_count == 6u);
-    for (span = 0; span < 6u; ++span) {
-        CHECK(dirty_spans[span].address == TEST_BUFFER_ADDR + (span & 1u) * 2u &&
-              dirty_spans[span].size == 2u);
-    }
+    CHECK(test_dirty_rows(2u, 2u, 2u));
 
     /* Both fractions: the widened column of fx = 32 and the unchanged height. */
-    memset(buffer, 0xee, 12u);
+    test_clear(buffer, sizeof(expected_half), 12u);
     test_reset_dirty();
     test_set_image(2u, 32, 32, 3u, 3u, 3u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, expected_half, sizeof(expected_half)) == 0);
     CHECK(buffer[6] == 0xeeu && buffer[7] == 0xeeu && buffer[8] == 0xeeu);
-    CHECK(dirty_count == 6u);
-    for (span = 0; span < 6u; ++span) {
-        CHECK(dirty_spans[span].address == TEST_BUFFER_ADDR + (span & 1u) * 3u &&
-              dirty_spans[span].size == 3u);
-    }
+    CHECK(test_dirty_rows(2u, 3u, 3u));
 
     /* A negative position: -32 floors to pixel -1 with remainder 32 on both axes. Each
        component's second row lands on buffer row 0 and its footprint columns 1 and 2 on
        x = 0 and 1; a reader truncating toward zero would draw both rows from x = 0. */
-    memset(buffer, 0xee, 12u);
+    test_clear(buffer, 2u, 12u);
     test_reset_dirty();
     test_set_image(2u, -32, -32, 3u, 2u, 3u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(buffer[0] == 26u && buffer[1] == 25u && buffer[2] == 0xeeu);
     CHECK(buffer[3] == 0xeeu && buffer[4] == 0xeeu && buffer[5] == 0xeeu);
-    CHECK(dirty_count == 3u);
-    for (span = 0; span < 3u; ++span) {
-        CHECK(dirty_spans[span].address == TEST_BUFFER_ADDR &&
-              dirty_spans[span].size == 2u);
-    }
+    CHECK(test_dirty_rows(1u, 2u, 3u));
 
-    /* A packed 4-bit destination keeps partner nibbles through both rules. */
-    memset(buffer, 0x6bu, 2u);
+    /* Four bits a pixel: the nibbles (7,6)/(0,3) added to (1,2)/(1,2). */
+    memset(buffer, 0x21, 2u);
     test_reset_dirty();
-    test_set_image(1u, 0, 0, 2u, 2u, 1u, TEST_BUFFER_ADDR);
+    test_set_image(0u, 0, 0, 2u, 2u, 1u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
-    CHECK(buffer[0] == 0x76u && buffer[1] == 0x03u);
+    CHECK(buffer[0] == 0x88u && buffer[1] == 0x51u);
+    CHECK(test_dirty_rows(2u, 1u, 1u));
     pgf_close(pgf);
 
-    /* A component of larger area, over a destination prefilled with a distinguishable
-       value: the first component overwrites its whole 2-by-2 footprint, transparent
-       samples included; the later components keep whichever of their coverage and the
-       destination byte is larger; and the prefill survives wherever no component writes.
-       The dirty spans are each component's own, in component order. These overlay and
-       prefill results are the project rule of PGF_SPEC.md 3.10, not a [C12] measurement. */
+    /* A component of larger area over a buffer that is not empty: the letter is the larger
+       coverage of its components, and that is added once. How a PSP puts the parts together
+       is not measured (PGF_SPEC.md 3.10). */
     test_composite_config(&config);
     config.glyphs[2].width = 3u;
     config.glyphs[2].bitmap[0] = 0x08u; /* eight-literal control, then 0 */
@@ -1293,21 +1291,13 @@ static void test_composite_glyphs(void) {
     test_set_image(2u, 0, 0, 4u, 3u, 4u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, expected_wide, sizeof(expected_wide)) == 0);
-    CHECK(dirty_count == 6u);
-    for (span = 0; span < 6u; ++span) {
-        CHECK(dirty_spans[span].address == TEST_BUFFER_ADDR + (span & 1u) * 4u &&
-              dirty_spans[span].size == (span / 2u == 1u ? 3u : 2u));
-    }
+    CHECK(test_dirty_rows(2u, 3u, 4u));
     memset(buffer, 0x10, sizeof(expected_wide_half));
     test_reset_dirty();
     test_set_image(2u, 32, 32, 5u, 3u, 5u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, expected_wide_half, sizeof(expected_wide_half)) == 0);
-    CHECK(dirty_count == 6u);
-    for (span = 0; span < 6u; ++span) {
-        CHECK(dirty_spans[span].address == TEST_BUFFER_ADDR + (span & 1u) * 5u &&
-              dirty_spans[span].size == (span / 2u == 1u ? 4u : 3u));
-    }
+    CHECK(test_dirty_rows(2u, 4u, 5u));
     pgf_close(pgf);
 
     /* A composite is invalid when its payload, components, or reference graph
@@ -1387,6 +1377,42 @@ static void test_composite_glyphs(void) {
     pgf_close(pgf);
 }
 
+/* The nine tables a PSP asks a game's allocator for when it opens a font in mode 0, and the whole file
+   for mode 1. For the console's 18 fonts the sums of the nine are the totals in pspautotests
+   tests/font/open.expected at f573fe8c. */
+static void test_memory_sizes(void) {
+    static const uint32_t direct[PGF_TABLES] = { 8u, 16u, 8u, 24u, 4u, 0u, 0u, 4u, 8u };
+    static const uint32_t ranges[PGF_TABLES] = { 8u, 16u, 8u, 24u, 4u, 4u, 8u, 4u, 8u };
+    TestConfig config;
+    TestFont font;
+    PGF *pgf;
+    uint32_t sizes[PGF_TABLES];
+
+    test_default_config(&config); /* three letters: a map of 3 * 2 bits, pointers of 3 * 20 bits */
+    config.metric_counts[1] = 2u;
+    config.metric_counts[3] = 3u;
+    config.shadow_count = 2u;
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+    CHECK(pgf_memory_sizes(pgf, sizes) == font.size);
+    CHECK(memcmp(sizes, direct, sizeof(sizes)) == 0);
+    pgf_close(pgf);
+
+    config.revision = 3u;
+    config.revision3_counts[0] = 1u;
+    config.revision3_counts[1] = 2u;
+    config.subcharmap_set = 1u;
+    config.subcharmap[0][0] = 65u;
+    config.subcharmap[0][1] = 3u;
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+    CHECK(pgf_memory_sizes(pgf, sizes) == font.size);
+    CHECK(memcmp(sizes, ranges, sizeof(sizes)) == 0);
+    pgf_close(pgf);
+}
+
 static void test_font_information_and_lifetime(void) {
     TestConfig config;
     TestFont font;
@@ -1394,14 +1420,20 @@ static void test_font_information_and_lifetime(void) {
     uint8_t *info = test_guest(TEST_INFO_ADDR);
     uint8_t expected[TEST_FONT_INFO_SIZE] = {0};
     FILE *stream;
+    unsigned code;
     const char *file_name = "pgf_public_synthetic.tmp";
     const char *file_path = SR_SELFTEST_BUILD_ROOT "/pgf_public_synthetic.tmp";
 
+    /* One letter, a map of five codes and two shadow entries: a PSP reports the letters at 0x54
+       and 0 at 0x58 (324 and 0 for its font ltn0, PSP-HLE-FONT-CALLS-001). */
     test_default_config(&config);
     config.first_glyph = 0x3042u;
     config.glyph_count = 1u;
-    config.char_map_count = 1u;
+    config.code_span = 5u;
+    config.char_map_count = 5u;
     config.map_values[0] = 0u;
+    for (code = 1u; code < 5u; ++code) config.map_values[code] = 3u;
+    config.shadow_count = 2u;
     CHECK(test_build_font(&font, &config));
     pgf = test_open(&font);
     CHECK(pgf != NULL);
@@ -1536,6 +1568,7 @@ static void test_draw_rle_formats_and_placement(void) {
     static const uint8_t column_major[12] = {17u, 34u, 0u, 255u,
                                              17u, 51u, 0u, 255u,
                                              34u, 0u, 255u, 85u};
+    static const uint8_t untouched[4] = {0x21u, 0x21u, 0x21u, 0x21u};
     uint32_t format;
     test_default_config(&config);
     config.glyph_count = 1u;
@@ -1548,15 +1581,13 @@ static void test_draw_rle_formats_and_placement(void) {
     CHECK(test_build_font(&font, &config));
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 32u);
+    test_clear(buffer, sizeof(row_major), 32u);
     test_reset_dirty();
     test_set_image(2u, 0, 0, 4u, 3u, 4u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(memcmp(buffer, row_major, sizeof(row_major)) == 0);
-    CHECK(dirty_count == 3u);
-    CHECK(dirty_spans[0].address == TEST_BUFFER_ADDR && dirty_spans[0].size == 4u);
-    CHECK(dirty_spans[1].address == TEST_BUFFER_ADDR + 4u && dirty_spans[1].size == 4u);
-    CHECK(dirty_spans[2].address == TEST_BUFFER_ADDR + 8u && dirty_spans[2].size == 4u);
+    CHECK(buffer[sizeof(row_major)] == 0xeeu);
+    CHECK(test_dirty_rows(3u, 4u, 4u));
     pgf_close(pgf);
 
     test_default_config(&config);
@@ -1571,7 +1602,7 @@ static void test_draw_rle_formats_and_placement(void) {
     CHECK(test_build_font(&font, &config));
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 16u);
+    test_clear(buffer, 9u, 16u);
     test_set_image(2u, 0, 0, 9u, 1u, 9u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph_by_id(pgf, 0, TEST_IMAGE_ADDR));
     {
@@ -1594,7 +1625,7 @@ static void test_draw_rle_formats_and_placement(void) {
     font.size = font.glyph_bitmap_offsets[0] + 1u;
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 8u);
+    test_clear(buffer, 4u, 8u);
     test_set_image(2u, 0, 0, 4u, 1u, 4u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(buffer[0] == 170u && buffer[1] == 0u && buffer[2] == 0u && buffer[3] == 0u);
@@ -1613,7 +1644,7 @@ static void test_draw_rle_formats_and_placement(void) {
     font.size = font.glyph_bitmap_offsets[0] + 2u;
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 16u);
+    test_clear(buffer, 10u, 16u);
     test_set_image(2u, 0, 0, 10u, 1u, 10u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(buffer[0] == 17u && buffer[1] == 34u);
@@ -1635,7 +1666,7 @@ static void test_draw_rle_formats_and_placement(void) {
     CHECK(test_build_font(&font, &config));
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 32u);
+    test_clear(buffer, sizeof(column_major), 32u);
     test_reset_dirty();
     test_set_image(2u, 0, 0, 4u, 3u, 4u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph_by_id(pgf, 0, TEST_IMAGE_ADDR));
@@ -1649,29 +1680,26 @@ static void test_draw_rle_formats_and_placement(void) {
     config.glyphs[0].width = 1u;
     config.glyphs[0].height = 1u;
     config.glyphs[0].bitmap[0] = 0xa0u;
-    for (format = 0; format <= 4u; ++format) {
-        uint8_t *pixel = buffer;
-        CHECK(test_build_font(&font, &config));
-        pgf = test_open(&font);
-        CHECK(pgf != NULL);
-        memset(buffer, 0xb6, 16u);
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+    /* A PSP draws in the formats 0 (4 bits a pixel) and 2 (8 bits). For its other three, and for
+       numbers that name none, it answers 0 and draws nothing. */
+    for (format = 0; format <= 6u; ++format) {
+        memcpy(buffer, untouched, sizeof(untouched));
         test_reset_dirty();
-        test_set_image(format, 0, 0, 2u, 1u,
-                       (uint16_t)(format <= 1u ? 1u : (format == 3u ? 6u :
-                                                       format == 4u ? 8u : 2u)),
-                       TEST_BUFFER_ADDR);
-        CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
-        if (format == 0u) CHECK(pixel[0] == 0xbau);
-        if (format == 1u) CHECK(pixel[0] == 0xa6u);
-        /* Format 2 is 8-bit coverage, 17 times the nibble; formats 3 and 4 repeat the
-           raw 4-bit sample. */
-        if (format == 2u) CHECK(pixel[0] == 170u && pixel[1] == 0xb6u);
-        if (format == 3u) CHECK(pixel[0] == 10u && pixel[1] == 10u && pixel[2] == 10u);
-        if (format == 4u) CHECK(pixel[0] == 10u && pixel[1] == 10u &&
-                                pixel[2] == 10u && pixel[3] == 10u);
-        CHECK(dirty_count == 1u);
-        pgf_close(pgf);
+        test_set_image(format == 6u ? 0xffffffffu : format, 0, 0, 2u, 1u, 8u, TEST_BUFFER_ADDR);
+        if (format == 0u || format == 2u) {
+            CHECK(pgf_draw_glyph_status(pgf, 65, 0, TEST_IMAGE_ADDR) == PGF_DRAW_DONE);
+            CHECK(buffer[0] == (format == 0u ? 0x2bu : 0x21u + 170u));
+            CHECK(memcmp(buffer + 1u, untouched + 1u, sizeof(untouched) - 1u) == 0);
+            CHECK(test_dirty_rows(1u, 1u, 8u));
+        } else {
+            CHECK(pgf_draw_glyph_status(pgf, 65, 0, TEST_IMAGE_ADDR) == PGF_DRAW_NOTHING);
+            CHECK(memcmp(buffer, untouched, sizeof(untouched)) == 0 && dirty_count == 0u);
+        }
     }
+    pgf_close(pgf);
 
     test_default_config(&config);
     config.glyph_count = 1u;
@@ -1686,7 +1714,7 @@ static void test_draw_rle_formats_and_placement(void) {
     CHECK(test_build_font(&font, &config));
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 16u);
+    test_clear(buffer, 5u, 16u);
     test_reset_dirty();
     test_set_image(2u, 32, 0, 5u, 1u, 5u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
@@ -1695,7 +1723,7 @@ static void test_draw_rle_formats_and_placement(void) {
           buffer[3] == 0u && buffer[4] == 0u);
     CHECK(buffer[5] == 0xeeu);
     CHECK(dirty_count == 1u && dirty_spans[0].size == 5u);
-    memset(buffer, 0xee, 16u);
+    test_clear(buffer, 4u, 16u);
     test_reset_dirty();
     test_set_image(2u, -32, 0, 5u, 1u, 5u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
@@ -1716,12 +1744,89 @@ static void test_draw_rle_formats_and_placement(void) {
     font.size = font.glyph_bitmap_offsets[0] + 1u;
     pgf = test_open(&font);
     CHECK(pgf != NULL);
-    memset(buffer, 0xee, 16u);
+    test_clear(buffer, 8u, 16u);
     test_reset_dirty();
     test_set_image(2u, 0, 0, 4u, 2u, 4u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
     CHECK(buffer[0] == 85u && buffer[1] == 0u && buffer[2] == 0u &&
           buffer[3] == 0u && buffer[4] == 0u);
+    pgf_close(pgf);
+}
+
+/* A PSP adds a letter to what the buffer holds, byte by byte, and stops at 255. A row ends at the
+   buffer's width and not at its bytes per line (PGF_SPEC.md 3.11, PSP-HLE-FONT-CALLS-001). The
+   letter's coverage here is (255,17,153)/(0,119,51), the nibbles (15,1,9)/(0,7,3). */
+static void test_draw_adds_to_the_buffer(void) {
+    static const uint8_t shape_bytes[4] = {0xfau, 0x91u, 0x70u, 0x03u};
+    static const uint8_t twice[6] = {255u, 34u, 255u, 0u, 238u, 102u};
+    static const uint8_t on_5a[6] = {255u, 107u, 243u, 90u, 209u, 141u};
+    /* The second one a column to the right: (255, 17+255, 153+17, 153) and (0, 119, 51+119, 51). */
+    static const uint8_t overlapping[8] = {255u, 255u, 170u, 153u, 0u, 119u, 170u, 51u};
+    /* One byte per line: the second row starts under the first one's second pixel. */
+    static const uint8_t short_line[5] = {255u, 17u, 255u, 51u, 0xeeu};
+    static const uint8_t no_line[4] = {255u, 136u, 204u, 0xeeu};
+    static const uint8_t cut[6] = {255u, 17u, 0xeeu, 0u, 119u, 0xeeu};
+    TestConfig config;
+    TestFont font;
+    PGF *pgf;
+    uint8_t *buffer = test_guest(TEST_BUFFER_ADDR);
+
+    test_default_config(&config);
+    config.glyph_count = 1u;
+    config.char_map_count = 1u;
+    config.map_values[0] = 0u;
+    config.glyphs[0].width = 3u;
+    config.glyphs[0].height = 2u;
+    config.glyphs[0].bitmap_size = sizeof(shape_bytes);
+    memcpy(config.glyphs[0].bitmap, shape_bytes, sizeof(shape_bytes));
+    CHECK(test_build_font(&font, &config));
+    pgf = test_open(&font);
+    CHECK(pgf != NULL);
+
+    test_clear(buffer, 6u, 8u);
+    test_set_image(2u, 0, 0, 3u, 2u, 3u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(memcmp(buffer, twice, sizeof(twice)) == 0 && buffer[6] == 0xeeu);
+    memset(buffer, 0x5a, 8u);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(memcmp(buffer, on_5a, sizeof(on_5a)) == 0 && buffer[6] == 0x5au);
+
+    test_clear(buffer, 8u, 10u);
+    test_set_image(2u, 0, 0, 4u, 2u, 4u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    test_set_image(2u, 64, 0, 4u, 2u, 4u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(memcmp(buffer, overlapping, sizeof(overlapping)) == 0);
+
+    test_clear(buffer, 4u, 8u);
+    test_reset_dirty();
+    test_set_image(2u, 0, 0, 3u, 2u, 1u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(memcmp(buffer, short_line, sizeof(short_line)) == 0);
+    CHECK(test_dirty_rows(2u, 3u, 1u));
+    test_clear(buffer, 3u, 8u);
+    test_reset_dirty();
+    test_set_image(2u, 0, 0, 3u, 2u, 0u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(memcmp(buffer, no_line, sizeof(no_line)) == 0);
+    CHECK(test_dirty_rows(2u, 3u, 0u));
+
+    test_clear(buffer, 5u, 8u);
+    buffer[2] = 0xeeu;
+    test_set_image(2u, 0, 0, 2u, 2u, 3u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(memcmp(buffer, cut, sizeof(cut)) == 0);
+
+    /* Four bits a pixel, taken over from the 8-bit answers: each pixel stops at 15 and leaves the
+       other one of its byte alone. The rows start at column 1, so they begin in a high nibble. */
+    memset(buffer, 0x23, 8u);
+    test_reset_dirty();
+    test_set_image(0u, 64, 0, 8u, 2u, 4u, TEST_BUFFER_ADDR);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
+    CHECK(buffer[0] == 0xf3u && buffer[1] == 0xb4u && buffer[2] == 0x23u);
+    CHECK(buffer[4] == 0x23u && buffer[5] == 0x5au && buffer[6] == 0x23u);
+    CHECK(test_dirty_rows(2u, 2u, 4u));
     pgf_close(pgf);
 }
 
@@ -1736,7 +1841,7 @@ static void test_draw_rle_formats_and_placement(void) {
    order, whose first sample belongs at window (left, top); either may be negative.
    Bytes outside the footprint must still hold the sentinel, and there must be exactly
    one dirty span per visible footprint row, covering the clipped footprint columns.
-   Returns 1 when the draw succeeds and all of that holds. */
+   Returns 1 when all of that holds and the draw says whether it drew. */
 static int test_format2_window(const PGF *pgf, int32_t x, int32_t y, int left, int top,
                                unsigned columns, unsigned rows, const uint8_t *expected) {
     uint8_t *buffer = test_guest(TEST_BUFFER_ADDR);
@@ -1744,14 +1849,14 @@ static int test_format2_window(const PGF *pgf, int32_t x, int32_t y, int left, i
     int end_column = left + (int)columns;
     unsigned visible_rows = 0u;
     int matched = 1;
+    int drawn;
     int wx;
     int wy;
 
     if (end_column > (int)TEST_F2_WIDTH) end_column = (int)TEST_F2_WIDTH;
     memset(buffer, TEST_F2_SENTINEL, TEST_F2_WIDTH * TEST_F2_HEIGHT + TEST_F2_GUARD);
-    /* The recorded format-2 ordinary glyph captures used cleared destination buffers
-       (PGF_SPEC.md 3.10), so the draw starts from zero inside the expected clipped
-       footprint: the visible rows of [top, top + rows) by the columns
+    /* A letter is added to the buffer, so the draw starts from zero inside the expected
+       clipped footprint: the visible rows of [top, top + rows) by the columns
        [first_column, end_column). Every byte outside it, and the guard bytes, keep the
        sentinel. */
     for (wy = 0; wy < (int)TEST_F2_HEIGHT; ++wy) {
@@ -1764,7 +1869,7 @@ static int test_format2_window(const PGF *pgf, int32_t x, int32_t y, int left, i
     test_reset_dirty();
     test_set_image(2u, x, y, (uint16_t)TEST_F2_WIDTH, (uint16_t)TEST_F2_HEIGHT,
                    (uint16_t)TEST_F2_WIDTH, TEST_BUFFER_ADDR);
-    if (!pgf_draw_glyph_by_id(pgf, 0, TEST_IMAGE_ADDR)) return 0;
+    drawn = pgf_draw_glyph_by_id(pgf, 0, TEST_IMAGE_ADDR);
     for (wy = 0; wy < (int)TEST_F2_HEIGHT; ++wy) {
         int source_row = wy - top;
         int in_rows = source_row >= 0 && source_row < (int)rows;
@@ -1792,7 +1897,7 @@ static int test_format2_window(const PGF *pgf, int32_t x, int32_t y, int left, i
             matched = 0;
         }
     }
-    if (dirty_count != visible_rows) matched = 0;
+    if (dirty_count != visible_rows || drawn != (visible_rows != 0u)) matched = 0;
     return matched;
 }
 
@@ -1941,8 +2046,7 @@ static void test_format2_coverage_and_footprint(void) {
     CHECK(test_format2_window(pgf, 3 * 64 + 32, 64, 3, 1, 4u, 2u, rows_half));
     CHECK(test_format2_window(pgf, 64, 4 * 64 + 32, 1, 4, 3u, 2u, rows_integer));
     /* -96 is pixel -2 with remainder 32: both rows are above the buffer because the
-       fraction adds none, so the draw succeeds with no write and no dirty span. The
-       same holds wholly below. */
+       fraction adds none, so nothing is drawn. The same holds wholly below. */
     CHECK(test_format2_window(pgf, 64, -96, 1, -2, 3u, 2u, rows_integer));
     CHECK(test_format2_window(pgf, 64, 5 * 64, 1, 5, 3u, 2u, rows_integer));
     pgf_close(pgf);
@@ -1982,17 +2086,13 @@ static void test_draw_rejections_and_dirty_spans(void) {
         memset(buffer, 0x5a, sizeof(saved));
         memcpy(saved, buffer, sizeof(saved));
         test_reset_dirty();
-        test_set_image(5u, 0, 0, 8u, 8u, 8u, TEST_BUFFER_ADDR);
-        CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 0);
-        CHECK(memcmp(buffer, saved, sizeof(saved)) == 0 && dirty_count == 0u);
         test_set_image(format, 0, 0, 0u, 8u, 8u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 0);
         test_set_image(format, 0, 0, 8u, 0u, 8u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 0);
-        test_set_image(format, 0, 0, 8u, 8u, 0u, TEST_BUFFER_ADDR);
-        CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 0);
         test_set_image(format, 0, 0, 8u, 8u, 8u, 0u);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 0);
+        CHECK(memcmp(buffer, saved, sizeof(saved)) == 0 && dirty_count == 0u);
     }
     test_set_image(2u, 0, 0, 8u, 8u, 8u, TEST_BUFFER_ADDR);
     CHECK(pgf_draw_glyph(NULL, 65, 0, TEST_IMAGE_ADDR) == 0);
@@ -2015,14 +2115,14 @@ static void test_draw_rejections_and_dirty_spans(void) {
     test_set_image(2u, 0, 64, 8u, 1u, 8u, TEST_BUFFER_ADDR);
     memset(buffer, 0x5a, sizeof(saved));
     memcpy(saved, buffer, sizeof(saved));
-    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 1);
+    CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 0);
     CHECK(memcmp(buffer, saved, sizeof(saved)) == 0 && dirty_count == 0u);
     test_set_image(2u, 0, 0, 1u, 1u, 8u, TEST_BUFFER_ADDR);
     test_reset_dirty();
     CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR) == 1);
-    CHECK(dirty_count == 1u && dirty_spans[0].size == 3u);
+    CHECK(test_dirty_rows(1u, 1u, 8u));
 
-    /* Packed dirty ranges round out to whole bytes and preserve partner nibbles. */
+    /* Packed dirty ranges round out to whole bytes. */
     memset(buffer, 0x6bu, 8u);
     test_reset_dirty();
     test_set_image(0u, 32, 0, 8u, 1u, 4u, TEST_BUFFER_ADDR);
@@ -2039,8 +2139,6 @@ static void test_draw_rejections_and_dirty_spans(void) {
     CHECK(pgf_draw_glyph_status(pgf, 64, 0, 0x0bfffff0u) == PGF_DRAW_BAD_IMAGE);
     CHECK(pgf_draw_glyph_by_id_status(pgf, 0, 0x0bfffff0u) == PGF_DRAW_BAD_IMAGE);
     CHECK(pgf_draw_glyph_by_id_status(pgf, 1, TEST_IMAGE_ADDR) == PGF_DRAW_NOTHING);
-    test_set_image(5u, 0, 0, 8u, 8u, 8u, TEST_BUFFER_ADDR);
-    CHECK(pgf_draw_glyph_status(pgf, 65, 0, TEST_IMAGE_ADDR) == PGF_DRAW_BAD_IMAGE);
     test_set_image(2u, 0, 0, 8u, 8u, 8u, 0u);
     CHECK(pgf_draw_glyph_status(pgf, 65, 0, TEST_IMAGE_ADDR) == PGF_DRAW_BAD_IMAGE);
     test_set_image(2u, 0, 0, 0u, 8u, 8u, 0u);
@@ -2252,7 +2350,7 @@ static void test_production_file_path_metrics_and_render(void) {
         CHECK((int32_t)test_u32(test_guest(TEST_INFO_ADDR) + 0x30u) == 384);
         CHECK((int32_t)test_u32(test_guest(TEST_INFO_ADDR) + 0x34u) == 512);
         buffer = test_guest(TEST_BUFFER_ADDR);
-        memset(buffer, 0xee, sizeof(expected_row_major));
+        memset(buffer, 0, sizeof(expected_row_major));
         test_reset_dirty();
         test_set_image(2u, 0, 0, 4u, 3u, 4u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
@@ -2285,16 +2383,16 @@ static void test_production_file_path_metrics_and_render(void) {
     CHECK(pgf != NULL);
     if (pgf) {
         buffer = test_guest(TEST_BUFFER_ADDR);
-        memset(buffer, 0xee, 4u);
+        memset(buffer, 0, 4u);
         test_reset_dirty();
         test_set_image(2u, 0, 0, 2u, 2u, 2u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
         CHECK(memcmp(buffer, (uint8_t[4]){119u, 102u, 0u, 51u}, 4u) == 0);
-        CHECK(dirty_count == 6u);
+        CHECK(dirty_count == 2u);
         pgf_close(pgf);
     }
     /* A part whose code is 0 (not in the map) names no component: the composite draws
-       the parts that are there, and the first of them is written as it is. */
+       the parts that are there. */
     test_composite_config(&config);
     config.glyphs[0].composite[2] = 0u;
     CHECK(test_build_font(&font, &config));
@@ -2303,7 +2401,7 @@ static void test_production_file_path_metrics_and_render(void) {
     CHECK(pgf != NULL);
     if (pgf) {
         buffer = test_guest(TEST_BUFFER_ADDR);
-        memset(buffer, 0xee, 4u);
+        memset(buffer, 0, 4u);
         test_set_image(2u, 0, 0, 2u, 2u, 2u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
         CHECK(memcmp(buffer, (uint8_t[4]){68u, 102u, 0u, 51u}, 4u) == 0);
@@ -2317,7 +2415,7 @@ static void test_production_file_path_metrics_and_render(void) {
     CHECK(pgf != NULL);
     if (pgf) {
         buffer = test_guest(TEST_BUFFER_ADDR);
-        memset(buffer, 0xee, 4u);
+        memset(buffer, 0, 4u);
         test_set_image(2u, 0, 0, 2u, 2u, 2u, TEST_BUFFER_ADDR);
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
         CHECK(memcmp(buffer, (uint8_t[4]){119u, 102u, 0u, 51u}, 4u) == 0);
@@ -2392,13 +2490,14 @@ static void test_sparse_character_maps(void) {
         CHECK(!pgf_has_char(pgf, 64));
         CHECK(!pgf_has_char(pgf, 91));
         test_set_image(2u, 0, 0, 1u, 1u, 1u, TEST_BUFFER_ADDR);
-        /* Format-2 coverage: 17 times the samples 5, 7 and 3. */
+        /* Format-2 coverage: 17 times the samples 5, 7 and 3, each added to the ones before. */
+        test_guest(TEST_BUFFER_ADDR)[0] = 0u;
         CHECK(pgf_draw_glyph(pgf, 65, 0, TEST_IMAGE_ADDR));
         CHECK(test_guest(TEST_BUFFER_ADDR)[0] == 85u);
         CHECK(pgf_draw_glyph(pgf, 67, 0, TEST_IMAGE_ADDR));
-        CHECK(test_guest(TEST_BUFFER_ADDR)[0] == 119u);
+        CHECK(test_guest(TEST_BUFFER_ADDR)[0] == 85u + 119u);
         CHECK(pgf_draw_glyph(pgf, 90, 0, TEST_IMAGE_ADDR));
-        CHECK(test_guest(TEST_BUFFER_ADDR)[0] == 51u);
+        CHECK(test_guest(TEST_BUFFER_ADDR)[0] == 85u + 119u + 51u);
         CHECK(!pgf_draw_glyph(pgf, 66, 0, TEST_IMAGE_ADDR));
         pgf_close(pgf);
     }
@@ -2778,7 +2877,9 @@ int main(int argc, char **argv) {
     test_composite_glyphs();
     test_revision_and_shadow_variants();
     test_font_information_and_lifetime();
+    test_memory_sizes();
     test_draw_rle_formats_and_placement();
+    test_draw_adds_to_the_buffer();
     test_format2_coverage_and_footprint();
     test_draw_rejections_and_dirty_spans();
     test_fallback_and_guest_boundaries();

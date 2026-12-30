@@ -161,7 +161,8 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   - Movie frames: a picture in strips (above); one decoded through the 0x042 or 0x046 view of VRAM and
     drawn through the same view; a byte-exact copy; a letterboxed one; one with UI over part of it.
   - GE frames: a copy that is converted (a palette format included), scaled, GE-swizzled or partial; a
-    16-bit `sceMpegAvcCsc`, which writes 32-pixel blocks 64 pixels apart, not a picture; a picture
+    16-bit `sceMpegAvcCsc` of less than the picture's height, which leaves gaps between its 32-pixel
+    blocks and so is not a picture; a picture
     copied into a render target or sampled from one; a picture read through another VRAM view than it
     was written through; strips whose drawn rectangles cover less than half the frame together (two
     distant strips, the maintainer's rule on #2111).

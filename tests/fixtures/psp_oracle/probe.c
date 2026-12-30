@@ -187,6 +187,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_AT3_REFUSALS 297
 /* #6094: format, volume and length changes of a regular audio channel; see run_audio_chan. */
 #define PSP_ORACLE_CASE_AUDIO_CHAN 223
+/* #2807: the outputs, reservations and one-shot sounds that audio-chan left out; see run_audio_calls. */
+#define PSP_ORACLE_CASE_AUDIO_CALLS 300
 /* #3413, #5864: the samples of the SAS effects, whole; see run_sas_rev. */
 #define PSP_ORACLE_CASE_SAS_REV 224
 /* The same for the effects' settings, and the noise clock; see run_sas_rev. */
@@ -197,6 +199,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_END 235
 /* #322: ATRAC3 voices in SAS, built from the same synthetic frames as 177; see run_sas_atrac3. */
 #define PSP_ORACLE_CASE_SAS_ATRAC3 227
+/* #3413: the SAS effect after each of its calls (run_sas_rev). */
+#define PSP_ORACLE_CASE_SAS_EFFECT 302
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -474,6 +478,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/at3_refusals_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
 #define PROBE_HOST0_LOG "host0:/audio_chan_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CALLS
+#define PROBE_HOST0_LOG "host0:/audio_calls_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV
 #define PROBE_HOST0_LOG "host0:/sas_rev_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET
@@ -484,6 +490,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_end_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
 #define PROBE_HOST0_LOG "host0:/sas_atrac3_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+#define PROBE_HOST0_LOG "host0:/sas_effect_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -17072,25 +17080,13 @@ static void run_at3_refusals(int emulated) {
 #endif
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN || PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CALLS
+/* The two cases of the sceAudio calls: a call that is not made reads 0xfffffffe, and everything played is silence. */
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
-/* #6094: sceAudioChangeChannelConfig, sceAudioChangeChannelVolume and sceAudioSetChannelDataLen on a regular
-   channel: their arguments at and past the limits, on a free channel, on an idle one and on one that plays, and
-   how long four blocks take after a change. Everything played is silence.
-
-   Records (test_id PSP-HLE-AUDIO-CHAN-001), the fixed sequence parse_golden registers for audio-chan, 16 words
-   each; a call that is not made reads 0xfffffffe:
-   - audio-chan-free: channel 5 while nothing is reserved: ChangeChannelConfig(0) and (1), ChangeChannelVolume
-     (0x8000, 0x8000) and (0x10000, 0), SetChannelDataLen(64) and (0), GetChannelRestLen; channel 8:
-     Config(0), Volume(0, 0) and (0x10000, 0), DataLen(64) and (0), RestLen; channel -1: Config(0),
-     Volume(0, 0), DataLen(64).
-   - audio-chan-config: the reservation (-1, 1024, stereo), then Config with 0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0.
-   - audio-chan-volume: 14 pairs, see k_ach_volume. audio-chan-len: 15 lengths, see k_ach_len, then 4096.
-   - audio-chan-busy: see run_audio_chan.
-   - audio-chan-time: for (1024, stereo), (2048, stereo), (1024, mono) and (64, stereo) the answers of
-     SetChannelDataLen and ChangeChannelConfig, the last of six blocking outputs, and the microseconds of the
-     last four.
-   - audio-chan-end: the drain, its polls, the release, a second release.
-   - audio-chan-done (out0: the record count before it). */
+#define ACH_TEST_ID "PSP-HLE-AUDIO-CHAN-001"
+#else
+#define ACH_TEST_ID "PSP-HLE-AUDIO-CALLS-001"
+#endif
 #define ACH_NOT_CALLED 0xfffffffeu
 #define ACH_DRAIN_POLLS 500u
 static short s_ach_silence[4096 * 2] __attribute__((aligned(64)));
@@ -17100,7 +17096,7 @@ static uint32_t s_ach_records;
 static void ach_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
     char line[640];
     int used = snprintf(line, sizeof(line),
-                        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-AUDIO-CHAN-001 case_id=%s status=%s result=0x00000000",
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" ACH_TEST_ID " case_id=%s status=%s result=0x00000000",
                         case_id, ok ? "PASS" : "SKIP");
     for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
         used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
@@ -17128,7 +17124,27 @@ static uint32_t ach_drain(int channel, uint32_t *rest) {
     }
     return polls;
 }
+#endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+/* #6094: sceAudioChangeChannelConfig, sceAudioChangeChannelVolume and sceAudioSetChannelDataLen on a regular
+   channel: their arguments at and past the limits, on a free channel, on an idle one and on one that plays, and
+   how long four blocks take after a change. Everything played is silence.
+
+   Records (test_id PSP-HLE-AUDIO-CHAN-001), the fixed sequence parse_golden registers for audio-chan, 16 words
+   each; a call that is not made reads 0xfffffffe:
+   - audio-chan-free: channel 5 while nothing is reserved: ChangeChannelConfig(0) and (1), ChangeChannelVolume
+     (0x8000, 0x8000) and (0x10000, 0), SetChannelDataLen(64) and (0), GetChannelRestLen; channel 8:
+     Config(0), Volume(0, 0) and (0x10000, 0), DataLen(64) and (0), RestLen; channel -1: Config(0),
+     Volume(0, 0), DataLen(64).
+   - audio-chan-config: the reservation (-1, 1024, stereo), then Config with 0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0.
+   - audio-chan-volume: 14 pairs, see k_ach_volume. audio-chan-len: 15 lengths, see k_ach_len, then 4096.
+   - audio-chan-busy: see run_audio_chan.
+   - audio-chan-time: for (1024, stereo), (2048, stereo), (1024, mono) and (64, stereo) the answers of
+     SetChannelDataLen and ChangeChannelConfig, the last of six blocking outputs, and the microseconds of the
+     last four.
+   - audio-chan-end: the drain, its polls, the release, a second release.
+   - audio-chan-done (out0: the record count before it). */
 static void run_audio_chan(int emulated) {
     static const int k_config[8] = {0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0};
     static const int k_ach_volume[14][2] = {{0x8000, 0x8000}, {0, 0}, {0x8001, 0}, {0, 0x8001}, {0xffff, 0xffff},
@@ -17236,8 +17252,497 @@ static void run_audio_chan(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CALLS
+/* #2807: what the sceAudio calls answer that audio-chan left out: the four regular outputs, reservations and their
+   order, one-shot sounds, a channel another thread waits on, and the second output with its two families of calls.
+   Which refusal wins when two arguments are wrong is part of every group. No call gets a bad address.
+
+   Records (test_id PSP-HLE-AUDIO-CALLS-001), the fixed sequence parse_golden registers for audio-calls, 16 words
+   each. "Four" stands for sceAudioOutput, OutputBlocking, OutputPanned and OutputPannedBlocking, in this order.
+   - auc-free, nothing reserved, four each: channel 5; channel 8; channel -1; channel 5 with volume 0x10000.
+   - auc-free-more, four each: channel 8 with volume 0x10000; channel 5 without a buffer; channel 5 with volume -1.
+     Then GetChannelRestLength(5), (8), (-1) and GetChannelRestLen(-1).
+   - auc-reserve: four automatic reservations; the release of the second one; an automatic one; the same channel by
+     its number; automatic ones until one is refused (at most 5 words); all releases, ORed; the releases of channel
+     8, -1 and of a free one.
+   - auc-reserve-args: the 16 rows of k_auc_reserve on channel 0 or 8, each released at once.
+   - auc-reserve-more: channel 0 is held: channel 0 again, with 63 samples, with format 1; automatic with 63
+     samples, with format 1. Then the release while 4096 samples play, the rest, a reservation of the same channel,
+     the rest, an output on it, the polls until it is silent, the release.
+   - auc-volume, four each on an idle channel: 0xffff, 0x10000, -1, 0x80000000.
+   - auc-volume-more: OutputPanned and OutputPannedBlocking with (0, 0x10000), (0x10000, 0), (-1, 0) and (0, -1).
+     Then while 4096 samples play: the four with volume 0x10000, Output and OutputPanned without a buffer, the
+     rest, the polls until it is silent.
+   - auc-null: the four without a buffer on an idle channel, each with the rest after it. Then for the two that
+     wait, while 4096 samples play: the answer, the microseconds, the rest.
+   - auc-busy, for Output, OutputPanned and both once more: a sound of 4096 samples, then the same call every half
+     millisecond until it is taken: the refusals, the first refusal, the last rest read before the call was taken,
+     the microseconds since the first sound.
+   - auc-wait: a second thread waits in OutputBlocking behind 4096 samples. The rest; the four; Output and
+     OutputBlocking with volume 0x10000; both without a buffer; ChangeChannelConfig(mono); ChangeChannelVolume;
+     SetChannelDataLen(1024); the release; a reservation of the same channel; the waiting call's answer and its
+     microseconds.
+   - auc-wait-ended: the waiting thread is terminated. The answer of that; Output; the rest; after 200 ms the rest,
+     Output, the rest, ChangeChannelConfig(stereo), SetChannelDataLen(64), the release, a reservation of the same
+     channel, its release.
+   - auc-oneshot: the 16 rows of k_auc_oneshot; channel 6 is reserved.
+   - auc-oneshot-play: 4096 samples on channel 0, the rest; 64 samples more, the rest; Output, a reservation of
+     channel 0, the rest, Output, the release; the polls until it is silent; two automatic sounds of 4096 samples;
+     an automatic reservation, its release; the release of the first automatic sound's channel; the polls.
+   - auc-out2-free, nothing reserved: Output2 release, rest, ChangeLength(64), ChangeLength(16), an output, one with
+     volume 0x100000, one without a buffer. Then reservations of 0, 16, 17, 4111, 4112, -1 samples, each released at
+     once, and the ORed releases.
+   - auc-out2-held, 1024 samples: the reservation; a second one; one of 16 samples; ChangeLength 16, 4112, 17, 4111,
+     1024; outputs with volume 0xffff, 0x10000, 0xfffff, 0x100000, -1; one without a buffer; the SRC release and
+     output.
+   - auc-out2-play: an output of 4096 samples, the rest; ChangeLength(512), the rest; the release; a reservation; an
+     output (it waits), its microseconds, the rest; then while a second thread waits: an output, ChangeLength(1024),
+     the release; the waiting call's answer; the polls until it is silent; the release.
+   - auc-src-args: SRC reservations, the 16 rows of k_auc_src, each released at once.
+   - auc-src-held, 1024 samples at 44100 Hz: the reservation; outputs with volume 0x10000, 0xfffff, 0x100000; one
+     without a buffer; the Output2 rest, ChangeLength(16), ChangeLength(1024), output and release; an output, the
+     rest, the release while it plays; the rest; the polls until it is silent; the release.
+   - audio-calls-done (out0: the record count before it). */
+int sceAudioOneshotOutput(int channel, int samplecount, int format, int leftvol, int rightvol, void *buf);
+
+#define AUC_CASE "audio-calls"
+#define AUC_BLOCK 4096
+#define AUC_POLL_US 500
+#define AUC_POLLS 400u
+#define AUC_BAD_VOLUME 0x10000
+
+static int auc_output(uint32_t kind, int channel, int left, int right, void *buf) {
+    switch (kind) {
+    case 0u: return sceAudioOutput(channel, left, buf);
+    case 1u: return sceAudioOutputBlocking(channel, left, buf);
+    case 2u: return sceAudioOutputPanned(channel, left, right, buf);
+    default: return sceAudioOutputPannedBlocking(channel, left, right, buf);
+    }
+}
+
+static uint32_t auc_drain(int channel) {
+    uint32_t rest = 0u;
+    return ach_drain(channel, &rest);
+}
+
+/* Reserves a channel and gives it back when it was taken; the answer is the reservation's. */
+static uint32_t auc_try_reserve(int channel, int samples, int format) {
+    const int taken = sceAudioChReserve(channel, samples, format);
+    if (taken >= 0) (void)sceAudioChRelease(taken);
+    return (uint32_t)taken;
+}
+
+/* The thread that waits in an output: channel -2 is the second output. */
+static struct {
+    int channel;
+    volatile int answer;
+    volatile uint32_t us;
+} s_auc_wait;
+
+static int auc_wait_entry(SceSize args, void *argp) {
+    (void)args;
+    (void)argp;
+    const uint32_t start = sceKernelGetSystemTimeLow();
+    s_auc_wait.answer = s_auc_wait.channel == -2 ? sceAudioOutput2OutputBlocking(0, s_ach_silence)
+                                                 : sceAudioOutputBlocking(s_auc_wait.channel, 0, s_ach_silence);
+    s_auc_wait.us = sceKernelGetSystemTimeLow() - start;
+    return 0;
+}
+
+/* Starts the waiting thread above this one's priority, so that it is in its call when this returns. */
+static SceUID auc_wait_start(int channel) {
+    s_auc_wait.channel = channel;
+    s_auc_wait.answer = (int)ACH_NOT_CALLED;
+    s_auc_wait.us = ACH_NOT_CALLED;
+    const SceUID thread = sceKernelCreateThread("nk-audio-wait", auc_wait_entry, 0x10, 0x1000, PSP_THREAD_ATTR_USER,
+                                                NULL);
+    if (thread >= 0) (void)sceKernelStartThread(thread, 0, NULL);
+    return thread;
+}
+
+static void auc_wait_join(SceUID thread) {
+    SceUInt timeout = 1000000u;
+    if (thread >= 0) (void)sceKernelWaitThreadEnd(thread, &timeout);
+    if (thread >= 0) (void)sceKernelTerminateDeleteThread(thread);
+}
+
+static uint32_t auc_out2_drain(void) {
+    uint32_t polls = 0u;
+    for (; polls < ACH_DRAIN_POLLS && sceAudioOutput2GetRestSample() > 0; polls++) sceKernelDelayThread(1000);
+    return polls;
+}
+
+static void auc_regular(int emulated) {
+    static const int k_auc_reserve[16][3] = {
+        {0, 0, 0}, {0, 16, 0}, {0, 63, 0}, {0, 64, 0}, {0, 65, 0}, {0, 0xffc0, 0}, {0, 0xffc1, 0}, {0, 0x10000, 0},
+        {0, -64, 0}, {0, 64, 0x10}, {0, 64, 1}, {0, 64, -1}, {8, 64, 0}, {8, 63, 0}, {8, 64, 1}, {0, 63, 1}};
+    static const int k_volumes[4] = {0xffff, AUC_BAD_VOLUME, -1, (int)0x80000000u};
+    static const int k_sides[4][2] = {{0, AUC_BAD_VOLUME}, {AUC_BAD_VOLUME, 0}, {-1, 0}, {0, -1}};
+    uint32_t w[16];
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "free");
+    for (uint32_t k = 0; k < 4u; k++) {
+        w[k] = (uint32_t)auc_output(k, 5, 0, 0, s_ach_silence);
+        w[4u + k] = (uint32_t)auc_output(k, 8, 0, 0, s_ach_silence);
+        w[8u + k] = (uint32_t)auc_output(k, -1, 0, 0, s_ach_silence);
+        w[12u + k] = (uint32_t)auc_output(k, 5, AUC_BAD_VOLUME, AUC_BAD_VOLUME, s_ach_silence);
+    }
+    ach_record(emulated, "auc-free", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "free-more");
+    for (uint32_t k = 0; k < 4u; k++) {
+        w[k] = (uint32_t)auc_output(k, 8, AUC_BAD_VOLUME, AUC_BAD_VOLUME, s_ach_silence);
+        w[4u + k] = (uint32_t)auc_output(k, 5, 0, 0, NULL);
+        w[8u + k] = (uint32_t)auc_output(k, 5, -1, -1, s_ach_silence);
+    }
+    w[12] = (uint32_t)sceAudioGetChannelRestLength(5);
+    w[13] = (uint32_t)sceAudioGetChannelRestLength(8);
+    w[14] = (uint32_t)sceAudioGetChannelRestLength(-1);
+    w[15] = (uint32_t)sceAudioGetChannelRestLen(-1);
+    ach_record(emulated, "auc-free-more", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "reserve");
+    uint32_t held = 0u, released = 0u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        w[i] = (uint32_t)sceAudioChReserve(-1, 64, PSP_AUDIO_FORMAT_STEREO);
+        if (w[i] < 8u) held |= 1u << w[i];
+    }
+    if (w[1] < 8u) {
+        w[4] = (uint32_t)sceAudioChRelease((int)w[1]);
+        held &= ~(1u << w[1]);
+        w[5] = (uint32_t)sceAudioChReserve(-1, 64, PSP_AUDIO_FORMAT_STEREO);
+        if (w[5] < 8u) {
+            held |= 1u << w[5];
+            w[6] = (uint32_t)sceAudioChReserve((int)w[5], 64, PSP_AUDIO_FORMAT_STEREO);
+        }
+    }
+    for (uint32_t i = 0; i < 5u; i++) {
+        w[7u + i] = (uint32_t)sceAudioChReserve(-1, 64, PSP_AUDIO_FORMAT_STEREO);
+        if (w[7u + i] >= 8u) break;
+        held |= 1u << w[7u + i];
+    }
+    for (uint32_t channel = 0; channel < 8u; channel++)
+        if ((held >> channel & 1u) != 0u) released |= (uint32_t)sceAudioChRelease((int)channel);
+    w[12] = released;
+    w[13] = (uint32_t)sceAudioChRelease(8);
+    w[14] = (uint32_t)sceAudioChRelease(-1);
+    w[15] = (uint32_t)sceAudioChRelease(5);
+    ach_record(emulated, "auc-reserve", 1, w, 16u);
+
+    probe_step(emulated, AUC_CASE, "reserve-args");
+    for (uint32_t i = 0; i < 16u; i++)
+        w[i] = auc_try_reserve(k_auc_reserve[i][0], k_auc_reserve[i][1], k_auc_reserve[i][2]);
+    ach_record(emulated, "auc-reserve-args", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "reserve-more");
+    w[0] = (uint32_t)sceAudioChReserve(0, AUC_BLOCK, PSP_AUDIO_FORMAT_STEREO);
+    if (w[0] == 0u) {
+        w[1] = (uint32_t)sceAudioChReserve(0, 64, PSP_AUDIO_FORMAT_STEREO);
+        w[2] = (uint32_t)sceAudioChReserve(0, 63, PSP_AUDIO_FORMAT_STEREO);
+        w[3] = (uint32_t)sceAudioChReserve(0, 64, 1);
+        w[4] = auc_try_reserve(-1, 63, PSP_AUDIO_FORMAT_STEREO);
+        w[5] = auc_try_reserve(-1, 64, 1);
+        w[6] = (uint32_t)sceAudioOutput(0, 0, s_ach_silence);
+        w[7] = (uint32_t)sceAudioChRelease(0);
+        w[8] = (uint32_t)sceAudioGetChannelRestLength(0);
+        w[9] = (uint32_t)sceAudioChReserve(0, 64, PSP_AUDIO_FORMAT_STEREO);
+        w[10] = (uint32_t)sceAudioGetChannelRestLength(0);
+        w[11] = (uint32_t)sceAudioOutput(0, 0, s_ach_silence);
+        w[12] = auc_drain(0);
+        w[13] = (uint32_t)sceAudioChRelease(0);
+        w[14] = (uint32_t)sceAudioChRelease(0);
+    }
+    ach_record(emulated, "auc-reserve-more", 1, w, 16u);
+
+    const int channel = sceAudioChReserve(-1, 64, PSP_AUDIO_FORMAT_STEREO);
+    const int ok = channel >= 0;
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "volume");
+    for (uint32_t v = 0; ok && v < 4u; v++) {
+        for (uint32_t k = 0; k < 4u; k++) {
+            w[4u * v + k] = (uint32_t)auc_output(k, channel, k_volumes[v], k_volumes[v], s_ach_silence);
+            (void)auc_drain(channel);
+        }
+    }
+    ach_record(emulated, "auc-volume", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "volume-more");
+    for (uint32_t i = 0; ok && i < 8u; i++) {
+        w[i] = (uint32_t)auc_output(2u + i / 4u, channel, k_sides[i & 3u][0], k_sides[i & 3u][1], s_ach_silence);
+        (void)auc_drain(channel);
+    }
+    if (ok) {
+        (void)sceAudioSetChannelDataLen(channel, AUC_BLOCK);
+        (void)sceAudioOutput(channel, 0, s_ach_silence);
+        for (uint32_t k = 0; k < 4u; k++)
+            w[8u + k] = (uint32_t)auc_output(k, channel, AUC_BAD_VOLUME, AUC_BAD_VOLUME, s_ach_silence);
+        w[12] = (uint32_t)sceAudioOutput(channel, 0, NULL);
+        w[13] = (uint32_t)sceAudioOutputPanned(channel, 0, 0, NULL);
+        w[14] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        w[15] = auc_drain(channel);
+    }
+    ach_record(emulated, "auc-volume-more", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "null");
+    for (uint32_t k = 0; ok && k < 4u; k++) {
+        w[2u * k] = (uint32_t)auc_output(k, channel, 0, 0, NULL);
+        w[2u * k + 1u] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        (void)auc_drain(channel);
+    }
+    for (uint32_t i = 0; ok && i < 2u; i++) {
+        (void)sceAudioOutput(channel, 0, s_ach_silence);
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        w[8u + 3u * i] = (uint32_t)auc_output(1u + 2u * i, channel, 0, 0, NULL);
+        w[9u + 3u * i] = sceKernelGetSystemTimeLow() - start;
+        w[10u + 3u * i] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        (void)auc_drain(channel);
+    }
+    ach_record(emulated, "auc-null", ok, w, 16u);
+
+    ach_fill(w);
+    for (uint32_t i = 0; ok && i < 4u; i++) {
+        const uint32_t kind = (i & 1u) * 2u;
+        probe_step(emulated, AUC_CASE, "busy");
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        (void)auc_output(kind, channel, 0, 0, s_ach_silence);
+        uint32_t refusals = 0u, rest = 0u;
+        for (uint32_t polls = 0; polls < AUC_POLLS; polls++) {
+            rest = (uint32_t)sceAudioGetChannelRestLength(channel);
+            const int answer = auc_output(kind, channel, 0, 0, s_ach_silence);
+            if (answer >= 0) break;
+            if (refusals++ == 0u) w[4u * i + 1u] = (uint32_t)answer;
+            sceKernelDelayThread(AUC_POLL_US);
+        }
+        w[4u * i + 3u] = sceKernelGetSystemTimeLow() - start;
+        w[4u * i] = refusals;
+        w[4u * i + 2u] = rest;
+        (void)auc_drain(channel);
+    }
+    ach_record(emulated, "auc-busy", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "wait");
+    if (ok) {
+        (void)sceAudioOutput(channel, 0, s_ach_silence);
+        const SceUID thread = auc_wait_start(channel);
+        w[0] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        for (uint32_t k = 0; k < 4u; k++) w[1u + k] = (uint32_t)auc_output(k, channel, 0, 0, s_ach_silence);
+        for (uint32_t k = 0; k < 2u; k++) {
+            w[5u + k] = (uint32_t)auc_output(k, channel, AUC_BAD_VOLUME, 0, s_ach_silence);
+            w[7u + k] = (uint32_t)auc_output(k, channel, 0, 0, NULL);
+        }
+        w[9] = (uint32_t)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_MONO);
+        w[10] = (uint32_t)sceAudioChangeChannelVolume(channel, 0, 0);
+        w[11] = (uint32_t)sceAudioSetChannelDataLen(channel, 1024);
+        w[12] = (uint32_t)sceAudioChRelease(channel);
+        w[13] = (uint32_t)sceAudioChReserve(channel, 64, PSP_AUDIO_FORMAT_STEREO);
+        auc_wait_join(thread);
+        w[14] = (uint32_t)s_auc_wait.answer;
+        w[15] = s_auc_wait.us;
+        (void)auc_drain(channel);
+    }
+    ach_record(emulated, "auc-wait", ok, w, 16u);
+
+    /* The channel may stay busy for good after this one; nothing here waits for it, and the release that ends the
+       case must not count against the run. */
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "wait-ended");
+    if (ok) {
+        (void)sceAudioChReserve(channel, 64, PSP_AUDIO_FORMAT_STEREO);
+        (void)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_STEREO);
+        (void)sceAudioSetChannelDataLen(channel, AUC_BLOCK);
+        (void)sceAudioOutput(channel, 0, s_ach_silence);
+        const SceUID thread = auc_wait_start(channel);
+        w[0] = (uint32_t)sceKernelTerminateDeleteThread(thread);
+        w[1] = (uint32_t)sceAudioOutput(channel, 0, s_ach_silence);
+        w[2] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        sceKernelDelayThread(200000);
+        w[3] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        w[4] = (uint32_t)sceAudioOutput(channel, 0, s_ach_silence);
+        w[5] = (uint32_t)sceAudioGetChannelRestLength(channel);
+        w[6] = (uint32_t)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_STEREO);
+        w[7] = (uint32_t)sceAudioSetChannelDataLen(channel, 64);
+        (void)auc_drain(channel);
+        w[8] = (uint32_t)sceAudioChRelease(channel);
+        w[9] = (uint32_t)sceAudioChReserve(channel, 64, PSP_AUDIO_FORMAT_STEREO);
+        w[10] = (uint32_t)sceAudioChRelease(channel);
+        probe_untrack_audio_channel(channel);
+    }
+    ach_record(emulated, "auc-wait-ended", ok, w, 16u);
+}
+
+static void auc_oneshot(int emulated) {
+    /* Channel, samples, format, volume of both sides; the last row has no buffer. */
+    static const int k_auc_oneshot[16][4] = {
+        {0, 64, 0, 0}, {-1, 64, 0, 0}, {8, 64, 0, 0}, {6, 64, 0, 0}, {0, 0, 0, 0}, {0, 100, 0, 0}, {0, 63, 0, 0},
+        {0, 64, 1, 0}, {0, 64, 0, AUC_BAD_VOLUME}, {0, 64, 0, -1}, {8, 0, 0, 0}, {8, 64, 0, AUC_BAD_VOLUME},
+        {0, 0, 1, 0}, {0, 0, 0, AUC_BAD_VOLUME}, {6, 0, 1, 0}, {0, 64, 0, 0}};
+    uint32_t w[16];
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "oneshot");
+    const int held = sceAudioChReserve(6, 64, PSP_AUDIO_FORMAT_STEREO);
+    for (uint32_t i = 0; i < 16u; i++) {
+        w[i] = (uint32_t)sceAudioOneshotOutput(k_auc_oneshot[i][0], k_auc_oneshot[i][1], k_auc_oneshot[i][2],
+                                               k_auc_oneshot[i][3], k_auc_oneshot[i][3],
+                                               i == 15u ? NULL : s_ach_silence);
+        if (w[i] < 8u) (void)auc_drain((int)w[i]);
+    }
+    if (held >= 0) (void)sceAudioChRelease(held);
+    ach_record(emulated, "auc-oneshot", held == 6, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "oneshot-play");
+    w[0] = (uint32_t)sceAudioOneshotOutput(0, AUC_BLOCK, PSP_AUDIO_FORMAT_STEREO, 0, 0, s_ach_silence);
+    w[1] = (uint32_t)sceAudioGetChannelRestLength(0);
+    w[2] = (uint32_t)sceAudioOneshotOutput(0, 64, PSP_AUDIO_FORMAT_STEREO, 0, 0, s_ach_silence);
+    w[3] = (uint32_t)sceAudioGetChannelRestLength(0);
+    w[4] = (uint32_t)sceAudioOutput(0, 0, s_ach_silence);
+    w[5] = (uint32_t)sceAudioChReserve(0, 64, PSP_AUDIO_FORMAT_STEREO);
+    w[6] = (uint32_t)sceAudioGetChannelRestLength(0);
+    if (w[5] == 0u) {
+        w[7] = (uint32_t)sceAudioOutput(0, 0, s_ach_silence);
+        w[8] = (uint32_t)sceAudioChRelease(0);
+    }
+    w[9] = auc_drain(0);
+    w[10] = (uint32_t)sceAudioOneshotOutput(-1, AUC_BLOCK, PSP_AUDIO_FORMAT_STEREO, 0, 0, s_ach_silence);
+    w[11] = (uint32_t)sceAudioOneshotOutput(-1, AUC_BLOCK, PSP_AUDIO_FORMAT_STEREO, 0, 0, s_ach_silence);
+    w[12] = (uint32_t)sceAudioChReserve(-1, 64, PSP_AUDIO_FORMAT_STEREO);
+    if (w[12] < 8u) w[13] = (uint32_t)sceAudioChRelease((int)w[12]);
+    if (w[10] < 8u) {
+        w[14] = (uint32_t)sceAudioChRelease((int)w[10]);
+        w[15] = auc_drain((int)w[10]);
+    }
+    if (w[11] < 8u) (void)auc_drain((int)w[11]);
+    ach_record(emulated, "auc-oneshot-play", 1, w, 16u);
+}
+
+static void auc_second_output(int emulated) {
+    static const int k_lengths[6] = {0, 16, 17, 4111, 4112, -1};
+    static const int k_volumes[5] = {0xffff, 0x10000, 0xfffff, 0x100000, -1};
+    /* Samples, rate, channels. */
+    static const int k_auc_src[16][3] = {
+        {16, 44100, 2}, {17, 44100, 2}, {4111, 44100, 2}, {4112, 44100, 2}, {-1, 44100, 2}, {1024, 44100, 0},
+        {1024, 44100, 3}, {1024, 44100, -1}, {1024, 0, 2}, {1024, 44101, 2}, {1024, 64000, 2}, {16, 44101, 2},
+        {16, 44100, 4}, {1024, 44101, 1}, {1024, 44101, 4}, {1024, 8000, 2}};
+    uint32_t w[16];
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "out2-free");
+    w[0] = (uint32_t)sceAudioOutput2Release();
+    w[1] = (uint32_t)sceAudioOutput2GetRestSample();
+    w[2] = (uint32_t)sceAudioOutput2ChangeLength(64);
+    w[3] = (uint32_t)sceAudioOutput2ChangeLength(16);
+    w[4] = (uint32_t)sceAudioOutput2OutputBlocking(0, s_ach_silence);
+    w[5] = (uint32_t)sceAudioOutput2OutputBlocking(0x100000, s_ach_silence);
+    w[6] = (uint32_t)sceAudioOutput2OutputBlocking(0, NULL);
+    w[13] = 0u;
+    for (uint32_t i = 0; i < 6u; i++) {
+        w[7u + i] = (uint32_t)sceAudioOutput2Reserve(k_lengths[i]);
+        if ((int)w[7u + i] >= 0) w[13] |= (uint32_t)sceAudioOutput2Release();
+    }
+    ach_record(emulated, "auc-out2-free", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "out2-held");
+    w[0] = (uint32_t)sceAudioOutput2Reserve(1024);
+    const int held = (int)w[0] >= 0;
+    if (held) {
+        w[1] = (uint32_t)sceAudioOutput2Reserve(1024);
+        w[2] = (uint32_t)sceAudioOutput2Reserve(16);
+        w[3] = (uint32_t)sceAudioOutput2ChangeLength(16);
+        w[4] = (uint32_t)sceAudioOutput2ChangeLength(4112);
+        w[5] = (uint32_t)sceAudioOutput2ChangeLength(17);
+        w[6] = (uint32_t)sceAudioOutput2ChangeLength(4111);
+        w[7] = (uint32_t)sceAudioOutput2ChangeLength(1024);
+        for (uint32_t i = 0; i < 5u; i++)
+            w[8u + i] = (uint32_t)sceAudioOutput2OutputBlocking(k_volumes[i], s_ach_silence);
+        w[13] = (uint32_t)sceAudioOutput2OutputBlocking(0, NULL);
+        w[14] = (uint32_t)sceAudioSRCChRelease();
+        w[15] = (uint32_t)sceAudioSRCOutputBlocking(0, s_ach_silence);
+        (void)auc_out2_drain();
+    }
+    ach_record(emulated, "auc-out2-held", held, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "out2-play");
+    if (held) {
+        (void)sceAudioOutput2ChangeLength(AUC_BLOCK);
+        w[0] = (uint32_t)sceAudioOutput2OutputBlocking(0, s_ach_silence);
+        w[1] = (uint32_t)sceAudioOutput2GetRestSample();
+        w[2] = (uint32_t)sceAudioOutput2ChangeLength(512);
+        w[3] = (uint32_t)sceAudioOutput2GetRestSample();
+        w[4] = (uint32_t)sceAudioOutput2Release();
+        w[5] = (uint32_t)sceAudioOutput2Reserve(1024);
+        (void)sceAudioOutput2ChangeLength(AUC_BLOCK);
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        w[6] = (uint32_t)sceAudioOutput2OutputBlocking(0, s_ach_silence);
+        w[7] = sceKernelGetSystemTimeLow() - start;
+        w[8] = (uint32_t)sceAudioOutput2GetRestSample();
+        const SceUID thread = auc_wait_start(-2);
+        w[9] = (uint32_t)sceAudioOutput2OutputBlocking(0, s_ach_silence);
+        w[10] = (uint32_t)sceAudioOutput2ChangeLength(1024);
+        w[11] = (uint32_t)sceAudioOutput2Release();
+        auc_wait_join(thread);
+        w[12] = (uint32_t)s_auc_wait.answer;
+        w[13] = auc_out2_drain();
+        w[14] = (uint32_t)sceAudioOutput2Release();
+        w[15] = (uint32_t)sceAudioOutput2Release();
+    }
+    ach_record(emulated, "auc-out2-play", held, w, 16u);
+
+    probe_step(emulated, AUC_CASE, "src-args");
+    for (uint32_t i = 0; i < 16u; i++) {
+        w[i] = (uint32_t)sceAudioSRCChReserve(k_auc_src[i][0], k_auc_src[i][1], k_auc_src[i][2]);
+        if ((int)w[i] >= 0) (void)sceAudioSRCChRelease();
+    }
+    ach_record(emulated, "auc-src-args", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, AUC_CASE, "src-held");
+    w[0] = (uint32_t)sceAudioSRCChReserve(1024, 44100, 2);
+    const int src = (int)w[0] >= 0;
+    if (src) {
+        w[1] = (uint32_t)sceAudioSRCOutputBlocking(0x10000, s_ach_silence);
+        w[2] = (uint32_t)sceAudioSRCOutputBlocking(0xfffff, s_ach_silence);
+        w[3] = (uint32_t)sceAudioSRCOutputBlocking(0x100000, s_ach_silence);
+        w[4] = (uint32_t)sceAudioSRCOutputBlocking(0, NULL);
+        (void)auc_out2_drain();
+        w[5] = (uint32_t)sceAudioOutput2GetRestSample();
+        w[6] = (uint32_t)sceAudioOutput2ChangeLength(16);
+        w[7] = (uint32_t)sceAudioOutput2ChangeLength(1024);
+        w[8] = (uint32_t)sceAudioOutput2OutputBlocking(0, s_ach_silence);
+        (void)auc_out2_drain();
+        w[9] = (uint32_t)sceAudioSRCOutputBlocking(0, s_ach_silence);
+        w[10] = (uint32_t)sceAudioOutput2GetRestSample();
+        w[11] = (uint32_t)sceAudioSRCChRelease();
+        w[12] = (uint32_t)sceAudioOutput2GetRestSample();
+        w[13] = auc_out2_drain();
+        w[14] = (uint32_t)sceAudioOutput2Release();
+        w[15] = (uint32_t)sceAudioSRCChRelease();
+    }
+    ach_record(emulated, "auc-src-held", src, w, 16u);
+}
+
+static void run_audio_calls(int emulated) {
+    auc_regular(emulated);
+    auc_oneshot(emulated);
+    auc_second_output(emulated);
+    const uint32_t done[1] = {s_ach_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    ach_record(emulated, "audio-calls-done", 1, done, 1u);
+    probe_step(emulated, AUC_CASE, "park");
+    probe_teardown(emulated);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
-    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
 #include <pspsascore.h>
 #include <psputility_avmodules.h>
 /* #3413, #5864: what the SAS effects answer to a sound, sample by sample, so that they can be built from it.
@@ -17252,6 +17757,10 @@ static void run_audio_chan(int emulated) {
 
    sas-voice (226): no effect; a voice at pitches between two samples, volumes that round, envelopes of every curve, and
    what is heard around a pause, a key-off, a second key-on, a sound's end and a change of pitch, volume or sound.
+
+   sas-effect (302): which call moves the effect volume and the wet switch towards what is set, and by how much; what
+   an effect starts with and what a second init leaves of it; two voices in the send, four-channel output, and an echo
+   time and a volume changed while the effect sounds. The first three cells have to be the first of a launch.
 
    After SAS_REV_TIME_US from setup, a late cell records 0xfffffffd in out1. An effect cell runs at most
    256 grains, a noise cell 640 and a voice cell 1024 (curve-p1).
@@ -17277,6 +17786,10 @@ static void run_audio_chan(int emulated) {
 #define SAS_REV_CASE "sas-rev"
 #define SAS_REV_TEST_ID "PSP-SAS-009"
 #define SAS_REV_STREAM_RECORDS 1200u
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+#define SAS_REV_CASE "sas-effect"
+#define SAS_REV_TEST_ID "PSP-SAS-013"
+#define SAS_REV_STREAM_RECORDS 480u
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
 #define SAS_REV_CASE "sas-voice"
 #define SAS_REV_TEST_ID "PSP-SAS-012"
@@ -17304,7 +17817,7 @@ _Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_REV_TEST_ID " ca
 
 static SceSasCore s_sas_rev_core __attribute__((aligned(64)));
 static unsigned char s_sas_rev_vag[SAS_REV_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
-static short s_sas_rev_out[SAS_REV_GRAIN * 2u] __attribute__((aligned(64)));
+static short s_sas_rev_out[SAS_REV_GRAIN * 4u] __attribute__((aligned(64)));   /* four planes in sas-effect-raw */
 static uint32_t s_sas_rev_stream[SAS_REV_STREAM_RECORDS * SAS_REV_STREAM_WORDS];
 static uint32_t s_sas_rev_bits, s_sas_rev_records, s_sas_rev_start, s_sas_rev_zero_blocks;
 static char s_sas_rev_lines[SAS_REV_BATCH * SAS_REV_LINE_MAX];
@@ -17420,24 +17933,24 @@ static int sas_rev_init(void) {
 
 #if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
 /* The envelope held at its top, as sas-key does. The first failing answer, or 0. */
-static int sas_rev_envelope(void) {
-    int rc = __sceSasSetADSRmode(&s_sas_rev_core, 0, PSP_SAS_ADSR_EVERYTHING,
+static int sas_rev_envelope(int voice) {
+    int rc = __sceSasSetADSRmode(&s_sas_rev_core, voice, PSP_SAS_ADSR_EVERYTHING,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
     if (rc == 0) {
-        rc = __sceSasSetADSR(&s_sas_rev_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+        rc = __sceSasSetADSR(&s_sas_rev_core, voice, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
                              0x00040000);
     }
-    if (rc == 0) rc = __sceSasSetSL(&s_sas_rev_core, 0, 0x40000000);
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_rev_core, voice, 0x40000000);
     return rc;
 }
 #endif
 
 static int sas_rev_late(void) { return sceKernelGetSystemTimeLow() - s_sas_rev_start > SAS_REV_TIME_US; }
 
-#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
+#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE && PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_EFFECT
 enum { SAS_REV_KEEP, SAS_REV_SAME_TYPE, SAS_REV_OTHER_TYPE, SAS_REV_DRY_AFTER };   /* after eight grains */
 typedef struct {
     const char *name;
@@ -17462,7 +17975,7 @@ static void sas_rev_cell(int emulated, int ok, const SasRevCell *c) {
         sas_rev_note(w, 2u, __sceSasSetVoice(&s_sas_rev_core, 0, s_sas_rev_vag, (int)sizeof(s_sas_rev_vag),
                                             c->sound == SAS_REV_LOUD));
         sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, c->vol_l, c->vol_r, c->send_l, c->send_r));
-        sas_rev_note(w, 4u, sas_rev_envelope());
+        sas_rev_note(w, 4u, sas_rev_envelope(0));
         sas_rev_note(w, 5u, __sceSasRevType(&s_sas_rev_core, (PspSasEffectTypes)c->type));
         sas_rev_note(w, 6u, __sceSasRevParam(&s_sas_rev_core, c->delay, c->feedback));
         sas_rev_note(w, 7u, __sceSasRevEVOL(&s_sas_rev_core, c->evol_l, c->evol_r));
@@ -17516,6 +18029,117 @@ static const SasRevCell k_sas_rev_cells[] = {
     SAS_REV_AB("t7", 7, 32768u), SAS_REV_AB("t8", 8, 8192u), SAS_REV_AB("t4", 4, 12288u), SAS_REV_AB("t3", 3, 12288u),
     SAS_REV_AB("t5", 5, 12288u),
 };
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+/* The calls of a cell in their order, before its sound, and one more before grain 4. SETTLE makes both volumes of the
+   effect exact: a set-up without a type does. */
+enum { SAS_EFFECT_END, SAS_EFFECT_INIT, SAS_EFFECT_TYPE, SAS_EFFECT_PARAM, SAS_EFFECT_EVOL, SAS_EFFECT_VON, SAS_EFFECT_GRAINS };
+typedef struct {
+    int what, a, b;
+} SasEffectCall;
+#define SAS_EFFECT_SETTLE                                                                                           \
+    {SAS_EFFECT_INIT, 0, 0}, {SAS_EFFECT_TYPE, -1, 0}, {SAS_EFFECT_EVOL, 0x1000, 0x1000}, {SAS_EFFECT_VON, 0, 1}
+typedef struct {
+    const char *name;
+    int sound, dry, send, raw, two;
+    SasEffectCall calls[8], later;
+} SasEffectCell;
+static const SasEffectCell k_sas_effect_cells[] = {
+    {"fresh-type", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {{SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"fresh-von", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {{SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"fresh-evol", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {{SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x1000, 0x1000}}, {SAS_EFFECT_END, 0, 0}},
+    {"loud", SAS_REV_LOUD, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-once", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-twice", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-von", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-type", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-param", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_PARAM, 64, 64}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-init", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_INIT, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-grains", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_GRAINS, 8, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-before", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-once", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-twice", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-evol", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_EVOL, 0x1000, 0x1000}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-type", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-grains", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_GRAINS, 8, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"init-echo", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 6, 0}, {SAS_EFFECT_PARAM, 32, 100}, {SAS_EFFECT_INIT, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"init-dry", SAS_REV_CLICK, 0x0400, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_INIT, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"param-later", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 6, 0}, {SAS_EFFECT_PARAM, 64, 64}}, {SAS_EFFECT_PARAM, 32, 100}},
+    {"evol-later", SAS_REV_LOUD, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}},
+    {"raw", SAS_REV_CLICK, 0x0400, 0x1000, 1, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"two-loud", SAS_REV_LOUD, 0x0000, 0x1000, 0, 1, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"send-odd", SAS_REV_LEVEL, 0x0000, 0x0333, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+};
+
+static int sas_effect_call(const SasEffectCall *c) {
+    int rc = 0;
+    switch (c->what) {
+    case SAS_EFFECT_INIT: return sas_rev_init();
+    case SAS_EFFECT_TYPE: return __sceSasRevType(&s_sas_rev_core, (PspSasEffectTypes)c->a);
+    case SAS_EFFECT_PARAM: return __sceSasRevParam(&s_sas_rev_core, c->a, c->b);
+    case SAS_EFFECT_EVOL: return __sceSasRevEVOL(&s_sas_rev_core, c->a, c->b);
+    case SAS_EFFECT_VON: return __sceSasRevVON(&s_sas_rev_core, c->a, c->b);
+    default: break;
+    }
+    for (int g = 0; g < c->a && rc == 0; g++) rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+    return rc;
+}
+
+/* In four-channel output the frames recorded are the left dry one and the left send. */
+static void sas_effect_cell(int emulated, int ok, const SasEffectCell *c) {
+    static short frames[SAS_REV_GRAIN * 2u];
+    char case_id[56];
+    uint32_t w[SAS_REV_WORDS];
+    int most[2] = {0, 0}, room = 1;
+    memset(w, 0, sizeof(w));
+    if (ok && sas_rev_late()) {
+        w[1] = SAS_REV_LATE;
+    } else if (ok) {
+        sas_rev_flush(emulated);
+        probe_step(emulated, SAS_REV_CASE, c->name);
+        sas_rev_sound(c->sound);
+        for (uint32_t i = 0; i < 8u && c->calls[i].what != SAS_EFFECT_END; i++)
+            sas_rev_note(w, 1u + i, sas_effect_call(&c->calls[i]));
+        for (int v = 0; v <= c->two; v++) {
+            sas_rev_note(w, 9u, __sceSasSetVoice(&s_sas_rev_core, v, s_sas_rev_vag, (int)sizeof(s_sas_rev_vag),
+                                                c->sound == SAS_REV_LOUD));
+            sas_rev_note(w, 10u, __sceSasSetVolume(&s_sas_rev_core, v, c->dry, c->dry, c->send, c->send));
+            sas_rev_note(w, 11u, sas_rev_envelope(v));
+        }
+        if (c->raw != 0) sas_rev_note(w, 12u, __sceSasSetOutputmode(&s_sas_rev_core, 1));
+        for (int v = 0; v <= c->two; v++) sas_rev_note(w, 13u, __sceSasSetKeyOn(&s_sas_rev_core, v));
+        w[3] = w[4] = SAS_REV_NONE;
+        w[5] = s_sas_rev_bits;
+        for (uint32_t i = 8u; i < 16u; i++) w[i] = 2166136261u;
+        for (uint32_t g = 0; g < 64u; g++) {
+            if (g == 4u && c->later.what != SAS_EFFECT_END) sas_rev_note(w, 14u, sas_effect_call(&c->later));
+            const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+            if (rc != 0 && w[2] == 0u) w[2] = (uint32_t)rc;
+            for (uint32_t f = 0; f < SAS_REV_GRAIN; f++) {
+                const int l = c->raw != 0 ? s_sas_rev_out[f] : s_sas_rev_out[2u * f];
+                const int r = c->raw != 0 ? s_sas_rev_out[2u * SAS_REV_GRAIN + f] : s_sas_rev_out[2u * f + 1u];
+                uint32_t *hash = &w[8u + g / 8u];
+                *hash = (*hash ^ ((uint32_t)(uint16_t)l | (uint32_t)(uint16_t)r << 16)) * 16777619u;
+                frames[2u * f] = (short)l;
+                frames[2u * f + 1u] = (short)r;
+                if (l == 0 && r == 0) continue;
+                if (w[3] == SAS_REV_NONE) w[3] = g * SAS_REV_GRAIN + f;
+                w[4] = g * SAS_REV_GRAIN + f;
+                if ((l < 0 ? -l : l) > most[0]) most[0] = l < 0 ? -l : l;
+                if ((r < 0 ? -r : r) > most[1]) most[1] = r < 0 ? -r : r;
+            }
+            for (uint32_t b = 0; b < SAS_REV_GRAIN / SAS_REV_BLOCK && w[6] < 4096u; b++) {
+                room = room && sas_rev_put_block(frames + 2u * SAS_REV_BLOCK * b);
+                if (!room) break;
+                w[6] += SAS_REV_BLOCK;
+            }
+        }
+        sas_rev_put_silence();
+        w[7] = (uint32_t)most[0] | (uint32_t)most[1] << 16;
+    }
+    (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-%s", c->name);
+    sas_rev_record(emulated, case_id, ok, w, SAS_REV_WORDS);
+    sas_rev_flush(emulated);
+}
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
 #define SAS_VOICE_PCM_SAMPLES 512u
 static short s_sas_voice_pcm[SAS_VOICE_PCM_SAMPLES] __attribute__((aligned(64)));
@@ -17783,7 +18407,7 @@ static void sas_rev_noise(int emulated, int ok, int value) {
         sas_rev_note(w, 1u, sas_rev_init());
         sas_rev_note(w, 2u, __sceSasSetNoise(&s_sas_rev_core, 0, value));
         sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, 0x1000, 0x1000, 0, 0));
-        sas_rev_note(w, 4u, sas_rev_envelope());
+        sas_rev_note(w, 4u, sas_rev_envelope(0));
         sas_rev_note(w, 9u, __sceSasSetKeyOn(&s_sas_rev_core, 0));
         for (uint32_t g = 0; g < 640u && w[3] < 11u; g++) {
             const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
@@ -17818,6 +18442,9 @@ static void run_sas_rev(int emulated) {
     sas_voice_sounds();
     for (uint32_t i = 0; i < sizeof(k_sas_voice_cells) / sizeof(k_sas_voice_cells[0]); i++)
         sas_voice_cell(emulated, sascore_ok, &k_sas_voice_cells[i]);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+    for (uint32_t i = 0; i < sizeof(k_sas_effect_cells) / sizeof(k_sas_effect_cells[0]); i++)
+        sas_effect_cell(emulated, sascore_ok, &k_sas_effect_cells[i]);
 #else
     for (uint32_t i = 0; i < sizeof(k_sas_rev_cells) / sizeof(k_sas_rev_cells[0]); i++)
         sas_rev_cell(emulated, sascore_ok, &k_sas_rev_cells[i]);
@@ -19974,8 +20601,10 @@ int main(int argc, char *argv[]) {
     run_at3_refusals(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
     run_audio_chan(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CALLS
+    run_audio_calls(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
-    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
     run_sas_rev(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_END
     run_sas_end(emulated); /* ends in probe_teardown, which parks until modstop */

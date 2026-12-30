@@ -232,6 +232,17 @@ void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out)
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);
 /* Tests only: the next pump finds that `ms` more passed since the last one, as after a pause. */
 void nk_lan_host_pause_for_test(NkLanHost *host, uint32_t ms);
+
+/* Tests only: what the last nk_lan_host_stop waited for. */
+typedef struct NkLanHostStopForTest {
+    bool end_checked;    /* the ending loop ran endings_step at least once */
+    bool relay_at_limit; /* the relaying loop reached its limit with work still pending */
+    unsigned end_left;   /* ending connections still open when the wait ended */
+    unsigned end_sleeps; /* sleeps while waiting for ending connections to close */
+    uint64_t spent_ms;   /* real time spent in the stop's waits */
+    uint64_t end_limit_ms;
+} NkLanHostStopForTest;
+void nk_lan_host_last_stop_for_test(NkLanHostStopForTest *out);
 #endif
 
 #ifdef __cplusplus

@@ -272,6 +272,7 @@ successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
 yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
 Windows `routes` has 85 since #6195: it passed in 42.8 and 44.2 minutes with #6159, close to its 50.
+`native_tools` has 120 since #6261: its `gpu` part passed in up to 58.7 minutes, close to its 60.
 A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers. Since #5734 the Windows
 `smoke-ladder-fuzz` group holds 120, its 75 and 45 for the package tests its `smoke` part runs nightly and on a manual run.

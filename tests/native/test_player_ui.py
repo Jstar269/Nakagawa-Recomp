@@ -888,6 +888,8 @@ def compute_effective_timeout(
         naming the phase it last saw, when timeout_ms passes first.
       - WAIT_ONLINE_CHECK=<timeout_ms>: after CHECK NOW, waits until every line of Check
         online features has its answer and that is drawn.
+      - WAIT_READY=<timeout_ms>: waits until a frame drawn after it is laid out and every
+        NK_UI_BUTTON_FINAL button on that frame accepts a press begun now.
       - WAIT_NEWS=<ready or failed>,<timeout_ms>: waits for the news worker's result.
       - WAIT_REPORT=<phase>,<timeout_ms>: waits for the Problem report phase number.
       - WAIT_MUSIC=<state>,<timeout_ms>: waits until the launcher music is in <state>, by
@@ -914,7 +916,7 @@ def compute_effective_timeout(
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
                 pass
-        elif ev.startswith(("WAIT_OUTDATED_SCAN=", "WAIT_ONLINE_CHECK=")):
+        elif ev.startswith(("WAIT_OUTDATED_SCAN=", "WAIT_ONLINE_CHECK=", "WAIT_READY=")):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -5923,7 +5925,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          "has a credential store")
 
     # An answer that can't be undone counts a press once its question has shown for a second.
-    FINAL_WAIT = "WAIT_MS=1300"
+    FINAL_WAIT = "WAIT_READY=5000"
     # For a press that has to be early: the button's second lasts a minute, so a busy machine that
     # draws the page slowly is no late press.
     STILL_EARLY = {"NK_UI_TEST_FINAL_WAIT_MS": "60000"}
@@ -16052,7 +16054,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 expected = [download, cancel] + ([] if case == "asked" else [download])
                 self.assertEqual(focus[-len(expected):], expected, "the question opens on Cancel")
         _, steps, requests = self.update_run(
-            "updates", asks + ("WAIT_MS=1200", "KEY_LEFT", "KEY_RETURN",
+            "updates", asks + (self.FINAL_WAIT, "KEY_LEFT", "KEY_RETURN",
                                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}"),
             {}, env_extra={"NK_UI_TEST_CONNECTION_MAY_CHARGE": "1"})
         self.assertEqual([step["update"] for step in steps], ["available", "downloaded"])
@@ -16288,6 +16290,69 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert named is not None, run["stderr"]
                 self.assertIn(late, named[1].split(","))
                 self.assertNotIn("wait_ms result=PASS", str(run["stdout"]))
+
+    def test_wait_ms_ends_on_slow_frames_and_waits_for_a_running_check(self) -> None:
+        """#6280: with slow frames the periodic 2 s re-check kept restarting before two quiet frames
+        passed, so WAIT_MS timed out on build_check. WAIT_MS now waits only for checks from rounds
+        already running or queued when its time ended, and the 2 s timer resets when a check ends."""
+        with self.subTest(case="slow_frames_1500ms"):
+            run = self.next_ui_run(
+                "ready", ("WAIT_MS=100",), post_build_ready=True,
+                env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "1500",
+                           "NK_UI_TEST_WAIT_LATE_LIMIT_MS": "10000"})
+            stdout = str(run["stdout"])
+            before_pass = stdout[:stdout.index("wait_ms result=PASS")]
+            self.assertIn("selected_runtime=1", before_pass)
+            frames_before = parse_frames(before_pass)
+            self.assertEqual(frames_before[-1]["package_status_thread_attempts"], "1")
+        with self.subTest(case="slow_frames_wait_for_running_check"):
+            run = self.next_ui_run(
+                "ready", ("WAIT_MS=100",), post_build_ready=True,
+                env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "1500",
+                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "4000",
+                           "NK_UI_TEST_WAIT_LATE_LIMIT_MS": "10000"})
+            stdout = str(run["stdout"])
+            before_pass = stdout[:stdout.index("wait_ms result=PASS")]
+            self.assertIn("selected_runtime=1", before_pass)
+            frames_before = parse_frames(before_pass)
+            self.assertEqual(frames_before[-1]["package_status_thread_attempts"], "1")
+            self.assertGreaterEqual(int(frames_before[-1]["ticks_ms"]), 4000)
+        with self.subTest(case="slow_frames_2500ms_ignores_later_round"):
+            run = self.next_ui_run(
+                "ready", ("WAIT_MS=100",), post_build_ready=True,
+                env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "2500",
+                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "500",
+                           "NK_UI_TEST_WAIT_LATE_LIMIT_MS": "12000"})
+            stdout = str(run["stdout"])
+            before_pass = stdout[:stdout.index("wait_ms result=PASS")]
+            self.assertIn("selected_runtime=1", before_pass)
+            frames_before = parse_frames(before_pass)
+            self.assertGreaterEqual(int(frames_before[-1]["package_status_thread_attempts"]), 2)
+
+    def test_wait_ready_waits_on_slow_frames_and_fails_when_still_early(self) -> None:
+        """#6233: NK_UI_BUTTON_FINAL counts from its second frame and dates a press by the frame
+        before it, so a fixed WAIT_MS=1300 can press too early when frames are slow. WAIT_READY
+        waits until every final button drawn accepts a press begun now, and fails by name when
+        its timeout expires while one is still inside its first second."""
+        with self.subTest(case="update_download_slow_frames"):
+            run, steps, requests = self.update_run(
+                "updates", self.UPDATE_TO_DOWNLOAD + (
+                    f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}",),
+                {}, env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "400"})
+            self.assertEqual([step["update"] for step in steps], ["available", "downloaded"],
+                             run["stdout"])
+            self.assertEqual(len(requests), 5, "the release and its four files, each once")
+            self.assertIn("[PLAYER_UI_TEST] wait_ready result=PASS", str(run["stdout"]))
+        with self.subTest(case="times_out_while_still_early"):
+            run, steps, requests = self.update_run(
+                "updates", ("WAIT_MS=200", "KEY_RETURN",
+                            f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}",
+                            "WAIT_READY=300"),
+                {}, env_extra=self.STILL_EARLY, expect_failure=True, timeout=60)
+            self.assertEqual([step["update"] for step in steps], ["available"])
+            self.assertEqual(requests, [UPDATE_RELEASES_URL])
+            self.assertIn("[PLAYER_UI_TEST] wait_ready result=FAIL", str(run["stderr"]))
+            self.assertNotIn("[PLAYER_UI_TEST] wait_ready result=PASS", str(run["stdout"]))
 
     def test_wait_ms_also_waits_for_a_copy_of_saves_and_a_removal(self) -> None:
         """#6269: a script that ended while a save was copied or a game removed closed the launcher,

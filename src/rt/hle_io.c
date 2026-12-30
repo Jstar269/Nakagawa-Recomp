@@ -1402,6 +1402,7 @@ static uint32_t ms0_dot_entries(const char *path, SrVfsDirList *list) {
 static uint32_t h_io_dopen_path(const char *path) {
     if (!path) return 0x80010016u;
     if (io_iolog_on()) nk_guest_log("HLE_IoDopen: path='%s'\n", path);
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     if (io_path_equals_ci(path, "disc0:")) return 0x80010016u;
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE) {
@@ -2157,6 +2158,7 @@ static uint32_t h_IoDevctl(CpuState *s) {
                       strcmp(device, "mscmhc0:") == 0 ||
                       strcmp(device, "memstick:") == 0;
     if (!is_memstick) {
+        if (!io_path_device_known(device)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
         hle_note_devctl_refusal(device, A1, IO_DEVCTL_ERROR_UNSUPPORTED);
         return IO_DEVCTL_ERROR_UNSUPPORTED;
     }
@@ -2282,8 +2284,6 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     s_closed_async_state[fd] = IO_ASYNC_IDLE;
     return 0u;
 }
-
-static int io_path_device_known(const char *path);
 
 static uint32_t h_IoOpenAsync(CpuState *s) {
     char path[512];
@@ -2866,11 +2866,12 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
  * number; a path without a device counts too. Two records answer for a name that is no device
  * (PSPAutotests io/file/file.expected "Bad device", PSP-HLE-IO-NAMES-001 io-openasync-device);
  * none covers a write to the other devices named here, so they keep the answers they had. */
-static int io_path_device_known(const char *path) {
+int io_path_device_known(const char *path) {
     static const char *const names[] = {
         "ms", "fatms", "msfat", "msstor", "disc", "umd", "isofs", "flash", "flashfat", "lflash",
         "host", "usbhost", "irda", "tty",
     };
+    if (!path) return 0;
     const size_t device = strcspn(path, ":/\\");
     if (device == 0u || path[device] != ':') return 1;
     const size_t stem = strcspn(path, "0123456789:");
@@ -3604,6 +3605,7 @@ static uint32_t h_IoGetstat(CpuState *s) {
     if (path_rc == 0x80010002u) return path_rc;  /* Above the device root (#5619). */
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     if (io_raw_device_path(path) != IO_RAW_DEVICE_NONE)
         return hle_io_raw_device_boundary(IO_RAW_BOUNDARY_GETSTAT,
                                           "sceIoGetstat", path, UINT32_MAX);

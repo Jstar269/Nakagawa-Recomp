@@ -46211,6 +46211,145 @@ static void test_save_recovery_refused_notice(void) {
     save_refused_expect(app, expected, "one refused save with no kept name: some of its saves");
     save_refused_dismiss(app);
     g_player_state_test_save_refused_rows_max = SIZE_MAX;
+
+    /* #6249: ten thousand distinct names, each reported twice, stay well under linear-scan
+     * comparisons (100,000,000 before, ~24,565 with the index), keep each name once, and drop
+     * recovered names cleanly when the last row swaps into the removed slot.
+     * MUTANT: player_consume_savedata_event_line scans app->save_refused instead of the index --
+     * g_player_state_test_save_refused_compares reaches 100,000,000.
+     * MUTANT: a duplicate refused line is appended -- save_refused_count is 20,000, not 10,000.
+     * MUTANT: recovery breaks a probe chain or skips updating the swapped last row's index --
+     * NKLIST09999 is not the lone name left after recovering 0..9998. */
+    {
+        static const size_t many_total = 10000u;
+        char many_names[256];
+        char many_expected[768];
+        for (int phase = 0; phase < 2; ++phase) {
+            app->is_game_running = false;
+            assert(player_app_launch_begin(app, 0, work));
+            assert(player_app_launch_finish(app, work));
+            FILE *event_file = nk_fopen_utf8(app->boot_event_file_path, "wb");
+            assert(event_file != NULL);
+            assert(fputs("BOOT_EVENT phase=window_ready t_ns=100\n", event_file) >= 0);
+            for (size_t k = 0u; k < many_total; ++k) {
+                const unsigned long held = (unsigned long)(k + 1u);
+                assert(fprintf(event_file,
+                               "BOOT_EVENT phase=savedata_recovery_refused save=NKLIST%05lu "
+                               "refused=%lu\n"
+                               "BOOT_EVENT phase=savedata_recovery_refused save=NKLIST%05lu "
+                               "refused=%lu\n",
+                               (unsigned long)k, held, (unsigned long)k, held) > 0);
+            }
+            if (phase == 1) {
+                for (size_t k = 0u; k + 1u < many_total; ++k) {
+                    const unsigned long left = (unsigned long)(many_total - k - 1u);
+                    assert(fprintf(event_file,
+                                   "BOOT_EVENT phase=savedata_recovered save=NKLIST%05lu "
+                                   "refused=%lu\n"
+                                   "BOOT_EVENT phase=savedata_recovered save=NKLIST%05lu "
+                                   "refused=%lu\n",
+                                   (unsigned long)k, left, (unsigned long)k, left) > 0);
+                }
+            }
+            assert(fclose(event_file) == 0);
+            g_player_state_test_save_refused_compares = 0u;
+            assert(player_app_child_window_ready(app));
+            assert(app->is_game_running);
+            const size_t min_compares = phase == 0 ? many_total : many_total * 2u - 1u;
+            const size_t max_compares = phase == 0 ? many_total * 2u * 4u : many_total * 4u * 4u;
+            if (g_player_state_test_save_refused_compares < min_compares ||
+                g_player_state_test_save_refused_compares > max_compares) {
+                fprintf(stderr,
+                        "[PLAYER_STATE_TEST] FAIL refused-save lookup phase %d took %lu "
+                        "comparisons (want %lu..%lu)\n",
+                        phase, (unsigned long)g_player_state_test_save_refused_compares,
+                        (unsigned long)min_compares, (unsigned long)max_compares);
+                exit(1);
+            }
+            assert(app->save_refused_count == (phase == 0 ? many_total : 1u));
+            player_app_stop_game(app);
+            if (phase == 0) {
+                n = snprintf(many_names, sizeof(many_names),
+                             "NKLIST00000, NKLIST00001, NKLIST00002, NKLIST00003"
+                             NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT),
+                             (unsigned long)(many_total - 4u));
+                assert(n > 0 && (size_t)n < sizeof(many_names));
+                save_refused_notice_for(many_expected, sizeof(many_expected), title, many_names);
+                save_refused_expect(app, many_expected,
+                                    "10,000 refused saves twice each: four named and 9,996 more");
+            } else {
+                save_refused_notice_for(many_expected, sizeof(many_expected), title, "NKLIST09999");
+                save_refused_expect(app, many_expected,
+                                    "9,999 of 10,000 recovered: the last one is named alone");
+            }
+            save_refused_dismiss(app);
+        }
+
+        /* #6249 wrap-around deletion in the 16-slot initial index: NKWRAP14, NKWRAP58 and
+         * NKWRAP61 hash to slot 15 (FNV-1a 32-bit 0x139e38ef, 0x9fa80faf, 0x16a07c3f), while
+         * NKWRAP11 and NKWRAP28 hash to slot 0 (0x0e9e3110, 0x9596b6d0), forming a probe chain
+         * across 15 -> 0 -> 1 -> 2 -> 3. Recovering NKWRAP14 must leave NKWRAP11 at slot 0 and
+         * shift NKWRAP58, NKWRAP28 and NKWRAP61 across the wrap boundary. */
+        save_refused_run(app, work,
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKWRAP14 refused=1\n"
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKWRAP11 refused=2\n"
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKWRAP58 refused=3\n"
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKWRAP28 refused=4\n"
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKWRAP61 refused=5\n"
+                         "BOOT_EVENT phase=savedata_recovered save=NKWRAP14 refused=4\n"
+                         "BOOT_EVENT phase=savedata_recovered save=NKWRAP58 refused=3\n"
+                         "BOOT_EVENT phase=savedata_recovered save=NKWRAP11 refused=2\n"
+                         "BOOT_EVENT phase=savedata_recovered save=NKWRAP28 refused=1\n"
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKWRAP61 refused=1\n");
+        assert(app->save_refused_count == 1u);
+        player_app_stop_game(app);
+        save_refused_notice_for(many_expected, sizeof(many_expected), title, "NKWRAP61");
+        save_refused_expect(app, many_expected,
+                            "wrap-around deletion keeps remaining names findable and deduplicated");
+        save_refused_dismiss(app);
+
+        /* #6249 index OOM fallback: with no memory for the index at all (cap_max = 0), or when
+         * the 16-slot index cannot grow to 32 and must drop before filling its 16th slot
+         * (cap_max = 16 with 18 saves), the linear-scan fallback keeps the exact same result. */
+        static const struct {
+            size_t cap_max;
+            size_t total;
+            const char *last_name;
+        } oom_cases[] = {
+            {0u, 5u, "NKOOM04"},
+            {16u, 18u, "NKOOM17"},
+        };
+        for (size_t c = 0u; c < sizeof(oom_cases) / sizeof(oom_cases[0]); ++c) {
+            g_player_state_test_save_refused_index_cap_max = oom_cases[c].cap_max;
+            events[0] = '\0';
+            for (size_t k = 0u; k < oom_cases[c].total; ++k) {
+                n = snprintf(name, sizeof(name), "NKOOM%02lu", (unsigned long)k);
+                assert(n > 0 && (size_t)n < sizeof(name));
+                save_refused_append(events, 32768u, "savedata_recovery_refused", name,
+                                    (unsigned long)(k + 1u));
+                save_refused_append(events, 32768u, "savedata_recovery_refused", name,
+                                    (unsigned long)(k + 1u));
+            }
+            for (size_t k = 0u; k + 1u < oom_cases[c].total; ++k) {
+                n = snprintf(name, sizeof(name), "NKOOM%02lu", (unsigned long)k);
+                assert(n > 0 && (size_t)n < sizeof(name));
+                save_refused_append(events, 32768u, "savedata_recovered", name,
+                                    (unsigned long)(oom_cases[c].total - k - 1u));
+                save_refused_append(events, 32768u, "savedata_recovered", name,
+                                    (unsigned long)(oom_cases[c].total - k - 1u));
+            }
+            save_refused_run(app, work, events);
+            assert(app->save_refused_index == NULL && app->save_refused_index_cap == 0u);
+            assert(app->save_refused_count == 1u);
+            player_app_stop_game(app);
+            save_refused_notice_for(many_expected, sizeof(many_expected), title,
+                                    oom_cases[c].last_name);
+            save_refused_expect(app, many_expected,
+                                "index OOM falls back to linear scan with exact result");
+            save_refused_dismiss(app);
+        }
+        g_player_state_test_save_refused_index_cap_max = SIZE_MAX;
+    }
 #else
     printf("[PLAYER_STATE_TEST] refused saves with no memory for their names NOT_RUN: built "
            "without NK_PLAYER_STATE_TEST_SEAMS\n");
