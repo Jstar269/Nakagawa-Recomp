@@ -971,6 +971,13 @@ in its destination register before the delay slot can read it. Where only some w
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
 interpreter does, and the move is a load only when the way taken loaded it (#5961).
 
+With guest coroutines (#4937), a longjmp finds the smallest call entry `$sp` above the restored
+`$sp`, taking the innermost tie. A yield that leaves a body entered by `jalr` on another stack
+keeps its linked calls on the thread. Only the innermost saved PC and `$sp` together resume it.
+The interpreter runs each continuation in turn until the body returns or yields again. Reusing
+the stack top retires its old calls before the next lookup. A direct state refuses a thread
+with a `suspended-stack`.
+
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
 runs at the live SP. An interpreted body entered by a computed step leaves the same way

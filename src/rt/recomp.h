@@ -2275,6 +2275,7 @@ typedef struct SrAotReturnBoundary {
  * import, or at a loop's edge) has the interpreter's own frame on the host stack, which nothing describes.
  * Only a refusal's text reads this. */
 #define SR_BOUNDARY_INTERPRETED 0x40u
+#define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2290,6 +2291,7 @@ typedef struct {
     uint32_t drain_body;       /* the innermost such body, in a build with resume points */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
     SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
+    struct SrSuspendedStack *suspended;
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.
@@ -2351,10 +2353,12 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target);
 
 /* 1 when `target` is the resume PC of a live linked call of `s` above the floor whose callee
  * entry $sp is at or below `sp`: an interpreted `jr $ra` there returns past the call the
- * interpreter runs for, to that call's caller (#2016). */
+ * interpreter runs for, to that call's caller (#2016). A restored suspended
+ * $sp also hands back for the caller to check its PC (#4937). */
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp);
 
-/* 1 when a callback or interrupt handler runs and `sp` is in a frame of the code it interrupted.
+/* 1 when a stack switch returns to its parent, or a callback or interrupt
+ * handler runs and `sp` is in a frame of the code it interrupted.
  * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
  * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
  * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
@@ -2437,6 +2441,7 @@ typedef enum SrResumeStatus {
     SR_RESUME_NO_RESUME_POINT,     /* "no-resume-point": the body has no such point */
     SR_RESUME_POINT_KIND,          /* "resume-point-kind": a call point innermost, or a park below a frame */
     SR_RESUME_BUSY,                /* "resume-busy": the fiber already holds call records or a transfer */
+    SR_RESUME_SUSPENDED_STACK,     /* "suspended-stack": a guest coroutine is waiting to resume */
 } SrResumeStatus;
 
 const char *sr_resume_status_name(SrResumeStatus status);

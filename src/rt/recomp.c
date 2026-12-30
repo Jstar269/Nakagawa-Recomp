@@ -2663,10 +2663,27 @@ static size_t sr_aot_return_boundary_floor;
  * not show one opened before the fiber's first call record. */
 static size_t sr_aot_return_boundary_scopes_live;
 
+/* Only linked calls supply these pairs. The guest saves the registers itself (#4937). */
+typedef struct SrSuspendedStack {
+    struct SrSuspendedStack *next;
+    CpuState *state;
+    size_t count;
+    struct { uint32_t pc, sp; } calls[];  /* outermost first, like the live records */
+} SrSuspendedStack;
+
+static SrSuspendedStack *suspended;
+
+static void drop_stack(SrSuspendedStack **link) {
+    SrSuspendedStack *old = *link;
+    *link = old->next;
+    free(old);
+}
+
 void sr_aot_return_boundaries_reset(void) {
 #ifdef SR_VERIFY
     sr_verify_abandon("boundary-reset");
 #endif
+    while (suspended) drop_stack(&suspended);
     sr_aot_return_boundary_depth = 0u;
     sr_aot_return_boundary_top = NULL;
     sr_aot_return_boundary_floor = 0u;
@@ -2690,7 +2707,9 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
         sr_tail_drain_body,
         sr_aot_return_boundary_scopes_live,
         other->module_bases,
+        suspended,
     };
+    suspended = other->suspended;
     if (sr_module_shared_count != 0u) sr_module_bases_swap(&active.module_bases);
     sr_tail_drains_live = other->drains_live;
     sr_tail_drain_body = other->drain_body;
@@ -2710,6 +2729,7 @@ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
                 "SEMANTIC_BOUNDARY: AOT_RETURN_STACK_LIFETIME: refused to free the active boundary stack\n");
         return;
     }
+    while (stack->suspended) drop_stack(&stack->suspended);
     free(stack->boundaries);
     memset(stack, 0, sizeof(*stack));
 }
@@ -2718,6 +2738,9 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
                                         uint32_t end) {
     const SrAotReturnBoundary *records = stack ? stack->boundaries : sr_aot_return_boundaries;
     const size_t depth = stack ? stack->depth : sr_aot_return_boundary_depth;
+    for (const SrSuspendedStack *p = stack ? stack->suspended : suspended; p; p = p->next)
+        for (size_t i = 0; i < p->count; i++)
+            if (p->calls[i].pc >= start && p->calls[i].pc < end) return 1;
     for (size_t k = 0; k < depth; k++)
         if (records[k].has_resume_pc && !records[k].unwinding && records[k].resume_pc >= start &&
             records[k].resume_pc < end)
@@ -2858,7 +2881,61 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target) {
     return 1;
 }
 
+/* The tightest frame wins, including the call that just returned. A second stack
+ * can be above or below the first. Equal entries belong to the innermost call. */
+static size_t live_frame(const CpuState *s, size_t depth, uint32_t sp) {
+    size_t best = 0;
+    for (size_t i = depth; i > sr_aot_return_boundary_floor; i--) {
+        const SrAotReturnBoundary *call = &sr_aot_return_boundaries[i - 1u];
+        if (call->state != s || !call->has_resume_pc) break;
+        if (call->call_sp > sp && (!best || call->call_sp < sr_aot_return_boundaries[best - 1u].call_sp))
+            best = i;
+        if (call->dispatch_owned) break;
+    }
+    return best;
+}
+
+/* Resume calls the new body by jalr after replacing $sp. A normal longjmp
+ * abandons a call made at the restored $sp. It has no stack to keep. */
+static size_t switched_stack(size_t first, size_t depth, uint32_t sp) {
+    if (!first) return 0;
+    if (first < depth && (sr_aot_return_boundaries[first].flags & SR_BOUNDARY_RESUMING))
+        first++;
+    if (first >= depth) return 0;
+    const SrAotReturnBoundary *body = &sr_aot_return_boundaries[first];
+    const uint32_t pc = body->resume_pc - 8u;
+    if (body->call_sp == sp || !sr_inrange_n(pc, 4u) || !sr_exec_span_owns_fetch(pc)) return 0;
+    return (MEM_R32(pc) & 0xfc1fffffu) == 0x0000f809u ? first : 0;  /* jalr $ra, rs */
+}
+
+/* Reusing a stack top supersedes its old calls. Do this lazily at the first
+ * nonlocal return, before any lookup, so ordinary calls pay nothing. The
+ * just-popped call includes Load at the top of a body that finished. */
+static void forget_reused_stacks(CpuState *s) {
+    if (sr_aot_return_boundary_scopes_live || sr_guest_lane_hold.held) return;
+    SrSuspendedStack **link = &suspended;
+    while (*link) {
+        SrSuspendedStack *p = *link;
+        size_t i = 0;
+        while (i <= sr_aot_return_boundary_depth &&
+               sr_aot_return_boundaries[i].call_sp != p->calls[0].sp) i++;
+        if (p->state == s && i <= sr_aot_return_boundary_depth) drop_stack(link);
+        else link = &p->next;
+    }
+}
+
+/* An exact stack match reserves this return for its saved PC. A different
+ * target here cannot be a longjmp to a thread frame higher in memory. */
+static SrSuspendedStack **saved_call(CpuState *s, uint32_t sp) {
+    for (SrSuspendedStack **link = &suspended; *link; link = &(*link)->next) {
+        SrSuspendedStack *p = *link;
+        if (p->state == s && p->calls[p->count - 1u].sp == sp) return link;
+    }
+    return NULL;
+}
+
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp) {
+    if (saved_call(s, sp)) return 1;
     for (size_t index = sr_aot_return_boundary_depth; index > sr_aot_return_boundary_floor;
          index--) {
         const SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
@@ -2873,6 +2950,10 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
 
 int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp) {
     const size_t floor = sr_aot_return_boundary_floor;
+    /* A stack switch also has to leave the interpreter before it runs the
+     * parent's code. Otherwise the yield loses its linked calls. */
+    const size_t depth = sr_aot_return_boundary_depth;
+    if (depth > floor && switched_stack(live_frame(s, depth, sp), depth - 1u, sp)) return 1;
     /* The interrupted code's outermost call bounds its stack: a handler may switch to another. */
     if (floor == 0u || sr_aot_return_boundaries[0].state != s ||
         sr_aot_return_boundaries[0].call_sp < sp) {
@@ -2957,55 +3038,76 @@ uint64_t sr_aot_return_unwind_count(void) { return s_aot_return_unwinds; }
 
 static int sr_aot_return_boundary_unwind_to(CpuState *s, uint32_t target) {
     const size_t depth = sr_aot_return_boundary_depth;
+    size_t match = 0;
     for (size_t index = depth; index > sr_aot_return_boundary_floor; index--) {
-        SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
-        if (enclosing->state != s) return 0;
-        if (enclosing->has_resume_pc && enclosing->resume_pc == target) {
-            for (size_t abandoned = index; abandoned < depth; abandoned++)
-                sr_aot_return_boundaries[abandoned].unwinding = 1u;
-            enclosing->observed_target = UINT64_C(0x100000000) | target;
-            enclosing->unwinding = 2u;  /* the unwind ends here */
-            s_aot_return_unwinds++;
-            return 1;
+        const SrAotReturnBoundary *call = &sr_aot_return_boundaries[index - 1u];
+        if (call->state != s) break;
+        if (call->has_resume_pc && call->resume_pc == target) {
+            if (call->call_sp == s->r[29]) {
+                match = index;
+                break;
+            }
+            /* #1034 may restore the callee's entry $sp. Only a unique PC
+             * identifies that caller without an exact stack match. */
+            if (match) match = SIZE_MAX;
+            else match = index;
         }
-        if (enclosing->dispatch_owned) return 0;
+        if (call->dispatch_owned) break;
     }
-    return 0;
+    if (match == SIZE_MAX) return -1;
+    if (!match) return 0;
+    for (size_t i = match; i < depth; i++) sr_aot_return_boundaries[i].unwinding = 1u;
+    SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[match - 1u];
+    enclosing->observed_target = UINT64_C(0x100000000) | target;
+    enclosing->unwinding = 2u;  /* the unwind ends here */
+    s_aot_return_unwinds++;
+    return 1;
 }
 
-/* A guest `jr $ra` into the body of a live frame: longjmp. It reloads a frame's callee-saved
- * registers, $sp and $ra from a jmp_buf and returns to the word after the setjmp call that
- * filled it, a call that has long since returned, so no live linked call resumes there.
- * The frame it returns into is running again inside the innermost live linked call whose
- * callee entry $sp lies above the restored $sp; every call above that one is dead. Those
- * are abandoned as sr_aot_return_boundary_unwind_to abandons them, and that call's own end
- * runs the target as its continuation (sr_aot_return_boundary_end). The callee that
- * returned must have left its own frame: a jump within it is not a return. Never crosses a
- * callback or interrupt floor or an unchecked dispatch_call frame. A frame no linked call
- * encloses (an interpreted function the host entered, which has no record) has no
- * continuation to run in, so a longjmp into it stays the named mismatch stop. */
-static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
-                                                    const SrAotReturnBoundary *returned,
-                                                    uint32_t target) {
-    const uint32_t sp = s->r[29];
-    if (returned->call_sp > sp) return 0;
-    const size_t depth = sr_aot_return_boundary_depth;
-    for (size_t index = depth; index > sr_aot_return_boundary_floor; index--) {
-        SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
-        if (enclosing->state != s) return 0;
-        if (enclosing->call_sp > sp) {
-            if (!enclosing->has_resume_pc) return 0;
-            for (size_t abandoned = index; abandoned < depth; abandoned++)
-                sr_aot_return_boundaries[abandoned].unwinding = 1u;
-            enclosing->observed_target = UINT64_C(0x100000000) | target;
-            enclosing->unwinding = 3u;  /* its callee runs again from the target */
-            enclosing->resume_sp = sp;
-            s_aot_return_unwinds++;
-            return 1;
-        }
-        if (enclosing->dispatch_owned) return 0;
+static int suspend_stack(CpuState *s, size_t first, size_t depth) {
+    /* Include the call of Swap, just popped but still in its slot. */
+    const size_t count = depth - first + 1u;
+    size_t room = SR_RESUME_MAX_FRAMES;
+    for (SrSuspendedStack *p = suspended; p; p = p->next) room -= p->count;
+    SrSuspendedStack *saved = count <= room
+        ? malloc(sizeof(*saved) + count * sizeof(*saved->calls)) : NULL;
+    if (!saved) {
+        fprintf(stderr, "SEMANTIC_BOUNDARY: AOT_SUSPENDED_STACK_UNAVAILABLE: "
+                        "cannot keep %zu guest calls (%zu slots left)\n", count, room);
+        aot_return_stop(s, "aot-suspended-stack-unavailable", s->pc);
+        return 0;
     }
-    return 0;
+    saved->state = s;
+    saved->count = count;
+    for (size_t i = 0; i < count; i++) {
+        const SrAotReturnBoundary *call = &sr_aot_return_boundaries[first + i];
+        saved->calls[i].pc = call->resume_pc;
+        saved->calls[i].sp = call->call_sp;
+    }
+    saved->next = suspended;
+    suspended = saved;
+    return 1;
+}
+
+/* Longjmp into a live frame. A yield also leaves the body's stack behind.
+ * A callback or the speculative COSIM lane cannot park or take a thread's stack. */
+static int sr_aot_return_boundary_resume_live_frame(CpuState *s, uint32_t target) {
+    const uint32_t sp = s->r[29];
+    const size_t depth = sr_aot_return_boundary_depth;
+    const size_t index = live_frame(s, depth + 1u, sp);
+    if (!index || index > depth) return 0;
+    const size_t first = switched_stack(index, depth, sp);
+    if (first) {
+        if (sr_aot_return_boundary_scopes_live || sr_guest_lane_hold.held) return 0;
+        if (!suspend_stack(s, first, depth)) return 1;
+    }
+    for (size_t i = index; i < depth; i++) sr_aot_return_boundaries[i].unwinding = 1u;
+    SrAotReturnBoundary *enclosing = &sr_aot_return_boundaries[index - 1u];
+    enclosing->observed_target = UINT64_C(0x100000000) | target;
+    enclosing->unwinding = 3u;  /* its callee runs again from the target */
+    enclosing->resume_sp = sp;
+    s_aot_return_unwinds++;
+    return 1;
 }
 
 /* The call that ends now: the top record, or NULL once its loss was reported as fatal. */
@@ -3088,6 +3190,43 @@ static void sr_aot_return_boundary_run_live_frame(CpuState *s, SrAotReturnBounda
     }
 }
 
+/* Put the outer calls back above Load. Each linked return runs the next
+ * continuation in this loop. A new yield unwinds these records too, so it
+ * saves the whole remaining chain without nesting another host frame. */
+static int resume_stack(CpuState *s, SrSuspendedStack **link) {
+    const size_t base = sr_aot_return_boundary_depth;
+    SrSuspendedStack *saved = *link;
+    SrAotReturnBoundary *load = &sr_aot_return_boundaries[base];
+    load->flags = SR_BOUNDARY_RESUMING;
+    load->observed_target = 0u;
+    sr_aot_return_boundary_top = load;
+    sr_aot_return_boundary_depth++;
+    for (size_t i = 0; i + 1u < saved->count; i++) {
+        const uint32_t pc = saved->calls[i].pc;
+        if (sr_aot_return_boundary_depth == sr_aot_return_boundary_capacity &&
+            sr_aot_return_boundary_grow(s, pc - 8u, pc)) return 1;
+        sr_aot_return_boundary_top = &sr_aot_return_boundaries[sr_aot_return_boundary_depth++];
+        *sr_aot_return_boundary_top = (SrAotReturnBoundary){
+            .state = s, .has_resume_pc = 1u, .resume_pc = pc, .call_sp = saved->calls[i].sp };
+    }
+    uint32_t pc = saved->calls[saved->count - 1u].pc;
+    uint32_t sp = s->r[29];
+    drop_stack(link);
+    int left = 0;
+    while (sr_aot_return_boundary_depth > base) {
+        SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+        if (!left) {
+            call->observed_target = UINT64_C(0x100000000) | pc;
+            call->resume_sp = sp;
+            call->unwinding = 3u;
+        }
+        pc = call->resume_pc;
+        sp = call->call_sp;
+        left = sr_aot_return_boundary_end(s);
+    }
+    return left;
+}
+
 int sr_aot_return_boundary_end(CpuState *s) {
     SrAotReturnBoundary *boundary = sr_aot_return_boundary_ending(s);
     if (boundary == NULL) return 1;
@@ -3124,11 +3263,20 @@ int sr_aot_return_boundary_end(CpuState *s) {
 
     const uint32_t actual_target = (uint32_t)boundary->observed_target;
     if (actual_target == boundary->resume_pc) return 0;
-    if (!boundary->dispatch_owned && sr_aot_return_boundary_unwind_to(s, actual_target))
-        return 1;
-    if (!boundary->dispatch_owned &&
-        sr_aot_return_boundary_resume_live_frame(s, boundary, actual_target))
-        return 1;
+    if (!boundary->dispatch_owned) {
+        if (suspended) forget_reused_stacks(s);
+        SrSuspendedStack **link = saved_call(s, s->r[29]);
+        if (link) {
+            const SrSuspendedStack *p = *link;
+            if (!sr_aot_return_boundary_scopes_live && !sr_guest_lane_hold.held &&
+                p->calls[p->count - 1u].pc == actual_target)
+                return resume_stack(s, link);
+        } else {
+            const int unwind = sr_aot_return_boundary_unwind_to(s, actual_target);
+            if (unwind > 0 || (!unwind && sr_aot_return_boundary_resume_live_frame(s, actual_target)))
+                return 1;
+        }
+    }
 
     if (boundary->resume_pc == SR_HOST_RETURN_PC) {
         /* A host entry (dispatch_from_host) has no linked call site to name. */
@@ -3794,6 +3942,7 @@ const char *sr_resume_status_name(SrResumeStatus status) {
     case SR_RESUME_OK: return "ok";
     case SR_RESUME_NO_FRAMES: return "no-frames";
     case SR_RESUME_SCOPE_LIVE: return "callback-or-interrupt-live";
+    case SR_RESUME_SUSPENDED_STACK: return "suspended-stack";
     case SR_RESUME_TAIL_CHAIN_LIVE: return "tail-chain-live";
     case SR_RESUME_FOREIGN_STATE: return "foreign-cpu-state";
     case SR_RESUME_ROOT_NOT_HOST_ENTRY: return "root-not-host-entry";
@@ -3861,6 +4010,9 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
     const size_t scopes = stack ? stack->scopes_live : sr_aot_return_boundary_scopes_live;
     if (count != NULL) *count = 0u;
     if (detail != NULL && detail_cap != 0u) detail[0] = '\0';
+    if (stack ? stack->suspended : suspended)
+        return resume_refuse(SR_RESUME_SUSPENDED_STACK, detail, detail_cap,
+                             "a guest coroutine has suspended calls");
     if (depth == 0u || records == NULL)
         return resume_refuse(SR_RESUME_NO_FRAMES, detail, detail_cap, "no live call, or the interpreter runs the thread's first code");
     /* The running fiber is not parked, whatever its records say: inside sr_yield the rest
@@ -4164,7 +4316,7 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
 SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frames, uint32_t count,
                                          char *detail, size_t detail_cap) {
     if (detail != NULL && detail_cap != 0u) detail[0] = '\0';
-    if (sr_aot_return_boundary_depth != 0u || sr_aot_return_boundary_floor != 0u ||
+    if (suspended || sr_aot_return_boundary_depth != 0u || sr_aot_return_boundary_floor != 0u ||
         sr_aot_return_boundary_scopes_live != 0u || sr_tail_drains_live != 0u ||
         sr_tail_transfer.pending)
         return resume_refuse(SR_RESUME_BUSY, detail, detail_cap,
