@@ -2511,6 +2511,39 @@ static void test_psmf_contract_fragmentation_and_malformed_rejection(void) {
         CHECK(sr_hle_test_psmf_stream_contract(bytes + 2048u, size - 2048u, 1u,
                                                NULL, FIX_PICTURES),
               "a valid PSMF stream split byte-by-byte reaches its video AUs through the player demux");
+        /* #4937: a game that reads its movie file round and round feeds the file's header after the last pack. */
+        static const uint8_t program_end[4] = {0x00u, 0x00u, 0x01u, 0xB9u};
+        const uint32_t whole = size - 2048u;
+        const uint32_t stream = whole - (memcmp(bytes + size - 4u, program_end, 4u) == 0 ? 4u : 0u);  /* its movie has none */
+        uint8_t *round = (uint8_t *)malloc(2u * (size_t)size);
+        CHECK(round != NULL, "the repeated movie is allocated");
+        if (round) {
+            memcpy(round, bytes + 2048u, stream);
+            memcpy(round + stream, bytes, size);
+            CHECK(sr_hle_test_psmf_stream_contract(round, stream + 2048u, 1u, NULL, FIX_PICTURES),
+                  "the movie's header after its last pack is stepped over");
+            SrPsmfProducer *p = sr_psmf_producer_open_stream(0);
+            uint32_t pictures = 0;
+            for (uint32_t at = 0; p && at <= stream + size; at += 777u) {
+                const uint32_t left = stream + size - at;
+                sr_psmf_producer_feed_stream(p, round + at, left < 777u ? left : 777u, left <= 777u);
+                for (int again = 1; again;) {
+                    again = sr_psmf_producer_pump(p, 16) > 0;
+                    SrPsmfAu au;
+                    while (sr_psmf_producer_pop(p, SR_PSMF_AU_AUDIO, &au)) { sr_psmf_au_release(&au); again = 1; }
+                    while (sr_psmf_producer_pop(p, SR_PSMF_AU_VIDEO, &au)) { sr_psmf_au_release(&au); pictures++; again = 1; }
+                }
+            }
+            CHECK(p && !sr_psmf_producer_failed(p) && sr_psmf_producer_eof(p) && pictures == 2u * FIX_PICTURES,
+                  "the packs behind a repeated header are read on");
+            sr_psmf_producer_close(p);
+            CHECK(sr_hle_test_psmf_stream_contract(round + stream, 2047u, 1u, "psmf-header-truncated", 0u),
+                  "a header that is cut off is refused by name");
+            be32_at(round + stream + 8u, 4096u);
+            CHECK(sr_hle_test_psmf_stream_contract(round + stream, 12u, 1u, "psmf-header-size", 0u),
+                  "a header of another size is refused by name");
+            free(round);
+        }
     }
     free(bytes);
 

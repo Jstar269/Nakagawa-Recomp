@@ -733,6 +733,18 @@ static int parse_one(SrPsmfProducer *p) {
     int read_status = read_exact(p, p->cursor, h, 4);
     if (read_status == SR_PSMF_SOURCE_PENDING) return 0;
     if (read_status != 1) return incomplete_input(p, "start-code-truncated");
+    if (p->streaming && h[0] == PSMF_MAGIC_0 && h[1] == PSMF_MAGIC_1 && h[2] == PSMF_MAGIC_2 && h[3] == PSMF_MAGIC_3) {
+        /* The movie file's own header again: a game that reads its file round and round feeds it after
+         * the last pack (#4937). It is no part of the program stream, so the feed goes on behind it. */
+        if (left < 12u) return incomplete_input(p, "psmf-header-truncated");
+        read_status = read_exact(p, p->cursor + 8u, h + 8, 4);
+        if (read_status == SR_PSMF_SOURCE_PENDING) return 0;
+        if (read_status != 1) return incomplete_input(p, "psmf-header-truncated");
+        if (be32(h + 8) != PSMF_HEADER_BYTES) return reject(p, "psmf-header-size");
+        if (left < PSMF_HEADER_BYTES) return incomplete_input(p, "psmf-header-truncated");
+        p->cursor += PSMF_HEADER_BYTES;
+        return 1;
+    }
     if (h[0] != 0 || h[1] != 0 || h[2] != 1) return reject(p, "start-code-prefix");
     uint8_t sid = h[3];
     if (sid == 0xB9u) {                 /* program_end_code terminates the program */
