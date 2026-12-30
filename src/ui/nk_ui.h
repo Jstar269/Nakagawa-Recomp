@@ -271,7 +271,7 @@ typedef struct {
     float display_scale;
     int ui_scale_pct;   /* 0 = automatic (follow display_scale); explicit values: 100, 125, 150, 200.
                            100 forces 1x on a high-DPI display. Anything else is treated as 100. */
-    /* 90, 100, 125 or 150. Anything else is treated as 100. Type only: the text
+    /* 90, 100, 125, 150 or 200. Anything else is treated as 100. Type only: the text
        is measured, spaced, given line heights and drawn this much larger, while
        the density, boxes, gaps and logical size follow ui_scale_pct alone. */
     int text_size_pct;

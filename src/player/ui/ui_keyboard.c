@@ -245,7 +245,7 @@ static bool space_key(NkUi *ui, NkUiId id, uint32_t flags, bool usable) {
     bool pressed;
     if (usable) return nk_ui_button(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE), flags);
     nk_ui_button_configuration(ui, flags, &layout, &resting);
-    pressed = draw_key(ui, id, flags, &layout, nk_ui_caps(ui, NK_UI_STR(SHARED_KEYBOARD_SPACE)),
+    pressed = draw_key(ui, id, flags, &layout, NK_UI_STR(SHARED_KEYBOARD_SPACE),
                        nk_ui_type(nk_ui_button_role(flags), 0u), false);
     /* A screen reader can spell out capitals, so it gets the word nk_ui_button gives it. */
     nk_ui_access_set(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE));

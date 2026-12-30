@@ -47,6 +47,7 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_text_scale(ui) * 420 > inner) row.direction = NK_UI_LAYOUT_COLUMN;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
             /* With another old version offered below, "Rebuild all" would promise more than
                this button queues: each game's current version only (#5053). */
@@ -68,15 +69,15 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
         }
     }
     if (model->offer_others &&
-        nk_ui_button(ui, PLAYER_UI_ID_REBUILD_OTHERS,
-                     launch ? NK_UI_STR(REBUILD_INCLUDE) : NK_UI_STR(REBUILD_INCLUDE_ALL),
-                     NK_UI_BUTTON_NOT_DEFAULT)) {
+        scr_choice_button(ui, PLAYER_UI_ID_REBUILD_OTHERS,
+                     launch ? NK_UI_STR(REBUILD_INCLUDE) : NK_UI_STR(REBUILD_INCLUDE_ALL), inner,
+                          NK_UI_BUTTON_NOT_DEFAULT)) {
         result = action(PLAYER_UI_ACTION_REBUILD, 0u, (PlayerUiPrimaryAction)primary);
         result.choice_index = 1;
     }
     if (result.kind == PLAYER_UI_ACTION_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         result = action(PLAYER_UI_ACTION_REBUILD, 0u, (PlayerUiPrimaryAction)back);
     }
-    scr_flow_end(ui, "", page ? prompts_page : launch ? prompts_launch : prompts_update, 3u);
+    scr_question_end(ui, page ? prompts_page : launch ? prompts_launch : prompts_update, 3u);
     return result;
 }

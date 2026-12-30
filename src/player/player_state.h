@@ -698,7 +698,7 @@ typedef struct {
        buttons and the PSP's own dialogs never follow it. */
     bool confirm_east;
     int interface_size_pct; /* 0 = automatic (the display's scale), or 100, 125, 150, 200 */
-    int text_size_pct;      /* 100 Standard, 125 Large, 150 Larger: the type only */
+    int text_size_pct;      /* 100 Standard, 125 Large, 150 Larger, 200 Largest: the type only */
     bool ui_sounds;       /* launcher move/confirm/back sounds; off by default */
     /* Launcher background music (#2207): off by default, at its own level, apart
        from the game's volume, as the menu sounds are. */
@@ -3498,6 +3498,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
      sizeof(((PlayerApp *)0)->removed_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
+const char *player_app_library_notice_at(const PlayerApp *app, size_t index, size_t *count);
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* The notice every Settings page shows into out: settings_notice, then settings that could not
    be saved (settings_save_failed), joined by a space. Empty when neither is set. */

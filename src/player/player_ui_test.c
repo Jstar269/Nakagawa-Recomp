@@ -3843,7 +3843,7 @@ static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
     return player_ui_test_drawn_text_of(0u, out_hash);
 }
 
-/* #4546: what the main Settings page says about the row the player is at, each time it changes. */
+/* #4546: every setting now has its explanation beside it. Read the rendered section. */
 static void player_ui_test_report_settings_help(const PlayerApp *app) {
     static uint64_t last_hash;
     uint64_t hash;
@@ -3851,7 +3851,7 @@ static void player_ui_test_report_settings_help(const PlayerApp *app) {
         last_hash = 0u;
         return;
     }
-    const char *text = player_ui_test_drawn_text_of(PLAYER_UI_ID_SETTINGS_HELP, &hash);
+    const char *text = player_ui_test_drawn_text(&hash);
     if (hash == last_hash) return;
     last_hash = hash;
     printf("[PLAYER_UI_TEST] settings_help text=%s\n", text);

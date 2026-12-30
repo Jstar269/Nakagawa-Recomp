@@ -199,7 +199,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         scr_flow_bytes(size, sizeof(size), total);
         if (model->measuring) (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_MEASURING));
         else (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_FREED_SPACE_FORMAT), size);
-        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
+        nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_LABEL_S,
                         theme->warning);
     }
     /* A warning only when a disc image goes: the ticked copy, or an imported disc listed below. */
@@ -221,7 +221,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     if (model->has_saves) {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_INCLUDE_SAVES_FORMAT),
                        model->delete_saves ? FLOW_MARK_CHECK : "");
-        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner, 0u)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_SAVES, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -239,7 +239,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         (void)snprintf(text, sizeof(text),
                        NK_UI_STR(REMOVE_INCLUDE_DISC_COPY_FORMAT),
                        model->delete_disc_copy ? FLOW_MARK_CHECK : "");
-        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner, 0u)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -273,7 +273,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         }
         nk_ui_end_container(ui); /* the foot */
     }
-    scr_flow_end(ui, "", prompts, 3u);
+    scr_question_end(ui, prompts, 3u);
     return result;
 }
 
@@ -604,7 +604,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         /* Whether there are backups is not known yet. */
     } else if (model->total == 0u) {
         if (!model->backups_unread)
-            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS),
                             NK_UI_TYPE_LABEL_S, theme->muted);
     } else {
         if (shown > 0u) {
@@ -620,7 +620,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         } else {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BACKUPS_COUNT_FORMAT), (unsigned long)model->total);
         }
-        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
+        nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_LABEL_S,
                         theme->muted);
     }
     if (!model->reading && model->backups_unread) {
@@ -637,6 +637,11 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                 NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                               NK_UI_SPACE_3);
                 line.align_y = NK_UI_ALIGN_CENTER;
+                if (inner < 560 * nk_ui_text_scale(ui)) {
+                    line.direction = NK_UI_LAYOUT_COLUMN;
+                    line.align_y = NK_UI_ALIGN_START;
+                    line.gap = NK_UI_SPACE_1;
+                }
                 if (nk_ui_begin_container(ui, (NkUiId)(FLOW_ID_ITEMS + (NkUiId)i), &line,
                                           NULL)) {
                     nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x10u + (NkUiId)i),
@@ -742,7 +747,7 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
         rows.padding_top = rows.padding_bottom = 8.0f;
         rows.padding_left = rows.padding_right = 14.0f;
         if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
-            nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_STARTS)), NK_UI_TYPE_LABEL_S,
+            nk_ui_text_role(ui, FLOW_ID_ITEMS, NK_UI_STR(REMOVE_STEAM_STARTS), NK_UI_TYPE_LABEL_S,
                             theme->muted);
             /* A folder in the command can be wider than the box: it breaks across lines. */
             NkUiTextStyle command = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
@@ -751,7 +756,7 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                        nk_ui_text_break(ui, safe_text(model->command, ""), &command,
                                         inner - rows.padding_left - rows.padding_right), &command);
             if (accounts == 1u) {
-                nk_ui_text_role(ui, FLOW_ID_ITEMS + 2u, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_ACCOUNT)),
+                nk_ui_text_role(ui, FLOW_ID_ITEMS + 2u, NK_UI_STR(REMOVE_STEAM_ACCOUNT),
                                 NK_UI_TYPE_LABEL_S, theme->muted);
                 nk_ui_text_role(ui, FLOW_ID_ITEMS + 3u, safe_text(model->accounts[0], ""),
                                 NK_UI_TYPE_BODY_S, theme->paper);
@@ -765,7 +770,7 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         NkUiFlowRow flow;
-        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_CHOOSE_ACCOUNT)),
+        nk_ui_text_role(ui, FLOW_ID_TOTAL, NK_UI_STR(REMOVE_STEAM_CHOOSE_ACCOUNT),
                         NK_UI_TYPE_LABEL_S, theme->muted);
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_REPORT_ROW, &row, inner)) {
             for (size_t i = 0u; i < accounts; ++i) {
@@ -880,7 +885,7 @@ static void steam_art_ask(NkUi *ui, const PlayerUiSteamArtModel *model, float in
     rows.padding_top = rows.padding_bottom = 8.0f;
     rows.padding_left = rows.padding_right = 14.0f;
     if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
-        nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(STEAM_ART_TEXT)),
+        nk_ui_text_role(ui, FLOW_ID_ITEMS, NK_UI_STR(STEAM_ART_TEXT),
                         NK_UI_TYPE_LABEL_S, theme->muted);
         nk_ui_text_role(ui, FLOW_ID_ITEMS + 1u,
                         nk_ui_text_break(ui, safe_text(page->text, ""), &body, inner - 28.0f),
@@ -911,7 +916,7 @@ static void steam_art_ask(NkUi *ui, const PlayerUiSteamArtModel *model, float in
         }
         nk_ui_flow_end(ui, &flow);
     }
-    nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(STEAM_ART_KIND)),
+    nk_ui_text_role(ui, FLOW_ID_TOTAL, NK_UI_STR(STEAM_ART_KIND),
                     NK_UI_TYPE_LABEL_S, theme->muted);
     if (nk_ui_flow_begin(ui, &flow, FLOW_ID_DETAILS, &row, inner)) {
         for (size_t i = 0u; i < PLAYER_UI_STEAM_ART_KINDS; ++i) {
@@ -1143,7 +1148,7 @@ static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiA
                                        : NK_UI_STR(REMOVE_ANDROID_SHOW_MORE);
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         NkUiFlowRow flow;
-        nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_READY)),
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, NK_UI_STR(REMOVE_ANDROID_READY),
                         NK_UI_TYPE_LABEL_S, note_rgba(theme, PLAYER_UI_NOTE_DONE));
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_DETAILS + 4u, &row, text_width)) {
             nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER),
@@ -1266,7 +1271,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         rows.padding_top = rows.padding_bottom = 8.0f;
         rows.padding_left = rows.padding_right = 14.0f;
         if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
-            nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_APK)),
+            nk_ui_text_role(ui, FLOW_ID_ITEMS, NK_UI_STR(REMOVE_ANDROID_APK),
                             NK_UI_TYPE_LABEL_S, theme->muted);
             if (has_apk) {
                 nk_ui_text(ui, FLOW_ID_ITEMS + 1u,
@@ -1497,7 +1502,7 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                        (unsigned long)(model->first_row + 1u), (unsigned long)(model->first_row + shown),
                        (unsigned long)model->total);
         if (nk_ui_begin_container(ui, FLOW_ID_REPORT_ROW, &row, NULL)) {
-            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S, theme->muted);
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_LABEL_S, theme->muted);
             nk_ui_spacer(ui, FLOW_ID_DETAILS, sizing_grow(), sizing_fixed(1.0f));
             if (model->first_row > 0u &&
                 nk_ui_button(ui, PLAYER_UI_ID_CHEATS_PREVIOUS, NK_UI_STR(REMOVE_CHEATS_PREVIOUS),

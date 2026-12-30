@@ -174,7 +174,7 @@ typedef enum {
     NK_UI_TYPE_DISPLAY,        /* Chakra Petch 700 30/32, caps, +0.04em: screen names */
     NK_UI_TYPE_WORDMARK,       /* Chakra Petch 700 18, caps, +0.06em */
     NK_UI_TYPE_TITLE_XL,       /* Geist 600 30/34: a game's name on its page */
-    NK_UI_TYPE_TITLE,          /* Geist 600 22/28: dialog and panel titles */
+    NK_UI_TYPE_TITLE,          /* Chakra Petch 700 22/28: dialog and panel titles */
     NK_UI_TYPE_HEADING,        /* Geist 600 17/24: card headings */
     NK_UI_TYPE_TILE_TITLE,     /* Geist 600 15/18: game card names */
     NK_UI_TYPE_BODY_L,         /* Geist 400 17/26: lead paragraphs */
@@ -182,10 +182,10 @@ typedef enum {
     NK_UI_TYPE_BODY_S,         /* Geist 400 14/21: card paragraphs */
     NK_UI_TYPE_CAPTION,        /* Geist 400 13/19: hints, counts */
     NK_UI_TYPE_FOOTNOTE,       /* Geist 400 12/16, dim */
-    NK_UI_TYPE_LABEL,          /* Geist Mono 500 12, caps, +0.08em: buttons, prompts */
-    NK_UI_TYPE_LABEL_L,        /* Geist Mono 500 14, caps, +0.12em: the large button */
-    NK_UI_TYPE_LABEL_S,        /* Geist Mono 500 11, caps, +0.06em: chips, meta rows */
-    NK_UI_TYPE_EYEBROW,        /* Geist Mono 500 11, caps, +0.12em: section headers */
+    NK_UI_TYPE_LABEL,          /* Geist 600 12: buttons, prompts */
+    NK_UI_TYPE_LABEL_L,        /* Geist 600 14: the large button */
+    NK_UI_TYPE_LABEL_S,        /* Geist 600 11: chips, meta rows */
+    NK_UI_TYPE_EYEBROW,        /* Geist 600 11: section headers */
     NK_UI_TYPE_MICRO,          /* Geist Mono 500 10, caps, +0.08em: art badges */
     NK_UI_TYPE_DATA,           /* Geist Mono 400 12/16: disc IDs, figures */
     NK_UI_TYPE_TAB,

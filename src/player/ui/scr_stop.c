@@ -53,7 +53,7 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
             nk_ui_end_container(ui);
         }
     }
-    scr_flow_end(ui, "", prompts, 3u);
+    scr_question_end(ui, prompts, 3u);
     return result;
 }
 
@@ -104,7 +104,7 @@ PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model)
             nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, "", prompts, 3u);
+    scr_question_end(ui, prompts, 3u);
     return result;
 }
 
@@ -145,7 +145,7 @@ PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel 
             nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, "", prompts, 3u);
+    scr_question_end(ui, prompts, 3u);
     return result;
 }
 
@@ -189,7 +189,7 @@ PlayerUiAction player_ui_screen_update_question(NkUi *ui,
             nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, "", prompts, 3u);
+    scr_question_end(ui, prompts, 3u);
     return result;
 }
 
@@ -233,7 +233,7 @@ PlayerUiAction player_ui_screen_online_update(NkUi *ui, const PlayerUiOnlineUpda
             nk_ui_flow_end(ui, &flow);
         }
     }
-    scr_flow_end(ui, "", prompts, 3u);
+    scr_question_end(ui, prompts, 3u);
     return result;
 }
 

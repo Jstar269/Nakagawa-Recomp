@@ -170,12 +170,12 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
         return false;
     }
     if (focused) {
-        nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
+        nk_ui_focus_ring(ui, id, style.corner_radius);
     }
     activated = (flags & NK_UI_BUTTON_DISABLED) == 0u && nk_ui_take_activation(ui, id);
     text = nk_ui_type(nk_ui_button_role(flags), nk_ui_button_text_rgba(ui, flags));
     nk_ui_access_set(ui, id, label); /* in its own case: a screen reader may spell out capitals */
-    nk_ui_text(ui, id, nk_ui_caps(ui, label), &text);
+    nk_ui_text(ui, id, label, &text);
     nk_ui_end_container(ui);
     return activated;
 }
@@ -228,7 +228,7 @@ float nk_ui_button_width(NkUi *ui, const char *label, uint32_t flags) {
     }
     nk_ui_button_configuration(ui, flags, &layout, &style);
     text = nk_ui_type(nk_ui_button_role(flags), 0u);
-    return ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, label), &text)) + layout.padding_left +
+    return ceilf(nk_ui_text_width(ui, label, &text)) + layout.padding_left +
            layout.padding_right;
 }
 
@@ -367,6 +367,7 @@ void nk_ui_badge(NkUi *ui, NkUiId id, const char *text) {
 #define NK_UI_ACCENT_RGBA 0x6B9FF0FFu
 #define NK_UI_PAPER_RGBA 0xF5F7FAFFu
 
+/* The installed application icon retains the geometry of the packaged icon. */
 static const NkUiShape g_n1_mark[] = {
     {NK_UI_SHAPE_RECT, NK_UI_ACCENT_RGBA, 0.0f, 0u, {34.0f, 34.0f, 46.0f, 62.8f}},
     {NK_UI_SHAPE_RECT, NK_UI_ACCENT_RGBA, 0.0f, 0u, {34.0f, 104.0f, 46.0f, 29.2f}},
@@ -416,7 +417,15 @@ static const NkUiShapeArt g_showcase_breakout_art = {
 };
 
 const NkUiShapeArt *nk_ui_art_n1_mark(void) {
-    return &g_n1_mark_art;
+    static const NkUiShape mark[] = {
+        {NK_UI_SHAPE_POLY, NK_UI_MARK_PAPER, 0, 4, {0,0,10,0,32,32,23,32}},
+        {NK_UI_SHAPE_RECT, NK_UI_MARK_PAPER, 0, 0, {23,0,9,32}},
+        {NK_UI_SHAPE_POLY, NK_UI_MARK_MINT, 0, 3, {0,5,9,17,0,17}},
+        {NK_UI_SHAPE_RECT, NK_UI_MARK_MINT, 0, 0, {0,20,9,5}},
+        {NK_UI_SHAPE_RECT, NK_UI_MARK_MINT, 0, 0, {0,28,9,4}}
+    };
+    static const NkUiShapeArt art = {0, 0, 32, 32, mark, 5};
+    return &art;
 }
 
 /* ---- App icon ---------------------------------------------------------------------- */
@@ -658,7 +667,7 @@ static void tile_caption(NkUi *ui, NkUiId id, const NkUiTileSpec *tile, float ro
         split[colon - name + 1] = '\n';
         name = split;
     }
-    int lines = NK_UI_TILE_TITLE_LINES - (tile->art_key || tile->list);
+    int lines = tile->art_key || tile->list || nk_ui_text_scale(ui) <= 1 ? 2 : NK_UI_TILE_TITLE_LINES;
     nk_ui_text(ui, nk_ui_child_id(id, 6), nk_ui_text_clamp(ui, name, &text, room, lines), &text);
     if (tile->art_key) {
         NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
@@ -732,7 +741,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
         }
         nk_ui_end_container(ui);
     }
-    float room = tile->list ? tile->width - width - 12 : tile->width;
+    float room = tile->list ? tile->width - width - 12 : width;
     if (!tile->list && tile->building) {
         int percent = tile->percent < 0 ? 0 : tile->percent > 100 ? 100 : tile->percent;
         nk_ui_spacer(ui, nk_ui_child_id(id, 15), nk_ui_fixed(1), nk_ui_fixed(2));
@@ -833,14 +842,13 @@ static int section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t
                                          nk_ui_fixed(nk_ui_line_box(ui, 34.0f, &text)), 0.0f);
             nk_ui_pad(&label, 0.0f, pad, 0.0f, pad);
             label.align_y = NK_UI_ALIGN_CENTER;
-            if (role == NK_UI_TYPE_LABEL) text.letter_spacing = 1.2f;
             if (nk_ui_begin_container(ui, label_id, &label, &label_style)) {
                 if (focused) nk_ui_focus_ring(ui, label_id, NK_UI_RADIUS_CONTROL);
                 if (sections[i].id != 0u && nk_ui_take_activation(ui, label_id)) {
                     chosen = (int)i;
                 }
                 nk_ui_text(ui, nk_ui_child_id(tab_id, 3u),
-                           nk_ui_caps(ui, sections[i].label), &text);
+                           sections[i].label, &text);
                 nk_ui_end_container(ui);
             }
         }
@@ -974,7 +982,7 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
         NkUiTextStyle number = nk_ui_type(NK_UI_TYPE_LABEL_L, 0);
         float room = nk_ui_layout_width(ui) - 2 * NK_UI_GUTTER - mark - layout.gap;
         for (size_t i = 0; i < count; ++i)
-            room -= ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, sections[i].label), &label)) +
+            room -= ceilf(nk_ui_text_width(ui, sections[i].label, &label)) +
                     2 * pad + (i ? NK_UI_SPACE_1 : 0);
         if (bar->build) room -= layout.gap + 28 + NK_UI_SPACE_1 + nk_ui_text_width(ui, build, &number);
         if (bar->battery) {
@@ -1020,21 +1028,9 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
             nk_ui_end_container(ui);
         }
     }
-    if (!bar->compact && input_label != NULL && input_label[0] != '\0') {
-        float chip_h = nk_ui_chip_height(ui, 30.0f, NK_UI_TYPE_LABEL_S);
-        NkUiLayout chip = nk_ui_row(nk_ui_fit(), nk_ui_fixed(chip_h), NK_UI_SPACE_2);
-        NkUiStyle fill = nk_ui_fill(theme->surface_raised, theme->line, chip_h * 0.5f);
-        nk_ui_pad(&chip, 0.0f, NK_UI_SPACE_3, 0.0f, NK_UI_SPACE_3);
-        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 5u), &chip, &fill)) {
-            NkUiLayout dot = nk_ui_row(nk_ui_fixed(8.0f), nk_ui_fixed(8.0f), 0.0f);
-            NkUiStyle dot_fill = nk_ui_fill(input_active ? theme->ready : theme->dim, 0u, 4.0f);
-            if (nk_ui_begin_container(ui, nk_ui_child_id(id, 6u), &dot, &dot_fill)) {
-                nk_ui_end_container(ui);
-            }
-            nk_ui_text_role(ui, nk_ui_child_id(id, 7u), input_label, NK_UI_TYPE_LABEL_S,
-                            theme->muted);
-            nk_ui_end_container(ui);
-        }
+    if (!bar->compact && input_label && *input_label) {
+        NkUiTextStyle input = nk_ui_type(NK_UI_TYPE_LABEL, input_active ? theme->paper : theme->muted);
+        nk_ui_text(ui, nk_ui_child_id(id, 7u), input_label, &input);
     }
     nk_ui_end_container(ui);
     nk_ui_divider(ui, nk_ui_child_id(id, 8u), true);
@@ -1055,7 +1051,7 @@ static float nk_ui_prompt_hint_room(NkUi *ui, const NkUiPromptItem *items, size_
                 (touch ? nk_ui_button_width(ui, items[i].label, tap_flags)
                        : nk_ui_prompt_glyph_size(ui, items[i].action, NK_UI_GLYPH_SIZE) +
                              NK_UI_SPACE_2 +
-                             nk_ui_text_width(ui, nk_ui_caps(ui, items[i].label), &label));
+                             nk_ui_text_width(ui, items[i].label, &label));
         first = false;
     }
     return room > 1.0f ? room : 1.0f;
@@ -1117,7 +1113,7 @@ void nk_ui_prompt_bar(NkUi *ui, NkUiId id, const char *hint,
             }
             nk_ui_prompt_glyph(ui, nk_ui_child_id(item, 1u), items[i].action,
                                NK_UI_GLYPH_SIZE);
-            nk_ui_text_role(ui, nk_ui_child_id(item, 2u), nk_ui_caps(ui, items[i].label),
+            nk_ui_text_role(ui, nk_ui_child_id(item, 2u), items[i].label,
                             NK_UI_TYPE_LABEL, theme->paper);
             nk_ui_end_container(ui);
         }
@@ -1161,7 +1157,8 @@ bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_heigh
 bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout card = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), 0.0f);
-    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    const NkUiDialogSpace space = nk_ui_text_scale(ui) > 1.5f
+        ? (NkUiDialogSpace){10, 10, NK_UI_FOCUS_RING_OUTSET} : nk_ui_dialog_space(max_height);
     NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
     NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
     card.height.max = max_height;
@@ -1180,7 +1177,8 @@ bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, fl
 }
 
 bool nk_ui_dialog_foot(NkUi *ui, NkUiId id, float max_height) {
-    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    const NkUiDialogSpace space = nk_ui_text_scale(ui) > 1.5f
+        ? (NkUiDialogSpace){10, 10, NK_UI_FOCUS_RING_OUTSET} : nk_ui_dialog_space(max_height);
     NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
     nk_ui_end_container(ui); /* the body */
     nk_ui_pad(&layout, space.gap - DIALOG_FOOT_GAP_IN, NK_UI_DIALOG_PAD_RIGHT, space.bottom,

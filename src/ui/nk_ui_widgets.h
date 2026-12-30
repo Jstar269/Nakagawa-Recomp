@@ -120,10 +120,13 @@ typedef struct {
 
 /* One top bar per frame. The host supplies the readings and consumes the build button. */
 typedef struct {
+    bool has_page, dialog; /* the last page is available, this frame draws over it */
     bool compact, battery, charging, open_queue;
     int charge, progress; /* negative when the percentage is unknown */
     NkUiId build;
     char clock[32];
+    int year, month, day;
+    bool twelve_hour;
     NkUiShape ring[48], cell[5];
 } NkUiBarStatus;
 

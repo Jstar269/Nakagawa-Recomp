@@ -664,7 +664,8 @@ NkUiScale nk_ui_scale_for_viewport(const NkUiViewport *viewport) {
 
 float nk_ui_text_scale_for_viewport(const NkUiViewport *viewport) {
     if (viewport != NULL && (viewport->text_size_pct == 90 || viewport->text_size_pct == 100 ||
-                             viewport->text_size_pct == 125 || viewport->text_size_pct == 150)) {
+                             viewport->text_size_pct == 125 || viewport->text_size_pct == 150 ||
+                             viewport->text_size_pct == 200)) {
         return (float)viewport->text_size_pct / 100.0f;
     }
     return 1.0f;
@@ -1065,6 +1066,7 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_ok = true;
     memset(&ui->waves, 0, sizeof(ui->waves));
     ui->custom_count = 0u;
+    ui->bar.dialog = false;
     ui->modal_declared = false;
     ui->overlays_lost = false;
     ui->overlay_count = 0u;
@@ -1331,7 +1333,7 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     layout->align_y = NK_UI_ALIGN_CENTER;
     memset(style, 0, sizeof(*style));
     style->border_width = NK_UI_BORDER_HAIRLINE;
-    style->corner_radius = NK_UI_RADIUS_CONTROL;
+    style->corner_radius = NK_UI_PAGE_RADIUS;
     if (disabled) {
         style->fill_rgba = primary ? ui->theme.surface_high : 0x00000000u;
         style->border_rgba = ui->theme.line;
@@ -1340,8 +1342,8 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
         style->border_rgba = ui->theme.accent_dark;
     } else {
         bool welcome = (flags & NK_UI_BUTTON_WELCOME) != 0u;
-        style->fill_rgba = welcome ? ui->theme.scrim : 0x00000000u;
-        style->border_rgba = welcome ? ui->theme.welcome_edge : ui->theme.line_strong;
+        style->fill_rgba = welcome ? ui->theme.scrim : NK_UI_ACTION_FILL;
+        style->border_rgba = welcome ? ui->theme.welcome_edge : NK_UI_ACTION_EDGE;
     }
 }
 

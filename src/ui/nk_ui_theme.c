@@ -76,7 +76,7 @@ static const NkUiTypeSpec g_type_scale[NK_UI_TYPE_COUNT] = {
     {NK_UI_FONT_DISPLAY_BOLD, 30, 0.04f, 32.0f},   /* display */
     {NK_UI_FONT_DISPLAY_BOLD, 18, 0.06f, 20.0f},   /* wordmark */
     {NK_UI_FONT_BODY_SEMIBOLD, 30, 0.0f, 34.0f},   /* title-xl */
-    {NK_UI_FONT_BODY_SEMIBOLD, 22, 0.0f, 28.0f},   /* title */
+    {NK_UI_FONT_DISPLAY_BOLD, 22, 0.0f, 28.0f},   /* title */
     {NK_UI_FONT_BODY_SEMIBOLD, 17, 0.0f, 24.0f},   /* heading */
     {NK_UI_FONT_BODY_SEMIBOLD, 15, 0.0f, 18.0f},   /* tile title */
     {NK_UI_FONT_BODY, 17, 0.0f, 26.0f},            /* body-l */
@@ -84,14 +84,14 @@ static const NkUiTypeSpec g_type_scale[NK_UI_TYPE_COUNT] = {
     {NK_UI_FONT_BODY, 14, 0.0f, 21.0f},            /* body-s */
     {NK_UI_FONT_BODY, 13, 0.0f, 19.0f},            /* caption */
     {NK_UI_FONT_BODY, 12, 0.0f, 16.0f},            /* footnote */
-    {NK_UI_FONT_MONO_MEDIUM, 12, 0.08f, 16.0f},    /* label */
-    {NK_UI_FONT_MONO_MEDIUM, 14, 0.12f, 18.0f},    /* label-l */
-    {NK_UI_FONT_MONO_MEDIUM, 11, 0.06f, 14.0f},    /* label-s */
-    {NK_UI_FONT_MONO_MEDIUM, 11, 0.12f, 14.0f},    /* eyebrow */
+    {NK_UI_FONT_BODY_SEMIBOLD, 12, 0.0f, 16.0f},    /* label */
+    {NK_UI_FONT_BODY_SEMIBOLD, 14, 0.0f, 18.0f},    /* label-l */
+    {NK_UI_FONT_BODY_SEMIBOLD, 11, 0.0f, 14.0f},    /* label-s */
+    {NK_UI_FONT_BODY_SEMIBOLD, 11, 0.0f, 14.0f},    /* eyebrow */
     {NK_UI_FONT_MONO_MEDIUM, 10, 0.08f, 12.0f},    /* micro */
     {NK_UI_FONT_MONO, 12, 0.0f, 16.0f},            /* data */
-    {NK_UI_FONT_MONO_MEDIUM, 17, 0.06f, 22.0f},
-    {NK_UI_FONT_MONO_MEDIUM, 20, 0.06f, 24.0f},
+    {NK_UI_FONT_BODY_SEMIBOLD, 17, 0.0f, 22.0f},
+    {NK_UI_FONT_BODY_SEMIBOLD, 20, 0.0f, 24.0f},
     {NK_UI_FONT_DISPLAY_BOLD, 20, 0.06f, 24.0f},
     {NK_UI_FONT_DISPLAY_BOLD, 24, 0.06f, 28.0f}
 };
@@ -126,6 +126,10 @@ NkUiPageSize nk_ui_page(float w, float h, float z) {
     p.gap = p.portrait || p.short_page ? 12 : roundf(16 * p.base);
     p.launch = p.portrait ? (p.large ? 176 : 90) : h <= 600 ? 84 : roundf(122 * p.base);
     p.shortcuts = h < 490 || (p.large && h < 620) ? 74 : h <= 600 ? 100 : roundf(124 * p.base);
+    if (z > 1.5f) {
+        p.launch = p.portrait ? 226 : 132;
+        p.shortcuts = 128;
+    }
     p.panel = p.portrait ? w : fmaxf(fminf(.52f * w, 670), fminf(.66f * w, 596 * p.base * z));
     p.body = (int)roundf(16 * p.base);
     p.caption = (int)fmaxf(13, roundf(13 * p.base));

@@ -161,35 +161,66 @@ float scr_flow_room(float height) {
 static bool s_flow_footed;
 static float s_flow_room; /* what nk_ui_dialog_begin_footed was given */
 
+/* At the largest type size let the question use the masthead's space.
+   A running build keeps its live Activity control. */
+static float flow_room(NkUi *ui, float height) {
+    const NkUiBarStatus *bar = nk_ui_bar_status(ui);
+    bool short_dialog = bar->dialog && scr_flow_room(height) < FLOW_FOOT_ROOM;
+    return (nk_ui_text_scale(ui) > 1.5f || short_dialog) && !bar->build
+        ? height - NK_UI_PROMPT_BAR_HEIGHT - 2 * NK_UI_SPACE_1 : scr_flow_room(height);
+}
+
 static float flow_begin(NkUi *ui, float width, float height, float card_width, bool footed) {
     NkUiLayout layout;
     float card;
-    (void)nk_ui_waves_element(ui, FLOW_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
+    NkUiBarStatus *bar = nk_ui_bar_status(ui);
+    bar->dialog = bar->has_page;
+    nk_ui_page_background(ui, FLOW_ID_WAVES, (NkUiRect){0, 0, width, height},
+                          bar->dialog ? nk_ui_theme(ui)->scrim : nk_ui_theme(ui)->surface,
+                          NULL, false);
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
     if (!nk_ui_begin_container(ui, FLOW_ID_ROOT, &layout, NULL)) {
         return 0.0f;
     }
-    (void)nk_ui_top_bar(ui, FLOW_ID_TOP, NULL, 0u, nk_ui_input_chip_label(ui),
-                        nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS);
+    const bool full = flow_room(ui, height) > scr_flow_room(height);
+    if (!bar->dialog && !full) {
+        (void)nk_ui_top_bar(ui, FLOW_ID_TOP, NULL, 0u, NULL, false);
+    } else if (!full) {
+        /* The source page already carries the mark. Keep Activity live. */
+        layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(NK_UI_TOP_BAR_HEIGHT), 0);
+        layout.align_x = NK_UI_ALIGN_END;
+        layout.align_y = NK_UI_ALIGN_CENTER;
+        layout.padding_right = NK_UI_GUTTER_NARROW;
+        if (nk_ui_begin_container(ui, FLOW_ID_TOP, &layout, NULL)) {
+            if (bar->build) {
+                char percent[32] = "";
+                if (bar->progress >= 0)
+                    snprintf(percent, sizeof(percent), NK_UI_STR(ADAPTER_INTERFACE_SIZE_PERCENT), bar->progress);
+                nk_ui_bar_build(ui, bar, percent);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), 0.0f);
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.align_y = NK_UI_ALIGN_CENTER;
     layout.padding_left = layout.padding_right = NK_UI_GUTTER_NARROW;
-    layout.padding_top = layout.padding_bottom = NK_UI_SPACE_4;
+    layout.padding_top = layout.padding_bottom = full ? NK_UI_SPACE_1 : NK_UI_SPACE_4;
     if (!nk_ui_begin_container(ui, FLOW_ID_BODY, &layout, NULL)) {
         nk_ui_end_container(ui);
         return 0.0f;
     }
     card = width - 2.0f * NK_UI_GUTTER_NARROW;
+    if (nk_ui_text_scale(ui) > 1.5f) card_width *= nk_ui_text_scale(ui);
     if (card > card_width) card = card_width;
-    s_flow_footed = footed && (scr_flow_room(height) >= FLOW_FOOT_ROOM || nk_ui_bar_status(ui)->compact);
-    s_flow_room = scr_flow_room(height);
+    s_flow_footed = footed && (flow_room(ui, height) >= FLOW_FOOT_ROOM || nk_ui_bar_status(ui)->compact);
+    s_flow_room = flow_room(ui, height);
     /* The card fits its content up to the room between the bars; a taller one
        scrolls there (SCR_PAGE_BODY_SCROLLS) instead of covering them. */
     if (!(s_flow_footed
               ? nk_ui_dialog_begin_footed(ui, FLOW_ID_FRAME, FLOW_ID_CARD, card,
-                                          scr_flow_room(height))
-              : nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card, scr_flow_room(height)))) {
+                                          flow_room(ui, height))
+              : nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card, flow_room(ui, height)))) {
         nk_ui_end_container(ui);
         nk_ui_end_container(ui);
         return 0.0f;
@@ -230,7 +261,7 @@ bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height) {
                                     NK_UI_DIALOG_GAP);
     NkUiScrollState state;
     if (!nk_ui_scroll_state(ui, text, &state)) {
-        column.height.max = scr_flow_room(height) - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM;
+        column.height.max = flow_room(ui, height) - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM;
     }
     return nk_ui_begin_container(ui, FLOW_ID_FIT, &column, NULL);
 }
@@ -249,7 +280,7 @@ float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role) 
     if (!nk_ui_scroll_state(ui, text, &box) || !nk_ui_scroll_state(ui, FLOW_ID_CARD, &card)) {
         return 0.0f;
     }
-    room = scr_flow_room(height) - (card.viewport + card.max_offset - box.viewport);
+    room = flow_room(ui, height) - (card.viewport + card.max_offset - box.viewport);
     return room > least ? floorf(room) : least;
 }
 
@@ -280,10 +311,26 @@ void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, siz
     nk_ui_end_container(ui); /* root */
 }
 
+/* A question with its own Cancel button needs no duplicate touch action.
+   Keep the pad legend and the prompts on a stand-alone page. */
+void scr_question_end(NkUi *ui, const NkUiPromptItem *prompts, size_t count) {
+    if (!nk_ui_bar_status(ui)->dialog ||
+        (!nk_ui_touch_input(ui) && nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS)) {
+        scr_flow_end(ui, "", prompts, count);
+        return;
+    }
+    flow_card_pages(ui);
+    nk_ui_end_container(ui); /* card */
+    nk_ui_end_container(ui); /* body */
+    nk_ui_spacer(ui, FLOW_ID_PROMPTS, sizing_grow(), sizing_fixed(NK_UI_PROMPT_BAR_HEIGHT));
+    nk_ui_end_container(ui); /* root */
+}
+
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba) {
     char line[160];
     (void)snprintf(line, sizeof(line), NK_UI_STR(FLOW_EYEBROW_FORMAT), marker, text);
-    nk_ui_text_role(ui, FLOW_ID_EYEBROW, nk_ui_caps(ui, line), NK_UI_TYPE_EYEBROW, rgba);
+    nk_ui_text_role(ui, FLOW_ID_EYEBROW, line, NK_UI_TYPE_EYEBROW,
+                    rgba == nk_ui_theme(ui)->info ? nk_ui_theme(ui)->accent_dark : rgba);
 }
 
 /* A card's title that holds a game's name. A name can have no spaces (most Japanese ones), so
@@ -306,24 +353,24 @@ NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill) {
 /* A choice that fits is the ordinary control. One wider than the card, as at a larger text
    size, breaks across lines and grows down, clear of the card's scroll bar, and keeps its
    action and focus ID. */
-bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width, unsigned flags) {
     NkUiLayout layout;
     NkUiStyle style;
     const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
+    NkUiTextStyle text = nk_ui_type(nk_ui_button_role(flags), nk_ui_button_text_rgba(ui, flags));
     bool focused;
     float min_height;
-    if (nk_ui_button_width(ui, label, 0u) <= width) {
-        return nk_ui_button(ui, id, label, 0u);
+    if (nk_ui_button_width(ui, label, flags) <= width) {
+        return nk_ui_button(ui, id, label, flags);
     }
-    nk_ui_button_configuration(ui, 0u, &layout, &style);
+    nk_ui_button_configuration(ui, flags, &layout, &style);
     min_height = layout.height.value;
     layout.width = sizing_fixed(width);
     layout.height = sizing_fit();
     layout.height.min = min_height;
     layout.padding_top = layout.padding_bottom = NK_UI_SPACE_2;
     layout.align_x = NK_UI_ALIGN_START;
-    nk_ui_register_button(ui, id, 0u);
+    nk_ui_register_button(ui, id, flags);
     focused = nk_ui_button_focused(ui, id);
     if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
     else if (focused || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
@@ -332,7 +379,7 @@ bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
     if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     text.wrap = true;
-    nk_ui_text(ui, id, nk_ui_text_break(ui, nk_ui_caps(ui, label), &text,
+    nk_ui_text(ui, id, nk_ui_text_break(ui, label, &text,
                                        width - layout.padding_left - layout.padding_right), &text);
     nk_ui_end_container(ui);
     return nk_ui_take_activation(ui, id);

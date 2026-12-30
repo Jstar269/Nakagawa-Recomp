@@ -66,8 +66,7 @@ static bool text_was_cut(const char *shown, const char *text) {
 }
 
 /* A setting button's label, "name: value", whole. A label wider than the row's `width`
-   ends in an ellipsis, cut whole characters at a time by nk_ui_text_clamp (in the
-   button's capitals, which it draws), so the button never outgrows its row. The column
+   ends in an ellipsis, cut whole characters at a time by nk_ui_text_clamp in the button's type, so the button never outgrows its row. The column
    and the button take the same label. Returns `out` or frame storage. */
 static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char *name,
                                     const char *value, float width) {
@@ -77,7 +76,7 @@ static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char 
     if (!(width > 0.0f) || nk_ui_button_width(ui, out, 0u) <= width) return out;
     pad = nk_ui_button_width(ui, "", 0u);
     style = nk_ui_type(NK_UI_TYPE_LABEL, 0u);
-    return nk_ui_text_clamp(ui, nk_ui_caps(ui, out), &style, width - pad, 1);
+    return nk_ui_text_clamp(ui, out, &style, width - pad, 1);
 }
 
 /* The column a group of rows `width` px across shares: the design's 220 px, or
@@ -596,18 +595,10 @@ void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t colo
 }
 
 void scr_brand(NkUi *ui, NkUiId id, const NkUiPageSize *page, bool word, bool light) {
-    static const NkUiShape mark[] = {
-        {NK_UI_SHAPE_POLY, NK_UI_MARK_PAPER, 0, 4, {0,0,10,0,32,32,23,32}},
-        {NK_UI_SHAPE_RECT, NK_UI_MARK_PAPER, 0, 0, {23,0,9,32}},
-        {NK_UI_SHAPE_POLY, NK_UI_MARK_MINT, 0, 3, {0,5,9,17,0,17}},
-        {NK_UI_SHAPE_RECT, NK_UI_MARK_MINT, 0, 0, {0,20,9,5}},
-        {NK_UI_SHAPE_RECT, NK_UI_MARK_MINT, 0, 0, {0,28,9,4}}
-    };
-    NkUiShapeArt art = {0, 0, 32, 32, mark, 5};
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 10);
     row.align_y = NK_UI_ALIGN_CENTER;
     if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &row, NULL)) return;
-    nk_ui_symbol(ui, nk_ui_child_id(id, 2), &art, fmaxf(30, 30 * page->base),
+    nk_ui_symbol(ui, nk_ui_child_id(id, 2), nk_ui_art_n1_mark(), fmaxf(30, 30 * page->base),
                  light ? NK_UI_MARK_INK : 0);
     if (word) {
         NkUiTextStyle style = scr_type(NK_UI_FONT_DISPLAY_BOLD, page->portrait && page->large ?

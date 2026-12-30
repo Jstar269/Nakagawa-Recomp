@@ -70,7 +70,7 @@ static PlayerUiAction controller_op(PlayerUiControllerOp op, size_t control) {
 /* A label cut to the room a small button of `width` has for it. */
 static const char *controller_button_label(NkUi *ui, const char *label, float width) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
-    return nk_ui_text_clamp(ui, nk_ui_caps(ui, label), &text,
+    return nk_ui_text_clamp(ui, label, &text,
                             width - 2.0f * NK_UI_SPACE_3 - 2.0f, 1);
 }
 

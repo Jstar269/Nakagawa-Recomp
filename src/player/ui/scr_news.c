@@ -35,7 +35,7 @@ PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, fl
         if (nk_ui_begin_container(ui, row_id, &row, NULL)) {
             const NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_HEADING, theme->paper);
             const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
-            nk_ui_text_role(ui, row_id + 1u, item->date, NK_UI_TYPE_CAPTION, theme->muted);
+            nk_ui_text_role(ui, row_id + 1u, scr_date_label(ui, item->date), NK_UI_TYPE_CAPTION, theme->muted);
             nk_ui_text(ui, row_id + 2u, nk_ui_text_break(ui, item->title, &title, text_width),
                        &title);
             nk_ui_text(ui, row_id + 3u, nk_ui_text_break(ui, item->text, &body, text_width),

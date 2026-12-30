@@ -183,6 +183,8 @@ static int test_scale_model(void) {
           "the text size is not a layout scale: density and logical size follow the UI scale");
     CHECK(nk_ui_text_scale_for_viewport(&viewport) == 1.5f,
           "a 150% text size scales type by 1.5");
+    viewport.text_size_pct = 200;
+    CHECK(nk_ui_text_scale_for_viewport(&viewport) == 2.0f, "200% text really doubles type");
     viewport.text_size_pct = 125;
     CHECK(nk_ui_text_scale_for_viewport(&viewport) == 1.25f,
           "a 125% text size scales type by 1.25");
@@ -1025,6 +1027,8 @@ static int theme_probe_dump(const NkUiTheme *theme, char *dump, size_t cap) {
     nk_ui_begin(ui, 37.0);
     CHECK(nk_ui_begin_container(ui, 1u, &layout, &style), "open theme probe container");
     nk_ui_label(ui, 2u, "Theme", 0, 16);
+    CHECK(nk_ui_type(nk_ui_button_role(0), 0).font == NK_UI_FONT_BODY_SEMIBOLD,
+          "action labels use the same typeface as the shelf");
     (void)nk_ui_button(ui, 3u, "Go", NK_UI_BUTTON_PRIMARY);
     nk_ui_end_container(ui);
     CHECK(nk_ui_end(ui) != NULL, "complete theme probe frame");
@@ -3643,9 +3647,9 @@ static int test_prompt_bar_is_tappable_in_touch_mode(void) {
     nk_ui_set_prefs(ui, &prefs);
     for (frame = 0; frame < 3; ++frame) draw_prompt_page(ui);
     (void)nk_ui_dump(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "\"FIND\"") != NULL && strstr(dump, "\"SETTINGS\"") != NULL &&
-              strstr(dump, "\"BACK\"") != NULL && strstr(dump, "\"MOVE\"") == NULL &&
-              strstr(dump, "\"OPEN\"") == NULL,
+    CHECK(strstr(dump, "\"Find\"") != NULL && strstr(dump, "\"Settings\"") != NULL &&
+              strstr(dump, "\"Back\"") != NULL && strstr(dump, "\"Move\"") == NULL &&
+              strstr(dump, "\"Open\"") == NULL,
           "touch: the actions are labelled, and Move and Open are left out");
     CHECK(!nk_ui_element_rect(ui, nk_ui_child_id(prompt_item(3u), 1u), &glyph),
           "touch: no key glyph is drawn");

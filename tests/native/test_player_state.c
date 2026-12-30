@@ -57280,6 +57280,21 @@ static void test_library_notices_all_fit(void) {
     player_app_library_notices_join(app, joined, sizeof(joined));
     const char *last = strrchr(joined, ' ');
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
+    size_t count;
+    const char *const expected[] = {
+        app->save_backup_notice, NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED), app->data_folder_notice,
+        app->library_notice, app->drop_notice, app->cli_notice, app->kept_copies_notice,
+        app->save_refused_notice, app->cancel_notice, app->removed_notice, app->older_saves_notice
+    };
+    size_t total = sizeof(expected) / sizeof(expected[0]);
+    for (size_t i = 0; i < total; ++i) {
+        const char *line = player_app_library_notice_at(app, i, &count);
+        assert(count == total && line && strcmp(line, expected[i]) == 0);
+    }
+    assert(!player_app_library_notice_at(app, total, &count) && count == total);
+    app->settings_save_failed = false;
+    app->data_folder_notice[0] = 0;
+    assert(player_app_library_notice_at(app, 1, &count) == app->library_notice && count == total - 2);
     free(app);
     puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
 }
@@ -57563,6 +57578,7 @@ static void test_older_saves_after_move(void) {
     stick_test_path(stick_own, sizeof(stick_own), s.paths.stick, own_file);
     time_t now = time(NULL);
     assert(player_app_save_date_text((int64_t)now, other_date, sizeof(other_date)));
+    assert(strchr(other_date, ',') == NULL); /* this year's save needs no year */
     snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_STICK),
              other_date);
     assert(!strcmp(note, expected));
@@ -63244,9 +63260,9 @@ static int run_player_state_test(int argc, char **argv) {
         settings->settings.interface_size_pct = 0;
     }
     {
-        /* The text size steps Standard, Large, Larger and round again. */
-        static const int sizes[] = {125, 150, 100, 125};
-        static const char *const words[] = {"Large", "Larger", "Standard", "Large"};
+        /* The text size steps Standard, Large, Larger, Largest and round again. */
+        static const int sizes[] = {125, 150, 200, 100, 125};
+        static const char *const words[] = {"Large", "Larger", "Largest", "Standard", "Large"};
         settings->settings.text_size_pct = 100;
         assert(strcmp(player_text_size_label(100), "Standard") == 0);
         for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {

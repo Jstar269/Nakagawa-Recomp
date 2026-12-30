@@ -2407,7 +2407,7 @@ static bool interface_size_valid(int64_t pct) {
 
 /* The launcher's text sizes (NkUiViewport.text_size_pct). */
 static bool text_size_valid(int64_t pct) {
-    return pct == 100 || pct == 125 || pct == 150;
+    return pct == 100 || pct == 125 || pct == 150 || pct == 200;
 }
 
 /* A title entry that follows the library everywhere. */
@@ -4973,7 +4973,7 @@ void player_app_cycle_language(PlayerApp *app) {
 }
 
 void player_app_cycle_text_size(PlayerApp *app) {
-    static const int sizes[] = {100, 125, 150};
+    static const int sizes[] = {100, 125, 150, 200};
     const size_t count = sizeof(sizes) / sizeof(sizes[0]);
     size_t next = 0u;
     if (!app) return;
@@ -4988,6 +4988,7 @@ const char *player_text_size_label(int text_size_pct) {
     switch (text_size_pct) {
         case 125: return "Large";
         case 150: return "Larger";
+        case 200: return NK_UI_STR(SETTINGS_LARGEST);
         default: return "Standard";
     }
 }
@@ -13349,10 +13350,10 @@ bool player_second_start_message(const PlayerSecondStart *start, char *out, size
     return out[0] != '\0';
 }
 
-void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size) {
-    if (!out || out_size == 0u) return;
-    out[0] = '\0';
-    if (!app) return;
+const char *player_app_library_notice_at(const PlayerApp *app, size_t index, size_t *count) {
+    const char *line = NULL;
+    *count = 0;
+    if (!app) return NULL;
     const char *notices[] = {app->save_backup_notice,
                              app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
@@ -13360,8 +13361,21 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
                              app->cancel_notice, app->removed_notice, app->older_saves_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
+        if ((*count)++ == index) line = notices[i];
+    }
+    return line;
+}
+
+void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size) {
+    if (!out || out_size == 0u) return;
+    out[0] = '\0';
+    size_t count = 0;
+    for (size_t i = 0; ; ++i) {
+        const char *line = player_app_library_notice_at(app, i, &count);
+        if (!line) break;
         size_t used = strlen(out);
-        snprintf(out + used, out_size - used, "%s%s", used ? " " : "", notices[i]);
+        snprintf(out + used, out_size - used, "%s%s", used ? " " : "", line);
+        if (i + 1 == count) break;
     }
 }
 
@@ -23037,8 +23051,13 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size) {
     struct tm *local = localtime(&moment);
     char month[32];
     if (!local || strftime(month, sizeof(month), "%B", local) == 0u) return false;
-    int written = snprintf(out, out_size, NK_UI_STR(OLDER_SAVES_DATE_FORMAT), month,
-                           local->tm_mday, local->tm_year + 1900);
+    /* localtime may reuse its storage. Keep the saved date before reading today. */
+    int day = local->tm_mday, year = local->tm_year;
+    time_t now = time(NULL);
+    const struct tm *today = localtime(&now);
+    int written = today && today->tm_year == year
+        ? snprintf(out, out_size, NK_UI_STR(DATE_DAY), month, day)
+        : snprintf(out, out_size, NK_UI_STR(OLDER_SAVES_DATE_FORMAT), month, day, year + 1900);
     if (written <= 0 || (size_t)written >= out_size) {
         out[0] = '\0';
         return false;

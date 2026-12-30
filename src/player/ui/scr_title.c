@@ -807,7 +807,7 @@ static void game_picture(NkUi *ui, NkUiId id, const NkUiImage *image, float w, f
         nk_ui_image_art(ui, id, sizing_fixed(w), sizing_fixed(h), &(NkUiImageArt){NULL,image,1});
 }
 
-static const char *game_status(const PlayerUiTitleModel *m, char *buffer, size_t cap) {
+static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buffer, size_t cap) {
     const PlayerUiTitle *game = m->title;
     if (m->startup_stop) return NK_UI_STR(TITLE_STARTUP_STOP);
     if (m->stalled_game_notice_visible)
@@ -832,8 +832,8 @@ static const char *game_status(const PlayerUiTitleModel *m, char *buffer, size_t
     if (game->package_notice && *game->package_notice) return game->package_notice;
     if (game->queue_remove_offered && game->library_status_detail) return game->library_status_detail;
     if (game->primary_action == PLAYER_UI_PRIMARY_PLAY && game->last_played &&
-        game->package_state == PLAYER_UI_PACKAGE_READY) {
-        snprintf(buffer, cap, NK_UI_STR(LIBRARY_LAST_PLAYED), game->last_played);
+        game->package_state == PLAYER_UI_PACKAGE_READY &&
+        scr_last_played(ui, game->last_played, buffer, cap)) {
         return buffer;
     }
     return safe_text(game->library_status, game->library_status_detail);
@@ -863,7 +863,7 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
              p->game_name, mobile ? 18 : 24, theme->paper, false);
     game_text(ui, GAME_ID(12), facts, room, p->caption+1, theme->muted);
     game_text(ui, GAME_ID(13), m->copy_label, room, p->caption, theme->muted);
-    game_text(ui, GAME_ID(14), game_status(m, status, sizeof(status)), room, p->body, theme->paper);
+    game_text(ui, GAME_ID(14), game_status(ui, m, status, sizeof(status)), room, p->body, theme->paper);
 
     if (game->setting_up && game->setup_percent >= 0)
         nk_ui_progress_bar(ui, GAME_ID(16), room, game->setup_percent / 100.f, 0);
@@ -1037,7 +1037,8 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
     nk_ui_set_theme(ui, &theme);
     bool phone = p->portrait;
     float room = w - 2*p->inset;
-    float left = phone ? room : w * (scene ? .45f : .52f);
+    bool zoom = nk_ui_text_scale(ui) > 1.5f;
+    float left = phone ? room : w * (zoom ? .62f : scene ? .45f : .52f);
     float top = phone ? h : h - p->shortcuts;
     nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,top}, theme.surface,
                           phone ? NULL : scene, false);
@@ -1055,7 +1056,7 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
                                       sizing_grow(), sizing_grow(), phone ? 18 : 0);
         if (!phone) {
             body.padding_left = body.padding_right = p->inset;
-            body.align_y = NK_UI_ALIGN_CENTER;
+            body.align_y = zoom ? NK_UI_ALIGN_START : NK_UI_ALIGN_CENTER;
         }
         body.scroll = body.scroll_bar = true;
         if (nk_ui_begin_container(ui, GAME_ID(3), &body, NULL)) {
@@ -2134,7 +2135,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 if (nk_ui_toggle_between(ui, PLAYER_UI_ID_TITLE_RECORD, label, model->record_next,
                                          NK_UI_BUTTON_NOT_DEFAULT |
                                              (model->record_enabled ? 0u : NK_UI_BUTTON_DISABLED),
-                                         above, 0u)) {
+                                         above, title->disc_id && title->disc_id[0]
+                                                    ? PLAYER_UI_ID_TITLE_REPORT : 0u)) {
                     result = action(PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT, model->title_index,
                                     PLAYER_UI_PRIMARY_NONE);
                 }

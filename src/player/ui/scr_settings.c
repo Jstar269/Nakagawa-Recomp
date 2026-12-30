@@ -186,7 +186,8 @@ NkUiId player_ui_section_first(PlayerUiSection section) {
 }
 
 static void settings_index(NkUi *ui, const NkUiPageSize *p, float width,
-                           PlayerUiSection selected, PlayerUiAction *result) {
+                           PlayerUiSection group, PlayerUiAction *result) {
+    PlayerUiSection selected = group == PLAYER_UI_DISPLAY ? PLAYER_UI_GAMES : group;
     const NkUiTheme *theme = nk_ui_theme(ui);
     for (int i = 0; i < PLAYER_UI_DISPLAY; ++i) {
         const SettingsSection *s = &sections[i];
@@ -217,7 +218,7 @@ static void settings_index(NkUi *ui, const NkUiPageSize *p, float width,
         nk_ui_access_tab(ui, id, active);
         if (nk_ui_take_activation(ui, id)) *result = settings_select((PlayerUiSection)i);
         nk_ui_end_container(ui);
-        if (active) nk_ui_focus_beside(ui, id, 0, sections[selected].first);
+        if (active) nk_ui_focus_beside(ui, id, 0, sections[group].first);
     }
 }
 
@@ -850,7 +851,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
         const float text_width = inner - 32.0f; /* the box's two 16 px side pads */
         if (version[0] != '\0') {
-            const char *published = safe_text(model->update_published, "");
+            const char *published = model->update_published && *model->update_published
+                ? scr_date_label(ui, model->update_published) : "";
             char about[48] = "";
             if (model->update_prerelease && published[0] != '\0') {
                 (void)snprintf(about, sizeof(about), NK_UI_STR(SETTINGS_UPDATE_PRERELEASE_DATE_FORMAT), published);
@@ -4072,7 +4074,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 char installed[96];
                 if (model->cheat_db_installed && model->cheat_db_installed[0]) {
                     snprintf(installed, sizeof(installed), NK_UI_STR(SETTINGS_CHEAT_DB_INSTALLED_FORMAT),
-                             model->cheat_db_installed);
+                             scr_date_label(ui, model->cheat_db_installed));
                 } else {
                     snprintf(installed, sizeof(installed), "%s", NK_UI_STR(SETTINGS_CHEAT_DB_NOT_INSTALLED));
                 }
@@ -5231,7 +5233,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     snprintf(summary, sizeof(summary), NK_UI_STR(SETTINGS_DISC_SUMMARY),
                              model->disc_list_imported ? NK_UI_STR(SETTINGS_DISC_IMPORTED)
                                                        : NK_UI_STR(SETTINGS_DISC_BUNDLED),
-                             safe_text(model->disc_list_date, NK_UI_STR(SETTINGS_UNKNOWN)),
+                             scr_date_label(ui, model->disc_list_date),
                              model->disc_list_count);
                     settings_update_text(ui, SET_ID_TEXT + 0x230u, summary,
                                          nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper), width);
@@ -5501,14 +5503,14 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             settings_reset_folders(ui, model, inner);
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_FREED_SPACE_FORMAT),
                            safe_text(model->factory_delete_size, NK_UI_STR(SETTINGS_UNKNOWN)));
-            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_LABEL_S,
                             theme->warning);
             nk_ui_end_container(ui);
         }
         (void)snprintf(text, sizeof(text), NK_UI_STR(SETTINGS_FACTORY_DELETE_EXTRA_FORMAT),
                        model->factory_delete_extra ? FLOW_MARK_CHECK : "",
                        safe_text(model->factory_delete_extra_size, NK_UI_STR(SETTINGS_UNKNOWN)));
-        if (scr_choice_button(ui, PLAYER_UI_ID_SETTINGS_DELETE_EXTRA, text, inner))
+        if (scr_choice_button(ui, PLAYER_UI_ID_SETTINGS_DELETE_EXTRA, text, inner, 0u))
             *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FACTORY_DELETE_EXTRA);
         nk_ui_text_role(ui, FLOW_ID_NOTICE,
                         model->factory_delete_extra ? NK_UI_STR(SETTINGS_FACTORY_DELETE_EXTRA_ON)
@@ -5648,7 +5650,7 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
             nk_ui_begin_container(ui, SET_ID_COLUMN, &column, NULL)) {
             if (p.portrait)
                 scr_name(ui, SET_ID_HEAD, NK_UI_STR(SHARED_NAV_SETTINGS), room, p.heading, p.body, theme->paper, false);
-            settings_index(ui, &p, p.portrait ? room : side, selected, &result);
+            settings_index(ui, &p, p.portrait ? room : side, group, &result);
             nk_ui_end_container(ui);
         }
         column.width = sizing_fixed(room + 2*outset + gutter);

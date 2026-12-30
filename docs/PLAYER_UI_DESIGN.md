@@ -105,21 +105,21 @@ letter-spacing (it follows every character).
 | `DISPLAY` | Chakra Petch Bold, caps | 30 / 32 | 0.04em | screen names (LIBRARY, SETTINGS) |
 | `WORDMARK` | Chakra Petch Bold, caps | 18 / 20 | 0.06em | NAKAGAWA RECOMP in the top bar |
 | `TITLE_XL` | Geist SemiBold | 30 / 34 | 0 | a game's name on its page |
-| `TITLE` | Geist SemiBold | 22 / 28 | 0 | dialog and panel titles |
+| `TITLE` | Chakra Petch Bold | 22 / 28 | 0 | dialog and panel titles |
 | `HEADING` | Geist SemiBold | 17 / 24 | 0 | card headings |
-| `TILE_TITLE` | Geist SemiBold | 15 / 18 | 0 | game names, up to three lines |
+| `TILE_TITLE` | Geist SemiBold | 15 / 18 | 0 | game names, two lines at 100%, up to three at large sizes |
 | `BODY_L` | Geist | 17 / 26 | 0 | lead paragraphs |
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
 | `CAPTION` | Geist | 13 / 19 | 0 | hints, counts, notes |
 | `FOOTNOTE` | Geist | 12 / 16 | 0 | sources and fine print. Use `muted` on panels, including the in-game overlay, and `paper` over waves |
-| `LABEL` | Geist Mono Medium, caps | 12 / 16 | 0.08em | buttons, prompts, tabs |
-| `LABEL_L` | Geist Mono Medium, caps | 14 / 18 | 0.12em | the large primary button |
-| `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
-| `EYEBROW` | Geist Mono Medium, caps, `muted` | 11 / 14 | 0.12em | section headers |
+| `LABEL` | Geist SemiBold | 12 / 16 | 0 | buttons, prompts, tabs |
+| `LABEL_L` | Geist SemiBold | 14 / 18 | 0 | the large primary button |
+| `LABEL_S` | Geist SemiBold | 11 / 14 | 0 | chips, card meta rows |
+| `EYEBROW` | Geist SemiBold, `muted` | 11 / 14 | 0 | section headers |
 | `MICRO` | Geist Mono Medium, caps | 10 / 12 | 0.08em | badges over art |
-| `TAB` | Geist Mono Medium | 17 / 22 | 0.06em | compact top bar tab |
-| `TAB_WIDE` | Geist Mono Medium | 20 / 24 | 0.06em | compact top bar tab |
+| `TAB` | Geist Mono Medium | 17 / 22 | 0 | compact top bar tab |
+| `TAB_WIDE` | Geist Mono Medium | 20 / 24 | 0 | compact top bar tab |
 | `BRAND` | Chakra Petch Bold | 20 / 24 | 0.06em | compact top bar wordmark |
 | `BRAND_WIDE` | Chakra Petch Bold | 24 / 28 | 0.06em | compact top bar wordmark |
 | `DATA` | Geist Mono | 12 / 16 | 0 | disc IDs, figures, paths |
@@ -319,7 +319,7 @@ touch never clicks. A pen can still hover. Hover never moves focus, and only the
 | Page gutter | 32 px; 16 px below 900 px wide (`NK_UI_GUTTER`, `NK_UI_GUTTER_NARROW`) |
 | Body padding | 24 px top, 16 px bottom; 16 px between blocks |
 | Library grid | At 100% text aim for 177 px per column including a 20 px gap, 158 px including a 16 px gap on smaller windows. In portrait use two columns with a 14 px gap where they fit. |
-| Game card | Disc icon at 144 by 80 proportions above three lines of text. A copy label takes the last line. |
+| Game card | The 144 by 80 icon and the name share a left edge. Names have two lines at 100% and three at 150%. Only real copy information is shown. |
 | Title detail | 520 px aside (at most 45% of the body) and a growing column, 32 px apart; hero at 480:272 |
 | Minimum target | 44 px high (`NK_UI_CONTROL_HEIGHT`); large 52, small 34 |
 | Safe area | nothing closer than 16 px to a window edge |
@@ -470,7 +470,7 @@ blends only the rows each ribbon covers. All four ribbons use one table of opaci
 
 | Component | Call | Spec |
 | --- | --- | --- |
-| Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` caps; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
+| Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` in sentence case; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
 | Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
@@ -479,7 +479,7 @@ blends only the rows each ribbon covers. All four ribbons use one table of opaci
 | Badge | `nk_ui_badge` | 20 px on `art_scrim`, radius 4, `MICRO` |
 | Eyebrow | `nk_ui_eyebrow` | `EYEBROW`; names a section or a card |
 | Card | `nk_ui_card_begin` | `surface_raised`, `line`, radius 12, 16/20 px padding |
-| Top bar | `nk_ui_top_bar` | Roomy has a 28 px mark, wordmark, `LABEL` tabs and an input chip. Compact has larger tabs and shows battery and time. |
+| Top bar | `nk_ui_top_bar` | Roomy has a 28 px mark, wordmark, `LABEL` tabs and an optional input label. Compact has larger tabs and shows battery and time. |
 | Prompt bar | `nk_ui_prompt_bar` | `surface_raised`; an optional hint in `CAPTION` `muted` on the left, used only for a screen-specific tip (never a standing disclaimer); glyph (24 px, current prompt style) + `LABEL` per action on the right, 18 px apart |
 | Vector art | `nk_ui_shapes` | rects, circles and convex polygons in a view box, fitted and centred; used for the N1 mark, the showcase demos' pictures and icons |
 
@@ -489,14 +489,14 @@ Prompt glyphs come from `nk_ui_prompt_glyph`, and the whole bar shows one set ch
 decode falls back to the project-drawn geometric form, which tests and SDL-free builds also use:
 
 - **Keyboard and mouse** (no pad connected, or a key or click was the last input): ENTER, ESC and the other keys as
-  keycaps, the arrow keys for MOVE, and the top bar's chip says KEYBOARD AND MOUSE.
+  keycaps and the arrow keys for Move. Where the input label is shown it says Keyboard and mouse.
 - **Controller** (a pad connected or was the last used): its D-pad for MOVE and its own face buttons, picked from the
   label SDL reports on the south button, never from the pad's name: A south gives the Xbox-style set, B south (A
   east) the Switch-style set, a cross the PlayStation-style set, and anything else the neutral position dots.
   Confirm and back follow position (south confirms), so a pad with A east shows B for confirm. With the confirm
-  button on east (`NkUiPrefs.confirm_east`) the two change places, and so do their glyphs (`nk_ui_prompt_face`). The chip names the
-  pad the way a player would: XBOX-STYLE CONTROLLER, NINTENDO-STYLE CONTROLLER, PLAYSTATION-STYLE CONTROLLER, or
-  CONTROLLER for the neutral set.
+  button on east (`NkUiPrefs.confirm_east`) the two change places, and so do their glyphs (`nk_ui_prompt_face`). The label names the
+  pad as Xbox-style controller, Nintendo-style controller, PlayStation-style controller, or Controller for the
+  neutral set.
 - **Touch** (a tap or a pen press was the last input: SDL's mouse events from `SDL_TOUCH_MOUSEID` or
   `SDL_PEN_MOUSEID`): no glyphs. Every prompt but Confirm and Move is a button with its label, and a tap on it does
   what the action's key does (`nk_ui_prompt_tap`), so the library's prompt bar offers FIND and SETTINGS to tap. A
@@ -566,7 +566,7 @@ Compact uses a 30 px mark, 20 px name and 17 px tabs with 22 px on each side. Fr
 these become 34, 24, 20 and 26 px. When space runs short the name goes first, then the clock, then
 the battery number. The prompt bar shows the input device.
 
-A running build adds a ring before the input chip or battery. It shows the percentage when known
+A running build adds a ring before the input label or battery. It shows the percentage when known
 and opens the queue. Only the ring takes focus among the readings. Compact checks battery power
 at most every 30 seconds, shows charging and leaves out a missing battery. The clock uses the
 system clock format and changes only on the minute.
@@ -1224,7 +1224,7 @@ host too wide for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
 sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic,
 100, 125, 150 or 200%, limited by the room for the chosen layout), TEXT SIZE
-(Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
+(Standard, Large, Larger or Largest at 100, 125, 150 or 200% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
 and Android's Remove animations,
 read every frame, so a change there applies at once). The buttons share one column. At a larger text size it is
@@ -1649,6 +1649,14 @@ keeps the cut. The build keeps running. Developer mode and PSP fonts live in Set
   library. A disc whose program can't be decrypted gets the plain reason and its folder, never a request for a
   key file.
 
+### Launcher questions
+
+The SDL launcher retains the last full page in a render target. A question draws a translucent scrim and its own
+controls over that still. Only the question receives input. A first page without a previous frame, or a renderer
+without target textures, uses the solid page colour. A device reset drops the retained page.
+When several library notices are waiting, Next shows one at a time. The local calendar determines Today and
+Yesterday, and the computer's clock format determines how the time appears. Backup names retain seconds.
+
 ### In-game overlay (C9c, built)
 
 Drawn by the runtime over the frozen game frame under the `scrim` while the game is paused
@@ -1805,7 +1813,7 @@ wording, do not exist yet.
   of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only
   when the full-size menu does not fit the game window (`overlay_pause.c`). RESUME is 52 px in the full menu and
   44 px in the compact menu. The
-  interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
+  interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125, 150 or 200%)
   scales type alone, with the layout reflowing around it.
 - Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
   Remove animations.
@@ -2132,7 +2140,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "DISPLAY", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 30, "line_px": 32, "tracking_em": 0.04, "wraps": false, "role": "screen names"},
     {"name": "WORDMARK", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 18, "line_px": 20, "tracking_em": 0.06, "wraps": false, "role": "the top bar's wordmark"},
     {"name": "TITLE_XL", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 30, "line_px": 34, "tracking_em": 0, "wraps": true, "role": "a game's name on its page, a wizard step's title"},
-    {"name": "TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 22, "line_px": 28, "tracking_em": 0, "wraps": true, "role": "dialog and panel titles"},
+    {"name": "TITLE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 22, "line_px": 28, "tracking_em": 0, "wraps": true, "role": "dialog and panel titles"},
     {"name": "HEADING", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 17, "line_px": 24, "tracking_em": 0, "wraps": true, "role": "card headings"},
     {"name": "TILE_TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 15, "line_px": 18, "tracking_em": 0, "wraps": true, "role": "game card names"},
     {"name": "BODY_L", "font": "NK_UI_FONT_BODY", "size_px": 17, "line_px": 26, "tracking_em": 0, "wraps": true, "role": "lead paragraphs"},
@@ -2140,14 +2148,14 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "BODY_S", "font": "NK_UI_FONT_BODY", "size_px": 14, "line_px": 21, "tracking_em": 0, "wraps": true, "role": "card paragraphs"},
     {"name": "CAPTION", "font": "NK_UI_FONT_BODY", "size_px": 13, "line_px": 19, "tracking_em": 0, "wraps": true, "role": "hints, counts, notes"},
     {"name": "FOOTNOTE", "font": "NK_UI_FONT_BODY", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": true, "role": "sources and fine print"},
-    {"name": "LABEL", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 12, "line_px": 16, "tracking_em": 0.08, "wraps": false, "role": "buttons, prompts, tabs"},
-    {"name": "LABEL_L", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 14, "line_px": 18, "tracking_em": 0.12, "wraps": false, "role": "the large button"},
-    {"name": "LABEL_S", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.06, "wraps": false, "role": "chips, card meta rows, small buttons"},
-    {"name": "EYEBROW", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.12, "wraps": false, "role": "section headers"},
+    {"name": "LABEL", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "buttons, prompts, tabs"},
+    {"name": "LABEL_L", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 14, "line_px": 18, "tracking_em": 0, "wraps": false, "role": "the large button"},
+    {"name": "LABEL_S", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 11, "line_px": 14, "tracking_em": 0, "wraps": false, "role": "chips, card meta rows, small buttons"},
+    {"name": "EYEBROW", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 11, "line_px": 14, "tracking_em": 0, "wraps": false, "role": "section headers"},
     {"name": "MICRO", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 10, "line_px": 12, "tracking_em": 0.08, "wraps": false, "role": "badges and notes over art"},
     {"name": "DATA", "font": "NK_UI_FONT_MONO", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "disc IDs, figures, paths, log lines"},
-    {"name": "TAB", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 17, "line_px": 22, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
-    {"name": "TAB_WIDE", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
+    {"name": "TAB", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 17, "line_px": 22, "tracking_em": 0, "wraps": false, "role": "compact top bar tab"},
+    {"name": "TAB_WIDE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 20, "line_px": 24, "tracking_em": 0, "wraps": false, "role": "compact top bar tab"},
     {"name": "BRAND", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"},
     {"name": "BRAND_WIDE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 24, "line_px": 28, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"}
   ],

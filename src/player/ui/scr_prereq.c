@@ -53,7 +53,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
             rows.padding_left = rows.padding_right = 14.0f;
             if (shown > 9u) shown = 9u;
             if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
-                NkUiTextStyle line = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+                NkUiTextStyle line = nk_ui_type(NK_UI_TYPE_CAPTION, theme->paper);
                 line.line_height = 20.0f;
                 for (size_t i = 0u; i < shown; ++i) {
                     const PlayerUiPrereqItem *item = &model->items[i];
@@ -65,7 +65,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
                                    safe_text(item->name, "?"), safe_text(item->version, ""),
                                    safe_text(item->host, ""), a, license);
                     nk_ui_text(ui, (NkUiId)(FLOW_ID_ROWS + 1u + (NkUiId)i),
-                               nk_ui_text_clamp(ui, text, &line, inner - 28.0f, 1), &line);
+                               nk_ui_text_break(ui, text, &line, inner - 28.0f), &line);
                 }
                 if (model->item_count > shown) {
                     (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_MORE_COMPONENTS_FORMAT), model->item_count - shown);
@@ -84,8 +84,9 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
             /* How much is downloaded stays by the button that agrees to it. */
-            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_BODY_S,
                             theme->warning);
+            if (nk_ui_text_scale(ui) * 330 > inner) row.direction = NK_UI_LAYOUT_COLUMN;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
                 if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_ACCEPT, NK_UI_STR(PREREQ_DOWNLOAD),
                                  NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL |
@@ -99,7 +100,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
             }
             nk_ui_end_container(ui); /* the foot */
         }
-        scr_flow_end(ui, "", prompts_consent, 3u);
+        scr_question_end(ui, prompts_consent, 3u);
         return result;
     }
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(PREREQ_INSTALLING_HEADING), theme->accent_dark);

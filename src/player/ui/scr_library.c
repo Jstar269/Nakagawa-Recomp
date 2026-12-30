@@ -189,7 +189,7 @@ static Shelf library_shelf(float w, float h, float z, bool finding, bool list, s
     /* Save a third row when one extra column still leaves room for a title. */
     if (!finding && z == 1 && games > 2*s.columns && games <= 2*(s.columns + 1) &&
         room / (s.columns + 1) >= NK_UI_TILE_MIN_PITCH) ++s.columns;
-    if (p.large && w >= 950 && s.columns < 5) s.columns = 5;
+    if (p.large && z <= 1.5f && w >= 950 && s.columns < 5) s.columns = 5;
     if (p.portrait) s.columns = w / z < 250 ? 1 : 2;
     if (list) s.columns = 1;
     s.gap = p.column_gap;
@@ -203,8 +203,8 @@ static Shelf library_shelf(float w, float h, float z, bool finding, bool list, s
     float art = floorf(fminf(list ? 88 : NK_UI_TILE_MAX_ART, s.cell) / NK_UI_TILE_ASPECT);
     float least = caption + (list ? 0 : finding ? art : floorf(art * (p.large ? .55f : p.base > 1 ? .94f : .8f)));
     s.rows = (size_t)fmaxf(1, floorf((available + s.row_gap) / (least + s.row_gap)));
-    if (!list && !finding && w >= 940 && available > 278 && s.rows < 2) s.rows = 2;
-    s.art = list ? art : fminf(art, fmaxf(finding ? 62 : 30, floorf((available + s.row_gap) / s.rows -
+    if (!list && !finding && z <= 1.5f && w >= 940 && available > 278 && s.rows < 2) s.rows = 2;
+    s.art = list ? art : fminf(art, fmaxf(z > 1.5f ? art : finding ? 62 : 30, floorf((available + s.row_gap) / s.rows -
                                                     s.row_gap) - caption));
     s.height = caption + (list ? 0 : s.art);
     return s;
@@ -553,7 +553,7 @@ static PlayerUiAction library_empty(NkUi *ui, float content_width, float room,
         return result;
     }
     if (nk_ui_card_begin(ui, LIBRARY_ID_EMPTY, sizing_fixed(card_width), sizing_fit(),
-                         NK_UI_SPACE_4)) {
+                         nk_ui_text_scale(ui) > 1 ? NK_UI_SPACE_2 : NK_UI_SPACE_4)) {
         NkUiLayout icon = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(LIBRARY_EMPTY_ICON_SIZE),
                                       sizing_fixed(LIBRARY_EMPTY_ICON_SIZE), 0.0f);
         NkUiStyle icon_style;
@@ -787,6 +787,89 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
     return result;
 }
 
+/* The library stores local wall time. Use calendar days, never a 24-hour
+   subtraction across a daylight saving change. Sorting keeps the original. */
+static int month_days(int year, int month) {
+    static const int days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    return days[month-1] + (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+}
+
+bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const char *seconds) {
+    static const char *const months[] = {
+        NK_UI_STR(DATE_JANUARY), NK_UI_STR(DATE_FEBRUARY), NK_UI_STR(DATE_MARCH),
+        NK_UI_STR(DATE_APRIL), NK_UI_STR(DATE_MAY), NK_UI_STR(DATE_JUNE),
+        NK_UI_STR(DATE_JULY), NK_UI_STR(DATE_AUGUST), NK_UI_STR(DATE_SEPTEMBER),
+        NK_UI_STR(DATE_OCTOBER), NK_UI_STR(DATE_NOVEMBER), NK_UI_STR(DATE_DECEMBER)
+    };
+    const NkUiBarStatus *now = nk_ui_bar_status(ui);
+    int y, m, d, hour = 0, minute = 0;
+    size_t len = stamp ? strlen(stamp) : 0;
+    if ((len != 10 && len != 16) || stamp[4] != '-' || stamp[7] != '-' ||
+        (len == 16 && (stamp[10] != ' ' || stamp[13] != ':'))) return false;
+    for (size_t i = 0; i < len; ++i)
+        if (i != 4 && i != 7 && i != 10 && i != 13 && (stamp[i] < '0' || stamp[i] > '9')) return false;
+    if (sscanf(stamp, "%4d-%2d-%2d", &y, &m, &d) != 3 ||
+        !y || !m || m > 12 || !d || d > month_days(y, m)) return false;
+    if (len == 16 && (sscanf(stamp + 11, "%2d:%2d", &hour, &minute) != 2 ||
+                      hour > 23 || minute > 59)) return false;
+    bool today = y == now->year && m == now->month && d == now->day;
+    bool yesterday = now->day == 1 ?
+        d == month_days(y, m) && y + (m == 12) == now->year && m % 12 + 1 == now->month :
+        y == now->year && m == now->month && d + 1 == now->day;
+    char day[64];
+    if (today || yesterday) {
+        snprintf(day, sizeof(day), "%s", today ? NK_UI_STR(DATE_THIS_DAY) : NK_UI_STR(DATE_PREVIOUS_DAY));
+    } else if (y == now->year) {
+        snprintf(day, sizeof(day), NK_UI_STR(DATE_DAY), months[m - 1], d);
+    } else {
+        snprintf(day, sizeof(day), NK_UI_STR(OLDER_SAVES_DATE_FORMAT), months[m - 1], d, y);
+    }
+    if (len == 16 && (today || yesterday || seconds)) {
+        char clock[32];
+        int h = now->twelve_hour ? (hour + 11) % 12 + 1 : hour;
+        /* Keep backup times distinct even when two copies share a minute. */
+        if (seconds) {
+            snprintf(clock, sizeof(clock), !now->twelve_hour ? NK_UI_STR(DATE_SECONDS_24) :
+                     hour < 12 ? NK_UI_STR(DATE_SECONDS_AM) : NK_UI_STR(DATE_SECONDS_PM),
+                     h, minute, seconds);
+        } else {
+            snprintf(clock, sizeof(clock), !now->twelve_hour ? NK_UI_STR(SHARED_CLOCK_24) :
+                     hour < 12 ? NK_UI_STR(SHARED_CLOCK_AM) : NK_UI_STR(SHARED_CLOCK_PM), h, minute);
+        }
+        snprintf(out, cap, NK_UI_STR(DATE_WITH_CLOCK), day, clock);
+    } else {
+        snprintf(out, cap, "%s", day);
+    }
+    return true;
+}
+
+const char *scr_date_label(NkUi *ui, const char *stamp) {
+    char text[96];
+    /* Disc-list headers may append a time with hyphens. A version without
+       a calendar date remains a version. Never show malformed timestamps. */
+    char minute[17];
+    if (stamp && strlen(stamp) == 19 && stamp[10] == ' ' &&
+        (stamp[13] == '-' || stamp[13] == ':') && stamp[16] == stamp[13] &&
+        stamp[17] >= '0' && stamp[17] <= '5' && stamp[18] >= '0' && stamp[18] <= '9') {
+        memcpy(minute, stamp, 16);
+        minute[13] = ':';
+        minute[16] = 0;
+        return scr_local_date(ui, minute, text, sizeof(text), NULL) ? nk_ui_frame_text(ui, text) :
+               NK_UI_STR(DATE_UNKNOWN);
+    }
+    if (scr_local_date(ui, stamp, text, sizeof(text), NULL)) return nk_ui_frame_text(ui, text);
+    if (stamp && strlen(stamp) >= 10 && stamp[4] == '-' && stamp[7] == '-')
+        return NK_UI_STR(DATE_UNKNOWN);
+    return safe_text(stamp, NK_UI_STR(DATE_UNKNOWN));
+}
+
+bool scr_last_played(NkUi *ui, const char *stamp, char *out, size_t cap) {
+    char date[96];
+    if (!scr_local_date(ui, stamp, date, sizeof(date), NULL)) return false;
+    snprintf(out, cap, NK_UI_STR(LIBRARY_LAST_PLAYED), date);
+    return true;
+}
+
 /* Play is the existing checked action, including the old-build question.
    Every other state opens the game, where checks and recovery are explained. */
 static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model,
@@ -805,15 +888,14 @@ static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model
     float gap = p->portrait ? 6 : 12;
     float primary = p->portrait && setup ? 104*z : p->play_width;
     float secondary = p->more_width;
-    if (primary + secondary + gap + 180 > room && !p->portrait) secondary = p->target;
+    if (!p->portrait && (z > 1.5f || primary + secondary + gap + 180 > room)) secondary = p->target;
     float buttons = primary + secondary + gap;
     char last[128];
     const char *status = safe_text(game->library_status, game->disc_id);
     if (game->setting_up && game->setup_percent >= 0) {
         snprintf(last, sizeof(last), NK_UI_STR(LIBRARY_SETTING_UP), game->setup_percent);
         status = last;
-    } else if (play && game->last_played) {
-        snprintf(last, sizeof(last), NK_UI_STR(LIBRARY_LAST_PLAYED), game->last_played);
+    } else if (play && scr_last_played(ui, game->last_played, last, sizeof(last))) {
         status = last;
     } else if (play) status = game->disc_id;
     NkUiLayout dock = layout_make(stack ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
@@ -831,10 +913,10 @@ static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model
         scr_name(ui, nk_ui_child_id(LIBRARY_ID_DOCK, 3), name, text_w,
                  solo ? (p->portrait ? 30 : 44) : p->name, 14, theme->paper, solo);
         if (status && *status) {
-            NkUiTextStyle line = scr_type(NK_UI_FONT_BODY, p->portrait ? p->caption : p->body, theme->muted);
+            NkUiTextStyle line = scr_type(NK_UI_FONT_BODY, p->portrait || z > 1.5f ? p->caption : p->body, theme->muted);
             line.center = solo;
             nk_ui_text(ui, nk_ui_child_id(LIBRARY_ID_DOCK, 4),
-                       nk_ui_text_clamp(ui, status, &line, text_w, 1), &line);
+                       nk_ui_text_clamp(ui, status, &line, text_w, z > 1.5f && p->portrait ? 2 : 1), &line);
         }
         nk_ui_end_container(ui);
     }
@@ -1070,6 +1152,82 @@ static PlayerUiActionKind library_menu(NkUi *ui, const PlayerUiLibraryModel *m,
     return link ? link : result;
 }
 
+/* Only one message owns the strip. On a narrow screen wrap whole
+   actions, never a clipped hit target or a second message. */
+static bool notice_button(NkUi *ui, NkUiFlowRow *flow, NkUiId id, const char *label) {
+    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT;
+    nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
+    return nk_ui_button(ui, id, label, flags);
+}
+
+static bool library_notice(NkUi *ui, const PlayerUiLibraryModel *m, float room, PlayerUiAction *out) {
+    if (m->import_line) {
+        if (scr_import_line(ui, m->import_line, room))
+            *out = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0, PLAYER_UI_PRIMARY_NONE);
+        return false;
+    }
+    bool verify = m->verify_notice && *m->verify_notice;
+    bool rebuild = m->rebuild_notice && *m->rebuild_notice;
+    bool warning = m->library_notice && *m->library_notice;
+    bool update = !m->find_open && m->update_notice && *m->update_notice;
+    size_t count = m->notice_count ? m->notice_count : (size_t)(verify + rebuild + warning + update);
+    if (!count) return false;
+    verify = verify && m->notice_index == 0;
+    rebuild = rebuild && m->notice_index == (size_t)(m->verify_notice && *m->verify_notice);
+    const char *message = verify ? m->verify_notice : rebuild ? m->rebuild_notice :
+                          update && m->notice_index == count - 1 ? NULL : m->library_notice;
+    NkUiFlowRow flow;
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
+    row.align_y = NK_UI_ALIGN_CENTER;
+    if (!nk_ui_flow_begin(ui, &flow, verify ? LIBRARY_ID_VERIFY : LIBRARY_ID_REBUILD, &row, room))
+        return false;
+    if (message && *message) {
+        const NkUiTheme *theme = nk_ui_theme(ui);
+        NkUiTypeRole role = rebuild && nk_ui_text_scale(ui) > 1.5f && room < 1000
+            ? NK_UI_TYPE_FOOTNOTE : NK_UI_TYPE_BODY_S;
+        NkUiTextStyle text = nk_ui_type(role, verify && m->verify_offers_cancel ?
+                                        theme->muted : theme->warning);
+        NkUiId id = verify ? LIBRARY_ID_VERIFY_TEXT : rebuild ? LIBRARY_ID_REBUILD_TEXT : LIBRARY_ID_NOTICE;
+        float width = fminf(room, ceilf(nk_ui_text_width(ui, message, &text)) + 1);
+        nk_ui_flow_item(ui, &flow, width);
+        NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 0);
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &column, NULL)) {
+            nk_ui_text(ui, id, nk_ui_text_break(ui, message, &text, width), &text);
+            nk_ui_end_container(ui);
+        }
+        if (verify) {
+            bool cancel = m->verify_offers_cancel;
+            if (notice_button(ui, &flow, cancel ? PLAYER_UI_ID_DISC_VERIFY_CANCEL : PLAYER_UI_ID_DISC_VERIFY_HIDE,
+                              cancel ? NK_UI_STR(LIBRARY_CANCEL) : NK_UI_STR(LIBRARY_HIDE)))
+                *out = action(PLAYER_UI_ACTION_DISC_VERIFY, 0, (PlayerUiPrimaryAction)
+                              (cancel ? PLAYER_UI_DISC_VERIFY_CANCEL : PLAYER_UI_DISC_VERIFY_HIDE));
+        } else if (rebuild) {
+            if (m->rebuild_notice_offers_all) {
+                if (notice_button(ui, &flow, PLAYER_UI_ID_LIBRARY_REBUILD_ALL, NK_UI_STR(LIBRARY_REBUILD_ALL)))
+                    *out = action(PLAYER_UI_ACTION_REBUILD, 0, (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_ALL);
+                if (notice_button(ui, &flow, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE, NK_UI_STR(LIBRARY_HIDE)))
+                    *out = action(PLAYER_UI_ACTION_REBUILD, 0, (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_HIDE_BANNER);
+            }
+            if (m->rebuild_notice_offers_queue &&
+                notice_button(ui, &flow, PLAYER_UI_ID_LIBRARY_QUEUE, NK_UI_STR(LIBRARY_QUEUE)))
+                *out = action(PLAYER_UI_ACTION_QUEUE, 0, (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_OPEN);
+        }
+    } else if (update && notice_button(ui, &flow, PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE, m->update_notice)) {
+        *out = action(PLAYER_UI_ACTION_SETTINGS, 0, (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_UPDATES);
+    }
+    if (count > 1) {
+        char next[64];
+        if (room < 500 * nk_ui_text_scale(ui))
+            snprintf(next, sizeof(next), "%s", NK_UI_STR(LIBRARY_NEXT_SHORT));
+        else
+            snprintf(next, sizeof(next), NK_UI_STR(LIBRARY_NEXT_NOTICE), m->notice_index + 1, count);
+        if (notice_button(ui, &flow, PLAYER_UI_ID_LIBRARY_NOTICE, next))
+            out->kind = PLAYER_UI_ACTION_LIBRARY_NOTICE;
+    }
+    nk_ui_flow_end(ui, &flow);
+    return true;
+}
+
 PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *model) {
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0, PLAYER_UI_PRIMARY_NONE);
     if (!ui || !model) return result;
@@ -1130,102 +1288,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
     layout.gap = !has_games && p.large ? 6 : 12;
     layout.scroll = layout.scroll_bar = true;
     if (nk_ui_begin_container(ui, LIBRARY_ID_BODY, &layout, NULL)) {
-        /* The check at start found a newer version: one quiet button, never a
-           screen of its own, and never the default focus: that stays on the
-           first card. */
-        if (!model->find_open && model->update_notice != NULL &&
-            nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE, model->update_notice,
-                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-            result.kind = PLAYER_UI_ACTION_SETTINGS;
-            result.primary = (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_UPDATES;
-        }
-        /* An added image's disc check: its progress with Cancel, or one
-           that could not finish with Hide. Never the default focus: that
-           stays on the first card. */
-        if (model->verify_notice != NULL && model->verify_notice[0] != '\0') {
-            NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                            NK_UI_SPACE_3);
-            notice.align_y = NK_UI_ALIGN_CENTER;
-            if (p.portrait) {
-                notice.direction = NK_UI_LAYOUT_COLUMN;
-                notice.width = sizing_fixed(room);
-            }
-            if (nk_ui_begin_container(ui, LIBRARY_ID_VERIFY, &notice, NULL)) {
-                NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                                model->verify_offers_cancel ? theme->muted
-                                                                            : theme->warning);
-                text.wrap = p.portrait;
-                nk_ui_text(ui, LIBRARY_ID_VERIFY_TEXT, p.portrait ?
-                           nk_ui_text_break(ui, model->verify_notice, &text, room) : model->verify_notice, &text);
-                if (model->verify_offers_cancel) {
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_VERIFY_CANCEL, NK_UI_STR(LIBRARY_CANCEL),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                        result.kind = PLAYER_UI_ACTION_DISC_VERIFY;
-                        result.primary = (PlayerUiPrimaryAction)PLAYER_UI_DISC_VERIFY_CANCEL;
-                    }
-                } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_VERIFY_HIDE, NK_UI_STR(LIBRARY_HIDE),
-                                        NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                    result.kind = PLAYER_UI_ACTION_DISC_VERIFY;
-                    result.primary = (PlayerUiPrimaryAction)PLAYER_UI_DISC_VERIFY_HIDE;
-                }
-                nk_ui_end_container(ui);
-            }
-        }
-        /* Games an older Nakagawa built: one line with Rebuild all and
-           Hide, or the build queue's count while it runs, with Queue,
-           which opens it. Never the default focus: that stays on the
-           first card. */
-        if (model->rebuild_notice != NULL && model->rebuild_notice[0] != '\0') {
-            NkUiLayout notice = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                            NK_UI_SPACE_3);
-            notice.align_y = NK_UI_ALIGN_CENTER;
-            if (p.portrait) {
-                notice.direction = NK_UI_LAYOUT_COLUMN;
-                notice.width = sizing_fixed(room);
-            }
-            if (nk_ui_begin_container(ui, LIBRARY_ID_REBUILD, &notice, NULL)) {
-                NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->warning);
-                text.wrap = p.portrait;
-                nk_ui_text(ui, LIBRARY_ID_REBUILD_TEXT, p.portrait ?
-                           nk_ui_text_break(ui, model->rebuild_notice, &text, room) : model->rebuild_notice, &text);
-                if (model->rebuild_notice_offers_all) {
-                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_ALL, NK_UI_STR(LIBRARY_REBUILD_ALL),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                        result.kind = PLAYER_UI_ACTION_REBUILD;
-                        result.primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_ALL;
-                    }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_REBUILD_HIDE, NK_UI_STR(LIBRARY_HIDE),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                        result.kind = PLAYER_UI_ACTION_REBUILD;
-                        result.primary = (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_HIDE_BANNER;
-                    }
-                }
-                if (model->rebuild_notice_offers_queue) {
-                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_QUEUE, NK_UI_STR(LIBRARY_QUEUE),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
-                        result.kind = PLAYER_UI_ACTION_QUEUE;
-                        result.primary = (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_OPEN;
-                    }
-                }
-                nk_ui_end_container(ui);
-            }
-        }
-        /* A library.json a newer Nakagawa saved is kept as it is, not shown as an
-           empty library without a word: the notice says why no games are listed. */
-        bool has_notice = model->library_notice != NULL && model->library_notice[0] != '\0';
-        if (scr_import_line(ui, model->import_line, width - 2.0f * gutter)) {
-            result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
-        }
-        if (has_notice) {
-            /* A file name in it may have no space to wrap at (a dragged file the command line
-               named), so a word wider than the page breaks rather than widen the page. */
-            NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY, theme->warning);
-            nk_ui_text(ui, LIBRARY_ID_NOTICE,
-                       nk_ui_text_break(ui, model->library_notice, &notice,
-                                        width - 2.0f * gutter),
-                       &notice);
-        }
-
+        bool has_notice = library_notice(ui, model, room, &result);
         if (model->find_open) {
             PlayerUiAction key = library_find_box(ui, model, &find_pad);
             if (key.kind != PLAYER_UI_ACTION_NONE) result = key;
@@ -1243,11 +1306,17 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                         NK_UI_STR(LIBRARY_MATCH_NONE), NULL, room, SCR_VALUE, 0, SCR_NONE))
                 result.kind = PLAYER_UI_ACTION_LIBRARY_SHOW, result.choice_index = 0;
         } else if (!has_games) {
-            /* Room for the card under the heading, above TEST THIS DEVICE. */
+            /* Reserve the wrapped warning's real height, including at large type. */
+            float notice_height = has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0;
+            if (has_notice && model->library_notice) {
+                NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+                notice_height = fmaxf(notice_height, library_text_lines(ui, model->library_notice,
+                                       &note, room) * nk_ui_line_height(ui, &note) + layout.gap);
+            }
             float room = height - p.bar - footer -
                          NK_UI_BODY_PAD_TOP - NK_UI_BODY_PAD_BOTTOM -
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -
-                         (has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
+                         notice_height -
                          (model->import_line != NULL ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
                          library_demos_height(demo_count, columns, nk_ui_text_scale(ui));
             PlayerUiAction empty = library_empty(ui, width - 2.0f * gutter, room, model);
@@ -1302,7 +1371,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                             tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
                         tile.art = (NkUiArtKind)title->art_kind;
                         tile.icon = title->icon;
-                        tile.grey = model->performance ? NULL : title->grey;
+                        tile.grey = title->grey;
                         tile.needs_setup = title->primary_action == PLAYER_UI_PRIMARY_BUILD ||
                                            title->package_state == PLAYER_UI_PACKAGE_MISSING;
                         tile.building = title->setting_up;

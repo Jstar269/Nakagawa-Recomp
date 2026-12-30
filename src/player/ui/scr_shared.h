@@ -77,6 +77,10 @@ typedef enum {
 
 NkUiTextStyle scr_type(int font, int size, uint32_t color);
 void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color);
+/* Format a local library timestamp against the host calendar. */
+const char *scr_date_label(NkUi *ui, const char *stamp);
+bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const char *seconds);
+bool scr_last_played(NkUi *ui, const char *stamp, char *out, size_t cap);
 void scr_brand(NkUi *ui, NkUiId id, const NkUiPageSize *page, bool word, bool light);
 PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *page, float width,
                             PlayerUiRoute route, bool games, bool light, int music);
@@ -238,12 +242,13 @@ bool scr_flow_foot(NkUi *ui);
 float scr_flow_room(float height);
 bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height);
 float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role);
+void scr_question_end(NkUi *ui, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
 void scr_flow_title(NkUi *ui, const char *text, float inner);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
 /* A box to tick, as one button across the card: remove's and factory reset's. */
-bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width);
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width, unsigned flags);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
 void scr_input_note(NkUi *ui, const char *note, float width);
 bool scr_import_line(NkUi *ui, const char *line, float width);

@@ -168,6 +168,7 @@ typedef enum {
     PLAYER_UI_ACTION_GAME_PAGE,
     PLAYER_UI_ACTION_GAME_PICTURE,
     PLAYER_UI_ACTION_ANDROID_NOTE_TOGGLE,
+    PLAYER_UI_ACTION_LIBRARY_NOTICE,
     PLAYER_UI_ACTION_LIBRARY_VIEW,
     PLAYER_UI_ACTION_LIBRARY_MENU,
     PLAYER_UI_ACTION_LIBRARY_FILTER,
@@ -587,6 +588,7 @@ typedef struct {
     /* Why no saved games are listed although a library file exists (a newer
        Nakagawa wrote it, and it is kept as it is), or NULL. */
     const char *library_notice;
+    size_t notice_index, notice_count; /* one message at a time, Next cycles through them */
     /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
     const char *import_line;
     /* Games an older Nakagawa built: "3 games were built by an older
@@ -905,7 +907,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_LANGUAGE,
-    PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
+    PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard through Largest (100, 125, 150, 200%) */
     PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME, /* the next theme offered (launcher_themes.h) */
     PLAYER_UI_SETTINGS_OPEN_ACE,             /* Settings > Enhanced, the library's page */
     PLAYER_UI_SETTINGS_CYCLE_PRESET,         /* the graphics preset (#2150): the next one, or
@@ -1839,6 +1841,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_PLAY = 0x100Bu,
     PLAYER_UI_ID_LIBRARY_OPEN = 0x100Cu,
     PLAYER_UI_ID_LIBRARY_MENU = 0x100Du,
+    PLAYER_UI_ID_LIBRARY_NOTICE = 0x100Fu,
     PLAYER_UI_ID_LIBRARY_FILTER = 0x100Eu,
     PLAYER_UI_ID_LIBRARY_SHOW = 0x1010u, /* + PlayerUiFilter */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
@@ -2767,7 +2770,7 @@ typedef struct {
     bool reduce_motion;        /* hold the waves on one frame, and every pulse and sweep */
     bool high_contrast_focus;  /* the white ring between black keylines */
     int interface_size_pct;    /* NkUiViewport.ui_scale_pct: 0 follows the display */
-    int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125 or 150 (0 is 100) */
+    int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125, 150 or 200 (0 is 100) */
     bool touch;                /* NkUiPrefs.touch: the last press was a touch */
     bool confirm_east;         /* NkUiPrefs.confirm_east: a pad's east button confirms */
 } PlayerUiDisplay;
