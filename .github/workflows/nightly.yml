@@ -4,18 +4,15 @@
 # Nightly dev build (#5104): the newest main, built, checked and put on the one pre-release `nightly`
 # every night. docs/PREVIEW_RELEASE.md, "Nightly dev builds", says what is in it and what it is not.
 #
-# The jobs, each one needing all before it, so anything red publishes nothing and the last build stays:
+# The jobs:
 #   plan     names the build, and stops here when the newest nightly already is main's head
 #   windows  builds the player and writes the Windows ZIP
 #   linux    builds the player and writes the Linux archive
 #   check_*  unpack each finished package on a fresh machine, scan it, start it and build a title with it
+#   android  builds and checks the unsigned APK
+#   sign_android  signs on a fresh runner when the nightly key and fingerprint are set
 #   attest   GitHub's build attestation of the checked files
 #   publish  renews the pre-release; the only job that can write, and it runs no code of the project
-#
-# Android is not here yet (#6302): it needs a signing key of its own. Its job goes beside `windows` and
-# `linux`, uploads an artifact named nightly-android-arm64, and gets a check of its own that `attest` needs.
-#
-# It reads no secret and needs no repository setting.
 name: Nightly dev build
 
 on:
@@ -316,7 +313,6 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       name: ${{ steps.plan.outputs.name }}
       date: ${{ steps.plan.outputs.date }}
-      title_date: ${{ steps.plan.outputs.title_date }}
       short: ${{ steps.plan.outputs.short }}
       sources_url: ${{ steps.plan.outputs.sources_url }}
     steps:
@@ -337,10 +333,30 @@ jobs:
           build=true
           tagged="$(gh api "repos/$GH_REPO/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)"
           if [ "$FORCE" != true ] && [ "$tagged" = "$GITHUB_SHA" ]; then
-            complete="$(SHORT="$short" gh api "repos/$GH_REPO/releases/tags/nightly" --jq '
-              (.body | contains(env.SHORT)) and (.assets | length >= 4)
-              and all(.assets[]; .state == "uploaded" and (.name | contains("-" + env.SHORT + "-")))' || true)"
-            if [ "$complete" = true ]; then
+            # Use the date on the page. A complete build can be several days old.
+            if gh api "repos/$GH_REPO/releases/tags/nightly" > "$RUNNER_TEMP/release.json" &&
+              python - "$short" "$RUNNER_TEMP/release.json" <<'PY'
+          import json, re, sys
+          with open(sys.argv[2], encoding="utf-8") as page:
+              release = json.load(page)
+          name = release.get("name") or ""
+          notes = (release.get("body") or "").splitlines()
+          if not re.fullmatch(r"nightly-20[0-9]{6}-" + sys.argv[1], name) or notes[:1] != [name]:
+              sys.exit("Nightly build name missing or out of date")
+          plan = re.fullmatch(r"<!-- android=(true|false) sources=(true|false) -->", notes[1] if len(notes) > 1 else "")
+          if not plan:
+              sys.exit("Nightly package list missing")
+          kinds = ["windows-x64.zip", "linux-x64.tar.gz"]
+          if plan[1] == "true":
+              kinds.append("android-arm64.apk")
+          if plan[2] == "true":
+              kinds.append("prerequisite-sources.zip")
+          expected = [f"nakagawa-recomp-{name}-{kind}{end}" for kind in kinds for end in ("", ".sha256")]
+          assets = release["assets"]
+          if sorted(a["name"] for a in assets) != sorted(expected) or any(a["state"] != "uploaded" for a in assets):
+              sys.exit("Nightly uploads incomplete or mixed")
+          PY
+            then
               build=false
               echo "The newest nightly already is $GITHUB_SHA: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
             fi
@@ -356,7 +372,6 @@ jobs:
             echo "build=$build"
             echo "name=nightly-$(date -u -d "@$now" +%Y%m%d)-$short"
             echo "date=$(date -u -d "@$now" +%Y-%m-%d)"
-            echo "title_date=$(date -u -d "@$now" +'%B %-d, %Y')"
             echo "short=$short"
             echo "sources_url=$sources_url"
           } | tee -a "$GITHUB_OUTPUT"
@@ -808,10 +823,185 @@ jobs:
         shell: bash
         run: bash -c "$NK_NIGHTLY_CHECK" nk-check linux-x64
 
+  android:
+    name: Build the unsigned Android app
+    needs: [plan]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # yes is stopped by SIGPIPE once sdkmanager has read its answers; under pipefail
+          # that status would fail the step, so only sdkmanager's own status counts.
+          { yes || true; } | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" \
+            "ndk;30.0.16248370" "cmake;4.4.5" > /dev/null
+          test -d "$ANDROID_HOME/ndk/30.0.16248370"
+          test -x "$ANDROID_HOME/cmake/4.4.5/bin/cmake"
+
+      - name: Install Temurin JDK for Gradle
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '27.0.1.1+4'
+          set-default: false
+
+      - name: Install the pinned Gradle distribution
+        run: |
+          set -euo pipefail
+          properties=android/gradle/wrapper/gradle-wrapper.properties
+          url=$(sed -n 's/^distributionUrl=//p' "$properties" | sed 's/\\:/:/g')
+          sha256=$(sed -n 's/^distributionSha256Sum=//p' "$properties")
+          test -n "$url" && test -n "$sha256"
+          curl --fail --location --retry 3 "$url" --output "$RUNNER_TEMP/gradle.zip"
+          printf '%s  %s\n' "$sha256" "$RUNNER_TEMP/gradle.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          gradle_bin=$(find "$RUNNER_TEMP/gradle" -maxdepth 2 -type d -name bin -print -quit)
+          test -x "$gradle_bin/gradle"
+          echo "$gradle_bin" >> "$GITHUB_PATH"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Build and check the arm64 APK
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+          NK_ANDROID_APK: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          NK_ANDROID_ALIGNMENT_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_27_X64"
+          export PATH="$ANDROID_HOME/cmake/4.4.5/bin:$PATH"
+          grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml
+          gradle --no-daemon -p android assembleRelease -Pnk.abis=arm64-v8a --dependency-verification strict \
+            "-Pnk.depsDir=$RUNNER_TEMP/android-deps" "-Pnk.nightly.versionName=$NAME"
+          python -m unittest -v tools.test_android_build.AndroidApkPageAlignmentTests
+
+      - name: Pass only the unsigned APK to the signer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-android
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign_android:
+    name: Sign the Android app
+    needs: [plan, android]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' &&
+          github.repository == 'Jstar269/Nakagawa-Recomp' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    environment: nightly-android
+    env:
+      NK_NIGHTLY_ANDROID_CERT_SHA256: ""
+      NAME: ${{ needs.plan.outputs.name }}
+    outputs:
+      signed: ${{ steps.ready.outputs.enabled }}
+    steps:
+      # Until setup is complete even a failed Android build leaves desktop publishing alone.
+      - name: Check for the nightly key
+        id: ready
+        env:
+          HAVE_KEY: ${{ secrets.NK_NIGHTLY_ANDROID_KEYSTORE != '' && secrets.NK_NIGHTLY_ANDROID_PASSWORD != '' }}
+          BUILD: ${{ needs.android.result }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_KEY" != true ]; then
+            echo "Android app omitted because the nightly key or password is missing."
+          elif [ -z "$NK_NIGHTLY_ANDROID_CERT_SHA256" ]; then
+            echo "Android app omitted because the nightly certificate fingerprint is missing."
+          else
+            [[ "$NK_NIGHTLY_ANDROID_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            test "$BUILD" = success
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download only the unsigned APK
+        if: steps.ready.outputs.enabled == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-android
+          path: input
+
+      - name: Check the app ID, version and labels
+        if: steps.ready.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          if [ ! -x "$tools/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0" > /dev/null
+          fi
+          badging="$("$tools/aapt2" dump badging input/app-release-unsigned.apk)"
+          [[ "$NAME" =~ ^nightly-([0-9]{8})-[0-9a-f]{7}$ ]]
+          expected="package: name='io.github.jstar269.nakagawa.nightly' versionCode='${BASH_REMATCH[1]}' versionName='$NAME'"
+          [[ "$badging" == "$expected"* ]]
+          grep -E "^application: label='Nakagawa Nightly' " <<< "$badging"
+          grep -E "^launchable-activity: name='io.github.jstar269.nakagawa.LauncherActivity' +label='Nakagawa Nightly'" <<< "$badging"
+
+      - name: Sign with the nightly key
+        if: steps.ready.outputs.enabled == 'true'
+        env:
+          STORE: ${{ secrets.NK_NIGHTLY_ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.NK_NIGHTLY_ANDROID_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/key.XXXXXXXX")"
+          trap 'rm -f "$key"; unset STORE PASSWORD' EXIT
+          base64 --decode <<< "$STORE" > "$key"
+          unset STORE
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign --ks "$key" --ks-type PKCS12 \
+            --ks-key-alias nakagawa-nightly --ks-pass env:PASSWORD --key-pass env:PASSWORD \
+            --v4-signing-enabled false --out signed.apk input/app-release-unsigned.apk
+
+      - name: Check the signed APK and write its checksum
+        if: steps.ready.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/zipalign" -c -P 16 4 signed.apk
+          certs="$("$tools/apksigner" verify --print-certs signed.apk)"
+          signers="$(grep -F 'certificate SHA-256 digest:' <<< "$certs")"
+          test "$signers" = "V3.0 Signer: certificate SHA-256 digest: $NK_NIGHTLY_ANDROID_CERT_SHA256"
+          apk="nakagawa-recomp-$NAME-android-arm64.apk"
+          mkdir out
+          mv signed.apk "out/$apk"
+          cd out
+          sha256sum --text "$apk" > "$apk.sha256"
+
+      - name: Keep only the checked APK and checksum
+        if: steps.ready.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-android-arm64
+          path: |
+            out/*.apk
+            out/*.apk.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   attest:
     name: Attest the packages
-    needs: [plan, check_windows, check_linux]
-    if: ${{ needs.plan.outputs.build == 'true' }}
+    needs: [plan, check_windows, check_linux, sign_android]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.build == 'true' && needs.check_windows.result == 'success' &&
+          needs.check_linux.result == 'success' && needs.sign_android.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -831,13 +1021,14 @@ jobs:
           subject-path: |
             nightly/*.zip
             nightly/*.tar.gz
+            nightly/*.apk
           push-to-registry: false
           create-storage-record: false
 
   publish:
     name: Renew the nightly pre-release
-    needs: [plan, attest]
-    if: ${{ needs.plan.outputs.build == 'true' }}
+    needs: [plan, attest, sign_android]
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' && needs.attest.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -859,7 +1050,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           NAME: ${{ needs.plan.outputs.name }}
           DATE: ${{ needs.plan.outputs.date }}
-          TITLE_DATE: ${{ needs.plan.outputs.title_date }}
+          ANDROID: ${{ needs.sign_android.outputs.signed }}
           SHORT: ${{ needs.plan.outputs.short }}
           SOURCES_URL: ${{ needs.plan.outputs.sources_url }}
         run: |
@@ -867,7 +1058,12 @@ jobs:
           cd nightly
           files=()
           names=("nakagawa-recomp-$NAME-windows-x64.zip" "nakagawa-recomp-$NAME-linux-x64.tar.gz")
+          if [ "${ANDROID:-}" = true ]; then
+            names+=("nakagawa-recomp-$NAME-android-arm64.apk")
+          fi
+          local_sources=false
           if [ -z "$SOURCES_URL" ]; then
+            local_sources=true
             sources="nakagawa-recomp-$NAME-prerequisite-sources.zip"
             names+=("$sources")
             SOURCES_URL="$GITHUB_SERVER_URL/$GH_REPO/releases/download/nightly/$sources"
@@ -877,11 +1073,15 @@ jobs:
           done
           test "$(find . -type f | wc -l)" -eq "${#files[@]}"
           for name in "${names[@]}"; do
-            test "$(cut -d' ' -f1 "$name.sha256")" = "$(sha256sum < "$name" | cut -d' ' -f1)"
+            test -f "$name"
+            test -f "$name.sha256"
+            sha256sum --text "$name" | diff - "$name.sha256"
           done
 
-          title="Nightly dev build, $TITLE_DATE"
           cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          $NAME
+          <!-- android=${ANDROID:-false} sources=$local_sources -->
+
           An automatic build of the newest code, made every night. Nobody has tested it, so things can be broken.
 
           - It keeps its games, saves and settings in its own folder and doesn't touch your normal Nakagawa.
@@ -924,14 +1124,14 @@ jobs:
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=false --silent
           fi
           if [ -n "$release" ]; then
-            gh release edit nightly --title "$title" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
+            gh release edit nightly --title "$NAME" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
             while read -r id name; do
               if [ -n "$id" ] && [[ " ${files[*]} " != *" $name "* ]]; then
                 gh api -X DELETE "repos/$GH_REPO/releases/assets/$id" --silent
               fi
             done <<<"$present"
           else
-            gh release create nightly "${files[@]}" --target "$GITHUB_SHA" --title "$title" \
+            gh release create nightly "${files[@]}" --target "$GITHUB_SHA" --title "$NAME" \
               --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
           fi
-          echo "$title: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"
+          echo "$NAME: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/nightly" >> "$GITHUB_STEP_SUMMARY"

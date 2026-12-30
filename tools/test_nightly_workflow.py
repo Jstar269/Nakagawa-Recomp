@@ -9,6 +9,7 @@ The scan and the two scripts that talk to GitHub are run for real, against made-
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -29,6 +30,7 @@ RELEASE = "provenance-attestation.yml"
 HEAD = "a" * 40
 OLD = "b" * 40
 NAME = f"nightly-20261230-{HEAD[:7]}"
+APK = f"nakagawa-recomp-{NAME}-android-arm64.apk"
 FILES = [f"nakagawa-recomp-{NAME}-{kind}{end}" for kind in ("windows-x64.zip", "linux-x64.tar.gz")
          for end in ("", ".sha256")]
 
@@ -64,6 +66,8 @@ def step(name: str, job: str, step_name: str) -> str:
 
 def permissions(job: str) -> dict[str, str]:
     block = _workflow_job_blocks(NIGHTLY)[job]
+    if "    permissions: {}" in block:
+        return {}
     first = block.index("    permissions:") + 1
     found = {}
     for line in block[first:]:
@@ -92,11 +96,21 @@ class NightlyRulesTests(unittest.TestCase):
         self.assertEqual(found, {
             "plan": [], "windows": ["plan"], "linux": ["plan"],
             "check_windows": ["plan", "windows"], "check_linux": ["plan", "linux"],
-            "attest": ["plan", "check_windows", "check_linux"], "publish": ["plan", "attest"]})
+            "android": ["plan"], "sign_android": ["plan", "android"],
+            "attest": ["plan", "check_windows", "check_linux", "sign_android"],
+            "publish": ["plan", "attest", "sign_android"]})
+        build = "needs.plan.outputs.build == 'true'"
+        gates = {
+            "sign_android": f"!cancelled() && needs.plan.result == 'success' && {build} && "
+                            "github.repository == 'Jstar269/Nakagawa-Recomp' && github.ref == 'refs/heads/main' && "
+                            "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+            "attest": f"!cancelled() && {build} && needs.check_windows.result == 'success' && "
+                      "needs.check_linux.result == 'success' && needs.sign_android.result == 'success'",
+            "publish": f"!cancelled() && {build} && needs.attest.result == 'success'",
+        }
         for name in found.keys() - {"plan"}:
             with self.subTest(job=name):
-                self.assertEqual(_job_if(_workflow_job_blocks(NIGHTLY)[name]).strip(),
-                                 "needs.plan.outputs.build == 'true'")
+                self.assertEqual(_job_if(_workflow_job_blocks(NIGHTLY)[name]), gates.get(name, build))
         self.assertNotIn("continue-on-error", self.text)
 
     def test_only_publishing_may_write_and_only_attesting_may_attest(self) -> None:
@@ -104,6 +118,7 @@ class NightlyRulesTests(unittest.TestCase):
         read = {"contents": "read"}
         self.assertEqual({name: permissions(name) for name in self.jobs}, {
             "plan": read, "windows": read, "linux": read, "check_windows": read, "check_linux": read,
+            "android": read, "sign_android": {},
             "attest": {"attestations": "write", "id-token": "write"}, "publish": {"contents": "write"}})
 
     def test_the_jobs_with_rights_run_no_project_code(self) -> None:
@@ -112,10 +127,40 @@ class NightlyRulesTests(unittest.TestCase):
                 self.assertNotIn("actions/checkout", self.jobs[name])
                 self.assertNotRegex(self.jobs[name], r"python|\bmake\b|NK_NIGHTLY|unzip|tar -x")
 
-    def test_no_secret_no_setting_and_no_kept_login(self) -> None:
-        self.assertNotRegex(self.text, r"\bsecrets\.|\bvars\.|^ {4}environment:")
-        self.assertEqual(self.text.count("actions/checkout@"), 2)
-        self.assertEqual(self.text.count("persist-credentials: false"), 2)
+    def test_only_the_isolated_signer_has_access_to_the_key(self) -> None:
+        signer = self.jobs["sign_android"]
+        self.assertNotRegex(self.text.replace(signer, ""), r"(?m)\bsecrets\b|\bvars\.|^ {4}environment:")
+        self.assertEqual(self.text.count("actions/checkout@"), 3)
+        self.assertEqual(self.text.count("persist-credentials: false"), 3)
+        self.assertIn("    environment: nightly-android\n", signer)
+        for path in (ROOT / ".github/workflows").glob("*.y*ml"):
+            if path.name != NIGHTLY:
+                self.assertNotIn("nightly-android", path.read_text(encoding="utf-8").lower(), path.name)
+        self.assertEqual(re.findall(r"uses: ([^@]+)@", signer), ["actions/download-artifact", "actions/upload-artifact"])
+        self.assertNotRegex(signer, r"gradle|checkout|cache|set -x|adb ")
+        secrets = ["NK_NIGHTLY_ANDROID_KEYSTORE", "NK_NIGHTLY_ANDROID_PASSWORD"]
+        self.assertEqual(re.findall(r"secrets\.(\w+)", signer), secrets * 2)
+        self.assertIn("--ks-key-alias nakagawa-nightly --ks-pass env:PASSWORD --key-pass env:PASSWORD", signer)
+        self.assertIn("apksigner\" verify --print-certs", signer)
+        self.assertIn("zipalign\" -c -P 16 4", signer)
+        self.assertIn("out/*.apk\n            out/*.apk.sha256", signer)
+        self.assertIn("nightly/*.apk", self.jobs["attest"])
+        self.assertIn("    outputs:\n      signed: ${{ steps.ready.outputs.enabled }}\n", signer)
+        self.assertIn("        id: ready\n", step(NIGHTLY, "sign_android", "Check for the nightly key"))
+        self.assertIn("NAME: ${{ needs.plan.outputs.name }}", self.jobs["publish"])
+        self.assertIn("ANDROID: ${{ needs.sign_android.outputs.signed }}", self.jobs["publish"])
+        for name in ("publish", "attest"):
+            self.assertIn("pattern: nightly-*", self.jobs[name])
+            self.assertNotIn("unsigned-android", self.jobs[name])
+
+    def test_the_unsigned_build_uses_the_ci_toolchain_and_release_checks(self) -> None:
+        for name in ("Install the pinned Android SDK packages", "Install Temurin JDK for Gradle",
+                     "Install the pinned Gradle distribution", "Set up Python"):
+            self.assertEqual(step(NIGHTLY, "android", name), step("ci.yml", "android_build", name))
+        for part in ("assembleRelease -Pnk.abis=arm64-v8a --dependency-verification strict",
+                     "NAME: ${{ needs.plan.outputs.name }}", '"-Pnk.nightly.versionName=$NAME"',
+                     'NK_ANDROID_ALIGNMENT_REQUIRED: "1"', "AndroidApkPageAlignmentTests", "name: unsigned-android"):
+            self.assertIn(part, self.jobs["android"])
 
     def test_one_run_at_a_time_and_every_job_has_a_limit(self) -> None:
         self.assertIn("\nconcurrency:\n  group: nightly-dev-build\n  cancel-in-progress: false\n", self.text)
@@ -290,9 +335,109 @@ class NightlyGitHubTests(unittest.TestCase):
                 f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode())
         script = _step_script(step(NIGHTLY, "publish", "Renew the pre-release"))
         result, calls = self.run_script(script, **{
-            "NAME": NAME, "DATE": "2026-12-30", "TITLE_DATE": "December 30, 2026", "SHORT": HEAD[:7],
+            "NAME": NAME, "DATE": "2026-12-30", "SHORT": HEAD[:7],
             "SOURCES_URL": "https://example.org/sources.zip", **more})
         return result, [call for call in calls if call.startswith("release ") or " -X " in call]
+
+    def test_only_missing_inputs_omit_the_apk(self) -> None:
+        script = _step_script(step(NIGHTLY, "sign_android", "Check for the nightly key"))
+        for key, pin, build, expected in (
+                ("false", "a" * 64, "failure", "key or password"),
+                ("true", "", "success", "fingerprint"),
+                ("true", "short", "success", "fail"),
+                ("true", "a" * 64, "failure", "fail"),
+                ("true", "a" * 64, "success", "sign")):
+            with self.subTest(key=key, pin=pin, build=build):
+                result, _ = self.run_script(script, HAVE_KEY=key, NK_NIGHTLY_ANDROID_CERT_SHA256=pin, BUILD=build)
+                self.assertEqual(result.returncode == 0, expected != "fail")
+                self.assertEqual(self.outputs.get("enabled"), "true" if expected == "sign" else None)
+                if expected not in ("sign", "fail"):
+                    self.assertEqual(len(result.stdout.splitlines()), 1)
+                    self.assertIn(expected, result.stdout)
+
+    def test_the_signer_checks_badging_and_removes_the_key_even_on_failure(self) -> None:
+        tools = self.root / "build-tools/37.0.0"
+        tools.mkdir(parents=True)
+        signer = """test -s "$3" || exit 9
+[ "$STATUS" = 0 ] || exit "$STATUS"
+while [ "$1" != --out ]; do shift || exit 1; done
+cp "$3" "$2"
+"""
+        for tool, body in (("aapt2", 'echo "$BADGING"'), ("apksigner", signer)):
+            path = tools / tool
+            path.write_bytes(f"#!/bin/sh\n{body}\n".encode())
+            path.chmod(0o755)
+        sdk = _bash_path(self.root)
+        check = _step_script(step(NIGHTLY, "sign_android", "Check the app ID, version and labels"))
+        # Android build-tools 37.0.0, aapt2 dump badging and apksigner verify --print-certs.
+        app = "io.github.jstar269.nakagawa"
+        badge = (f"package: name='{app}.nightly' versionCode='20261230' versionName='{NAME}'\n"
+                 "application: label='Nakagawa Nightly' icon=''\n"
+                 f"launchable-activity: name='{app}.LauncherActivity'  label='Nakagawa Nightly' icon=''")
+        for data in (badge, badge.replace(".nightly", ""), badge.replace("20261230", "20261229", 1),
+                     badge.replace(NAME, "nightly"), badge.replace("Nakagawa Nightly", "Nakagawa"),
+                     badge.replace("Nakagawa Nightly", "Nakagawa", 1),
+                     badge.replace("  label='Nakagawa Nightly'", "  label='Nakagawa'")):
+            result, _ = self.run_script(check, NAME=NAME, BADGING=data, ANDROID_HOME=sdk)
+            self.assertEqual(result.returncode == 0, data == badge, result.stderr)
+        sign = _step_script(step(NIGHTLY, "sign_android", "Sign with the nightly key"))
+        (self.root / "input").mkdir()
+        self.write("input/app-release-unsigned.apk", "app")
+        for status in ("2", "0"):
+            result, _ = self.run_script(sign, STORE="dGVzdA==", ANDROID_HOME=sdk, STATUS=status)
+            self.assertEqual(result.returncode, int(status), result.stderr)
+            self.assertFalse(list(self.root.glob("key.*")))
+            self.assertEqual(result.stdout + result.stderr, "")
+        self.assertEqual((self.root / "signed.apk").read_bytes(), b"app")
+
+    def test_a_bad_signature_or_another_signer_never_reaches_the_output_folder(self) -> None:
+        script = _step_script(step(NIGHTLY, "sign_android", "Check the signed APK and write its checksum"))
+        tools = self.root / "build-tools/37.0.0"
+        tools.mkdir(parents=True)
+        for tool, body in (("zipalign", "exit 0"), ("apksigner", 'echo "$CERTS"; exit "$STATUS"')):
+            path = tools / tool
+            path.write_bytes(f"#!/bin/sh\n{body}\n".encode())
+            path.chmod(0o755)
+        self.write("signed.apk", "app")
+        pin = "a" * 64
+        digest = f"V3.0 Signer: certificate SHA-256 digest: {pin}"
+        for certs, status in ((digest, "1"), (digest + "a", "0"), (digest.replace(pin, "b" * 64), "0"),
+                              (digest + "\n" + digest.replace("V3.0 Signer:", "Signer #2"), "0"), (digest, "0")):
+            with self.subTest(certs=certs, status=status):
+                result, _ = self.run_script(script, ANDROID_HOME=_bash_path(self.root), NAME=NAME,
+                                            NK_NIGHTLY_ANDROID_CERT_SHA256=pin, CERTS=certs, STATUS=status)
+                valid = certs == digest and status == "0"
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                self.assertEqual((self.root / "out").exists(), valid)
+        out = self.root / "out"
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [APK, APK + ".sha256"])
+        self.assertEqual((out / APK).read_bytes(), b"app")
+        checksum = f"{hashlib.sha256(b'app').hexdigest()}  {APK}\n"
+        self.assertEqual((out / (APK + ".sha256")).read_bytes(), checksum.encode())
+
+    def test_a_signed_apk_and_its_checksum_go_on_the_page_together(self) -> None:
+        self.write(f"nightly/{APK}", "signed")
+        self.write(f"nightly/{APK}.sha256", f"{hashlib.sha256(b'signed').hexdigest()}  {APK}\n")
+        result, writes = self.publish(ANDROID="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f" {APK} {APK}.sha256 ", writes[0])
+        self.assertIn(f"--title {NAME} ", writes[0])
+        notes = (self.root / "notes.md").read_text(encoding="utf-8")
+        self.assertTrue(notes.startswith(NAME + "\n<!-- android=true sources=false -->"))
+
+    def test_publish_checks_each_pair_even_when_the_count_is_right(self) -> None:
+        checksum = f"{hashlib.sha256(b'app').hexdigest()}  {APK}\n"
+        for data, digest in ((None, None), (None, checksum), ("app", None), ("changed", checksum),
+                             ("app", checksum.replace(APK, FILES[0]))):
+            with self.subTest(data=data, digest=digest):
+                for name, value in ((APK, data), (APK + ".sha256", digest)):
+                    self.write("nightly/" + (name if value else name + ".other"), value or "")
+                result, writes = self.publish(ANDROID="true")
+                for path in (self.root / "nightly").iterdir():
+                    path.unlink()
+                (self.root / "calls.txt").unlink(missing_ok=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(writes, [])
 
     def test_renewing_uploads_first_and_deletes_the_old_files_last(self) -> None:
         self.published()
@@ -301,10 +446,11 @@ class NightlyGitHubTests(unittest.TestCase):
         self.assertEqual([call.replace(_bash_path(self.root), "T") for call in writes], [
             f"release upload nightly {' '.join(FILES)} --clobber",
             f"api -X PATCH repos/o/r/git/refs/tags/nightly -f sha={HEAD} -F force=false --silent",
-            "release edit nightly --title Nightly dev build, December 30, 2026 --notes-file T/notes.md "
+            f"release edit nightly --title {NAME} --notes-file T/notes.md "
             "--prerelease --latest=false",
             "api -X DELETE repos/o/r/releases/assets/11 --silent"])
         notes = (self.root / "notes.md").read_text(encoding="utf-8")
+        self.assertTrue(notes.startswith(NAME + "\n<!-- android=false sources=false -->"))
         self.assertIn(f"name this build: 2026-12-30, {HEAD[:7]}.", notes)
         self.assertIn("[prerequisite sources](https://example.org/sources.zip)", notes)
 
@@ -324,6 +470,7 @@ class NightlyGitHubTests(unittest.TestCase):
                 ("a draft", {"release": "nightly prerelease=true draft=true"}, {}),
                 ("another release", {"release": "v0.1.0 prerelease=true draft=false"}, {}),
                 ("GitHub does not answer", {}, {"FAIL_ON": "releases/tags/nightly"}),
+                ("a missing APK", {}, {"ANDROID": "true"}),
                 ("a missing file", {}, {"SOURCES_URL": ""})):
             with self.subTest(reason=reason):
                 (self.root / "calls.txt").unlink(missing_ok=True)
@@ -357,16 +504,40 @@ class NightlyGitHubTests(unittest.TestCase):
         self.write("sources", "https://example.org/sources.zip\n")
         self.assertEqual(self.plan()["build"], "true")
         self.write("tag", OLD)
-        self.write("release", "true")
-        self.assertEqual(self.plan()["build"], "true")
+        notes = NAME + "\n<!-- android=false sources=false -->"
+
+        def check(names: list[str], build: str, body: str = notes, state: str = "uploaded") -> None:
+            assets = [{"name": name, "state": state} for name in names]
+            self.write("release", json.dumps({"name": NAME, "body": body, "assets": assets}))
+            with self.subTest(body=body, names=names, state=state):
+                self.assertEqual(self.plan()["build"], build)
+
+        check(FILES, "true")
         self.write("tag", HEAD)
-        self.assertEqual(self.plan()["build"], "false")
+        check(FILES, "false")
+        android = notes.replace("android=false", "android=true")
+        full = FILES + [APK, APK + ".sha256"]
+        check(full, "false", android)
+        check(full, "true")
+        check(FILES, "true", android)
+        for missing in full:
+            check([name for name in full if name != missing], "true", android)
+        check(FILES, "true", state="starter")
+        check(FILES, "true", NAME)
+        check(FILES, "true", notes.replace("20261230", "20261229"))
+        check([name.replace("20261230", "20261229") for name in FILES], "true")
+        check(FILES + [name.replace("20261230", "20261229") for name in full[-2:]], "true", android)
+        local = notes.replace("sources=false", "sources=true")
+        sources = f"nakagawa-recomp-{NAME}-prerequisite-sources.zip"
+        check(FILES, "true", local)
+        check(FILES + [sources], "true", local)
+        check(FILES + [sources, sources + ".sha256"], "false", local)
         self.assertEqual(self.plan(FORCE="true")["build"], "true")
-        self.write("release", "false")
+        self.write("release", "{}")
         found = self.plan()
         self.assertEqual(found["build"], "true")
         self.assertRegex(found["name"], rf"^nightly-20\d{{6}}-{HEAD[:7]}$")
-        self.assertRegex(found["title_date"], r"^[A-Z][a-z]+ \d{1,2}, 20\d\d$")
+        self.assertEqual(found["date"].replace("-", ""), found["name"].split("-")[1])
         self.assertEqual(found["sources_url"], "https://example.org/sources.zip")
 
     def test_changed_prerequisites_need_a_source_archive_of_their_own(self) -> None:
