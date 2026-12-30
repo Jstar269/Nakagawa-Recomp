@@ -2512,37 +2512,26 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * frame and this interpreted caller resumes at its link address. Handing
              * off through the loop-top AOT check below would return AOT_HANDOFF once
              * the callee returned and silently drop the rest of the interpreted
-             * caller. A static link to the next pair usually reads the PC, but
-             * a separately registered body can return to that very link. Never
-             * open a call over a suspended stack or an enclosing return. */
-            const int links = transfer.taken && transfer.link_register >= 0;
-            const int own_link = !transfer.computed && transfer.target == pc + 8u;
-            const int linked_call = links && !own_link;
-            if (links && sr_lookup(transfer.target) &&
-                !sr_stale_block_is_stale(transfer.target) &&
-                (!own_link || !sr_aot_return_boundary_encloses_resume(s, transfer.target, s->r[29]))) {
+             * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL or
+             * linking REGIMM branch to its own link address. It just reads the PC, here as
+             * in generated code; a body there that returns to the link stops by name. */
+            const int link_pc_read = !transfer.computed && transfer.target == pc + 8u;
+            const int linked_call = transfer.taken && transfer.link_register >= 0 && !link_pc_read;
+            if (linked_call && sr_lookup(transfer.target) &&
+                !sr_stale_block_is_stale(transfer.target)) {
                 const uint32_t resume_pc = pc + 8u;
                 s->pc = transfer.target;
-                /* As for a `jr $ra` past this run (below): under a TAIL step, or under a call
-                 * a checked generated site began, the invoker honours an unwind, so the call
-                 * is checked and a callee that returns past this run ends it. */
-                const int called = dispatch_call_interp(
-                    s, transfer.target, resume_pc, boundary == NULL || boundary->site_boundary,
-                    own_link && boundary ? &boundary->resume_pc : NULL);
-                if (called == SR_INTERP_CALL_HANDOFF) {
-                    if (log_dispatch) {
-                        fprintf(stderr, "GUEST_INTERP_AOT_HANDOFF pc=0x%08" PRIx32 " instructions=%llu\n",
-                                transfer.target, instruction_count);
-                    }
-                    if (boundary->owes_entry_sp && !loaded_sp) s->r[29] = boundary->entry_sp;
-                    return SR_GUEST_INTERP_AOT_HANDOFF;
-                }
                 if (log_dispatch) {
                     fprintf(stderr,
                             "GUEST_INTERP_AOT_CALL target=0x%08" PRIx32
                             " resume=0x%08" PRIx32 "\n",
                             transfer.target, resume_pc);
                 }
+                /* As for a `jr $ra` past this run (below): under a TAIL step, or under a call
+                 * a checked generated site began, the invoker honours an unwind, so the call
+                 * is checked and a callee that returns past this run ends it. */
+                const int called = dispatch_call_interp(
+                    s, transfer.target, resume_pc, boundary == NULL || boundary->site_boundary);
                 if (called == 2) {
                     if (log_dispatch) {
                         fprintf(stderr,

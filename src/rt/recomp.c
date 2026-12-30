@@ -3258,7 +3258,7 @@ static int resume_stack(CpuState *s, SrSuspendedStack **link) {
     return left;
 }
 
-static int end_return_boundary(CpuState *s, const uint32_t *outer_resume) {
+int sr_aot_return_boundary_end(CpuState *s) {
     SrAotReturnBoundary *boundary = sr_aot_return_boundary_ending(s);
     if (boundary == NULL) return 1;
 #ifdef SR_VERIFY
@@ -3294,9 +3294,6 @@ static int end_return_boundary(CpuState *s, const uint32_t *outer_resume) {
 
     const uint32_t actual_target = (uint32_t)boundary->observed_target;
     if (actual_target == boundary->resume_pc) return 0;
-    /* A static link to the next pair can just read the PC. A return straight
-     * to the interpreted caller's own resume completes that caller too. */
-    if (outer_resume && actual_target == *outer_resume) return SR_INTERP_CALL_HANDOFF;
     if (!boundary->dispatch_owned) {
         if (suspended) forget_reused_stacks(s);
         SrSuspendedStack **link = saved_call(s, s->r[29]);
@@ -3332,10 +3329,6 @@ static int end_return_boundary(CpuState *s, const uint32_t *outer_resume) {
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, boundary->resume_pc - 8u,
                     actual_target, boundary->resume_pc);
     return 1;
-}
-
-int sr_aot_return_boundary_end(CpuState *s) {
-    return end_return_boundary(s, NULL);
 }
 
 static void resume_step(CpuState *s);
@@ -3798,9 +3791,8 @@ int sr_guest_lane_refuse_import(CpuState *s, uint32_t nid) {
  * that a COSIM guest-lane refusal under the call returns 1, and the interpreter then returns
  * with the fatal flow pending instead of running on at resume_pc (#2196). 0 when the call
  * returned; any other failure ends the run, as dispatch_call does. */
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc,
-                         int checked, const uint32_t *outer_resume) {
-    if (checked || outer_resume) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+    if (checked) {
         /* The interpreter's invoker honours an unwind, so the call is checked as a generated
          * site's is (dispatch_call_checked): a callee that returns past the interpreter's run,
          * as a coroutine switch back to the context that resumed it does, unwinds to that
@@ -3813,7 +3805,6 @@ int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc,
         sr_verify_suppress_direct = 0;
 #endif
         if (refused) return 1;
-        if (!checked) sr_aot_return_boundary_top->dispatch_owned = 1u;
         if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
             if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
                 (void)sr_aot_return_boundary_end(s);
@@ -3823,8 +3814,7 @@ int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc,
             fflush(stderr);
             exit(1);
         }
-        const int ended = end_return_boundary(s, outer_resume);
-        if (!ended || ended == SR_INTERP_CALL_HANDOFF) return ended;
+        if (!sr_aot_return_boundary_end(s)) return 0;
         return s->flow_kind == SR_FLOW_FATAL ? 1 : 2;
     }
     if (dispatch_call_try(s, target, resume_pc) < 0) {

@@ -4011,7 +4011,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self._assert_mutant_fails(
             "S13-an-interpreted-linked-call-is-a-wall",
             _a_scheduler_resuming_a_coroutine(), iterations,
-            {"guest_interp.c": ("boundary == NULL || boundary->site_boundary,", "0,")},
+            {"guest_interp.c": ("boundary == NULL || boundary->site_boundary);", "0);")},
             lambda r: r[0][0] != 0 or r[1][0] != 0)
 
     def test_a_call_site_drains_before_the_caller_goes_on(self):
@@ -5523,32 +5523,32 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self.assertNotIn("GUEST_INTERP_AOT_CALL target=0x00001024", output)
         self.assertEqual(fields.get("unwinds"), 0, output)
 
-    def test_interpreted_call_returns_to_its_own_registered_entry(self):
-        # pspautotests cpu_alu/branch_link_ra and cpu_branch2 cover link timing.
-        # The first jr returns to the link. The second returns to the outer caller.
+    def test_a_real_call_to_its_own_link_stops_by_name(self):
+        # The first jr returns to the link, so the body would run twice (v0 = 11). Generated
+        # code and the interpreter both read the PC there: a named stop in both, never a
+        # wrong result.
         for name, link in (("bal", _regimm(_BAL, 0, 0x101C, 0x1024)),
                            ("bgezall", _regimm(0x13, 0, 0x101C, 0x1024)),
                            ("jal", _jal(0x1024))):
-            with self.subTest(name=name):
-                words = (
-                    _i(0x05, _A0, 0, 15), _NOP,  # The other path calls 0x1024 directly.
-                    _jal(0x1018), _NOP,
-                    _jr(_RA), _NOP,
-                    _addu(_T0, _RA, 0),          # 0x1018
-                    link, _ori(_V0, 0, 0),
-                    _i(0x05, _V0, 0, 3), _NOP,   # 0x1024 bne v0, zero, 0x1034
-                    _jr(_RA), _addiu(_V0, _V0, 1),
-                    _addu(_RA, _T0, 0),          # 0x1034
-                    _jr(_RA), _addiu(_V0, _V0, 10),
-                    _jal(0x1024), _NOP,          # 0x1040
-                    _jr(_RA), _NOP,
-                )
-                generated, [(rc, output, fields)] = self._probe(
-                    words, (0,), codegen_args=("--omit-aot=0x1018",),
-                )
-                self.assertIn("void f_00001024(CpuState *s) {", generated)
-                self.assertGreater(fields["interp"], 0, output)
-                self.assertEqual((rc, fields["fatal"], fields["v0"]), (0, 0, 11), output)
+            words = (
+                _i(0x05, _A0, 0, 15), _NOP,  # The other path calls 0x1024 directly.
+                _jal(0x1018), _NOP,
+                _jr(_RA), _NOP,
+                _addu(_T0, _RA, 0),          # 0x1018
+                link, _ori(_V0, 0, 0),
+                _i(0x05, _V0, 0, 3), _NOP,   # 0x1024 bne v0, zero, 0x1034
+                _jr(_RA), _addiu(_V0, _V0, 1),
+                _addu(_RA, _T0, 0),          # 0x1034
+                _jr(_RA), _addiu(_V0, _V0, 10),
+                _jal(0x1024), _NOP,          # 0x1040
+                _jr(_RA), _NOP,
+            )
+            for omit in ((), ("--omit-aot=0x1018",)):
+                with self.subTest(name=name, interpreted=bool(omit)):
+                    _, [(_, output, fields)] = self._probe(words, (0,), codegen_args=omit)
+                    self.assertEqual(fields["interp"] > 0, bool(omit), output)
+                    self.assertEqual(fields["fatal"], 1, output)
+                    self.assertIn("AOT_RETURN_TARGET_MISMATCH", output)
 
     def test_linked_branch_mutants_fail_for_their_semantic(self):
         # L1: codegen keeps the target a label (the bug): the leaf's return ends the

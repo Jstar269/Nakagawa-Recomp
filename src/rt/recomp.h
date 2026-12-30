@@ -2185,11 +2185,8 @@ int      dispatch_call_resumed(CpuState *s, uint32_t resume_pc);
  * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
  * the unwind abandoned (the interpreter returns at once, running nothing more); else 0
  * (#2196). `checked` is the interpreter's word that its own invoker honours such an unwind:
- * the run is a TAIL step or a call a checked generated site began. For a static call to
- * its own link, a return to outer_resume ends the run as a handoff. */
-#define SR_INTERP_CALL_HANDOFF 3
-int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc,
-                              int checked, const uint32_t *outer_resume);
+ * the run is a TAIL step or a call a checked generated site began. */
+int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked);
 /* Set only by the COSIM guest lane (domain_mode.c): its refused import unwinds through
  * dispatch_call_checked, dispatch_call_continue, dispatch_call_interp, dispatch_tail_step
  * and dispatch instead of ending the run. */

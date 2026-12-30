@@ -148,8 +148,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "linked-call-hands-off",
         "a linked transfer into a registered body hands off instead of calling it",
         [(
-            "            if (links && sr_lookup(transfer.target) &&\n",
-            "            if (0 && links && sr_lookup(transfer.target) &&\n",
+            "            if (linked_call && sr_lookup(transfer.target) &&\n",
+            "            if (0 && linked_call && sr_lookup(transfer.target) &&\n",
             1,
         )],
     ),
