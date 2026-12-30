@@ -5741,6 +5741,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-AT3-005",
                 # The 2026-12-28 (UTC) ge-depth-views run of 32809c9d22d0 (#2279, boot 480, game context).
                 "PSP-GE-DEPTHMAP-001",
+                # The 2026-12-29 (UTC) ge-region run of 66c2337765be (#5717, boot 505, game context).
+                "PSP-GE-REGION-001",
                 # The 2026-12-28 (UTC) io-times run of 6fca0a82e3f2 (#6092, boot 487, XMB context).
                 "PSP-IO-TIMES-001",
                 # The 2026-12-28 (UTC) cpu-loops run of ac6f49392598 (#6092, boot 484, game context).
@@ -26765,7 +26767,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-steps", "PSP-GE-EXACT-007", "MEASURED"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
-            ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
+            ("ge-region", "PSP-GE-REGION-001", "MEASURED"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),
