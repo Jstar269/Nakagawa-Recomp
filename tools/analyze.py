@@ -3054,6 +3054,93 @@ def _keep_prologue_seeds(d):
     d.jtails = {a for a in d.jtails if is_prologue(a)}
 
 
+def _seed_overlay_methods(d, shadow, code_candidates):
+    """Find short return methods in a fixed overlay's own tables (#6318).
+
+    Look past the traced code for consecutive pointers or {pointer, zero} pairs.
+    Two distinct known frame entries must identify the run. Only use the final
+    discovery, so withdrawn entries cannot vouch for a table or reappear through it.
+    """
+    frames = d.noisy & d.functions  # _keep_prologue_seeds
+    if len(frames) < 2:
+        return
+    lo, hi = d.ranges[0]
+    tail = max(d.covered) + 4
+    if tail >= hi:
+        return
+    blocked = shadow | d.non_code
+
+    def word_at(addr):
+        if lo <= addr <= hi - 4 and addr not in blocked:
+            raw = d.elf.read_at_vaddr(addr, 4)
+            if raw and len(raw) == 4:
+                return int.from_bytes(raw, "little")
+        return None
+
+    def result(w):
+        # Set v0 with a move (addu, or), a constant (addiu) or a field load (lw).
+        return w is not None and (w in (0x00001021, 0x00001025, 0x00801021, 0x00801025)
+                                  or w >> 16 in (0x2402, 0x8C82))
+
+    def method_size(addr):
+        # Check the whole body including the slot. Never trace past it into data.
+        if addr in code_candidates or addr + 4 in d.functions:
+            return 0
+        first, second = word_at(addr), word_at(addr + 4)
+        if first == 0x03E00008 and (second == 0 or result(second)):
+            return 8
+        if (result(first) and second == 0x03E00008 and word_at(addr + 8) == 0
+                and addr + 8 not in d.functions):
+            return 12
+        return 0
+
+    pointers = {}
+    sizes = {}
+    for site, target in _iter_code_words(d.elf, [(tail, hi)]):
+        if site in blocked or target & 3 or not lo <= target < site:
+            continue
+        if target in frames:
+            pointers[site] = target
+        elif target not in d.functions and (size := method_size(target)) and target + size <= site:
+            pointers[site] = target
+            sizes[target] = size
+
+    # Visit each run once per layout. Newly named methods never count as frames.
+    named, adjacent = set(), set()
+    for stride in (4, 8):
+        records = pointers if stride == 4 else {
+            site: target for site, target in pointers.items() if word_at(site + 4) == 0}
+        for site in records:
+            if site - stride in records:
+                continue
+            run = set()
+            while site in records:
+                run.add(records[site])
+                site += stride
+            if len(run & frames) >= 2:
+                methods = run - frames
+                named.update(methods)
+                adjacent.update(a for a in methods if a + sizes[a] in methods
+                                and a + sizes[a] not in d.covered)
+
+    # A method follows a traced return and its slot, possibly after an alignment
+    # nop. Work in code order so consecutive methods can follow one another.
+    # Inside a gap between frames, two consecutive bodies named by the same
+    # table can start a sequence even if the preceding code was never traced.
+    # trace_function folds adjacent returns, so even a covered one needs an entry.
+    first_frame, last_frame = min(frames), max(frames)
+    for addr in sorted(named):
+        prev = addr - 8
+        if word_at(addr - 4) == 0 and addr - 4 not in d.covered:
+            prev -= 4
+        after_return = (prev in d.covered and prev + 4 in d.covered
+                        and word_at(prev) == 0x03E00008 and not _in_traced_delay_slot(d, prev))
+        if after_return or (addr in adjacent and first_frame < addr < last_frame
+                            and addr not in d.covered):
+            d.functions.add(addr)
+            d.covered.update(range(addr, addr + sizes[addr], 4))
+
+
 def _seed_only_entries(d, entries):
     """Make ``entries`` the image's only seeds.
 
@@ -3387,6 +3474,8 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
         kept = frozenset(d.functions) - frozenset(non_code)
         proven_spans = tuple(d.proven_spans)
 
+    if mixed_code_data and entries is None and d.relocated is None and len(d.ranges) == 1:
+        _seed_overlay_methods(d, shadow, code_candidates)
     merged_ranges = _owned_spans(d)
     if report is not None:
         report.update(covered=d.covered, calls=d.calls, hc=d.hc,

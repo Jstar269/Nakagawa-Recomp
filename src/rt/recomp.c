@@ -2445,6 +2445,11 @@ static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
     const char *folder = getenv("SR_CODE_CAPTURE");
     if (!folder || !folder[0]) return;
     if ((target & 3u) != 0u || !code_capture_word_free(target)) {
+        if (sr_module_code_fetch_authority(target) >= 0 && !sr_module_code_capture_covers(target)) {
+            fprintf(stderr, "  CODE_CAPTURE: a capture at 0x%08" PRIx32
+                    " cannot bind because it overlaps a loaded program file.\n", target);
+            return;
+        }
         fprintf(stderr, "  CODE_CAPTURE: none; 0x%08" PRIx32 " is not unowned main RAM\n", target);
         return;
     }
