@@ -558,7 +558,6 @@ static int probe_frame(Target *target, const NkUiDrawList *list, uint32_t page, 
     uint32_t i;
     int texts = 0;
     int accent_strips = 0;
-    (void)label;
     for (i = 0; i < list->ncmd; ++i) {
         const NkUiDrawCmd *cmd = &list->cmd[i];
         if (cmd->kind == NK_UI_DRAW_BORDER && cmd->rgba_pm == theme->accent_dark &&
@@ -590,6 +589,11 @@ static int probe_frame(Target *target, const NkUiDrawList *list, uint32_t page, 
             box[2] = cmd->bounds[2];
             box[3] = cmd->bounds[3];
             inside = measure_ink(target, box, bg, 40);
+            if (inside.pixels < (int)run->length * 3) {
+                fprintf(stderr, "%s: '%.*s' has %d ink pixels in [%d,%d,%d,%d], fg %08x bg %08x\n",
+                        label, (int)run->length, run->text, inside.pixels, box[0], box[1], box[2],
+                        box[3], (unsigned)cmd->rgba_pm, (unsigned)bg);
+            }
             CHECK(inside.pixels >= (int)run->length * 3, "text pixels exist inside the text rect");
             box[0] -= slack;
             box[1] -= slack;
@@ -2655,10 +2659,9 @@ int main(void) {
         printf("SKIP nk_ui_sdlr: SDL3_ttf is not usable here: %s\n", nk_ui_ttf_last_error());
         return EXIT_SKIP;
     }
-    /* Slot 6 is the design system's label face (button labels); the fixture
-       Latin face stands in for it here. */
+    /* Use the Latin fixture for the current button label face too. */
     if (!nk_ui_ttf_add_font(g_ttf, 0, GUDEA_PATH) || !nk_ui_ttf_add_font(g_ttf, 1, MPLUS_PATH) ||
-        !nk_ui_ttf_add_font(g_ttf, NK_UI_FONT_MONO_MEDIUM, GUDEA_PATH) ||
+        !nk_ui_ttf_add_font(g_ttf, nk_ui_type(NK_UI_TYPE_LABEL, 0u).font, GUDEA_PATH) ||
         !nk_ui_ttf_set_fallback(g_ttf, 0, 1)) {
         printf("FAIL registering fixture fonts: %s\n", nk_ui_ttf_last_error());
         nk_ui_ttf_destroy(g_ttf);
