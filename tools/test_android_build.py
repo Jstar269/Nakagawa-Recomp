@@ -3128,8 +3128,8 @@ int main(int argc, char **argv) {
                     lock.touch()
                     held = str(lock) if stopped else ""
                     process = subprocess.Popen([name, "sleep", held], executable=program, stdout=subprocess.PIPE)
+                    assert process.stdout
                     try:
-                        assert process.stdout
                         self.assertEqual(process.stdout.readline(), b"ready\n")
                         os.kill(process.pid, 0)
                         (work / "title.pid").write_text(f"{process.pid}\n", encoding="ascii")
