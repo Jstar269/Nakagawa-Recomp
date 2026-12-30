@@ -1047,6 +1047,26 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                 self.assertEqual(module.spans, [(base, base + 24), (frame, frame + 12)])
                 self.assertEqual(module.code_candidates, (base + offset,))
 
+    def test_fixed_overlay_subtracted_method_address_stays_untranslated(self):
+        # #6318 and docs/ARCHITECTURE.md (PR #126). Build base + 52, subtract 4, then jalr.
+        base, ret = OVERLAY_LINK, 0x03E00008
+        words = [0x27BDFFF0, 0xAFBF000C, 0x3C1908C0, 0x27390034, 0x24080004, 0x0328C823,
+                 0x0320F809, 0, 0x8FBF000C, ret, 0x27BD0010, 0x41544144,
+                 ret, 0, 0x27BDFFF0, ret, 0x27BD0010, base, 0, base + 48, 0, base + 56, 0]
+        module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+        self.assertEqual(module.code_candidates, (base + 52,))
+        self.assertEqual(module.functions, [(base, 11), (base + 56, 3)])
+        self.assertFalse(in_ranges(base + 48, module.spans))
+
+    def test_fixed_overlay_called_non_method_connects_table_entries(self):
+        # #6318. The called body adds one to a0, outside the short return shapes.
+        base, ret = OVERLAY_LINK, 0x03E00008
+        words = [0x27BDFFF0, 0xAFBF000C, 0x0E300008, 0, 0x8FBF000C, ret, 0x27BD0010,
+                 0x41544144, 0x24820001, ret, 0, 0x41544144, ret, 0, 0x27BDFFF0, ret, 0x27BD0010,
+                 base, 0, base + 32, 0, base + 48, 0, base + 56, 0]
+        module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+        self.assertEqual([p - base for p, _ in module.functions], [0, 32, 48, 56])
+
     def test_fixed_overlay_called_method_connects_table_entries(self):
         base, ret = OVERLAY_LINK, 0x03E00008
         for method in ([ret, 0], [0x34020001, ret, 0]):

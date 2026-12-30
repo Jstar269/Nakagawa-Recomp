@@ -229,6 +229,8 @@ def _load_public_issue_numbers() -> frozenset[int]:
 
 
 _PUBLIC_ISSUE_NUMBERS = _load_public_issue_numbers()
+# Older schema 2 reports could name these issues. Only a baseline may still name them.
+_BASELINE_ISSUE_NUMBERS = _PUBLIC_ISSUE_NUMBERS | {118, 280, 308, 313, 1139}
 
 
 @dataclass(frozen=True)
@@ -1176,7 +1178,7 @@ def _validate_stage_map(value, field: str, *, nonnegative: bool) -> dict[str, in
     return result
 
 
-def _validate_public_aggregate(payload: object) -> dict:
+def _validate_public_aggregate(payload: object, *, baseline: bool = False) -> dict:
     """Validate the title-free aggregate before it is read or compared."""
     if not isinstance(payload, dict):
         raise ValueError("public aggregate must be a JSON object")
@@ -1290,6 +1292,7 @@ def _validate_public_aggregate(payload: object) -> dict:
     blockers = payload["top_blocker_classes"]
     if not isinstance(blockers, list):
         raise ValueError("public aggregate top_blocker_classes must be a list")
+    allowed_issues = _BASELINE_ISSUE_NUMBERS if baseline else _PUBLIC_ISSUE_NUMBERS
     blocker_keys = {"boundary_code", "title_count", "issue_numbers", "tracking"}
     blocker_names: set[str] = set()
     previous_blocker_sort_key: tuple[int, str] | None = None
@@ -1318,7 +1321,7 @@ def _validate_public_aggregate(payload: object) -> dict:
             not isinstance(issue_numbers, list)
             or any(not isinstance(number, int) or isinstance(number, bool) or number < 0
                    for number in issue_numbers)
-            or any(number not in _PUBLIC_ISSUE_NUMBERS for number in issue_numbers)
+            or any(number not in allowed_issues for number in issue_numbers)
             or issue_numbers != sorted(set(issue_numbers))
         ):
             raise ValueError("public aggregate blocker issue numbers are invalid")
@@ -1453,7 +1456,7 @@ def _read_previous_public_aggregate(path: Path | None) -> dict | None:
     except (OSError, ValueError) as exc:
         raise ValueError("previous public aggregate is unreadable") from exc
     try:
-        return _validate_public_aggregate(payload)
+        return _validate_public_aggregate(payload, baseline=True)
     except ValueError as exc:
         raise ValueError(f"previous public aggregate is invalid: {exc}") from exc
 
@@ -1722,7 +1725,7 @@ def _public_aggregate(
     if previous_aggregate is not None and not previous_aggregate_validated:
         # The CLI loader already validates its file input. Keep this check so direct
         # callers of _public_aggregate cannot bypass the previous-output contract.
-        previous_aggregate = _validate_public_aggregate(previous_aggregate)
+        previous_aggregate = _validate_public_aggregate(previous_aggregate, baseline=True)
     current_histogram = aggregate["furthest_stage_histogram"]
     current_coverage = aggregate["coverage"]
     if previous_aggregate is None:

@@ -16654,8 +16654,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertRegex(page, r"1 +GAME 2 +LOOK 3 +NAME 4 +PLAY ")
 
     def test_update_question_stays_down_where_it_does_not_belong(self) -> None:
-        """#5840: not with Check at start on, a game running, no way to check (Android), nor in
-        the runs that name a page."""
+        """#5840: skip the prompt if checks are on or unavailable, the library is empty,
+        a game is running or the run names a page."""
         for name, kwargs in {
             "on already": {"settings": {**self.NICKNAME_ANSWERED, "check_updates_at_start": True}},
             "empty library": {"extra_args": ("--empty",)},

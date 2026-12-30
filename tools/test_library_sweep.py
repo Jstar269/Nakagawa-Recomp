@@ -1455,6 +1455,22 @@ class LibrarySweepTests(unittest.TestCase):
                     [private_value_row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1
                 )
 
+    def test_retired_issues_are_only_for_previous_aggregates(self) -> None:
+        row = _sweep_row("launch")
+        row["boundary_code"] = "UNSUPPORTED_IMPORT"
+        previous = library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1)
+        issues = [118, 280, 308, 313, 1139]
+        previous["top_blocker_classes"][0].update(issue_numbers=issues, tracking="#118, #280, #308, #313, #1139")
+        path = self.root / "previous.json"
+        path.write_text(json.dumps(previous), encoding="utf-8")
+        self.assertEqual(library_sweep._read_previous_public_aggregate(path), previous)
+        current = library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1,
+                                                  previous_aggregate=previous)
+        self.assertEqual(current["top_blocker_classes"][0]["issue_numbers"], [])
+        row["issue_numbers"] = [308]
+        with self.assertRaisesRegex(ValueError, "issue numbers are not source-backed"):
+            library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1)
+
     def test_imported_aggregate_rejects_impossible_ratchet_and_summaries(self) -> None:
         valid = library_sweep._public_aggregate(
             [_sweep_row("launch")], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 2

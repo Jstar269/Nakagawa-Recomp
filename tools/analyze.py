@@ -3080,7 +3080,7 @@ def _seed_overlay_methods(d, shadow, code_candidates):
                                   or w >> 16 in (0x2402, 0x3402, 0x8C82))
 
     def method_size(addr):
-        # Check the whole body including the slot. Never trace past it into data.
+        # Any word addressed elsewhere may be data, even if subtracting an offset would call the method.
         if addr in code_candidates or addr + 4 in code_candidates or addr + 4 in d.functions:
             return 0
         first, second = word_at(addr), word_at(addr + 4)

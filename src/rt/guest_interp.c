@@ -95,6 +95,7 @@ uint32_t sr_tail_drain_body;
 int sr_resume_build;
 /* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
 SrAotReturnBoundary *sr_aot_return_boundary_top;
+void (*sr_interp_linked_call)(CpuState *s);
 
 void sr_tail_fatal(const char *what, uint32_t target) {
     fprintf(stderr, "TAIL_TRANSFER_FAULT: %s target=0x%08" PRIx32 "\n", what, target);
@@ -2514,8 +2515,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL
              * to its own link: it writes the link register and continues at that address. */
             const int jal_pc_read = (opcode >> 26) == 3u && transfer.target == pc + 8u;
-            if (transfer.taken && transfer.link_register >= 0 &&
-                !jal_pc_read && sr_lookup(transfer.target) &&
+            const int linked_call = transfer.taken && transfer.link_register >= 0 && !jal_pc_read;
+            if (linked_call && sr_lookup(transfer.target) &&
                 !sr_stale_block_is_stale(transfer.target)) {
                 const uint32_t resume_pc = pc + 8u;
                 s->pc = transfer.target;
@@ -2553,6 +2554,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 s->pc = pc;
                 continue;
             }
+            /* Inline calls have no return record. The slot has set the callee's $sp. */
+            if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the
              * continuation of a native caller that is still on the host stack and will run it
              * again, and a return the interpreter cannot hand back loops. Under a TAIL step, or

@@ -1196,10 +1196,17 @@ static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     static int kernel_noted;
     if (display_kernel_pointer(A0, A1, A2))
         return display_kernel_pointer_error("sceDisplayGetFrameBuf", &kernel_noted);
-    if (!A0 || !sr_guest_span_writable(A0, 4u)) return 0x80000103u;
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) {
+        static int address_noted;
+        if (!address_noted) {
+            address_noted = 1;
+            fprintf(stderr, "HLE: sceDisplayGetFrameBuf: invalid address pointer (0x80000103)\n");
+        }
+        return 0x80000103u;
+    }
     if (A1 && !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     if (A2 && !sr_guest_span_writable(A2, 4u)) return 0x80000103u;
-    if (A0) MEM_W32(A0, fb->addr);
+    MEM_W32(A0, fb->addr);
     if (A1) MEM_W32(A1, (uint32_t)fb->stride);
     if (A2) MEM_W32(A2, (uint32_t)fb->fmt);
     return 0;

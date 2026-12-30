@@ -2550,6 +2550,10 @@ static int dispatch_run_interp(
     dispatch_stop_at_floor(s, target);
     SrGuestInterpFault fault;
     dispatch_step_unmark(call_boundary, drain);
+    /* A guest export called by the import dispatcher can start here without a site record. */
+    if (sr_interp_linked_call && call_boundary && !call_boundary->site_boundary &&
+        !call_boundary->continuation && !call_boundary->redispatch)
+        sr_interp_linked_call(s);
     if (__builtin_expect(sr_resume_build, 0) && sr_aot_return_boundary_top != NULL &&
         (sr_aot_return_boundary_top->flags & SR_BOUNDARY_CALLEE) == 0u) {
         sr_aot_return_boundary_top->callee = target;
@@ -2680,10 +2684,12 @@ typedef struct SrSuspendedStack {
 } SrSuspendedStack;
 
 static SrSuspendedStack *suspended;
+static void retire_reused_stack(CpuState *s);
 
 static void drop_stack(SrSuspendedStack **link) {
     SrSuspendedStack *old = *link;
     *link = old->next;
+    if (!suspended) sr_interp_linked_call = NULL;
     free(old);
 }
 
@@ -2718,6 +2724,7 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
         suspended,
     };
     suspended = other->suspended;
+    sr_interp_linked_call = suspended ? retire_reused_stack : NULL;
     if (sr_module_shared_count != 0u) sr_module_bases_swap(&active.module_bases);
     sr_tail_drains_live = other->drains_live;
     sr_tail_drain_body = other->drain_body;
@@ -2847,8 +2854,6 @@ failed:
     return 1;
 }
 
-static SrSuspendedStack **saved_call(CpuState *s, uint32_t sp);
-
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc) {
     if (sr_aot_return_boundary_depth == sr_aot_return_boundary_capacity &&
@@ -2862,13 +2867,7 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
     boundary->has_resume_pc = has_resume_pc != 0u;
     boundary->observed_target = 0u;
     boundary->call_sp = s->r[29];
-    /* An alloca before jalr can look like a stack switch. A fresh call at the
-     * saved SP supersedes that continuation before either lane can resume it. */
-    if (suspended && boundary->call_sp >= suspended->min_sp && boundary->call_sp <= suspended->max_sp &&
-        has_resume_pc && !sr_guest_lane_hold.held && !sr_aot_return_boundary_scopes_live) {
-        SrSuspendedStack **link = saved_call(s, boundary->call_sp);
-        if (link) drop_stack(link);
-    }
+    if (suspended && has_resume_pc) retire_reused_stack(s);
     boundary->dispatch_owned = 0u;
     boundary->unwinding = 0u;
     boundary->resume_sp = 0u;
@@ -2949,6 +2948,16 @@ static SrSuspendedStack **saved_call(CpuState *s, uint32_t sp) {
         if (p->state == s && p->calls[p->count - 1u].sp == sp) return link;
     }
     return NULL;
+}
+
+/* An alloca before jalr can look like a stack switch. A fresh call at the
+ * saved SP supersedes that continuation before either lane can resume it. */
+static void retire_reused_stack(CpuState *s) {
+    const uint32_t sp = s->r[29];
+    if (sp < suspended->min_sp || sp > suspended->max_sp ||
+        sr_guest_lane_hold.held || sr_aot_return_boundary_scopes_live) return;
+    SrSuspendedStack **link = saved_call(s, sp);
+    if (link) drop_stack(link);
 }
 
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp) {
@@ -3107,6 +3116,7 @@ static int suspend_stack(CpuState *s, size_t first, size_t depth) {
     saved->min_sp = suspended && suspended->min_sp < sp ? suspended->min_sp : sp;
     saved->max_sp = suspended && suspended->max_sp > sp ? suspended->max_sp : sp;
     suspended = saved;
+    sr_interp_linked_call = retire_reused_stack;
     return 1;
 }
 

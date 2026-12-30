@@ -1278,7 +1278,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',\";`()=[]{}*?"
+_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',\";`()=[]{}*?\\"
 
 
 def _make_unsafe(rendered: str) -> bool:

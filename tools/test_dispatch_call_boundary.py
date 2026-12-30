@@ -4739,9 +4739,18 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 _jal(0x1078), _addiu(_A1, 0, 9),
                 _j(0x103C), _addiu(_SP, _SP, 48),
             ])
-            for args in ((), ("--omit-aot=0x00001078",)):
-                with self.subTest(indirect=indirect, args=args):
-                    _, [(rc, output, fields)] = self._probe(tuple(words), (0,), codegen_args=args)
+            cases = [((), words), ((0x1068,), words), ((0x1078,), words), ((0x1068, 0x1078), words)]
+            if indirect:
+                # Also reuse the frame in the delay slot of jalr and bal (#5706).
+                for call in (_jalr(_T9), _i(1, 0, 17, (0x1068 - 0x109C) // 4)):
+                    variant = words.copy()
+                    variant[-10:-6] = [_ori(_T9, 0, 0x1068), _addiu(_A0, _SP, -32),
+                                       call, _addiu(_SP, _SP, -48)]
+                    cases.append(((0x1068, 0x1078), variant))
+            for omitted, program in cases:
+                args = tuple(f"--omit-aot=0x{pc:08x}" for pc in omitted)
+                with self.subTest(indirect=indirect, args=args, call=hex(program[-8])):
+                    _, [(rc, output, fields)] = self._probe(tuple(program), (0,), codegen_args=args)
                     self.assertEqual(rc, 0, output)
                     self.assertEqual(fields.get("fatal"), 0, output)
                     self.assertEqual(fields.get("v0"), 0x109, output)

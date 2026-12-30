@@ -8,7 +8,7 @@ import copy
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import struct
@@ -2904,6 +2904,10 @@ class PlainNamesTests(unittest.TestCase):
 
 class FolderNamesTests(unittest.TestCase):
     """#5618, on every system."""
+
+    def test_response_file_backslash_is_unsafe_only_as_a_literal(self) -> None:
+        self.assertFalse(title_codegen_plan._make_unsafe(PureWindowsPath(r"C:\Jane\2").as_posix()))
+        self.assertTrue(title_codegen_plan._make_unsafe(PurePosixPath(r"/Jane\2").as_posix()))
 
     def test_other_bytes_in_makes_listing_do_not_stop_a_build(self) -> None:
         """Make writes ``é`` as one byte. Read as UTF-8, that left no listing and a TypeError."""
