@@ -6041,7 +6041,7 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
 static bool package_folder_suits_make(const char *path) {
     if (strlen(path) + 85u >= 260u) return false;
     for (const unsigned char *c = (const unsigned char *)path; *c; c++)
-        if (*c <= ' ' || *c >= 0x80u || strchr("$%#&|<>^',;`()=[]{}*?", *c)) return false;
+        if (*c <= ' ' || *c >= 0x80u || strchr("$%#&|<>^',\";`()=[]{}*?", *c)) return false;
     return true;
 }
 

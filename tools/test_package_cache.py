@@ -3307,7 +3307,7 @@ class PackageCacheTests(unittest.TestCase):
 
         # The launcher and the planner agree on the paths that Make can build in.
         suits = source.split("static bool package_folder_suits_make(", 1)[1].split("\n}\n", 1)[0]
-        special = re.search(r'strchr\("([^"]*)", \*c\)', suits)
+        special = re.search(r'strchr\("((?:[^"\\]|\\.)*)", \*c\)', suits)
         room = re.search(r"strlen\(path\) \+ (\d+)u >= (\d+)u", suits)
         assert special is not None and room is not None
         with mock.patch.object(os, "name", "nt"), mock.patch.object(sys, "platform", "win32"):
@@ -3316,7 +3316,7 @@ class PackageCacheTests(unittest.TestCase):
             others = [title_codegen_plan._make_unsafe("C:/d" + char) for char in (" ", "\t", "\u00e9")]
             last = int(room[2]) - int(room[1]) - 1
             long = [title_codegen_plan._too_long_for_make("d" * length) for length in (last, last + 1)]
-        self.assertEqual(set(special[1]), unsafe)
+        self.assertEqual(set(special[1].replace('\\"', '"')), unsafe)
         self.assertEqual(others, [True] * 3)
         self.assertEqual(long, [False, True])
 
@@ -5545,7 +5545,6 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
             captures[0].write_bytes(captures[1].read_bytes())
             self.assertNotEqual(key(), stage["cache_key"])
 
-        os.environ["NK_HEADLESS_SDL3"] = "1"
         seen = self._build(translate=translate)
         self.assertEqual(seen["status"], 0, seen["stderr"])
         self.assertEqual(seen["listed"], [path.as_posix() for path in captures])
