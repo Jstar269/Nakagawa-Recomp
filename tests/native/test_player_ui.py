@@ -1022,8 +1022,9 @@ def run_scripted_player(
     the text encoding cannot decode are kept as backslash escapes rather than ending a
     reader."""
     command = list(args)
+    # Player messages use UTF-8 even when Windows defaults to a legacy code page.
     process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, errors="backslashreplace")
+                               stderr=subprocess.PIPE, encoding="utf-8", errors="backslashreplace")
     lines: queue.Queue[str | None] = queue.Queue()
     stderr_parts: list[str] = []
 
@@ -6146,9 +6147,10 @@ class NativePlayerUiTests(unittest.TestCase):
         runs = {
             "mouse": ("WAIT_MS=100", "MOUSE_MOVE=400,30", "MOUSE_DOWN", "MOUSE_UP",
                       "KEY_ESCAPE"),
-            "keyboard": ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RETURN", "KEY_ESCAPE"),
-            "d-pad": ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_DPAD_RIGHT", "PAD_SOUTH",
-                      "PAD_EAST"),
+            "keyboard": ("WAIT_MS=100", "KEY_UP", "KEY_UP", "KEY_LEFT", "KEY_RETURN",
+                         "KEY_ESCAPE"),
+            "d-pad": ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_DPAD_UP", "PAD_DPAD_LEFT",
+                      "PAD_SOUTH", "PAD_EAST"),
             "shoulder": ("WAIT_MS=100", "PAD_RIGHT_SHOULDER", "PAD_LEFT_SHOULDER"),
         }
         for name, events in runs.items():
@@ -6156,6 +6158,9 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assert_next_ui_active(run["stdout"])
             with self.subTest(input=name):
                 self.assertEqual(self.screens(run), [library, about, library])
+                if name in ("keyboard", "d-pad"):
+                    self.assertEqual(self.focus_trail(run)[1:4],
+                                     [self.FIND, self.TAB_SETTINGS, str(0x0F02)])
         empty = self.run_player("empty", runs["mouse"])
         self.assertEqual(self.screens(empty), [library, about, library],
                          "ABOUT opens with an empty library too")
@@ -7608,10 +7613,13 @@ class NativePlayerUiTests(unittest.TestCase):
         runs = {
             "mouse": ("WAIT_MS=100", "MOUSE_MOVE=470,30", "MOUSE_DOWN", "MOUSE_UP",
                       "KEY_ESCAPE"),
-            "keyboard": ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN",
-                         "KEY_ESCAPE"),
+            # Up visits Find before entering the tab strip at Settings. Walk
+            # across to Library and back before opening Settings (#6330).
+            "keyboard": ("WAIT_MS=100", "KEY_UP", "KEY_UP", "KEY_LEFT", "KEY_LEFT",
+                         "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN", "KEY_ESCAPE"),
             "menu key": ("WAIT_MS=100", "KEY_F1", "KEY_ESCAPE"),
-            "d-pad": ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_DPAD_RIGHT", "PAD_DPAD_RIGHT",
+            "d-pad": ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_DPAD_UP", "PAD_DPAD_LEFT",
+                      "PAD_DPAD_LEFT", "PAD_DPAD_RIGHT", "PAD_DPAD_RIGHT",
                       "PAD_SOUTH", "PAD_EAST"),
             "start": ("WAIT_MS=100", "PAD_START", "PAD_EAST"),
         }
@@ -7620,6 +7628,11 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assert_next_ui_active(run["stdout"])
             with self.subTest(input=name):
                 self.assertEqual(self.screens(run), [library, settings, library])
+                if name in ("keyboard", "d-pad"):
+                    about = str(0x0F02)
+                    self.assertEqual(self.focus_trail(run)[1:7],
+                                     [self.FIND, self.TAB_SETTINGS, about, str(0x0F01),
+                                      about, self.TAB_SETTINGS])
         empty = self.run_player("empty", runs["mouse"])
         self.assertEqual(self.screens(empty), [library, settings, library],
                          "the SETTINGS tab works with an empty library too")
@@ -11776,7 +11789,7 @@ class NativePlayerUiTests(unittest.TestCase):
         if not screenshot_dir:
             self.skipTest("NAKAGAWA_PLAYER_UI_ENHANCED_SCREENSHOTS names no folder")
         output = Path(screenshot_dir)
-        title_open = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
+        title_open = (*self.OPEN_SAMPLE_TO_FOLDER, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
                       "KEY_RETURN", "WAIT_MS=250")
         ace_open = (
             *self.OPEN_TITLE, "KEY_TAB", "WAIT_MS=80",
@@ -20704,9 +20717,11 @@ class NativePlayerUiTests(unittest.TestCase):
     TITLE_60FPS = str(0x2009)
     ENHANCED_PAGE_PART = str(0x4543)  # Settings > Enhanced's first part row, texture filtering
     OPEN_FIRST = ("WAIT_MS=300", FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
-    # From PLAY, one Down reaches Play mode when the Fonts note is absent.
-    # With the note, the first Down reaches Get fonts and the second reaches Play mode.
-    # Right from Play mode reaches Enhanced options.
+    # #6330: the sample starts on Saves with Build disabled. The preflight's
+    # Open folder is the next row. A ready disc has Build for Android instead.
+    # From either, Down visits Get fonts (when shown) before Play mode.
+    TITLE_BUILD_FOLDER = str(0x20000031)
+    OPEN_SAMPLE_TO_FOLDER = (*OPEN_FIRST, "KEY_DOWN", "WAIT_MS=80")
     DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80")
     DOWN_PAST_FONTS = DOWN_TO_PLAY_MODE * 2
     # A game the user added has Build for Android under PLAY (#4915), one Down before those;
@@ -21106,12 +21121,12 @@ class NativePlayerUiTests(unittest.TestCase):
         # Add the disc, which opens its page: BUILD GAME has focus.
         opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                   "KEY_RETURN", "WAIT_MS=800")
-        # Down past the action row's wrapped line, which 100 % text at 1280 has none of, and
-        # Build for Android to the Fonts card's GET FONTS FROM MY PSP, below the action row since
-        # PLAY first (#4890), up to the page's main button, BUILD GAME (#4969), and down again.
+        # Visit each line on the return from Fonts too (#6330). A single Up
+        # used to jump over Build for Android and the wrapped actions.
         def before(size: int) -> tuple[str, ...]:
-            down = ("PAD_DPAD_DOWN", pause) * (2 if size == 100 else 3)
-            return down + ("PAD_DPAD_UP", pause) + down
+            rows = 2 if size == 100 else 3
+            down = ("PAD_DPAD_DOWN", pause) * rows
+            return down + ("PAD_DPAD_UP", pause) * rows + down
 
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
@@ -21148,6 +21163,14 @@ class NativePlayerUiTests(unittest.TestCase):
                         if int(frame["script_step"]) < arrives and frame["next_route"] == "2"]
                 self.assertEqual(held[-1:], [fonts_get],
                                  f"{label}: GET FONTS had focus when the declaration arrived")
+                trail = [focus for i, focus in enumerate(held) if not i or focus != held[i - 1]]
+                self.assertEqual(trail.count(fonts_get), 2, trail)
+                self.assertIn(self.TITLE_PRIMARY, trail[trail.index(fonts_get) + 1:], trail)
+                # At 100% Back starts the line it shares with Build for Android.
+                # At 150% the Android button wraps onto its own line.
+                above = str(0x2001) if size == 100 else self.TITLE_ANDROID
+                first_fonts = trail.index(fonts_get)
+                self.assertEqual(trail[first_fonts - 1:first_fonts + 2], [above, fonts_get, above])
                 self.assertIn("wait_disc_check result=PASS", stdout, label)
                 # The steps of `change` after the arrival: the wait on the check, then the pause.
                 settled = [frame for frame in frames
@@ -21433,7 +21456,7 @@ class NativePlayerUiTests(unittest.TestCase):
                                      (enhanced, "PLAY MODE: ENHANCED", self.DOWN_TO_PLAY_MODE)):
             with self.subTest("mods", settings=settings):
                 run = self.next_ui_run(
-                    "library", (*self.OPEN_FIRST, *down, "WAIT_MS=200"),
+                    "library", (*self.OPEN_SAMPLE_TO_FOLDER, *down, "WAIT_MS=200"),
                     wait_background=True, settings=settings,
                     env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
                 shown = [line for line in str(run["stdout"]).splitlines()
@@ -21460,7 +21483,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 settings: dict[str, object] = {"cheats": True} if mode == "cheats" else {
                     "title_play": {"TEST00005": {"mode": mode}}}
                 run = self.next_ui_run(
-                    "library", (*self.OPEN_FIRST, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200"),
+                    "library", (*self.OPEN_SAMPLE_TO_FOLDER, *down, *self.TO_PLAY_OPTIONS,
+                                "KEY_RETURN", "WAIT_MS=200"),
                     wait_background=True, settings=settings)
                 pages = [page for page in self.enhanced_pages(run) if page.get("title") == "TEST00005"]
                 self.assertTrue(pages, run["stdout"])
@@ -21472,8 +21496,10 @@ class NativePlayerUiTests(unittest.TestCase):
         alone, and the library card's badge follows it."""
         presses = ("KEY_RETURN", "WAIT_MS=120") * 4
         run = self.next_ui_run(
-            "library", (*self.OPEN_FIRST, *self.DOWN_PAST_FONTS, *presses),
+            "library", (*self.OPEN_SAMPLE_TO_FOLDER, *self.DOWN_PAST_FONTS, *presses),
             wait_background=True)
+        self.assertEqual(self.focus_trail(run)[1:5],
+                         [str(0x2003), self.TITLE_BUILD_FOLDER, str(0x200E), self.TITLE_PLAY_MODE])
         self.assertIn(self.TITLE_PLAY_MODE, self.focus_trail(run), "Down reaches Play mode")
         chosen = [mode for _, mode in self.play_badges(run, "TEST00005")]
         self.assertEqual(chosen, ["Library default", "Authentic", "Enhanced", "Library default",
@@ -21902,7 +21928,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """Review #2644 D3: on the page of a game with no package of its own, the Play mode row
         steps Library default, Authentic and Enhanced and never stops at Ace, which that game
         cannot use: the select button, Right and a controller's d-pad all go round the three."""
-        to_mode = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
+        to_mode = (*self.OPEN_SAMPLE_TO_FOLDER, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
                    "KEY_RETURN", "WAIT_MS=250", "KEY_DOWN", "WAIT_MS=80")
         leave = ("KEY_ESCAPE", "WAIT_MS=150")
         for name, step in (("select", "KEY_RETURN"), ("right", "KEY_RIGHT"),
@@ -21967,11 +21993,10 @@ class NativePlayerUiTests(unittest.TestCase):
                          "an Ace-only row of a game with no package changes nothing")
 
     def open_play_options_page(self, default: str) -> tuple[str, ...]:
-        """Keys that open a game's Settings > Enhanced page from the library: its Play mode
-        row is one Down below PLAY, or two when the Fonts note is there (an Authentic default,
-        without PSP fonts), and Right from it is Enhanced options."""
+        """Open the sample's Settings > Enhanced through Open folder, the optional
+        Fonts note, Play mode and Right to Enhanced options."""
         down = self.DOWN_PAST_FONTS if default == "authentic" else self.DOWN_TO_PLAY_MODE
-        return (*self.OPEN_FIRST, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200")
+        return (*self.OPEN_SAMPLE_TO_FOLDER, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200")
 
     def test_deferred_enhanced_choices_belong_to_the_exposed_page(self) -> None:
         """#4478: the redraw takes Right, then navigation may precede the ordinary frame."""
@@ -22035,7 +22060,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Enhanced options focused."""
         run = self.next_ui_run(
             "library",
-            (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
+            (*self.OPEN_SAMPLE_TO_FOLDER, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
              "KEY_RETURN", "WAIT_MS=200",
              # Down from Graphics preset: Play mode, the Picture tab, then its first row.
              *(("KEY_DOWN", "WAIT_MS=80") * 3),
@@ -22043,6 +22068,8 @@ class NativePlayerUiTests(unittest.TestCase):
              "KEY_ESCAPE", "WAIT_MS=200"),
             wait_background=True, settings=self.LIBRARY_ENHANCED)
         trail = self.focus_trail(run)
+        self.assertEqual(trail[1:5], [str(0x2003), self.TITLE_BUILD_FOLDER, self.TITLE_PLAY_MODE,
+                                      self.TITLE_PLAY_OPTIONS])
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, "Right reaches Enhanced options")
         self.assertIn(self.ENHANCED_PAGE_PART, trail, "Down reaches the first part's row")
         self.assertIn("ace_settings", [view for view, _ in self.screens(run)])

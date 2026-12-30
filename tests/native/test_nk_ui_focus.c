@@ -910,6 +910,19 @@ static int test_ragged_row(void) {
           "down from the button still reaches the control under it");
     CHECK(nk_ui_focus_directional(list, 3, 3u, NK_UI_DIR_RIGHT) == 2u,
           "right from a control under a button still reaches the next row's button");
+    /* #6330: a list scrolled behind two tabs. Only the bottom of its first
+       visible row shows, below the tabs. Its centre is between theirs. */
+    NkUiFocusScroller panel = {10u, {0, 50, 200, 100}, 0, 30, 200, 300, 0u};
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &panel), "register the list below the tabs");
+    reg(g, 1u, 10, 0, 80, 40, 0u, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 2u, 110, 0, 80, 40, 0u, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 3u, 0, 20, 200, 40, 0u, NK_UI_SCOPE_ROOT, 10u);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 1u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 2u &&
+              nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 1u,
+          "the clipped part of a row cannot take a sideways move between tabs");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 3u, "Down still reaches the visible row");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }

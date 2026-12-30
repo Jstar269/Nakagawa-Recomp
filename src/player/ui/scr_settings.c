@@ -191,6 +191,29 @@ static const char *settings_held(NkUi *ui, const char *choice) {
     return nk_ui_frame_text(ui, text);
 }
 
+/* GAME ends sooner than LAUNCHER AND SOUND on Android. Down from its last
+   row goes to the action below it, even when the other card still has rows.
+   At larger text sizes the actions can wrap onto another line. */
+static NkUiId settings_below_language(NkUi *ui) {
+    const NkUiId actions[] = {PLAYER_UI_ID_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_NOTICES};
+    NkUiId below = PLAYER_UI_ID_SETTINGS_DONE;
+    NkUiRect language, first;
+    if (!nk_ui_element_rect(ui, PLAYER_UI_ID_LANGUAGE, &language) ||
+        !nk_ui_element_rect(ui, below, &first)) return 0u;
+    const float x = language.x + language.w * 0.5f;
+    float distance = fabsf(first.x + first.w * 0.5f - x);
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+        NkUiRect action;
+        if (!nk_ui_element_rect(ui, actions[i], &action) || fabsf(action.y - first.y) >= 1.0f) break;
+        const float dx = fabsf(action.x + action.w * 0.5f - x);
+        if (dx < distance) {
+            below = actions[i];
+            distance = dx;
+        }
+    }
+    return below;
+}
+
 /* NULL selects a switch. Launcher music can also name an audio problem
    in its state label, and a switch Performance mode holds says so in its. Other values open a page or cycle through choices.
    A switch takes the small button's box, so the page keeps its rows. */
@@ -232,7 +255,8 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
                       button == PLAYER_UI_ID_SETTINGS_UI_SOUNDS ||
                       button == PLAYER_UI_ID_SETTINGS_GAME_MUSIC
         ? nk_ui_toggle(ui, button, value, on, flags)
-        : nk_ui_button(ui, button, value, flags);
+        : nk_ui_button_between(ui, button, value, flags, 0u,
+                               button == PLAYER_UI_ID_LANGUAGE ? settings_below_language(ui) : 0u);
     settings_row_help(ui, rows, base, sentence, nk_ui_button_focused(ui, button), pressed);
     access_row(ui, button, name, value, NULL);
     if (button == PLAYER_UI_ID_SETTINGS_RESOLUTION || button == PLAYER_UI_ID_SETTINGS_SCALING) {

@@ -232,6 +232,28 @@ static bool nk_ui_focus_on_screen_for(const NkUiFocusEntry *entries, size_t coun
     return true;
 }
 
+/* A partially visible list row can extend behind the tabs above it. Only
+   the part inside the list counts as being beside another control. */
+static bool nk_ui_focus_same_row(const NkUiFocusEntry *a, const NkUiFocusEntry *b,
+                                 const NkUiFocusScroller *scrollers, size_t count) {
+    float top = a->rect.y > b->rect.y ? a->rect.y : b->rect.y;
+    float bottom = a->rect.y + a->rect.h;
+    if (bottom > b->rect.y + b->rect.h) bottom = b->rect.y + b->rect.h;
+    if (top >= bottom || a->scroller == b->scroller) return top < bottom;
+    for (int side = 0; side < 2; ++side) {
+        NkUiId id = side ? b->scroller : a->scroller;
+        for (int depth = 0; id && depth < NK_UI_FOCUS_SCROLL_DEPTH; ++depth) {
+            const NkUiFocusScroller *s = nk_ui_focus_scroller(scrollers, count, id);
+            if (!s) break;
+            if (top < s->viewport.y) top = s->viewport.y;
+            if (bottom > s->viewport.y + s->viewport.h) bottom = s->viewport.y + s->viewport.h;
+            if (top >= bottom) return false;
+            id = s->parent;
+        }
+    }
+    return true;
+}
+
 /* The best entry by position for a move `dir` from `current`, or -1. With `within`, only an
    entry in that scroll container counts. */
 static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
@@ -271,8 +293,7 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
             continue;
         }
         if (horizontal) {
-            bool same_row = nk_ui_focus_overlap(from->rect.y, from->rect.y + from->rect.h,
-                                                cand->rect.y, cand->rect.y + cand->rect.h);
+            bool same_row = nk_ui_focus_same_row(from, cand, scrollers, scroller_count);
             if (!same_row && (from->flags & NK_UI_FOCUS_ROW_MEMBER) != 0u) {
                 continue;
             }
