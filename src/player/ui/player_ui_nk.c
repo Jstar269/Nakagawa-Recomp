@@ -569,6 +569,7 @@ struct PlayerUiNk {
     unsigned steam_art_screen;
     /* Build for Android (#3956): the title the dialog is for and the focus to give next
        frame. What it shows comes from app->android_export each frame. */
+    char android_title[sizeof(((GameRecord *)0)->title_name) + 128];
     NkUiId android_focus;
     PlayerAndroidExportState android_shown;  /* the state drawn last frame */
     bool android_more;                       /* the result card shows the export's folder */
@@ -9135,7 +9136,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                             player_app_set_title_60hz(app, index, true);
                         else
                             player_app_set_title_play_mode(app, index, PLAYER_PLAY_ACE);
-                        if (game->enhancement_package_id[0]) player->ace_build = *game;
+                        if (can_build && game->enhancement_package_id[0]) player->ace_build = *game;
                     }
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
@@ -9629,7 +9630,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const char *apk_path = export_state->apk_path;
             const char *apk_name;
             memset(&model, 0, sizeof(model));
-            model.title = app->games[index].title_name;
+            GameRecord target;
+            bool available = player_app_android_export_variant(app, index, &target);
+            const char *version = !available ? NK_UI_STR(ADAPTER_MODE_ACE)
+                : !target.enhancement_package_id[0] ? NK_UI_STR(SETTINGS_STANDARD)
+                : target.enhancement_hook_only ? NK_UI_STR(ADAPTER_QUEUE_CULL)
+                : strchr(target.enhancement_package_id, '+') ? NK_UI_STR(ADAPTER_QUEUE_BOTH)
+                : NK_UI_STR(ADAPTER_QUEUE_TIMING);
+            snprintf(player->android_title, sizeof(player->android_title), "%s - %s",
+                     version, app->games[index].title_name);
+            model.title = player->android_title;
             model.title_index = (size_t)index;
             const PlayerAndroidExportState shown = player_app_android_export_state_for(app, index);
             model.stage = player_ui_android_stage(app, index);
@@ -9665,6 +9675,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             } else if (player_app_android_export_blocked(app, index)) {
                 /* One build at a time: the PC build, or Android's for another game. */
                 model.blocked = NK_UI_STR(REMOVE_ANDROID_BUSY);
+            } else if (!available) {
+                model.blocked = player_app_title_60hz_blocked(app, index)
+                    ? NK_UI_STR(ADAPTER_TITLE_ENHANCEMENT_MISSING)
+                    : player_app_title_cull_problem(app, index);
+                if (!model.blocked[0]) model.blocked = NK_UI_STR(ADAPTER_PART_CULL_NOT_IN_GAME);
             }
             model.replaces_other_image = player_app_android_export_replaces_other_image(app, index);
             model.folder = export_state->folder;

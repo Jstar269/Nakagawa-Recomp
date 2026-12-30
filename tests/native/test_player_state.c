@@ -10347,8 +10347,9 @@ static void android_staged_fixture(const char *inbox, const char *destination, c
     assert(written > 0 && (size_t)written < sizeof(manifest));
     g_fixture_launch_manifest = manifest;
     g_fixture_guest_entry = g_fixture_run_entry = 142622976u;
-    write_runtime_package_fixture_with_source_media(
-        inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, input_hash, seed, media);
+    write_runtime_package_fixture_variant(
+        inbox, disc, title, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, input_hash, seed, media,
+        0, false, NULL, entry->enhancement_package_id[0] ? entry->enhancement_package_id : NULL);
     g_fixture_launch_manifest = NULL;
     g_fixture_guest_entry = g_fixture_run_entry = 0;
     snprintf(from, sizeof(from), "%s/packages/%s/%s.exe", inbox, disc, title);
@@ -10357,6 +10358,7 @@ static void android_staged_fixture(const char *inbox, const char *destination, c
     snprintf(from, sizeof(from), "%s/packages/%s/%s_image.bin", inbox, disc, title);
     snprintf(to, sizeof(to), "%s/packages/%s/%s", inbox, disc, ANDROID_DEMO_IMAGE);
     assert(nk_rename_utf8(from, to) == 0);
+    if (entry->enhancement_package_id[0]) return; /* The test imports this one through the file. */
     bool imported = nk_launch_import_android_package(inbox, destination, entry, reason, sizeof(reason));
     if (!imported) fprintf(stderr, "staged fixture import: %s\n", reason);
     assert(imported);
@@ -11761,6 +11763,8 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(!player_app_android_file_can_replace(app, 0));
     app->games[0] = game;
     snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id), "x");
+    assert(player_app_android_file_can_replace(app, 0));
+    snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id), "../x");
     assert(!player_app_android_file_can_replace(app, 0));
     app->games[0] = game;
     app->games[0].iso_path[0] = '\0';
@@ -11829,6 +11833,142 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(player_android_inbox_notice(&game, &game, &report, false, &notice) &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNUSABLE) == 0 && notice.plays && !notice.replace);
     puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* #6315. The project's play modes share saves (docs/ENHANCEMENT_CONTRACT.md section 10).
+       Use the same source-owned disc and arm64 header as the standard import above. */
+    NkHostKind here = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    app = calloc(1u, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    app->games[0] = game;
+    player_app_set_runtime_root(app, destination);
+    bundle_test_tree_digest(installed, first);
+    /* Only the APK's enhancements folder is available. Neither game needs a PC source tree. */
+    bool had_folder;
+    char *saved_folder = capture_environment_value("NK_ANDROID_ENHANCEMENTS", &had_folder);
+    set_environment_value("NK_ANDROID_ENHANCEMENTS", "assets/enhancements");
+    for (int tennis = 0; tennis <= 1; ++tennis) {
+        GameRecord *item = &app->games[0], target;
+        snprintf(item->disc_id, sizeof(item->disc_id), "%s", tennis ? "UCUS98701" : "UCUS98744");
+        snprintf(item->title_id, sizeof(item->title_id), "%s",
+                 tennis ? "hst-ucus98701-v1" : "experimental-ucus98744");
+        player_app_refresh_title_enhancements(app);
+        assert(app->title_enhancements[0].shipped && !player_app_title_60hz_released(app, 0));
+        assert(player_app_android_export_variant(app, 0, &target) && !target.enhancement_package_id[0]);
+        player_app_set_title_play_mode(app, 0, PLAYER_PLAY_ACE);
+        assert(player_app_android_export_variant(app, 0, &target));
+        assert(!strcmp(target.enhancement_package_id,
+                       tennis ? "hst.timing.native_60hz" : "lbp.timing.native_60hz"));
+        assert(player_game_same_package(&target, item));
+    }
+    restore_environment_value("NK_ANDROID_ENHANCEMENTS", saved_folder, had_folder);
+    free(saved_folder);
+    app->games[0] = game;
+    write_ace_declaration_fixture(destination, disc, title, "timing", false, 4, false);
+    player_app_refresh_title_enhancements(app);
+    assert(player_app_title_has_ace(app, 0) && !app->games[0].enhancement_package_id[0]);
+    player_app_set_title_play_mode(app, 0, PLAYER_PLAY_ACE);
+    assert(player_app_title_60hz_on(app, 0));
+    assert(!strcmp(app->games[0].enhancement_package_id, "timing"));
+    NkLaunchEnhancementSources sources;
+    player_app_enhancement_sources(app, &sources);
+    char declaration[NK_MAX_PATH], scratch[NK_MAX_PATH];
+    assert(snprintf(scratch, sizeof(scratch), "%s/variant-profile", root) < (int)sizeof(scratch));
+    assert(nk_title_manifest_enhancement_declaration_path(
+        destination, NULL, disc, false, declaration, sizeof(declaration), NULL));
+    NkEnhancementDeclarationIdentity timing;
+    assert(nk_title_manifest_enhancement_declaration_identity(declaration, "timing", title, true, &timing));
+    snprintf(entry.enhancement_package_id, sizeof(entry.enhancement_package_id), "timing");
+    char sdl[NK_MAX_PATH * 2], extra[128], digest[65];
+    snprintf(sdl, sizeof(sdl), "%s/libSDL3.so", root);
+    write_text_file(sdl, "fixture SDL");
+    fixture_sha_file(sdl, digest);
+    snprintf(extra, sizeof(extra), ",\"sdl3_library_sha256\":\"%s\"", digest);
+    bool had_native;
+    char *saved_native = capture_environment_value("NK_ANDROID_NATIVE_LIB_DIR", &had_native);
+    set_environment_value("NK_ANDROID_NATIVE_LIB_DIR", root);
+    g_fixture_compiler_target = "aarch64-linux-android29";
+    g_fixture_native_extra = extra;
+    g_fixture_primary_declaration = &timing;
+    android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
+    g_fixture_primary_declaration = NULL;
+    android_exported_file_put(pc, disc, file, inbox);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    g_player_state_test_android_inbox = inbox;
+    assert(player_app_add_build_ask_first(app, 0));
+    player_app_add_build_answer(app, false);
+    g_player_state_test_android_inbox = NULL;
+    write_text_file(sdl, "another app");
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "libSDL3.so"));
+    write_text_file(sdl, "fixture SDL");
+    write_ace_declaration_fixture(destination, disc, title, "timing", false, 8, false);
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(strstr(reason, "declaration"));
+    write_ace_declaration_fixture(destination, disc, title, "timing", false, 4, false);
+    assert(nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    assert(nk_launch_validate_runtime_package_for_launch(destination, &app->games[0], &sources,
+        NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    android_exported_file_put(pc, disc, file, inbox);
+    (void)assert_android_inbox_probe(inbox, destination, &app->games[0], save, NK_ANDROID_INBOX_SAME);
+    assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    nk_title_manifest_test_fail_android_replace_steps(2u | 4u);
+    assert(!nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    nk_title_manifest_test_fail_android_replace_steps(0u);
+    nk_title_manifest_settle_android_imports(destination);
+#else
+    note_case_left_out("an interrupted Ace replacement", "NK_TITLE_MANIFEST_TEST_SEAMS");
+#endif
+    assert(nk_launch_validate_runtime_package_for_launch(destination, &entry, &sources,
+        NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+
+    write_ace_declaration_fixture(destination, disc, title, "wide", true, 12, false);
+    assert(nk_title_manifest_enhancement_declaration_path(
+        destination, NULL, disc, true, declaration, sizeof(declaration), NULL));
+    NkEnhancementDeclarationIdentity wide;
+    assert(nk_title_manifest_enhancement_declaration_identity(declaration, "wide", title, true, &wide));
+    app->settings.enhanced.part[PLAYER_PART_CULL] = 1;
+    for (int both = 0; both <= 1; ++both) {
+        player_app_set_title_60hz(app, 0, both != 0);
+        entry = app->games[0];
+        assert(!strcmp(entry.enhancement_package_id, both ? "timing+wide" : "wide"));
+        assert(entry.enhancement_hook_only == !both);
+        g_fixture_primary_declaration = both ? &timing : &wide;
+        g_fixture_hook_declaration = both ? &wide : NULL;
+        android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
+        g_fixture_primary_declaration = g_fixture_hook_declaration = NULL;
+        android_exported_file_put(pc, disc, file, inbox);
+        assert(nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+        assert(nk_launch_validate_runtime_package_for_launch(destination, &entry, &sources,
+            NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+        NkRuntimeConfig config = {0};
+        player_play_config_session(&app->settings, disc, player_game_has_timing_package(&entry),
+                                   false, &config, NULL);
+        assert(config.timing_enabled == (both != 0) && strstr(config.ace_spec, ";cull=on"));
+    }
+    g_fixture_compiler_target = "fixture-target";
+    g_fixture_native_extra = "";
+    restore_environment_value("NK_ANDROID_NATIVE_LIB_DIR", saved_native, had_native);
+    free(saved_native);
+    assert(nk_remove_utf8(sdl) == 0);
+    player_app_cycle_title_play_mode(app, 0);
+    assert(!app->games[0].enhancement_package_id[0] && !player_app_title_60hz_on(app, 0));
+    assert(nk_launch_validate_runtime_package_for_launch(destination, &app->games[0], &sources,
+        NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    bundle_test_tree_digest(installed, now);
+    fixture_sha_file(save, save_after);
+    assert(!strcmp(first, now) && !strcmp(save_before, save_after));
+    assert(nk_platform_remove_tree(scratch, NULL));
+    free(app);
+    nk_platform_test_set_host_kind(here);
+    puts("[PLAYER_STATE_TEST] Android keeps Ace and the standard build PASS");
+#else
+    note_case_left_out("Android play mode and Ace import", "NK_PLAYER_STATE_TEST_SEAMS");
+#endif
     assert(nk_platform_remove_tree(pc, NULL));
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
@@ -20137,6 +20277,18 @@ static void test_android_export_outcome(void) {
     assert(strcmp(app->android_export.disc_id, "ULUS99998") == 0);
     assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
     for (int frame = 0; frame < 3; frame++) assert(!player_app_apply_android_export_outcome(app));
+
+    /* #6315. The folder on the ready card belongs to this version only. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "nakagawa.apk");
+    snprintf(app->build_session.enhancement_package_id, sizeof(app->build_session.enhancement_package_id),
+             "%s", "timing+wide");
+    app->android_export.state = PLAYER_ANDROID_EXPORT_BUILDING;
+    app->build_session.is_complete = true;
+    assert(player_app_apply_android_export_outcome(app));
+    assert(!strcmp(app->android_export.variant, "timing+wide"));
+    assert(strstr(app->android_export.folder, "ULUS99998-enhanced-timing+wide"));
 
     /* #5427: Back to build on the "Build already running" card, for both kinds of build. A
        build for Android asks for its own dialog, over the library; the PC build shows its card.
@@ -52036,6 +52188,15 @@ static void test_android_export_follows_its_host_and_image(void) {
     assert(!player_app_android_export_replaces_other_image(app, 1));
     assert(player_app_android_export_replaces_other_image(app, 2));
     assert(!player_app_android_export_replaces_other_image(app, 0));
+    /* A PC without a standard build can play the original code from a timing build.
+       Export only asks for timing when the player chose it. */
+    GameRecord target;
+    snprintf(app->games[1].enhancement_package_id, sizeof(app->games[1].enhancement_package_id), "timing");
+    assert(player_app_android_export_variant(app, 1, &target) && !target.enhancement_package_id[0]);
+    snprintf(app->android_export.variant, sizeof(app->android_export.variant), "timing");
+    assert(player_app_android_export_state_for(app, 1) == PLAYER_ANDROID_EXPORT_IDLE);
+    assert(!player_app_android_export_replaces_other_image(app, 1));
+    app->android_export.variant[0] = app->games[1].enhancement_package_id[0] = '\0';
     /* A failure is not an export to replace. */
     app->android_export.state = PLAYER_ANDROID_EXPORT_FAILED;
     assert(!player_app_android_export_replaces_other_image(app, 2));

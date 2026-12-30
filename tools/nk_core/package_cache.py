@@ -1912,6 +1912,21 @@ def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
     return Path(__file__).resolve().parents[2] / value
 
 
+def android_export_matches(name: str, disc_id: str) -> bool:
+    """Only the disc or one of its package names can own an Android export and its backups."""
+    if not re.fullmatch(r"[A-Z0-9]{9}", disc_id):
+        return False
+    if name == disc_id:
+        return True
+    prefix = f"{disc_id}-enhanced-"
+    if not name.startswith(prefix):
+        return False
+    variant = name[len(prefix):]
+    parts = variant.split("+")
+    return (len(variant) <= 64 and len(parts) <= 2 and len(set(parts)) == len(parts)
+            and all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", part) for part in parts))
+
+
 def enhancement_package_options(
     environment: Mapping[str, str] | None = None, *, staged_symbol_map: Path | None = None
 ) -> dict[str, Any]:

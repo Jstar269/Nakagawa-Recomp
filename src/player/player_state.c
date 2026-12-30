@@ -5123,6 +5123,12 @@ bool player_app_set_launcher_theme(PlayerApp *app, const char *id) {
 bool player_app_shipped_enhancements_root(const PlayerApp *app, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
     out[0] = '\0';
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+        const char *folder = getenv("NK_ANDROID_ENHANCEMENTS");
+        if (!folder || !*folder || strlen(folder) >= out_size) return false;
+        memcpy(out, folder, strlen(folder) + 1u);
+        return true;
+    }
     /* The tree whose tools/nk_cli.py builds packages ships them: the same root a build uses. */
     char source[NK_MAX_PATH];
     char assets[NK_MAX_PATH];
@@ -5457,7 +5463,8 @@ bool player_app_title_60hz_blocked(const PlayerApp *app, int game_index) {
 bool player_app_title_60hz_released(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
-    return enhancement->available && enhancement->shipped && !enhancement->experimental;
+    return nk_platform_host_kind() != NK_HOST_ANDROID &&
+           enhancement->available && enhancement->shipped && !enhancement->experimental;
 }
 
 /* player_app_title_cull_on for the resolved play and its 60 FPS answer
@@ -8781,6 +8788,10 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     }
     scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
                                   NULL, scan->build_root, "packages", name, NULL) && scan->ok;
+    char record[NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
+    snprintf(record, sizeof(record), "%s.json", name);
+    scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
+                                  NULL, scan->build_root, "imported-packages", record, NULL) && scan->ok;
     return true;
 }
 
@@ -12676,14 +12687,19 @@ static const char *player_android_inbox_folder(void) {
     return nk_platform_android_package_inbox();
 }
 
+static bool player_game_takes_android_package(const GameRecord *game) {
+    char name[NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
+    return game && !game->is_sample && !player_game_is_showcase(game) &&
+           game->iso_path[0] && !nk_platform_path_is_device(game->iso_path) &&
+           nk_launch_package_dir_name(game, name, sizeof(name));
+}
+
 static const char *player_android_package_inbox(const char *root, const GameRecord *game) {
-    if (!root || !game ||
-        game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
-        game->enhancement_package_id[0]) return NULL;
+    if (!root || !player_game_takes_android_package(game)) return NULL;
     const char *inbox = player_android_inbox_folder();
     char disc[PLAYER_DISC_ID_KEY_LEN];
     if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
-        !nk_title_manifest_no_package(root, disc)) return NULL;
+        !nk_title_manifest_no_variant(root, disc, game->enhancement_package_id)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
@@ -12702,14 +12718,6 @@ static bool player_app_android_package_idle(const PlayerApp *app, int index) {
 
 bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
     return player_app_android_package_idle(app, index) && player_android_inbox_folder();
-}
-
-/* A game whose package the user copies over: not a demo or an enhancement's entry, and its
-   disc image is a file. */
-static bool player_game_takes_android_package(const GameRecord *game) {
-    return game && !game->is_sample && !player_game_is_showcase(game) &&
-           game->iso_path[0] && !game->enhancement_package_id[0] &&
-           !nk_platform_path_is_device(game->iso_path);
 }
 
 bool player_app_android_file_can_replace(const PlayerApp *app, int index) {
@@ -12880,8 +12888,7 @@ NkAndroidInboxComparison player_android_package_recheck(
     memset(out, 0, sizeof(*out));
     if (!inbox || !root || !player_game_takes_android_package(game)) return NK_ANDROID_INBOX_NONE;
     NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
-        inbox, root, game->disc_id, game->title_id, game->is_experimental,
-        game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
+        inbox, root, game, SR_CPUSTATE_ABI_VERSION, nk_launch_android_declaration_problem,
         cancel, rechecking, cancel_user, previous, out);
     out->library_shared = false;
     if (!player_android_inbox_offers(out)) return result;
@@ -16286,7 +16293,6 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     if (game_index < 0 || game_index >= app->game_count) return false;
-    /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
     bool pinned = entry && entry->pinned;
     if (pinned && !player_rebuild_target(app, game_index, entry->variant, &target)) {
@@ -16294,7 +16300,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                      "This build is no longer available.");
         return false;
     }
-    if (!android_apk && !pinned && player_app_title_60hz_blocked(app, game_index)) {
+    if (!pinned && player_app_title_60hz_blocked(app, game_index)) {
         player_app_set_error(
             app, "ENHANCEMENT_UNAVAILABLE", "60 FPS enhancement unavailable",
             "60 FPS game logic is on for this game, but its enhancement package is missing "
@@ -16304,6 +16310,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     const GameRecord *game = &app->games[game_index];
+    if (android_apk && !player_app_android_export_variant(app, game_index, &target)) {
+        player_app_set_build_refusal(app, game, false, NK_UI_STR(ADAPTER_TITLE_ENHANCEMENT_MISSING));
+        return false;
+    }
     const bool wait = !android_apk && !checked && player_build_needs_disc_check(app, game, entry);
     if (checked ? !checked->preflight.passed
                 : !wait && !player_app_build_package_preflight(app, game_index, true)) {
@@ -16323,10 +16333,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     if (!android_apk && !from_queue && !pinned) player_added_game_forget(app, game_index);
-    player_build_session_open(app, game, pinned ? &target : game, pinned && !from_queue);
+    player_build_session_open(app, game, pinned || android_apk ? &target : game, pinned && !from_queue);
     if (android_apk) {
-        app->build_session.enhancement_package_id[0] = '\0';
-        app->build_session.enhancement_hook_only = false;
+        snprintf(app->android_export.variant, sizeof(app->android_export.variant), "%s",
+                 target.enhancement_package_id);
         snprintf(app->build_session.android_apk_path,
                  sizeof(app->build_session.android_apk_path), "%s", android_apk);
     }
@@ -16609,6 +16619,20 @@ bool player_app_can_build_for_android(const PlayerApp *app, int game_index) {
     return player_app_can_build_for_android_on(app, game_index, nk_platform_host_kind());
 }
 
+bool player_app_android_export_variant(const PlayerApp *app, int index, GameRecord *target) {
+    if (!app || !target || index < 0 || index >= app->game_count) return false;
+    *target = app->games[index];
+    int parts = (player_app_title_60hz_on(app, index) ? 1 : 0) |
+                (player_app_title_cull_on(app, index) ? 2 : 0);
+    return player_build_variant(&app->title_enhancements[index], parts, target);
+}
+
+static bool player_android_export_matches_mode(const PlayerApp *app, int index) {
+    GameRecord target;
+    return player_app_android_export_variant(app, index, &target) &&
+           !strcmp(app->android_export.variant, target.enhancement_package_id);
+}
+
 /* Whether android_export is games[game_index]'s: its disc ID and its image, so another
    image with the same disc ID is not taken for it. */
 static bool player_android_export_is_for(const PlayerApp *app, int game_index) {
@@ -16620,7 +16644,8 @@ static bool player_android_export_is_for(const PlayerApp *app, int game_index) {
 
 PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
                                                              int game_index) {
-    if (!app || !player_android_export_is_for(app, game_index)) {
+    if (!app || !player_android_export_is_for(app, game_index) ||
+        !player_android_export_matches_mode(app, game_index)) {
         return PLAYER_ANDROID_EXPORT_IDLE;
     }
     if (app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING) {
@@ -16635,6 +16660,7 @@ bool player_app_android_export_replaces_other_image(const PlayerApp *app, int ga
     return app && game_index >= 0 && game_index < app->game_count &&
            app->android_export.state == PLAYER_ANDROID_EXPORT_READY &&
            strcmp(app->android_export.disc_id, app->games[game_index].disc_id) == 0 &&
+           player_android_export_matches_mode(app, game_index) &&
            !player_android_export_is_for(app, game_index);
 }
 
@@ -16689,7 +16715,7 @@ bool player_app_build_session_is_android_export(const PlayerApp *app) {
 static const char *const k_android_export_codes[] = {
     "ANDROID_NDK_MISSING", "ANDROID_NDK_UNUSABLE", "ANDROID_APK_REQUIRED",
     "ANDROID_APK_UNUSABLE", "ANDROID_APK_UNREADABLE", "ANDROID_SDL3_HEADERS_MISSING",
-    "ANDROID_EXPORT_STOCK_ONLY", "ANDROID_MODULE_NAME_TOO_LONG"
+    "ANDROID_MODULE_NAME_TOO_LONG"
 };
 
 const char *player_android_export_code(const char *message, const char **rest) {
@@ -16721,6 +16747,7 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
     PlayerAndroidExport *export_state = &app->android_export;
     snprintf(export_state->disc_id, sizeof(export_state->disc_id), "%s", session->disc_id);
     snprintf(export_state->iso_path, sizeof(export_state->iso_path), "%s", session->iso_path);
+    snprintf(export_state->variant, sizeof(export_state->variant), "%s", session->enhancement_package_id);
     export_state->session_generation = session->session_generation;
     snprintf(export_state->log_file_path, sizeof(export_state->log_file_path), "%s",
              session->log_file_path);
@@ -16731,10 +16758,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
         char root[NK_MAX_PATH];
         const char separator = nk_platform_path_separator();
         int written = -1;
-        if (player_app_data_root(app, root, sizeof(root))) {
+        char name[NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
+        if (player_app_data_root(app, root, sizeof(root)) &&
+            nk_title_manifest_package_dir_name(session->disc_id, session->enhancement_package_id,
+                                                name, sizeof(name))) {
             written = snprintf(export_state->folder, sizeof(export_state->folder),
                                "%s%cexports%candroid%c%s", root, separator, separator,
-                               separator, session->disc_id);
+                               separator, name);
         }
         if (written < 0 || (size_t)written >= sizeof(export_state->folder)) {
             export_state->folder[0] = '\0';

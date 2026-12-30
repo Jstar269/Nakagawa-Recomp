@@ -201,6 +201,10 @@ APK_STAGING_TASK = (
     '    from(File(playerRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
     '    from(File(playerRoot, "assets/music/launcher/PROVENANCE.md")) { into("app/assets/music/launcher") }',
     '    from(File(playerRoot, "assets/redump")) { into("app/assets/redump") }',
+    '    from(File(repoRoot, "assets/enhancements")) {',
+    '        include("*-60hz.json", "*-cull.json")',
+    '        into("app/assets/enhancements")',
+    '    }',
     '    from(vfpuTables) { into("app/assets/vfpu") }',
     '    for (title in titles) {',
     '        from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }',
@@ -5853,26 +5857,29 @@ class AndroidPackageExportTests(unittest.TestCase):
         launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                     "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
         self.assertIn('getExternalFilesDir("package-import")', launcher)
+        self.assertIn('setenv("NK_ANDROID_ENHANCEMENTS"', launcher)
+        self.assertIn('new File(NakagawaHost.appDir(this), "assets/enhancements")', launcher)
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        self.assertIn('into("app/assets/enhancements")', gradle)
+        self.assertIn('include("*-60hz.json", "*-cull.json")', gradle)
         steps = re.findall(r"#define NK_UI_EN_REMOVE_ANDROID_STEP_\w+ (.*)", text)
         self.assertEqual(len(steps), 3)
         # Over USB only the one file: the app cannot read folders copied that way (#5535).
         self.assertIn(".nkandroid", steps[0])
         self.assertNotIn("folder", " ".join(steps))
 
-    def test_an_export_builds_only_the_stock_package(self) -> None:
-        stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
-                          code_hook_package=None, ace_cull=False)
-        self.nk_cli._refuse_android_export_variants(stock)
-        for name, value in (("enhancement_package", Path("p.json")), ("experimental_60hz", True),
-                            ("code_hook_package", Path("h.json")), ("ace_cull", True)):
-            args = mock.Mock(enhancement_package=None, experimental_60hz=False,
-                             code_hook_package=None, ace_cull=False)
-            setattr(args, name, value)
-            with self.subTest(option=name), self.assertRaises(self.nk_cli.PackageBuildError) as caught:
-                self.nk_cli._refuse_android_export_variants(args)
-            self.assertIn("ANDROID_EXPORT_STOCK_ONLY", str(caught.exception))
+    def test_android_versions_keep_separate_exports_and_backups(self) -> None:
+        disc = "ULUS99998"
+        for variant in ("timing", "wide", "timing+wide"):
+            name = f"{disc}-enhanced-{variant}"
+            package = self.nk_cli.android_export_root(self.user, name) / "packages" / disc
+            self.assertTrue(self.nk_cli._is_android_export_package(package))
+            self.assertEqual(self.nk_cli._swap_backup_prefix(package), f"previous-android-{name}-")
+        for variant in ("", "+", "bad+bad", "a+b+c", "x" * 65, ".."):
+            name = f"{disc}-enhanced-{variant}"
+            package = self.nk_cli.android_export_root(self.user, name) / "packages" / disc
+            self.assertFalse(self.nk_cli._is_android_export_package(package))
 
     def test_only_an_android_target_on_another_host_is_an_export(self) -> None:
         import title_codegen_plan as plan  # noqa: PLC0415
@@ -6507,12 +6514,12 @@ class AndroidPackageExportTests(unittest.TestCase):
             setattr(args, name, value)
         return args
 
-    def test_an_export_refuses_the_variants_through_the_command(self) -> None:
-        """The command itself refuses an enhanced or Ace export with ANDROID_EXPORT_STOCK_ONLY,
-        and only a build for Android on another host is held to that rule."""
+    def test_an_export_checks_the_android_toolchain_for_every_variant(self) -> None:
         import title_codegen_plan as plan  # noqa: PLC0415
 
-        with mock.patch.object(plan.sys, "platform", "linux"):
+        with mock.patch.object(plan.sys, "platform", "linux"), \
+                mock.patch.object(self.nk_cli, "_android_export_environment",
+                                  side_effect=self.nk_cli.PackageBuildError("ANDROID_APK_REQUIRED")):
             for name, value in (("enhancement_package", Path("package.json")),
                                 ("experimental_60hz", True),
                                 ("code_hook_package", Path("hook.json")),
@@ -6522,14 +6529,13 @@ class AndroidPackageExportTests(unittest.TestCase):
                     with contextlib.redirect_stderr(stderr):
                         status = self.nk_cli.cmd_build_package(self._command_args(**{name: value}))
                     self.assertNotEqual(status, 0)
-                    self.assertIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
+                    self.assertIn("ANDROID_APK_REQUIRED", stderr.getvalue())
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 status = self.nk_cli.cmd_build_package(
                     self._command_args(target="host", ace_cull=True))
         # The PC's own route keeps its variants: no Android refusal or requirement reaches it.
         self.assertNotEqual(status, 0)
-        self.assertNotIn("ANDROID_EXPORT_STOCK_ONLY", stderr.getvalue())
         self.assertNotIn("ANDROID_APK_REQUIRED", stderr.getvalue())
 
     def test_an_export_package_is_recognized_only_in_the_app_inbox_layout(self) -> None:
@@ -8304,6 +8310,17 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertEqual(self._resolve(built.as_posix()), [f"{self._abs(built)}|"])
         if self.links:
             self.assertEqual(self._resolve((self.files / "inside.so").as_posix()), [f"{self._abs(built)}|"])
+
+    def test_android_ace_uses_the_same_library_and_launch_rules(self) -> None:
+        for version in ("timing", "wide", "timing+wide"):
+            folder = self.files / "Nakagawa" / "packages" / f"ULUS00000-enhanced-{version}"
+            folder.mkdir()
+            library = folder / "libULUS00000.so"
+            library.write_bytes(b"\x7fELF")
+            self.assertEqual(self._resolve(library.as_posix()), [f"{self._abs(library)}|"])
+        self.assertEqual(self._probe("--variable", self.files.as_posix(), "SR_ACE=v1;tier=ace",
+                                     "SR_EXPERIMENTAL_60HZ=1", "NK_ANDROID_ENHANCEMENTS=/other"),
+                         ["OK", "OK", "REFUSED"])
 
     def test_a_bundled_demo_loads_by_the_path_the_launcher_validated(self) -> None:
         """An nk.demos package is unpacked to <files>/demos/packages/<disc>/ and Play names its
@@ -10872,6 +10889,24 @@ class AndroidBundleWriterTests(unittest.TestCase):
             f"packages/{GOLDEN_DISC_ID}/completion-manifest.json": GOLDEN_COMPLETION,
             f"title-input-identities/{GOLDEN_DISC_ID}/title-input-identity.json": GOLDEN_IDENTITY,
         })
+
+    def test_each_version_travels_alone_and_leaves_the_standard_file_unchanged(self) -> None:
+        disc = GOLDEN_DISC_ID
+        stock = self.nk_cli.android_export_root(self.root, disc)
+        for suffix in ("", "-enhanced-timing", "-enhanced-wide", "-enhanced-timing+wide"):
+            root = self.nk_cli.android_export_root(self.root, disc + suffix)
+            entries = {
+                f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+                f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+            }
+            if suffix:
+                entries[f"packages/{disc}/libgame.so"] = suffix.encode("ascii")
+            _write_tree(root, disc, entries)
+            self.nk_cli._announce_android_export(root / "packages" / disc, mock.Mock(is_json_stdout=True))
+            archive = root / f"{disc}{suffix}.nkandroid"
+            self.assertEqual(_independent_read_bundle(archive.read_bytes()), (disc, entries))
+            self.assertEqual((stock / f"{disc}.nkandroid").read_bytes().hex(), GOLDEN_HEX)
+        self.assertEqual(len(self.nk_cli._android_package_folders(self.root, disc)), 4)
 
     def test_round_trip_multiple_files_including_empty_and_subdir(self) -> None:
         disc = "UCUS98744"

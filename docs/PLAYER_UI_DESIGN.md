@@ -1023,19 +1023,17 @@ While a request is on its way, the card shows only what it is doing and CANCEL. 
 
 BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
 (#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
-[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
-stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
-(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
-this game for the Nakagawa app on Android, here on this device. You copy it to your phone yourself: Nakagawa sends nothing
-anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
-the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD GAME's, behind its consent
-card, per build.) A box follows: NAKAGAWA APK
+[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), written to
+`<user data>/exports/android/<package name>`. The title names the build selected by Play mode,
+Standard by default, or Ace with 60 FPS, wider view or both. The eyebrow is BUILD FOR ANDROID
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line that explains how to copy the build and get the tools. The build tools download is BUILD GAME's,
+behind its consent card, per build. A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
 files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
 once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
-is off; CHOOSE APK still works. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
-game), so when another image with the same disc ID has been built since the player started, this image's dialog
+is off; CHOOSE APK still works. The dialog shows its own image's export: the export folder is per disc ID and
+build version, so when another image with the same disc ID has been built since the player started, this image's dialog
 shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
 across a restart.
 
@@ -1047,7 +1045,8 @@ or joins the build queue; a build tools download it needs comes first, and the b
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, OPEN FOLDER (`PRIMARY`, which then has the focus) and SHOW MORE, then three numbered `BODY_S` steps (copy
-the `.nkandroid` file to the device, open the game there, use Choose exported file and then Import and play). SHOW
+the `.nkandroid` file to the device, pick the same game and play mode there, use Choose exported file and then
+Import and play). SHOW
 MORE adds the export's folder, whole, in `DATA`, and becomes SHOW LESS (#5359). The APK box follows, and the row of
 buttons stays in the card's foot. A refusal is one `warning` line over the buttons with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.

@@ -486,6 +486,10 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     from(File(playerRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these
     // tables there, including when the PC-built library lives in a package.
+    from(File(repoRoot, "assets/enhancements")) {
+        include("*-60hz.json", "*-cull.json")
+        into("app/assets/enhancements")
+    }
     from(vfpuTables) { into("app/assets/vfpu") }
     for (title in titles) {
         from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }

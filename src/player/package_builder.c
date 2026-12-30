@@ -6120,7 +6120,7 @@ NkResult package_builder_start(
                   user_data_root && user_data_root[0] ? user_data_root : ldir);
 
     /* At most 10 fixed, 2 for the data root, 1 for shared libraries, 1 for an idle player,
-       2 enhancement flags or 4 Android arguments, 2 for the image and the NULL. */
+       2 enhancement flags, 4 Android arguments, 2 for the image and the NULL. */
     const char *argv[24];
     int argc = 0;
     argv[argc++] = python_path;
@@ -6152,13 +6152,12 @@ NkResult package_builder_start(
        packages/<disc_id>-enhanced-<timing id>+<hook id>, and alone it is the build's one
        package (docs/ENHANCEMENT_CONTRACT.md section 9.9). */
     if (android) {
-        /* The stock package for the Android app: nk_cli.py refuses an enhanced one
-           (ANDROID_EXPORT_STOCK_ONLY), so none is asked for. */
         argv[argc++] = "--target";
         argv[argc++] = "android";
         argv[argc++] = "--android-apk";
         argv[argc++] = session->android_apk_path;
-    } else if (session->enhancement_package_id[0]) {
+    }
+    if (session->enhancement_package_id[0]) {
         if (!session->enhancement_hook_only) argv[argc++] = "--experimental-60hz";
         if (session->enhancement_hook_only || strchr(session->enhancement_package_id, '+')) {
             argv[argc++] = "--ace-cull";

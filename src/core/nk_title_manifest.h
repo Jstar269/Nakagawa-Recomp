@@ -331,6 +331,7 @@ bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char 
 /* True when `root` has no installed build of the disc: no packages/<DISC> folder, or one without
  * the package.json every build has. A removal that was stopped leaves such a folder, since
  * nk_title_manifest_retire_package goes first; Import takes its place. */
+bool nk_title_manifest_no_variant(const char *root, const char *disc_id, const char *variant);
 bool nk_title_manifest_no_package(const char *root, const char *disc_id);
 /* Before a package folder is deleted: deletes its package.json, so what a stopped deletion leaves
  * is no build. A link, a file or a folder without one is left alone. */
@@ -353,6 +354,13 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
  * while no unpack or import can run: at the start, once this launcher holds the data folder's
  * single-instance lock. NULL (a host with no inbox) does nothing. */
 void nk_title_manifest_clear_android_unpack(const char *inbox);
+
+/* The page and Import check the selected version against the same declarations as Play. */
+typedef const char *(*NkAndroidDeclarationCheck)(const char *root, const NkGameEntry *game,
+                                                 const NkRuntimePackageInfo *info);
+bool nk_title_manifest_install_android_package(
+    const char *inbox, const char *root, const NkGameEntry *game, uint32_t player_abi_version,
+    NkAndroidDeclarationCheck check, bool replace, char *reason, size_t reason_size);
 
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
@@ -482,9 +490,8 @@ typedef struct {
  * 32 KiB read (source-media hashing reads 1 MiB). Both callbacks get `cancel_user`.
  * The player's rule for offering Replace and play is at player_android_package_recheck. */
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
-    const char *inbox, const char *root, const char *disc_id,
-    const char *title_id, bool is_experimental, const char *selected_executable,
-    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    const char *inbox, const char *root, const NkGameEntry *game, uint32_t player_abi_version,
+    NkAndroidDeclarationCheck check_declaration,
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 
