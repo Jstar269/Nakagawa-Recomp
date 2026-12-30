@@ -612,6 +612,26 @@ static int test_text_clamp_cuts_a_long_word(void) {
     return 1;
 }
 
+static int test_caption_measurement(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &fixed};
+    NkUi *ui = nk_ui_create(&config);
+    NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0);
+    const char *name = "AB CD EFGHIJKL";
+    const char *run = NULL;
+    CHECK(ui, "create caption measurement fixture");
+    float width = nk_ui_text_width(ui, "AB", &style);
+    CHECK(nk_ui_text_wrap(ui, name, &style, width, NULL) == 6,
+          "measure beyond three lines outside the frame");
+    nk_ui_begin(ui, 0);
+    CHECK(nk_ui_text_wrap(ui, name, &style, width, &run) == 6 &&
+          run && !strcmp(run, "AB\nCD\nEF\nGH\nIJ\nKL"),
+          "drawing breaks at the measured spaces and inside a long word");
+    (void)nk_ui_end(ui);
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* nk_ui_text_break (#2643, the follow-up to #2644): a word wider than its box is broken onto
    lines that each fit the box, so wrapped text never runs past it, and nothing is lost: the
    lines together are the text, spaces aside. A path breaks after a '/' or '-' where one keeps
@@ -5597,7 +5617,8 @@ int main(int argc, char **argv) {
     size_t actual_size;
     if (!test_no_platform_headers() || !test_theme_tokens() || !test_page_art() || !test_scale_model() ||
         !test_text_size_scales_type_only() ||
-        !test_wrapped_lines_fit_their_box() || !test_text_break_keeps_every_line_in_its_box() ||
+        !test_wrapped_lines_fit_their_box() || !test_caption_measurement() ||
+        !test_text_break_keeps_every_line_in_its_box() ||
         !test_text_clamp_cuts_a_long_word() ||
         !test_word_measure_reads_a_bounded_context() ||
         !test_explicit_ui_scale_values() || !test_typed_prefs_and_events() ||

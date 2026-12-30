@@ -117,6 +117,23 @@ static int test_grid(void) {
     CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 0u, "top edge does not wrap");
     CHECK(nk_ui_focus_move(g, NK_UI_DIR_NONE) == 0u, "no direction no move");
     CHECK(nk_ui_focus_directional(NULL, 0, 5u, NK_UI_DIR_UP) == 5u, "stateless pick on NULL");
+    /* #6330. A short action between two wide rows, across the page from
+       their centres, still has to be visited on the way down and back. */
+    nk_ui_focus_begin_frame(g);
+    reg(g, 1, 0, 0, 900, 48, 0, NK_UI_SCOPE_ROOT, 0);
+    reg(g, 2, 10, 60, 130, 48, 0, NK_UI_SCOPE_ROOT, 0);
+    reg(g, 3, 0, 120, 900, 48, 0, NK_UI_SCOPE_ROOT, 0);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 1) && nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 2 &&
+          nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 3 && nk_ui_focus_move(g, NK_UI_DIR_UP) == 2 &&
+          nk_ui_focus_move(g, NK_UI_DIR_UP) == 1, "a wide row cannot bypass a shorter action");
+    nk_ui_focus_begin_frame(g);
+    reg(g, 1, 90, 0, 236, 44, 0, NK_UI_SCOPE_ROOT, 77);
+    reg(g, 2, 0, 60, 236, 44, 0, NK_UI_SCOPE_ROOT, 77);
+    reg(g, 3, 248, 60, 76, 44, 0, NK_UI_SCOPE_ROOT, 77);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 2) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 1 &&
+          nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 2, "return to the button under the centre");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -196,6 +213,17 @@ static int test_list_to_read(void) {
     }
     CHECK(moves == 6 && nk_ui_focus_current(g) == 2u && scroll == 0.0f,
           "up reads back in as many steps and leaves the list at its top");
+    NkUiFocusScroller shelf = {400u, {0, 0, 300, 200}, 0, 0, 300, 400, 0};
+    NkUiFocusScrollRequest request;
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &shelf);
+    reg(g, 1, 0, 0, 140, 240, 0, NK_UI_SCOPE_ROOT, 400);
+    reg(g, 2, 160, 0, 140, 240, 0, NK_UI_SCOPE_ROOT, 400);
+    reg(g, 3, 0, 250, 140, 150, 0, NK_UI_SCOPE_ROOT, 400);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 1) && !nk_ui_focus_move(g, NK_UI_DIR_DOWN) &&
+          nk_ui_focus_take_scroll(g, &request) && request.scroll_y == 40 &&
+          nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 2, "read a tall caption and move across its row");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -314,15 +342,16 @@ static int test_pointer_only_and_named_neighbours(void) {
     CHECK(nk_ui_focus_current(g) == 21u, "first focus passes over a pointer-only entry");
     nk_ui_focus_graph_destroy(g);
 
-    /* By position alone the full-width rows miss the active tab at the strip's left end, and
-       the small Back button under it jumps over both rows to it. */
+    /* Position alone enters the nearest tab. Back must visit both rows
+       before returning to the tabs, even without named neighbours. */
     g = nk_ui_focus_graph_create();
     CHECK(g != NULL, "create graph");
     rows_and_tabs_frame(g, false);
     CHECK(nk_ui_focus_current(g) == 1u, "focus starts on the first row");
     CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 13u, "by position, down picks the nearest tab");
     CHECK(nk_ui_focus_set(g, 50u), "focus Back");
-    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 11u, "by position, up from Back skips the rows");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 22u &&
+          nk_ui_focus_move(g, NK_UI_DIR_UP) == 21u, "up from Back visits both rows");
     nk_ui_focus_graph_destroy(g);
 
     g = nk_ui_focus_graph_create();

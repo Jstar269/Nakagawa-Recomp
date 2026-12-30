@@ -63,6 +63,7 @@ typedef struct {
 NkUiTheme nk_ui_game_theme(const struct NkUiImage *scene);
 NkUiPageSize nk_ui_page(float width, float height, float text_scale);
 #define NK_UI_PAGE_RADIUS 12.0f
+#define NK_UI_COMMAND_HEIGHT_EM 3.05f
 #define NK_UI_ICON_RADIUS 9.0f
 #define NK_UI_MARK_PAPER 0xF5F8FFFFu
 #define NK_UI_MARK_MINT 0x80F6DAFFu
@@ -128,7 +129,8 @@ NkUiPageSize nk_ui_page(float width, float height, float text_scale);
 #define NK_UI_TILE_ROW_GAP 16.0f  /* gap between rows */
 #define NK_UI_TILE_ASPECT 1.8f  /* disc icon width over height */
 #define NK_UI_TILE_MAX_ART 216.0f  /* maximum icon width on the main grid */
-#define NK_UI_TILE_TITLE_LINES 3u  /* caption lines including the copy label */
+#define NK_UI_TILE_DOUBLE_HEIGHT 160.0f  /* twice the disc icon in physical pixels */
+#define NK_UI_TILE_TITLE_LINES 3u  /* nominal page pitch, never a caption limit */
 #define NK_UI_DETAIL_ASIDE_WIDTH 520.0f  /* Title detail: hero column */
 #define NK_UI_DETAIL_GAP 32.0f
 #define NK_UI_HERO_ASPECT (NK_PSP_DISPLAY_HEIGHT_F / NK_PSP_DISPLAY_WIDTH_F)

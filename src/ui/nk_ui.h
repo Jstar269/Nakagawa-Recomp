@@ -517,6 +517,10 @@ const char *nk_ui_frame_text(NkUi *ui, const char *text);
    long names are shortened, not clipped. */
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines);
+/* Count lines for a short label with no line limit. With wrapped != NULL,
+   also return the run with those breaks. Measuring alone needs no frame storage. */
+int nk_ui_text_wrap(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                    float width, const char **wrapped);
 /* Text for a wrapping box `max_width` logical px wide that shows it whole: a word (a run
    between spaces or line breaks) wider than the box is broken onto lines of its own, each
    piece as long as fits, after the piece's last '/', '\\', '_', '-' or '.' where that keeps at

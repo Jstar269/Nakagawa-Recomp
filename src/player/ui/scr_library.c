@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define LIBRARY_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, (offset))
@@ -174,22 +175,24 @@ static float library_demos_height(size_t demo_count, size_t columns, float text_
            (float)(rows - 1u) * NK_UI_TILE_ROW_GAP;
 }
 
-/* The art worker, page keys and layout use the same row pitch. The
-   last partially visible row scrolls under the dock in normal mode. */
+/* Page keys use a stable number of slots. Scrolling uses the measured
+   heights of the rows, including the ones outside the art window. */
 typedef struct {
     size_t columns, rows;
-    float cell, art, height, gap, row_gap;
+    float cell, art, height, gap, row_gap, available;
+    bool centered, solo;
 } Shelf;
 
 static Shelf library_shelf(float w, float h, float z, bool finding, bool list, size_t games) {
     NkUiPageSize p = nk_ui_page(w, h, z);
-    Shelf s;
+    Shelf s = {0};
     float room = w - 2 * p.inset;
     s.columns = (size_t)fmaxf(2, roundf(room / p.tile_pitch));
     /* Save a third row when one extra column still leaves room for a title. */
     if (!finding && z == 1 && games > 2*s.columns && games <= 2*(s.columns + 1) &&
         room / (s.columns + 1) >= NK_UI_TILE_MIN_PITCH) ++s.columns;
     if (p.large && z <= 1.5f && w >= 950 && s.columns < 5) s.columns = 5;
+    if (z > 1.5f && h <= 600) s.columns = (size_t)fmaxf(1, floorf(room / (p.tile_pitch + 2*p.target)));
     if (p.portrait) s.columns = w / z < 250 ? 1 : 2;
     if (list) s.columns = 1;
     s.gap = p.column_gap;
@@ -206,7 +209,13 @@ static Shelf library_shelf(float w, float h, float z, bool finding, bool list, s
     if (!list && !finding && z <= 1.5f && w >= 940 && available > 278 && s.rows < 2) s.rows = 2;
     s.art = list ? art : fminf(art, fmaxf(z > 1.5f ? art : finding ? 62 : 30, floorf((available + s.row_gap) / s.rows -
                                                     s.row_gap) - caption));
+    /* On short screens at double type leave room for the pad prompts
+       and three lines of text. Longer rows scroll. */
+    if (!list && !finding && z > 1.5f && h <= 600)
+        s.art = fminf(s.art, fmaxf(36, available - NK_UI_PROMPT_BAR_HEIGHT - 9 -
+                                  3*library_line(NK_UI_TYPE_TILE_TITLE, z)));
     s.height = caption + (list ? 0 : s.art);
+    s.available = available;
     return s;
 }
 
@@ -220,37 +229,137 @@ size_t player_ui_library_grid_size(float w, float h, bool finding, size_t demos,
     return s.columns * s.rows;
 }
 
-void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump) {
-    size_t games = player_ui_library_grid_count(model);
+static Shelf library_layout(NkUi *ui, const PlayerUiLibraryModel *model, size_t games) {
+    NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
     Shelf s = library_shelf(model->logical_width, model->logical_height, nk_ui_text_scale(ui),
                             model->find_open, model->list, model->game_total ? model->game_total : games);
     if (model->performance && games > s.columns * s.rows) {
-        NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
         if (p.portrait || model->find_open ||
             (model->logical_width - 2*p.inset) / nk_ui_text_scale(ui) < 580)
             s = library_shelf(model->logical_width, model->logical_height - p.target, nk_ui_text_scale(ui),
                               model->find_open, model->list, games);
     }
-    float pitch = s.height + s.row_gap;
+    s.solo = games == 1 && !model->find_open && !model->list;
+    if (games && games <= 8 && model->game_total <= 8 && !model->find_open && !model->list) {
+        /* One row up to four games, then two balanced rows. A narrower
+           window keeps as many columns as the regular shelf can hold. */
+        float room = model->logical_width - 2*p.inset;
+        size_t across = games <= 4 ? games : (games + 1)/2;
+        if (s.columns > across) s.columns = across;
+        size_t rows = (games + s.columns - 1)/s.columns;
+        float caption = nk_ui_tile_body_height(nk_ui_text_scale(ui));
+        if (model->update_notice && *model->update_notice) s.available -= LIBRARY_NOTICE_ROW_HEIGHT;
+        if (!p.portrait && !nk_ui_touch_input(ui) && nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS)
+            s.available -= NK_UI_PROMPT_BAR_HEIGHT;
+        float space = s.available/rows - s.row_gap - caption;
+        float limit = floorf(NK_UI_TILE_DOUBLE_HEIGHT/nk_ui_density(ui));
+        s.centered = true;
+        if (!p.portrait) s.gap = roundf(32*p.base);
+        float cell = floorf((room + s.gap)/s.columns - s.gap);
+        s.art = fminf(limit, floorf(fminf(cell/NK_UI_TILE_ASPECT, fmaxf(s.art, space))));
+        s.cell = fminf(cell, fmaxf(s.cell, floorf(s.art*NK_UI_TILE_ASPECT)));
+        s.height = s.art + caption;
+        if (space >= s.art) s.rows = rows;
+    }
+    return s;
+}
+
+/* Keep one measurement per game, in display order. The same allocation
+   holds the top of each row and the end of the grid. An entry owns its
+   name because the host can edit or reorder the library in place. */
+typedef struct {
+    float top, caption;
+    bool label;
+    char name[NK_MAX_TITLE_LEN];
+} ShelfEntry;
+
+typedef struct {
+    size_t capacity;
+    float cell, art, scale, density;
+    bool list;
+    ShelfEntry entry[];
+} ShelfRows;
+
+static void library_free_rows(void *rows) { free(rows); }
+
+static ShelfEntry *library_rows(NkUi *ui, const PlayerUiLibraryModel *m, Shelf s, size_t games) {
+    ShelfRows *rows = nk_ui_screen_cache_of(ui, library_free_rows);
+    if (!games) return NULL;
+    if (!rows || rows->capacity < games) {
+        if (games > NK_MAX_GAMES ||
+            !(rows = calloc(1, sizeof(*rows) + (games + 1) * sizeof(ShelfEntry)))) {
+            nk_ui_report_screen_cache_error(ui);
+            return NULL;
+        }
+        rows->capacity = games;
+        nk_ui_set_screen_cache(ui, rows, library_free_rows);
+    }
+    if (rows->cell != s.cell || rows->art != s.art || rows->list != m->list ||
+        rows->scale != nk_ui_text_scale(ui) || rows->density != nk_ui_density(ui)) {
+        rows->cell = s.cell;
+        rows->art = s.art;
+        rows->list = m->list;
+        rows->scale = nk_ui_text_scale(ui);
+        rows->density = nk_ui_density(ui);
+        memset(rows->entry, 0, rows->capacity * sizeof(ShelfEntry));
+    }
+    float tallest = 0;
+    size_t next = 0;
+    for (size_t i = 0; i < games; ++i) {
+        if (!m->grid) while (next < m->title_count && m->titles[next].is_demo) ++next;
+        size_t index = m->grid ? player_ui_library_grid_title(m, i) : next++;
+        if (index >= m->title_count) return NULL;
+        const char *name = safe_text(m->titles[index].title, NK_UI_STR(LIBRARY_UNTITLED_GAME));
+        bool label = m->image_labels && m->image_labels[index] && *m->image_labels[index];
+        ShelfEntry *e = &rows->entry[i];
+        if (e->label != label || strcmp(e->name, name)) {
+            NkUiTileSpec tile = {.title = name, .width = s.cell, .art_height = s.art,
+                                 .list = m->list, .art_key = label ? "" : NULL};
+            e->caption = nk_ui_tile_caption_height(ui, &tile);
+            e->label = label;
+            snprintf(e->name, sizeof(e->name), "%s", name);
+        }
+        tallest = fmaxf(tallest, e->caption);
+        if ((i + 1) % s.columns == 0 || i + 1 == games) {
+            size_t row = i / s.columns;
+            float height = s.solo ? s.art : m->list ? fmaxf(s.height, tallest + 16) :
+                           s.art + 9 + tallest;
+            rows->entry[row + 1].top = rows->entry[row].top + height + s.row_gap;
+            tallest = 0;
+        }
+    }
+    return rows->entry;
+}
+
+void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump) {
+    size_t games = player_ui_library_grid_count(model);
+    Shelf s = library_layout(ui, model, games);
+    ShelfEntry *entry = library_rows(ui, model, s, games);
     model->columns = s.columns;
     model->card_height = s.height;
     model->page_size = s.rows * s.columns;
     model->first = model->page_index * model->page_size;
     model->first_visible = model->first;
     model->visible = model->page_size;
-    if (!model->performance) {
+    if (!model->performance && entry) {
         NkUiScrollState scroll = {0};
         nk_ui_scroll_state(ui, LIBRARY_ID_BODY, &scroll);
-        size_t row = jump ? model->page_index * s.rows : (size_t)fmaxf(0, floorf(scroll.offset/pitch));
+        size_t row = jump ? model->page_index * s.rows : 0;
         /* At End, the last page may have only one game. Include the rows
            above it that the scroll container will pull into view. */
         size_t rows = (games + s.columns - 1) / s.columns;
-        size_t last = rows > s.rows ? rows - s.rows : 0;
-        if (row > last) row = last;
-        if (jump) nk_ui_scroll_to(ui, LIBRARY_ID_BODY, row * pitch);
+        if (jump) {
+            if (row >= rows) row = rows - 1;
+            while (row && entry[rows].top - entry[row].top < s.available) --row;
+            nk_ui_scroll_to(ui, LIBRARY_ID_BODY, entry[row].top);
+        } else {
+            while (row + 1 < rows && entry[row + 1].top <= scroll.offset) ++row;
+        }
         model->first_visible = row * s.columns;
         model->first = (row > 0 ? row - 1 : 0) * s.columns;
-        model->visible += 3 * s.columns;
+        size_t end = row + s.rows;
+        while (end < rows && entry[end].top < entry[row].top + s.available) ++end;
+        model->visible = (end - row + 3) * s.columns;
     } else if (jump) {
         nk_ui_scroll_to(ui, LIBRARY_ID_BODY, 0);
     }
@@ -928,10 +1037,32 @@ static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model
     NkUiLayout text = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(fmaxf(1,text_w)), sizing_fit(), 5);
     if (solo) text.align_x = NK_UI_ALIGN_CENTER;
     if (nk_ui_begin_container(ui, nk_ui_child_id(LIBRARY_ID_DOCK, 2), &text, NULL)) {
+        NkUiTextStyle line = scr_type(NK_UI_FONT_BODY, p->portrait || z > 1.5f ? p->caption : p->body, theme->muted);
+        int least = 14;
+        if (!solo) {
+            /* Keep the actions on screen. Give a wrapped name the space
+               normally used for the date before fitting this second copy
+               more tightly. The caption in the shelf stays at full size. */
+            float available = p->launch - 12;
+            if (stack) available -= dock.gap + roundf(fmaxf(p->target, p->body*z*NK_UI_COMMAND_HEIGHT_EM));
+            for (;;) {
+                NkUiTextStyle label = scr_type(NK_UI_FONT_DISPLAY_BOLD, least, theme->paper);
+                label.line_height = ceilf(1.1f*least);
+                int lines = nk_ui_text_wrap(ui, name, &label, text_w, NULL);
+                float height = lines*nk_ui_line_height(ui, &label);
+                if (lines == 1 || height <= available || least <= 9) {
+                    int details = status && z > 1.5f && p->portrait ?
+                                  nk_ui_text_wrap(ui, status, &line, text_w, NULL) : 1;
+                    if (height + text.gap + fminf(details, 2)*nk_ui_line_height(ui, &line) > available)
+                        status = NULL;
+                    break;
+                }
+                --least;
+            }
+        }
         scr_name(ui, nk_ui_child_id(LIBRARY_ID_DOCK, 3), name, text_w,
-                 solo ? (p->portrait ? 30 : 44) : p->name, 14, theme->paper, solo);
+                 solo ? (p->portrait ? 30 : 44) : p->name, least, theme->paper, solo);
         if (status && *status) {
-            NkUiTextStyle line = scr_type(NK_UI_FONT_BODY, p->portrait || z > 1.5f ? p->caption : p->body, theme->muted);
             line.center = solo;
             nk_ui_text(ui, nk_ui_child_id(LIBRARY_ID_DOCK, 4),
                        nk_ui_text_clamp(ui, status, &line, text_w, z > 1.5f && p->portrait ? 2 : 1), &line);
@@ -1252,7 +1383,8 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
     PlayerUiLibraryModel view = *model;
     if (view.logical_width <= 80) view.logical_width = 1280;
     if (view.logical_height <= 80) view.logical_height = 800;
-    if (!view.visible) player_ui_library_window(ui, &view, false);
+    if (!view.visible || !nk_ui_screen_cache_of(ui, library_free_rows))
+        player_ui_library_window(ui, &view, false);
     model = &view;
     float width = model->logical_width, height = model->logical_height;
     float z = nk_ui_text_scale(ui);
@@ -1263,7 +1395,6 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
     size_t game_count = player_ui_library_grid_count(model);
     bool has_games = game_count > 0 || model->find_open || model->filter;
     bool solo = game_count == 1 && !model->find_open && !model->list;
-    bool small = game_count <= 3 && !model->find_open && !model->list && !p.portrait;
     bool prompts = !p.portrait && !nk_ui_touch_input(ui) &&
                    (model->find_open || !game_count || nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS);
     float footer = prompts ? NK_UI_PROMPT_BAR_HEIGHT : 0;
@@ -1343,36 +1474,33 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
             PlayerUiAction empty = library_empty(ui, width - 2.0f * gutter, room, model);
             if (empty.kind != PLAYER_UI_ACTION_NONE) result = empty;
         } else {
-            Shelf s = library_shelf(width, height, z, model->find_open, model->list,
-                                    model->game_total ? model->game_total : game_count);
-            if (model->performance && model->card_height > 0) {
-                if (!model->list) s.art += model->card_height - s.height;
-                s.height = model->card_height;
+            Shelf s = library_layout(ui, model, game_count);
+            const ShelfRows *rows = nk_ui_screen_cache_of(ui, library_free_rows);
+            if (!rows || rows->capacity < game_count) {
+                nk_ui_end_container(ui);
+                nk_ui_end_container(ui);
+                return result;
             }
+            const ShelfEntry *entry = rows->entry;
             size_t start = model->first;
             size_t visible = start < game_count ? game_count - start : 0;
             if (visible > model->visible) visible = model->visible;
-            if (small || solo) {
-                columns = game_count;
-                s.cell = fminf(NK_UI_TILE_MAX_ART*p.base, room * (solo ? .8f : .28f));
-                s.art = floorf(s.cell/NK_UI_TILE_ASPECT);
-                s.height = s.art + (solo ? 0 : nk_ui_tile_body_height(z));
-                s.gap = roundf(32*p.base);
-            }
-            float pitch = s.height + s.row_gap;
             layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0);
-            if (small || solo) {
+            size_t total = (game_count + columns - 1) / columns;
+            if (s.centered && (solo || entry[total].top <= s.available + s.row_gap)) {
                 layout.height = sizing_grow();
                 layout.align_y = NK_UI_ALIGN_CENTER;
-                layout.gap = 20;
+                layout.gap = solo ? 20 : 0;
             }
             if (nk_ui_begin_container(ui, LIBRARY_ID_GRID, &layout, NULL)) {
-                if (start && !model->performance)
-                    nk_ui_spacer(ui, LIBRARY_ID_BEFORE, sizing_grow(), sizing_fixed(start/columns * pitch));
+                if (start && visible && !model->performance)
+                    nk_ui_spacer(ui, LIBRARY_ID_BEFORE, sizing_grow(), sizing_fixed(entry[start/columns].top));
                 for (size_t row = 0; row * columns < visible; ++row) {
+                    size_t at = start / columns + row;
+                    float pitch = entry[at + 1].top - entry[at].top;
                     NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(),
                                                   sizing_fixed(pitch), s.gap);
-                    if (small || solo) line.align_x = NK_UI_ALIGN_CENTER;
+                    if (s.centered) line.align_x = NK_UI_ALIGN_CENTER;
                     if (!nk_ui_begin_container(ui, LIBRARY_ID_ROW_BASE + (NkUiId)row, &line, NULL))
                         continue;
                     for (size_t col = 0; col < columns; ++col) {
@@ -1400,12 +1528,12 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                         tile.building = title->setting_up;
                         tile.percent = title->setup_percent;
                         tile.width = s.cell;
-                        tile.height = s.height;
+                        tile.height = pitch - s.row_gap;
                         tile.art_height = s.art;
                         tile.list = model->list;
                         tile.solo = solo;
                         if (model->image_labels && model->image_labels[index] && *model->image_labels[index]) {
-                            tile.art_key = title->disc_id;
+                            tile.art_key = safe_text(title->disc_id, "");
                             tile.disc_id = model->image_labels[index];
                         }
                         if (nk_ui_tile(ui, id, &tile))
@@ -1423,9 +1551,8 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                     nk_ui_end_container(ui);
                 }
                 if (start + visible < game_count && !model->performance) {
-                    size_t remaining = game_count - start - visible;
                     nk_ui_spacer(ui, LIBRARY_ID_AFTER, sizing_grow(),
-                                 sizing_fixed((remaining + columns - 1) / columns * pitch));
+                                 sizing_fixed(entry[total].top - entry[(start + visible)/columns].top));
                 }
                 if (solo && selected < model->title_count) {
                     PlayerUiAction go = library_launch(ui, model, &p, selected, true);

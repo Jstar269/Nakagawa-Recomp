@@ -107,7 +107,7 @@ letter-spacing (it follows every character).
 | `TITLE_XL` | Geist SemiBold | 30 / 34 | 0 | a game's name on its page |
 | `TITLE` | Chakra Petch Bold | 22 / 28 | 0 | dialog and panel titles |
 | `HEADING` | Geist SemiBold | 17 / 24 | 0 | card headings |
-| `TILE_TITLE` | Geist SemiBold | 15 / 18 | 0 | game names, two lines at 100%, up to three at large sizes |
+| `TILE_TITLE` | Geist SemiBold | 15 / 18 | 0 | whole game names in the library |
 | `BODY_L` | Geist | 17 / 26 | 0 | lead paragraphs |
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
@@ -131,10 +131,11 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 - **Which roles wrap.** `nk_ui_type` turns wrapping on for `TITLE_XL` through `FOOTNOTE` (titles, headings and
   running text) and off for the display roles, labels, `EYEBROW`, `MICRO` and `DATA`. A screen may turn it on for one
   run, as the error card does for its `DATA` details box.
-- **Long text that can be read elsewhere** (a value with its own editor or detail page, a game card's name, a log
+- **Long text that can be read elsewhere** (a value with its own editor or detail page, a log
   line) is shortened with `nk_ui_text_clamp`: it keeps as many whole lines as the call allows and ends the last in
-  an ellipsis. A word wider than the line, such as a Japanese name without spaces, is cut between letters. A game
-  card's name keeps two lines, and the game's page and dialogs show it whole.
+  an ellipsis.
+- **Library titles** wrap in full with `nk_ui_text_wrap`. A word wider than its column breaks between letters.
+  Each row takes the height of its tallest caption, including any file label. Moving focus leaves the row in place.
 - **A path** wraps whole after its separators (`nk_ui_text_break_path`), or, where it has only so many lines, loses
   its middle and keeps its end, the file's name (`nk_ui_text_clamp_path`).
 - **Text with nowhere else to be read** wraps whole, and the page or card it sits in scrolls when it is taller than
@@ -185,13 +186,10 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   (`test_focus_ring_waits_for_keys_after_touch` in `tests/native/test_nk_ui_core.c`).
 - A focusable control calls `nk_ui_register_button` and, when focused, `nk_ui_focus_ring(ui, id, radius)`. A focused
   secondary button also fills with `surface_high`; a focused card's edge becomes `line_strong`.
-- Arrow keys move to the nearest control in that direction. A control may name the control an Up and a Down move
-  from it land on instead (`nk_ui_register_button_between`, `nk_ui_button_between`; a tab of `nk_ui_section_tabs`
-  names its Down neighbour in `NkUiSection.down`), for a place where the nearest one by position is not the next
-  one to a person: a list of full-width rows under a strip of small tabs. Position measures to a control's middle,
-  so under a narrow tab a small button further down can be nearer than the full-width row just below the tab, and
-  a Down move would pass the whole list. A named neighbour wins over position and is taken even when its scroll
-  container has it out of view; the move then scrolls it in.
+- Up and Down choose the next row before comparing columns. Left and Right reach the other controls on a row.
+  A control can name its neighbours with `nk_ui_register_button_between` or `nk_ui_button_between`.
+  For example, a tab in `nk_ui_section_tabs` names its first row in `NkUiSection.down`.
+  A named neighbour takes priority. If it lies outside the visible area, the move scrolls it into view.
 - A control that a scroll container clips away whole is otherwise reached only from inside that container, whose
   rows scroll it into view, never from a control outside it. A scroll container knows the one it sits in
   (`NkUiFocusScroller.parent`), and a control in the inner one counts as inside the outer one: the last row of a
@@ -319,13 +317,13 @@ touch never clicks. A pen can still hover. Hover never moves focus, and only the
 | Page gutter | 32 px; 16 px below 900 px wide (`NK_UI_GUTTER`, `NK_UI_GUTTER_NARROW`) |
 | Body padding | 24 px top, 16 px bottom; 16 px between blocks |
 | Library grid | At 100% text aim for 177 px per column including a 20 px gap, 158 px including a 16 px gap on smaller windows. In portrait use two columns with a 14 px gap where they fit. |
-| Game card | The 144 by 80 icon and the name share a left edge. Names have two lines at 100% and three at 150%. Only real copy information is shown. |
+| Game card | The disc icon and the full name share a left edge. With one to eight games, the grid centers the rows and enlarges icons up to 288 by 160 physical pixels. Only real copy information is shown. |
 | Title detail | 520 px aside (at most 45% of the body) and a growing column, 32 px apart; hero at 480:272 |
 | Minimum target | 44 px high (`NK_UI_CONTROL_HEIGHT`); large 52, small 34 |
 | Safe area | nothing closer than 16 px to a window edge |
 
 Layout is logical px; the UI scale (Auto follows the display, or 100/125/150/200%) gives the device density, and
-the logical width decides the columns. The text size (`NkUiViewport.text_size_pct`: 90, 100, 125 or 150) scales type
+the logical width decides the columns. The text size (`NkUiViewport.text_size_pct`) scales type
 alone, on top of the density: each run is measured, given its letter spacing and line height, and drawn at
 `size x density x text size`, while boxes, gaps, padding and the logical size keep the density alone, and the layout
 reflows around the larger text. At 100% every screen is laid out exactly as before. A component designed around one
@@ -471,7 +469,7 @@ blends only the rows each ribbon covers. All four ribbons use one table of opaci
 | Component | Call | Spec |
 | --- | --- | --- |
 | Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` in sentence case; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
-| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
+| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); full name in `TILE_TITLE`; meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
 | Status pill | `nk_ui_status_pill` | 26 px, `surface_high`, `line_strong`, radius 4, `LABEL_S` in the status colour, marker first |
@@ -2063,6 +2061,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_DEVICE_BACKDROP", "source": "src/ui/nk_ui_theme.h", "value": "0x0A1B1AFFu", "role": "device panel surround"},
     {"name": "NK_UI_SETUP_RAIL", "source": "src/ui/nk_ui_theme.h", "value": "0x557087FFu", "role": "remaining setup progress"},
     {"name": "NK_UI_PAGE_RADIUS", "source": "src/ui/nk_ui_theme.h", "value": 12, "role": "action corners"},
+    {"name": "NK_UI_COMMAND_HEIGHT_EM", "source": "src/ui/nk_ui_theme.h", "value": 3.05, "role": "action height in body text units"},
     {"name": "NK_UI_ICON_RADIUS", "source": "src/ui/nk_ui_theme.h", "value": 9, "role": "disc icon corners"},
     {"name": "NK_UI_SPACE_1", "source": "src/ui/nk_ui_theme.h", "value": 4, "role": "spacing step, px"},
     {"name": "NK_UI_SPACE_2", "source": "src/ui/nk_ui_theme.h", "value": 8, "role": "spacing step, px"},
@@ -2103,7 +2102,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_TILE_ROW_GAP", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "gap between rows"},
     {"name": "NK_UI_TILE_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": 1.8, "role": "disc icon width over height"},
     {"name": "NK_UI_TILE_MAX_ART", "source": "src/ui/nk_ui_theme.h", "value": 216, "role": "maximum icon width on the main grid"},
-    {"name": "NK_UI_TILE_TITLE_LINES", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "caption lines including the copy label"},
+    {"name": "NK_UI_TILE_DOUBLE_HEIGHT", "source": "src/ui/nk_ui_theme.h", "value": 160, "role": "small library icon height limit in physical pixels"},
+    {"name": "NK_UI_TILE_TITLE_LINES", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "nominal caption lines for paging"},
     {"name": "NK_UI_DETAIL_ASIDE_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 520, "role": "title page hero column"},
     {"name": "NK_UI_DETAIL_GAP", "source": "src/ui/nk_ui_theme.h", "value": 32, "role": "title page column gap"},
     {"name": "NK_UI_HERO_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": "NK_PSP_DISPLAY_HEIGHT_F / NK_PSP_DISPLAY_WIDTH_F", "role": "hero art height / width, the PSP screen's 272:480"},

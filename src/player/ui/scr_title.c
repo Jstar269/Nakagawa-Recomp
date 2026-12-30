@@ -1749,6 +1749,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             result = game_page(model, PLAYER_UI_GAME_DEVICES);
                         }
                     }
+                    /* When the action row wraps, Up from the next card
+                       must find the last line before returning to Play. */
+                    if (flow.rows > 1) above = 0;
                     nk_ui_flow_end(ui, &flow);
                 }
             }
@@ -1772,6 +1775,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE, TITLE_ID_PLAY_ONLINE);
+                    if (!model->play_online_offline) above = PLAYER_UI_ID_TITLE_PLAY_ONLINE;
                     nk_ui_text_role(ui, TITLE_ID_PLAY_ONLINE_TEXT,
                                     model->play_online_offline ? NK_UI_STR(SHARED_OFFLINE_REASON)
                                     : model->play_online_builds

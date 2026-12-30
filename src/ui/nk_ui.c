@@ -1726,8 +1726,8 @@ static size_t nk_ui_break_point(const NkUi *ui, const NkUiTextStyle *style, cons
     return fits;
 }
 
-const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
-                             float max_width, int max_lines) {
+static const char *nk_ui_wrap_run(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines, int *lines, bool measure) {
     static const char ellipsis[] = "\xE2\x80\xA6";
     char shown[2048];             /* a details box can carry a few install paths */
     char out[2u * sizeof(shown)]; /* each break adds one byte, after at least one character */
@@ -1780,6 +1780,9 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
                 full = true;
                 break;
             }
+            /* A measured caption must break at these same words when drawn,
+               even when a fractional advance rounds differently in Clay. */
+            if (lines && out[used - 1] == ' ') out[used - 1] = '\n';
             ++line;
             line_start = used;
         }
@@ -1813,9 +1816,11 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
         }
         out[used++] = text[cursor++];
     }
+    if (lines) *lines = line;
+    if (measure) return NULL;
     if (!truncated && !full) {
         out[used] = '\0';
-        if (breaks > 0u) return nk_ui_frame_text(ui, out);
+        if (breaks > 0u || (lines && line > 1)) return nk_ui_frame_text(ui, out);
         /* Never `text` itself: it may point at `shown`, which dies with this call. */
         return displayed ? nk_ui_frame_text(ui, shown) : given;
     }
@@ -1844,6 +1849,19 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
     nk_ui_pseudo_clamped(text, used - breaks);
 #endif
     return nk_ui_frame_text(ui, out);
+}
+
+const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                             float max_width, int max_lines) {
+    return nk_ui_wrap_run(ui, text, style, max_width, max_lines, NULL, false);
+}
+
+int nk_ui_text_wrap(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                    float width, const char **wrapped) {
+    int lines = 1;
+    const char *run = nk_ui_wrap_run(ui, text, style, width, INT_MAX, &lines, !wrapped);
+    if (wrapped) *wrapped = run;
+    return lines;
 }
 
 const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *style,

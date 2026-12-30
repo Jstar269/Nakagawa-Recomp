@@ -1785,6 +1785,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.compatibility_known_issues = k_compatibility_cases[1].known_issues;
         memset(&title, 0, sizeof(title));
         title.page = g_game_page;
+        if (title.page == PLAYER_UI_GAME_HOME)
+            fixture.ace_shown = fixture.ace_enabled = true;
         title.host = g_flow_host;
         title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
@@ -3226,11 +3228,22 @@ static void test_collection_screen(void) {
         model.page_size = player_ui_library_page_size(1280, 800, &model.columns);
         clock_t start = clock();
         for (size_t i = 0; i < 100; i++) {
-            model.page_index = i % (900 / model.page_size + 1);
+            model.page_index = i % ((899 / model.page_size) + 1);
             nk_ui_begin(ui, 0.0);
+            player_ui_library_window(ui, &model, true);
             (void)player_ui_screen_library(ui, &model);
-            (void)end_frame(ui);
+            const NkUiDrawList *draw = end_frame(ui);
             CHECK(g_ended_ok, "draw one page of 900 games");
+            NkUiRect card;
+            CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(model.page_index*model.page_size), &card),
+                  "the requested page of the large collection is present");
+            for (uint32_t j = 0; draw && j < draw->ncmd; ++j) {
+                const NkUiDrawCmd *cmd = &draw->cmd[j];
+                if (cmd->kind != NK_UI_DRAW_TEXT) continue;
+                const NkUiTextRun *run = cmd->custom;
+                CHECK(run && (run->length < 5 || memcmp(run->text, "Copy ", 5)),
+                      "no example copy numbers under repeated names");
+            }
         }
         printf("900 games, headless library CPU ms/frame: %.3f\n",
                (clock() - start) * 10.0 / CLOCKS_PER_SEC);
@@ -15241,7 +15254,7 @@ static void test_title_start_focus_skips_external_buttons(void) {
 
 /* #4415: two cards for two images with one disc ID, at 1280 x 720. Each card names the end of
    its file's path where the shared disc ID would be, a long one shortened inside its card; the
-   cards keep their size; Remove from library names the image too. A card with no other image
+   the row grows by one label line. Remove from library names the image too. A card with no other image
    of its disc ID still shows the disc ID. */
 static void test_shared_disc_id_image_labels(void) {
     static char dump[CASE_DUMP_CAP];
@@ -15300,8 +15313,12 @@ static void test_shared_disc_id_image_labels(void) {
     CHECK(draw != NULL && g_ended_ok, "draw the library with two images of one disc ID");
     for (size_t i = 0u; i < 4u; ++i) {
         NkUiRect now = {0};
-        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &now) && same_rect(now, plain[i]),
-              "an image label leaves every library card the size and place it has without one");
+        NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_CAPTION, 0);
+        float line = nk_ui_line_height(ui, &file);
+        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &now) &&
+              now.h == plain[i].h + line && now.x == plain[i].x && now.w == plain[i].w &&
+              fabsf(now.y - plain[i].y + line/2) <= .5f,
+              "one filename line is added and the taller row stays centered");
     }
     NkUiId card = PLAYER_UI_ID_LIBRARY_ITEM(2);
     NkUiId label = nk_ui_child_id(card, 10u);
@@ -17528,8 +17545,8 @@ static bool deep_path_keeps_its_ends(const char *text, const char *file) {
            text_ends_with(text, file);
 }
 
-/* A library card's name keeps to its two lines, with an ellipsis where it is longer (card 2's
-   always is), and its badges never touch: a card too narrow for all of them gives up the play mode before the graphics note.
+/* A library card keeps its entire name, and its badges never touch:
+   a card too narrow for all of them gives up the play mode before the graphics note.
    Returns whether a card gave up its own badge too. */
 static bool check_long_library(NkUi *ui, const NkUiDrawList *draw, float density,
                                const char *where) {
@@ -17545,13 +17562,11 @@ static bool check_long_library(NkUi *ui, const NkUiDrawList *draw, float density
         bool shown[3];
         bool apart = true;
         if (!nk_ui_element_rect(ui, card, &box)) continue; /* on the next page */
-        (void)snprintf(message, sizeof(message), "%s: card %u's name keeps to three lines inside "
-                       "the card, whole or ending in an ellipsis", where, (unsigned)i);
+        (void)snprintf(message, sizeof(message), "%s: card %u's whole name fits inside the card",
+                       where, (unsigned)i);
         CHECK(long_text_in_box(ui, draw, density, nk_ui_child_id(card, 6u), NK_UI_TYPE_TILE_TITLE,
                                box, text, sizeof(text), &lines) &&
-                  lines <= 3u &&
-                  ((i != 2u && strcmp(text, LONG_NAME) == 0) ||
-                   text_ends_with(text, "\xE2\x80\xA6")),
+                  lines > 0 && strcmp(text, i == 2 ? LONG_NAME LONG_NAME : LONG_NAME) == 0,
               message);
         (void)nk_ui_element_rect(ui, nk_ui_child_id(card, 1u), &box);
         end = box.x;
@@ -21269,8 +21284,11 @@ static void test_design_system_layout(void) {
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
     memset(&library, 0, sizeof(library));
-    library.titles = k_titles;
-    library.title_count = sizeof(k_titles) / sizeof(k_titles[0]);
+    /* The regular shelf starts after the eight-game centered layout. */
+    PlayerUiTitle regular[9];
+    for (size_t i = 0; i < 9; ++i) regular[i] = k_titles[i % (sizeof(k_titles)/sizeof(k_titles[0]))];
+    library.titles = regular;
+    library.title_count = 9;
     library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
     library.logical_width = 1280.0f;
     library.logical_height = 800.0f;
@@ -21749,6 +21767,13 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         games[i].art_kind = NK_UI_ART_NONE;
         games[i].is_demo = false;
         games[i].title = names[i % 13];
+        if (!strncmp(shot->name, "whole-", 6)) {
+            if (i == 0) games[i].title = "Star Wars Battlefront: Elite Squadron";
+            if (i == 1) games[i].title = "Sternenflotte: Die Weltraummeisterschaft im Morgenlicht";
+            if (i == 2) games[i].title = "星空の冒険者たちと海の向こうの不思議な島の物語";
+            if (i == 0 && strstr(shot->name, "-german"))
+                games[i].title = "Sternenflotte: Die Weltraummeisterschaft im Morgenlicht";
+        }
         games[i].icon = i == 12 ? NULL : &icon;
         games[i].grey = setup ? &grey : NULL;
         games[i].setting_up = i == 3;
@@ -22021,6 +22046,21 @@ static int capture_screens(const char *directory) {
         {"game-phone", 412, 915, 100, 1, false, false},
         {"game-phone-large", 412, 915, 150, 1, false, false},
         {"shelf", 1600, 900, 100, 13, false, false},
+        {"whole-hand", 960, 544, 100, 13, false, false},
+        {"whole-hand-big", 960, 544, 200, 13, false, false},
+        {"whole-phone", 412, 915, 100, 13, false, false},
+        {"whole-phone-big", 412, 915, 200, 13, false, false},
+        {"whole-phone-german", 412, 915, 200, 13, false, false},
+        {"whole-hand-german", 960, 544, 200, 13, false, false},
+        {"whole-list-big", 412, 915, 200, 13, false, true},
+        {"whole-wide", 1600, 900, 100, 13, false, false},
+        {"whole-wide-big", 1600, 900, 200, 13, false, false},
+        {"few-one", 1600, 900, 100, 1, false, false},
+        {"few-four", 1600, 900, 100, 4, false, false},
+        {"few-eight", 1600, 900, 100, 8, false, false},
+        {"few-hand", 960, 544, 100, 4, false, false},
+        {"few-phone", 412, 915, 100, 4, false, false},
+        {"few-seven", 1280, 720, 100, 7, false, false},
         {"shelf-13", 1600, 900, 100, 13, false, false},
         {"shelf-find", 1280, 720, 100, 1, false, false},
         {"mobile-find", 412, 915, 100, 1, false, false},
@@ -26508,11 +26548,116 @@ static bool rebuild_op_is(PlayerUiAction action, PlayerUiRebuildOp op) {
     return action.kind == PLAYER_UI_ACTION_REBUILD && (PlayerUiRebuildOp)action.primary == op;
 }
 
-/* Games an older Nakagawa built (owner, 2026-10-29). The prompt names the
-   count and offers Rebuild all first, then Later; the launch reminder offers
-   Rebuild now first, then Play anyway; Back (the router's pop) is the second
-   choice. The library line offers Rebuild all and Hide, or only the count
-   while the queue runs, and the title page puts Rebuild beside PLAY. */
+/* Clay drops the space at a word break. Inside a long word it drops nothing. */
+static bool whole_caption(const NkUiDrawList *draw, NkUiId id, const char *name) {
+    for (uint32_t i = 0; draw && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != nk_ui_child_id(id, 6) || cmd->kind != NK_UI_DRAW_TEXT) continue;
+        const NkUiTextRun *run = cmd->custom;
+        if (*name == ' ') ++name;
+        if (!run || strncmp(name, run->text, run->length)) return false;
+        name += run->length;
+    }
+    return !*name;
+}
+
+static void test_small_shelves(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    NkUi *ui = screen_ui_create(&config);
+    if (!ui) { CHECK(false, "create small shelf"); return; }
+    PlayerUiTitle games[9];
+    for (size_t i = 0; i < 9; ++i) games[i] = k_titles[0];
+    for (int scale = 1; scale <= 2; ++scale) {
+        NkUiViewport vp = {1600*scale, 900*scale, (float)scale, 0, 100, 0, 0};
+        nk_ui_set_viewport(ui, &vp);
+        for (size_t n = 1; n <= 9; ++n) {
+            PlayerUiLibraryModel m = {.titles = games, .title_count = n,
+                                       .logical_width = 1600, .logical_height = 900};
+            nk_ui_begin(ui, 0);
+            player_ui_library_window(ui, &m, true);
+            (void)player_ui_screen_library(ui, &m);
+            CHECK(end_frame(ui), "draw small shelf");
+            for (size_t i = 0; i < n; ++i) {
+                NkUiRect art = {0};
+                CHECK(nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(i), 1), &art),
+                      "the whole collection fits");
+                CHECK(art.w*scale <= 288 && art.h*scale <= 160, "icon within twice disc size");
+                if (n <= 8)
+                    CHECK(art.w*scale == 288 && art.h*scale == 160, "few games use the available room");
+                else
+                    CHECK(art.w == 144 && art.h == 80 && m.columns == 8, "regular shelf keeps its pitch");
+            }
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
+static void test_whole_titles(void) {
+    static const int sizes[][2] = {{960,544}, {412,915}, {1600,900}};
+    static const char *const names[] = {
+        "Star Wars Battlefront: Elite Squadron",
+        "Sternenflotte: Die Weltraummeisterschaft im Morgenlicht",
+        "星空の冒険者たちと海の向こうの不思議な島の物語"
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    PlayerUiTitle games[13];
+    for (size_t i = 0; i < 13; ++i) {
+        games[i] = k_titles[0];
+        games[i].title = "Short";
+    }
+    for (size_t s = 0; s < 3; ++s) for (int pct = 100; pct <= 200; pct += 100) {
+        NkUi *ui = screen_ui_create(&config);
+        if (!ui) { CHECK(false, "create title fixture"); return; }
+        NkUiViewport vp = {sizes[s][0], sizes[s][1], 1, 100, pct, 0, 0};
+        nk_ui_set_viewport(ui, &vp);
+        for (int list = 0; list < 2; ++list) for (int n = 0; n < 3; ++n) {
+            games[0].title = names[n];
+            PlayerUiLibraryModel m = {.titles = games, .title_count = 13, .list = list != 0,
+                                       .logical_width = sizes[s][0], .logical_height = sizes[s][1]};
+            NkUiId id = PLAYER_UI_ID_LIBRARY_ITEM(0);
+            NkUiRect first = {0}, next, again;
+            nk_ui_focus(ui, id);
+            nk_ui_begin(ui, 0);
+            player_ui_library_window(ui, &m, true);
+            (void)player_ui_screen_library(ui, &m);
+            const NkUiDrawList *draw = end_frame(ui);
+            CHECK(whole_caption(draw, id, names[n]), "all title characters reach the draw list");
+            /* Let the scroll requested when the viewport changed settle. */
+            nk_ui_begin(ui, 0);
+            (void)player_ui_screen_library(ui, &m);
+            draw = end_frame(ui);
+            NkUiRect caption = {0};
+            bool clipped = false;
+            CHECK(drawn_text_rect(ui, draw, sizes[s][0], nk_ui_child_id(id, 6), &caption, &clipped) &&
+                  !clipped, "the first caption clears the dock");
+            NkUiRect play, dock;
+            CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_PLAY, &play) &&
+                  nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000200u), &dock) &&
+                  rect_inside(play, dock) && play.y + play.h <= sizes[s][1],
+                  "a long name keeps Play inside the dock");
+            CHECK(nk_ui_element_rect(ui, id, &first) &&
+                  rect_inside(caption, first) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(m.columns), &next) &&
+                  next.y >= first.y + first.h, "the next row clears the longest caption");
+            if (m.columns > 1) {
+                NkUiId other = PLAYER_UI_ID_LIBRARY_ITEM(1);
+                nk_ui_focus(ui, other);
+                m.selected_index = 1;
+                nk_ui_begin(ui, 1);
+                (void)player_ui_screen_library(ui, &m);
+                (void)end_frame(ui);
+                nk_ui_begin(ui, 2);
+                (void)player_ui_screen_library(ui, &m);
+                CHECK(end_frame(ui) && nk_ui_element_rect(ui, other, &again) &&
+                      first.y == again.y && first.h == again.h, "moving across a row keeps its bounds");
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_shelf_caption_edges(void) {
     static const int sizes[] = {90, 100, 125, 150, 200};
     static uint8_t pixels[144 * 80 * 4];
@@ -26560,8 +26705,8 @@ static void test_shelf_caption_edges(void) {
                     ++lines;
                 }
             }
-            CHECK(images == 1 && lines >= 1 && lines <= (sizes[i] <= 100 ? 2 : 3),
-                  "one icon and a bounded caption at each text size");
+            CHECK(images == 1 && lines >= 1 && whole_caption(draw, id, games[0].title),
+                  "one icon and a complete caption at each text size");
             nk_ui_destroy(ui);
         }
     }
@@ -26616,6 +26761,11 @@ static void test_local_dates(void) {
     nk_ui_destroy(ui);
 }
 
+/* Games an older Nakagawa built (owner, 2026-10-29). The prompt names the
+   count and offers Rebuild all first, then Later; the launch reminder offers
+   Rebuild now first, then Play anyway; Back (the router's pop) is the second
+   choice. The library line offers Rebuild all and Hide, or only the count
+   while the queue runs, and the title page puts Rebuild beside PLAY. */
 static void test_rebuild_prompt_reminder_and_banner(void) {
     static char dump[CASE_DUMP_CAP];
     NkUiConfig config;
@@ -27419,6 +27569,123 @@ static void test_screen_reader_words(void) {
         }
         CHECK(strcmp(says, cases[i].words) == 0, "a control's words for a screen reader");
     }
+}
+
+/* #6330. Walk from each end, branching sideways to visit all the controls
+   in a row. Only resume from controls already reached with actual pad events.
+   The independent inventory includes focusable controls outside the clip. */
+static size_t walk_pad(FlowCase page, bool up, NkUiId *ends, size_t *end_count) {
+    NkUi *ui = NULL;
+    NkUiAccessItem item;
+    NkUiId ids[96];
+    size_t queue[96], count = 0, tail = 0;
+    bool seen[96] = {false};
+    float edge = 0;
+    const NkUiNavDir dirs[] = {up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN, NK_UI_DIR_LEFT, NK_UI_DIR_RIGHT};
+    CHECK(flow_case_layout(page, 1280, 800, &ui), "lay out the page for a pad walk");
+    if (!ui) return 0;
+    for (size_t i = 0; nk_ui_access_item(ui, i, &item); ++i) {
+        NkUiRect box;
+        if (!item.focusable || item.role == NK_UI_ACCESS_TEXT) continue;
+        if (count == sizeof(ids)/sizeof(ids[0]) || !nk_ui_element_rect(ui, item.id, &box)) {
+            CHECK(false, "every pad control has a place in the walk");
+            nk_ui_destroy(ui);
+            return 0;
+        }
+        float y = box.y + box.h/2;
+        if (!count || y < edge) {
+            queue[0] = count;
+            edge = y;
+        }
+        ids[count++] = item.id;
+    }
+    if (up) {
+        /* Reverse at every end actually reached. A pinned footer can be
+           above clipped rows in window coordinates. Parallel lists have
+           separate ends, even when Left returns to the active section. */
+        for (size_t i = 0; i < count; ++i) for (size_t j = 0; j < *end_count; ++j) {
+            if (ids[i] == ends[j]) {
+                queue[tail++] = i;
+                seen[i] = true;
+            }
+        }
+    } else if (count) {
+        seen[queue[0]] = true;
+        tail = 1;
+    }
+    for (size_t head = 0; head < tail; ++head) {
+        NkUiId from = ids[queue[head]];
+        for (size_t d = 0; d < 3; ++d) {
+            nk_ui_focus_return(ui, from);
+            CHECK(flow_case_frames(ui, page, 1280, 800, 2) && nk_ui_focused(ui) == from,
+                  "resume from a visited pad control");
+            NkUiRect before, after;
+            do {
+                if (!nk_ui_element_rect(ui, from, &before)) break;
+                push_nav(ui, dirs[d]);
+                CHECK(flow_case_frames(ui, page, 1280, 800, 1), "draw a pad move");
+                /* A long list consumes several vertical steps before leaving. */
+            } while (d == 0 && nk_ui_focused(ui) == from && nk_ui_element_rect(ui, from, &after) &&
+                     (up ? after.y > before.y : after.y < before.y));
+            if (!up && d == 0 && nk_ui_focused(ui) == from) ends[(*end_count)++] = from;
+            for (size_t i = 0; i < count; ++i) {
+                if (ids[i] == nk_ui_focused(ui) && !seen[i]) {
+                    queue[tail++] = i;
+                    seen[i] = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (seen[i]) continue;
+        fprintf(stderr, "FAIL: pad %s page %d game %d section %d missed %08X (%zu/%zu)\n",
+                up ? "up" : "down", page, g_game_page, g_settings_section, ids[i], tail, count);
+        ++failures;
+    }
+    nk_ui_destroy(ui);
+    return tail;
+}
+
+static void test_every_pad_control(void) {
+    int saved_section = g_settings_section;
+    PlayerUiGamePage saved_page = g_game_page;
+    /* Check order as well as reachability. Both actions must lead to
+       Play mode before the wide shortcuts along the foot of the page. */
+    const NkUiId actions[] = {PLAYER_UI_ID_TITLE_PRIMARY, PLAYER_UI_ID_GAME_OPTIONS};
+    g_game_page = PLAYER_UI_GAME_HOME;
+    NkUi *ui = NULL;
+    CHECK(flow_case_layout(FLOW_PAGE_TITLE, 1280, 800, &ui), "draw game with Play mode");
+    if (ui) {
+        for (size_t i = 0; i < 2; ++i) {
+            nk_ui_focus_return(ui, actions[i]);
+            CHECK(flow_case_frames(ui, FLOW_PAGE_TITLE, 1280, 800, 2) && nk_ui_focused(ui) == actions[i],
+                  "start on Play or Options");
+            push_nav(ui, NK_UI_DIR_DOWN);
+            CHECK(flow_case_frames(ui, FLOW_PAGE_TITLE, 1280, 800, 1) &&
+                  nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_ACE, "Down goes to Play mode first");
+        }
+        nk_ui_destroy(ui);
+    }
+    g_game_page = saved_page;
+    size_t visited = 0;
+    int pages = 0;
+    for (int which = FLOW_BUILD; which < FLOW_END; ++which) {
+        if (which == FLOW_COUNT || which == FLOW_FAILED_FRAME) continue;
+        int states = which == FLOW_PAGE_TITLE ? PLAYER_UI_GAME_PAGE_COUNT :
+                     which == FLOW_SETTINGS ? PLAYER_UI_SECTIONS : 1;
+        for (int s = 0; s < states; ++s) {
+            if (which == FLOW_PAGE_TITLE) g_game_page = (PlayerUiGamePage)s;
+            if (which == FLOW_SETTINGS) g_settings_section = s;
+            NkUiId ends[96];
+            size_t end_count = 0;
+            visited += walk_pad((FlowCase)which, false, ends, &end_count);
+            visited += walk_pad((FlowCase)which, true, ends, &end_count);
+            ++pages;
+        }
+        g_game_page = saved_page;
+        g_settings_section = saved_section;
+    }
+    printf("Pad walks: %d pages in both directions, %zu visits\n", pages, visited);
 }
 
 /* #2748: what a screen reader is told on every page, read here without one. Each control has
@@ -31069,6 +31336,8 @@ int main(int argc, char **argv) {
     test_update_question();
     test_online_update_asks_before_the_game();
     test_shelf_caption_edges();
+    test_whole_titles();
+    test_small_shelves();
     test_local_dates();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
@@ -31077,6 +31346,7 @@ int main(int argc, char **argv) {
     test_binding_labels_fit();
     test_screen_reader_words();
     test_every_control_has_words_for_a_screen_reader();
+    test_every_pad_control();
 #ifdef _WIN32
     test_window_answers_ui_automation();
     test_focus_is_told_to_ui_automation();

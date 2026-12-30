@@ -359,6 +359,7 @@ typedef struct {
 
 bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec);
 float nk_ui_tile_body_height(float text_scale);
+float nk_ui_tile_caption_height(NkUi *ui, const NkUiTileSpec *tile);
 
 /* Title-page hero: the art panel at 480:272 with its caption row. With the
    disc's PIC1.PNG it fills the art area; with only its ICON0.PNG the icon sits

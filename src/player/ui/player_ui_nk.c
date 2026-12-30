@@ -7510,6 +7510,8 @@ static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
         /* A status filter needs all cards. The usual view only needs demos,
            the selected game and the rows in the scrolling window. */
         player->titles[i].is_demo = app->games[i].is_showcase_package;
+        /* Offscreen names determine row heights before any art is requested. */
+        player->titles[i].title = app->games[i].title_name;
         if (player->titles[i].is_demo || player->library_filter != PLAYER_UI_SHOW_ALL ||
             (int)i == app->selected_game_index)
             (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
@@ -8812,6 +8814,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         view.filter = player->library_filter;
         view.find_open = player->find_open;
         view.game_total = player->library_game_total;
+        if (app->update.notice) {
+            snprintf(player->update_notice, sizeof(player->update_notice),
+                     NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
+            view.update_notice = player->update_notice;
+        }
         view.page_index = player->library_page;
         player_ui_library_window(player->ui, &view, false);
         bool jump = player->library_jump || player->library_focus_pending;
@@ -8922,11 +8929,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             player->library_page_label[0] = '\0';
             model.page_label = player->library_page_label;
-        }
-        if (app->update.notice) {
-            snprintf(player->update_notice, sizeof(player->update_notice),
-                     NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
-            model.update_notice = player->update_notice;
         }
         model.import_line = player_ui_import_line(app);
         if (player_app_rebuild_banner_visible(app)) {

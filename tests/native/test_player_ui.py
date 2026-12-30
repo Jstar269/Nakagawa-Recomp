@@ -6108,7 +6108,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
         for method, to_add, choose in (
             ("mouse", self.news_click(0x1002), self.news_click(0x4801)),
-            ("keyboard", ("WAIT_LAID_OUT=5000", "KEY_UP", "KEY_RIGHT", "KEY_RETURN"),
+            # Up reaches View before the gear. Add game is left of the gear.
+            ("keyboard", ("WAIT_LAID_OUT=5000", "KEY_UP", "KEY_UP", "KEY_LEFT", "KEY_RETURN"),
              ("WAIT_LAID_OUT=5000", "KEY_DOWN", "KEY_RETURN")),
         ):
             with self.subTest(method=method):
@@ -7652,10 +7653,10 @@ class NativePlayerUiTests(unittest.TestCase):
         runs = {
             "mouse": ("WAIT_LAID_OUT=5000", f"MOUSE_ON={self.TAB_SETTINGS}", "MOUSE_DOWN", "MOUSE_UP",
                       "KEY_ESCAPE"),
-            "keyboard": ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN",
+            "keyboard": ("WAIT_MS=100", "KEY_UP", "KEY_UP", "KEY_RETURN",
                          "KEY_ESCAPE"),
             "menu key": ("WAIT_MS=100", "KEY_F1", "KEY_ESCAPE"),
-            "d-pad": ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_DPAD_RIGHT", "PAD_DPAD_RIGHT",
+            "d-pad": ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_DPAD_UP",
                       "PAD_SOUTH", "PAD_EAST"),
             "start": ("WAIT_MS=100", "PAD_START", "PAD_EAST"),
         }
@@ -7664,6 +7665,10 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assert_next_ui_active(run["stdout"])
             with self.subTest(input=name):
                 self.assertEqual(self.screens(run), [library, settings, library])
+                if name in ("keyboard", "d-pad"):
+                    trail = self.focus_trail(run)
+                    view = trail.index(str(0x100A))
+                    self.assertEqual(trail[view + 1], str(self.TAB_SETTINGS))
         empty = self.run_player("empty", runs["mouse"])
         self.assertEqual(self.screens(empty), [library, settings, library],
                          "the SETTINGS tab works with an empty library too")
@@ -20882,11 +20887,12 @@ class NativePlayerUiTests(unittest.TestCase):
                      "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x2041}", "MOUSE_DOWN", "MOUSE_UP",
                      "WAIT_LAID_OUT=5000")
     OPEN_FIRST = ("WAIT_LAID_OUT=5000", FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", *MORE_BY_MOUSE)
-    # From PLAY, one Down reaches Play mode when the Fonts note is absent.
-    # With the note, the first Down reaches Get fonts and the second reaches Play mode.
+    # These sample games start on Saves. Down visits Open folder, then
+    # Get fonts when present, before Play mode (#6330).
     # Right from Play mode reaches Enhanced options.
-    DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80")
-    DOWN_PAST_FONTS = DOWN_TO_PLAY_MODE * 2
+    TITLE_BUILD_FOLDER = str(0x20000031)
+    DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80") * 2
+    DOWN_PAST_FONTS = (*DOWN_TO_PLAY_MODE, "KEY_DOWN", "WAIT_MS=80")
     # Down until Play mode, or Enhanced options, has the focus, whatever stands above it.
     TO_PLAY_MODE = (f"KEY_DOWN_TO={TITLE_PLAY_MODE},12",)
     DOWN_TO_OPTIONS = (f"KEY_DOWN_TO={TITLE_PLAY_OPTIONS},12",)
@@ -21452,12 +21458,12 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
         # view (test_next_ui_ace_offer_counts_only_once_seen); then move by control ID
-        # up to Play and right to Play mode, which steps Library default to Authentic,
+        # up through the wrapped action row to Play mode, which steps Library default to Authentic,
         # Enhanced and Ace without showing the offer.
         deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = (f"KEY_UP_TO={self.TITLE_PRIMARY},12",
-                  "KEY_RIGHT", "WAIT_MS=200") + ("KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = (f"KEY_UP_TO={self.TITLE_PLAY_MODE},12", "WAIT_MS=200") + (
+            "KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED},
@@ -21515,8 +21521,8 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = (f"KEY_UP_TO={self.TITLE_PRIMARY},12",
-                  "KEY_RIGHT", "WAIT_MS=200") + ("KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = (f"KEY_UP_TO={self.TITLE_PLAY_MODE},12", "WAIT_MS=200") + (
+            "KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED,
@@ -21631,9 +21637,8 @@ class NativePlayerUiTests(unittest.TestCase):
         }
         for mode, sentence in said.items():
             with self.subTest(mode=mode):
-                # The page of a game in Authentic has the font note above Play mode.
-                down = (self.TO_PLAY_MODE + self.TO_PLAY_OPTIONS if mode in ("library", "cheats")
-                        else (f"KEY_DOWN_TO={self.TITLE_PLAY_OPTIONS},12",))
+                # Options is beside Play mode, even with the font note above it.
+                down = self.TO_PLAY_MODE + self.TO_PLAY_OPTIONS
                 settings: dict[str, object] = {"cheats": True} if mode == "cheats" else {
                     "title_play": {"TEST00005": {"mode": mode}}}
                 run = self.next_ui_run(
@@ -21651,7 +21656,11 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_PAST_FONTS, *presses),
             wait_background=True)
-        self.assertIn(self.TITLE_PLAY_MODE, self.focus_trail(run), "Down reaches Play mode")
+        trail = self.focus_trail(run)
+        self.assertIn(self.TITLE_PLAY_MODE, trail, "Down reaches Play mode")
+        start = trail.index(self.TITLE_BUILD_FOLDER)
+        self.assertEqual(trail[start:start + 3],
+                         [self.TITLE_BUILD_FOLDER, str(0x200E), self.TITLE_PLAY_MODE])
         chosen = [mode for _, mode in self.play_badges(run, "TEST00005")]
         self.assertEqual(chosen, ["Library default", "Authentic", "Enhanced", "Library default",
                                   "Authentic"],
@@ -22215,6 +22224,9 @@ class NativePlayerUiTests(unittest.TestCase):
             wait_background=True, settings=self.LIBRARY_ENHANCED)
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, "Right reaches Enhanced options")
+        start = trail.index(self.TITLE_BUILD_FOLDER)
+        self.assertEqual(trail[start:start + 3],
+                         [self.TITLE_BUILD_FOLDER, self.TITLE_PLAY_MODE, self.TITLE_PLAY_OPTIONS])
         self.assertIn(self.ENHANCED_PAGE_PART, trail, "Down reaches the first part's row")
         self.assertIn("ace_settings", [view for view, _ in self.screens(run)])
         pages = self.enhanced_pages(run)
@@ -22321,10 +22333,9 @@ class NativePlayerUiTests(unittest.TestCase):
         logic runs with smooth motion off, and its launch line says smooth=off. Its title page
         and its Settings > Enhanced page say so and why, instead of showing smooth motion on;
         with that logic off, both show the choice as it is."""
-        # Until its Ace package is ready, focus starts on Saves, over Enhanced
-        # options. With 60 FPS off the normal package places Play mode above it.
+        # The wrapped build action leads down to Play mode and right to options.
         lines, page = self.smooth_at_60_run(
-            {"mode": "ace"}, (f"KEY_DOWN_TO={self.TITLE_PLAY_OPTIONS},12",))
+            {"mode": "ace"}, (*self.TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
         self.assertIn("Ace for this game: 60 FPS game logic", lines[-1])
         self.assertIn("Smooth motion is off while it runs at 60 FPS", lines[-1])
         self.assertEqual(page["smooth"], "Off (this game runs at 60 FPS)")

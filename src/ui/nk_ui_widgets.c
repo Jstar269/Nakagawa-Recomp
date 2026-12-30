@@ -656,24 +656,39 @@ static void tile_initials(NkUi *ui, NkUiId id, const char *name, float height) {
     nk_ui_text(ui, id, initials, &text);
 }
 
-static void tile_caption(NkUi *ui, NkUiId id, const NkUiTileSpec *tile, float room) {
+static float tile_caption_room(NkUi *ui, const NkUiTileSpec *tile, float image) {
+    if (tile->list) return tile->width - image - 12;
+    return nk_ui_text_scale(ui) >= 1.5f ? tile->width : image;
+}
+
+static float tile_caption(NkUi *ui, NkUiId id, const NkUiTileSpec *tile, float room) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     const char *name = tile->title && *tile->title ? tile->title : NK_UI_STR(SHARED_DISC_TILE_UNTITLED);
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TILE_TITLE, tile->muted_title ? theme->muted : theme->paper);
     const char *colon = strstr(name, ": ");
     char split[512];
-    if (colon && strlen(name) < sizeof(split)) {
+    if (colon && !tile->list && nk_ui_text_scale(ui) <= 1.5f && strlen(name) < sizeof(split) &&
+        nk_ui_text_width(ui, name, &text) > room) {
         strcpy(split, name);
         split[colon - name + 1] = '\n';
         name = split;
     }
-    int lines = tile->art_key || tile->list || nk_ui_text_scale(ui) <= 1 ? 2 : NK_UI_TILE_TITLE_LINES;
-    nk_ui_text(ui, nk_ui_child_id(id, 6), nk_ui_text_clamp(ui, name, &text, room, lines), &text);
+    const char *wrapped = NULL;
+    int lines = nk_ui_text_wrap(ui, name, &text, room, id ? &wrapped : NULL);
+    float height = lines * nk_ui_line_height(ui, &text);
+    if (id) nk_ui_text(ui, nk_ui_child_id(id, 6), wrapped, &text);
     if (tile->art_key) {
         NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
-        nk_ui_text(ui, nk_ui_child_id(id, 10),
-                   nk_ui_text_clamp(ui, tile->disc_id, &file, room, 1), &file);
+        height += nk_ui_line_height(ui, &file);
+        if (id) nk_ui_text(ui, nk_ui_child_id(id, 10),
+                           nk_ui_text_clamp(ui, tile->disc_id, &file, room, 1), &file);
     }
+    return height;
+}
+
+float nk_ui_tile_caption_height(NkUi *ui, const NkUiTileSpec *tile) {
+    float image = fminf(tile->width, floorf(tile->art_height * NK_UI_TILE_ASPECT));
+    return tile_caption(ui, 0, tile, tile_caption_room(ui, tile, image));
 }
 
 bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
@@ -684,7 +699,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
     float height = tile->height > 0 ? tile->height : h + nk_ui_tile_body_height(nk_ui_text_scale(ui));
     NkUiLayout card = tile->list ? nk_ui_row(nk_ui_fixed(tile->width), nk_ui_fixed(height), 12)
                                  : nk_ui_column(nk_ui_fixed(tile->width), nk_ui_fixed(height), 0);
-    if (!tile->list) card.align_x = NK_UI_ALIGN_CENTER;
+    if (!tile->list && (tile->solo || nk_ui_text_scale(ui) < 1.5f)) card.align_x = NK_UI_ALIGN_CENTER;
     nk_ui_register_button(ui, id, 0);
     NkUiStyle style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->pressed :
                                  nk_ui_hovered(ui, id) ? theme->surface_high : 0, 0, NK_UI_ICON_RADIUS);
@@ -741,7 +756,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
         }
         nk_ui_end_container(ui);
     }
-    float room = tile->list ? tile->width - width - 12 : width;
+    float room = tile_caption_room(ui, tile, width);
     if (!tile->list && tile->building) {
         int percent = tile->percent < 0 ? 0 : tile->percent > 100 ? 100 : tile->percent;
         nk_ui_spacer(ui, nk_ui_child_id(id, 15), nk_ui_fixed(1), nk_ui_fixed(2));
@@ -824,6 +839,10 @@ static int section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t
         if (sections[i].id != 0u) {
             nk_ui_register_button_between(ui, label_id, NK_UI_BUTTON_NOT_DEFAULT, 0u,
                                           sections[i].down);
+            /* Scrolling content can lie behind the strip. Stay on the
+               tabs while there is a neighbour in that direction. */
+            nk_ui_focus_beside(ui, label_id, i ? sections[i - 1].id : 0,
+                               i + 1 < count ? sections[i + 1].id : 0);
             focused = nk_ui_button_focused(ui, label_id);
             hovered = nk_ui_hovered(ui, label_id);
             label_style.fill_rgba = nk_ui_pressed(ui, label_id) ? theme->pressed :

@@ -640,7 +640,7 @@ bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *p, ScrSymbol symbol,
     float em = p->body * nk_ui_text_scale(ui);
     float sign = tool ? 21 : fminf(24, em * 1.05f);
     float gap = symbol && labeled ? 9 : 0;
-    float h = fmaxf(p->target, em * (tool ? 1.35f : 3.05f));
+    float h = fmaxf(p->target, em * (tool ? 1.35f : NK_UI_COMMAND_HEIGHT_EM));
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, width > 0 ? sizing_fixed(width) : sizing_fit(),
                                  sizing_fixed(roundf(h)), gap);
     row.align_x = row.align_y = NK_UI_ALIGN_CENTER;
