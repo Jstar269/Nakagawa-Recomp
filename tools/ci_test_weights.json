@@ -330,6 +330,7 @@
         "test_player_package_determinism.TestPlayerPackageDeterminism",
         "test_player_package_route.TestPlayerPackageRoute.test_builds_share_compiled_objects_through_the_data_folder",
         "test_player_package_route.TestPlayerPackageRoute.test_missing_prerequisites_fail_closed_with_documented_codes",
+        "test_player_package_route.TestPlayerPackageRoute.test_rebuild_with_play_discoveries",
         "test_player_package_route.TestPlayerPackageRoute.test_release_package_layout_finds_public_cli",
         "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_iso_to_play_through_the_player",
         "test_player_package_route.TestPlayerPackageRoute.test_source_owned_showcase_without_data_root_stages_without_data",
