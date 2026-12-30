@@ -189,6 +189,11 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         # As for hle_thread_selftest.c: it includes sched.c and tests its SDL3 path.
         defines=("SR_SCHED_LIVENESS_TEST", "SR_SDL3VK"),
     ),
+    # mpeg.c, which it includes, has the parts that it tests only under this define.
+    "tests/native/psmf_media_selftest.c": StrictUnit(
+        recipes=("psmf-media-selftest",),
+        defines=("SR_MPEG_MEDIA_SELFTEST",),
+    ),
     "tests/native/gpu_coherence_selftest.c": StrictUnit(
         recipes=("$(GPU_COHERENCE_BIN)",),
         defines=("SR_GPU_COHERENCE_SELFTEST",),

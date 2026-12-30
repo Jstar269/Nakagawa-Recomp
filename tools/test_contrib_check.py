@@ -5084,6 +5084,7 @@ class TestStrictCompileOnUnchangedMain(unittest.TestCase):
         "tests/native/domain_mode_selftest.c",
         "tests/native/ge_patch_tess_selftest.c",
         "tests/native/nkstate_selftest.c",
+        "tests/native/psmf_media_selftest.c",
         "tests/native/videocodec_selftest.c",
         "tests/native/hle_thread_selftest.c",
         "tests/native/sched_selftest.c",
