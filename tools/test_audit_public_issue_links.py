@@ -40,7 +40,7 @@ class TestAuditPublicIssueLinks(unittest.TestCase):
         closed = {118, 280, 283, 299, 306, 308, 313, 363, 474, 730, 855, 1034, 1139, 1375,
                   1730, 2140, 3382, 3741, 4545, 5083, 5476, 5680}
         issues = {n: {"state": "closed"} for n in closed}
-        issues.update({n: {"state": "open"} for n in (326, 2172, 4323)})
+        issues.update({n: {"state": "open"} for n in (326, 2172, 4323, 6266)})
         findings = stop_issue_findings(root, issues)
         self.assertEqual([row for row in findings if not row[4]], [])
         issues[4323]["state"] = "closed"

@@ -3236,7 +3236,7 @@ def inspect_compatibility_preflight(
         }
 
     if cfw_loader_detected and selected is None:
-        executable_check = {
+        executable_check: dict[str, Any] = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": (
                 "Custom-firmware-patched dump detected; EBOOT.OLD is the game executable "

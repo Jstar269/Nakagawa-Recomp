@@ -1236,7 +1236,7 @@ class LibrarySweepTests(unittest.TestCase):
         _write_iso(self.iso_dir, "import-stop.iso", "UCUS99993", "Import Stop Fixture")
         # The CLI smoke test owns producing these reports from the runtime output. Here the
         # input boundary is the saved JSON. Matching issue sets use the same consumer path.
-        cases = (
+        cases: tuple[tuple[str, list[int], str], ...] = (
             ("infrastructure", [4323], "#4323"),
             ("adhoc", [], "no issue: propose one"),
         )
