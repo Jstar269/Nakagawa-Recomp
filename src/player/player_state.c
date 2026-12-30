@@ -14684,7 +14684,7 @@ static bool player_log_line(FILE *file, uint64_t *offset, uint64_t end, char *li
             return true;
         }
         if (!ch && (!invalid || (*offset % 16384u) == 0u))
-            *offset = nk_launch_skip_log_hole(file, *offset, end);
+            *offset = nk_platform_skip_file_hole(file, *offset, end);
         if (!ch || used + 1u >= size) invalid = true;
         else line[used++] = (char)ch;
     }

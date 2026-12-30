@@ -1636,6 +1636,10 @@ bool nk_platform_android_import_environment(void *jni_env);
 /* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
 #define NK_DISC_DOCUMENT "/nk-disc/"
 
+/* After a NUL at the offset, skips only a hole the file system confirms and returns the new offset;
+   the stream stands there. A host or file system that can't tell gives the offset back. */
+uint64_t nk_platform_skip_file_hole(FILE *file, uint64_t offset, uint64_t end);
+
 /* NakagawaHost.openDisc errors. The package worker passes its reason by value.
    Recognise only these complete messages, without reopening the disc on the UI thread. */
 static inline const char *nk_android_disc_advice(int fd) {
