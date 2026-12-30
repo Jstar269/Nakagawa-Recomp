@@ -6621,7 +6621,7 @@ static void test_fixed_library_modules(int own) {
         const char *log = rt_capture_end();
         char skipped[192];
         snprintf(skipped, sizeof(skipped), "PRX_MODULE_HOST_SKIPPED_STOP: sceKernelStopModule uid=0x%x "
-                 "start entry was host-skipped; stop entry not called", lib);
+                 "start entry was host-skipped; stop entry not called\n", lib);
         expect((strstr(log, skipped) != NULL) == !cases[i].runs &&
                    !strstr(log, "TRACE_STOPMODULE:"), "fixed library: stop reports a skipped start");
         expect(rt_lifecycle(sr_hle_test_unload_module, lib, 0, 0, 0) == lib &&
@@ -117027,8 +117027,10 @@ int sr_vfpu_interp(CpuState *s, uint32_t op) {
     return SR_VFPU_OTHER;
 }
 
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc,
+                         int checked, const uint32_t *outer_resume) {
     (void)checked;
+    (void)outer_resume;
     fprintf(stderr, "hle_thread_selftest: the AOT boundary variant has no interpreted "
                     "linked call (target 0x%08x, resume 0x%08x)\n", target, resume_pc);
     s->flow_kind = SR_FLOW_FATAL;
@@ -117056,8 +117058,10 @@ int dispatch_call_try(CpuState *s, uint32_t target, uint32_t resume_pc) {
  * so those two entries only have to exist: GNU ld's --gc-sections drops the reference, but
  * lld resolves every symbol first and refused the link (#317). Each ends the process by name
  * if it is ever reached: a caller that does not check the flow could not let it go on. */
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc,
+                         int checked, const uint32_t *outer_resume) {
     (void)checked;
+    (void)outer_resume;
     fprintf(stderr, "hle_thread_selftest: this harness has no interpreted linked call "
                     "(target 0x%08x, resume 0x%08x)\n", target, resume_pc);
     (void)s;
