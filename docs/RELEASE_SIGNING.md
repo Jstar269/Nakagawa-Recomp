@@ -390,7 +390,7 @@ the scheme. Hosted CI never signs the normal app.
 ## The key for nightly Android apps
 
 The owner does this once with PowerShell 7.4 or later, a JDK on PATH and `gh` signed in.
-Use a private folder outside the checkout and an encrypted USB drive (here `E:`). Never use the release key.
+Use a private folder outside the checkout and an encrypted USB drive. Never use the release key.
 
 The `nightly-android` environment already allows only the `main` branch. **Only for a new environment**,
 set that rule before adding secrets.
@@ -409,6 +409,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repo = 'Jstar269/Nakagawa-Recomp'
 $dir = Join-Path $HOME 'nakagawa-keys\nightly-android'
+$usb = Read-Host 'Folder on the USB drive for the second copy'
 New-Item -ItemType Directory -Path $dir | Out-Null
 icacls $dir /inheritance:r /grant:r "$([Security.Principal.WindowsIdentity]::GetCurrent().Name):(OI)(CI)F" | Out-Null
 $key = Join-Path $dir 'nakagawa-nightly.keystore'
@@ -419,7 +420,7 @@ try {
         -keysize 4096 -validity 12775 -dname 'CN=Nakagawa Nightly' -storepass:env NK_NIGHTLY_PASS
     [IO.File]::WriteAllText("$dir\password.txt", $env:NK_NIGHTLY_PASS)
     keytool -exportcert -keystore $key -alias nakagawa-nightly -file $cert -storepass:env NK_NIGHTLY_PASS
-    Copy-Item $dir 'E:\' -Recurse
+    Copy-Item $dir $usb -Recurse
     [Convert]::ToBase64String([IO.File]::ReadAllBytes($key)) |
         gh secret set NK_NIGHTLY_ANDROID_KEYSTORE --env nightly-android --repo $repo
     $env:NK_NIGHTLY_PASS | gh secret set NK_NIGHTLY_ANDROID_PASSWORD --env nightly-android --repo $repo
