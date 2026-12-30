@@ -68,7 +68,7 @@
 #if PSP_ORACLE_CASE == 137
 #include <pspumd.h>
 #endif
-#if PSP_ORACLE_CASE == 141
+#if PSP_ORACLE_CASE == 141 || PSP_ORACLE_CASE == 313
 #include <psprtc.h>
 #endif
 #if PSP_ORACLE_CASE == 240 || PSP_ORACLE_CASE == 244
@@ -91,6 +91,7 @@ PSP_HEAP_SIZE_KB(64);
 #define KS_CASE_IO_EOF 136
 #define KS_CASE_IO_UMD_EOF 137
 #define KS_CASE_SAFE_SCALAR 141
+#define KS_CASE_RTC_ZERO 313
 #define KS_CASE_PARTITION_PLACE 200
 #define KS_CASE_PARTITION_FRAG 202
 #define KS_CASE_PARTITION_HIGH_FRAG 203
@@ -127,6 +128,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "safe-scalar"
 #define HLE_TEST_ID "PSP-SAFE-SCALAR-001"
 #define HLE_LOG "host0:/safe_scalar_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_RTC_ZERO
+#define HLE_CAMPAIGN_ID "rtc-zero"
+#define HLE_TEST_ID "PSP-RTC-ZERO-001"
+#define HLE_LOG "host0:/rtc_zero_log.txt"
 #elif PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
 #define HLE_CAMPAIGN_ID "partition-place"
 #define HLE_TEST_ID "PSP-KERNEL-PARTITION-001"
@@ -1614,6 +1619,46 @@ static void ss_tls(void)
     ss_tls_rec(SS_T_CLEANUP, "PASS", 0u, w);
 }
 #endif /* KS_CASE_SAFE_SCALAR */
+
+#if PSP_ORACLE_CASE == KS_CASE_RTC_ZERO
+/* The SDK exports this stub but omits its declaration from psprtc.h. */
+extern int sceRtcGetTime64_t(const ScePspDateTime *date, u64 *seconds);
+
+static void rtc_zero(void)
+{
+    static const struct { const char *row; ScePspDateTime date; } times[] = {
+        { "rtc-time-zero", { 0 } },
+        { "rtc-time-zero-year", { .month = 1, .day = 1 } },
+        { "rtc-time-year-one", { .year = 1 } },
+        { "rtc-time-zero-hms", { .hour = 12, .minute = 34, .second = 56 } },
+    };
+    /* Keep a guard word after each output, including both 64-bit results. */
+    union { u64 wide; uint32_t w[3]; } out;
+    for (unsigned i = 0; i < 4; i++) {
+        out.w[0] = out.w[1] = HLE_SENTINEL;
+        hle_step(times[i].row);
+        const int rc = sceRtcGetTime_t(&times[i].date, (void *)out.w);
+        hle_record(times[i].row, "PASS", (uint32_t)rc, out.w, 2);
+    }
+    ScePspDateTime zero = { 0 };
+    out.w[0] = out.w[1] = out.w[2] = HLE_SENTINEL;
+    hle_step("rtc-time64-zero");
+    int rc = sceRtcGetTime64_t(&zero, &out.wide);
+    hle_record("rtc-time64-zero", "PASS", (uint32_t)rc, out.w, 3);
+    out.w[0] = out.w[1] = out.w[2] = HLE_SENTINEL;
+    hle_step("rtc-tick-zero");
+    rc = sceRtcGetTick(&zero, &out.wide);
+    hle_record("rtc-tick-zero", "PASS", (uint32_t)rc, out.w, 3);
+    hle_step("rtc-valid-zero");
+    rc = sceRtcCheckValid(&zero);
+    hle_record("rtc-valid-zero", "PASS", (uint32_t)rc, NULL, 0);
+    out.w[0] = out.w[1] = HLE_SENTINEL;
+    hle_step("rtc-dos-zero");
+    /* psprtc.h declares the output address as a u32. */
+    rc = sceRtcGetDosTime(&zero, (u32)(uintptr_t)out.w);
+    hle_record("rtc-dos-zero", "PASS", (uint32_t)rc, out.w, 2);
+}
+#endif
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
@@ -4525,6 +4570,9 @@ static int hle_run(void)
     ss_rtc();
     ss_tmid();
     ss_tls();
+    return 1;
+#elif PSP_ORACLE_CASE == KS_CASE_RTC_ZERO
+    rtc_zero();
     return 1;
 #elif PSP_ORACLE_CASE == KS_CASE_PARTITION_PLACE
     pp_run();
