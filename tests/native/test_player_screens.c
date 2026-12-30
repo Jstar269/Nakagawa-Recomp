@@ -30113,6 +30113,94 @@ static void test_page_scroll_bar(void) {
     g_flow_text_size_pct = saved_pct;
 }
 
+/* #6330. Walk from each end, branching sideways to visit all the controls
+   in a row. Only resume from controls already reached with actual pad events.
+   The independent inventory includes focusable controls outside the clip. */
+static size_t walk_pad(FlowCase page, bool up, NkUiId *ends, size_t *end_count) {
+    NkUi *ui = NULL;
+    NkUiAccessItem item;
+    NkUiId ids[96];
+    size_t queue[96], count = 0, tail = 0;
+    bool seen[96] = {false};
+    float edge = 0;
+    const NkUiNavDir dirs[] = {up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN, NK_UI_DIR_LEFT, NK_UI_DIR_RIGHT};
+    CHECK(flow_case_layout(page, 1280, 800, &ui), "lay out the page for a pad walk");
+    if (!ui) return 0;
+    for (size_t i = 0; nk_ui_access_item(ui, i, &item); ++i) {
+        NkUiRect box;
+        if (!item.focusable || item.role == NK_UI_ACCESS_TEXT) continue;
+        if (count == sizeof(ids)/sizeof(ids[0]) || !nk_ui_element_rect(ui, item.id, &box)) {
+            CHECK(false, "every pad control has a place in the walk");
+            nk_ui_destroy(ui);
+            return 0;
+        }
+        float y = box.y + box.h/2;
+        if (!count || y < edge) {
+            queue[0] = count;
+            edge = y;
+        }
+        ids[count++] = item.id;
+    }
+    if (up) {
+        /* Reverse at every end actually reached. A pinned footer can be
+           above clipped rows in window coordinates. Parallel lists have
+           separate ends, even when Left returns to the active section. */
+        for (size_t i = 0; i < count; ++i) for (size_t j = 0; j < *end_count; ++j) {
+            if (ids[i] == ends[j]) {
+                queue[tail++] = i;
+                seen[i] = true;
+            }
+        }
+    } else if (count) {
+        seen[queue[0]] = true;
+        tail = 1;
+    }
+    for (size_t head = 0; head < tail; ++head) {
+        NkUiId from = ids[queue[head]];
+        for (size_t d = 0; d < 3; ++d) {
+            nk_ui_focus_return(ui, from);
+            CHECK(flow_case_frames(ui, page, 1280, 800, 2) && nk_ui_focused(ui) == from,
+                  "resume from a visited pad control");
+            NkUiRect before, after;
+            do {
+                if (!nk_ui_element_rect(ui, from, &before)) break;
+                push_nav(ui, dirs[d]);
+                CHECK(flow_case_frames(ui, page, 1280, 800, 1), "draw a pad move");
+                /* A long list consumes several vertical steps before leaving. */
+            } while (d == 0 && nk_ui_focused(ui) == from && nk_ui_element_rect(ui, from, &after) &&
+                     (up ? after.y > before.y : after.y < before.y));
+            if (!up && d == 0 && nk_ui_focused(ui) == from) ends[(*end_count)++] = from;
+            for (size_t i = 0; i < count; ++i) {
+                if (ids[i] == nk_ui_focused(ui) && !seen[i]) {
+                    queue[tail++] = i;
+                    seen[i] = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (seen[i]) continue;
+        fprintf(stderr, "FAIL: pad %s page %d missed %08X (%zu/%zu)\n", up ? "up" : "down", page, ids[i], tail, count);
+        ++failures;
+    }
+    nk_ui_destroy(ui);
+    return tail;
+}
+
+static void test_every_pad_control(void) {
+    size_t visited = 0;
+    int pages = 0;
+    for (int which = FLOW_BUILD; which < FLOW_END; ++which) {
+        if (which == FLOW_COUNT || which == FLOW_FAILED_FRAME) continue;
+        NkUiId ends[96];
+        size_t end_count = 0;
+        visited += walk_pad((FlowCase)which, false, ends, &end_count);
+        visited += walk_pad((FlowCase)which, true, ends, &end_count);
+        ++pages;
+    }
+    printf("Pad walks: %d pages in both directions, %zu visits\n", pages, visited);
+}
+
 int main(int argc, char **argv) {
     static char library[DUMP_CAP];
     static char title[DUMP_CAP];
@@ -30407,6 +30495,7 @@ int main(int argc, char **argv) {
         }
         memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
     }
+    test_every_pad_control();
     CHECK(build_library_golden(library, sizeof(library), &library_size),
           "build Library screen dumps");
     CHECK(build_title_golden(title, sizeof(title), &title_size),

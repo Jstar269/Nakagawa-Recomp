@@ -10,8 +10,8 @@
 /* Direction scoring: score = main + 2 * cross, lower wins.
    Horizontal moves: main is the center distance along x; cross is 0 when the rows
    overlap and the center distance along y otherwise.
-   Vertical moves: main is the center distance along y; cross is 0.3 * |dx| when the
-   columns overlap and |dx| otherwise. Ties go to reading order (top, then left,
+   Vertical moves first choose the next row. Only controls on that row compete
+   by distance and column alignment. Ties go to reading order (top, then left,
    then declaration order). An entry that names its up or down neighbour moves there
    instead, when that neighbour can take focus. An entry clipped away whole by its scroll
    container is a candidate only for moves from inside that container, and Down takes
@@ -286,10 +286,38 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
             main_axis = fabsf(dx);
             cross = same_row ? 0.0f : fabsf(dy);
         } else {
+            /* Parallel scrolling columns (the Settings index and its body)
+               have independent rows. Move between them with Left and Right. */
+            if (from->scroller != cand->scroller) {
+                const NkUiFocusScroller *a = nk_ui_focus_scroller(scrollers, scroller_count, from->scroller);
+                const NkUiFocusScroller *b = nk_ui_focus_scroller(scrollers, scroller_count, cand->scroller);
+                if (a && b && !nk_ui_focus_overlap(a->viewport.x, a->viewport.x + a->viewport.w,
+                                                    b->viewport.x, b->viewport.x + b->viewport.w))
+                    continue;
+            }
             bool same_col = nk_ui_focus_overlap(from->rect.x, from->rect.x + from->rect.w,
                                                 cand->rect.x, cand->rect.x + cand->rect.w);
+            /* Different button heights can put two centres on the same row
+               a few pixels apart. Leave those neighbours to Left and Right. */
+            if (!same_col && cand->scroller == from->scroller &&
+                nk_ui_focus_overlap(from->rect.y, from->rect.y + from->rect.h,
+                                    cand->rect.y, cand->rect.y + cand->rect.h)) continue;
+            if (best >= 0) {
+                NkUiRect row = entries[best].rect;
+                if (!nk_ui_focus_overlap(row.y, row.y + row.h, cand->rect.y,
+                                         cand->rect.y + cand->rect.h)) {
+                    bool nearer = dir == NK_UI_DIR_DOWN ? cand->rect.y < row.y : cand->rect.y > row.y;
+                    if (!nearer) continue;
+                    best = -1;
+                }
+            }
             main_axis = fabsf(dy);
-            cross = same_col ? NK_UI_FOCUS_COLUMN_WEIGHT * fabsf(dx) : fabsf(dx);
+            /* Within one panel a wide button may straddle two neighbours.
+               Prefer the one directly under its centre. A header or
+               footer can span several panels and keeps distance scoring. */
+            bool aligned = from->scroller && from->scroller == cand->scroller &&
+                           from_cx >= cand->rect.x && from_cx < cand->rect.x + cand->rect.w;
+            cross = aligned ? 0 : same_col ? NK_UI_FOCUS_COLUMN_WEIGHT * fabsf(dx) : fabsf(dx);
         }
         score = main_axis + NK_UI_FOCUS_CROSS_WEIGHT * cross;
         if (best < 0 || score < best_score - NK_UI_FOCUS_TIE) {
@@ -341,10 +369,9 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
         }
     }
     best = nk_ui_focus_nearest(entries, count, current, dir, 0u, scrollers, scroller_count);
-    /* What a scroll container has cut off at its foot lies between the control and whatever is
-       under the container, though on the window it can be the further of the two: Down
-       takes each of a card's rows before the buttons in the card's foot. */
-    for (depth = 0; dir == NK_UI_DIR_DOWN && best >= 0 && container != 0u &&
+    /* Finish the rows clipped at either end before leaving a scrolling
+       panel for its header or footer. */
+    for (depth = 0; !horizontal && best >= 0 && container != 0u &&
                     depth < NK_UI_FOCUS_SCROLL_DEPTH; ++depth) {
         const NkUiFocusScroller *s = nk_ui_focus_scroller(scrollers, scroller_count, container);
         long cut;
@@ -354,8 +381,10 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
         }
         cut = nk_ui_focus_nearest(entries, count, current, dir, container, scrollers,
                                   scroller_count);
-        if (cut >= 0 && entries[cut].rect.y + entries[cut].rect.h >
-                            s->viewport.y + s->viewport.h + NK_UI_FOCUS_EPS) {
+        if (cut >= 0 && (dir == NK_UI_DIR_UP
+                ? entries[cut].scroller == container && entries[cut].rect.y < s->viewport.y - NK_UI_FOCUS_EPS
+                : entries[cut].rect.y + entries[cut].rect.h >
+                  s->viewport.y + s->viewport.h + NK_UI_FOCUS_EPS)) {
             return cut;
         }
         container = s->parent;
@@ -1128,13 +1157,19 @@ static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id, unsigne
     return count;
 }
 
-/* Whether the focused entry is a list to read, some of it in view. */
+/* A long caption at large type can make even a button taller than the
+   viewport. Read the rest before moving on, retaining Left and Right. */
+static bool nk_ui_focus_has_more(const NkUiFocusEntry *e, const NkUiFocusScroller *s) {
+    return s && ((e->flags & NK_UI_FOCUS_READS) || e->rect.h > s->viewport.h);
+}
+
+/* Whether the focused entry can be read a step at a time and is in view. */
 static bool nk_ui_focus_reading(const NkUiFocusGraph *graph) {
     long idx = nk_ui_focus_find(graph->entries, graph->count, graph->focused);
     const NkUiFocusScroller *s = idx >= 0
         ? nk_ui_focus_scroller(graph->scrollers, graph->scroller_count, graph->entries[idx].scroller)
         : NULL;
-    return s != NULL && (graph->entries[idx].flags & NK_UI_FOCUS_READS) != 0u &&
+    return idx >= 0 && nk_ui_focus_has_more(&graph->entries[idx], s) &&
            nk_ui_focus_in_viewport(graph->entries[idx].rect, s);
 }
 
@@ -1177,7 +1212,7 @@ static bool nk_ui_focus_read_on(NkUiFocusGraph *graph, long idx, NkUiNavDir dire
     const NkUiFocusScroller *s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
                                                       e->scroller);
     float rest;
-    if ((e->flags & NK_UI_FOCUS_READS) == 0u || s == NULL ||
+    if (!nk_ui_focus_has_more(e, s) ||
         (direction != NK_UI_DIR_UP && direction != NK_UI_DIR_DOWN)) {
         return false;
     }
