@@ -18611,6 +18611,16 @@ class KernelSemanticsProbeTests(unittest.TestCase):
         calls = re.findall(r"\b(sce\w+)\(", body)
         self.assertEqual(calls, ["sceRtcGetTime_t", "sceRtcGetTime64_t", "sceRtcGetTick",
                                  "sceRtcCheckValid", "sceRtcGetDosTime"])
+        self.assertIn("i < 4;", body)
+        self.assertIn("sceRtcGetTime_t(&times[i].date, (void *)out.w)", body)
+        self.assertEqual(body.count("out.w[0] = out.w[1] = HLE_SENTINEL;"), 2)
+        self.assertEqual(body.count("out.w[0] = out.w[1] = out.w[2] = HLE_SENTINEL;"), 2)
+        self.assertEqual([int(n) for n in re.findall(r"hle_record\([^;]*?, (\d+)\);", body)],
+                         [2, 3, 3, 0, 2])
+        self.assertIn('#define HLE_CAMPAIGN_ID "rtc-zero"\n', self.probe)
+        self.assertIn('#define HLE_LOG "host0:/rtc_zero_log.txt"\n', self.probe)
+        self.assertIn("else ifeq ($(CASE),rtc-zero)\nTARGET = $(BUILD_DIR)/rtc_zero\n", self.makefile)
+        self.assertIn("ifeq ($(CASE),rtc-zero)\nLIBS += -lpsprtc\n", self.makefile)
         manifest = json.loads((Path(__file__).parent / "psp_oracle/manifest.json").read_text(encoding="utf-8"))
         entry = next(row for row in manifest["tests"] if row["id"] == spec.test_id)
         self.assertEqual(entry["apis"], calls)
@@ -18619,7 +18629,9 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                       self.makefile)
         stream = _campaign_stream(case, result=0x800001FE)
         self.assertEqual(parse_campaign_probe_output(stream, case).record_count, 9)
+        done = stream.rindex("result=0x00000000")
         for bad in (stream.replace(" out2=0x00000000", "", 1), stream.replace("PASS", "SKIP", 1),
+                    stream[:done] + stream[done:].replace("result=0x00000000", "result=0x00000001", 1),
                     stream.replace("PASS", "FAIL", 1), stream[:stream.rindex("NAKAGAWA_PSP_TEST")]):
             with self.assertRaises(ProtocolError):
                 parse_campaign_probe_output(bad, case)

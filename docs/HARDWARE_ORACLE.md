@@ -6641,7 +6641,7 @@ vfpu-prefix-rest-done
 
 ## Pending PSP-3000 measurement campaign
 
-The following fifty source-owned cases are in the PSP-3000 / 6.61 measurement
+The following source-owned cases are in the PSP-3000 / 6.61 measurement
 registry; the status column distinguishes measured, captured-only and pending evidence.
 Six were measured by the 2026-10-10 campaign on `f6ccfb33`; `ge-break-continue`
 was measured by its acceptance-eligible 2026-10-15 re-run on `c642039a` after two
@@ -6658,7 +6658,7 @@ built from `probe_hle_issues.c`, were observed from `da97b2c0` on 2026-10-24
 without a runner envelope, so they were not acceptance-eligible; `hle-intr-cells`
 was measured on 2026-10-29 from `77a1a5e3`, together with the new `intr-cause` (120), and
 `hle-issues-batch` on 2026-11-10 from `979c6a1dd`.
-These ten probes run as single launches outside the campaign queue
+These probes and `rtc-zero` (313) run as single launches outside the campaign queue
 (`CAMPAIGN_QUEUE_CASES`); the manifest distinguishes measured, captured and
 not-run states. Their parsers check record order, scalar fields and completion,
 not expected PSP values.

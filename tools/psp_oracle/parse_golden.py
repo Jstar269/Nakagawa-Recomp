@@ -5502,6 +5502,9 @@ def parse_campaign_probe_output(
                 )
     if campaign_case == GE_SOLID_TRIANGLE_CASE and require_complete:
         ge_solid_triangle_readback(sequence)
+    if campaign_case == "rtc-zero" and sequence.terminal_present:
+        if int(dict(sequence.results[spec.terminal_case].values)["result"], 16) != 0:
+            raise ProtocolError(f"{spec.test_id}: {spec.terminal_case} must have result zero")
     if campaign_case in HLE_MACHINERY_STATUS_CASES:
         for record in sequence.results.values():
             if record.status not in ("PASS", "SKIP"):

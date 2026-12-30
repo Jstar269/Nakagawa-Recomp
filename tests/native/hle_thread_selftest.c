@@ -39136,6 +39136,7 @@ static void test_rtc_time_t_add_years_resolution_autotest(void) {
     /* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655,
      * Core/HLE/sceRtc.cpp, sceRtcGetTime_t. Only the all-zero date takes this path. */
     uint32_t stops = sr_hle_test_unmodelled_stops();
+    rt_capture_begin();
     rtct_date(0, 0, 0, 0, 0, 0, 0);
     for (int i = 0; i < 2; i++) {
         MEM_W32(RTCT_OUT, 0xdeadbeefu); MEM_W32(RTCT_OUT + 4u, 0xa5a5a5a5u);
@@ -39144,16 +39145,23 @@ static void test_rtc_time_t_add_years_resolution_autotest(void) {
                    sr_hle_test_unmodelled_stops() == stops,
                "sceRtcGetTime_t writes one word for the all-zero date (PPSSPP)");
     }
+    expect(count_occurrences(rt_capture_end(), "PPSSPP-derived, not PSP-measured: sceRtcGetTime_t") == 1,
+           "sceRtcGetTime_t logs the derived answer once");
+    for (int i = 0; i < 7; i++) {
+        rtct_date(i == 0, i == 1, i == 2, i == 3, i == 4, i == 5, i == 6);
+        MEM_W32(RTCT_OUT, 0xdeadbeefu);
+        stops = sr_hle_test_unmodelled_stops();
+        rt_capture_begin();
+        (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
+        expect(strstr(rt_capture_end(), "UNSUPPORTED_IMPORT: sceRtcGetTime_t ") &&
+                   sr_hle_test_unmodelled_stops() == stops + 1u && MEM_R32(RTCT_OUT) == 0xdeadbeefu,
+               "sceRtcGetTime_t stops by name without writing when a single field is set");
+    }
+    rtct_date(0, 0, 0, 0, 0, 0, 0);
     stops = sr_hle_test_unmodelled_stops();
-    MEM_W32(RTCT_OUT, 0xdeadbeefu);
-    rtct_date(0, 0, 0, 0, 0, 0, 1);
-    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
-    rtct_date(0, 0, 0, 12, 34, 56, 0);
-    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
-    rtct_date(1, 0, 0, 0, 0, 0, 0);
-    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 3u && MEM_R32(RTCT_OUT) == 0xdeadbeefu,
-           "sceRtcGetTime_t stops without writing for other empty dates");
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, SR_GUEST_RAM_END - 15u, RTCT_OUT, 0u, 0u);
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, SR_GUEST_RAM_END - 3u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2u, "sceRtcGetTime_t refuses short spans");
 
     /* 1969-12-31 23:59:59 and the first second past 32 bits stopped here until PSP-SAFE-SCALAR-001
      * measured them (test_psp_measured_safe_scalar_rtc_20261117); a date before 1601, a microsecond
