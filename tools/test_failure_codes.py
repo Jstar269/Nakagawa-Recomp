@@ -1742,7 +1742,7 @@ class CitedRecordTests(unittest.TestCase):
         cited: dict[str, str] = {}
         for folder in ("src", "docs", "tests/native"):
             for path in sorted((ROOT / folder).rglob("*")):
-                if path.suffix in {".c", ".h", ".md", ".py", ".inc"}:
+                if path.suffix in {".c", ".h", ".md", ".py", ".inc", ".vert", ".frag", ".comp"}:
                     for record in re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")):
                         cited.setdefault(record, path.relative_to(ROOT).as_posix())
         self.assertIn("PSP-VFPU-PREFIX-004", cited)

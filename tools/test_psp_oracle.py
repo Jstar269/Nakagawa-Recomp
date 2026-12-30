@@ -26830,22 +26830,6 @@ class Record20261015Tests(unittest.TestCase):
                 compared += 1
         self.assertGreaterEqual(compared, 34)
 
-    def test_every_cited_measurement_is_in_the_register(self) -> None:
-        """A PSP-*-000 id in the sources, the pages or the native tests names a row of the manifest, but for these."""
-        elsewhere = {
-            "PSP-VFPU-001",                 # what src/rt/vfpu_oracle_host.c prints
-            "PSP-MPEG-001",                 # what the program of PSP-MPEG-YCBCR-001 prints
-            "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001", "PSP-REGISTRY-002", "PSP-THREAD-K0-001",  # rows of the page alone
-            "PSP-AT3-002", "PSP-AT3-003", "PSP-SAS-001",    # runs that only the code and its tests describe
-        }
-        cited: set[str] = set()
-        for folder in ("src", "docs", "tests/native"):
-            for path in (self.root / folder).rglob("*"):
-                if path.suffix in {".c", ".h", ".md", ".vert", ".frag", ".comp", ".py"} and path.is_file():
-                    cited |= set(re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")))
-        self.assertGreater(len(cited), 150)
-        self.assertEqual(cited - set(self.rows), elsewhere)
-
     def test_long_cases_are_not_stopped_in_the_middle(self) -> None:
         """The runner stops a case after its limit. These need more than the usual one, or end themselves later."""
         for case, seconds in (("sas-effect", 200), ("vfpu-prefix-rest", 90), ("hle-mpeg-csc16", 120),
