@@ -1309,18 +1309,17 @@ class TestReleaseDocumentation(unittest.TestCase):
 
         self.assertIn("PAC-MAN Championship Edition", glance)
         self.assertIn("#556", glance)
-        self.assertIn("#308", glance)
         for text in (readme, glance):
             self.assertNotIn("#285", text)
-        # #308 is stated as the current limit, not as coming work (no teasers in the README or in
-        # the table it links to): the row for any other game says where those games stand today
-        # and cites #308 itself.
+            self.assertNotIn("/issues/308)", text)  # closed; #6242 took its links out
+        # No teasers in the README or in the table it links to: the row for any other game says
+        # where those games stand today and links the counts of the whole library.
         other_games = [line for line in glance.splitlines() if line.startswith("| Any other PSP game |")]
         self.assertEqual(len(other_games), 1,
                          "docs/COMPATIBILITY.md, At a glance, needs exactly one 'Any other PSP game' row")
         self.assertIn("usually names what stops it", other_games[0])
         self.assertIn("Most are untested or have had only a first launch with no input", other_games[0])
-        self.assertIn("/issues/308)", other_games[0])
+        self.assertIn("(#whole-library)", other_games[0])
         for text in (readme, glance, quick_start):
             self.assertNotIn("in the works", text.lower())
         self.assertIn("START SETUP WIZARD", quick_start)
