@@ -3253,7 +3253,8 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
 static void turn_play_off_while_a_launch_begins(PlayerApp *app, const char *address,
                                                 const char *server) {
     char off_path[NK_MAX_PATH + 32];
-    const PlayerSettings before = app->settings;
+    static PlayerSettings before;
+    before = app->settings;
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
     assert(work);
     app->settings.local_play = address != NULL;
@@ -5911,7 +5912,8 @@ static void test_disc_check_after_add(void) {
         int index = player_app_find_added_game(other, &retail_game);
         assert(index >= 0 && other->games[index].disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
         char *before = read_text_file(path);
-        PlayerSettings settings = other->settings;
+        static PlayerSettings settings;
+        settings = other->settings;
         write_text_file(dat_path, "<datafile>");
         assert(!player_app_disc_list_change(other, dat_path));
         assert(strstr(other->disc_list_note, NK_DISC_DAT_NOT_DATAFILE));
@@ -14601,7 +14603,8 @@ static PlayerPlayOnline read_play_online_offer(PlayerApp *app, const char *user_
 static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, const char *media,
                                          const NkPackageBuildIdentity *older, const char *ace) {
     GameRecord *game = &app->games[0];
-    const PlayerSettings saved_settings = app->settings;
+    static PlayerSettings saved_settings;
+    saved_settings = app->settings;
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
     assert(work != NULL);
     g_fixture_ad_hoc = 3;
@@ -45359,7 +45362,8 @@ static void test_play_mode_render_scale(void) {
         for (int preset = 0; preset < 2; preset++) {
             app->settings.graphics_preset = preset ? PLAYER_PRESET_ULTRA : PLAYER_PRESET_CUSTOM;
             const int chosen = k_held[i].own ? k_held[i].own : preset ? 4 : k_held[i].chosen;
-            const PlayerSettings before = app->settings;
+            static PlayerSettings before;
+            before = app->settings;
             player_play_resolve(&app->settings, k_held[i].disc, &r);
             assert(r.on && r.render_scale == chosen);
             player_app_toggle_performance_mode(app);
@@ -46794,7 +46798,7 @@ static void test_graphics_preset_scale_refusal(void) {
 static void test_performance_mode(void) {
     static const PlayerPlayMode modes[] = {PLAYER_PLAY_AUTHENTIC, PLAYER_PLAY_ENHANCED,
                                            PLAYER_PLAY_ACE};
-    /* static: PlayerSettings is some 450 KB (see test_graphics_presets) */
+    /* static: PlayerSettings is some 780 KB (see test_graphics_presets) */
     static PlayerSettings chosen, expected;
     char path[NK_MAX_PATH], line[ACE_SPEC_MAX], plain_line[ACE_SPEC_MAX], note[512];
     PlayerPlayResolved r, plain;
@@ -46950,7 +46954,7 @@ static void test_graphics_presets(void) {
     char note[192];
     PlayerPlayResolved r, custom_r;
     NkRuntimeConfig config, custom_config;
-    /* static: PlayerSettings is some 450 KB, and three on the stack overflow Windows' 1 MB main stack */
+    /* static: PlayerSettings is some 780 KB, and three on the stack overflow Windows' 1 MB main stack */
     static PlayerSettings custom;
     assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
     snprintf(root, sizeof(root), "%s%cgraphics_preset_probe", cache_root, sep);
@@ -47497,7 +47501,7 @@ static void test_play_mode_twin_settings(void) {
 
 /* Contract 10.5: timing packages turn off both modes without changing the saved choice. */
 static void test_play_mode_smooth_motion(void) {
-    PlayerSettings settings;
+    static PlayerSettings settings;
     PlayerPlayResolved r;
     char line[192];
     player_app_settings_init_default(&settings);
@@ -47718,7 +47722,7 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
  * Enhanced and Ace, with each part at each of its values, every part off, and Ace with and
  * without its 60 FPS game logic, the line the player writes is the line the runtime accepts. */
 static void test_play_mode_line_parses_in_runtime(void) {
-    PlayerSettings settings;
+    static PlayerSettings settings;
     PlayerPlayResolved r;
     player_app_settings_init_default(&settings);
     player_play_resolve(&settings, "TEST93001", &r);
@@ -48035,7 +48039,7 @@ static void test_play_mode_upscale_settings(void) {
     assert(strstr(info->sentence, "AMD FSR 1 sharpens what you see and record") != NULL &&
            strstr(info->sentence, "Screenshots and save pictures don't change") != NULL);
 
-    PlayerSettings fresh;
+    static PlayerSettings fresh;
     player_app_settings_init_default(&fresh);
     assert(fresh.enhanced.part[PLAYER_PART_UPSCALE] == 0);
 
@@ -49990,7 +49994,8 @@ static void test_play_mode_title_page(void) {
      * preset Custom. */
     {
         const PlayerEnhancedPartInfo *upscale = player_enhanced_part(PLAYER_PART_UPSCALE);
-        const PlayerSettings kept = app->settings; /* leaving a preset keeps its values */
+        static PlayerSettings kept;
+        kept = app->settings; /* leaving a preset keeps its values */
         int shown;
         assert(upscale && upscale->value_count == 2);
         player_app_apply_graphics_preset(app, PLAYER_PRESET_MEDIUM);
@@ -52444,7 +52449,7 @@ static void test_add_to_steam_outcomes(void) {
  * line here. */
 static void test_play_mode_line_room(void) {
     char line[sizeof(((NkRuntimeConfig *)0)->ace_spec)], more[2u * ACE_SPEC_MAX], back[ACE_SPEC_MAX], why[64];
-    PlayerSettings settings;
+    static PlayerSettings settings;
     PlayerPlayResolved r;
     AceConfig c;
     assert(sizeof(line) == ACE_SPEC_MAX);
@@ -61078,7 +61083,8 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     char *old_code = capture_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", &had_code);
     char logs[NK_MAX_PATH], first[NK_MAX_PATH], text[512];
     size_t size = 0u;
-    const PlayerSettings settings = app->settings;
+    static PlayerSettings settings;
+    settings = app->settings;
     assert(nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs)));
 
     /* The space is there to read before the folder is, and reading it makes none. */
@@ -63293,7 +63299,7 @@ static int run_player_state_test(int argc, char **argv) {
     printf("[PLAYER_STATE_TEST] Subtest 9b: settings apply to the launch session\n");
     fflush(stdout);
     {
-        static PlayerSettings applied;   /* static: PlayerSettings is some 450 KB */
+        static PlayerSettings applied;   /* static: PlayerSettings is some 780 KB */
         memset(&applied, 0, sizeof(applied));
         player_app_settings_init_default(&applied);
         applied.resolution_scale = 2;
@@ -68454,7 +68460,7 @@ static int run_player_state_test(int argc, char **argv) {
                 "\"nickname_asked\": true, \"discord_presence\": true, "
                 "\"achievements_enabled\": true, \"download_cover_art\": true}";
             const size_t settings_len = strlen(test_settings_path);
-            PlayerSettings chosen;
+            static PlayerSettings chosen;
             NkRuntimeConfig config;
             assert(settings_len + sizeof(boot_suffix) <= sizeof(boot_path));
             memcpy(boot_path, test_settings_path, settings_len);
@@ -70971,7 +70977,8 @@ static int run_player_state_test(int argc, char **argv) {
         /* Launch 2 in the same process: same save root, and the child sees
            the savedata the first launch wrote. This one joins a Local play room. */
         assert(!rep->running_local_play);
-        const PlayerSettings without_room = rep->settings;
+        static PlayerSettings without_room;
+        without_room = rep->settings;
         rep->settings.local_play = true;
         snprintf(rep->settings.local_play_address, sizeof(rep->settings.local_play_address),
                  "192.168.1.20");
@@ -71148,7 +71155,7 @@ static int run_player_state_test(int argc, char **argv) {
            exactly as with Custom, and 1x whatever the Resolution row says (#6091); an Enhanced
            launch exports the preset's values. */
         {
-            static PlayerSettings kept;   /* static: PlayerSettings is some 450 KB */
+            static PlayerSettings kept;   /* static: PlayerSettings is some 780 KB */
             kept = rep->settings;
             char custom_display[256];
             rep->settings.resolution_scale = 2;
