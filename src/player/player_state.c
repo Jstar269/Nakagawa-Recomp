@@ -15622,7 +15622,7 @@ static void player_review_step(PlayerApp *app) {
         const GameRecord *game = &app->games[app->play_cursor++];
         if (!game->learn_from_play) continue;
         char root[NK_MAX_PATH], folder[NK_MAX_PATH], python[NK_MAX_PATH], cli[NK_MAX_PATH];
-        char log[NK_MAX_PATH];
+        char log[NK_MAX_PATH], tools[NK_MAX_PATH];
         if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
             !nk_launch_play_folder(root, game->disc_id, folder) ||
             !nk_launch_play_pending(folder, &app->play_review_lock)) return;
@@ -15631,8 +15631,10 @@ static void player_review_step(PlayerApp *app) {
         if (logged) (void)nk_remove_utf8(log);
         const char *args[] = {python, cli, "review-play", game->disc_id, "--user-data-root", root,
                               "--iso-path", game->iso_path, NULL};
-        if (!package_builder_find_cli(app->install_root, cli, sizeof(cli)) ||
-            !package_builder_find_python_in_root(app->install_root, root, python, sizeof(python)) ||
+        /* A packed ZIP's tools are where the first build unpacked them (#4266). */
+        if (!package_builder_report_root(app->install_root, root, tools, sizeof(tools)) ||
+            !package_builder_find_cli(tools, cli, sizeof(cli)) ||
+            !package_builder_find_python_in_root(tools, root, python, sizeof(python)) ||
             !nk_platform_spawn_tool(python, args, NULL, NULL, logged ? log : NULL, &app->play_review)) {
             nk_platform_file_lock_release(&app->play_review_lock);
             player_dev_log_add(app, "build", "Could not start the code path check.");
