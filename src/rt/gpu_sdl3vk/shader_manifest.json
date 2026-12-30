@@ -1,11 +1,11 @@
 {
   "compiler": {
-    "name": "glslc.exe",
+    "name": "glslc.EXE",
     "options": [
       "--target-env=vulkan1.1"
     ],
     "target_environment": "vulkan1.1",
-    "version": "shaderc v2026.5-rc1 v2026.4-24-ga990be0\nspirv-tools v2026.5 v2022.4-1469-gbae21b0e\nglslang 11.1.0-1690-gd1af4663\n\nTarget: SPIR-V 1.0"
+    "version": "shaderc v2026.4 v2026.4\nspirv-tools v2026.4 v2022.4-1347-gef96ed76\nglslang 11.1.0-1566-ge1b562a8\n\nTarget: SPIR-V 1.0"
   },
   "schema_version": 1,
   "shaders": [
@@ -32,11 +32,14 @@
         "SR_DST_INTERLOCK"
       ],
       "embedded": "psp_frag_rmw.inc",
-      "embedded_sha256": "741a2bf30019a49d7b602f3408419d4236b8cd780fdf82f40141c14476f0da7a",
+      "embedded_sha256": "26d152410b229126f6cedd4c15b523a1beb167cd04e344cd9fbc4dba86925a91",
+      "options": [
+        "-O"
+      ],
       "source": "shaders/psp.frag",
       "source_sha256": "620caff0e0461300b7b55335a57baea19dde895ecddcc650b67bf1d53132a172",
-      "spirv_bytes": 96360,
-      "spirv_sha256": "d8596585be21024f2771cc4a282dc9732302f1d584b8b5f2ff67e9f32fea7330",
+      "spirv_bytes": 86440,
+      "spirv_sha256": "53e58ba64eb9cf27f36123f8a9638826193ce0fa575f58240ff32abfe75f6dc1",
       "stage": "frag"
     },
     {

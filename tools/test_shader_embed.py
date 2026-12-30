@@ -238,7 +238,7 @@ class ShaderEmbedTests(unittest.TestCase):
         compiled: list[Path] = []
 
         def other_compile(glslc: str, source: Path, output: Path, gpu_dir: Path,
-                          defines: tuple[str, ...] = ()) -> bytes:
+                          defines: tuple[str, ...] = (), options: tuple[str, ...] = ()) -> bytes:
             compiled.append(source)
             return bytes(20)  # not the embedded module
 
@@ -303,7 +303,7 @@ class ShaderEmbedTests(unittest.TestCase):
             compiled: list[Path] = []
 
             def fail_if_called(glslc: str, source: Path, output: Path, gpu_dir: Path,
-                               defines: tuple[str, ...] = ()) -> bytes:
+                               defines: tuple[str, ...] = (), options: tuple[str, ...] = ()) -> bytes:
                 compiled.append(source)
                 return bytes(20)
 
@@ -330,7 +330,7 @@ class ShaderEmbedTests(unittest.TestCase):
             compiled = []
 
             def matching_compile(glslc: str, source: Path, output: Path, gpu_dir: Path,
-                                 defines: tuple[str, ...] = ()) -> bytes:
+                                 defines: tuple[str, ...] = (), options: tuple[str, ...] = ()) -> bytes:
                 compiled.append(source)
                 return embedded_by_source[source.resolve()]
 
@@ -366,13 +366,13 @@ class ShaderEmbedTests(unittest.TestCase):
         self.assertFalse(shader_embed.glslc_is_pinned({"compiler": {"version": "   "}}, ""))
         self.assertFalse(shader_embed.glslc_is_pinned({}, "anything"))
 
-    def test_recompile_passes_the_destination_read_define_to_the_variant(self) -> None:
+    def test_recompile_passes_the_define_and_the_option_to_the_variant(self) -> None:
         recorded = json.loads(shader_embed.MANIFEST.read_text(encoding="utf-8"))
-        calls: list[tuple[Path, tuple[str, ...]]] = []
+        calls: list[tuple[Path, tuple[str, ...], tuple[str, ...]]] = []
 
         def fake_compile(glslc: str, source: Path, output: Path, gpu_dir: Path,
-                         defines: tuple[str, ...] = ()) -> bytes:
-            calls.append((source, tuple(defines)))
+                         defines: tuple[str, ...] = (), options: tuple[str, ...] = ()) -> bytes:
+            calls.append((source, tuple(defines), tuple(options)))
             return bytes(4)
 
         with mock.patch.object(
@@ -383,8 +383,9 @@ class ShaderEmbedTests(unittest.TestCase):
             )
         self.assertIsNone(skipped)
         self.assertEqual(len(calls), len(shader_embed.SHADERS))
-        self.assertEqual([defines for source, defines in calls if source.name == "psp.frag"],
-                         [(), ("SR_DST_INTERLOCK",)])
+        self.assertEqual([(defines, options) for source, defines, options in calls
+                          if source.name == "psp.frag"],
+                         [((), ()), (("SR_DST_INTERLOCK",), ("-O",))])
         self.assertEqual(len(errors), len(shader_embed.SHADERS))
 
     def test_a_failing_recompile_is_a_named_error(self) -> None:
@@ -876,6 +877,10 @@ class Fsr3FrameGenerationShaderSetTests(unittest.TestCase):
 # SPV_EXT_fragment_shader_interlock).
 SPV_OP_CAPABILITY, SPV_OP_EXECUTION_MODE, SPV_OP_DECORATE, SPV_OP_VARIABLE = 17, 16, 71, 59
 SPV_OP_BEGIN_INTERLOCK, SPV_OP_END_INTERLOCK = 5364, 5365
+SPV_OP_FUNCTION = 54
+SPV_OP_FUNCTION_CALL = 57
+SPV_OP_IMAGE_READ = 98
+SPV_OP_IMAGE_WRITE = 99
 SPV_OP_ATOMIC_OR, SPV_OP_ATOMIC_XOR = 241, 242
 SPV_CAP_PIXEL_INTERLOCK = 5378
 SPV_MODE_EARLY_FRAGMENT_TESTS, SPV_MODE_PIXEL_ORDERED, SPV_MODE_PIXEL_UNORDERED = 9, 5366, 5367
@@ -963,6 +968,30 @@ class DstReadVariantTests(unittest.TestCase):
         atomics = [i for i, op in enumerate(ops) if op in (SPV_OP_ATOMIC_OR, SPV_OP_ATOMIC_XOR)]
         self.assertEqual(sorted(ops[i] for i in atomics), [SPV_OP_ATOMIC_OR, SPV_OP_ATOMIC_XOR])
         self.assertTrue(all(begin < i < end for i in atomics))
+        # So are the target's one load and one store.
+        images = [i for i, op in enumerate(ops) if op in (SPV_OP_IMAGE_READ, SPV_OP_IMAGE_WRITE)]
+        self.assertEqual([ops[i] for i in images], [SPV_OP_IMAGE_READ, SPV_OP_IMAGE_WRITE])
+        self.assertTrue(all(begin < i < end for i in images))
+
+    def test_variant_is_optimised(self) -> None:
+        """NVIDIA's compiler now and then crashes on the variant as glslc writes it without -O (#6291)."""
+        self.assertEqual(self.manifest_entry("psp_frag_rmw.inc").get("options"), ["-O"])
+        ops = [op for op, _ in spirv_instructions("psp_frag_rmw.inc")]
+        self.assertEqual((ops.count(SPV_OP_FUNCTION), ops.count(SPV_OP_FUNCTION_CALL)), (1, 0))
+        # The default module is not optimised, so the two counts do tell the two kinds apart.
+        self.assertNotIn("options", self.manifest_entry("psp_frag.inc"))
+        default = [op for op, _ in spirv_instructions("psp_frag.inc")]
+        self.assertGreater(default.count(SPV_OP_FUNCTION_CALL), 0)
+
+    def test_a_manifest_without_the_option_is_refused(self) -> None:
+        manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
+        for entry in manifest["shaders"]:
+            entry.pop("options", None)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "shader_manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            errors = shader_embed.verify(shader_embed.GPU_DIR, path)
+        self.assertEqual(errors, ["psp_frag_rmw.inc: recorded options differ from the build contract"])
 
 
 if __name__ == "__main__":

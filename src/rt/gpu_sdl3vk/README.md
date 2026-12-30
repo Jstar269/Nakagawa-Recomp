@@ -165,7 +165,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   per row and carries those ranges into every later render pass of the command buffer.
   On the interlock path (`VK_EXT_fragment_shader_interlock`
   with `fragmentShaderPixelInterlock` and `fragmentStoresAndAtomics`) such batches run
-  `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK`. Each fragment loads the
+  `psp_frag_rmw.inc`, `psp.frag` built with `-DSR_DST_INTERLOCK` and optimised (`-O`): NVIDIA's compiler
+  (driver 621.47) now and then crashed while it built the unoptimised one (#6291). Each fragment loads the
   target as a storage image, blends, and stores it inside a pixel-ordered interlock, so
   overlapping primitives match `ge.c`, and a stencil state that reads its own writes keeps its
   overlapping primitives in one batch (#3244; a depth-blind pair still splits, and a list that
