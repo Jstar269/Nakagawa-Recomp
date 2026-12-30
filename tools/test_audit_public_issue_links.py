@@ -50,6 +50,13 @@ class TestAuditPublicIssueLinks(unittest.TestCase):
                          "assets/bringup_report.schema.json"} <= failed)
         self.assertTrue(failed & set(hle_sources.RUNTIME_HLE_SOURCES))
 
+        for rel in hle_sources.RUNTIME_HLE_SOURCES:
+            path = self.repo_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("issue=4323\n", encoding="utf-8")
+        failed = {row[0] for row in stop_issue_findings(self.repo_path, issues) if not row[4]}
+        self.assertEqual(failed, set(hle_sources.RUNTIME_HLE_SOURCES))
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_path = pathlib.Path(self.temp_dir.name)

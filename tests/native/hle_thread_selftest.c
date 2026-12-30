@@ -6621,7 +6621,7 @@ static void test_fixed_library_modules(int own) {
         const char *log = rt_capture_end();
         char skipped[192];
         snprintf(skipped, sizeof(skipped), "PRX_MODULE_HOST_SKIPPED_STOP: sceKernelStopModule uid=0x%x "
-                 "start entry was host-skipped; stop entry not called (#280)", lib);
+                 "start entry was host-skipped; stop entry not called", lib);
         expect((strstr(log, skipped) != NULL) == !cases[i].runs &&
                    !strstr(log, "TRACE_STOPMODULE:"), "fixed library: stop reports a skipped start");
         expect(rt_lifecycle(sr_hle_test_unload_module, lib, 0, 0, 0) == lib &&
@@ -71959,17 +71959,17 @@ static void test_display_framebuf_latch(void) {
     expect(display_set(0x04000000u, 512, 3, 1) == 0u && display_set(0x04000000u, 512, 3, 0) == 0u,
            "SetFrameBuf goes back to the first frame");
     /* pspautotests display/pointers.expected covers NULL. Also check the runtime's span rule. */
-    rt_capture_begin();
     const uint32_t bad[] = { 0, SR_GUEST_RAM_END };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        rt_capture_begin();
         MEM_W32(out_stride, 99);
         MEM_W32(out_fmt, 98);
         expect(display_get(bad[i], out_stride, out_fmt, 0) == 0x80000103u &&
                MEM_R32(out_stride) == 99 && MEM_R32(out_fmt) == 98,
                "GetFrameBuf leaves stride and format alone without a writable address");
+        expect(count_occurrences(rt_capture_end(), "sceDisplayGetFrameBuf: invalid address pointer (0x80000103)") ==
+               (i == 0), "GetFrameBuf reports the null address once and stays quiet on the next refusal");
     }
-    expect(count_occurrences(rt_capture_end(), "sceDisplayGetFrameBuf: invalid address pointer (0x80000103)") == 1,
-           "GetFrameBuf names the two address refusals once");
     expect(display_get(SR_GUEST_RAM_END, 0, 0, 0) == 0x80000103u,
            "GetFrameBuf rejects an output pointer outside guest memory");
     expect(display_get(0, 0, 0, 2) == 0x80000107u,
