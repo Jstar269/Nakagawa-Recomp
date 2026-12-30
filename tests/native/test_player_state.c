@@ -3396,6 +3396,27 @@ static void test_log_report_has_the_newest_lines(void) {
     assert(length == strlen(small) && length < sizeof(small) && small[length - 1u] == '\n');
     snprintf(line, sizeof(line), "%s\n", newest);
     assert(strstr(small, line) && !strstr(small, oldest));
+
+    player_dev_log_add(app, "test", "/storage/emulated/0/Android/data/org.example.app/files/x.log");
+    player_dev_log_add(app, "test", "drive D:\\Morgan\\Backups\\x.zip");
+    player_dev_log_add(app, "test", "card /storage/ABCD-1234/Morgan/Backups/x.zip");
+    length = player_app_format_log_report(app, "v9.9", report, sizeof(report));
+    assert(length == strlen(report) && !strstr(report, "Morgan"));
+    assert(strstr(report, "  [test] /storage/emulated/0/Android/data/org.example.app/files/x.log\n"
+                          "  [test] drive <path>\n  [test] card <path>\n"));
+
+    /* Just enough for the newest line after redaction, then one byte short. */
+    const char tail[] = "Latest log lines:\n  [test] card <path>\n";
+    size_t base = player_app_format_error_report(app, "v9.9", report, sizeof(report));
+    size_t capacity = base + sizeof(tail);
+    assert(base && capacity <= sizeof(small));
+    length = player_app_format_log_report(app, "v9.9", small, capacity);
+    assert(length == capacity - 1u && !memcmp(small, report, base));
+    assert(strcmp(small + base, tail) == 0);
+    length = player_app_format_log_report(app, "v9.9", small, capacity - 1u);
+    assert(length == strlen(small) && !memcmp(small, report, base) && !strstr(small, "[test]"));
+    length = player_app_format_log_report(app, "v9.9", small, 8u);
+    assert(length == 7u && !strncmp(small, report, length) && small[length] == '\0');
     free(app);
     printf("[PLAYER_STATE_TEST] the log report holds the newest lines PASS\n");
 }
@@ -3751,6 +3772,18 @@ static const struct {
     const char *text;
     const char *expected;
 } k_report_path_vectors[] = {
+    /* Android shared storage, except the app's own folder at the root. */
+    {"", "", "", "from /storage/ABCD-1234/Morgan/Save 1.zip failed", "from <path> failed"},
+    {"", "", "", "/storage/emulated/12/Morgan/x", "<path>"},
+    {"", "", "", "{\"log\":\"open /sdcard/Morgan/x\"}", "{\"log\":\"open <path>\"}"},
+    {"", "", "", "/storage/emulated/0/Android/data/org.example.app/files/x",
+     "/storage/emulated/0/Android/data/org.example.app/files/x"},
+    {"", "", "", "/storage/card/Android/data/org.example.app/x, /sdcard/Morgan/y",
+     "/storage/card/Android/data/org.example.app/x, <path>"},
+    {"", "", "", "/sdcard/Morgan/Android/data/org.example.app/files/x", "<path>"},
+    {"", "", "", "/sdcard/Android/data/Morgan Saves/x", "<path>"},
+    {"", "", "", "Game/storage/card/x at 0x08801234, see https://example.invalid/sdcard/x",
+     "Game/storage/card/x at 0x08801234, see https://example.invalid/sdcard/x"},
     /* The folders below the user folder stay, in each spelling of it. */
     {"C:\\@U\\Synth", "Synth", "",
      "at C:\\@U\\Synth\\AppData\\Local\\x",
@@ -4198,6 +4231,14 @@ static void test_report_this_game(void) {
             assert(strstr(url, "Morgan") == NULL && strstr(url, "morgan") == NULL);
             assert(strstr(url, "Vale") == NULL && strstr(url, "vale") == NULL);
             assert(strstr(url, "%3Cpath%3E") != NULL);
+
+            outside_link.title_name = "Game/storage/card/x";
+            outside_link.problem = "0x08801234 at /storage/emulated/10/Morgan/x.iso failed";
+            assert(player_report_discussion_url(&outside_link, RP_HOME, user, NULL,
+                                                url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strstr(value, "Game/storage/card/x") && strstr(value, "0x08801234 at <path> failed"));
+            assert(!strstr(url, "Morgan"));
 
             /* #4489: machine name redaction matches report_bundle.redact_text: replaced as a
                whole word with <host> after the account name pass, leaving words that merely

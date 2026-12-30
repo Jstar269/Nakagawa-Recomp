@@ -127,6 +127,9 @@ _OUTSIDE_PATH_START = re.compile(
     r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))(?:"
     r"(?:(?:" + _DEVICE_PREFIX + r"|file:/+)?[A-Za-z]:|" + _DEVICE_PREFIX + r"[Uu][Nn][Cc]|"
     r"/mnt/[A-Za-z]|" + _UNC_HOST + r")[\\/]+"
+    # Shared storage, except the app's own folder directly under the storage root.
+    r"|/(?:sdcard|storage/(?:emulated/[0-9]+|(?!emulated/)[A-Za-z0-9_.-]+))/"
+    r"(?!Android/data/[A-Za-z][A-Za-z0-9_.]*(?:/|\Z))"
     # A user folder directly on the server is "\\NAS~" by now.
     r"|" + _UNC_HOST + r"(?=~))"
 )

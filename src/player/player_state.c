@@ -10985,6 +10985,32 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         cur += 2;
     } else if (strncmp(cur, "/mnt/", 5) == 0 && isalpha((unsigned char)cur[5])) {
         cur += 6;
+    } else if (*cur == '/') {
+        if (strncmp(cur, "/sdcard/", 8) == 0) {
+            cur += 8;
+        } else if (strncmp(cur, "/storage/", 9) == 0) {
+            cur += 9;
+            if (strncmp(cur, "emulated/", 9) == 0) {
+                cur += 9;
+                if (!isdigit((unsigned char)*cur)) return 0;
+                while (isdigit((unsigned char)*cur)) ++cur;
+            } else {
+                const char *card = cur;
+                while (isalnum((unsigned char)*cur) || *cur == '_' || *cur == '-' || *cur == '.') ++cur;
+                if (cur == card) return 0;
+            }
+            if (*cur != '/') return 0;
+            ++cur;
+        } else {
+            return 0;
+        }
+        /* Keep Android/data/<package>/ only directly under the storage root. */
+        if (strncmp(cur, "Android/data/", 13) == 0 && isalpha((unsigned char)cur[13])) {
+            const char *end = cur + 14;
+            while (isalnum((unsigned char)*end) || *end == '_' || *end == '.') ++end;
+            if (*end == '/' || !*end) return 0;
+        }
+        return (size_t)(cur - p);
     } else {
         size_t host = player_report_match_unc_host(cur);
         if (host == 0) return 0;
@@ -11211,9 +11237,10 @@ static void player_report_redact_onedrive(const char *in, char *out, size_t out_
 /* Copy details and the report link share one redaction, following the report ZIP's
    order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
    "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
-   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
-   UNC path as "<path>", the company in a One Drive folder's name too, then the account name as a
-   whole word as "<user>", then the machine name as a whole word as "<host>". */
+   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/,
+   Android shared storage or UNC path as "<path>", the company in a One Drive folder's
+   name too, then the account name as a whole word as "<user>", then the machine name
+   as a whole word as "<host>". */
 static bool player_report_redact(const char *in, const char *profile, const char *user,
                                  const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -11448,22 +11475,33 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
 
 size_t player_app_format_log_report(const PlayerApp *app, const char *version,
                                     char *out, size_t out_size) {
-    size_t used = player_app_format_error_report(app, version, out, out_size);
+    static const char heading[] = "Latest log lines:\n";
+    PlayerUserIdentity identity;
+    const char *profile, *user, *host;
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    size_t used = player_app_format_error_report_for(app, version, profile, user, host, out, out_size);
     const size_t count = player_dev_log_count(app);
-    size_t first = count, room;
-    if (used == 0u || count == 0u) return used;
-    player_report_append(out, out_size, &used, "", "Latest log lines:");
-    room = out_size - used - 1u;
-    while (first > 0u && count - first < PLAYER_LOG_REPORT_LINES) {
-        const size_t length = strlen(player_dev_log_line(app, first - 1u)) + 3u;
-        if (length > room) break;
-        room -= length;
-        --first;
+    if (!used || !count || out_size - used < sizeof(heading)) return used;
+
+    /* Build backwards in the spare room so each line is redacted just once. */
+    const size_t start = used + sizeof(heading) - 1u;
+    size_t first = out_size - 1u;
+    for (size_t i = 0; i < count && i < PLAYER_LOG_REPORT_LINES; ++i) {
+        char shown[PLAYER_DEV_LOG_LINE_MAX * 5u + 64u];
+        const char *line = player_dev_log_line(app, count - 1u - i);
+        if (!player_report_redact(line, profile, user, host, shown, sizeof(shown))) break;
+        size_t length = strlen(shown);
+        if (length + 3u > first - start) break;
+        first -= length + 3u;
+        memcpy(out + first, "  ", 2u);
+        memcpy(out + first + 2u, shown, length);
+        out[first + 2u + length] = '\n';
     }
-    for (; first < count; ++first) {
-        player_report_append(out, out_size, &used, "  ", player_dev_log_line(app, first));
-    }
-    return used;
+    if (first == out_size - 1u) return used;
+    memcpy(out + used, heading, sizeof(heading) - 1u);
+    out[out_size - 1u] = '\0';
+    memmove(out + start, out + first, out_size - first);
+    return start + (out_size - first - 1u);
 }
 
 /* ---- Report this game -------------------------------------------------------
