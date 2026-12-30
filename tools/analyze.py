@@ -3057,7 +3057,7 @@ def _keep_prologue_seeds(d):
 def _seed_overlay_methods(d, shadow, code_candidates):
     """Find short return methods in a fixed overlay's own tables (#6318).
 
-    Look past the traced code for consecutive pointers or {pointer, zero} pairs.
+    Look between and after the traced functions for consecutive pointers or {pointer, zero} pairs.
     Two distinct known frame entries must identify the run. Only use the final
     discovery, so withdrawn entries cannot vouch for a table or reappear through it.
     """
@@ -3065,9 +3065,6 @@ def _seed_overlay_methods(d, shadow, code_candidates):
     if len(frames) < 2:
         return
     lo, hi = d.ranges[0]
-    tail = max(d.covered) + 4
-    if tail >= hi:
-        return
     blocked = shadow | d.non_code
 
     def word_at(addr):
@@ -3078,9 +3075,9 @@ def _seed_overlay_methods(d, shadow, code_candidates):
         return None
 
     def result(w):
-        # Set v0 with a move (addu, or), a constant (addiu) or a field load (lw).
+        # Set v0 with a move (addu, or), a constant (addiu, ori) or a field load (lw).
         return w is not None and (w in (0x00001021, 0x00001025, 0x00801021, 0x00801025)
-                                  or w >> 16 in (0x2402, 0x8C82))
+                                  or w >> 16 in (0x2402, 0x3402, 0x8C82))
 
     def method_size(addr):
         # Check the whole body including the slot. Never trace past it into data.
@@ -3096,8 +3093,8 @@ def _seed_overlay_methods(d, shadow, code_candidates):
 
     pointers = {}
     sizes = {}
-    for site, target in _iter_code_words(d.elf, [(tail, hi)]):
-        if site in blocked or target & 3 or not lo <= target < site:
+    for site, target in _iter_code_words(d.elf, [(lo, hi)]):
+        if site in d.covered or site in blocked or target & 3 or not lo <= target < site:
             continue
         if target in frames:
             pointers[site] = target

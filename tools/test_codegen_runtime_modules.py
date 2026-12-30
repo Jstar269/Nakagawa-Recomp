@@ -1013,7 +1013,7 @@ class RuntimeModuleBoundaries(unittest.TestCase):
         # the next two follow returns, and the last is folded into a traced function.
         first, second = OVERLAY_LINK, OVERLAY_LINK + 40
         frame = [0x27BDFFF0, 0x03E00008, 0x27BD0010]
-        words = [*frame, 0, 0x03E00008, 0, 0x03E00008, 0x00001021,
+        words = [*frame, 0, 0x03E00008, 0, 0x03E00008, 0x34020001,
                  0x03E00008, 0x8C820000, *frame, 0x03E00008, 0]
         leaves = [first + off for off in (16, 24, 32, 52)]
         table = first + len(words) * 4
@@ -1075,11 +1075,11 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                 self.assertEqual(module.spans, [(first, first + 24)])
                 self.assertEqual(module.overlay_check_spans, tuple(module.spans))
 
-        # The same three pointers before the end of traced code are no table.
+        # A table between two functions counts too: that is where the program files of #6318 keep theirs.
         words = [*frame, *frame, 0, 0x03E00008, 0, *good, 0, *frame]
         module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
-        self.assertEqual(module.functions, [(first, 3), (second, 3), (first + 52, 3)])
-        self.assertFalse(in_ranges(leaf, module.spans))
+        self.assertEqual(module.functions, [(first, 3), (second, 3), (leaf, 2), (first + 52, 3)])
+        self.assertFalse(in_ranges(leaf + 8, module.spans))  # the table itself stays data
 
     def test_fixed_overlay_materialized_table_is_data(self):
         # The caller loads the table address. The table names a getter.
