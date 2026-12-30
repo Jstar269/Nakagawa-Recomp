@@ -1228,7 +1228,7 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
    for the same launch from playing; one whose process does not exist yet is told not to start
    that way, and counts as ended only once it is. No signal and no terminate goes to a process
    by a number alone: see "Whose number it is" (POSIX), "What a stop reaches" (Win32) and the
-   title's name check (Android) in the backends.
+   title's launch lock (Android) in the backends.
    A process that has not ended by then is not left at that: every NK_PLATFORM_FORCE_AGAIN_MS
    the next nk_platform_is_process_running that still sees it forces its end again (POSIX:
    SIGKILL; Win32: the job and the process are terminated), after the look, so only the
