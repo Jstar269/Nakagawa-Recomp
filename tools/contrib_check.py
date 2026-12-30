@@ -690,6 +690,7 @@ TREE_READER_HOSTED_ONLY: dict[str, str] = {
     "tools.test_prereq_fetcher": (
         "rglobs src, src/player and src/rt for a few of its tests (its TestNetworkEgressAllowlist class is "
         "in TREE_READER_TESTS); 39 s hosted"),
+    "tools.test_psp_oracle": "rglobs src and tests/native for one of its tests; 61 s hosted",
     "tools.test_public_ci_wiring": "lists the tracked names in src/rt for one of its tests; 15 s hosted",
     "tools.test_title_runtime_config": (
         "globs src/rt/*.c and tests/native/*.c for a few of its tests; 13 s hosted"),
