@@ -6022,6 +6022,31 @@ static void test_disc_check_after_add(void) {
         assert(translated_index >= 0);
     }
 
+    /* #6309: staging registers the new file before the disc check finishes. */
+    char moved[1024];
+    snprintf(moved, sizeof(moved), "%s%cmoved.iso", cache, sep);
+    for (int back = 0; back < 2; back++) {
+        const char *to = back ? translated_iso : moved;
+        assert(nk_rename_utf8(back ? moved : translated_iso, to) == 0);
+        app->inspecting_game = translated;
+        strcpy(app->inspecting_game.iso_path, to);
+        strcpy(app->inspecting_game.prepared_root, "staged");
+        app->inspecting_game.assets_staged = true;
+        app->inspecting_game.extracted_asset_count = 3u + back;
+        assert(player_app_register_staged_game(app, PLAYER_STAGE_TITLE_STAGED));
+        assert(player_app_disc_check_take(app, &item, &verified_elsewhere));
+        assert(nk_disc_verify_image(item.iso_path, data_root, NULL, item.disc_id,
+                                    verified_elsewhere, NULL, &check));
+        player_app_disc_check_finish(app, &check);
+        assert(app->game_count == 2 && nk_library_load(&loaded, path) == NK_OK && loaded.count == 2);
+        const GameRecord *saved = nk_library_find_by_key(&loaded, "TEST70021", check.digest.sha1);
+        assert(saved && !strcmp(saved->iso_path, to) && saved->assets_staged &&
+               saved->extracted_asset_count == 3u + back);
+        assert(nk_library_find_by_key(&loaded, "TEST70021", retail.sha1));
+    }
+    translated_index = player_app_find_added_game(app, &translated);
+    assert(translated_index >= 0);
+
     /* Removing one card plans no folder (they are the disc ID's, and the other
        image uses them) and takes only its own record. */
     PlayerRemovalPlan plan;

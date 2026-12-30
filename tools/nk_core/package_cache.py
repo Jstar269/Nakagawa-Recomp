@@ -1865,6 +1865,12 @@ def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> di
                 options["miss_seeds"] = len(seeds)
                 args.append(f"--miss-seeds-sha256={_digest(seeds)}")
                 continue
+            if token == "--code-capture-list" or token.startswith("--code-capture-list="):
+                path = next(lexer) if token == "--code-capture-list" else token.partition("=")[2]
+                for piece in code_capture.read_capture_list(repository_root / path):
+                    args.append(capture_key(code_capture.read_captures([piece])))
+                    count += 1
+                continue
             if token == "--code-capture":
                 capture_path = next(lexer)
             elif token.startswith("--code-capture="):
@@ -1877,6 +1883,8 @@ def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> di
             captures = code_capture.read_captures([repository_root / capture_path])
             args.append(capture_key(captures))
             count += 1
+    except code_capture.CaptureError as exc:
+        raise CodeCaptureCacheError(str(exc)) from exc
     except (OSError, ValueError, StopIteration) as exc:
         raise CodeCaptureCacheError("Could not read a code capture named in the build options.") from exc
 

@@ -70,7 +70,8 @@ named limit, when the package is built or when the game first starts
 1. Add the ISO: drag it into the player window, or click **START SETUP WIZARD**
    (on an empty library) or the **Add a disc image you own** card at the end of
    your games. Re-adding the same image can reuse the files already unpacked from it.
-   A different image with the same disc ID, revision and size is not necessarily the same copy.
+   If you move a disc image and add it again, the player and `bringup` keep one card once
+   the checksums match. Two images with the same disc ID but different checksums keep separate cards.
 2. The player reads the disc's own `PARAM.SFO` to find the game's title and disc ID.
    When it starts, the player also loads every title manifest in `<user data>/manifests`
    (up to 8, in alphabetical order), so a game described by a manifest you added

@@ -1278,7 +1278,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',"
+_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',\"`;"
 
 
 def _make_unsafe(rendered: str) -> bool:
@@ -2841,9 +2841,8 @@ def build_package(
             "a generated-code stage or cheat variant needs an empty dedicated output directory",
         )
     output_rendered = output_dir.as_posix()
-    # On Windows a folder above it gets another name (plain_names).
-    refused = output_dir.name if sys.platform == "win32" else output_rendered
-    if any(char in _MAKE_UNSAFE_PATH_CHARS for char in refused):
+    # A parent Make cannot read gets a separate build workspace below.
+    if any(char in _MAKE_UNSAFE_PATH_CHARS for char in output_dir.name):
         raise PackageRouteError(
             "PACKAGE_UNSUPPORTED_PATH",
             f"output-dir {output_rendered!r} contains characters the Make recipes cannot "

@@ -6886,7 +6886,9 @@ class TestBringupCaptureRounds(unittest.TestCase):
                                        reporter=argparse.Namespace(log=lambda _text: None))
             captures = nk_cli._package_code_captures(build, build_args.user_data_root)
             with nk_cli._code_captures_in_codegen_args(captures):
-                self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
+                args = os.environ.get("CODEGEN_USER_ARGS")
+                listing = Path(args.removeprefix("--code-capture-list=")) if args else None
+                self.build_user_args.append(listing.read_text(encoding="utf-8").splitlines() if listing else None)
             stage_observer("codegen", "START", 0)
             stage_observer("codegen", "PASS", 3)
             build_args.aot_stage_result = {"status": "REUSED", "reason": "NONE"}
@@ -6964,9 +6966,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
         return status, report
 
     def _translated(self, build_index):
-        user_args = self.build_user_args[build_index] or ""
-        return sorted(token.removeprefix("--code-capture=") for token in user_args.split()
-                      if token.startswith("--code-capture="))
+        return self.build_user_args[build_index] or []
 
     def test_a_run_without_a_capture_takes_one_round_unchanged(self):
         status, report = self._run([None])
@@ -7051,36 +7051,12 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["code_capture"]["stop"], "BRINGUP_CAPTURE_MISSING")
         self.assertIn("BRINGUP_CAPTURE_MISSING: round 1 stopped at", self.printed)
 
-    def test_a_capture_folder_with_a_space_is_named_by_its_short_form(self):
-        """CODEGEN_USER_ARGS reaches the codegen recipe unquoted, so a capture under a data
-        folder with a space is named by its 8.3 short form, never word-split."""
-        case_root = self.root / "data root" / "case"
-        capture_dir = (case_root / "work" / "user-data" / "cache" / "bringup" / "ULUS99998"
-                       / "captures")
-        short_dir = self.root / "DATARO~1" / "captures"
-
-        def short_form(path):
-            self.assertEqual(Path(path).resolve(), capture_dir.resolve())
-            return short_dir
-
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", side_effect=short_form):
+    def test_a_capture_folder_needs_no_short_name(self):
+        case_root = self.root / "data $x & # 雪" / "case"
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
             status, report = self._run([("wrote", self.CAPTURE_A), None], case_root=case_root)
         self.assertEqual(status, 0, report)
-        self.assertEqual(self.build_user_args[1], f"--code-capture={(short_dir / self.CAPTURE_A).as_posix()}")
-        self.assertEqual(self._translated(1), [(short_dir / self.CAPTURE_A).as_posix()])
-
-    def test_a_capture_folder_with_no_safe_name_is_a_named_codegen_failure(self):
-        # A space alone is quoted (test_package_cache); quotes do not help every other character.
-        case_root = self.root / "data & root" / "case"
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None), \
-                mock.patch.object(title_codegen_plan, "_plain_name", side_effect=lambda path: path):
-            status, report = self._run([("wrote", self.CAPTURE_A)], case_root=case_root)
-        self.assertEqual(status, 1)
-        # Round 2 never built with a split argument: only round 1's build ran.
-        self.assertEqual(self.build_user_args, [None])
-        self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
-        self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
-        self.assertIn("PACKAGE_UNSUPPORTED_PATH: code-capture folder", self.printed)
+        self.assertEqual(self._translated(1), [(self.capture_dir / self.CAPTURE_A).as_posix()])
 
     def test_a_damaged_capture_is_a_named_codegen_failure_not_a_build(self):
         """Bring-up checks its captures with the player's build rule (#4010): a file that does

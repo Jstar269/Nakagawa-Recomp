@@ -5751,7 +5751,7 @@ def _run_package_stages(st: Any) -> int:
     with _stopped_work_folders_removed(st.user_root):
         _package_extract(st)
         _package_identity(st)
-        with _code_captures_in_codegen_args(st.code_captures, seeds):
+        with _code_captures_in_codegen_args(st.code_captures, seeds, st.cache_dir):
             status = _run_package_build_stages(st)
         if status == 0 and _package_target(st.args) == "host" and folder is not None:
             (folder / "rebuild").unlink(missing_ok=True)
@@ -7079,16 +7079,27 @@ def _write_bringup_library_locked(user_root: Path, iso_path: Path, metadata, tit
         games = list(payload["games"])
     dat = _verification_dat(user_root) if digest is not None else None
     replaced = _library_record_to_replace(games, metadata.disc_id.upper(), digest, iso_path, dat)
-    # The player's own fields (prepared_root, is_prepared, assets_staged, status, the
-    # executable and extraction counts, last_played) describe the image a record holds.
-    # They are kept when the replaced record is shown to hold this same image (its
-    # SHA-1 matches); a record of other or unhashed bytes starts again.
+    # Keep the player's settings and history only for the same image.
     record: dict[str, Any] = {}
     if replaced is not None:
-        old = games.pop(replaced)
-        if digest is not None and digest.sha1 and \
-                isinstance(old, dict) and _library_content_sha1(old) == digest.sha1:
+        old = games[replaced]
+        if digest is not None and digest.sha1 and _library_content_sha1(old) == digest.sha1:
             record = dict(old)
+        # Staging can add the new path before the checksum finds the old one (#6309).
+        remove = {replaced}
+        if digest is not None and digest.sha1:
+            for index, staged in enumerate(games):
+                if (not isinstance(staged, dict) or staged.get("content_sha1")
+                        or str(staged.get("disc_id", "")).upper() != metadata.disc_id.upper()
+                        or not _library_same_path(staged, iso_path)):
+                    continue
+                remove.add(index)
+                if staged.get("assets_staged") is True:
+                    for field in ("prepared_root", "assets_staged", "extracted_asset_count",
+                                  "extracted_audio_count", "extracted_visual_count", "extracted_layout_count"):
+                        if field in staged:
+                            record[field] = staged[field]
+        games = [game for index, game in enumerate(games) if index not in remove]
     # The version of a content key (1 or 2), so an entry's key is never read as the other
     # kind; a disc keyed by its own ID records none.
     key_version = getattr(metadata, "disc_key_version", 0)
@@ -9154,54 +9165,6 @@ def _bringup_capture_stop(launch_output: str | None) -> str | None:
     return names[-1] if names else None
 
 
-# Between the quotes a name with a space gets, a double quote ends them and a backtick runs a command.
-_CAPTURE_PATH_SHELL_CHARS = '"`'
-
-
-def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
-    """``captures`` named so the Make recipes can carry them.
-
-    CODEGEN_USER_ARGS reaches the codegen recipe unquoted (mk/pipeline.mk), so a capture
-    folder under a data root with a space (a Windows profile folder whose user name has a space)
-    would be split into a truncated path and a stray argument. Such a folder is named by its
-    Windows 8.3 short form, as the planner names a spaced input directory it reads in place.
-    Where there is none, a name with only spaces stays, and _code_captures_in_codegen_args
-    quotes it; any other, one with a double quote or a backtick included, is refused by name
-    (title_codegen_plan.PackageRouteError, PACKAGE_UNSUPPORTED_PATH). The runtime names a capture
-    code_capture_<target>_<hash>.nkcap; a file in the folder whose own name is not safe is
-    refused the same way."""
-    import title_codegen_plan
-
-    def unquotable(name: str) -> bool:
-        return any(char in _CAPTURE_PATH_SHELL_CHARS for char in name)
-
-    named: dict[Path, Path] = {}
-    result = []
-    for path in captures:
-        if not (title_codegen_plan._make_unsafe(path.as_posix()) or unquotable(path.as_posix())):
-            result.append(path)
-            continue
-        title_codegen_plan._require_make_safe(Path(path.name), "code capture")
-        if path.parent not in named:
-            try:
-                named[path.parent] = title_codegen_plan._make_safe_directory(
-                    path.parent, "code-capture folder"
-                )
-            except title_codegen_plan.PackageRouteError:
-                if title_codegen_plan._make_unsafe(path.parent.as_posix().replace(" ", "")):
-                    raise
-                named[path.parent] = path.parent
-        safe = named[path.parent] / path.name
-        if unquotable(safe.as_posix()):
-            raise title_codegen_plan.PackageRouteError(
-                "PACKAGE_UNSUPPORTED_PATH",
-                f"code-capture folder or file {safe.as_posix()!r} has a double quote or a backtick "
-                "in its name, which the Make recipes cannot quote; move it to a location without them",
-            )
-        result.append(safe)
-    return result
-
-
 CODE_CAPTURE_INVALID = "PACKAGE_CODE_CAPTURE_INVALID"
 
 
@@ -9212,12 +9175,8 @@ def title_code_captures(user_root: Path, disc_id: str) -> list[Path]:
     The captures are the complete ``code_capture_*.nkcap`` files in the title's capture folder
     (bringup_capture_dir), sorted by name. Each must parse as a capture (tools/code_capture.py)
     and carry the name the runtime gives those bytes, ``code_capture_<target>_<FNV-1a 64 of the
-    bytes>.nkcap``. The build names each file in its codegen arguments, which the package cache
-    key holds, so the name has to stand for the content: then a new capture changes the key and
-    an unchanged set reuses the cached package. A damaged file, or one whose name does not match
-    its content, is refused by name (PACKAGE_CODE_CAPTURE_INVALID) and nothing is built; it is
-    never skipped. The returned paths are named so the Make recipes can carry them
-    (_bringup_make_safe_captures). Raises title_codegen_plan.PackageRouteError."""
+    bytes>.nkcap``. A damaged or misnamed file stops the build by name
+    (PACKAGE_CODE_CAPTURE_INVALID). The paths go in a list, outside the Make recipe."""
     import code_capture
     import title_codegen_plan
 
@@ -9241,37 +9200,47 @@ def title_code_captures(user_root: Path, disc_id: str) -> list[Path]:
                 f"(its contents would be named {expected}). Remove it from {folder}, then "
                 "build again.",
             )
-    return _bringup_make_safe_captures(captures)
+    return captures
 
 
 @contextlib.contextmanager
-def _code_captures_in_codegen_args(captures: list[Path], seeds: Path | None = None):
-    """Pass private files to codegen. The cache key uses their contents.
-    Quote spaces for Make and restore the caller's options after the build."""
+def _code_captures_in_codegen_args(captures: list[Path], seeds: Path | None = None,
+                                   work: Path | None = None):
+    """Keep the checked set fixed through both cache checks and translation."""
     if not captures and not seeds:
         yield
         return
-    previous = os.environ.get("CODEGEN_USER_ARGS")
-    names = [path.as_posix() for path in captures]
-    added = " ".join(f'--code-capture="{name}"' if " " in name else f"--code-capture={name}"
-                     for name in names)
-    if seeds:
-        import title_codegen_plan
+    import title_codegen_plan
+    from nk_core import plain_names
 
-        try:
-            name = _bringup_make_safe_captures([seeds])[0].as_posix()
-        except title_codegen_plan.PackageRouteError as exc:
-            raise PackageBuildError(f"{exc.code}: {exc}") from exc
-        option = f'--miss-seeds="{name}"' if " " in name else f"--miss-seeds={name}"
-        added = f"{added} {option}" if added else option
-    os.environ["CODEGEN_USER_ARGS"] = f"{previous} {added}" if previous else added
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("CODEGEN_USER_ARGS", None)
-        else:
-            os.environ["CODEGEN_USER_ARGS"] = previous
+    root = work or Path(tempfile.gettempdir())
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.ExitStack() as stack:
+        # Only the work folder reaches Make. Never put a user's path in shell quotes.
+        if (title_codegen_plan._make_unsafe(root.as_posix())
+                or title_codegen_plan._too_long_for_make(root.as_posix())):
+            try:
+                root = title_codegen_plan._resolve_make_safe_build_root(root / "captures")
+            except title_codegen_plan.PackageRouteError as exc:
+                raise PackageBuildError(f"{exc.code}: {exc}") from exc
+            stack.callback(plain_names.WORK_FOLDERS.remove, root)
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root)))
+        options = [os.environ.get("CODEGEN_USER_ARGS", "")]
+        if captures:
+            listing = folder / "captures.txt"
+            names = [path.absolute().as_posix() for path in captures]
+            for name in names:
+                if "\n" in name or "\r" in name:
+                    raise PackageBuildError(f"{CODE_CAPTURE_INVALID}: A file name has a line break: {name!r}")
+            _write_private_file(listing, "".join(f"{name}\n" for name in names).encode("utf-8"))
+            options.append(f"--code-capture-list={listing.as_posix()}")
+        if seeds:
+            snapshot = folder / "seeds.txt"
+            _write_private_file(snapshot, seeds.read_bytes())
+            options.append(f"--miss-seeds={snapshot.as_posix()}")
+        with _environment_overrides({"CODEGEN_USER_ARGS": " ".join(filter(None, options))}):
+            yield
 
 
 _CAPTURE_OUTCOME_TEXT = {

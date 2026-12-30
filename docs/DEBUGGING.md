@@ -750,8 +750,11 @@ build again. The file is never skipped or removed for you. The
 build log says how many captures it translates (`CODE_CAPTURES:`), and the package's cache metadata in
 `package.json` and `build-report.json` records the count as `codegen_options.code_captures`, which a
 build without captures leaves out. `nk_cli.py bringup` uses the same folder and the same check,
-always, and loops: every build translates each capture the folder holds (one `--code-capture=<file>` per capture in
-`CODEGEN_USER_ARGS`, so the package cache key changes with the set). When a launch stops at a capture
+on every round. Before the cache check, the build writes the checked set in name order to a private
+UTF-8 list, one absolute file path per line. Make passes `--code-capture-list=<file>` to the translator.
+The cache key is the same as for one `--code-capture=<file>` per piece. A new piece waits for the
+next build. The build also copies the merged seed file into its work folder for `--miss-seeds`.
+When a launch stops at a capture
 the build did not translate, it builds and launches again, up to `--capture-rounds N` rounds
 (default 4, at most 16). The report's `code_capture` field and the summary list every round. It
 gives counts and outcomes, never capture names. A title whose folder holds no capture and whose run

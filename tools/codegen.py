@@ -8210,7 +8210,7 @@ _USAGE = (
     "[--funcs-per-chunk=N] [--target-chunk-bytes=N] [--extra-span=LO,HI] "
     "[--extra-elf=ELF@BASE]... [--cfg-report=out.json] [--cfg-gate] "
     "[--stack-census] [--symbol-map=FILE] [--name-imports] [--backend=c|llvm] "
-    "[--miss-seeds=FILE] [--code-capture=PATH]...\n"
+    "[--miss-seeds=FILE] [--code-capture=PATH]... [--code-capture-list=FILE]\n"
     "       codegen.py --env-elf <out.c> [--base=HEX] [...]\n"
 )
 
@@ -8252,6 +8252,8 @@ def _command_line_parser():
     flag("--name-imports", "name each import stub after the function its NID imports")
     value("--backend", "c (default) or llvm (#330)")
     value("--miss-seeds", "a dispatch-miss seed list (tools/miss_seeds.py): extra function entries")
+    parser.add_argument("--code-capture-list", action="append", default=[], metavar="FILE",
+                        help="a UTF-8 list of captures, one full file path per line")
     parser.add_argument("--code-capture", action="append", default=[], metavar="PATH",
                         help="a code capture a run wrote (SR_CODE_CAPTURE), or a folder of them "
                              "(tools/code_capture.py, #1933)")
@@ -9338,6 +9340,11 @@ def _translate(argv):
         cli = _command_line_parser().parse_args([a for a in argv[1:] if a.startswith("--")])
     except SystemExit as exc:  # argparse has printed the usage and the unknown option
         raise _Refusal(exc.code, "") from None
+    try:
+        for path in cli.code_capture_list:
+            cli.code_capture.extend(code_capture.read_capture_list(path))
+    except code_capture.CaptureError as exc:
+        raise _Refusal(2, f"codegen: {exc}\n") from exc
 
     use_env_elf = cli.env_elf
     use_env_extra = cli.env_extra_elfs
