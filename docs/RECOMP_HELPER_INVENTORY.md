@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **680** (declared in `recomp.h`: 580)
-- reach class: emitter-reached 119, production-runtime-only 522, selftest-only 0, address-only 7, none 32
-- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 574
+- helpers: **687** (declared in `recomp.h`: 580)
+- reach class: emitter-reached 119, production-runtime-only 529, selftest-only 0, address-only 7, none 32
+- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 581
 
 ## Helpers
 
@@ -86,8 +86,10 @@ does not make this file stale. `--details` prints them to stdout.
 | `dispatch_try` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_try_with_boundary` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_validated_boundary_name` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `drop_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dump_dispatch_misses` | `rt/recomp.c` | no | address-only | `rt/recomp.c`: upstream_derived |
 | `dump_dispatch_trace` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `forget_reused_stacks` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `ge_capture_exit_due` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_capture_exit_set_deferred` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_framebuffer` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
@@ -139,6 +141,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `gui_toast` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `gui_window_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `live_frame` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `nk_ace_load_skip_wait` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `nk_ace_load_update` | `rt/ace.c` | yes | emitter-reached (direct) | `rt/ace.c`: project_authored_attested |
 | `prof_find` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -151,7 +154,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `resume_enter` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `resume_fatal` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `resume_refuse` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `resume_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `resume_step` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `saved_call` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sched_alarm_cancel` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_alarm_info` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_alarm_set` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -724,3 +729,5 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_window_title_sanitize` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_window_title_utf8_len` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_yield` | `rt/sched.c`, `rt/snapshot_runner.c`, `rt/verify_harness.c` | yes | emitter-reached (via `SR_YIELD`, via `SR_YIELD_PARK`) | `rt/sched.c`: upstream_derived; `rt/snapshot_runner.c`: project_authored_attested; `rt/verify_harness.c`: project_authored_attested |
+| `suspend_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `switched_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
