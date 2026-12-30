@@ -558,6 +558,9 @@ typedef struct {
     size_t title_count;
     size_t page_index;
     size_t page_size;
+    size_t first_visible; /* first without the icon cache's extra rows */
+    const struct NkUiImage *backdrop;
+    bool backdrop_shown;
     size_t columns;
     float card_height; /* zero for the roomy grid */
     size_t selected_index;

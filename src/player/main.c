@@ -12258,7 +12258,8 @@ static int player_open_window(PlayerRun *run) {
     /* Keep a useful minimum where the display permits it. On smaller displays
        the minimum shrinks to the available client area rather than covering
        the taskbar or extending onto a monitor that is no longer connected. */
-    SDL_SetWindowMinimumSize(run->window, minimum_width, minimum_height);
+    if (run->interactive_window)
+        SDL_SetWindowMinimumSize(run->window, minimum_width, minimum_height);
     run->window_frame_measured = !run->interactive_window;
     if (run->interactive_window && run->have_usable_bounds) {
         run->window_frame_measured = player_refit_to_actual_frame(

@@ -137,7 +137,8 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
         NkUiLayout head = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                             nk_overlay_fit(), compact ? 0.0f : NK_UI_SPACE_1);
         if (nk_ui_begin_container(ui, MENU_ID_HEAD, &head, NULL)) {
-            nk_ui_eyebrow(ui, MENU_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_MENU_EYEBROW));
+            nk_ui_text_role(ui, MENU_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_MENU_EYEBROW),
+                            NK_UI_TYPE_EYEBROW, theme->muted);
             if (nonempty(model->title_name) != NULL) {
                 NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
                 title.wrap = true;

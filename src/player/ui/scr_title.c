@@ -807,6 +807,14 @@ static void game_picture(NkUi *ui, NkUiId id, const NkUiImage *image, float w, f
         nk_ui_image_art(ui, id, sizing_fixed(w), sizing_fixed(h), &(NkUiImageArt){NULL,image,1});
 }
 
+static void game_players(NkUi *ui, const PlayerUiTitleModel *model) {
+    if (!model->online_players) return;
+    char line[NK_MAX_TITLE_LEN + 64u];
+    snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT), model->online_players,
+             safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME)));
+    nk_ui_text_role(ui, TITLE_ID_PLAYERS, line, NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->paper);
+}
+
 static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buffer, size_t cap) {
     const PlayerUiTitle *game = m->title;
     if (m->startup_stop) return NK_UI_STR(TITLE_STARTUP_STOP);
@@ -819,7 +827,10 @@ static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buff
     if (game->saves_move_active) return NK_UI_STR(TITLE_SAVES_MOVE_HEADING);
     if (game->build_preflight_message && *game->build_preflight_message)
         return game->build_preflight_message;
-    if (game->older_save_detail && *game->older_save_detail) return game->older_save_detail;
+    if (m->inbox_folder || game->queue_add_offered || game->queue_remove_offered ||
+        game->rebuild_offered || (game->package_state == PLAYER_UI_PACKAGE_READY &&
+        game->library_status_detail && *game->library_status_detail))
+        return safe_text(game->library_status_detail, package_state_text(m));
     if (m->render_notice_text && *m->render_notice_text) return m->render_notice_text;
     if (game->setting_up && game->setup_percent >= 0) {
         snprintf(buffer, cap, NK_UI_STR(LIBRARY_SETTING_UP), game->setup_percent);
@@ -830,12 +841,12 @@ static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buff
         return NK_UI_STR(GAME_SETUP);
     }
     if (game->package_notice && *game->package_notice) return game->package_notice;
-    if (game->queue_remove_offered && game->library_status_detail) return game->library_status_detail;
     if (game->primary_action == PLAYER_UI_PRIMARY_PLAY && game->last_played &&
         game->package_state == PLAYER_UI_PACKAGE_READY &&
         scr_last_played(ui, game->last_played, buffer, cap)) {
         return buffer;
     }
+    if (game->package_state == PLAYER_UI_PACKAGE_READY) return package_state_text(m);
     return safe_text(game->library_status, game->library_status_detail);
 }
 
@@ -848,7 +859,9 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
     bool mobile = p->portrait;
     bool play = game->primary_action == PLAYER_UI_PRIMARY_PLAY &&
                 game->package_state != PLAYER_UI_PACKAGE_MISSING;
-    bool build = game->primary_action == PLAYER_UI_PRIMARY_BUILD;
+    bool build = game->primary_action == PLAYER_UI_PRIMARY_BUILD ||
+                 (!game->primary_action_enabled && game->primary_action_label &&
+                  strcmp(game->primary_action_label, NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)) == 0);
     bool stall = m->stalled_game_notice_visible;
     bool pick = m->android_file_offered && !game->primary_action_enabled && !m->android_file_working;
     const char *verb = stall ? (m->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT) : NK_UI_STR(TITLE_STOP_GAME)) :
@@ -863,11 +876,28 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
              p->game_name, mobile ? 18 : 24, theme->paper, false);
     game_text(ui, GAME_ID(12), facts, room, p->caption+1, theme->muted);
     game_text(ui, GAME_ID(13), m->copy_label, room, p->caption, theme->muted);
+    if (game->older_save_detail && *game->older_save_detail)
+        game_text(ui, TITLE_ID_STATUS_PILL, game->library_status, room, p->caption, theme->muted);
     game_text(ui, GAME_ID(14), game_status(ui, m, status, sizeof(status)), room, p->body, theme->paper);
 
     if (game->setting_up && game->setup_percent >= 0)
         nk_ui_progress_bar(ui, GAME_ID(16), room, game->setup_percent / 100.f, 0);
-    if (m->startup_stop) game_text(ui, GAME_ID(17), m->startup_stop, room, p->caption, theme->muted);
+    if (m->startup_stop) {
+        nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW, NK_UI_STR(ERROR_DETAILS));
+        game_text(ui, GAME_ID(17), m->startup_stop, room, p->caption, theme->muted);
+    }
+    if (game->older_save_detail && *game->older_save_detail) {
+        nk_ui_eyebrow(ui, TITLE_ID_OLDER_SAVE, NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE));
+        game_text(ui, TITLE_ID_OLDER_SAVE_DETAIL, game->older_save_detail, room, p->body, theme->paper);
+    }
+    if (m->inbox_folder_shown && m->inbox_folder && *m->inbox_folder) {
+        NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        path.wrap = true;
+        nk_ui_text(ui, TITLE_ID_INBOX_FOLDER, nk_ui_text_break_path(ui, m->inbox_folder, &path, room), &path);
+    }
+    game_players(ui, m);
+    if (scr_import_line(ui, m->import_line, room))
+        result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, m->title_index, PLAYER_UI_PRIMARY_NONE);
 
     NkUiTextStyle label = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
     float option = p->options_width;
@@ -887,18 +917,24 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
             if (scr_command(ui, PLAYER_UI_ID_TITLE_STALL_STOP_GAME, p, SCR_NONE, verb, primary,
                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | NK_UI_BUTTON_NOT_DEFAULT, false))
                 result = action(PLAYER_UI_ACTION_STALL_STOP_GAME, m->title_index, PLAYER_UI_PRIMARY_NONE);
-        } else if (scr_command(ui, PLAYER_UI_ID_TITLE_PRIMARY, p, pick ? SCR_DEVICE :
+        } else if (scr_command(ui, pick ? PLAYER_UI_ID_TITLE_ANDROID_FILE : PLAYER_UI_ID_TITLE_PRIMARY,
+                        p, pick ? SCR_DEVICE :
                         play ? SCR_PLAY : build ? SCR_BOX : SCR_NONE, verb, primary,
-                        !enabled ? NK_UI_BUTTON_DISABLED : game->primary_action == PLAYER_UI_PRIMARY_STOP_GAME
+                        !enabled ? NK_UI_BUTTON_DISABLED : pick || game->primary_action == PLAYER_UI_PRIMARY_STOP_GAME
                             ? NK_UI_BUTTON_NOT_DEFAULT : NK_UI_BUTTON_PRIMARY, false) ||
                    (shortcut && enabled && !pick && (play || build)))
             result = action(pick ? PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE : PLAYER_UI_ACTION_PRIMARY,
                             m->title_index, game->primary_action);
         if (scr_command(ui, PLAYER_UI_ID_GAME_OPTIONS, p, SCR_MORE, NK_UI_STR(GAME_OPTIONS),
-                        option, 0, false) || nk_ui_take_event(ui, NK_UI_EV_OPTIONS, NULL))
+                        option, pick ? NK_UI_BUTTON_NOT_DEFAULT : 0, false) || nk_ui_take_event(ui, NK_UI_EV_OPTIONS, NULL))
             result = game_page(m, PLAYER_UI_GAME_OPTIONS);
         nk_ui_end_container(ui);
     }
+    /* An installed copy still needs a way to receive a newer export. */
+    if (!pick && m->android_file_offered && !m->android_file_working &&
+        scr_command(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, p, SCR_DEVICE, NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE),
+                    0, m->android_file_busy ? NK_UI_BUTTON_DISABLED : NK_UI_BUTTON_NOT_DEFAULT, true))
+        result = action(PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, m->title_index, PLAYER_UI_PRIMARY_NONE);
     bool queue = game->queue_add_offered || m->play_offer;
     if (stall && !m->startup_stop) {
         if (scr_command(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING, p, SCR_NONE,
@@ -988,7 +1024,7 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
             cell.padding_top = cell.padding_bottom = 12;
         } else if (i) cell.padding_left = p->gap;
         NkUiId id = link->id;
-        nk_ui_register_button(ui, id, NK_UI_BUTTON_NOT_DEFAULT);
+        nk_ui_register_button(ui, id, id == PLAYER_UI_ID_TITLE_SAVES ? 0 : NK_UI_BUTTON_NOT_DEFAULT);
         NkUiStyle style = {.fill_rgba = nk_ui_hovered(ui,id) ? theme->surface_high : 0};
         if (!nk_ui_begin_container(ui, id, &cell, &style)) continue;
         if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, NK_UI_PAGE_RADIUS);
@@ -1570,14 +1606,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 model->local_play_warning || model->local_play_line_blocked
                                     ? theme->warning : theme->accent_dark);
             }
-            /* How many people play this game online now (#5842). */
-            if (model->online_players > 0u) {
-                char line[NK_MAX_TITLE_LEN + 64u];
-                (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT),
-                               model->online_players,
-                               safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME)));
-                nk_ui_text_role(ui, TITLE_ID_PLAYERS, line, NK_UI_TYPE_BODY_S, theme->paper);
-            }
+            game_players(ui, model);
             /* Rated as not starting (#5355): building stays possible, so the page says right
                above the build button that the game may not start up yet. Not while that button
                is disabled: the game cannot be built then (#5511). */
@@ -2024,12 +2053,18 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         }
                         if (title->options_shown) {
                             const char *options = NK_UI_STR(TITLE_ENHANCED_OPTIONS);
+                            /* With no FPS switch following, Down belongs to the
+                               recording card even when Remove is closer in x. */
+                            NkUiId below = 0;
+                            if (!title->enhancement_shown && model->record_shown && model->record_enabled)
+                                below = model->build_unavailable ? PLAYER_UI_ID_TITLE_RECORD
+                                                                 : PLAYER_UI_ID_TITLE_LEARN;
                             nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, options, 0u));
                             if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, options,
                                                      NK_UI_BUTTON_NOT_DEFAULT |
                                                          (title->options_enabled ? 0u
                                                                                  : NK_UI_BUTTON_DISABLED),
-                                                     title_row_up(&up, &buttons), 0u)) {
+                                                     title_row_up(&up, &buttons), below)) {
                                 result = action(PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS,
                                                 model->title_index, PLAYER_UI_PRIMARY_NONE);
                             }
@@ -2123,7 +2158,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 if (!model->build_unavailable) {
                     if (nk_ui_toggle_between(ui, PLAYER_UI_ID_TITLE_LEARN, NK_UI_STR(TITLE_LEARN),
                                              model->learning, NK_UI_BUTTON_NOT_DEFAULT |
-                                             (model->record_enabled ? 0u : NK_UI_BUTTON_DISABLED), above, 0u))
+                                             (model->record_enabled ? 0u : NK_UI_BUTTON_DISABLED),
+                                             above, PLAYER_UI_ID_TITLE_RECORD))
                         result = action(PLAYER_UI_ACTION_TOGGLE_LEARN, model->title_index, PLAYER_UI_PRIMARY_NONE);
                     if (model->record_enabled) above = PLAYER_UI_ID_TITLE_LEARN;
                     nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_LEARN, TITLE_ID_RECORD_CARD);

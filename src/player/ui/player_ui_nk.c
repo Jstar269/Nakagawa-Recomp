@@ -267,7 +267,13 @@ struct PlayerUiNk {
     size_t game_picture;
     bool library_list, library_menu, library_jump, library_filters;
     PlayerUiFilter library_filter;
-    size_t library_preview;
+    /* The art rest: the card focus rests on and since when, and the game whose
+       picture is behind the library (SIZE_MAX: none) and when it stopped being
+       shown, so it is kept while it fades out. */
+    size_t rest_index;
+    double rest_since_s;
+    size_t backdrop_index;
+    double backdrop_hidden_s;
     PlayerUiTitle titles[PLAYER_UI_TITLE_CAP];
     /* The library grid in its sort order: indices into titles, no demos; while
        the find box is open, only the games that match. */
@@ -917,7 +923,8 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
        waits for focus (SDL_EVENT_WINDOW_FOCUS_GAINED) rather than assuming it. */
     player->window_unfocused =
         window != NULL && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0;
-    player->library_preview = SIZE_MAX;
+    player->rest_index = SIZE_MAX;
+    player->backdrop_index = SIZE_MAX;
     player->ace_offer_unseen = -1;
     player->window_seen = true;
     player->router =nk_ui_router_create();
@@ -1157,6 +1164,14 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
         return idle_ms;
     }
     wait_s = nk_ui_wait_s(player->ui, now_s, (double)idle_ms / 1000.0);
+    /* A rest still under way wakes the loop when it ends. Once it has ended the
+       picture's read is the art worker's: the loop polls about once a frame only
+       while a read runs or waits to start, so a disc with no picture never keeps
+       it from sleeping. */
+    if (player->rest_index != SIZE_MAX && player->rest_index != player->backdrop_index) {
+        double rest_s = player->rest_since_s + NK_UI_MOTION_ART_REST - now_s;
+        if (rest_s > 0.0 && rest_s < wait_s) wait_s = rest_s;
+    }
     /* The hidden moment and Love All's roll move every frame. */
     const double frame_s = nk_ui_frame_wait_s(player->ui, now_s);
     if (player->secret_animating && wait_s > frame_s) wait_s = frame_s;
@@ -4034,9 +4049,11 @@ int player_ui_nk_test_prompt_style(const PlayerUiNk *player) {
 }
 
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown) {
-    /* The library never requests PIC1. Report any unexpected request. */
-    if (shown) *shown = player && player->library_preview != SIZE_MAX;
-    return !player || player->library_preview == SIZE_MAX ? -1 : (int)player->library_preview;
+    if (shown != NULL) *shown = false;
+    if (player == NULL || player->backdrop_index == SIZE_MAX) return -1;
+    if (shown != NULL) *shown = player->backdrop_hidden_s >= player->rest_since_s &&
+                                player->rest_index == player->backdrop_index;
+    return (int)player->backdrop_index;
 }
 
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player) {
@@ -7424,13 +7441,12 @@ static void player_ui_note_shown(PlayerUiNk *player, size_t index) {
 }
 
 static void player_ui_title_art(PlayerUiNk *player, const PlayerApp *app, size_t index,
-                                bool want_picture) {
+                                bool want_picture, bool want_cover) {
     PlayerUiTitle *title = &player->titles[index];
     char cover_path[NK_MAX_PATH];
     const char *cover_arg = NULL;
-    player_ui_note_shown(player, index);
     if (title->art_kind != NK_UI_ART_NONE) return;
-    if (want_picture && !app->settings.performance_mode && app->settings.download_cover_art &&
+    if (want_cover && app->settings.download_cover_art &&
         app->cover_art_state[index] == PLAYER_COVER_CACHED &&
         player->cover_data_root[0] != '\0' &&
         nk_cover_art_cache_path(player->cover_data_root, app->games[index].content_sha1,
@@ -7583,7 +7599,6 @@ static void player_ui_library_focus_place_of(PlayerUiNk *player, const PlayerApp
 /* Request just the rows the scroller lays out, including its margin. */
 static void player_ui_library_page_art(PlayerUiNk *player, const PlayerApp *app,
                                        const PlayerUiLibraryModel *model) {
-    player->library_preview = SIZE_MAX;
     for (size_t i = 0; i < model->title_count; ++i)
         if (model->titles[i].is_demo) player_ui_note_shown(player, i);
     /* Fill visible slots before requesting any overscan. */
@@ -7594,9 +7609,50 @@ static void player_ui_library_page_art(PlayerUiNk *player, const PlayerApp *app,
     if (last > start + PLAYER_UI_ART_SLOTS) last = start + PLAYER_UI_ART_SLOTS;
     for (size_t i = start; i < last; ++i) {
         size_t index = model->grid[i];
-        player_ui_title_art(player, app, index, false);
-        if (model->titles[index].picture) player->library_preview = index;
+        player_ui_title_art(player, app, index, false, false);
+        /* Prefetch icons outside the viewport without scheduling disc checks there. */
+        if (i >= model->first_visible && i - model->first_visible < model->page_size)
+            player_ui_note_shown(player, index);
     }
+}
+
+static size_t player_ui_focused_title_index(NkUiId focused, size_t count);
+
+static void player_ui_library_backdrop(PlayerUiNk *player, const PlayerApp *app, size_t count,
+                                       double now_s, PlayerUiLibraryModel *model) {
+    size_t focused = player_ui_focused_title_index(nk_ui_focused(player->ui), count);
+    bool shown = false;
+    if (!model->list || model->performance || player_app_reduce_motion(app) || model->find_open ||
+        (focused < count && player->titles[focused].art_kind != NK_UI_ART_NONE)) {
+        focused = SIZE_MAX;
+    }
+    if (focused >= count) focused = SIZE_MAX;
+    if (focused != player->rest_index) {
+        player->rest_index = focused;
+        player->rest_since_s = now_s;
+    }
+    if (focused != SIZE_MAX && now_s - player->rest_since_s >= NK_UI_MOTION_ART_REST) {
+        player_ui_title_art(player, app, focused, true, false);
+        if (player->titles[focused].picture != NULL) {
+            player->backdrop_index = focused;
+            shown = true;
+        }
+    }
+    if (player->backdrop_index >= count) {
+        player->backdrop_index = SIZE_MAX;
+        return;
+    }
+    if (shown) {
+        player->backdrop_hidden_s = now_s;
+    } else if (now_s - player->backdrop_hidden_s > NK_UI_MOTION_SLOW + 0.1) {
+        player->backdrop_index = SIZE_MAX;   /* faded out */
+        return;
+    }
+    /* Asked for every frame it is drawn, so the cache keeps it through the fade. */
+    player_ui_title_art(player, app, player->backdrop_index, true, false);
+    model->backdrop = player->titles[player->backdrop_index].picture;
+    model->backdrop_shown = shown;
+    if (model->backdrop == NULL) player->backdrop_index = SIZE_MAX;
 }
 
 static size_t player_ui_focused_title_index(NkUiId focused, size_t count) {
@@ -8752,6 +8808,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_library_window(player->ui, &view, jump);
         player_ui_library_page_art(player, app, &view);
         PlayerUiLibraryModel model = view;
+        player_ui_library_backdrop(player, app, count, now_s, &model);
         model.online_players = online_players;
         model.online_nakagawa = online != NULL ? online->nakagawa : 0u;
         model.sort_label = player_library_sort_label(app->settings.library_sort);
@@ -8951,8 +9008,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.copy_label = player_app_image_label(app, index);
             model.performance = app->settings.performance_mode;
             model.music = player_app_launcher_game_music_on(app);
+            player_ui_note_shown(player, (size_t)index);
             player_ui_title_art(player, app, (size_t)index,
-                                !model.performance || model.page == PLAYER_UI_GAME_PICTURES);
+                                !model.performance || model.page == PLAYER_UI_GAME_PICTURES, true);
             model.title = &player->titles[index];
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {

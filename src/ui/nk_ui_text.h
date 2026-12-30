@@ -42,6 +42,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 
 #define NK_UI_EN_SETTINGS_LARGEST "Largest"
 #define NK_UI_EN_DATE_THIS_DAY "Today"
+#define NK_UI_EN_DATE_IN_SENTENCE_TODAY "today"
+#define NK_UI_EN_DATE_IN_SENTENCE_YESTERDAY "yesterday"
 #define NK_UI_EN_DATE_PREVIOUS_DAY "Yesterday"
 #define NK_UI_EN_DATE_WITH_CLOCK "%s, %s"
 #define NK_UI_EN_DATE_SECONDS_24 "%02d:%02d:%.2s"

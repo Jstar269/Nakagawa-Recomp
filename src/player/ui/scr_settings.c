@@ -2162,8 +2162,11 @@ static void settings_enhanced_details(NkUi *ui, const SettingsEnhancedDetail *de
     NkUiLayout panel = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width), sizing_grow(),
                                    NK_UI_SPACE_1);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
-    NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_HEADING, theme->paper);
-    NkUiTextStyle value = nk_ui_type(NK_UI_TYPE_BODY,
+    /* Long folder names still need room below the heading at large text sizes. */
+    bool narrow = width < 300 * nk_ui_text_scale(ui);
+    NkUiTextStyle name = nk_ui_type(narrow ? NK_UI_TYPE_LABEL : NK_UI_TYPE_HEADING, theme->paper);
+    name.wrap = true;
+    NkUiTextStyle value = nk_ui_type(narrow ? NK_UI_TYPE_CAPTION : NK_UI_TYPE_BODY,
                                      detail->value_muted ? theme->muted : theme->paper);
     NkUiTextStyle sentence = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
     /* The text's column: the panel less its padding, the gap and the thumb's track. The
@@ -2171,7 +2174,7 @@ static void settings_enhanced_details(NkUi *ui, const SettingsEnhancedDetail *de
     const float column = width - NK_UI_SPACE_4 - ENHANCED_BOX_PAD - NK_UI_SPACE_1 -
                          ENHANCED_SCROLLBAR_ROOM;
     NkUiLayout body = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column), sizing_grow(),
-                                  NK_UI_SPACE_3);
+                                  narrow ? NK_UI_SPACE_1 : NK_UI_SPACE_3);
     /* As tall as the row it shares with the list box, which only that box sizes. */
     panel.height.kind = NK_UI_SIZE_PERCENT;
     panel.height.value = 1.0f;

@@ -876,7 +876,7 @@ static void test_mark_a_problem(void) {
             model.can_mark = true;
             nk_ui_focus(ui, NK_OVERLAY_ID_MARK);
             (void)settle(ui, &state, &model);
-            CHECK(frame_has_text(ui, &state, &model, "MARK A PROBLEM HERE"), "the menu offers a mark");
+            CHECK(frame_has_text(ui, &state, &model, "Mark a problem here"), "the menu offers a mark");
             action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
             CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MARK,
                   "the entry asks what went wrong first");
@@ -1012,7 +1012,8 @@ static void test_running_game(void) {
                       !frame_has_text(ui, &state, &model, "Resume"),
                   "no page over a running game speaks of a pause");
             CHECK(screens[i] == NK_OVERLAY_SCREEN_QUIT ||
-                      frame_has_text(ui, &state, &model, "GAME STILL RUNNING"),
+                      frame_has_text(ui, &state, &model, screens[i] == NK_OVERLAY_SCREEN_MENU
+                                                           ? "Game still running" : "GAME STILL RUNNING"),
                   "the page says that the game runs");
         }
     }
@@ -1020,7 +1021,7 @@ static void test_running_game(void) {
     model.pad_connected = true;
     nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
     CHECK(frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_MENU_HINT_RUNNING), "the menu says why");
-    CHECK(frame_has_text(ui, &state, &model, "NOT IN A ROOM"), "the VRAM viewer's entry says why it is off");
+    CHECK(frame_has_text(ui, &state, &model, "VRAM viewer \xC2\xB7 not in a room"), "the VRAM viewer's entry says why it is off");
     (void)settle(ui, &state, &model);
     nk_ui_focus(ui, NK_OVERLAY_ID_VRAM);
     (void)settle(ui, &state, &model);

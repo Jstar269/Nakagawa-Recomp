@@ -236,6 +236,7 @@ void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump) 
     model->card_height = s.height;
     model->page_size = s.rows * s.columns;
     model->first = model->page_index * model->page_size;
+    model->first_visible = model->first;
     model->visible = model->page_size;
     if (!model->performance) {
         NkUiScrollState scroll = {0};
@@ -247,6 +248,7 @@ void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump) 
         size_t last = rows > s.rows ? rows - s.rows : 0;
         if (row > last) row = last;
         if (jump) nk_ui_scroll_to(ui, LIBRARY_ID_BODY, row * pitch);
+        model->first_visible = row * s.columns;
         model->first = (row > 0 ? row - 1 : 0) * s.columns;
         model->visible += 3 * s.columns;
     } else if (jump) {
@@ -794,7 +796,8 @@ static int month_days(int year, int month) {
     return days[month-1] + (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
 }
 
-bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const char *seconds) {
+static bool format_date(NkUi *ui, const char *stamp, char *out, size_t cap, const char *seconds,
+                        bool in_sentence) {
     static const char *const months[] = {
         NK_UI_STR(DATE_JANUARY), NK_UI_STR(DATE_FEBRUARY), NK_UI_STR(DATE_MARCH),
         NK_UI_STR(DATE_APRIL), NK_UI_STR(DATE_MAY), NK_UI_STR(DATE_JUNE),
@@ -818,7 +821,10 @@ bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const ch
         y == now->year && m == now->month && d + 1 == now->day;
     char day[64];
     if (today || yesterday) {
-        snprintf(day, sizeof(day), "%s", today ? NK_UI_STR(DATE_THIS_DAY) : NK_UI_STR(DATE_PREVIOUS_DAY));
+        const char *relative = in_sentence
+            ? (today ? NK_UI_STR(DATE_IN_SENTENCE_TODAY) : NK_UI_STR(DATE_IN_SENTENCE_YESTERDAY))
+            : (today ? NK_UI_STR(DATE_THIS_DAY) : NK_UI_STR(DATE_PREVIOUS_DAY));
+        snprintf(day, sizeof(day), "%s", relative);
     } else if (y == now->year) {
         snprintf(day, sizeof(day), NK_UI_STR(DATE_DAY), months[m - 1], d);
     } else {
@@ -843,6 +849,10 @@ bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const ch
     return true;
 }
 
+bool scr_local_date(NkUi *ui, const char *stamp, char *out, size_t cap, const char *seconds) {
+    return format_date(ui, stamp, out, cap, seconds, false);
+}
+
 const char *scr_date_label(NkUi *ui, const char *stamp) {
     char text[96];
     /* Disc-list headers may append a time with hyphens. A version without
@@ -865,7 +875,7 @@ const char *scr_date_label(NkUi *ui, const char *stamp) {
 
 bool scr_last_played(NkUi *ui, const char *stamp, char *out, size_t cap) {
     char date[96];
-    if (!scr_local_date(ui, stamp, date, sizeof(date), NULL)) return false;
+    if (!format_date(ui, stamp, date, sizeof(date), NULL, true)) return false;
     snprintf(out, cap, NK_UI_STR(LIBRARY_LAST_PLAYED), date);
     return true;
 }
@@ -897,7 +907,7 @@ static PlayerUiAction library_launch(NkUi *ui, const PlayerUiLibraryModel *model
         status = last;
     } else if (play && scr_last_played(ui, game->last_played, last, sizeof(last))) {
         status = last;
-    } else if (play) status = game->disc_id;
+    } else if (play || game->older_save_detail) status = game->disc_id;
     NkUiLayout dock = layout_make(stack ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
         sizing_grow(), solo ? sizing_fit() : sizing_fixed(p->launch), p->portrait ? 8 : 20);
     dock.align_y = NK_UI_ALIGN_CENTER;
@@ -1028,7 +1038,7 @@ static PlayerUiAction library_heading(NkUi *ui, const PlayerUiLibraryModel *m,
     bool phone = p->portrait;
     bool paged = m->performance && games > m->page_size;
     bool many = (m->game_total ? m->game_total : games) > 3 || m->filter;
-    bool view = many && !m->find_open && (!phone || room >= 370);
+    bool view = (many || games) && !m->find_open && (!phone || room >= 370);
     char count[128];
     if (m->find_open) {
         snprintf(count, sizeof(count), NK_UI_STR(LIBRARY_FILTERED_TITLE_COUNT), games,
@@ -1260,6 +1270,9 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
     UiKeyboardPad find_pad = {0};
     nk_ui_page_background(ui, LIBRARY_ID_WAVES, (NkUiRect){0,0,width,height}, theme->surface,
                           NULL, !model->performance);
+    if (model->list && model->backdrop)
+        (void)nk_ui_backdrop(ui, LIBRARY_ID_BACKDROP, (NkUiRect){0,0,width,height},
+                             model->backdrop, model->backdrop_shown);
     NkUiLayout layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
     if (!nk_ui_begin_container(ui, LIBRARY_ID_ROOT, &layout, NULL)) return result;
     if (model->filters) {
@@ -1367,7 +1380,9 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                         tile.status_word = title->library_status;
                         tile.badge = title->badge;
                         tile.badge_right = title->play_badge;
-                        if (title->render_notice && *title->render_notice)
+                        if (title->older_save_detail && *title->older_save_detail)
+                            tile.note_badge = NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
+                        else if (title->render_notice && *title->render_notice)
                             tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
                         tile.art = (NkUiArtKind)title->art_kind;
                         tile.icon = title->icon;

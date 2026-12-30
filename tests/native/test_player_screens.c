@@ -18119,6 +18119,14 @@ static void test_game_home(void) {
     PlayerUiAction a = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &m);
     CHECK(a.kind == PLAYER_UI_ACTION_PRIMARY && a.title_index == 7 &&
           a.primary == PLAYER_UI_PRIMARY_PLAY, "Play hands off the resolved game");
+    m.android_file_offered = true;
+    a = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID_FILE, &m);
+    CHECK(a.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && a.title_index == 7,
+          "an installed game accepts a replacement export for this copy");
+    m.android_file_busy = true;
+    a = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID_FILE, &m);
+    CHECK(a.kind == PLAYER_UI_ACTION_NONE, "a busy file picker cannot start another import");
+    m.android_file_busy = m.android_file_offered = false;
     a = activate_title_button(PLAYER_UI_ID_TITLE_ACE, &m);
     CHECK(a.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE && a.title_index == 7,
           "play mode changes on the selected copy");
@@ -26468,7 +26476,9 @@ static void test_local_dates(void) {
     now->twelve_hour = true;
     char out[128];
     CHECK(scr_last_played(ui, "2026-12-29 22:11", out, sizeof(out)) &&
-          !strcmp(out, "Last played Today, 10:11 PM"), "same local day uses the local clock");
+          !strcmp(out, "Last played today, 10:11 PM"), "same local day uses the local clock");
+    CHECK(scr_last_played(ui, "2026-12-28 22:11", out, sizeof(out)) &&
+          !strcmp(out, "Last played yesterday, 10:11 PM"), "relative days in a sentence use lower case");
     CHECK(scr_local_date(ui, "2026-12-28 00:11", out, sizeof(out), NULL) &&
           !strcmp(out, "Yesterday, 12:11 AM"), "midnight belongs to the previous calendar day");
     CHECK(scr_local_date(ui, "2026-12-29 12:00", out, sizeof(out), "42") &&
