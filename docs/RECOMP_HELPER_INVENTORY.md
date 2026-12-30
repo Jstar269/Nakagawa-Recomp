@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **687** (declared in `recomp.h`: 580)
-- reach class: emitter-reached 119, production-runtime-only 529, selftest-only 0, address-only 7, none 32
-- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 581
+- helpers: **688** (declared in `recomp.h`: 580)
+- reach class: emitter-reached 119, production-runtime-only 530, selftest-only 0, address-only 7, none 32
+- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 582
 
 ## Helpers
 
@@ -156,6 +156,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `resume_refuse` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `resume_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `resume_step` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `retire_reused_stack` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `saved_call` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sched_alarm_cancel` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_alarm_info` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
