@@ -6665,6 +6665,7 @@ not expected PSP values.
 
 | Case | Evidence id | Hardware status | Contract being measured |
 | --- | --- | --- | --- |
+| `rtc-zero` | `PSP-RTC-ZERO-001` | `NOT_RUN` | #6326, case 313. `sceRtcGetTime_t` for 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 at 12:34:56. The all-zero date also goes to Time64, GetTick, CheckValid and GetDosTime. pspautotests `tests/rtc/convert.expected` already records GetWin32FileTime for that date. |
 | `kernel-alarm` | `PSP-ALARM-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Alarm creation with a null handler and zero clock; alarm-table exhaustion capped at 1024 pending alarms; cancel after one-shot fire, repeat cancel, unknown UID; handler-return re-arm base; interrupt state and a bounded blocking call in an alarm handler. |
 | `thread-scheduler` | `PSP-THREAD-003` | `MEASURED` (2026-10-10, `f6ccfb33`) | Suspend UID 0 and self; resume UID 0; invalid ready-queue priority; ready-thread ordering after rotation; a timed wait expiring while its thread is suspended. |
 | `wait-outcomes` | `PSP-WAIT-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Semaphore and event-flag signal/cancel before the timeout deadline, followed by dispatch after that deadline. |

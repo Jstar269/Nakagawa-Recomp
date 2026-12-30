@@ -39132,11 +39132,34 @@ static void test_rtc_time_t_add_years_resolution_autotest(void) {
     rtct_date(1970u, 1u, 1u, 0u, 0u, 0u, 0u);
     expect(td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u && MEM_R32(RTCT_OUT) == 0u,
            "sceRtcGetTime_t writes 0 for the epoch");
+
+    /* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655,
+     * Core/HLE/sceRtc.cpp, sceRtcGetTime_t. Only the all-zero date takes this path. */
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    rtct_date(0, 0, 0, 0, 0, 0, 0);
+    for (int i = 0; i < 2; i++) {
+        MEM_W32(RTCT_OUT, 0xdeadbeefu); MEM_W32(RTCT_OUT + 4u, 0xa5a5a5a5u);
+        expect(td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u &&
+                   MEM_R32(RTCT_OUT) == 0x7e0209edu && MEM_R32(RTCT_OUT + 4u) == 0xa5a5a5a5u &&
+                   sr_hle_test_unmodelled_stops() == stops,
+               "sceRtcGetTime_t writes one word for the all-zero date (PPSSPP)");
+    }
+    stops = sr_hle_test_unmodelled_stops();
+    MEM_W32(RTCT_OUT, 0xdeadbeefu);
+    rtct_date(0, 0, 0, 0, 0, 0, 1);
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
+    rtct_date(0, 0, 0, 12, 34, 56, 0);
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
+    rtct_date(1, 0, 0, 0, 0, 0, 0);
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3u && MEM_R32(RTCT_OUT) == 0xdeadbeefu,
+           "sceRtcGetTime_t stops without writing for other empty dates");
+
     /* 1969-12-31 23:59:59 and the first second past 32 bits stopped here until PSP-SAFE-SCALAR-001
      * measured them (test_psp_measured_safe_scalar_rtc_20261117); a date before 1601, a microsecond
      * out of range, (2025, 13, 1), which is not one of the measured dates, and a NULL pointer are
      * still not measured. */
-    uint32_t stops = sr_hle_test_unmodelled_stops();
+    stops = sr_hle_test_unmodelled_stops();
     rtct_date(1600u, 12u, 31u, 23u, 59u, 59u, 0u);
     (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
     rtct_date(2025u, 13u, 1u, 0u, 0u, 0u, 0u);
@@ -39731,7 +39754,7 @@ static void test_psp_measured_safe_scalar_rtc_20261117(void) {
     rtct_date(2024, 1, 0, 0, 0, 0, 1u);   /* rtc-time-day-0 with a microsecond of 1 */
     (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 18u,
-           "sceRtcGetTime_t still stops by name on every date with a field out of range but the seven measured");
+           "sceRtcGetTime_t stops by name on all 18 unmeasured dates above");
 
     /* sceRtcTickAddYears: the last measured source is 10001-01-01 00:00:00 (in the table above).
      * A tick between the two measured sources follows the recorded rule; one tick past the last
