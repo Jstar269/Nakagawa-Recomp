@@ -1004,6 +1004,49 @@ its own. A player already running the withdrawn version only offers an update wh
 version is available. It continues running its installed build and has no withdrawal alert or
 automatic downgrade. The withdrawal notice supplies the rollback instructions until the fix ships.
 
+## Nightly dev builds
+
+Every night at 06:20 UTC, [`nightly.yml`](../.github/workflows/nightly.yml) builds the newest `main` for Windows and
+Linux and puts both packages on one pre-release, `nightly`
+([#5104](https://github.com/Jstar269/Nakagawa-Recomp/issues/5104)). It skips a night without a new commit, unless
+a manual run sets `force`. Nobody has tested such a build, and it is no release candidate: nothing in the procedure
+above is replaced by it.
+
+**What is in it.**
+
+- `nakagawa-recomp-nightly-<YYYYMMDD>-<first 7 of the commit>-windows-x64.zip` and `-linux-x64.tar.gz`, each with
+  its `.sha256`. The date is the build's, in UTC.
+- The player with its libraries, `source/` as that commit has it and, for Windows, the build tools in `prereqs/`.
+  The release's own writer (`tools/stage_install.py --portable-zip` and `--portable-tar`) makes both files, with its audit.
+- An empty `bin/portable.txt`, so a dev build keeps its library, saves and settings in its own `bin/data`
+  ([portable mode](SETUP.md#portable-mode-portabletxt)).
+- The player shows the version of `main`, such as `v0.1.1-dev`, with the commit's date. **About** and a problem
+  report also name the commit.
+
+**What a release has and a nightly has not:** the showcase demos, the release notes and other reader pages, the
+SBOMs, the installer, the `.minisig` signatures, the trusted provenance attestation, and the
+[scan for original game bytes](#scan-for-original-game-bytes), whose inputs are private. A nightly has GitHub's
+build attestation instead: `gh attestation verify <file> --repo Jstar269/Nakagawa-Recomp`.
+
+**What it must pass.** Each finished package goes to a fresh machine. There its checksums and the two scans of
+[Recreate the package](#recreate-the-package) run, for forbidden files and for private paths. Then the packaged player
+draws a page without a window and builds a source-owned title with `--prepare`. On Windows the only build tools it can
+find are the package's own, which it unpacks itself. It must leave nothing in the user's own folders. If anything fails, nothing is
+published and the last build stays.
+
+**How it is published.** There is one tag and one pre-release, both renewed in place: the new files go up, the tag moves
+forward, the title and the notes change, and only then the old files go. The next night finishes a run that stopped
+in between. The job touches no other tag or release and never marks the nightly as the latest release, so the
+player's update check never offers it. The text of the page is in the workflow's last step. In a clone that already has
+the `nightly` tag, `git fetch --tags` refuses to move it; that is expected.
+
+**Source code of the bundled build tools.** While the latest release pins the same prerequisites, the page links that
+release's `-prerequisite-sources.zip`. Otherwise the nightly carries an archive of its own.
+
+**Android is missing** ([#6302](https://github.com/Jstar269/Nakagawa-Recomp/issues/6302)). It needs a signing
+key that only the maintainer can make, never the release key, and an application ID of its own, so that it
+installs beside a release. The same issue holds the choice of a channel in the player's settings.
+
 ## Attribution boundary
 
 `NOTICE.md`, `third_party/licenses/`, `assets/release_manifest.json`, `assets/upstream/`, and the vendored ATRAC3+ license record attribution and third-party license data for a release candidate. The packaged native binaries also require the generated `THIRD_PARTY_NOTICES` bundle and `RELINK.md` described above.

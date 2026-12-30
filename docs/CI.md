@@ -35,6 +35,7 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
 | Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
 | Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | Static analysis |
+| Dev build every night (`nightly.yml`, `20 6 * * *` UTC, or by hand on `main`) | builds, checks and publishes the [nightly dev build](#nightly-dev-build) | everything else; it is no check of a pull request |
 | Merge-queue group (`merge_group`, `checks_requested`) | the full required matrix regardless of paths. Every required check reports on the group commit | C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and static analysis |
 
 ### A manual run on a pull request's branch blocks its commit
@@ -410,6 +411,23 @@ Actions tab. It doesn't run on every push to `main`, because each run spends the
 for the README badge.
 Triage findings through the usual issue process. The workflow does not change branch-protection
 settings.
+
+### Nightly dev build
+
+`.github/workflows/nightly.yml` is a workflow of its own, apart from the nightly schedule of `ci.yml` above. It runs at
+06:20 UTC and by hand, only in this repository and only for `main`; what it makes is described in
+[Nightly dev builds](PREVIEW_RELEASE.md#nightly-dev-builds). All its jobs use hosted runners:
+
+| Job | What it does | Rights |
+| --- | --- | --- |
+| `plan` | names the build, and ends the run when the newest nightly already is `main`'s head | read |
+| `windows`, `linux` | build the player with the steps of the release's candidate jobs and write the package | read |
+| `check_windows`, `check_linux` | unpack the finished package on a fresh machine, scan it, start it and build a title with it | read |
+| `attest` | GitHub's build attestation of the checked files | `attestations` and `id-token: write` |
+| `publish` | renews the pre-release `nightly` | `contents: write` |
+
+The two jobs with rights check nothing out and run no code of the project. The workflow reads no secret, variable or
+environment. Only one run goes at a time, and a new one waits for it.
 
 ### Quick and full checks
 
