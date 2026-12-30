@@ -7389,7 +7389,7 @@ class TestProductStatusCopy(unittest.TestCase):
         report_source = self._source("tools/title_codegen_plan.py")
         self.assertIn(
             "fonts: import your own PSP fonts; the public PGF reader is "
-            "available for supported inputs (#474)",
+            "available for supported inputs",
             report_source,
         )
         self.assertNotIn("PGD-protected data: unavailable", report_source)
