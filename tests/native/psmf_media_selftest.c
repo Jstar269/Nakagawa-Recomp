@@ -2815,70 +2815,42 @@ static void test_mpeg_csc_measured_range_and_16bit(void) {
           "csc-range: a nonzero y does not move the source rows");
     mpeg_finish();
 
-    /* The 16-bit pixel modes: a 64x32 picture, range {0, 0, 64, 32}, stride 128. */
+    /* The 16-bit pixel modes: a 64x32 picture, stride 128; first its upper half, then the whole. */
     MEM_W32(YR_DESC, 0u);
     CHECK(mpeg_create(YR_DESC, YR_DATA, 0x10000u, 0, 128u, 0, 0) == 0, "csc-16bit: a decoder-less context");
     CHECK(mpeg_avc_init_ycbcr(YR_DESC, 1u, 64u, 32u, YR_SMALL) == 0, "csc-16bit: a 64x32 buffer initializes");
     ref_ycbcr_fill(YR_SMALL, 64u, 32u, 0, 0u, 0u, 0u);
-    for (int mode = 0; mode <= 2; mode++) {
+    for (int cell = 0; cell < 6; cell++) {
+        const int mode = cell % 3;
+        const uint32_t rows = cell < 3 ? 16u : 32u, second = cell < 3 ? 64u : 32u;   /* where column 32 is put */
         MEM_W32(YR_MODE + 4u, (uint32_t)mode);
         CHECK(guest_mpeg_import(NID_DECODE_MODE, YR_DESC, YR_MODE, 0u, 0u, 0u) == 0u,
               "csc-16bit: the 16-bit pixel mode is selected");
-        set_range(YR_RANGE, 0, 0, 64, 32);
+        set_range(YR_RANGE, 0, 0, 64, (int32_t)rows);
         memset(SR_HOST(YR_DEST), 0x5a, 128u * 32u * 2u);
         int ok = guest_mpeg_import(NID_CSC, YR_DESC, YR_SMALL, YR_RANGE, 128u, YR_DEST) == 0u;
-        int alpha_clear = 1, gap_kept = 1;
+        int alpha_clear = 1, rest_kept = 1;
         for (uint32_t r = 0; r < 32u; r++)
             for (uint32_t col = 0; col < 128u; col++) {
                 const uint8_t *got = (const uint8_t *)SR_HOST(YR_DEST + (r * 128u + col) * 2u);
-                if (col >= 32u && col < 64u) {   /* between the blocks: never written */
-                    if (got[0] != 0x5au || got[1] != 0x5au) gap_kept = 0;
+                const int right = col >= second && col < second + 32u;
+                if (r >= rows || (col >= 32u && !right)) {   /* no pixel of the range */
+                    if (got[0] != 0x5au || got[1] != 0x5au) rest_kept = 0;
                     continue;
                 }
-                if (col >= 96u) continue;
-                const uint32_t src = col < 32u ? col : col - 32u;   /* blocks 0 and 1 of the range */
                 uint8_t px[4], want[4];
-                ref_ycbcr_rgba(YR_SMALL, src, r, px);
+                ref_ycbcr_rgba(YR_SMALL, right ? col - second + 32u : col, r, px);
                 ref_pixel_bytes(mode, px, want);
                 if (got[0] != want[0] || got[1] != want[1]) ok = 0;
                 const uint16_t v = (uint16_t)(got[0] | (got[1] << 8));
                 if (mode == 1 && (v & 0x8000u)) alpha_clear = 0;
                 if (mode == 2 && (v & 0xF000u)) alpha_clear = 0;
             }
-        CHECK(ok, "csc-16bit: the colour bits are the measured packing, in 32-pixel blocks 64 pixels apart");
+        CHECK(ok, cell < 3 ? "csc-16bit: the colour bits are the measured packing, in 32-pixel blocks 64 pixels apart"
+                           : "csc-16bit: a picture 32 rows high converted whole has plain rows (not PSP-measured)");
         CHECK(alpha_clear, "csc-16bit: the 5551 alpha bit and the 4444 alpha nibble are 0, as measured");
-        CHECK(gap_kept, "csc-16bit: the 32 pixels between blocks keep their old bytes");
+        CHECK(rest_kept, "csc-16bit: the pixels between blocks and past the range keep their old bytes");
     }
-    mpeg_finish();
-
-    /* UNMEASURED beyond the capture ({0, 0, 64, 64}, stride 512): a 16-bit range wider than 64 pixels,
-     * or one whose 64-pixel block spacing passes the stride, is refused and writes nothing; the
-     * measured shape still converts. */
-    MEM_W32(YR_DESC, 0u);
-    CHECK(mpeg_create(YR_DESC, YR_DATA, 0x10000u, 0, 512u, 0, 0) == 0, "csc-16bit-wide: a decoder-less context");
-    CHECK(mpeg_avc_init_ycbcr(YR_DESC, 1u, 480u, 272u, YR_BUF) == 0, "csc-16bit-wide: a 480x272 buffer initializes");
-    ref_ycbcr_fill(YR_BUF, 480u, 224u, 0, 0u, 0u, 0u);
-    MEM_W32(YR_MODE, 0u);
-    MEM_W32(YR_MODE + 4u, 0u);
-    CHECK(guest_mpeg_import(NID_DECODE_MODE, YR_DESC, YR_MODE, 0u, 0u, 0u) == 0u, "csc-16bit-wide: 5650 output");
-    memset(SR_HOST(YR_DEST), 0x5a, 512u * 224u * 2u);
-    set_range(YR_RANGE, 0, 0, 480, 224);
-    CHECK(guest_mpeg_import(NID_CSC, YR_DESC, YR_BUF, YR_RANGE, 512u, YR_DEST) == PSP_CSC_REFUSED &&
-              guest_bytes_are(YR_DEST, 512u * 224u * 2u, 0x5au),
-          "csc-16bit-wide: a 480-wide 16-bit range (928 pixels of reach, past the 512 stride) is refused, nothing written");
-    set_range(YR_RANGE, 0, 0, 128, 16);
-    CHECK(guest_mpeg_import(NID_CSC, YR_DESC, YR_BUF, YR_RANGE, 512u, YR_DEST) == PSP_CSC_REFUSED,
-          "csc-16bit-wide: a 128-wide 16-bit range is refused as not measured");
-    set_range(YR_RANGE, 0, 0, 64, 64);
-    CHECK(guest_mpeg_import(NID_CSC, YR_DESC, YR_BUF, YR_RANGE, 512u, YR_DEST) == 0u,
-          "csc-16bit-wide: the measured {0, 0, 64, 64} at stride 512 still converts");
-    /* Only the reach clause refuses here: w 64 is within the measured width, but its second block ends at
-     * pixel 96, past a stride of 64. */
-    set_range(YR_RANGE, 0, 0, 64, 16);
-    memset(SR_HOST(YR_DEST), 0x5a, 64u * 16u * 2u);
-    CHECK(guest_mpeg_import(NID_CSC, YR_DESC, YR_BUF, YR_RANGE, 64u, YR_DEST) == PSP_CSC_REFUSED &&
-              guest_bytes_are(YR_DEST, 64u * 16u * 2u, 0x5au),
-          "csc-16bit-wide: a 64-wide range at stride 64 (block spacing past the stride) is refused, nothing written");
     mpeg_finish();
 }
 
@@ -3138,6 +3110,101 @@ static void test_mpeg_ycbcr_recorded_colours(void) {
           "ycbcr-rec: Init in mode 3 leaves the recorded black frame (yc-m3-after-init)");
     mpeg_finish();
     CHECK(!s_ycbcr[0].picture && !s_ycbcr[1].picture, "ycbcr-rec: the end of sceMpeg frees the pictures");
+}
+
+/* #302, #6217: where sceMpegAvcCsc puts a movie's pixels in the 16-bit modes, recorded on a PSP-3000 (PSP-MPEG-CSC16-001,
+ * boot 503, probe case 305).  The planes of a 480x272 picture hold a pattern; before each call the 0xA0000 bytes from the
+ * destination on are 0xA5.  A row has the number of halfwords that changed and the 32-bit FNV-1a of those bytes. */
+static void test_mpeg_csc_recorded_16bit(void) {
+    enum {
+        RP_DESC = 0x08c00000u, RP_DATA = 0x08c10000u, RP_BUF = 0x08c20000u, RP_RANGE = 0x08c50000u, RP_MODE = 0x08c50400u,
+        RP_DEST = 0x08c60000u, RP_BYTES = 0xA0000u, RP_BUF_BYTES = 0x2fd80u,
+    };
+    static const struct { const char *cell; uint32_t mode; int32_t x, y, w, h; uint32_t stride, changed, hash; } ROWS[] = {
+        { "csc16-key", 3u,   0,  0, 480, 272,  512u, 0x3fbfeu, 0x9fe2fd14u },
+        { "csc16-full-5650", 0u,   0,  0, 480, 272,  512u, 0x1fdffu, 0x25e09a7du },
+        { "csc16-full-5551", 1u,   0,  0, 480, 272,  512u, 0x1fe00u, 0x72e82388u },
+        { "csc16-full-4444", 2u,   0,  0, 480, 272,  512u, 0x1fe00u, 0x8002210fu },
+        { "csc16-fw480", 0u,   0,  0, 480, 272,  480u, 0x1fdffu, 0x0564b17du },
+        { "csc16-w32", 0u,   0,  0,  32, 272,  512u, 0x02200u, 0x92219a66u },
+        { "csc16-w64", 0u,   0,  0,  64, 272,  512u, 0x043ffu, 0x6bb38da1u },
+        { "csc16-w96", 0u,   0,  0,  96, 272,  512u, 0x065ffu, 0x1faf73b9u },
+        { "csc16-w128", 0u,   0,  0, 128, 272,  512u, 0x087ffu, 0x3cbacf15u },
+        { "csc16-w240", 0u,   0,  0, 240, 272,  512u, 0x0feffu, 0x230cd81eu },
+        { "csc16-w256", 0u,   0,  0, 256, 272,  512u, 0x10fffu, 0x023574cdu },
+        { "csc16-w464", 0u,   0,  0, 464, 272,  512u, 0x1ecffu, 0x4dee4420u },
+        { "csc16-x16", 0u,  16,  0, 464, 272,  512u, 0x1ecffu, 0xb1759469u },
+        { "csc16-w64-h64", 0u,   0,  0,  64,  64,  512u, 0x00fffu, 0xe6b57bebu },
+        { "csc16-h64", 0u,   0,  0, 480,  64,  512u, 0x040e0u, 0xf36e79efu },
+        { "csc16-h16", 0u,   0,  0, 480,  16,  512u, 0x010e0u, 0x7c6698f6u },
+        { "csc16-y16", 0u,   0, 16, 480, 256,  512u, 0x100e0u, 0x6b0e6a70u },
+        { "csc16-fw768", 0u,   0,  0, 480, 192,  768u, 0x12060u, 0x85b25486u },
+        { "csc16-fw1024", 0u,   0,  0, 480, 128, 1024u, 0x0efffu, 0xb7a1b58bu },
+        { "csc16-fw256", 0u,   0,  0, 240, 160,  256u, 0x05070u, 0x151b11eau },
+    };
+    MEM_W32(RP_DESC, 0u);
+    CHECK(mpeg_create(RP_DESC, RP_DATA, 0x10000u, 0, 512u, 0, 0) == 0 &&
+              guest_mpeg_import(NID_INIT_YCBCR, RP_DESC, 1u, 480u, 272u, RP_BUF) == 0u, "csc16-rec: a 480x272 buffer");
+    MEM_W32(RP_BUF, 272u / 16u);
+    MEM_W32(RP_BUF + 4u, 480u / 16u);
+    uint32_t value = 0x13579bdfu;
+    for (uint32_t i = 128u; i < RP_BUF_BYTES; i++) {
+        value = value * 1664525u + 1013904223u;
+        MEM_W8(RP_BUF + i, (uint8_t)(64u + (value >> 25)));
+    }
+    CHECK(rec_hash(RP_BUF + 128u, RP_BUF_BYTES - 128u) == 0x55329acfu, "csc16-rec: the planes hold the recorded pattern");
+    MEM_W32(RP_MODE, 0u);
+    sr_movie_set_tracking(1);
+    for (size_t i = 0; i < sizeof(ROWS) / sizeof(ROWS[0]); i++) {
+        MEM_W32(RP_MODE + 4u, ROWS[i].mode);
+        CHECK(guest_mpeg_import(NID_DECODE_MODE, RP_DESC, RP_MODE, 0u, 0u, 0u) == 0u, "csc16-rec: the pixel mode is set");
+        set_range(RP_RANGE, ROWS[i].x, ROWS[i].y, ROWS[i].w, ROWS[i].h);
+        memset(SR_HOST(RP_DEST), 0xa5, RP_BYTES);
+        const uint64_t clock = sr_movie_clock();
+        const uint32_t rc = guest_mpeg_import(NID_CSC, RP_DESC, RP_BUF, RP_RANGE, ROWS[i].stride, RP_DEST);
+        uint32_t changed = 0u;
+        for (uint32_t at = 0; at < RP_BYTES; at += 2u) changed += MEM_R16(RP_DEST + at) != 0xa5a5u;
+        const uint32_t hash = rec_hash(RP_DEST, RP_BYTES);
+        const int same = rc == 0u && changed == ROWS[i].changed && hash == ROWS[i].hash;
+        if (!same)
+            fprintf(stderr, "  CSC cell %s: 0x%08x with 0x%05x halfwords changed, 0x%08x; recorded 0 with 0x%05x, 0x%08x\n",
+                    ROWS[i].cell, (unsigned)rc, (unsigned)changed, (unsigned)hash, (unsigned)ROWS[i].changed, (unsigned)ROWS[i].hash);
+        CHECK(same, "csc16-rec: the PSP's own pixels, each in its place, and nothing between them");
+        /* Only plain rows are a picture that the movie upscaler can take (#2111). */
+        const int plain = ROWS[i].h == 272 && ROWS[i].x == 0;
+        SrMoviePicture pic;
+        CHECK(plain ? sr_movie_find_pixel(RP_DEST, ROWS[i].stride, ROWS[i].mode, &pic, NULL, NULL) && pic.seq == clock + 1u &&
+                          pic.addr == RP_DEST && pic.width == (uint32_t)ROWS[i].w && pic.height == 272u
+                    : sr_movie_clock() == clock, "csc16-rec: a conversion in plain rows is noted as a movie picture, one with gaps is not");
+    }
+    sr_movie_set_tracking(0);
+    /* The last piece of {0, 0, 480, 16} ends 0x340 bytes past its sixteen rows: they have to be guest memory too. */
+    MEM_W32(RP_MODE + 4u, 0u);
+    CHECK(guest_mpeg_import(NID_DECODE_MODE, RP_DESC, RP_MODE, 0u, 0u, 0u) == 0u, "csc16-rec: 5650 output");
+    set_range(RP_RANGE, 0, 0, 480, 16);
+    enum { RP_REACH = 16 * 512 * 2 + 0x340 };
+    CHECK(guest_mpeg_import(NID_CSC, RP_DESC, RP_BUF, RP_RANGE, 512u, SR_GUEST_RAM_END - RP_REACH + 64u) == PSP_MPEG_INVALID &&
+              guest_bytes_are(SR_GUEST_RAM_END - RP_REACH, RP_REACH, ARENA_GUARD_FILL),
+          "csc16-rec: a destination that ends before the last piece does is refused, nothing written");
+    /* A lower range that starts inside a 32-pixel column, {16, 0, 64, 64} (PSP-MPEG-REST-001, boot 486, cell mr-x16): each
+     * row has 16 pixels at 0, 32 at 32 and 16 at 96.  That run had a movie's picture in the planes, so the pixels are
+     * compared with those of one conversion for each piece, not with a recorded hash. */
+    static const struct { int32_t x, w; uint32_t at; } PIECES[] = { { 16, 16, 0u }, { 32, 32, 32u }, { 64, 16, 96u } };
+    static uint8_t apart[64u * 1024u];
+    memset(SR_HOST(RP_DEST), 0xa5, RP_BYTES);
+    int pieces_ok = 1;
+    for (size_t i = 0; i < sizeof(PIECES) / sizeof(PIECES[0]); i++) {
+        set_range(RP_RANGE, PIECES[i].x, 0, PIECES[i].w, 64);
+        pieces_ok = pieces_ok && guest_mpeg_import(NID_CSC, RP_DESC, RP_BUF, RP_RANGE, 512u, RP_DEST + PIECES[i].at * 2u) == 0u;
+    }
+    memcpy(apart, SR_HOST(RP_DEST), sizeof(apart));
+    memset(SR_HOST(RP_DEST), 0xa5, RP_BYTES);
+    set_range(RP_RANGE, 16, 0, 64, 64);
+    CHECK(pieces_ok && guest_mpeg_import(NID_CSC, RP_DESC, RP_BUF, RP_RANGE, 512u, RP_DEST) == 0u &&
+              memcmp(apart, SR_HOST(RP_DEST), sizeof(apart)) == 0 &&
+              guest_bytes_are(RP_DEST + sizeof(apart), RP_BYTES - (uint32_t)sizeof(apart), 0xa5u),
+          "csc16-rec: a range that starts inside a column gives 16 pixels at 0, 32 at 32 and 16 at 96");
+    mpeg_finish();
 }
 
 /* #302: a real decode into a mode-2 buffer writes only the measured header (word 0 = height / 16,
@@ -3767,9 +3834,13 @@ static void test_mpeg_userdata_imports(void) {
  * the whole 2 MiB of physical VRAM against an image built from sr_vram_cpu_address(). */
 
 /* PSP pixel bytes of one RGBA source pixel, written from the public format definitions. */
-/* MEASURED: the 16-bit modes write 32-pixel blocks 64 pixels apart; 8888 is linear. */
-static uint32_t ref_dest_col(int mode, uint32_t col) {
-    return mode == 3 ? col : (col / 32u) * 64u + col % 32u;
+/* MEASURED: a 16-bit range lower than its picture leaves a gap after each 32-pixel column of the source, as wide as
+ * the piece before it; one of the whole height lies in plain rows, as every 8888 one does (PSP-MPEG-CSC16-001, and
+ * PSP-MPEG-REST-001 for a range that starts inside a column). */
+static uint32_t ref_dest_col(int mode, int whole, uint32_t x, uint32_t col) {
+    if (mode == 3 || whole) return col;
+    const uint32_t column = (x + col) / 32u * 32u;       /* the source column's first pixel */
+    return col + (column > x ? column - x : 0u);         /* and how many pixels of the range lie before it */
 }
 static uint32_t ref_pixel_bytes(int mode, const uint8_t *px, uint8_t out[4]) {
     unsigned r = px[0], g = px[1], b = px[2];
@@ -3855,7 +3926,8 @@ static void test_mpeg_csc_swizzled_vram_mirrors(void) {
                         uint8_t px[4], bytes[4];
                         ref_ycbcr_rgba(MC_YCBCR, cases[c].x + col, r, px);
                         const uint32_t n = ref_pixel_bytes(mode, px, bytes);
-                        const uint32_t addr = dest + (r * cases[c].frame_width + ref_dest_col(mode, col)) * bpp;
+                        const uint32_t addr = dest + (r * cases[c].frame_width +
+                                                      ref_dest_col(mode, cases[c].h == CSC_H, cases[c].x, col)) * bpp;
                         if (in_ram) {
                             for (uint32_t i = 0; i < n; i++)
                                 if (*vram_phys_byte(addr + i) != bytes[i]) ok = 0;
@@ -5668,13 +5740,14 @@ static void test_movie_provenance_mpeg_csc(void) {
               sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height &&
               sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
           "movie-csc: two adjacent buffers are two pictures");
-    /* 16-bit: a 64-pixel range, the measured shape (#302). */
+    /* 16-bit rows lower than the picture lie in blocks with gaps between them (#302). */
     MEM_W32(MC_MODE + 4u, 0u);
+    MEM_W32(MC_RANGE + 12u, MC_STRIP);
     CHECK(guest_mpeg_import(0xa11c7026u, MC_DESC, MC_MODE, 0u, 0u, 0u) == 0, "movie-csc: 5650 output");
     const uint64_t clock16 = sr_movie_clock();
     CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 512u, MC_DEST + 0x20000u) == 0 &&
               sr_movie_clock() == clock16,
-          "movie-csc: a 16-bit conversion is not noted");
+          "movie-csc: 16-bit blocks with gaps between them are not noted");
     CHECK(mpeg_delete(MC_DESC) == 0u && !sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: sceMpegDelete forgets the context's pictures");
     mpeg_finish();
@@ -11562,6 +11635,7 @@ int main(int argc, char **argv) {
     test_mpeg_csc_measured_range_and_16bit();
     test_mpeg_ycbcr_modes_2_and_3();
     test_mpeg_ycbcr_recorded_colours();
+    test_mpeg_csc_recorded_16bit();
     test_mpeg_ycbcr_mode2_decode();
     test_mpeg_ycbcr_picture_time_by_bytes();
     test_mpeg_ycbcr_guest_decode();

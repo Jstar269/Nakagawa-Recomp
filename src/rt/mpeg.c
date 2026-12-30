@@ -2203,9 +2203,6 @@ static uint64_t ycbcr_planes_hash(uint32_t width, uint32_t height) {
     return h ? h : 1u;
 }
 
-/* The widest 16-bit CSC range captured on the PSP (PSP-MPEG-001: {0, 0, 64, 64}, stride 512). */
-#define YCBCR_CSC16_MEASURED_W 64u
-
 static int ycbcr_mode1_geometry(uint32_t width, uint32_t height) {
     return width && height && !(width & 15u) && !(height & 15u) &&
            width <= YCBCR_MODE1_MAX_W && height <= YCBCR_MODE1_MAX_H;
@@ -2656,6 +2653,14 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
     return 0;
 }
 
+/* How many pixels a 16-bit sceMpegAvcCsc writes in one piece from pixel `at` of a range's row on (its rule is
+ * below): up to the end of the picture's 32-pixel column, or, when the range has the picture's whole height and
+ * the piece starts with a column, up to the end of the row. */
+static uint32_t csc16_piece(uint32_t x, uint32_t w, int whole, uint32_t at) {
+    const uint32_t left = w - at, column = 32u - (x + at) % 32u;
+    return left < column || (whole && column == 32u) ? left : column;
+}
+
 /* sceMpegAvcCsc(mpeg, ycbcr, range*, frameWidth, dest): range is {x, y, w, h} in pixels.
  * MEASURED (PSP-MPEG-001, picture 480x224): an odd x or w is refused with
  * SCE_MPEG_ERROR_INVALID_VALUE; a negative origin, a range past the picture (w 496, h 240), a
@@ -2670,13 +2675,17 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
  * of 16 and every refused-as-invalid y is not, so a y that is not a multiple of 16 is refused here
  * (inferred: y 2..15 and 17..31 were not probed, and neither were even h values that are not
  * multiples of 16); an odd h is refused the same way.
- * MEASURED, 16-bit pixel modes (range {0, 0, 64, 64} of the 480x224 picture, stride 512): the
- * colour bits equal the 8888 conversion (5650, 5551 and 4444 packing as modeled below), the alpha bit
- * or nibble is 0, not set, and the destination is written in 32-pixel blocks: source columns 32 k ..
- * 32 k + 31 land at destination pixels 64 k .. 64 k + 31, and the 32 pixels between blocks keep
- * their old bytes.  The block layout is taken from the range's first column (x 0 was the only x
- * measured).  Only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one
- * whose block spacing passes the frame width, is refused as not measured. */
+ * MEASURED, 16-bit pixel modes (PSP-MPEG-CSC16-001, boot 503, 480x272 picture): the colour bits are
+ * those of the 8888 conversion, cut off and not rounded (5650, 5551 and 4444 packing as modeled
+ * below), and the alpha bit or nibble is 0.  A range of the picture's whole height gives plain rows,
+ * whatever its width.  A lower one is written in pieces that end with the source's 32-pixel columns
+ * and lie where they would if a pixel had four bytes: whole columns start 64 pixels apart, and {16, 0,
+ * 64, 64} gives 16 pixels at 0, 32 at 32 and 16 at 96 (PSP-MPEG-REST-001, boot 486).  The pixels between
+ * the pieces keep their old bytes.  A piece that starts past the stride lies in a later row, and where
+ * two meet the one further right in the source stays.  A range of the whole height that starts at x 16,
+ * inside a column, has that one gap: 16 pixels, 16 left alone, then the rest of the row.
+ * NOT MEASURED: a picture of another height converted whole, which gives plain rows too (a game that
+ * does it shows a picture). */
 uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint32_t frameWidth,
                       uint32_t dest) {
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -2719,14 +2728,19 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
                                    MPEG_ERROR_CSC_REFUSED);
     }
     uint32_t bpp = ctx->pixelMode == 3 ? 4u : 2u;
-    /* 16-bit modes write 32-pixel blocks 64 pixels apart: the last block ends at this pixel. */
-    const uint32_t reach = ctx->pixelMode == 3 ? (uint32_t)w : ((uint32_t)(w - 1) / 32u) * 64u + ((uint32_t)(w - 1) % 32u) + 1u;
-    /* UNMEASURED: only a 64-pixel-wide range at x 0 and stride 512 was captured in the 16-bit modes.
-     * A wider range would spread its blocks over more than that, perhaps past the stride into later
-     * rows, so it is refused instead of extrapolated (#302). */
-    if (ctx->pixelMode != 3 && ((uint64_t)w > YCBCR_CSC16_MEASURED_W || reach > frameWidth))
-        return mpeg_contract_error("sceMpegAvcCsc", "a 16-bit range wider than the measured 64 pixels, or whose 64-pixel block spacing passes the stride, is not measured",
-                                   MPEG_ERROR_CSC_REFUSED);
+    /* The pieces of a row: 8888 is one piece, and each 16-bit one lies `at` * 4 bytes into the row. */
+    const int whole = h == (int64_t)l.height;
+    uint32_t pieces = 0u, reach = 0u;   /* their number, and the pixel the last one ends at */
+    for (uint32_t at = 0u, n; at < (uint32_t)w; at += n, pieces++) {
+        n = bpp == 4u ? (uint32_t)w : csc16_piece((uint32_t)x, (uint32_t)w, whole, at);
+        reach = at * 4u / bpp + n;
+    }
+    if (bpp == 2u && whole && l.height != YCBCR_MODE1_MAX_H) {
+        static int noted = 0;
+        if (!noted++)
+            fprintf(stderr, "MPEG_CSC: a whole %" PRIu32 "x%" PRIu32 " picture in 16 bits gets plain rows, as one 272 rows high was "
+                            "measured (unmeasured model, #302)\n", l.width, l.height);
+    }
     SrGuestRectSpan span;
     /* The destination may be a swizzled VRAM mirror view (#1049), so each row is built in a
      * host scratch row and written with sr_guest_copy_out(), which translates it piece by
@@ -2737,7 +2751,8 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
     uint8_t *out = (uint8_t *)calloc(1u, span.row_bytes);
     if (!out)
         return mpeg_contract_error("sceMpegAvcCsc", "no scratch row for the destination", SCE_MPEG_ERROR_INVALID_VALUE);
-    for (uint32_t row = 0; row < (uint32_t)h; row++) {
+    /* From the last row to the first: a piece further right in the source stays on top where two meet. */
+    for (uint32_t row = (uint32_t)h; row-- > 0u;) {
         uint32_t rowAddr = span.first + row * span.row_pitch;
 #ifdef SR_MPEG_CSC_NO_WRITE_MUTANT
         (void)out;
@@ -2773,24 +2788,19 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
                     break;
             }
         }
-        if (ctx->pixelMode == 3) {
-            sr_guest_copy_out(rowAddr, out, span.row_bytes);
-        } else {
-            /* 32-pixel blocks 64 pixels apart; the gap between them is left as the guest had it. */
-            for (uint32_t blk = 0; blk * 32u < (uint32_t)w; blk++) {
-                const uint32_t n = (uint32_t)w - blk * 32u < 32u ? (uint32_t)w - blk * 32u : 32u;
-                sr_guest_copy_out(rowAddr + blk * 128u, out + blk * 64u, n * 2u);
-            }
+        for (uint32_t at = 0u, n; at < (uint32_t)w; at += n) {
+            n = bpp == 4u ? (uint32_t)w : csc16_piece((uint32_t)x, (uint32_t)w, whole, at);
+            sr_guest_copy_out(rowAddr + at * 4u, out + at * bpp, n * bpp);
         }
 #endif
     }
     free(out);
-    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes w x h pixels of the picture at
-     * dest. Its rows are the ones the header's plane pointers name, whatever y is, so conversions whose
+    /* Movie provenance (#2111, ge_shared.h): a conversion in one piece writes w x h pixels of the picture
+     * at dest. Its rows are the ones the header's plane pointers name, whatever y is, so conversions whose
      * luma pointers each start 8 bytes a row below the last (ycbcr_luma_at) are strips of one picture;
-     * the 16-bit modes write 32-pixel blocks 64 pixels apart, which is no picture a texture or a
-     * framebuffer shows whole, so they are not noted. */
-    if (ctx->pixelMode == 3) {
+     * 16-bit pieces with gaps between them are no picture a texture or a framebuffer shows whole, so
+     * they are not noted. */
+    if (pieces == 1u) {
         uint64_t caption = csc_slot ? csc_slot->caption : 0;
         if (caption && csc_slot->caption_hash != ycbcr_planes_hash(l.width, l.height)) caption = 0;
         int luma;
@@ -2799,8 +2809,8 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
         const SrMovieRows rows = { at, at + (uint32_t)h * 8u, l.height };
         /* A mode-2 picture is not in guest memory: no plane pointer says which of its rows these are, and
          * a conversion always starts at its first row. So it is a picture that no strip extends. */
-        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h,
-                            mode2 ? NULL : &rows, caption);
+        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, (uint32_t)ctx->pixelMode, (uint32_t)w,
+                            (uint32_t)h, mode2 ? NULL : &rows, caption);
     }
     if (mpeg_log_on()) {
         static int n = 0;

@@ -14804,6 +14804,181 @@ static void test_title_render_notice_full_text(void) {
     }
 }
 
+/* #6243: when the focused button turns off or leaves the title page, lost-focus stand-in must
+   never land on a button that opens something outside the launcher (Report a problem or either
+   Open folder button). */
+static void test_title_start_focus_skips_external_buttons(void) {
+    static const char notice_text[] =
+        "Vulkan is running on the CPU, so the game may run slower. Selecting a graphics card "
+        "or updating its driver may help. Graphics features unavailable: anisotropic "
+        "filtering, fragment storage.";
+    /* scr_title.c's TITLE_ID_BUILD_FOLDER */
+    const NkUiId build_folder_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000031u);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    NkUi *ui;
+
+    /* 1. Render notice above PLAY clears as the game starts and PLAY turns into disabled
+       STARTING…: Report a problem moves up into old PLAY's vertical span, so SAVES takes over. */
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a title start-focus context");
+    if (ui != NULL) {
+        PlayerUiTitle fixture = k_titles[0];
+        PlayerUiTitleModel model;
+        NkUiRect play_rect;
+        NkUiRect report_rect;
+        const NkUiDrawList *draw = NULL;
+        bool had_play = false;
+        bool had_report = false;
+        memset(&play_rect, 0, sizeof(play_rect));
+        memset(&report_rect, 0, sizeof(report_rect));
+        set_test_viewport(ui, 1280, 800);
+        fixture.compatibility_tier = PLAYER_UI_TIER_NONE;
+        fixture.compatibility_expect = NULL;
+        fixture.compatibility_known_issues = NULL;
+        fixture.can_remove = true;
+        fixture.can_add_to_steam = false;
+        memset(&model, 0, sizeof(model));
+        model.host = NK_HOST_ANDROID;
+        model.title = &fixture;
+        model.title_index = 0u;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        model.render_notice_heading = NK_UI_EN_RENDER_FEATURES_HEADING;
+        model.render_notice_text = notice_text;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            draw = end_frame(ui);
+        }
+        had_play = nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_PRIMARY, &play_rect);
+        CHECK(draw != NULL && g_ended_ok && had_play &&
+                  nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+              "PLAY holds focus while the graphics-features notice is shown");
+        fixture.package_state = PLAYER_UI_PACKAGE_STARTING;
+        fixture.primary_action_label = NK_UI_EN_ADAPTER_TITLE_ACTION_STARTING;
+        fixture.primary_action = PLAYER_UI_PRIMARY_NONE;
+        fixture.primary_action_enabled = false;
+        model.render_notice_heading = NULL;
+        model.render_notice_text = NULL;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        draw = end_frame(ui);
+        had_report = nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_REPORT, &report_rect);
+        CHECK(draw != NULL && g_ended_ok && had_play && had_report &&
+                  report_rect.y < play_rect.y + play_rect.h,
+              "Report a problem moves up into old PLAY's vertical span when the notice clears");
+        CHECK(nk_ui_focused(ui) != PLAYER_UI_ID_TITLE_REPORT,
+              "starting a game never jumps focus to Report a problem");
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES,
+              "starting a game hands focus to SAVES instead of Report a problem");
+        nk_ui_destroy(ui);
+    }
+
+    /* 2. Input guide's Open folder button sits directly between Check again and Choose files:
+       when Choose files vanishes while copying starts, focus moves to Check again instead. */
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a title input-folder focus context");
+    if (ui != NULL) {
+        PlayerUiTitle fixture = k_titles[1];
+        PlayerUiTitleModel model;
+        NkUiRect check_rect;
+        NkUiRect open_rect;
+        NkUiRect choose_rect;
+        const NkUiDrawList *draw = NULL;
+        bool measured = false;
+        memset(&check_rect, 0, sizeof(check_rect));
+        memset(&open_rect, 0, sizeof(open_rect));
+        memset(&choose_rect, 0, sizeof(choose_rect));
+        set_test_viewport(ui, 1280, 800);
+        fixture.primary_action_enabled = false;
+        fixture.build_preflight_message =
+            "The game's program is encrypted, and Nakagawa couldn't decrypt it.";
+        fixture.build_preflight_folder = k_guide_folder;
+        memset(&model, 0, sizeof(model));
+        model.host = NK_HOST_WINDOWS;
+        model.title = &fixture;
+        model.title_index = 1u;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        model.input_guide = guide_fixture();
+        model.input_guide.folder = k_guide_folder;
+        model.input_guide.choose_files = true;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            if (frame == 0) nk_ui_focus(ui, PLAYER_UI_ID_TITLE_CHOOSE_INPUT);
+            draw = end_frame(ui);
+        }
+        measured = nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_CHECK_AGAIN, &check_rect) &&
+                   nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER, &open_rect) &&
+                   nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_CHOOSE_INPUT, &choose_rect);
+        CHECK(draw != NULL && g_ended_ok && measured &&
+                  open_rect.x > check_rect.x && choose_rect.x > open_rect.x &&
+                  nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_CHOOSE_INPUT,
+              "Choose files holds focus to the right of Open folder");
+        model.import_line = "Copying the picked file (42%)...";
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        draw = end_frame(ui);
+        CHECK(draw != NULL && g_ended_ok &&
+                  nk_ui_focused(ui) != PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER &&
+                  nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_CHECK_AGAIN,
+              "losing Choose files skips the input guide's Open folder and picks Check again");
+        nk_ui_destroy(ui);
+    }
+
+    /* 3. Build-preflight's Open folder button appears where Check again stood when the file list
+       clears: focus skips Open folder and returns to SAVES instead. */
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a title preflight-folder focus context");
+    if (ui != NULL) {
+        PlayerUiTitle fixture = k_titles[1];
+        PlayerUiTitleModel model;
+        NkUiRect build_folder_rect;
+        const NkUiDrawList *draw = NULL;
+        bool had_build_folder = false;
+        memset(&build_folder_rect, 0, sizeof(build_folder_rect));
+        set_test_viewport(ui, 1280, 800);
+        fixture.primary_action_enabled = false;
+        fixture.build_preflight_message =
+            "The game's program is encrypted, and Nakagawa couldn't decrypt it.";
+        fixture.build_preflight_folder = k_guide_folder;
+        memset(&model, 0, sizeof(model));
+        model.host = NK_HOST_WINDOWS;
+        model.title = &fixture;
+        model.title_index = 1u;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        model.input_guide = guide_fixture();
+        model.input_guide.folder = k_guide_folder;
+        model.input_guide.choose_files = false;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            if (frame == 0) nk_ui_focus(ui, PLAYER_UI_ID_TITLE_CHECK_AGAIN);
+            draw = end_frame(ui);
+        }
+        CHECK(draw != NULL && g_ended_ok &&
+                  nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_CHECK_AGAIN,
+              "Check again holds focus before the input guide clears");
+        model.input_guide.file_count = 0u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        draw = end_frame(ui);
+        had_build_folder = nk_ui_element_rect(ui, build_folder_id, &build_folder_rect) &&
+                           build_folder_rect.h > 0.0f;
+        CHECK(draw != NULL && g_ended_ok && had_build_folder &&
+                  nk_ui_focused(ui) != build_folder_id &&
+                  nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES,
+              "losing Check again skips the preflight Open folder and picks SAVES");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* #4415: two cards for two images with one disc ID, at 1280 x 720. Each card names the end of
    its file's path where the shared disc ID would be, a long one shortened inside its card; the
    cards keep their size; Remove from library names the image too. A card with no other image
@@ -30159,6 +30334,7 @@ int main(int argc, char **argv) {
     test_library_empty_card_holds_its_buttons(true);
     test_library_render_notices();
     test_title_render_notice_full_text();
+    test_title_start_focus_skips_external_buttons();
     test_shared_disc_id_image_labels();
     test_title_android_inbox_notice();
     test_library_centres_in_a_wide_window();

@@ -347,6 +347,14 @@ else ifeq ($(CASE),hle-mpeg-ycbcr)
 CASE_ID = 262
 else ifeq ($(CASE),hle-mpeg-feed)
 CASE_ID = 263
+# 305: #302's colour conversion of a whole picture into the three 16-bit pixel formats, on the set-up of 262
+# (probe_hle_measure.c, PSP-MPEG-CSC16-001). Writes each destination to host0.
+else ifeq ($(CASE),hle-mpeg-csc16)
+CASE_ID = 305
+# 301: #302's calls that no PSP had answered: PCM and data streams, skipping, flushes, the YCbCr copy and 16-bit
+# pictures, on the same movie (probe_hle_measure.c, PSP-MPEG-REST-001).
+else ifeq ($(CASE),hle-mpeg-rest)
+CASE_ID = 301
 # 230-232: #6094's user calls (probe_hle_measure.c): sceNet's address text and the ad hoc control
 # library's Init, handlers and Term with no connection; small user calls; and the dialogs' refusals.
 # 233: the HOME menu's language and button, set and put back.
@@ -436,12 +444,18 @@ else ifeq ($(CASE),ge-exact-raster)
 CASE_ID = 274
 else ifeq ($(CASE),ge-exact-rest)
 CASE_ID = 1272
+# 289: how a colour and a texture in perspective step over a triangle (PSP-GE-EXACT-007, #6099).
+else ifeq ($(CASE),ge-exact-steps)
+CASE_ID = 289
 # 290: strips after a state change, mirrored 2D pictures, sloped lines, clear mode (PSP-GE-EXACT-008).
 else ifeq ($(CASE),ge-exact-prims)
 CASE_ID = 290
 # 294: where depth lies in VRAM beside each picture format, and what the GE reaches through the VRAM views (PSP-GE-DEPTHMAP-001).
 else ifeq ($(CASE),ge-depth-views)
 CASE_ID = 294
+# 304: where a drawing region that does not start at 0 puts its pixels and their depth (PSP-GE-REGION-001).
+else ifeq ($(CASE),ge-region)
+CASE_ID = 304
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -633,6 +647,9 @@ CASE_ID = 297
 # 223: #6094, format, volume and length changes of a regular audio channel (probe.c, run_audio_chan).
 else ifeq ($(CASE),audio-chan)
 CASE_ID = 223
+# 300: #2807, the outputs, reservations and one-shot sounds that audio-chan left out (probe.c, run_audio_calls).
+else ifeq ($(CASE),audio-calls)
+CASE_ID = 300
 # 224 and 225: #3413, #5864, the samples of the SAS effects and their settings, and the noise clock (probe.c,
 # run_sas_rev).
 else ifeq ($(CASE),sas-rev)
@@ -642,6 +659,9 @@ CASE_ID = 225
 # 226: #1296, #5653, one SAS voice sample by sample (probe.c, run_sas_rev).
 else ifeq ($(CASE),sas-voice)
 CASE_ID = 226
+# 302: #3413, the SAS effect after each of its calls (probe.c, run_sas_rev).
+else ifeq ($(CASE),sas-effect)
+CASE_ID = 302
 # 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
 else ifeq ($(CASE),sas-end)
 CASE_ID = 235
@@ -961,6 +981,12 @@ TARGET = $(BUILD_DIR)/hle_mpeg_ycbcr
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-feed)
 TARGET = $(BUILD_DIR)/hle_mpeg_feed
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-csc16)
+TARGET = $(BUILD_DIR)/hle_mpeg_csc16
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-rest)
+TARGET = $(BUILD_DIR)/hle_mpeg_rest
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-psmf-player)
 TARGET = $(BUILD_DIR)/hle_psmf_player
@@ -1284,8 +1310,8 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
-# The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274.
-else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-prims ge-depth-views,$(CASE)),)
+# The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274, 289 and 1272.
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.
@@ -1396,6 +1422,9 @@ ifeq ($(CASE),sas-rev-set)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-voice)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-effect)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-end)
@@ -1608,14 +1637,14 @@ endif
 ifeq ($(CASE),hle-savedata-nodata)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
 endif
-# hle-mpeg-lifecycle, hle-psmf-player: each media library pinned to the calls its case makes (its own
+# hle-mpeg-lifecycle, hle-psmf-player, hle-mpeg-ycbcr, hle-mpeg-csc16: each media library pinned to the calls its case makes (its own
 # weak import blocks); no registry and no UMD call.
 ifeq ($(CASE),hle-mpeg-lifecycle)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
 endif
-ifeq ($(CASE),hle-mpeg-ycbcr)
+ifneq ($(filter hle-mpeg-ycbcr hle-mpeg-csc16,$(CASE)),)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
@@ -1623,6 +1652,9 @@ endif
 ifeq ($(CASE),hle-mpeg-feed)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1
+else ifeq ($(CASE),hle-mpeg-rest)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272,0xC02CF6B5,0x8C1E027D,0x01977054,0x9DCFB7EA,0x500F0429,0x707B7629,0x0558B075,0x4571CC64
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
 endif
 ifeq ($(CASE),hle-psmf-player)

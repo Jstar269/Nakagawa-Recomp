@@ -2401,13 +2401,16 @@ struct PlayerApp {
     char older_saves_notice[768];
     bool older_saves_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
-     * since, by their own names, in a list that grows with the run (save_refused_cap rows);
-     * save_refused_total is how many the runtime holds refused after its last event, which also
-     * counts a folder the list had no memory left to keep. Freed by each launch, and once the
-     * run's end has named them. */
+     * since, by their own names, in a list that grows with the run (save_refused_cap rows), with
+     * save_refused_index holding 1-based row indices in a power-of-two table so lookup stays fast
+     * for long lists (#6249); save_refused_total is how many the runtime holds refused after its
+     * last event, which also counts a folder the list had no memory left to keep. Freed by each
+     * launch, and once the run's end has named them. */
     char (*save_refused)[NK_SAVEDATA_EVENT_NAME_MAX];
     size_t save_refused_count;
     size_t save_refused_cap;
+    size_t *save_refused_index;
+    size_t save_refused_index_cap;
     unsigned long save_refused_total;
     /* What the last run of each game left refused (#4850), oldest first, for its Saves page's Set
      * this save aside. Kept until the launcher closes and never written down: a refusal is what
@@ -2926,6 +2929,11 @@ extern int g_player_state_test_settings_padding;
 /* Test seam: the most rows the list of refused saves may grow to; growing past it fails as it
    does when memory runs out (#4851). */
 extern size_t g_player_state_test_save_refused_rows_max;
+/* Test seam: the largest hash index table the refused-save list may allocate; growing past it
+   fails as it does when memory runs out (#6249). */
+extern size_t g_player_state_test_save_refused_index_cap_max;
+/* Test seam: folder-name comparisons made while updating the run's refused-save list (#6249). */
+extern size_t g_player_state_test_save_refused_compares;
 /* Test seam (player-state test build only): called in player_app_monitor_game_session
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */

@@ -1323,10 +1323,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_CHECK_INPUT_AGAIN,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Opens the system file manager, so lost focus never lands here (#6243). */
                     if (model->input_guide.folder != NULL &&
                         model->input_guide.folder[0] != '\0' &&
                         nk_ui_button(ui, PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER),
-                                     0u)) {
+                                     NK_UI_BUTTON_NOT_DEFAULT)) {
                         result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
@@ -1350,7 +1351,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                    An Android app's folder opens nowhere (#4871). */
                 if (model->host != NK_HOST_ANDROID && title->build_preflight_folder != NULL &&
                     title->build_preflight_folder[0] != '\0') {
-                    if (nk_ui_button_between(ui, TITLE_ID_BUILD_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER), 0u,
+                    /* Opens the system file manager, so lost focus never lands here (#6243). */
+                    if (nk_ui_button_between(ui, TITLE_ID_BUILD_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER),
+                                             NK_UI_BUTTON_NOT_DEFAULT,
                                              PLAYER_UI_ID_TITLE_SAVES, 0u)) {
                         result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
@@ -1722,10 +1725,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         up.last = PLAYER_UI_ID_TITLE_STEAM;
                     }
                     if (can_report) {
+                        /* Opens the user's browser at once, so lost focus never lands here (#6243). */
+                        const uint32_t report_flags = NK_UI_BUTTON_NOT_DEFAULT;
                         nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_REPORT_PROBLEM), 0u));
+                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_REPORT_PROBLEM),
+                                                           report_flags));
                         if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_REPORT,
-                                                 NK_UI_STR(TITLE_REPORT_PROBLEM), 0u,
+                                                 NK_UI_STR(TITLE_REPORT_PROBLEM), report_flags,
                                                  title_row_up(&up, &flow), 0u)) {
                             result = action(PLAYER_UI_ACTION_REPORT_PROBLEM,
                                             model->title_index, PLAYER_UI_PRIMARY_NONE);

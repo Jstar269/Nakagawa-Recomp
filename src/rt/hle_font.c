@@ -156,13 +156,24 @@ const char *sr_font_test_slot_source(int slot) {
 }
 #endif
 
-/* sceFont library layer (PPSSPP model): the FontLibrary and Font handles are real structs in
- * game-owned memory, carved from the caller's allocator so the game's Fpl accounting stays
- * consistent. The internal bookkeeping lives host-side (mirrors PPSSPP's FontLib/LoadedFont);
- * the guest struct just carries a magic + the identity fields, and the handle IS the guest ptr. */
-#define SR_FONTLIB_MAGIC 0x464C4942u   /* 'FLIB' */
-#define SR_FONT_MAGIC    0x464F4E54u   /* 'FONT' */
-#define SR_FONT_SIZE     0x20u
+/* sceFont library layer (PPSSPP model). The bookkeeping lives host-side (mirrors PPSSPP's FontLib and
+ * LoadedFont). The library and its open fonts lie in blocks from the game's own allocator, the same ones
+ * that a PSP asks for, so that a game's memory fills as it does there. Measured on a PSP-3000
+ * (PSP-HLE-FONT-CALLS-001); pspautotests tests/font at f573fe8c, recorded on a PSP, agrees:
+ *   - A library takes four blocks: its struct, whose address is the handle; a place of 0x4c bytes for
+ *     each font it may have open; 0x230 bytes more for each; and 0xbd0 bytes.
+ *   - Every open takes the lowest free place, whose address is the font's handle. Without a free place
+ *     it answers TOO_MANY, whichever font it asks for.
+ *   - A font takes its whole file and 0x0c bytes in mode 1, 0x0c bytes when the game holds it in memory,
+ *     and one block for each of its nine tables in any other mode. Two opens of the same font in one
+ *     library share that memory, and the last close gives it back.
+ *   - A closed place keeps its font until another open takes the place: the old handle still answers,
+ *     and closing it again answers 0. */
+#define SR_FONTLIB_MAGIC    0x464C4942u   /* 'FLIB' */
+#define SR_FONTLIB_SIZE     0x4cu
+#define SR_FONTLIB_BLOCKS   4
+#define SR_FONT_PLACE_SIZE  0x4cu
+#define SR_FONT_HEADER_SIZE 0x0cu
 #define SR_FONT_ERROR_OOM          0x80460001u
 #define SR_FONT_ERROR_INVALID_LIB  0x80460002u
 #define SR_FONT_ERROR_INVALID_ARG  0x80460003u
@@ -178,41 +189,38 @@ const char *sr_font_test_slot_source(int slot) {
  * read unsigned), gets a 9-font library, and 0 is accepted (pspautotests tests/font/newlib.expected
  * at f573fe8c: -1, 9, 10 and 100 allocate the same total, 0 allocates the least). */
 #define SR_FONT_MAX_FONTS          9u
-/* An open font answers at most this many sceFontOpen calls before it is closed; the next is
- * TOO_MANY (pspautotests tests/font/open.expected at f573fe8c: four opens of index 0 in a
- * 4-font library, then 0x80460009). Whether the limit is the library's font count or a
- * per-font reference limit is not separated by that test; PPSSPP 7fab97c0 uses 4 per font. */
-#define SR_FONT_MAX_OPENS          4u
-
+#define SR_FONT_FROM_FILE          0xffffffffu /* no system font's index and mode, and no address */
 /* sceFont uses the same measured index map and served-header values as /DATA/FONT. */
 
+typedef struct { uint32_t addr, size; } SrFontBlock; /* a block that the game's allocator gave */
+
 typedef struct {
-    int used;
-    uint32_t handle;      /* guest pointer to the FontLibrary struct */
+    int used;             /* 1 live, -1 being made, 0 free */
+    uint32_t handle;      /* guest pointer to the FontLibrary struct, the first block */
+    SrFontBlock blocks[SR_FONTLIB_BLOCKS];
     uint32_t allocFn, freeFn, userData;
-    int numFonts;
-    int openCount;
-    int pending;
+    int numFonts;         /* the places it has for open fonts */
     uint32_t params[11];  /* complete FontNewLibParams (0x2c), retained for callbacks */
-    uint32_t allocSize;
     uint16_t altCharCode; /* the fallback character for a missing glyph (sceFontSetAltCharacterCode) */
     float hRes, vRes;     /* sceFontSetResolution; a new library has 128 x 128 */
 } SrFontLib;
 typedef struct {
-    int used;
-    int closing;
+    int used;             /* 1 open, -1 being opened, 0 closed or never opened */
+    int closing;          /* its library is gone: font_release clears the record */
     unsigned refs;
-    uint32_t handle;      /* guest pointer to the Font struct */
+    uint32_t handle;      /* guest address of the place */
     uint32_t lib;         /* owning FontLibrary handle */
+    uint32_t source;      /* index and mode, the address in memory, or SR_FONT_FROM_FILE (font_same_source) */
+    SrFontBlock blocks[PGF_TABLES]; /* that memory, in the record of one of the opens that share it */
     const PGF *pgf;       /* PGF backend this font resolves against */
-    PGF *ownedPgf;        /* non-NULL for sceFontOpenUserMemory */
+    PGF *ownedPgf;        /* non-NULL for sceFontOpenUserMemory and sceFontOpenUserFile */
     int index;
-    unsigned opens;       /* sceFontOpen calls this handle answers, not yet closed (at most 4) */
     int has_registry_info;
     SrFontRegistryInfo registry_info;
 } SrFont;
-static SrFontLib s_fontlibs[32];
-static SrFont s_fonts[64];
+#define SR_FONTLIB_MAX 32
+static SrFontLib s_fontlibs[SR_FONTLIB_MAX];
+static SrFont s_fonts[SR_FONTLIB_MAX * SR_FONT_MAX_FONTS]; /* library i has the nine from 9 * i on */
 
 /* LoadExec: the old program's libraries and fonts were structs in its own RAM, which the next
  * program reuses. Their records go, so a new library's block at the same address is not taken
@@ -231,28 +239,39 @@ void hle_font_loadexec_reset(void) {
     for (size_t i = 0; i < owned_count; i++) pgf_close(owned[i]);
 }
 
-static int fontlib_snapshot(uint32_t handle, SrFontLib *out) {
-    int found = 0;
-    if (!handle) return 0;
-    hle_lock();
-    for (size_t i = 0; i < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); i++)
-        if (s_fontlibs[i].used == 1 && s_fontlibs[i].handle == handle) {
-            if (out) *out = s_fontlibs[i];
-            found = 1; break;
-        }
-    hle_unlock();
-    return found;
+/* The live library with this handle, or NULL. Holds hle_lock. */
+static SrFontLib *fontlib_find_locked(uint32_t handle) {
+    for (size_t i = 0; handle && i < SR_FONTLIB_MAX; i++)
+        if (s_fontlibs[i].used == 1 && s_fontlibs[i].handle == handle) return &s_fontlibs[i];
+    return NULL;
 }
-/* The PGF an opened handle is bound to, with a reference the caller releases. Handle identity
- * is preserved: a missing glyph is reported by pgf.c rather than silently switching to another
- * registry font. */
+static SrFont *font_places(const SrFontLib *lib) { return &s_fonts[(lib - s_fontlibs) * SR_FONT_MAX_FONTS]; }
+/* Whether two opens share their memory: the same system font in the same mode, the same address, or files with the
+ * same bytes. Holds hle_lock. */
+static int font_same_source(const SrFont *a, const SrFont *b) {
+    size_t a_size = 0, b_size = 0;
+    if (a->source != b->source || a->source != SR_FONT_FROM_FILE) return a->source == b->source;
+    const uint8_t *a_bytes = pgf_image(a->ownedPgf, &a_size), *b_bytes = pgf_image(b->ownedPgf, &b_size);
+    return a_size == b_size && memcmp(a_bytes, b_bytes, a_size) == 0;
+}
+
+static int fontlib_snapshot(uint32_t handle, SrFontLib *out) {
+    hle_lock();
+    const SrFontLib *lib = fontlib_find_locked(handle);
+    if (lib && out) *out = *lib;
+    hle_unlock();
+    return lib != NULL;
+}
+/* The PGF a handle is bound to, open or closed, with a reference the caller releases. Handle
+ * identity is preserved: a missing glyph is reported by pgf.c rather than silently switching to
+ * another registry font. */
 static const PGF *font_acquire(uint32_t handle, SrFont **record) {
     const PGF *pgf = NULL;
     if (record) *record = NULL;
     if (!handle) return NULL;
     hle_lock();
     for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++)
-        if (s_fonts[i].used == 1 && !s_fonts[i].closing && s_fonts[i].handle == handle) {
+        if (s_fonts[i].pgf && !s_fonts[i].closing && s_fonts[i].handle == handle) {
             s_fonts[i].refs++;
             pgf = s_fonts[i].pgf;
             if (record) *record = &s_fonts[i];
@@ -275,17 +294,10 @@ static void font_release(SrFont *f) {
     if (destroy) pgf_close(destroy);
 }
 
-/* Allocate size bytes of guest memory for a font handle by calling the library's allocFunc (PSP
- * ABI), so the block comes from the game's own pool. There is no fallback heap: without an
- * allocFunc the answer is 0, which the callers report as OOM. */
-static uint32_t font_call_alloc(CpuState *s, uint32_t allocFn, uint32_t userData, uint32_t size) {
-    if (allocFn) return ge_call_guest_rv(s, allocFn, userData, size, 0);
-    return 0;
-}
 /* A guest allocator result is usable only when it is word-aligned, its whole span is
- * guest-writable and it overlaps no live or reserved library or font object; a duplicate or
- * overlapping return would alias one handle's state onto another's. The library and font
- * structs are written a word at a time, and an Allegrex word store to an address that is not a
+ * guest-writable and it overlaps no block of a library or an open font; a duplicate or
+ * overlapping return would alias one handle's state onto another's. The PSP's libfont keeps
+ * words in these blocks, and an Allegrex word store to an address that is not a
  * multiple of 4 raises an address error, so the PSP's libfont cannot have used a misaligned
  * block either. Rejected blocks are not passed to freeFunc: an out-of-range block is not the
  * guest's, and an overlapping one belongs to a live object. Host policy: what the PSP's libfont
@@ -297,35 +309,56 @@ static int font_alloc_refused(uint32_t addr, uint32_t size, const char *reason) 
             addr, size, reason);
     return 0;
 }
+static int font_blocks_overlap(const SrFontBlock *blocks, int count, uint32_t addr, uint32_t size) {
+    for (int i = 0; i < count; i++)
+        if (blocks[i].size && blocks[i].addr < (uint64_t)addr + size &&
+            addr < (uint64_t)blocks[i].addr + blocks[i].size) return 1;
+    return 0;
+}
 static int font_alloc_span_free_locked(uint32_t addr, uint32_t size) {
     if (!addr) return 0;
     if ((addr & 3u) != 0u) return font_alloc_refused(addr, size, "not word-aligned");
     if (!sr_guest_span_writable(addr, size))
         return font_alloc_refused(addr, size, "not writable guest memory");
-    uint64_t lo = addr, hi = (uint64_t)addr + size;
-    for (size_t i = 0; i < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); i++) {
-        const SrFontLib *L = &s_fontlibs[i];
-        if (L->used && L->handle && lo < (uint64_t)L->handle + L->allocSize && L->handle < hi)
+    for (size_t i = 0; i < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); i++)
+        if (font_blocks_overlap(s_fontlibs[i].blocks, SR_FONTLIB_BLOCKS, addr, size))
             return font_alloc_refused(addr, size, "overlaps a live font library");
-    }
-    for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++) {
-        const SrFont *f = &s_fonts[i];
-        if (f->used && f->handle && lo < (uint64_t)f->handle + SR_FONT_SIZE && f->handle < hi)
+    for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++)
+        if (font_blocks_overlap(s_fonts[i].blocks, PGF_TABLES, addr, size))
             return font_alloc_refused(addr, size, "overlaps a live font");
+    return 1;
+}
+/* Hand blocks back to the game in this order, with no HLE lock held: its own code runs. */
+static void font_give_back(CpuState *s, const SrFontLib *lib, const SrFontBlock *blocks, int count) {
+    for (int i = 0; i < count; i++)
+        if (blocks[i].addr) (void)ge_call_guest_rv(s, lib->freeFn, lib->userData, blocks[i].addr, 0);
+}
+/* Ask the game for blocks of these sizes, one after the other, and note them in `into`, which belongs to a
+ * record that the caller has reserved. A block of 0 bytes is asked for as well and may be NULL. When the
+ * game refuses one, nothing more is asked for, the others go back and the answer is 0. (A PSP was seen to
+ * stop at the first refusal; that it gives the earlier blocks back is host policy.) */
+static int font_ask(CpuState *s, const SrFontLib *lib, const uint32_t *sizes, int count, SrFontBlock *into) {
+    for (int i = 0; i < count; i++) {
+        SrFontBlock got[PGF_TABLES];
+        uint32_t addr = ge_call_guest_rv(s, lib->allocFn, lib->userData, sizes[i], 0);
+        hle_lock();
+        int usable = !sizes[i] || font_alloc_span_free_locked(addr, sizes[i]);
+        if (usable) {
+            into[i] = (SrFontBlock){ addr, sizes[i] };
+        } else {
+            memcpy(got, into, (size_t)i * sizeof(*into));
+            memset(into, 0, (size_t)i * sizeof(*into));
+        }
+        hle_unlock();
+        if (usable) continue;
+        font_give_back(s, lib, got, i);
+        return 0;
     }
     return 1;
 }
 static void font_zero(uint32_t addr, uint32_t size) {
     if (!addr) return;
     for (uint32_t i = 0; i < size; i += 4) MEM_W32(addr + i, 0u);
-}
-
-static uint32_t font_lib_alloc_size(int numFonts) {
-    /* PPSSPP's native FontLib layout: header + per-open slots + per-user-font slots +
-     * internal-font style records. Keep arithmetic checked before calling guest code. */
-    uint64_t n = (uint32_t)numFonts;
-    uint64_t size = 0x4cull + n * 0x4cull + n * 0x230ull + 3ull * 0xa8ull;
-    return size <= 0x7fffffffull ? (uint32_t)size : 0;
 }
 
 static SrFontRegistryStatus font_registry_info_for_index(uint32_t index, SrFontRegistryInfo *info) {
@@ -405,162 +438,127 @@ static uint32_t h_FontNewLib(CpuState *s) {
      * +0 userData, +4 numFonts, +8 cacheData, +0xc allocFunc, +0x10 freeFunc, ... */
     uint32_t params = A0, errPtr = A1;
     FONT_REQUIRE_ERR_PTR("sceFontNewLib", errPtr);
-    uint32_t userData = 0, allocFn = 0, freeFn = 0, requestedFonts = 0;
-    uint32_t paramsCopy[11] = {0};
-    if (params && !sr_guest_span_readable(params, (uint32_t)sizeof(paramsCopy))) {
-        /* The whole 0x2c-byte FontNewLibParams block is retained, so all of it must be guest
-         * memory before any word is read or the allocator is called. */
-        if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_INVALID_ARG);
-        return 0;
-    }
-    if (params) {
-        for (int i = 0; i < 11; i++) paramsCopy[i] = MEM_R32(params + (uint32_t)i * 4);
-        userData = MEM_R32(params + 0x00);
-        requestedFonts = MEM_R32(params + 0x04);
-        allocFn  = MEM_R32(params + 0x0c);
-        freeFn   = MEM_R32(params + 0x10);
-    }
-    if (!params || !allocFn || !freeFn) {
-        if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_INVALID_ARG);
-        return 0;
-    }
-    /* Measured clamp, not a refusal: see SR_FONT_MAX_FONTS. */
-    int numFonts = (int)(requestedFonts > SR_FONT_MAX_FONTS ? SR_FONT_MAX_FONTS : requestedFonts);
-    uint32_t allocSize = font_lib_alloc_size(numFonts);
-    if (!allocSize) { if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_OOM); return 0; }
-    font_load();
-    int slot = -1;
-    hle_lock();
-    for (size_t i = 0; i < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); i++)
-        if (!s_fontlibs[i].used) { s_fontlibs[i].used = -1; slot = (int)i; break; }
-    hle_unlock();
-    if (slot < 0) { if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_TOO_MANY); return 0; }
-    uint32_t lib = font_call_alloc(s, allocFn, userData, allocSize);
-    /* Validate the allocator's block and reserve its span before writing to it or publishing. */
-    hle_lock();
-    int lib_ok = font_alloc_span_free_locked(lib, allocSize);
-    if (lib_ok) { s_fontlibs[slot].handle = lib; s_fontlibs[slot].allocSize = allocSize; }
-    else memset(&s_fontlibs[slot], 0, sizeof(s_fontlibs[slot]));
-    hle_unlock();
-    if (!lib_ok) lib = 0;
-    if (lib) {
-        font_zero(lib, allocSize);
-        MEM_W32(lib + 0x00, SR_FONTLIB_MAGIC);
-        MEM_W32(lib + 0x04, (uint32_t)numFonts);
-        MEM_W32(lib + 0x08, userData);
-        MEM_W32(lib + 0x0c, allocFn);
-        MEM_W32(lib + 0x10, freeFn);
-        hle_lock();
-        s_fontlibs[slot].used = 1;
-        s_fontlibs[slot].allocFn = allocFn; s_fontlibs[slot].freeFn = freeFn;
-        s_fontlibs[slot].userData = userData; s_fontlibs[slot].numFonts = numFonts;
-        s_fontlibs[slot].openCount = 0;
-        s_fontlibs[slot].altCharCode = SR_FONT_DEFAULT_ALT_CHAR;
-        s_fontlibs[slot].hRes = SR_FONT_DEFAULT_RESOLUTION;
-        s_fontlibs[slot].vRes = SR_FONT_DEFAULT_RESOLUTION;
-        memcpy(s_fontlibs[slot].params, paramsCopy, sizeof(paramsCopy));
-        hle_unlock();
-    }
-    if (errPtr) MEM_W32(errPtr, lib ? 0 : SR_FONT_ERROR_OOM);
-    if (font_log_on())
-        fprintf(stderr, "h_FontNewLib: params=0x%08x numFonts=%d alloc=0x%08x free=0x%08x -> lib=0x%08x\n",
-                params, numFonts, allocFn, freeFn, lib);
-    return lib;
-}
-/* Shared Font-handle constructor for Open / OpenUserMemory. */
-static uint32_t font_open_common(CpuState *s, uint32_t lib, uint32_t index, uint32_t mode,
-                                 const PGF *pgf, PGF *ownedPgf,
-                                 const SrFontRegistryInfo *registry_info,
-                                 uint32_t errPtr) {
+    /* The whole 0x2c-byte FontNewLibParams block is retained, so all of it must be guest memory
+     * before any word is read or the allocator is called. */
     SrFontLib L;
-    if (!fontlib_snapshot(lib, &L)) {
-        if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_INVALID_LIB);
-        if (ownedPgf) pgf_close(ownedPgf);
-        return 0;
+    memset(&L, 0, sizeof(L));
+    if (params && sr_guest_span_readable(params, (uint32_t)sizeof(L.params)))
+        for (uint32_t i = 0; i < 11u; i++) L.params[i] = MEM_R32(params + i * 4u);
+    L.userData = L.params[0];
+    /* Measured clamp, not a refusal: see SR_FONT_MAX_FONTS. */
+    const uint32_t fonts = L.params[1] > SR_FONT_MAX_FONTS ? SR_FONT_MAX_FONTS : L.params[1];
+    L.numFonts = (int)fonts;
+    L.allocFn = L.params[3];
+    L.freeFn = L.params[4];
+    L.altCharCode = SR_FONT_DEFAULT_ALT_CHAR;
+    L.hRes = L.vRes = SR_FONT_DEFAULT_RESOLUTION;
+    if (!L.allocFn || !L.freeFn) { MEM_W32(errPtr, SR_FONT_ERROR_INVALID_ARG); return 0; }
+    font_load();
+    SrFontLib *record = NULL;
+    hle_lock();
+    for (size_t i = 0; i < SR_FONTLIB_MAX && !record; i++)
+        if (!s_fontlibs[i].used) { record = &s_fontlibs[i]; record->used = -1; }
+    hle_unlock();
+    if (!record) { MEM_W32(errPtr, SR_FONT_ERROR_TOO_MANY); return 0; }
+    const uint32_t sizes[SR_FONTLIB_BLOCKS] = {
+        SR_FONTLIB_SIZE, fonts * SR_FONT_PLACE_SIZE, fonts * 0x230u, 0xbd0u
+    };
+    const int made = font_ask(s, &L, sizes, SR_FONTLIB_BLOCKS, record->blocks);
+    if (made) {
+        L.handle = record->blocks[0].addr;
+        font_zero(L.handle, SR_FONTLIB_SIZE);
+        MEM_W32(L.handle + 0x00, SR_FONTLIB_MAGIC);
+        MEM_W32(L.handle + 0x04, fonts);
+        MEM_W32(L.handle + 0x08, L.userData);
+        MEM_W32(L.handle + 0x0c, L.allocFn);
+        MEM_W32(L.handle + 0x10, L.freeFn);
+        L.used = 1;
     }
-    if (!pgf) {
-        if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_INVALID_DATA);
-        if (ownedPgf) pgf_close(ownedPgf);
-        return 0;
-    }
-    /* A system font this library already has open answers the same handle again, with no new
-     * allocation, until it has answered SR_FONT_MAX_OPENS opens (pspautotests tests/font/open
-     * at f573fe8c: a second open of index 0 returns the first one's handle, which stays usable
-     * after one of the two is closed, and a further open allocates nothing). User fonts are new
-     * fonts every time. */
-    if (!ownedPgf && registry_info) {
-        uint32_t reopened = 0;
-        int full = 0;
-        hle_lock();
-        for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++) {
-            SrFont *f = &s_fonts[i];
-            if (f->used == 1 && !f->closing && f->lib == lib && !f->ownedPgf &&
-                f->has_registry_info && f->index == (int)index) {
-                if (f->opens >= SR_FONT_MAX_OPENS) full = 1;
-                else { f->opens++; reopened = f->handle; }
-                break;
+    hle_lock();
+    memcpy(L.blocks, record->blocks, sizeof(L.blocks));
+    if (made) *record = L;
+    else memset(record, 0, sizeof(*record));
+    hle_unlock();
+    MEM_W32(errPtr, made ? 0u : SR_FONT_ERROR_OOM);
+    if (font_log_on())
+        fprintf(stderr, "h_FontNewLib: params=0x%08x numFonts=%u alloc=0x%08x free=0x%08x -> lib=0x%08x\n",
+                params, fonts, L.allocFn, L.freeFn, L.handle);
+    return L.handle;
+}
+/* The end of every open: give `font` the lowest free place of the library, and ask the game for blocks of
+ * these sizes unless an open font of the same source holds them already. Answers the handle. When it
+ * fails, the font's own PGF is closed. */
+static uint32_t font_open_common(CpuState *s, uint32_t lib, SrFont font, const uint32_t *sizes, int count,
+                                 uint32_t errPtr) {
+    uint32_t error = 0u;
+    SrFont *place = NULL;
+    PGF *replaced = NULL;
+    SrFontLib L;
+    int shared = 0;
+    hle_lock();
+    const SrFontLib *live = fontlib_find_locked(lib);
+    if (!live) error = SR_FONT_ERROR_INVALID_LIB;
+    else if (!font.pgf) error = SR_FONT_ERROR_INVALID_DATA;
+    else {
+        L = *live;
+        SrFont *places = font_places(live);
+        for (int i = 0; i < L.numFonts; i++) {
+            SrFont *f = &places[i];
+            if (f->used == 1 && font_same_source(f, &font)) shared = 1;
+            if (!place && !f->used && !f->closing && !f->refs) {
+                place = f;
+                font.handle = L.blocks[1].addr + (uint32_t)i * SR_FONT_PLACE_SIZE;
             }
         }
+        if (place) {
+            replaced = place->ownedPgf;
+            memset(place, 0, sizeof(*place));
+            place->used = -1;
+        } else {
+            error = SR_FONT_ERROR_TOO_MANY;
+        }
+    }
+    hle_unlock();
+    if (replaced) pgf_close(replaced);
+    if (!error && !shared && !font_ask(s, &L, sizes, count, place->blocks)) error = SR_FONT_ERROR_OOM;
+    if (place) {
+        font.used = 1;
+        font.lib = lib;
+        hle_lock();
+        memcpy(font.blocks, place->blocks, sizeof(font.blocks));
+        if (error) memset(place, 0, sizeof(*place));
+        else *place = font;
         hle_unlock();
-        if (reopened || full) {
-            if (errPtr) MEM_W32(errPtr, reopened ? 0u : SR_FONT_ERROR_TOO_MANY);
-            return reopened;
-        }
     }
-    int slot = -1, libslot = -1;
-    hle_lock();
-    for (size_t i = 0; i < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); i++)
-        if (s_fontlibs[i].used == 1 && s_fontlibs[i].handle == lib &&
-            s_fontlibs[i].openCount + s_fontlibs[i].pending < s_fontlibs[i].numFonts) { libslot = (int)i; break; }
-    for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++) {
-        if (!s_fonts[i].used && !s_fonts[i].closing && s_fonts[i].refs == 0 && !s_fonts[i].ownedPgf) {
-            s_fonts[i].used = -1; slot = (int)i; break;
-        }
+    if (error && font.ownedPgf) pgf_close(font.ownedPgf);
+    MEM_W32(errPtr, error);
+    return error ? 0u : font.handle;
+}
+/* The blocks of a system font, in order. The runtime reads its own copy of the font and leaves the blocks
+ * alone; it asks for them only so that the game's memory fills as on a PSP. A stand-in can be larger than
+ * the font it stands for, so it asks for no more than the console's largest font of its kind (the sizes of
+ * jpn0, ltn6 and kr0, and the largest sums of tables in tests/font/open.expected): a game whose memory is
+ * enough on a PSP must not run out of it here. The PSP-3000 gave nine blocks and the sizes of the first
+ * five; the order of the other four is that of the reads in tests/font/openfile.expected. */
+static int font_system_sizes(const SrFontRegistryInfo *info, const PGF *pgf, int whole,
+                             uint32_t sizes[PGF_TABLES]) {
+    static const struct { uint32_t file, tables; } most[NK_FONT_SLOT_COUNT] = {
+        [NK_FONT_SLOT_JAPANESE] = { 1581700u, 145844u },
+        [NK_FONT_SLOT_LATIN] = { 77032u, 17160u },
+        [NK_FONT_SLOT_KOREAN] = { 394192u, 51856u },
+    };
+    const uint32_t file = pgf_memory_sizes(pgf, sizes);
+    if (whole) {
+        const uint32_t limit = most[info->slot].file;
+        sizes[0] = (file < limit ? file : limit) + SR_FONT_HEADER_SIZE;
+        return 1;
     }
-    if (slot >= 0 && libslot >= 0) s_fontlibs[libslot].pending++;
-    else if (slot >= 0) memset(&s_fonts[slot], 0, sizeof(s_fonts[slot]));
-    hle_unlock();
-    if (slot < 0 || libslot < 0) {
-        if (errPtr) MEM_W32(errPtr, SR_FONT_ERROR_TOO_MANY);
-        if (ownedPgf) pgf_close(ownedPgf);
-        return 0;
+    uint32_t left = most[info->slot].tables;
+    for (int i = 0; i < PGF_TABLES; i++) {
+        if (sizes[i] > left) sizes[i] = left;
+        left -= sizes[i];
     }
-    uint32_t allocFn = L.allocFn, userData = L.userData;
-    uint32_t fh = font_call_alloc(s, allocFn, userData, SR_FONT_SIZE);
-    /* Validate the allocator's block and reserve its span before writing to it or publishing. */
-    hle_lock();
-    if (font_alloc_span_free_locked(fh, SR_FONT_SIZE)) s_fonts[slot].handle = fh;
-    else fh = 0;
-    hle_unlock();
-    if (fh) {
-        font_zero(fh, SR_FONT_SIZE);
-        MEM_W32(fh + 0x00, SR_FONT_MAGIC);
-        MEM_W32(fh + 0x04, lib);
-        MEM_W32(fh + 0x08, index);
-        MEM_W32(fh + 0x0c, (pgf && pgf == s_pgf_slot[NK_FONT_SLOT_JAPANESE]) ? 1u : 0u);
-        MEM_W32(fh + 0x10, mode);
-    }
-    hle_lock();
-    if (fh) {
-        s_fonts[slot].used = 1; s_fonts[slot].closing = 0; s_fonts[slot].refs = 0;
-        s_fonts[slot].handle = fh; s_fonts[slot].lib = lib;
-        s_fonts[slot].pgf = pgf; s_fonts[slot].ownedPgf = ownedPgf;
-        s_fonts[slot].index = (int)index;
-        s_fonts[slot].opens = 1u;
-        s_fonts[slot].has_registry_info = registry_info != NULL;
-        if (registry_info) s_fonts[slot].registry_info = *registry_info;
-        else memset(&s_fonts[slot].registry_info, 0, sizeof(s_fonts[slot].registry_info));
-        s_fontlibs[libslot].pending--; s_fontlibs[libslot].openCount++;
-        MEM_W32(lib + 0x14, (uint32_t)s_fontlibs[libslot].openCount);
-    } else {
-        memset(&s_fonts[slot], 0, sizeof(s_fonts[slot]));
-        if (s_fontlibs[libslot].used == 1 && s_fontlibs[libslot].pending > 0)
-            s_fontlibs[libslot].pending--;
-    }
-    hle_unlock();
-    if (!fh && ownedPgf) pgf_close(ownedPgf);
-    if (errPtr) MEM_W32(errPtr, fh ? 0 : SR_FONT_ERROR_OOM);
-    return fh;
+    return PGF_TABLES;
 }
 static uint32_t h_FontOpen(CpuState *s) {
     FONT_REQUIRE_ERR_PTR("sceFontOpen", A3);
@@ -582,7 +580,17 @@ static uint32_t h_FontOpen(CpuState *s) {
         if (A3) MEM_W32(A3, SR_FONT_ERROR_INVALID_DATA);
         return 0;
     }
-    uint32_t fh = font_open_common(s, A0, A1, A2, pgf, NULL, &info, A3);
+    const int whole = A2 == 1u;
+    uint32_t sizes[PGF_TABLES];
+    SrFont font;
+    memset(&font, 0, sizeof(font));
+    font.source = A1 * 2u + (uint32_t)whole;
+    font.pgf = pgf;
+    font.index = (int)A1;
+    font.has_registry_info = 1;
+    font.registry_info = info;
+    const int count = font_system_sizes(&info, pgf, whole, sizes);
+    uint32_t fh = font_open_common(s, A0, font, sizes, count, A3);
     if (font_log_on())
         fprintf(stderr, "h_FontOpen: lib=0x%08x index=%u mode=%u -> font=0x%08x\n", A0, A1, A2, fh);
     return fh;
@@ -599,90 +607,103 @@ static uint32_t h_FontOpenUserFile(CpuState *s) {
     uint8_t *bytes = NULL;
     uint32_t size = 0, error = font_read_user_file(A1, &bytes, &size);
     if (error) { MEM_W32(A3, error); return 0; }
-    PGF *owned = pgf_open_memory(bytes, size);
+    SrFont font;
+    memset(&font, 0, sizeof(font));
+    font.pgf = font.ownedPgf = pgf_open_memory(bytes, size);
+    font.source = SR_FONT_FROM_FILE;
     free(bytes);
-    return font_open_common(s, A0, 0, A2, owned, owned, NULL, A3);
+    size += SR_FONT_HEADER_SIZE;
+    return font_open_common(s, A0, font, &size, 1, A3);
 }
 static uint32_t h_FontOpenUserMemory(CpuState *s) {
-    /* sceFontOpenUserMemory(a0=lib, a1=memAddr, a2=memLen, a3=u32* errorCode). */
+    /* sceFontOpenUserMemory(a0=lib, a1=memAddr, a2=memLen, a3=u32* errorCode). A PSP refuses NULL and a
+     * length of 0, and takes any other length, -1 included (pspautotests tests/font/openmem.expected at
+     * f573fe8c), so a length beyond guest memory ends with it here. */
     FONT_REQUIRE_ERR_PTR("sceFontOpenUserMemory", A3);
     font_load();
-    PGF *owned = NULL;
-    if (A1 && A2 >= 16 && A2 <= 16u * 1024u * 1024u && sr_guest_span_readable(A1, A2)) {
-        uint8_t *copy = (uint8_t *)malloc(A2);
-        if (copy) {
-            if (sr_guest_copy_in(copy, A1, A2)) owned = pgf_open_memory(copy, A2);
-            free(copy);
-        }
-    }
-    uint32_t fh = font_open_common(s, A0, 0, 4, owned, owned, NULL, A3);
+    if (!fontlib_snapshot(A0, NULL)) { MEM_W32(A3, SR_FONT_ERROR_INVALID_LIB); return 0; }
+    if (!A1 || !A2) { MEM_W32(A3, SR_FONT_ERROR_INVALID_ARG); return 0; }
+    SrFont font;
+    memset(&font, 0, sizeof(font));
+    font.source = A1;
+    uint32_t size = A2 < 16u * 1024u * 1024u ? A2 : 16u * 1024u * 1024u;
+    if (A1 < SR_GUEST_RAM_END && size > SR_GUEST_RAM_END - A1) size = SR_GUEST_RAM_END - A1;
+    uint8_t *copy = sr_guest_span_readable(A1, size) ? (uint8_t *)malloc(size) : NULL;
+    if (copy && sr_guest_copy_in(copy, A1, size)) font.pgf = font.ownedPgf = pgf_open_memory(copy, size);
+    free(copy);
+    const uint32_t header = SR_FONT_HEADER_SIZE;
+    uint32_t fh = font_open_common(s, A0, font, &header, 1, A3);
     if (font_log_on())
         fprintf(stderr, "h_FontOpenUserMemory: lib=0x%08x mem=0x%08x len=%u -> font=0x%08x\n", A0, A1, A2, fh);
     return fh;
 }
 static uint32_t h_FontClose(CpuState *s) {
-    /* sceFontClose(a0=font): retire the native font record. A close that is not the handle's
-     * last open only drops the open count. The final close hands the font block back through
-     * the library's guest freeFunc (freeFunc(userData, font), PSP ABI), after the native record
-     * is retired and the lock is released, so the guest code runs with no HLE lock held. */
-    PGF *destroy = NULL; uint32_t lib = 0; int found = 0; SrFontLib owner; memset(&owner, 0, sizeof(owner));
+    /* sceFontClose(a0=font). The font's memory goes to another open font of the same source, or back to the
+     * game (freeFunc(userData, block), PSP ABI) when this was the last one. A closed font and the library's
+     * own handle answer 0 too, and nothing happens. */
+    SrFontBlock blocks[PGF_TABLES];
+    SrFontLib L;
+    int known = 0;
+    memset(blocks, 0, sizeof(blocks));
     hle_lock();
-    for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++) {
-        SrFont *f = &s_fonts[i];
-        if (f->used == 1 && f->handle == A0 && f->opens > 1u) {
-            /* One of several opens of the same font: the handle stays open for the rest. */
-            f->opens--;
-            hle_unlock();
-            return 0;
-        }
-        if (f->used == 1 && f->handle == A0) {
-            found = 1; lib = f->lib; f->used = 0; f->closing = 1;
-            if (f->refs == 0 && f->ownedPgf) { destroy = f->ownedPgf; f->ownedPgf = NULL; f->pgf = NULL; }
-            if (f->refs == 0) memset(f, 0, sizeof(*f));
-            for (size_t j = 0; j < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); j++)
-                if (s_fontlibs[j].used == 1 && s_fontlibs[j].handle == lib && s_fontlibs[j].openCount > 0) {
-                    owner = s_fontlibs[j];
-                    s_fontlibs[j].openCount--; MEM_W32(lib + 0x14, (uint32_t)s_fontlibs[j].openCount); break;
-                }
-            break;
-        }
+    for (size_t i = 0; A0 && i < SR_FONTLIB_MAX && !known; i++) {
+        if (s_fontlibs[i].used != 1) continue;
+        L = s_fontlibs[i];
+        known = L.handle == A0;
+        SrFont *places = font_places(&s_fontlibs[i]), *font = NULL, *heir = NULL;
+        for (int n = 0; n < L.numFonts; n++)
+            if (places[n].used >= 0 && places[n].handle == A0) font = &places[n];
+        if (!font) continue;
+        known = 1;
+        if (!font->used) break;
+        font->used = 0;
+        for (int n = 0; n < L.numFonts; n++)
+            if (places[n].used == 1 && font_same_source(&places[n], font) && !places[n].blocks[0].size)
+                heir = &places[n];
+        memcpy(heir ? heir->blocks : blocks, font->blocks, sizeof(blocks));
+        memset(font->blocks, 0, sizeof(font->blocks));
     }
     hle_unlock();
-    if (destroy) pgf_close(destroy);
-    if (found && owner.freeFn)
-        (void)ge_call_guest_rv(s, owner.freeFn, owner.userData, A0, 0);
-    return found ? 0 : SR_FONT_ERROR_INVALID_ARG;
+    if (!known) return SR_FONT_ERROR_INVALID_ARG;
+    font_give_back(s, &L, blocks, PGF_TABLES);
+    return 0;
 }
 static uint32_t h_FontDoneLib(CpuState *s) {
-    /* sceFontDoneLib(a0=lib): retire the library and any fonts still open under it. */
-    PGF *destroy[64]; uint32_t handles[64]; size_t ndestroy = 0, nhandles = 0;
-    int found = 0; SrFontLib owner; memset(&owner, 0, sizeof(owner));
+    /* sceFontDoneLib(a0=lib): retire the library and any fonts still open under it. Their memory goes back
+     * first (not measured), then the library's: the fourth block, the second, the third and the first. */
+    PGF *destroy[SR_FONT_MAX_FONTS] = { NULL };
+    SrFontBlock blocks[SR_FONT_MAX_FONTS][PGF_TABLES];
+    SrFontLib L;
+    uint32_t error = 0u;
     hle_lock();
-    for (size_t j = 0; j < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]); j++) {
-        if (s_fontlibs[j].used == 1 && s_fontlibs[j].handle == A0) {
-            if (s_fontlibs[j].pending) { hle_unlock(); return SR_FONT_ERROR_INVALID_ARG; }
-            found = 1; owner = s_fontlibs[j]; memset(&s_fontlibs[j], 0, sizeof(s_fontlibs[j])); break;
-        }
-    }
-    if (found) for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]); i++) {
-        SrFont *f = &s_fonts[i];
-        if (f->used == 1 && f->lib == A0) {
-            handles[nhandles++] = f->handle;
-            f->used = 0; f->closing = 1;
-            if (f->refs == 0 && f->ownedPgf) {
-                destroy[ndestroy++] = f->ownedPgf; f->ownedPgf = NULL; f->pgf = NULL;
-            }
-            if (f->refs == 0) memset(f, 0, sizeof(*f));
+    SrFontLib *live = fontlib_find_locked(A0);
+    if (!live) error = SR_FONT_ERROR_INVALID_LIB;
+    for (uint32_t n = 0; live && n < SR_FONT_MAX_FONTS; n++)
+        if (font_places(live)[n].used < 0) error = SR_FONT_ERROR_INVALID_ARG; /* an open waits for the game */
+    if (!error) {
+        SrFont *places = font_places(live);
+        L = *live;
+        memset(live, 0, sizeof(*live));
+        for (uint32_t n = 0; n < SR_FONT_MAX_FONTS; n++) {
+            SrFont *f = &places[n];
+            memcpy(blocks[n], f->blocks, sizeof(blocks[n]));
+            memset(f->blocks, 0, sizeof(f->blocks));
+            f->used = 0;
+            f->closing = f->refs != 0u;
+            if (f->closing) continue;
+            destroy[n] = f->ownedPgf;
+            memset(f, 0, sizeof(*f));
         }
     }
     hle_unlock();
-    for (size_t i = 0; i < ndestroy; i++) pgf_close(destroy[i]);
-    if (found && owner.freeFn) {
-        for (size_t i = 0; i < nhandles; i++)
-            (void)ge_call_guest_rv(s, owner.freeFn, owner.userData, handles[i], 0);
-        (void)ge_call_guest_rv(s, owner.freeFn, owner.userData, A0, 0);
+    if (error) return error;
+    for (uint32_t n = 0; n < SR_FONT_MAX_FONTS; n++) {
+        if (destroy[n]) pgf_close(destroy[n]);
+        font_give_back(s, &L, blocks[n], PGF_TABLES);
     }
-    return found ? 0 : SR_FONT_ERROR_INVALID_LIB;
+    const SrFontBlock own[SR_FONTLIB_BLOCKS] = { L.blocks[3], L.blocks[1], L.blocks[2], L.blocks[0] };
+    font_give_back(s, &L, own, SR_FONTLIB_BLOCKS);
+    return 0;
 }
 static uint32_t h_FontGetFontInfo(CpuState *s) {
     font_load();
@@ -749,18 +770,17 @@ uint32_t h_FontGetCharInfo(CpuState *s) {
 }
 
 
-/* A glyph image the draw cannot place: the 0x18-byte GlyphImage is not guest memory, names a
- * pixel format above 4 or a NULL buffer, or a bitmap row the glyph covers is not writable guest
- * memory. The PSP's libfont reads and stores through these pointers unchecked, so what it does
- * is UNMEASURED; the run stops by name instead of answering success with nothing drawn. A glyph
- * that is missing or lies wholly outside the buffer is not this: it draws nothing and answers 0. */
+/* A glyph image the draw cannot place: the 0x18-byte GlyphImage is not guest memory or has a
+ * NULL buffer, or a bitmap row the glyph covers is not writable guest memory. The PSP's libfont
+ * reads and stores through these pointers unchecked, so the run stops by name instead of
+ * answering success with nothing drawn. A glyph that is missing or lies wholly outside the
+ * buffer is not this, nor is a pixel format a PSP does not draw in: both answer 0. */
 static uint32_t font_glyph_image_stop(const char *name, uint32_t gi, PgfDrawStatus status) {
     if (status == PGF_DRAW_BAD_BUFFER)
         return hle_unmodelled_stop(name, "with glyph image 0x%08x, whose bitmap rows are not "
                                    "writable guest memory, is not measured", gi);
     return hle_unmodelled_stop(name, "with glyph image 0x%08x, which is not readable guest "
-                               "memory or names an unknown pixel format or a NULL buffer, is "
-                               "not measured", gi);
+                               "memory or has a NULL buffer, is not measured", gi);
 }
 
 uint32_t h_FontGetCharGlyphImage(CpuState *s) {
@@ -1049,10 +1069,11 @@ static uint32_t font_read_user_file(uint32_t guest_path, uint8_t **bytes, uint32
 
 /* ---- direct save states (state_direct.h) ----
  *
- * A system font is the host's file, so a state holds which one is open and a SHA-256 over all of them:
+ * A system font is the host's file, so a state holds which one a place has and a SHA-256 over all of them:
  * a load finds the same font again, or is refused. A font the game brought is held with its bytes: the
- * game may have reused the memory it came from. No library or font is half made at a save point: the
- * thread that makes one waits in an import that no state describes. */
+ * game may have reused the memory it came from. A closed place is held like an open one, because its old
+ * handle still answers. No library or font is half made at a save point: the thread that makes one waits
+ * in an import that no state describes. */
 
 #define FONT_SYSTEM_COUNT (NK_FONT_SLOT_COUNT + NK_FONT_LATIN_INDEX_COUNT)
 
@@ -1074,24 +1095,31 @@ static void font_system_digest(uint8_t digest[32]) {
 }
 
 static void font_state_walk(SrStateIo *io, SrFont *f) {
+    const size_t at = (size_t)(f - s_fonts);
+    const SrFontLib *lib = &s_fontlibs[at / SR_FONT_MAX_FONTS];
+    const uint32_t place = (uint32_t)(at % SR_FONT_MAX_FONTS);
     SrFont v = *f;
-    int32_t own = v.ownedPgf != NULL;
+    int32_t held = v.pgf != NULL, own = v.ownedPgf != NULL;
     size_t image_size = 0;
     const uint8_t *image = own ? pgf_image(v.ownedPgf, &image_size) : NULL;
     uint32_t size = (uint32_t)image_size;
     SR_STATE_FIELD(io, v.used);
     SR_STATE_FIELD(io, v.handle);
     SR_STATE_FIELD(io, v.lib);
+    SR_STATE_FIELD(io, v.source);
+    SR_STATE_FIELD(io, v.blocks);
     SR_STATE_FIELD(io, v.index);
-    SR_STATE_FIELD(io, v.opens);
     SR_STATE_FIELD(io, v.has_registry_info);
+    SR_STATE_FIELD(io, held);
     SR_STATE_FIELD(io, own);
     SR_STATE_FIELD(io, size);
     if (io->failed) return;
-    if ((v.used != 0 && v.used != 1) || v.closing || v.refs || (own != 0 && own != 1) ||
-        v.has_registry_info != (v.used && !own) || v.opens > SR_FONT_MAX_OPENS || (v.used != 0) != (v.opens != 0u) ||
-        size > (own ? 16u * 1024u * 1024u : 0u)) {
-        sr_state_fail(io, "font 0x%08x is not one an open leaves", v.handle);
+    if ((v.used != 0 && v.used != 1) || v.closing || v.refs || (held != 0 && held != 1) || (own != 0 && own != 1) ||
+        v.used > held || v.has_registry_info != (held && !own) ||
+        size > (own ? 16u * 1024u * 1024u : 0u) || (v.source == SR_FONT_FROM_FILE && !own) ||
+        (held && (lib->used != 1 || place >= (uint32_t)lib->numFonts || v.lib != lib->handle ||
+                  v.handle != lib->blocks[1].addr + place * SR_FONT_PLACE_SIZE))) {
+        sr_state_fail(io, "font 0x%08x is not one an open or a close leaves", v.handle);
         return;
     }
     if (!io->loading) {
@@ -1107,10 +1135,10 @@ static void font_state_walk(SrStateIo *io, SrFont *f) {
         else sr_state_bytes(io, copy, size);
         if (!io->failed) v.pgf = v.ownedPgf = pgf_open_memory(copy, size);
         free(copy);
-    } else if (v.used && font_registry_info_for_index((uint32_t)v.index, &v.registry_info) == SR_FONT_REGISTRY_PRESENT) {
+    } else if (held && font_registry_info_for_index((uint32_t)v.index, &v.registry_info) == SR_FONT_REGISTRY_PRESENT) {
         v.pgf = font_pgf_for_index((uint32_t)v.index);
     }
-    if (!io->failed && v.used && !v.pgf) sr_state_fail(io, "font 0x%08x cannot be opened again", v.handle);
+    if (!io->failed && held && !v.pgf) sr_state_fail(io, "font 0x%08x cannot be opened again", v.handle);
     if (io->failed) {
         if (v.ownedPgf) pgf_close(v.ownedPgf);
         return;
@@ -1135,8 +1163,8 @@ void hle_font_state_walk(SrStateIo *io) {
         SrFontLib v = s_fontlibs[i];
         SR_STATE_FIELD(io, v);
         if (io->failed) return;
-        if ((v.used != 0 && v.used != 1) || v.pending || v.numFonts < 0 || v.numFonts > (int)SR_FONT_MAX_FONTS ||
-            v.openCount < 0 || v.openCount > v.numFonts || (v.used && !loaded)) {
+        if ((v.used != 0 && v.used != 1) || v.numFonts < 0 || v.numFonts > (int)SR_FONT_MAX_FONTS ||
+            (v.used && !loaded)) {
             sr_state_fail(io, "font library 0x%08x is not one a call leaves", v.handle);
             return;
         }

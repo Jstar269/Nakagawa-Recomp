@@ -13254,6 +13254,11 @@ static void test_ms0_remove_and_rmdir_results(void) {
            "#5641 sceIoRmdir on a device that does not exist is 0x80020321");
     expect(names_call(NAMES_MKDIR, "nodev0:/sub", 0777u, 0u) == NO_DEVICE,
            "#5641 sceIoMkdir on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_OPEN, "ef0:/file", NAMES_RDONLY, 0u) == NO_DEVICE &&
+               names_call(NAMES_GETSTAT, "ef0:/file", NAMES_STAT, 0u) == NO_DEVICE &&
+               names_call(NAMES_DOPEN, "ef0:/sub", 0u, 0u) == NO_DEVICE &&
+               names_call(NAMES_CHDIR, "ef0:/sub", 0u, 0u) == NO_DEVICE,
+           "#6285 sceIoOpen, sceIoGetstat, sceIoDopen and sceIoChdir on ef0: are 0x80020321");
     /* The edge of that answer: no record covers a delete on a PSP's other devices. */
     expect(names_call(NAMES_REMOVE, "disc0:/file", 0u, 0u) == INVALID &&
                names_call(NAMES_RMDIR, "UMD0:/sub", 0u, 0u) == INVALID &&
@@ -29325,12 +29330,16 @@ static void test_io_devctl_memory_stick(void) {
     const uint32_t device_addr = 0x09020000u;
     const uint32_t second_device_addr = 0x09020020u;
     const uint32_t mscmhc_device_addr = 0x09020040u;
+    const uint32_t memstick_device_addr = 0x09020060u;
     const uint32_t indata_addr = 0x09020100u;
     const uint32_t info_addr = 0x09020200u;
     const uint32_t outdata_addr = 0x09020300u;
     static const char ms0[] = "ms0:";
     static const char fatms0[] = "fatms0:";
     static const char mscmhc0[] = "mscmhc0:";
+    static const char memstick_alias[] = "memstick:";
+    static const char missing_device[] = "ef0:";
+    static const char unsupported_device[] = "flash0:";
     static const char unknown_device[] = "devctl-test0:";
     const char *old_root_value = getenv("SR_MEMSTICK");
     char *old_root = old_root_value ? (char *)malloc(strlen(old_root_value) + 1u) : NULL;
@@ -29348,6 +29357,7 @@ static void test_io_devctl_memory_stick(void) {
     fd_guest_copy(device_addr, ms0, sizeof(ms0));
     fd_guest_copy(second_device_addr, fatms0, sizeof(fatms0));
     fd_guest_copy(mscmhc_device_addr, mscmhc0, sizeof(mscmhc0));
+    fd_guest_copy(memstick_device_addr, memstick_alias, sizeof(memstick_alias));
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
 
@@ -29396,6 +29406,11 @@ static void test_io_devctl_memory_stick(void) {
                           0u, 0u, outdata_addr, 4u) == 0u &&
                MEM_R32(outdata_addr) == 4u,
            "sceIoDevctl mscmhc0: ready query reports the inserted device state");
+    MEM_W32(outdata_addr, 0u);
+    expect(io_devctl_call(&cpu, memstick_device_addr, 0x02025806u,
+                          0u, 0u, outdata_addr, 4u) == 0u &&
+               MEM_R32(outdata_addr) == 1u,
+           "sceIoDevctl memstick: inserted query reports the inserted Memory Stick");
 
     MEM_W32(indata_addr, 0x1234u);
     expect(io_devctl_call(&cpu, second_device_addr, 0x02415821u,
@@ -29425,6 +29440,23 @@ static void test_io_devctl_memory_stick(void) {
                                              0u, 0u, outdata_addr, 4u);
     uint32_t refused_device_retry = io_devctl_call(&cpu, device_addr, 0x02025806u,
                                                   0u, 0u, outdata_addr, 4u);
+    expect(refused_device == 0x80020321u && refused_device_retry == refused_device &&
+               MEM_R32(outdata_addr) == 0xa5a5a5a5u &&
+               sr_hle_test_io_devctl_refusal_log_count() == logs_before,
+           "sceIoDevctl answers NO_SUCH_DEVICE for an unknown device without writing or logging");
+
+    fd_guest_copy(device_addr, missing_device, sizeof(missing_device));
+    expect(io_devctl_call(&cpu, device_addr, 0x02025806u,
+                          0u, 0u, outdata_addr, 4u) == 0x80020321u &&
+               MEM_R32(outdata_addr) == 0xa5a5a5a5u &&
+               sr_hle_test_io_devctl_refusal_log_count() == logs_before,
+           "sceIoDevctl answers NO_SUCH_DEVICE for ef0: without writing or logging");
+
+    fd_guest_copy(device_addr, unsupported_device, sizeof(unsupported_device));
+    refused_device = io_devctl_call(&cpu, device_addr, 0x02025806u,
+                                    0u, 0u, outdata_addr, 4u);
+    refused_device_retry = io_devctl_call(&cpu, device_addr, 0x02025806u,
+                                          0u, 0u, outdata_addr, 4u);
     expect(refused_device == 0x80010086u && refused_device_retry == refused_device &&
                MEM_R32(outdata_addr) == 0xa5a5a5a5u &&
                sr_hle_test_io_devctl_refusal_log_count() == logs_before + 1u,
@@ -43949,6 +43981,21 @@ static void test_extracted_data_prepares_before_guest_and_lookup_never_builds(vo
         expect(hle_archive_route_dopen_result(folder) == 0x80010002u,
                "a missing Memory Stick folder doesn't list the disc's files");
     }
+    /* #6285: a device that does not exist never opens or lists the disc's unpacked files. */
+    extern int data_guest_folder(const char *path);
+    static const char *const missing_devices[] = {"ef0:", "EF0:", "exdata0:"};
+    for (unsigned i = 0; i < sizeof(missing_devices) / sizeof(missing_devices[0]); i++) {
+        char file[64], folder[64];
+        snprintf(file, sizeof(file), "%s/data/menu/text/common.to", missing_devices[i]);
+        snprintf(folder, sizeof(folder), "%s/data/menu/text", missing_devices[i]);
+        hle_archive_set_path(&cpu, dir_path_addr, folder);
+        expect(hle_archive_route_open_result(file) == 0x80020321u &&
+                   hle_archive_route_stat_result(file, NULL) == 0x80020321u &&
+                   hle_archive_route_dopen_result(folder) == 0x80020321u &&
+                   sr_hle_test_io_chdir(&cpu) == 0x80020321u &&
+                   data_guest_folder(folder) == 0,
+               "#6285 a device that does not exist answers 0x80020321 and never sees unpacked disc files");
+    }
     hle_archive_set_path(&cpu, dir_path_addr, "disc0:/");
     expect(sr_hle_test_io_chdir(&cpu) == 0u &&
                hle_archive_route_open_result("/data/menu/text/common.to") == 0u &&
@@ -55282,6 +55329,7 @@ static void test_ctrl_new_press_marks_its_logic_update(void) {
 /* Direct save states (#2146): a file's volumes, height, pitch, step and samples before are ones a voice can
  * have, or the mix would leave the range of an int. The volumes are found in the segment by their values. */
 int sr_hle_test_sas_lost_tracks_refused(void);
+int sr_hle_test_sas_heard_effect_refused(void);
 static void check_sound_state_walk_bounds(void) {
     static const int32_t sides[4] = {0x7A5, -0x6B3, 0x5C1, -0x4D7};
     SrStateIo saved = {0};
@@ -55307,6 +55355,8 @@ static void check_sound_state_walk_bounds(void) {
     /* Such a voice plays from its track: without one the next mix read at address 0. */
     expect(sr_hle_test_sas_lost_tracks_refused() == 2,
            "direct state: a mixer voice on an ATRAC track that it does not name is refused, a fading one too");
+    expect(sr_hle_test_sas_heard_effect_refused() == 6,
+           "direct state: an effect volume or wet switch that is never heard is refused, below 0 and past its limit");
 }
 
 /* Direct save states (#2146): the mark that a track's first frame is decoded already is 0 or 1, and is added to a
@@ -73219,6 +73269,59 @@ static void test_at3_refusals(void) {
     }
 }
 
+/* PSP-recorded: hrydgard/pspautotests c7536502, tests/audio/atrac/stream.expected: a broken
+ * ATRAC3+ frame answers 0x80630002 with 0 samples, end flag 0, unchanged remaining frames, and
+ * internal error 0x20b. */
+static void test_atrac3plus_broken_frame_6251(void) {
+    tks_reset();
+    for (unsigned streamed = 0u; streamed < 2u; streamed++) {
+        const uint32_t size = tk_build_at3p(0x800u);
+        memset(&g_mem[TK_FILE - 0x08000000u + 0x60u + 3u * TK_AT3P_FRAME], 0xff, TK_AT3P_FRAME);
+        const uint32_t id = tk_open(streamed ? 0x4500u : size);
+        uint32_t end = 0u;
+        expect(id < 8u && tk_word(NID_SCE_ATRAC_GET_INTERNAL_ERROR, id) == 0u &&
+                   tk_decode(id, &end) == 1680 && tk_decode(id, &end) == 2048 &&
+                   tk_word(NID_SCE_ATRAC_GET_INTERNAL_ERROR, id) == 0u,
+               streamed ? "#6251: streamed ATRAC3+ plays two good frames before the broken one"
+                        : "#6251: whole ATRAC3+ plays two good frames before the broken one");
+        const uint32_t rem = tk_word(TK_REMAIN, id);
+        expect(streamed ? rem == 43u : rem == UINT32_MAX,
+               streamed ? "#6251: streamed ATRAC3+ has 43 frames left before the broken one"
+                        : "#6251: whole ATRAC3+ reports all data in memory before the broken one");
+        char log[2048];
+        FILE *capture = NULL;
+        int saved_fd = -1, ok = 1;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        for (int j = 0; j < 2; j++) {
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0x80630002u &&
+                 MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 0u &&
+                 MEM_R32(TK_OUT + 8u) == 0xdeadbeefu &&
+                 tk_word(TK_REMAIN, id) == rem &&
+                 tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 3728u &&
+                 tk_word(NID_SCE_ATRAC_GET_INTERNAL_ERROR, id) == 0x20bu;
+        }
+        log[0] = '\0';
+        if (capturing) (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(ok,
+               streamed ? "#6251: streamed ATRAC3+ broken frame returns 0x80630002 and keeps 0x20b"
+                        : "#6251: whole ATRAC3+ broken frame returns 0x80630002 and keeps 0x20b");
+        expect(capturing &&
+                   count_occurrences(log, "ATRAC_DECODE_REFUSED: ATRAC_ERROR_API_FAIL: ATRAC3+ ") == 1,
+               streamed ? "#6251: streamed ATRAC3+ broken frame logs ATRAC_ERROR_API_FAIL once"
+                        : "#6251: whole ATRAC3+ broken frame logs ATRAC_ERROR_API_FAIL once");
+        tk_close(id);
+    }
+    /* Streamed frame 0 priming is unmeasured when broken and resets the error back to 0. */
+    (void)tk_build_at3p(0x800u);
+    memset(&g_mem[TK_FILE - 0x08000000u + 0x60u], 0xff, TK_AT3P_FRAME);
+    const uint32_t id = tk_open(0x4500u);
+    uint32_t end = 0u;
+    expect(id < 8u && tk_word(NID_SCE_ATRAC_GET_INTERNAL_ERROR, id) == 0u &&
+               tk_decode(id, &end) == 1680 && end == 0u,
+           "#6251: broken frame 0 during stream priming leaves internal error at 0");
+    tk_close(id);
+}
+
 static void test_at3_starts(void) {
     static const struct { uint32_t bytes, second, third, offset, first, seek; } rows[] = {
         {0, 0, 0, 1024, 955, 3}, {4, 0, 0, 1024, 955, 3},
@@ -77023,7 +77126,12 @@ static void test_sas_reverb_first_active_request(void) {
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: stereo output has its reverb: a type");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: stereo output has its reverb: a volume");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: stereo output has its reverb: the switch");
-    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 1, 0, 0, 1, "SAS reverb: a change to four channels is named");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 1, 0, 0, 0, "SAS reverb: after an init in stereo the output stays stereo");
+    sas_test_init(&cpu, core, 1);
+    static const uint32_t stereo[4][3] = {{NID_SAS_SET_OUTPUTMODE, 0u, 0u}, {NID_SAS_REV_TYPE, 0u, 0u}, {NID_SAS_REV_EVOL, 0u, 1u}, {NID_SAS_REV_VON, 1u, 1u}};
+    for (int k = 0; k < 4; k++)
+        sas_check_reverb_call(&cpu, core, stereo[k][0], stereo[k][1], stereo[k][2], 0, 0, "SAS reverb: stereo after an init with four channels has its reverb");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 1, 0, 0, 1, "SAS reverb: a change back to four channels is named");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: once is enough");
     sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
 
@@ -80039,110 +80147,235 @@ static void test_sas_pause_in_the_key_on_delay(void) {
     sr_hle_test_sas_reset();
 }
 
-/* The reverb (#3413): cells of sas-rev and sas-rev-set (sas_rev_cell in tests/fixtures/psp_oracle/probe.c on the branch of
- * those probes, PSP-SAS-009 and -010), PSP-measured on 2026-12-26 (UTC) on one PSP-3000, boots 428 and 430. A cell plays
- * 256 grains, the loud one 64; `hash` is over both sides of each eighth of them, `first` and `last` are the first and
- * last frame that is not 0. The cells of the second launch from its start to "switch-t0-both", and "loud", are quieter by
- * about 1/32, which is not modelled: of those the echo times and "loud" are compared by their first and last frame alone,
- * and the rest is left out.
+/* The reverb (#3413, #6230): cells of the PSP programs sas-rev, sas-rev-set and sas-effect (PSP-SAS-009, -010 and -013),
+ * PSP-measured on 2026-12-26 and 2026-12-29 (UTC) on one PSP-3000, boots 428, 430 and 497. The cells of a launch follow each
+ * other as they did there, because the effect's volumes go on from one to the next; left out are those that repeat others. A
+ * cell plays 256 grains, a loud one and those of sas-effect 64. `hash` is over both sides of each eighth of them, `first` and
+ * `last` are the first and last frame that is not 0.
  *
  * MUTANT: the send of the even frame goes in -- the clicks have no reverb, and "later" has one.
  * MUTANT: __sceSasRevType keeps the effect -- "again" and "other" go on.
- * MUTANT: the wet switch mutes the effect and not what goes into it -- "dry" stops at grain 8. */
+ * "param-later" cannot tell whether __sceSasRevParam ends the echo: its new echo is shorter and covers the old one.
+ * MUTANT: the wet switch mutes the effect and not what goes into it -- "dry" stops at grain 8.
+ * MUTANT: a volume is taken whole, or steps at every call or every grain -- "evol-once", "evol-twice", "evol-grains".
+ * MUTANT: an init keeps the type, the volumes or the wet switch -- "init-echo" and "init-dry" have an echo.
+ * MUTANT: four planes after __sceSasSetOutputmode(1) alone -- "raw".
+ * MUTANT: the voices' sum is cut to 16 bits in front of the effect -- "two-loud". */
 enum { SR_CLICK, SR_CLICK_LATER, SR_SMALL, SR_LEVEL, SR_LOUD };
-enum { SR_KEEP, SR_SAME, SR_OTHER, SR_DRY };   /* before grain 8 */
+enum { SR_NONE, SR_INIT, SR_TYPE, SR_PARAM, SR_EVOL, SR_VON, SR_GRAINS };   /* calls, and grains without a sound */
+typedef struct { int what, a, b; } SasRevCall;
+#define SR_SET(type, delay, feedback, left, right, dry, wet) \
+    {SR_INIT, 0, 0}, {SR_TYPE, type, 0}, {SR_PARAM, delay, feedback}, {SR_EVOL, left, right}, {SR_VON, dry, wet}
+#define SR_FULL(type) {SR_INIT, 0, 0}, {SR_TYPE, -1, 0}, {SR_EVOL, 0x1000, 0x1000}, {SR_VON, 0, 1}, {SR_TYPE, type, 0}
 static const struct {
     const char *name;
-    int type, delay, feedback, dry, wet, vol_l, vol_r, send_l, send_r, sound, change;
-    uint32_t first, last;
-    int hashed;
-    uint32_t hash[8];
+    int sound, dry_l, dry_r, send_l, send_r, voices, raw;   /* raw: __sceSasSetOutputmode(1) before the key-on */
+    SasRevCall calls[8], later;                             /* before the sound, and before grain 4 or 8 */
+    uint32_t first, last, hash[8];
 } k_sas_reverb_cells[] = {
-    {"sas-rev-off", -1, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
-     {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t0-l", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x1ec, 0x2032, 1,
-     {0x6dd63335, 0x7a1457f7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t0-r", 0, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x238, 0x1c8e, 1,
-     {0x58251dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t1-l", 1, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x7a, 0x1b9a, 1,
-     {0x499f7b9b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t1-r", 1, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0xd2, 0x1c8a, 1,
-     {0x56b91dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t2-l", 2, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x1da, 0x2bb2, 1,
-     {0x1097a3b, 0xe959763b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t2-r", 2, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x238, 0x2a5a, 1,
-     {0x8a9b1dc5, 0xdeaf1dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t6-l", 6, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x82e, 0x80f6, 1,
-     {0x4c9bae9, 0xe7522cd7, 0x58fa6379, 0xd62fd19, 0x6c6612d7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t6-r", 6, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x82e, 0x80e6, 1,
-     {0x70af1dc5, 0x42b91dc5, 0x5f931dc5, 0xc97f1dc5, 0x1a551dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t7-l", 7, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x82e, 0x80f6, 1,
-     {0x4c9bae9, 0xe7522cd7, 0x58fa6379, 0xd62fd19, 0x6c6612d7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t7-r", 7, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x82e, 0x80e6, 1,
-     {0x70af1dc5, 0x42b91dc5, 0x5f931dc5, 0xc97f1dc5, 0x1a551dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-t8-l", 8, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x138, 0xfffe, 1,
-     {0xb55d8125, 0x412810f7, 0x2a1b98a1, 0xf355d719, 0x9af9969, 0x1d655305, 0xe37d005, 0x2521e219}},
-    {"sas-rev-t8-r", 8, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0xfa, 0xfffc, 1,
-     {0xb0791dc5, 0x5b4d1dc5, 0x40ed1dc5, 0xa1611dc5, 0x2e291dc5, 0x3d951dc5, 0x67551dc5, 0x2a471dc5}},
-    {"sas-rev-t4-l", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x210, 0xfff4, 1,
-     {0x9a80dc89, 0x8bb55669, 0x4270c71, 0x416ee647, 0xf319e25, 0x4f837927, 0x3158e6a7, 0x48b1927}},
-    {"sas-rev-t4-r", 4, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x21c, 0xfedc, 1,
-     {0xfcdf1dc5, 0xa4371dc5, 0x12d11dc5, 0x33cb1dc5, 0xad2b1dc5, 0xdc9f1dc5, 0x13f71dc5, 0xe4171dc5}},
-    {"sas-rev-t3-l", 3, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x1fa, 0xfff0, 1,
-     {0x5741dfbb, 0x682f4cd3, 0xe3c5df1f, 0x48009259, 0xe47f0fbb, 0x9304fda5, 0x751234d7, 0x1d673169}},
-    {"sas-rev-t3-r", 3, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x258, 0xffc6, 1,
-     {0x7e891dc5, 0xc9e11dc5, 0xd5af1dc5, 0xc0c71dc5, 0xfdab1dc5, 0xbded1dc5, 0xf8011dc5, 0x2b371dc5}},
-    {"sas-rev-t5-l", 5, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x3a4, 0xffb6, 1,
-     {0xa1131b0b, 0xbc868b0f, 0x3cd92d9d, 0x3413efa3, 0xfdcc6693, 0xb9a96ca1, 0xb825cbdd, 0xd4c22447}},
-    {"sas-rev-t5-r", 5, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x270, 0xff62, 1,
-     {0xfb211dc5, 0xcf851dc5, 0x91bd1dc5, 0x1d1dc5, 0xd2f91dc5, 0xf2191dc5, 0x5851dc5, 0x7c8d1dc5}},
-    {"sas-rev-set-t6-d000-f000", 6, 0, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x2e, 0xbe, 0, {0}},
-    {"sas-rev-set-t6-d000-f064", 6, 0, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x2e, 0xe6, 0, {0}},
-    {"sas-rev-set-t6-d001-f000", 6, 1, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x4e, 0x13e, 0, {0}},
-    {"sas-rev-set-t6-d001-f064", 6, 1, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x4e, 0x2e6, 0, {0}},
-    {"sas-rev-set-t6-d032-f000", 6, 32, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x42e, 0x10be, 0, {0}},
-    {"sas-rev-set-t6-d032-f064", 6, 32, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x42e, 0x40f6, 0, {0}},
-    {"sas-rev-set-t6-d032-f127", 6, 32, 127, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x42e, 0xfe46, 0, {0}},
-    {"sas-rev-set-t6-d064-f000", 6, 64, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x82e, 0x20be, 0, {0}},
-    {"sas-rev-set-t6-d064-f127", 6, 64, 127, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x82e, 0xf96e, 0, {0}},
-    {"sas-rev-set-t6-d127-f000", 6, 127, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x100e, 0x403e, 0, {0}},
-    {"sas-rev-set-t6-d127-f064", 6, 127, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x100e, 0xfef6, 0, {0}},
-    {"sas-rev-set-t6-d127-f127", 6, 127, 127, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x100e, 0xff1e, 0, {0}},
-    {"sas-rev-set-switch-t0-none", 0, 64, 64, 0, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0xffffffff, 0xffffffff, 1,
-     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-switch-t0-dry", 0, 64, 64, 1, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
-     {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-switch-off-none", -1, 64, 64, 0, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0xffffffff, 0xffffffff, 1,
-     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-switch-off-dry", -1, 64, 64, 1, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
-     {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-switch-off-wet", -1, 64, 64, 0, 1, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
-     {0x97ae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-switch-off-both", -1, 64, 64, 1, 1, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
-     {0x4724720, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-later-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK_LATER, SR_KEEP, 0xffffffff, 0xffffffff, 1,
-     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-later-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK_LATER, SR_KEEP, 0xffffffff, 0xffffffff, 1,
-     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-later-t6", 6, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK_LATER, SR_KEEP, 0xffffffff, 0xffffffff, 1,
-     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-small-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_SMALL, SR_KEEP, 0x2e4, 0x1332, 1,
-     {0x21f0303b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-small-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_SMALL, SR_KEEP, 0x418, 0xfff4, 1,
-     {0x612f3ca3, 0xb08ec263, 0x5d7e9cf9, 0xba5049c5, 0x4ba349c5, 0x48e49c5, 0x940b49c5, 0xed032a27}},
-    {"sas-rev-set-level-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_LEVEL, SR_KEEP, 0x1ec, 0x1aac, 1,
-     {0x4bad6d25, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-level-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_LEVEL, SR_KEEP, 0x210, 0xfffa, 1,
-     {0xc4b94671, 0x7e6cdb49, 0x972ca211, 0xeccc9437, 0x57c29a37, 0x8f147525, 0xaf8441e7, 0x91c5bf25}},
-    {"sas-rev-set-level-t8", 8, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_LEVEL, SR_KEEP, 0x1ce, 0xfffe, 1,
-     {0x28002d71, 0x4195f839, 0x6cb8e5b9, 0xed8732d9, 0x4779ad95, 0x6eddd3a7, 0xb5892723, 0x3e4c217f}},
-    {"sas-rev-set-again-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_SAME, 0x210, 0x7a0, 1,
-     {0x36146a5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-other-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_OTHER, 0x210, 0x7a0, 1,
-     {0x36146a5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
-    {"sas-rev-set-dry-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_DRY, 0x210, 0xfff4, 1,
-     {0x9a80dc89, 0x8bb55669, 0x4270c71, 0x416ee647, 0xf319e25, 0x4f837927, 0x3158e6a7, 0x48b1927}},
-    {"sas-rev-set-loud-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x1000, SR_LOUD, SR_KEEP, 0x1ec, 0x3ffe, 0, {0}},
+    {"sas-rev-off", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0, {SR_SET(-1, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x21, 0x21, {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t0-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x6dd63335, 0x7a1457f7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t0-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x238, 0x1c8e, {0x58251dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t1-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(1, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x7a, 0x1b9a, {0x499f7b9b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t1-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(1, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0xd2, 0x1c8a, {0x56b91dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t2-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(2, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1da, 0x2bb2, {0x1097a3b, 0xe959763b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t2-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(2, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x238, 0x2a5a, {0x8a9b1dc5, 0xdeaf1dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t6-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(6, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x82e, 0x80f6, {0x4c9bae9, 0xe7522cd7, 0x58fa6379, 0xd62fd19, 0x6c6612d7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t6-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(6, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x82e, 0x80e6, {0x70af1dc5, 0x42b91dc5, 0x5f931dc5, 0xc97f1dc5, 0x1a551dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t7-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(7, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x82e, 0x80f6, {0x4c9bae9, 0xe7522cd7, 0x58fa6379, 0xd62fd19, 0x6c6612d7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t7-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(7, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x82e, 0x80e6, {0x70af1dc5, 0x42b91dc5, 0x5f931dc5, 0xc97f1dc5, 0x1a551dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t8-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(8, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x138, 0xfffe, {0xb55d8125, 0x412810f7, 0x2a1b98a1, 0xf355d719, 0x9af9969, 0x1d655305, 0xe37d005, 0x2521e219}},
+    {"sas-rev-t8-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(8, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0xfa, 0xfffc, {0xb0791dc5, 0x5b4d1dc5, 0x40ed1dc5, 0xa1611dc5, 0x2e291dc5, 0x3d951dc5, 0x67551dc5, 0x2a471dc5}},
+    {"sas-rev-t4-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x210, 0xfff4, {0x9a80dc89, 0x8bb55669, 0x4270c71, 0x416ee647, 0xf319e25, 0x4f837927, 0x3158e6a7, 0x48b1927}},
+    {"sas-rev-t4-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x21c, 0xfedc, {0xfcdf1dc5, 0xa4371dc5, 0x12d11dc5, 0x33cb1dc5, 0xad2b1dc5, 0xdc9f1dc5, 0x13f71dc5, 0xe4171dc5}},
+    {"sas-rev-t3-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(3, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1fa, 0xfff0, {0x5741dfbb, 0x682f4cd3, 0xe3c5df1f, 0x48009259, 0xe47f0fbb, 0x9304fda5, 0x751234d7, 0x1d673169}},
+    {"sas-rev-t3-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(3, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x258, 0xffc6, {0x7e891dc5, 0xc9e11dc5, 0xd5af1dc5, 0xc0c71dc5, 0xfdab1dc5, 0xbded1dc5, 0xf8011dc5, 0x2b371dc5}},
+    {"sas-rev-t5-l", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(5, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x3a4, 0xffb6, {0xa1131b0b, 0xbc868b0f, 0x3cd92d9d, 0x3413efa3, 0xfdcc6693, 0xb9a96ca1, 0xb825cbdd, 0xd4c22447}},
+    {"sas-rev-t5-r", SR_CLICK, 0, 0, 0, 0x1000, 1, 0, {SR_SET(5, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x270, 0xff62, {0xfb211dc5, 0xcf851dc5, 0x91bd1dc5, 0x1d1dc5, 0xd2f91dc5, 0xf2191dc5, 0x5851dc5, 0x7c8d1dc5}},
+    {"sas-rev-set-t6-d000-f000", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 0, 0, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x2e, 0xbe, {0x958cda67, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d000-f064", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 0, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x2e, 0xe6, {0xdeaf0e64, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d000-f127", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 0, 127, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x2e, 0x1836, {0x681dd89e, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d001-f000", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 1, 0, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x4e, 0x13e, {0x2bfe30a1, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d001-f064", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 1, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x4e, 0x2e6, {0x7854b317, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d001-f127", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 1, 127, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x4e, 0x770e, {0x49c3222b, 0x57fd479d, 0x16f6aa16, 0xfa654d63, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d032-f000", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 32, 0, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x42e, 0x10be, {0x4d73aa21, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d032-f064", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 32, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x42e, 0x40f6, {0x453e56fc, 0xd4afc4bf, 0x93baa33c, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d032-f127", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 32, 127, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x42e, 0xfe46, {0xbaf33b14, 0x587cc585, 0x4f04ecd1, 0xefa98395, 0x4c2b50cd, 0xf119aa7d, 0xd98693a9, 0xa410e10d}},
+    {"sas-rev-set-t6-d064-f000", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 64, 0, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x82e, 0x20be, {0xb2bfd2b8, 0xcab5565c, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d064-f127", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 64, 127, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x82e, 0xf96e, {0x4d0b8c1a, 0xf8d549bb, 0x11995373, 0xba5aaab3, 0xc09e45cb, 0x7c9c131f, 0x9463c2c7, 0x2aceb7b7}},
+    {"sas-rev-set-t6-d127-f000", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 127, 0, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x100e, 0x403e, {0xced7bf9c, 0x1cefef61, 0x3030345c, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t6-d127-f064", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 127, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x100e, 0xfef6, {0xc18fc352, 0xa195ce31, 0xdf31441, 0xce159ab3, 0xd1afbbb, 0xc2445f83, 0xafa11441, 0xc18c5fb2}},
+    {"sas-rev-set-t6-d127-f127", SR_CLICK, 0, 0, 0x1000, 0x0800, 1, 0,
+     {SR_SET(6, 127, 127, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x100e, 0xff1e, {0x10804640, 0xe9528b51, 0x2571c0b4, 0x775144c6, 0xa58f4efd, 0x72d62be3, 0xf03ba925, 0x3ed2683f}},
+    {"sas-rev-set-t0-any-low", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 0, 0, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x4a9f601b, 0x5e1a80ac, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-t0-any-high", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 127, 127, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x4a9f601b, 0x5e1a80ac, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-evol-half", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 64, 64, 0x0800, 0x0400, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0xb08caff1, 0x5e1a80ac, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-evol-left", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 64, 64, 0x1000, 0, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x6619d11, 0x5e1a80ac, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-evol-one", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 64, 64, 1, 1, 0, 1)}, {SR_NONE, 0, 0},
+     0x2e4, 0x1e36, {0x67f8a147, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-t0-none", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 0)}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-t0-dry", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(0, 64, 64, 0x1000, 0x1000, 1, 0)}, {SR_NONE, 0, 0},
+     0x21, 0x21, {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-t0-wet", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x4a9f601b, 0x5e1a80ac, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-t0-both", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(0, 64, 64, 0x1000, 0x1000, 1, 1)}, {SR_NONE, 0, 0},
+     0x21, 0x2032, {0xa145701b, 0x5e1a80ac, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-none", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(-1, 64, 64, 0x1000, 0x1000, 0, 0)}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-dry", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(-1, 64, 64, 0x1000, 0x1000, 1, 0)}, {SR_NONE, 0, 0},
+     0x21, 0x21, {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-wet", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(-1, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x21, 0x21, {0x97ae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-both", SR_CLICK, 0x1000, 0x0800, 0x1000, 0, 1, 0,
+     {SR_SET(-1, 64, 64, 0x1000, 0x1000, 1, 1)}, {SR_NONE, 0, 0},
+     0x21, 0x21, {0x4724720, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-later-t0", SR_CLICK_LATER, 0, 0, 0x1000, 0, 1, 0,
+     {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-later-t4", SR_CLICK_LATER, 0, 0, 0x1000, 0, 1, 0,
+     {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-later-t6", SR_CLICK_LATER, 0, 0, 0x1000, 0, 1, 0,
+     {SR_SET(6, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-small-t0", SR_SMALL, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x2e4, 0x1332, {0x21f0303b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-small-t4", SR_SMALL, 0, 0, 0x1000, 0, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x418, 0xfff4, {0x612f3ca3, 0xb08ec263, 0x5d7e9cf9, 0xba5049c5, 0x4ba349c5, 0x48e49c5, 0x940b49c5, 0xed032a27}},
+    {"sas-rev-set-level-t0", SR_LEVEL, 0, 0, 0x1000, 0, 1, 0, {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x1aac, {0x4bad6d25, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-level-t4", SR_LEVEL, 0, 0, 0x1000, 0, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x210, 0xfffa, {0xc4b94671, 0x7e6cdb49, 0x972ca211, 0xeccc9437, 0x57c29a37, 0x8f147525, 0xaf8441e7, 0x91c5bf25}},
+    {"sas-rev-set-level-t8", SR_LEVEL, 0, 0, 0x1000, 0, 1, 0, {SR_SET(8, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ce, 0xfffe, {0x28002d71, 0x4195f839, 0x6cb8e5b9, 0xed8732d9, 0x4779ad95, 0x6eddd3a7, 0xb5892723, 0x3e4c217f}},
+    {"sas-rev-set-again-t4", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_TYPE, 4, 0},
+     0x210, 0x7a0, {0x36146a5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-other-t4", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_TYPE, 0, 0},
+     0x210, 0x7a0, {0x36146a5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-dry-t4", SR_CLICK, 0, 0, 0x1000, 0, 1, 0, {SR_SET(4, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_VON, 1, 0},
+     0x210, 0xfff4, {0x9a80dc89, 0x8bb55669, 0x4270c71, 0x416ee647, 0xf319e25, 0x4f837927, 0x3158e6a7, 0x48b1927}},
+    {"sas-rev-set-loud-t0", SR_LOUD, 0, 0, 0x1000, 0x1000, 1, 0, {SR_SET(0, 64, 64, 0x1000, 0x1000, 0, 1)}, {SR_NONE, 0, 0},
+     0x1ec, 0x3ffe, {0x371c988d, 0x37a3b211, 0xd0b987c5, 0x52e18309, 0x92b67dc5, 0x92b67dc5, 0x92b67dc5, 0x92b67dc5}},
+    {"sas-effect-fresh-type", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0, {{SR_TYPE, 0, 0}}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-fresh-von", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0, {{SR_TYPE, 0, 0}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-fresh-evol", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {{SR_TYPE, 0, 0}, {SR_EVOL, 0x1000, 0x1000}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x8fb1ab4e, 0xa29600f6, 0x86582c4c, 0x88baf57b, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-loud", SR_LOUD, 0, 0, 0x1000, 0x1000, 1, 0, {SR_FULL(0)}, {SR_NONE, 0, 0},
+     0x1ec, 0x3ffe, {0xd3c8b21b, 0x875312b3, 0xb3f35d75, 0x1b07cba9, 0x602e1dc5, 0x602e1dc5, 0x602e1dc5, 0x602e1dc5}},
+    {"sas-effect-evol-once", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0, {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x203217a2, 0xb30e7afc, 0x28c084d1, 0xf8d938bb, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-twice", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}, {SR_EVOL, 0x0800, 0x0400}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x78e4cf5c, 0xca0f4384, 0xbb39cd6b, 0xf8d938bb, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-von", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0xed3e5334, 0xb761198c, 0xc9f547a5, 0x6fe44878, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-type", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}, {SR_TYPE, 0, 0}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0xed3e5334, 0xb761198c, 0xc9f547a5, 0x6fe44878, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-param", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}, {SR_PARAM, 64, 64}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0xed3e5334, 0xb761198c, 0xc9f547a5, 0x6fe44878, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-init", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}, {SR_INIT, 0, 0}}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-grains", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_EVOL, 0x0800, 0x0400}, {SR_GRAINS, 8, 0}}, {SR_NONE, 0, 0},
+     0x1ec, 0x1e36, {0x65a9d20c, 0xee072d24, 0x4549b921, 0xee6d0d6a, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-before", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {{SR_INIT, 0, 0}, {SR_TYPE, -1, 0}, {SR_EVOL, 0x1000, 0x1000}, {SR_VON, 0, 1}, {SR_EVOL, 0x0800, 0x0400}, {SR_TYPE, 0, 0}}, {SR_NONE, 0, 0},
+     0x1ec, 0x1e36, {0x63a06947, 0x126128f9, 0x880cf94f, 0xee6d0d6a, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-wet-once", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_VON, 0, 0}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x8413ae7d, 0x2146b2f2, 0x63ec6502, 0x88baf57b, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-wet-twice", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_VON, 0, 0}, {SR_VON, 0, 0}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x23d22dfe, 0xfc7e6b8d, 0x507b5b49, 0x88baf57b, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-wet-evol", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_VON, 0, 0}, {SR_EVOL, 0x1000, 0x1000}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x48377d60, 0x241bec4c, 0x507b5b49, 0x88baf57b, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-wet-type", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {{SR_INIT, 0, 0}, {SR_TYPE, -1, 0}, {SR_EVOL, 0x1000, 0x1000}, {SR_VON, 0, 1}, {SR_VON, 0, 0}, {SR_TYPE, 0, 0}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x48377d60, 0x241bec4c, 0x507b5b49, 0x88baf57b, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-wet-grains", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(0), {SR_VON, 0, 0}, {SR_GRAINS, 8, 0}, {SR_VON, 0, 1}}, {SR_NONE, 0, 0},
+     0x1ec, 0x2032, {0x48377d60, 0x241bec4c, 0x507b5b49, 0x88baf57b, 0x81e600ac, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-init-echo", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0,
+     {SR_FULL(6), {SR_PARAM, 32, 100}, {SR_INIT, 0, 0}}, {SR_NONE, 0, 0},
+     0xffffffff, 0xffffffff, {0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-init-dry", SR_CLICK, 0x0400, 0x0400, 0x1000, 0x1000, 1, 0, {SR_FULL(0), {SR_INIT, 0, 0}}, {SR_NONE, 0, 0},
+     0x21, 0x21, {0xa6821c5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-param-later", SR_CLICK, 0, 0, 0x1000, 0x1000, 1, 0, {SR_FULL(6), {SR_PARAM, 64, 64}}, {SR_PARAM, 32, 100},
+     0xffffffff, 0xffffffff, {0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-evol-later", SR_LOUD, 0, 0, 0x1000, 0x1000, 1, 0, {SR_FULL(0)}, {SR_EVOL, 0x0800, 0x0400},
+     0x1ec, 0x3ffe, {0xc92edc56, 0x78d664d5, 0x77890ba9, 0xe30c5b66, 0x2dfddc5, 0x2dfddc5, 0x2dfddc5, 0x2dfddc5}},
+    {"sas-effect-raw", SR_CLICK, 0x0400, 0x0400, 0x1000, 0x1000, 1, 1, {SR_FULL(0)}, {SR_NONE, 0, 0},
+     0x271, 0x2064, {0x68d1de19, 0x528ce019, 0x2409ccdb, 0x2affcf99, 0xcdec7154, 0xd2063dc5, 0xd2063dc5, 0xd2063dc5}},
+    {"sas-effect-two-loud", SR_LOUD, 0, 0, 0x1000, 0x1000, 2, 0, {SR_FULL(0)}, {SR_NONE, 0, 0},
+     0x1ec, 0x3ffe, {0x67959ddd, 0xc884502a, 0xc4a9b3cf, 0xf40bd457, 0x95d65d9, 0x2473ddc5, 0x2473ddc5, 0x2473ddc5}},
+    {"sas-effect-send-odd", SR_LEVEL, 0, 0, 0x0333, 0x0333, 1, 0, {SR_FULL(0)}, {SR_NONE, 0, 0},
+     0x2e8, 0x3ffe, {0xb73f2429, 0xa220ff4f, 0x4f9df266, 0xf89d7a2c, 0x1b607a35, 0x3f34af75, 0x16758c84, 0xd2e51efc}},
 };
 static void sas_reverb_sound(int sound) {
     for (uint32_t i = 0; i < SAS_MIX_VAG_BLOCKS * 16u; i++) MEM_W8(SAS_MIX_FLAT + i, 0u);
@@ -80154,33 +80387,55 @@ static void sas_reverb_sound(int sound) {
         for (uint32_t i = 2u; i < 16u; i++) MEM_W8(SAS_MIX_FLAT + b * 16u + i, sound == SR_LOUD ? 0x77u : 0x11u);
     }
 }
+static int sas_reverb_call(CpuState *cpu, SasRevCall c) {
+    const uint32_t a = (uint32_t)c.a, b = (uint32_t)c.b;
+    int ok = 1;
+    if (c.what == SR_INIT) return sas_mix_init(cpu, 0u) == 0u;
+    if (c.what == SR_TYPE) return sas_voice_do(NID_SAS_REV_TYPE, a, 0, 0, 0, 0, 0) == 0u;
+    if (c.what == SR_PARAM) return sas_voice_do(NID_SAS_REV_PARAM, a, b, 0, 0, 0, 0) == 0u;
+    if (c.what == SR_EVOL) return sas_voice_do(NID_SAS_REV_EVOL, a, b, 0, 0, 0, 0) == 0u;
+    if (c.what == SR_VON) return sas_voice_do(NID_SAS_REV_VON, a, b, 0, 0, 0, 0) == 0u;
+    for (int g = 0; c.what == SR_GRAINS && g < c.a; g++) ok = ok && sas_mix_core(cpu) == 0u;
+    return ok;
+}
 static void test_sas_reverb_cells(void) {
     CpuState cpu;
     char what[128];
+    size_t launch = 0;   /* the length of its name: sas-rev, sas-rev-set or sas-effect */
     for (size_t c = 0; c < sizeof(k_sas_reverb_cells) / sizeof(k_sas_reverb_cells[0]); c++) {
-        const int type = k_sas_reverb_cells[c].type, change = k_sas_reverb_cells[c].change;
-        const uint32_t grains = k_sas_reverb_cells[c].sound == SR_LOUD ? 64u : 256u;
-        sas_mix_cell_begin(&cpu);
-        sas_reverb_sound(k_sas_reverb_cells[c].sound);
-        int ok = sas_mix_init(&cpu, 0u) == 0u &&
-                 sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, SAS_MIX_VAG_BLOCKS * 16u,
-                              k_sas_reverb_cells[c].sound == SR_LOUD, 0, 0) == 0u &&
-                 sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, (uint32_t)k_sas_reverb_cells[c].vol_l, (uint32_t)k_sas_reverb_cells[c].vol_r,
-                              (uint32_t)k_sas_reverb_cells[c].send_l, (uint32_t)k_sas_reverb_cells[c].send_r, 0) == 0u &&
-                 sas_mix_envelope(&cpu) == 0u && sas_voice_do(NID_SAS_REV_TYPE, (uint32_t)type, 0, 0, 0, 0, 0) == 0u &&
-                 sas_voice_do(NID_SAS_REV_PARAM, (uint32_t)k_sas_reverb_cells[c].delay, (uint32_t)k_sas_reverb_cells[c].feedback, 0, 0, 0, 0) == 0u &&
-                 sas_voice_do(NID_SAS_REV_EVOL, 0x1000u, 0x1000u, 0, 0, 0, 0) == 0u &&
-                 sas_voice_do(NID_SAS_REV_VON, (uint32_t)k_sas_reverb_cells[c].dry, (uint32_t)k_sas_reverb_cells[c].wet, 0, 0, 0, 0) == 0u &&
-                 sas_adsr_key_on(&cpu) == 0u;
+        const char *const name = k_sas_reverb_cells[c].name;
+        const int sound = k_sas_reverb_cells[c].sound, effect = !strncmp(name, "sas-effect", 10u);
+        const uint32_t grains = effect || sound == SR_LOUD ? 64u : 256u;
+        const size_t set = effect ? 10u : !strncmp(name, "sas-rev-set", 11u) ? 11u : 7u;
         uint32_t hash[8], first = 0xffffffffu, last = 0xffffffffu, right = 0u;
-        for (uint32_t i = 0; i < 8u; i++) hash[i] = 2166136261u;
+        int ok = 1;
+        if (set != launch) {
+            sas_mix_cell_begin(&cpu);
+            sas_mix_fill(0u);
+            ok = sas_mix_init(&cpu, 0u) == 0u;
+            launch = set;
+        }
+        sas_reverb_sound(sound);
+        for (uint32_t i = 0; i < 8u; i++) {
+            ok = ok && sas_reverb_call(&cpu, k_sas_reverb_cells[c].calls[i]);
+            hash[i] = 2166136261u;
+        }
+        for (uint32_t v = 0; v < (uint32_t)k_sas_reverb_cells[c].voices; v++)
+            ok = ok && sas_voice_do(NID_SAS_MIX_SET_VOICE, v, SAS_MIX_FLAT, SAS_MIX_VAG_BLOCKS * 16u, sound == SR_LOUD, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_MIX_SET_VOLUME, v, (uint32_t)k_sas_reverb_cells[c].dry_l, (uint32_t)k_sas_reverb_cells[c].dry_r,
+                              (uint32_t)k_sas_reverb_cells[c].send_l, (uint32_t)k_sas_reverb_cells[c].send_r, 0) == 0u &&
+                 sas_voice_do(NID_SAS_ADSR_SET_MODE, v, SAS_ADSR_EVERYTHING, SAS_ADSR_CURVE_LINEAR_INC, SAS_ADSR_CURVE_LINEAR_DEC,
+                              SAS_ADSR_CURVE_LINEAR_DEC, SAS_ADSR_CURVE_LINEAR_DEC) == 0u &&
+                 sas_voice_do(NID_SAS_ADSR_SET_RATES, v, SAS_ADSR_EVERYTHING, 0x40000000u, 0x00100000u, 0u, 0x00040000u) == 0u &&
+                 sas_voice_do(NID_SAS_ADSR_SET_SL, v, 0x40000000u, 0, 0, 0, 0) == 0u;
+        if (k_sas_reverb_cells[c].raw) ok = ok && sas_voice_do(NID_SAS_SET_OUTPUTMODE, 1u, 0, 0, 0, 0, 0) == 0u;
+        for (uint32_t v = 0; v < (uint32_t)k_sas_reverb_cells[c].voices; v++) ok = ok && sas_voice_do(NID_SAS_SET_KEY_ON, v, 0, 0, 0, 0, 0) == 0u;
         for (uint32_t g = 0; g < grains; g++) {
-            if (g == 8u && change == SR_SAME) ok = ok && sas_voice_do(NID_SAS_REV_TYPE, (uint32_t)type, 0, 0, 0, 0, 0) == 0u;
-            if (g == 8u && change == SR_OTHER) ok = ok && sas_voice_do(NID_SAS_REV_TYPE, 0u, 0, 0, 0, 0, 0) == 0u;
-            if (g == 8u && change == SR_DRY) ok = ok && sas_voice_do(NID_SAS_REV_VON, 1u, 0, 0, 0, 0, 0) == 0u;
+            if (g == (effect ? 4u : 8u)) ok = ok && sas_reverb_call(&cpu, k_sas_reverb_cells[c].later);
             ok = ok && sas_mix_core(&cpu) == 0u;
-            for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) {
-                const uint32_t l = (uint16_t)sas_mix_short(2u * f), r = (uint16_t)sas_mix_short(2u * f + 1u);
+            for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) {   /* raw: of four planes the left dry one and the left send */
+                const uint32_t l = (uint16_t)sas_mix_plane((uint32_t)k_sas_reverb_cells[c].raw, 0u, f);
+                const uint32_t r = (uint16_t)sas_mix_plane((uint32_t)k_sas_reverb_cells[c].raw, k_sas_reverb_cells[c].raw ? 2u : 1u, f);
                 uint32_t *h = &hash[g * 8u / grains];
                 *h = (*h ^ (l | r << 16)) * 16777619u;
                 if (!l && !r) continue;
@@ -80189,24 +80444,22 @@ static void test_sas_reverb_cells(void) {
             }
         }
         for (uint32_t i = 0; i < 8u; i++) right += hash[i] == k_sas_reverb_cells[c].hash[i];
-        const int same = ok && first == k_sas_reverb_cells[c].first && last == k_sas_reverb_cells[c].last &&
-                         (!k_sas_reverb_cells[c].hashed || right == 8u);
-        if (!same) printf("  %s: %u of 8 parts, first 0x%x want 0x%x, last 0x%x want 0x%x\n", k_sas_reverb_cells[c].name, (unsigned)right,
+        const int same = ok && first == k_sas_reverb_cells[c].first && last == k_sas_reverb_cells[c].last && right == 8u;
+        if (!same) printf("  %s: %u of 8 parts, first 0x%x want 0x%x, last 0x%x want 0x%x\n", name, (unsigned)right,
                           (unsigned)first, (unsigned)k_sas_reverb_cells[c].first, (unsigned)last, (unsigned)k_sas_reverb_cells[c].last);
-        snprintf(what, sizeof(what), "%s: %s", k_sas_reverb_cells[c].name,
-                 k_sas_reverb_cells[c].hashed ? "every sample is a PSP's" : "it starts and ends where a PSP's does");
+        snprintf(what, sizeof(what), "%s: every sample is a PSP's", name);
         expect(same, what);
     }
     sr_hle_test_sas_reset();
 }
 
-/* A second init keeps the effect as the game set it, and switches the dry sound back on (sas-rev-set; the type and the
- * echo's two values are inferred). An effect that sounds ends.
- * MUTANT: the init clears the effect's volume, its switch or its type -- no echo. */
+/* A game that sets its reverb once and starts its mixer again has none from then on, and its dry sound is on, as on a PSP
+ * (sas-effect-init-echo and -init-dry).
+ * MUTANT: the init keeps the effect -- the click has an echo in the second round too. */
 static void test_sas_reverb_over_an_init(void) {
     CpuState cpu;
-    static int16_t once[2][24u * SAS_MIX_GRAIN];
-    int ok = 1;
+    int ok = 1, echo[2] = {0, 0};
+    int16_t click[2] = {0, 0};
     sas_mix_cell_begin(&cpu);
     sas_reverb_sound(SR_CLICK);
     for (int round = 0; round < 2; round++) {
@@ -80219,13 +80472,59 @@ static void test_sas_reverb_over_an_init(void) {
              sas_adsr_key_on(&cpu) == 0u;
         for (uint32_t i = 0; i < 24u * SAS_MIX_GRAIN; i++) {
             if (i % SAS_MIX_GRAIN == 0u) ok = ok && sas_mix_core(&cpu) == 0u;
-            once[round][i] = sas_mix_short(2u * (i % SAS_MIX_GRAIN));
+            const int16_t left = sas_mix_short(2u * (i % SAS_MIX_GRAIN));
+            if (i == 33u) click[round] = left;
+            else echo[round] |= left != 0;
         }
     }
-    int same = 1, heard = 0;
-    for (uint32_t i = 34u; i < 24u * SAS_MIX_GRAIN; i++) { same = same && once[0][i] == once[1][i]; heard |= once[0][i] != 0; }
-    expect(ok && once[0][33] == 0 && once[1][33] == 28672, "sas-reverb: a later init switches the dry sound back on");
-    expect(ok && same && heard, "sas-reverb: a later init keeps the effect as it is set, and its old sound ends (inferred)");
+    expect(ok && click[0] == 0 && click[1] == 28672, "sas-reverb: a later init switches the dry sound back on");
+    expect(ok && echo[0] && !echo[1], "sas-reverb: a later init takes the effect away");
+    sr_hle_test_sas_reset();
+}
+
+/* The two outputs after an init with four channels: pspautotests tests/audio/sascore/outputmode (e37443a6), recorded on a PSP.
+ * A PCM voice that falls by 1 a sample plays at the volumes 0x1000, 0xC00, 0x800 and 0x400, with the Room effect at volume 0.
+ * `want` has the twelve pairs of samples the test prints. Mixing in four channels is refused.
+ * MUTANT: after such an init __sceSasSetOutputmode(0) leaves four planes, or (1) stereo. */
+static void test_sas_output_mode_after_a_four_channel_init(void) {
+    static const uint32_t at[12] = {32u, 33u, 34u, 288u, 289u, 290u, 544u, 545u, 546u, 800u, 801u, 802u};
+    static const uint16_t want[3][24] = {
+        {0x0000, 0x0000, 0xfffe, 0xfffe, 0xfffd, 0xfffd, 0xffff, 0xffff, 0xfffe, 0xfffe, 0xfffd, 0xfffd,
+         0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd},
+        {0xffdf, 0xffde, 0xffdd, 0xffdc, 0xffdb, 0xffda, 0xffe7, 0xffe6, 0xffe5, 0xffe5, 0xffe4, 0xffe3,
+         0xffef, 0xffef, 0xffee, 0xffee, 0xffed, 0xffed, 0xfff7, 0xfff7, 0xfff7, 0xfff7, 0xfff6, 0xfff6},
+        {0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd,
+         0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd, 0xdddd},
+    };
+    static const char *const names[4] = {"stereo", "four channels", "stereo, mixed", "four channels, mixed"};
+    CpuState cpu;
+    char what[96];
+    sas_mix_cell_begin(&cpu);
+    for (uint32_t i = 0; i < 256u; i++) MEM_W16(SAS_MIX_PCM + i * 2u, (uint16_t)(0xffffu - i));
+    int ok = sas_init_call(&cpu, SAS_MIX_CORE, 128u, 32u, 1u, 44100u) == 0u;
+    for (uint32_t round = 0; round < 4u; round++) {
+        const uint32_t mode = round & 1u, mix = round >> 1;
+        const uint16_t *const row = want[round == 3u ? 2u : mode];
+        (void)sas_voice_do(NID_SAS_SET_KEY_OFF, 0u, 0, 0, 0, 0, 0);   /* nothing plays in the first round */
+        ok = ok && sas_voice_do(NID_SAS_ADSR_SET_MODE, 0u, SAS_ADSR_EVERYTHING, SAS_ADSR_CURVE_LINEAR_INC, SAS_ADSR_CURVE_DIRECT,
+                                SAS_ADSR_CURVE_DIRECT, SAS_ADSR_CURVE_DIRECT) == 0u &&
+             sas_voice_do(NID_SAS_ADSR_SET_RATES, 0u, SAS_ADSR_EVERYTHING, 0x40000000u, 0x40000000u, 0x40000000u, 0x40000000u) == 0u &&
+             sas_voice_do(NID_SAS_REV_VON, 1u, 1u, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_REV_EVOL, 0u, 0u, 0, 0, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_REV_PARAM, 0u, 0u, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_REV_TYPE, 0u, 0, 0, 0, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, 0x1000u, 0x0c00u, 0x0800u, 0x0400u, 0) == 0u &&
+             sas_voice_do(NID_SAS_SET_GRAIN, 512u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_OUTPUTMODE, mode, 0, 0, 0, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_MIX_SET_VOICE_PCM, 0u, SAS_MIX_PCM, 256u, 0u, 0, 0) == 0u && sas_adsr_key_on(&cpu) == 0u;
+        for (uint32_t i = 0; i < 4096u; i++) MEM_W16(SAS_MIX_OUT + i * 2u, 0xddddu);
+        const uint32_t rc = mix ? sas_mix_with_mix(&cpu, 0, 0) : sas_mix_core(&cpu);
+        int same = ok && rc == (round == 3u ? SAS_MIX_RAW_REFUSED : 0u);
+        for (uint32_t i = 0; i < 24u; i++) {
+            const uint16_t got = (uint16_t)sas_mix_short(2u * at[i / 2u] + i % 2u);
+            if (got != row[i]) printf("  %s, pair %u: 0x%04x want 0x%04x\n", names[round], (unsigned)(i / 2u), got, row[i]);
+            same = same && got == row[i];
+        }
+        snprintf(what, sizeof(what), "sas-output: after an init with four channels: %s", names[round]);
+        expect(same, what);
+    }
     sr_hle_test_sas_reset();
 }
 
@@ -80348,7 +80647,7 @@ static void test_direct_state_goes_on_with_the_whole_mixer(void) {
 }
 
 /* MUTANT: the effect volume's sides are swapped. MUTANT: a voice with sas=sinc on has no reverb.
- * MUTANT: an init of another core keeps the effect. MUTANT: the reverb that isn't on is not named. */
+ * MUTANT: an init of another core keeps the effect. */
 static void test_sas_reverb_edges(void) {
     CpuState cpu;
     int heard[2][2] = {{0, 0}, {0, 0}}, ok = 1;
@@ -80392,27 +80691,6 @@ static void test_sas_reverb_edges(void) {
         for (uint32_t i = 0; i < 2u * SAS_MIX_GRAIN; i++) other |= sas_mix_short(i) != 0;
     }
     expect(ok && !other, "sas-reverb: an init of another core starts without the effect (inferred)");
-
-    /* A type and only one of the switch and the volume: no reverb, and one line. */
-    static const struct { int volume, wet, lines; const char *text; } said[] = {   /* -1: not called */
-        {0x0800, -1, 1, "set its volume, but not its switch so far"}, {-1, 1, 1, "set its switch, but not its volume so far"},
-        {0x0800, 1, 0, ""}, {-1, -1, 0, ""},
-        {-1, 0, 0, ""}, {0, -1, 0, ""},   /* a game that switches it off, or sets a volume of 0, doesn't want one */
-    };
-    for (size_t c = 0; c < sizeof(said) / sizeof(said[0]); c++) {
-        FILE *capture = NULL;
-        int saved_fd = -1;
-        char log[2048];
-        sas_mix_cell_begin(&cpu);
-        ok = sas_mix_init(&cpu, 0u) == 0u && sas_voice_do(NID_SAS_REV_TYPE, 2u, 0, 0, 0, 0, 0) == 0u;
-        if (said[c].volume >= 0) ok = ok && sas_voice_do(NID_SAS_REV_EVOL, 0u, (uint32_t)said[c].volume, 0, 0, 0, 0) == 0u;
-        if (said[c].wet >= 0) ok = ok && sas_voice_do(NID_SAS_REV_VON, 1u, (uint32_t)said[c].wet, 0, 0, 0, 0) == 0u;
-        if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) { expect(0, "sas-reverb: capture stderr"); break; }
-        ok = ok && sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
-        (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-        expect(ok && count_occurrences(log, "SAS_REVERB_NOT_ON") == said[c].lines && strstr(log, said[c].text),
-               "sas-reverb: one that is chosen and not switched on is named once, one that is not wanted never");
-    }
     sr_hle_test_sas_reset();
 }
 
@@ -88178,12 +88456,20 @@ static void test_guest_log_framing(void) {
     /* A diagnostic argument such as a missing guest path also shares the stream. */
     fd_guest_copy(buf, text, sizeof(text));
     rt_capture_begin();
-    expect(std_handle_call(0x109f50bcu, buf, 1u, 0) == 0x80010002u, "guest log: missing path");
+    expect(std_handle_call(0x109f50bcu, buf, 1u, 0) == 0x80020321u, "guest log: a text with a colon names no device");
     const char *log = rt_capture_end();
+    expect(strstr(log, "sceIoOpen: no such device:") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: sceIoOpen's unknown device stays diagnostic text");
+    char path[256];
+    snprintf(path, sizeof(path), "disc0:/%s", text);
+    fd_guest_copy(buf, path, strlen(path) + 1u);
+    rt_capture_begin();
+    expect(std_handle_call(0x109f50bcu, buf, 1u, 0) == 0x80010002u, "guest log: missing path");
+    log = rt_capture_end();
     expect(strstr(log, "sceIoOpen: not found:") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
            !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
            "guest log: sceIoOpen path stays diagnostic text");
-    char path[256];
     snprintf(path, sizeof(path), "flash0:/%s", text);
     fd_guest_copy(buf, path, strlen(path) + 1u);
     rt_capture_begin();
@@ -102235,10 +102521,10 @@ static void test_guest_player_unload_leaves_no_threads_or_queues(void) {
 /* ---- #5333, #5334: a provider's timers and callbacks across stop, unload and reload ----
  *
  * Synthetic modules only: they stand for a system library's lifetime and hold no firmware
- * behaviour. A PSP's own unload keeps a callback (#1106), and nothing measures what it does to
- * an alarm or a VTimer the module left armed, so neither test has the runtime cancel anything
- * by itself: the module's own module_stop does, as the guest player above deletes its own
- * threads. */
+ * behaviour. A PSP's own stop and unload cancel nothing: not a callback (#1106), and not an
+ * alarm, a VTimer or a VBLANK handler (PSP-HLE-UNLOAD-ARMED-001). So the runtime cancels nothing
+ * either: the module's own module_stop does, as the guest player above deletes its own threads,
+ * and what a module leaves armed stays armed. */
 #define PROVIDER_BASE           0x09400000u
 #define PROVIDER_ALARM_OFF      0x90u          /* handlers inside the module's image */
 #define PROVIDER_VTIMER_OFF     0x98u
@@ -102368,6 +102654,126 @@ static void test_provider_unload_leaves_no_timer_or_callback_work(void) {
 
     s_cur = -1;
     remove(path);
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
+/* What a module leaves armed outlives it (#5333). Measured on a PSP-3000, 2026-12-28 UTC, boot 459
+ * (PSP-HLE-UNLOAD-ARMED-001): the module's start arms one alarm, VTimer or VBLANK handler, its stop
+ * cancels nothing, and it is unloaded before any of them is due.
+ *   - ua-alarm, ua-timer, ua-vblank: the handler is code that stays. The alarm and the timer run
+ *     once, on time, and the VBLANK handler at every VBLANK until it is disabled. The alarm's ID is
+ *     then unknown; the timer is still running (sceKernelStopVTimer returns 1).
+ *   - ua-alarm-own, ua-timer-own, ua-vblank-own: the handler lies in the unloaded module. All three
+ *     are still there: sceKernelCancelAlarm returns 0, sceKernelStopVTimer 1, sceKernelDeleteVTimer,
+ *     sceKernelDisableSubIntr and sceKernelReleaseSubIntrHandler 0. What such a handler would run is
+ *     not measured, so this test takes them out before they are due, as the probe did.
+ * The same file loads again afterwards, under a new ID. */
+#define ARMED_STAYS          (PROVIDER_RUNNER_ENTRY + 0x20u)   /* the program's code, not the module's */
+#define ARMED_VBLANK_SUB     2u
+#define ARMED_WAIT_US        (3u * PROVIDER_DUE_US)
+#define NID_ARMED_STOP_VT    0xd0aeee87u
+#define NID_ARMED_DELETE_VT  0x328f9e52u
+#define NID_ARMED_DISABLE    0x8a389411u
+static int s_armed_own, s_armed_done;
+static uint32_t s_armed_alarm, s_armed_vtimer, s_armed_uid[2];
+static unsigned s_armed_alarm_runs, s_armed_vtimer_runs, s_armed_vblank_runs;
+
+static void armed_start(CpuState *s) {
+    const uint32_t code = s_armed_own ? PROVIDER_BASE + PROVIDER_ALARM_OFF : ARMED_STAYS;
+    s_armed_alarm = late_obj_guest_call(s, NID_SCE_KERNEL_SET_ALARM, PROVIDER_DUE_US, code, 0u, 0u, 0u, 0u);
+    s_armed_vtimer = late_obj_guest_call(s, 0x20fff560u /* CreateVTimer */, PROVIDER_NAME, 0u, 0u, 0u, 0u, 0u);
+    MEM_W32(PROVIDER_SYSCLOCK, PROVIDER_DUE_US);
+    MEM_W32(PROVIDER_SYSCLOCK + 4u, 0u);
+    (void)late_obj_guest_call(s, 0xd8b299aeu /* SetVTimerHandler */, s_armed_vtimer, PROVIDER_SYSCLOCK,
+                              code + 8u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, 0xc68d9437u /* StartVTimer */, s_armed_vtimer, 0u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, ARMED_VBLANK_SUB, code + 16u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, ARMED_VBLANK_SUB, 0u, 0u, 0u, 0u);
+    s->r[2] = 0u;
+}
+static void armed_alarm(CpuState *s) { s_armed_alarm_runs++; s->r[2] = 0u; }
+static void armed_vtimer(CpuState *s) { s_armed_vtimer_runs++; s->r[2] = 0u; }
+static void armed_vblank(CpuState *s) { s_armed_vblank_runs++; s->r[2] = 0xffffffffu; }
+/* One VBLANK through the scheduler's own delivery; the fixture's clock raises none by itself. */
+static unsigned armed_raise_vblank(void) {
+    const unsigned before = s_armed_vblank_runs;
+    sched_raise_interrupt(SCHED_INTR_VBLANK);
+    scheduler_service_pending();
+    return s_armed_vblank_runs - before;
+}
+
+static void armed_runner(CpuState *s) {
+    for (s_armed_own = 0; s_armed_own < 2; s_armed_own++) {
+        s_armed_alarm_runs = s_armed_vtimer_runs = s_armed_vblank_runs = 0u;
+        const uint32_t uid = sr_hle_test_load_prx_image(s_provider_path, PROVIDER_BASE,
+                                                        LATE_OBJ_EXPORT, LIFECYCLE_PATCH_OFF_A_1);
+        s_armed_uid[s_armed_own] = uid;
+        expect(uid != 0u && late_obj_guest_call(s, LATE_OBJ_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid &&
+                   (int32_t)s_armed_alarm > 0 && (int32_t)s_armed_vtimer > 0,
+               "armed at unload: the module starts and arms an alarm, a VTimer and a VBLANK handler");
+        if (uid == 0u) return;
+        expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   (int32_t)late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) >= 0 &&
+                   sr_hle_test_image_count() == 0u && s_armed_alarm_runs == 0u &&
+                   s_armed_vtimer_runs == 0u && s_armed_vblank_runs == 0u,
+               "armed at unload: the module is gone before its work is due");
+        if (!s_armed_own) {
+            (void)late_obj_guest_call(s, NID_SCE_KERNEL_DELAY_THREAD, ARMED_WAIT_US, 0u, 0u, 0u, 0u, 0u);
+            expect(s_armed_alarm_runs == 1u && s_armed_vtimer_runs == 1u,
+                   "armed at unload: the alarm and the timer each run once (ua-alarm, ua-timer)");
+            expect(armed_raise_vblank() == 1u && armed_raise_vblank() == 1u && armed_raise_vblank() == 1u,
+                   "armed at unload: the VBLANK handler runs at every VBLANK (ua-vblank)");
+        }
+        expect(late_obj_guest_call(s, NID_SCE_KERNEL_CANCEL_ALARM, s_armed_alarm, 0u, 0u, 0u, 0u, 0u) ==
+                       (s_armed_own ? 0u : 0x8002019fu) &&
+                   late_obj_guest_call(s, NID_ARMED_STOP_VT, s_armed_vtimer, 0u, 0u, 0u, 0u, 0u) == 1u &&
+                   late_obj_guest_call(s, NID_ARMED_DELETE_VT, s_armed_vtimer, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   late_obj_guest_call(s, NID_ARMED_DISABLE, 30u, ARMED_VBLANK_SUB, 0u, 0u, 0u, 0u) == 0u &&
+                   late_obj_guest_call(s, NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, ARMED_VBLANK_SUB, 0u, 0u, 0u,
+                                       0u) == 0u,
+               s_armed_own ? "armed at unload: a handler in the module's own code is still armed (ua-*-own)"
+                           : "armed at unload: the alarm that ran is unknown, the timer still runs and the "
+                             "VBLANK handler is still registered");
+        s_armed_done++;
+    }
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_DELAY_THREAD, ARMED_WAIT_US, 0u, 0u, 0u, 0u, 0u);
+    expect(armed_raise_vblank() == 0u && s_armed_alarm_runs == 0u && s_armed_vtimer_runs == 0u,
+           "armed at unload: once taken out, none of them runs");
+    s->r[2] = 0u;
+}
+
+static void test_module_unload_cancels_nothing_it_armed(void) {
+    const char *path = HLE_BUILD_ROOT "/hle_provider_armed.prx";
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+
+    expect(write_lifecycle_prx(path, 0x5333bbbbu), "armed at unload: synthetic module image written");
+    s_provider_path = path;
+    s_armed_done = 0;
+    s_armed_uid[0] = s_armed_uid[1] = 0u;
+    sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_START_OFF, armed_start);
+    sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_STOP_OFF, lifecycle_stop_fn);
+    for (int own = 0; own < 2; own++) {
+        const uint32_t code = own ? PROVIDER_BASE + PROVIDER_ALARM_OFF : ARMED_STAYS;
+        sr_test_register_guest_fn(code, armed_alarm);
+        sr_test_register_guest_fn(code + 8u, armed_vtimer);
+        sr_test_register_guest_fn(code + 16u, armed_vblank);
+    }
+    sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY, armed_runner);
+    title_hle_write_cstr(PROVIDER_NAME, "synthetic-armed");
+
+    sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
+    expect(s_armed_done == 2 && s_armed_uid[0] != s_armed_uid[1],
+           "armed at unload: the same file loads twice, each time under its own ID");
+
+    s_cur = -1;
+    remove(path);
+    sr_hle_test_unregister_late_imports(PROVIDER_BASE, PROVIDER_BASE + LIFECYCLE_IMAGE_SIZE);
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
@@ -106400,7 +106806,8 @@ static void test_flash0_font_registry(const char *root, const char *served_latin
  * Driven through production dispatch (sr_syscall). The allocator and free callbacks are
  * synthetic guest bodies; the served font is the synthetic PGF the flash0 driver wrote. Spans
  * that end past guest memory are placed at the top of the guest arena. The rejections are host
- * policy: what the PSP's libfont does with a truncated span or a reused block is UNMEASURED. */
+ * policy: what the PSP's libfont does with a truncated span or a reused block is UNMEASURED.
+ * The blocks, the places and the closes are what a PSP-3000 did (PSP-HLE-FONT-CALLS-001). */
 #define FLT_ALLOC_ENTRY 0x0800ae00u
 #define FLT_FREE_ENTRY  0x0800ae40u
 #define FLT_PARAMS      0x09050000u
@@ -106421,9 +106828,35 @@ static void test_flash0_font_registry(const char *root, const char *served_latin
 #define FLT_ERR_INVALID_LIB 0x80460002u
 #define FLT_ERR_INVALID_ARG 0x80460003u
 #define FLT_ERR_INVALID_DATA 0x8046000au
-static uint32_t s_flt_alloc_ret, s_flt_alloc_calls, s_flt_free_calls, s_flt_last_free;
-static void flt_alloc_fn(CpuState *s) { s_flt_alloc_calls++; s->r[2] = s_flt_alloc_ret; }
-static void flt_free_fn(CpuState *s) { s_flt_free_calls++; s_flt_last_free = s->r[5]; s->r[2] = 0; }
+/* The game's allocator: one block after the other from s_flt_next on, in steps of 16 bytes, with a log of
+ * the sizes asked for and of the blocks given back. The call s_flt_odd_call answers s_flt_odd_ret. */
+#define FLT_LOG 64u
+#define FLT_NO_CALL 0xffffffffu
+#define FLT_PLACE(lib, i) ((lib) + 0x50u + 0x4cu * (i))   /* the library's second block holds the places */
+static uint32_t s_flt_next, s_flt_alloc_calls, s_flt_free_calls, s_flt_asked[FLT_LOG], s_flt_freed[FLT_LOG];
+static uint32_t s_flt_odd_call = FLT_NO_CALL, s_flt_odd_ret;
+static void flt_alloc_fn(CpuState *s) {
+    const uint32_t size = s->r[5], call = s_flt_alloc_calls++;
+    if (call < FLT_LOG) s_flt_asked[call] = size;
+    s->r[2] = call == s_flt_odd_call ? s_flt_odd_ret : s_flt_next;
+    if (call != s_flt_odd_call) s_flt_next += (size + 15u) & ~15u;
+}
+static void flt_free_fn(CpuState *s) {
+    if (s_flt_free_calls < FLT_LOG) s_flt_freed[s_flt_free_calls] = s->r[5];
+    s_flt_free_calls++;
+    s->r[2] = 0;
+}
+/* The next blocks come from `at` on, and both logs start again. */
+static void flt_arena(uint32_t at) {
+    s_flt_next = at;
+    s_flt_alloc_calls = s_flt_free_calls = 0u;
+    s_flt_odd_call = FLT_NO_CALL;
+}
+/* What a library for `fonts` fonts asks for. */
+static int flt_asked_for_a_library(uint32_t fonts) {
+    return s_flt_alloc_calls == 4u && s_flt_asked[0] == 0x4cu && s_flt_asked[1] == 0x4cu * fonts &&
+           s_flt_asked[2] == 0x230u * fonts && s_flt_asked[3] == 0xbd0u;
+}
 static uint32_t flt_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
@@ -106435,16 +106868,80 @@ static void flt_write_params(uint32_t at, uint32_t num_fonts) {
     const uint32_t words[5] = { 0x1234u, num_fonts, 0u, FLT_ALLOC_ENTRY, FLT_FREE_ENTRY };
     for (uint32_t i = 0; i < 5u; i++) MEM_W32(at + i * 4u, words[i]);
 }
-static uint32_t flt_new_lib(uint32_t params, uint32_t alloc_ret) {
-    s_flt_alloc_ret = alloc_ret;
+static uint32_t flt_new_lib(uint32_t params, uint32_t at) {
+    flt_arena(at);
     MEM_W32(FLT_ERR, 0xdeadbeefu);
     return flt_call(FLT_NID_NEWLIB, params, FLT_ERR, 0u, 0u);
 }
+/* Direct save states (#2146): library A with a system font in places 0 and 2 and the game's own font, closed, in
+ * place 1. The state is loaded after the library's end: the same handles answer, the closed one too, and every open
+ * of the system font shares its nine tables, which go back with the last close. A changed record is refused.
+ * MUTANTS: the walk leaves out the source, the blocks or a closed place. */
+static void check_font_state_walk(uint32_t served_index, uint32_t own_bytes, uint32_t own_size) {
+    const uint32_t lib = FLT_LIB_A, first = FLT_PLACE(lib, 0u), closed = FLT_PLACE(lib, 1u), second = FLT_PLACE(lib, 2u);
+    flt_arena(FLT_FONT);
+    const uint32_t opened[3] = { flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR),
+                                 flt_call(FLT_NID_USERMEM, lib, own_bytes, own_size, FLT_ERR),
+                                 flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) };
+    expect(opened[0] == first && opened[1] == closed && opened[2] == second && s_flt_alloc_calls == 10u &&
+               flt_call(FLT_NID_CLOSE, closed, 0u, 0u, 0u) == 0u,
+           "direct state: a library with two open fonts and a closed one");
+    SrStateIo saved = {0};
+    hle_font_state_walk(&saved);
+    expect(!saved.failed && saved.out_len > own_size, "direct state: the library saves, with the game's font");
+    expect(flt_call(FLT_NID_DONELIB, lib, 0u, 0u, 0u) == 0u &&
+               flt_call(FLT_NID_INFO, closed, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG,
+           "direct state: the library ends");
+
+    /* used, handle, lib, source, blocks, index, has_registry_info, held, own, size */
+    const uint32_t record[3] = { 1u, second, lib };
+    static const struct { uint32_t word, count, value; const char *what; } bad[] = {
+        { 0u, 1u, 2u, "font state: neither open nor closed" },
+        { 1u, 1u, 0x10u, "font state: a handle that is no place of the library" },
+        { 2u, 1u, 0x10u, "font state: another library" },
+        { 3u, 1u, 0xffffffffu, "font state: a file without its bytes" },
+        { 23u, 1u, 0u, "font state: a system font without its entry" },
+        { 23u, 2u, 0u, "font state: an open place without a font" },
+        { 26u, 1u, 4u, "font state: a size without the game's bytes" },
+    };
+    size_t at = 0u;
+    while (at + sizeof record <= saved.out_len && memcmp(saved.out + at, record, sizeof record) != 0) at++;
+    expect(at + 27u * 4u <= saved.out_len, "direct state: the open font's record is in the segment");
+    for (size_t i = 0; at + 27u * 4u <= saved.out_len && i < sizeof bad / sizeof bad[0]; i++) {
+        uint32_t before[27], changed[27];
+        memcpy(before, saved.out + at, sizeof before);
+        memcpy(changed, before, sizeof changed);
+        for (uint32_t k = 0; k < bad[i].count; k++) changed[bad[i].word + k] = bad[i].value;
+        memcpy(saved.out + at, changed, sizeof changed);
+        SrStateIo refused = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+        hle_font_state_walk(&refused);
+        expect(refused.failed && strstr(refused.why, "is not one an open or a close leaves") != NULL, bad[i].what);
+        memcpy(saved.out + at, before, sizeof before);
+    }
+
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len}, again = {0};
+    hle_font_state_walk(&loaded);
+    hle_font_state_walk(&again);
+    expect(!loaded.failed && loaded.in_pos == loaded.in_len && !again.failed && again.out_len == saved.out_len &&
+               memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a loaded library saves to the same bytes");
+    free(saved.out);
+    free(again.out);
+    expect(flt_call(FLT_NID_INFO, closed, FLT_INFO, 0u, 0u) == 0u && flt_call(FLT_NID_INFO, second, FLT_INFO, 0u, 0u) == 0u,
+           "direct state: the loaded handles answer, the closed one too");
+    flt_arena(FLT_FONT);
+    expect(flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) == closed && s_flt_alloc_calls == 0u,
+           "direct state: one more open of the loaded font takes the closed place and no memory");
+    expect(flt_call(FLT_NID_CLOSE, first, 0u, 0u, 0u) == 0u && flt_call(FLT_NID_CLOSE, closed, 0u, 0u, 0u) == 0u &&
+               s_flt_free_calls == 0u && flt_call(FLT_NID_CLOSE, second, 0u, 0u, 0u) == 0u &&
+               s_flt_free_calls == 9u && s_flt_freed[0] == FLT_FONT,
+           "direct state: the last close of the loaded font gives the nine tables back");
+}
+
 static void test_font_lib_lifecycle(uint32_t served_index) {
     if (!sr_hle_test_is_registered(FLT_NID_NEWLIB)) sr_hle_init();
     sr_test_register_guest_fn(FLT_ALLOC_ENTRY, flt_alloc_fn);
     sr_test_register_guest_fn(FLT_FREE_ENTRY, flt_free_fn);
-    s_flt_alloc_calls = s_flt_free_calls = 0;
 
     /* The first 0x20 bytes of the 0x2c-byte params block are guest memory, the rest are not. */
     uint32_t truncated = FLT_GUEST_TOP - 0x20u;
@@ -106458,11 +106955,19 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
     expect(flt_new_lib(FLT_PARAMS, past_end) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_OOM &&
                flt_call(FLT_NID_DONELIB, past_end, 0u, 0u, 0u) == FLT_ERR_INVALID_LIB,
            "sceFontNewLib refuses an allocator block that ends past guest memory and publishes no library");
-    expect(s_flt_free_calls == 0u, "a refused allocator block is not handed to freeFunc");
+    expect(s_flt_alloc_calls == 1u && s_flt_free_calls == 0u,
+           "after a refused block nothing more is asked for, and that block is not handed to freeFunc");
+    flt_arena(FLT_LIB_B);
+    s_flt_odd_call = 2u;
+    s_flt_odd_ret = 0u;
+    expect(flt_call(FLT_NID_NEWLIB, FLT_PARAMS, FLT_ERR, 0u, 0u) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_OOM &&
+               s_flt_alloc_calls == 3u && s_flt_free_calls == 2u && s_flt_freed[0] == FLT_LIB_B &&
+               s_flt_freed[1] == FLT_LIB_B + 0x50u,
+           "when the game has no memory for the third block, sceFontNewLib gives the first two back");
 
     expect(flt_new_lib(FLT_PARAMS, FLT_LIB_A) == FLT_LIB_A && MEM_R32(FLT_ERR) == 0u &&
-               MEM_R32(FLT_LIB_A + 0x10u) == FLT_FREE_ENTRY,
-           "sceFontNewLib publishes a library at a valid allocator block");
+               MEM_R32(FLT_LIB_A + 0x10u) == FLT_FREE_ENTRY && flt_asked_for_a_library(4u),
+           "sceFontNewLib publishes a library at the first of its four blocks");
     expect(flt_new_lib(FLT_PARAMS, FLT_LIB_A + 0x10u) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_OOM &&
                MEM_R32(FLT_LIB_A + 0x10u) == FLT_FREE_ENTRY,
            "sceFontNewLib refuses an allocator block overlapping a live library and leaves it intact");
@@ -106473,9 +106978,22 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
         const char *path = "flash0:/font/ltn0.pgf";
         const uint32_t path_addr = FLT_PARAMS + 0x1000u;
         for (size_t i = 0; i <= strlen(path); i++) MEM_W8(path_addr + (uint32_t)i, path[i]);
-        s_flt_alloc_ret = FLT_FONT;
+        flt_arena(FLT_FONT);
         uint32_t file_font = flt_call(0x57fcb733u, FLT_LIB_A, path_addr, 1u, FLT_ERR);
-        expect(file_font == FLT_FONT && MEM_R32(FLT_ERR) == 0u, "sceFontOpenUserFile opens a VFS font");
+        expect(file_font == FLT_PLACE(FLT_LIB_A, 0u) && MEM_R32(FLT_ERR) == 0u && s_flt_alloc_calls == 1u,
+               "sceFontOpenUserFile opens a VFS font");
+        const uint32_t file_bytes = s_flt_asked[0];
+        expect(flt_call(0x57fcb733u, FLT_LIB_A, path_addr, 1u, FLT_ERR) == FLT_PLACE(FLT_LIB_A, 1u) &&
+                   s_flt_alloc_calls == 1u,
+               "the same file opened again takes the next place and no memory");
+        const char *other = "flash0:/font/jpn0.pgf";
+        for (size_t i = 0; i <= strlen(other); i++) MEM_W8(path_addr + 0x100u + (uint32_t)i, other[i]);
+        expect(flt_call(0x57fcb733u, FLT_LIB_A, path_addr + 0x100u, 1u, FLT_ERR) == FLT_PLACE(FLT_LIB_A, 2u) &&
+                   s_flt_alloc_calls == 2u,
+               "another file takes memory of its own");
+        expect(flt_call(FLT_NID_CLOSE, FLT_PLACE(FLT_LIB_A, 1u), 0u, 0u, 0u) == 0u && s_flt_free_calls == 0u &&
+                   flt_call(FLT_NID_CLOSE, FLT_PLACE(FLT_LIB_A, 2u), 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u,
+               "the first open keeps the file's memory, and the other file gives its own back");
         if (file_font) expect(flt_call(FLT_NID_CLOSE, file_font, 0u, 0u, 0u) == 0u, "close user file font");
         expect(flt_call(0x57fcb733u, FLT_LIB_A, 0u, 1u, FLT_ERR) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_INVALID_ARG,
                "user file rejects a null name");
@@ -106513,6 +107031,30 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
             io.r[4] = fd;
             (void)sr_hle_test_io_close(&io);
             expect(pgf_size > sizeof(stock), "the served Latin font is read for the enhancement fixture");
+            expect(file_bytes == pgf_size + 0x0cu, "a font file takes its size and 0x0c bytes");
+
+            /* The same bytes as a font the game holds in memory. A PSP takes a length of -1 as well. */
+            for (uint32_t i = 0; i < pgf_size; i++) MEM_W8(FLT_COPY + i, pgf_bytes[i]);
+            flt_arena(FLT_FONT);
+            uint32_t held = flt_call(FLT_NID_USERMEM, FLT_LIB_A, FLT_COPY, pgf_size, FLT_ERR);
+            expect(held == FLT_PLACE(FLT_LIB_A, 0u) && MEM_R32(FLT_ERR) == 0u && s_flt_alloc_calls == 1u &&
+                       s_flt_asked[0] == 0x0cu,
+                   "a font in the game's memory takes 0x0c bytes");
+            expect(flt_call(FLT_NID_USERMEM, FLT_LIB_A, FLT_COPY, 0xffffffffu, FLT_ERR) ==
+                           FLT_PLACE(FLT_LIB_A, 1u) && s_flt_alloc_calls == 1u,
+                   "the same memory opened again, with a length of -1, takes the next place and no memory");
+            expect(flt_call(FLT_NID_USERMEM, FLT_LIB_A, FLT_COPY, 0u, FLT_ERR) == 0u &&
+                       MEM_R32(FLT_ERR) == FLT_ERR_INVALID_ARG &&
+                       flt_call(FLT_NID_USERMEM, FLT_LIB_A, 0u, pgf_size, FLT_ERR) == 0u &&
+                       MEM_R32(FLT_ERR) == FLT_ERR_INVALID_ARG,
+                   "sceFontOpenUserMemory refuses a length of 0 and NULL");
+            expect(flt_call(FLT_NID_CLOSE, held, 0u, 0u, 0u) == 0u && s_flt_free_calls == 0u &&
+                       flt_call(FLT_NID_INFO, held, FLT_INFO, 0u, 0u) == 0u &&
+                       flt_call(FLT_NID_CLOSE, FLT_PLACE(FLT_LIB_A, 1u), 0u, 0u, 0u) == 0u &&
+                       s_flt_free_calls == 1u && s_flt_freed[0] == FLT_FONT &&
+                       flt_call(FLT_NID_INFO, held, FLT_INFO, 0u, 0u) == 0u,
+                   "the last close of a font in memory gives its block back, and the font still answers");
+            check_font_state_walk(served_index, FLT_COPY, pgf_size);
             char *saved_ms = hle_test_env_save("SR_MEMSTICK");
             hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_fd_namespace_ms");
             nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms/NKENH");
@@ -106530,10 +107072,10 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
                        sr_enhancement_file_register("NKENH/USERFONT.PGF", digest, pgf_bytes, pgf_size) == 1,
                    "the enhancement fixture registers a rewritten user font");
             for (size_t i = 0; i <= strlen(guest); i++) MEM_W8(path_addr + (uint32_t)i, guest[i]);
-            s_flt_alloc_ret = FLT_FONT;
+            flt_arena(FLT_FONT);
             MEM_W32(FLT_ERR, 0xdeadbeefu);
             uint32_t enhanced_font = flt_call(0x57fcb733u, FLT_LIB_A, path_addr, 1u, FLT_ERR);
-            expect(enhanced_font == FLT_FONT && MEM_R32(FLT_ERR) == 0u,
+            expect(enhanced_font == FLT_PLACE(FLT_LIB_A, 0u) && MEM_R32(FLT_ERR) == 0u,
                    "sceFontOpenUserFile reads an enhancement package's rewritten font, not the stock "
                    "file behind it");
             if (enhanced_font) (void)flt_call(FLT_NID_CLOSE, enhanced_font, 0u, 0u, 0u);
@@ -106543,18 +107085,25 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
         }
     }
 
-    s_flt_alloc_ret = FLT_LIB_A + 0x20u;
+    flt_arena(FLT_LIB_A + 0x20u);
     expect(flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 0u, FLT_ERR) == 0u &&
-               MEM_R32(FLT_ERR) == FLT_ERR_OOM && MEM_R32(FLT_LIB_A + 0x14u) == 0u,
-           "sceFontOpen refuses a font block inside its library and leaves the open count at zero");
-    s_flt_alloc_ret = FLT_GUEST_TOP - 0x10u;
-    expect(flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 0u, FLT_ERR) == 0u &&
-               MEM_R32(FLT_ERR) == FLT_ERR_OOM,
+               MEM_R32(FLT_ERR) == FLT_ERR_OOM && s_flt_alloc_calls == 1u,
+           "sceFontOpen refuses a font block inside its library");
+    flt_arena(FLT_GUEST_TOP - 0x10u);
+    expect(flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 1u, FLT_ERR) == 0u &&
+               MEM_R32(FLT_ERR) == FLT_ERR_OOM && s_flt_free_calls == 0u,
            "sceFontOpen refuses a font block that ends past guest memory");
-    s_flt_alloc_ret = FLT_FONT;
+    flt_arena(FLT_FONT);
+    s_flt_odd_call = 3u;
+    s_flt_odd_ret = 0u;
+    expect(flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 0u, FLT_ERR) == 0u &&
+               MEM_R32(FLT_ERR) == FLT_ERR_OOM && s_flt_alloc_calls == 4u && s_flt_free_calls == 3u &&
+               s_flt_freed[0] == FLT_FONT,
+           "when the game has no memory for a font's fourth table, the first three go back");
+    flt_arena(FLT_FONT);
     uint32_t font = flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 0u, FLT_ERR);
-    expect(font == FLT_FONT && MEM_R32(FLT_ERR) == 0u && MEM_R32(FLT_LIB_A + 0x14u) == 1u,
-           "sceFontOpen publishes a font at a valid allocator block");
+    expect(font == FLT_PLACE(FLT_LIB_A, 0u) && MEM_R32(FLT_ERR) == 0u && s_flt_alloc_calls == 9u,
+           "sceFontOpen gives the first place, which the refused opens left free, and asks for nine tables");
     expect(flt_new_lib(FLT_PARAMS, FLT_FONT) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_OOM,
            "sceFontNewLib refuses an allocator block that reuses a live font");
 
@@ -106572,49 +107121,52 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
            "sceFontGetFontInfo still serves a complete output span");
 
     s_flt_free_calls = 0;
-    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u &&
-               s_flt_last_free == FLT_FONT && MEM_R32(FLT_LIB_A + 0x14u) == 0u,
-           "sceFontClose retires the font and returns its block to freeFunc once");
-    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG && s_flt_free_calls == 1u,
-           "a second sceFontClose of the same handle fails closed without freeing again");
-    expect(flt_call(FLT_NID_INFO, font, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG,
-           "a closed font handle is refused");
+    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 9u && s_flt_freed[0] == FLT_FONT,
+           "sceFontClose returns the font's nine blocks to freeFunc");
+    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 9u,
+           "a second sceFontClose of the same handle answers 0 and frees nothing again");
+    expect(flt_call(FLT_NID_INFO, font, FLT_INFO, 0u, 0u) == 0u && MEM_R8(FLT_INFO + 0x7cu) != 0u,
+           "a closed font still answers until its place is taken");
 
     /* A source PGF span that ends past guest memory is refused before any copy or allocation. */
     expect(flt_new_lib(FLT_PARAMS, FLT_LIB_B) == FLT_LIB_B, "a second library opens at its own block");
-    s_flt_alloc_calls = 0;
+    flt_arena(FLT_FONT);
     expect(flt_call(FLT_NID_USERMEM, FLT_LIB_B, FLT_GUEST_TOP - 0x100u, 0x200u, FLT_ERR) == 0u &&
                MEM_R32(FLT_ERR) == FLT_ERR_INVALID_DATA && s_flt_alloc_calls == 0u,
            "sceFontOpenUserMemory refuses a source span that ends past guest memory");
 
     s_flt_free_calls = 0;
-    expect(flt_call(FLT_NID_DONELIB, FLT_LIB_A, 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u &&
-               s_flt_last_free == FLT_LIB_A,
-           "sceFontDoneLib retires the library after its font was closed and frees only the library");
+    expect(flt_call(FLT_NID_DONELIB, FLT_LIB_A, 0u, 0u, 0u) == 0u && s_flt_free_calls == 4u &&
+               s_flt_freed[0] == FLT_LIB_A + 0xa40u && s_flt_freed[1] == FLT_LIB_A + 0x50u &&
+               s_flt_freed[2] == FLT_LIB_A + 0x180u && s_flt_freed[3] == FLT_LIB_A,
+           "sceFontDoneLib gives the fourth block back, the second, the third and the first");
     expect(flt_call(FLT_NID_DONELIB, FLT_LIB_A, 0u, 0u, 0u) == FLT_ERR_INVALID_LIB &&
-               s_flt_free_calls == 1u,
+               s_flt_free_calls == 4u,
            "a second sceFontDoneLib of the same library fails closed without freeing again");
+    expect(flt_call(FLT_NID_INFO, font, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG &&
+               flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG,
+           "the closed font's handle goes with its library");
     expect(flt_call(FLT_NID_DONELIB, FLT_LIB_B, 0u, 0u, 0u) == 0u, "the second library is retired");
 
     /* LoadExec: the old program's library and font were structs in its RAM. The next program's
      * allocator hands out the same addresses, and they must not be refused as live objects. */
     expect(flt_new_lib(FLT_PARAMS, FLT_LIB_A) == FLT_LIB_A,
            "LoadExec fixture: the old program opens a library");
-    s_flt_alloc_ret = FLT_FONT;
+    flt_arena(FLT_FONT);
     uint32_t old_font = flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 0u, FLT_ERR);
-    expect(old_font == FLT_FONT, "LoadExec fixture: the old program opens a font");
+    expect(old_font == FLT_PLACE(FLT_LIB_A, 0u), "LoadExec fixture: the old program opens a font");
     sr_hle_loadexec_reset_guest_state();
     sr_test_register_guest_fn(FLT_ALLOC_ENTRY, flt_alloc_fn);
     sr_test_register_guest_fn(FLT_FREE_ENTRY, flt_free_fn);
-    expect(flt_call(FLT_NID_INFO, FLT_FONT, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG &&
+    expect(flt_call(FLT_NID_INFO, old_font, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG &&
                flt_call(FLT_NID_DONELIB, FLT_LIB_A, 0u, 0u, 0u) == FLT_ERR_INVALID_LIB,
            "after LoadExec the old program's font and library handles are gone");
     expect(flt_new_lib(FLT_PARAMS, FLT_LIB_A) == FLT_LIB_A && MEM_R32(FLT_ERR) == 0u,
            "after LoadExec the next program's library opens at the old library's address");
-    s_flt_alloc_ret = FLT_FONT;
+    flt_arena(FLT_FONT);
     uint32_t next_font = flt_call(FLT_NID_OPEN, FLT_LIB_A, served_index, 0u, FLT_ERR);
-    expect(next_font == FLT_FONT && MEM_R32(FLT_ERR) == 0u,
-           "after LoadExec the next program's font opens at the old font's address");
+    expect(next_font == old_font && MEM_R32(FLT_ERR) == 0u && s_flt_alloc_calls == 9u,
+           "after LoadExec the next program's font takes the old font's blocks and place");
     if (next_font) (void)flt_call(FLT_NID_CLOSE, next_font, 0u, 0u, 0u);
     expect(flt_call(FLT_NID_DONELIB, FLT_LIB_A, 0u, 0u, 0u) == 0u,
            "the next program's library is retired");
@@ -106624,13 +107176,12 @@ static void test_font_lib_lifecycle(uint32_t served_index) {
  * dispatch. A GlyphImage (0x18 bytes: u32 pixel format, s32 x and y in 1/64 pixel, u16 buffer
  * width, height and bytes per line, u16 pad, u32 buffer) that the draw cannot place stops the run
  * by name: the PSP's libfont stores through it unchecked, so its behaviour is UNMEASURED. A glyph
- * wholly outside the buffer draws nothing and answers 0. The handle results after close and
- * DoneLib are host policy (the PSP result is UNMEASURED): a handle that is not live is refused
- * and freeFunc never sees a block twice. */
+ * wholly outside the buffer draws nothing and answers 0. The handle results after DoneLib are host
+ * policy (the PSP result is UNMEASURED): a handle that is not live is refused. */
 #define FLT_NID_GLYPH  0x980f4895u
 #define FLT_GI         0x09050400u
 #define FLT_BITMAP     0x09050800u
-#define FLT_FONT_2     0x09070100u
+#define FLT_FONT_2     0x09090000u
 static void flt_write_glyph_image(uint32_t at, uint32_t format, int32_t x64, uint16_t w,
                                   uint16_t h, uint16_t bpl, uint32_t buffer) {
     MEM_W32(at + 0x00u, format);
@@ -106650,7 +107201,6 @@ static void test_font_glyph_image_and_handles(uint32_t served_index) {
     flt_write_params(FLT_PARAMS, 4u);
 
     /* An allocator block that is not word-aligned is refused before anything is written to it. */
-    s_flt_alloc_calls = s_flt_free_calls = 0;
     MEM_W32(FLT_LIB_A, 0x5a5a5a5au);
     MEM_W32(FLT_LIB_A + 4u, 0x5a5a5a5au);
     expect(flt_new_lib(FLT_PARAMS, FLT_LIB_A + 2u) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_OOM &&
@@ -106660,15 +107210,15 @@ static void test_font_glyph_image_and_handles(uint32_t served_index) {
            "sceFontNewLib refuses a misaligned allocator block, writes nothing and publishes no library");
     const uint32_t lib = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
     expect(lib == FLT_LIB_A && MEM_R32(FLT_ERR) == 0u, "a library opens at an aligned block");
-    s_flt_alloc_ret = FLT_FONT + 2u;
+    flt_arena(FLT_FONT + 2u);
     MEM_W32(FLT_FONT + 4u, 0x5a5a5a5au);
     expect(flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) == 0u &&
-               MEM_R32(FLT_ERR) == FLT_ERR_OOM && MEM_R32(lib + 0x14u) == 0u &&
+               MEM_R32(FLT_ERR) == FLT_ERR_OOM && s_flt_alloc_calls == 1u &&
                MEM_R32(FLT_FONT + 4u) == 0x5a5a5a5au && s_flt_free_calls == 0u,
-           "sceFontOpen refuses a misaligned font block and leaves the open count at zero");
-    s_flt_alloc_ret = FLT_FONT;
+           "sceFontOpen refuses a misaligned font block");
+    flt_arena(FLT_FONT);
     const uint32_t font = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
-    expect(font == FLT_FONT && MEM_R32(FLT_ERR) == 0u, "a font opens at an aligned block");
+    expect(font == FLT_PLACE(lib, 0u) && MEM_R32(FLT_ERR) == 0u, "a font opens with aligned blocks");
 
     /* Glyph images, drawn with the first of 'A' and U+3042 the served font has. Its bitmap size
      * comes from sceFontGetCharInfo, so a buffer can end exactly one byte short of its last row. */
@@ -106699,6 +107249,13 @@ static void test_font_glyph_image_and_handles(uint32_t served_index) {
     }
     expect(coverage_ok && MEM_R8(FLT_BITMAP + 4u) == 0xa5u,
            "format-2 glyph syscall writes all 16 coverage levels and preserves the next byte");
+    /* A PSP adds a letter to what the buffer holds, up to 255. */
+    expect(flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u) == 0u, "the same glyph is drawn over itself");
+    coverage_ok = 1;
+    for (uint32_t n = 0; n < 16u; ++n)
+        if (MEM_R8(FLT_BITMAP + 16u * (n / 4u) + n % 4u) != (n < 8u ? 34u * n : 255u)) coverage_ok = 0;
+    expect(coverage_ok && MEM_R8(FLT_BITMAP + 4u) == 0xa5u,
+           "the second glyph is added to the first and stops at 255");
 
     for (uint32_t i = 0; i < 0x100u; i += 4u) MEM_W32(FLT_BITMAP + i, 0u);
     MEM_W8(FLT_BITMAP + 5u, 0xa5u);
@@ -106731,10 +107288,17 @@ static void test_font_glyph_image_and_handles(uint32_t served_index) {
     (void)flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u && MEM_R8(bitmap_tail) == 0x5au,
            "a bitmap whose last row ends past guest memory stops by name and writes no row");
-    flt_write_glyph_image(FLT_GI, 5u, 0, 16u, 16u, 16u, FLT_BITMAP);
+    static const uint32_t blank_formats[] = { 1u, 3u, 4u, 5u, 255u };
+    for (uint32_t i = 0; i < 0x100u; i += 4u) MEM_W32(FLT_BITMAP + i, 0x5a5a5a5au);
     stops = sr_hle_test_unmodelled_stops();
-    (void)flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 1u, "pixel format 5 stops by name");
+    int blank = 1;
+    for (size_t i = 0; i < sizeof(blank_formats) / sizeof(blank_formats[0]); i++) {
+        flt_write_glyph_image(FLT_GI, blank_formats[i], 0, 16u, 16u, 16u, FLT_BITMAP);
+        if (flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u) != 0u) blank = 0;
+    }
+    for (uint32_t i = 0; i < 0x100u; i += 4u) if (MEM_R32(FLT_BITMAP + i) != 0x5a5a5a5au) blank = 0;
+    expect(blank && sr_hle_test_unmodelled_stops() == stops,
+           "the pixel formats 1, 3, 4, 5 and 255 answer 0 and leave the bitmap alone");
     flt_write_glyph_image(FLT_GI, 2u, 0, 16u, 16u, 16u, 0u);
     stops = sr_hle_test_unmodelled_stops();
     (void)flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u);
@@ -106742,41 +107306,43 @@ static void test_font_glyph_image_and_handles(uint32_t served_index) {
            "a NULL bitmap with a nonzero size stops by name");
     flt_write_glyph_image(FLT_GI, 2u, 0, 16u, 16u, 16u, FLT_BITMAP);
 
-    /* Close and reopen. A font opened twice is one handle; its second close frees it once. */
-    s_flt_alloc_calls = s_flt_free_calls = 0;
-    expect(flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) == font && s_flt_alloc_calls == 0u,
-           "a second open of the same font answers the same handle");
-    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 0u &&
-               flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u &&
-               s_flt_last_free == font && MEM_R32(lib + 0x14u) == 0u,
-           "the second close of a twice-opened font frees its block once");
-    s_flt_alloc_ret = FLT_FONT;
-    expect(flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) == font && s_flt_alloc_calls == 1u &&
-               MEM_R32(FLT_ERR) == 0u && MEM_R32(lib + 0x14u) == 1u,
-           "a reopen the allocator places at the freed block is a new font with a fresh allocation");
-    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 2u,
-           "that new font closes after one open: its open count did not carry over");
-    s_flt_alloc_ret = FLT_FONT_2;
+    /* Close and reopen. A font opened twice is two handles that share its memory. */
+    flt_arena(FLT_FONT_2);
     const uint32_t font2 = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
-    expect(font2 == FLT_FONT_2 && MEM_R32(FLT_ERR) == 0u, "a reopen at another block answers that block");
-    expect(flt_call(FLT_NID_INFO, font, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG &&
-               flt_call(FLT_NID_CHAR, font, ch, FLT_INFO, 0u) == FLT_ERR_INVALID_ARG &&
-               flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u) == FLT_ERR_INVALID_ARG &&
-               flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG && s_flt_free_calls == 2u,
-           "the stale handle of the closed font is refused everywhere and frees nothing");
-    expect(flt_call(FLT_NID_INFO, font2, FLT_INFO, 0u, 0u) == 0u, "the reopened font serves");
+    expect(font2 == FLT_PLACE(lib, 1u) && MEM_R32(FLT_ERR) == 0u && s_flt_alloc_calls == 0u,
+           "a second open of the same font takes the next place and asks for no memory");
+    expect(flt_call(FLT_NID_OPEN, lib, served_index, 1u, FLT_ERR) == FLT_PLACE(lib, 2u) && s_flt_alloc_calls == 1u,
+           "the same font opened whole takes a block of its own");
+    expect(flt_call(FLT_NID_CLOSE, FLT_PLACE(lib, 2u), 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u &&
+               s_flt_freed[0] == FLT_FONT_2,
+           "which its close gives back");
+    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u &&
+               flt_call(FLT_NID_INFO, font, FLT_INFO, 0u, 0u) == 0u &&
+               flt_call(FLT_NID_CHAR, font, ch, FLT_INFO, 0u) == 0u &&
+               flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u) == 0u &&
+               flt_call(FLT_NID_INFO, font2, FLT_INFO, 0u, 0u) == 0u,
+           "the first handle closes without freeing the memory of the second, and both still answer");
+    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == 0u && s_flt_free_calls == 1u,
+           "closing the first handle again answers 0 and leaves the second open");
+    expect(flt_call(FLT_NID_CLOSE, font2, 0u, 0u, 0u) == 0u && s_flt_free_calls == 10u && s_flt_freed[1] == FLT_FONT,
+           "the last close gives the nine shared blocks back");
+    flt_arena(FLT_FONT);
+    expect(flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) == font && s_flt_alloc_calls == 9u &&
+               MEM_R32(FLT_ERR) == 0u,
+           "a reopen takes the first place again and asks for its memory anew");
 
-    /* Handles of the wrong kind. */
-    expect(flt_call(FLT_NID_CLOSE, lib, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG &&
-               flt_call(FLT_NID_OPEN, font2, served_index, 0u, FLT_ERR) == 0u &&
+    /* Handles of the wrong kind. A PSP answers 0 when a library is closed as a font. */
+    expect(flt_call(FLT_NID_CLOSE, lib, 0u, 0u, 0u) == 0u &&
+               flt_call(FLT_NID_CLOSE, FLT_BITMAP, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG &&
+               flt_call(FLT_NID_OPEN, font, served_index, 0u, FLT_ERR) == 0u &&
                MEM_R32(FLT_ERR) == FLT_ERR_INVALID_LIB &&
-               flt_call(FLT_NID_DONELIB, font2, 0u, 0u, 0u) == FLT_ERR_INVALID_LIB &&
-               s_flt_free_calls == 2u,
+               flt_call(FLT_NID_DONELIB, font, 0u, 0u, 0u) == FLT_ERR_INVALID_LIB &&
+               s_flt_free_calls == 0u,
            "a library handle is not a font and a font handle is not a library");
 
     /* DoneLib with the font still open (test_font_error_ptr_and_done_lib covers its frees). */
     expect(flt_call(FLT_NID_DONELIB, lib, 0u, 0u, 0u) == 0u &&
-               flt_call(FLT_NID_GLYPH, font2, ch, FLT_GI, 0u) == FLT_ERR_INVALID_ARG,
+               flt_call(FLT_NID_GLYPH, font, ch, FLT_GI, 0u) == FLT_ERR_INVALID_ARG,
            "a font retired by sceFontDoneLib draws no glyph");
 }
 
@@ -106790,8 +107356,7 @@ static void test_font_error_ptr_and_done_lib(uint32_t served_index) {
     sr_test_register_guest_fn(FLT_FREE_ENTRY, flt_free_fn);
     flt_write_params(FLT_PARAMS, 4u);
     flt_write_params(FLT_PARAMS + 0x100u, 4u);
-    s_flt_alloc_ret = FLT_LIB_A;
-    uint32_t lib = flt_call(FLT_NID_NEWLIB, FLT_PARAMS, FLT_ERR, 0u, 0u);
+    uint32_t lib = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
     expect(lib == FLT_LIB_A, "a library for the error-pointer checks");
 
     const uint32_t bad[2] = { 0u, FLT_GUEST_TOP - 2u };
@@ -106808,17 +107373,15 @@ static void test_font_error_ptr_and_done_lib(uint32_t served_index) {
     }
     expect(flt_call(FLT_NID_DONELIB, lib, 0u, 0u, 0u) == 0u, "the error-pointer library is retired");
 
-    /* DoneLib while a font is still open frees the font's block and then the library's. */
-    s_flt_alloc_ret = FLT_LIB_A;
-    lib = flt_call(FLT_NID_NEWLIB, FLT_PARAMS, FLT_ERR, 0u, 0u);
-    s_flt_alloc_ret = FLT_FONT;
+    /* DoneLib while a font is still open frees the font's blocks and then the library's. */
+    lib = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
+    flt_arena(FLT_FONT);
     uint32_t font = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
-    expect(lib == FLT_LIB_A && font == FLT_FONT && MEM_R32(FLT_ERR) == 0u, "a library with an open font");
-    s_flt_free_calls = 0;
-    expect(flt_call(FLT_NID_DONELIB, lib, 0u, 0u, 0u) == 0u && s_flt_free_calls == 2u &&
-               s_flt_last_free == FLT_LIB_A,
-           "sceFontDoneLib with a font open retires it and frees the font and the library once each");
-    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG && s_flt_free_calls == 2u,
+    expect(lib == FLT_LIB_A && font == FLT_PLACE(lib, 0u) && MEM_R32(FLT_ERR) == 0u, "a library with an open font");
+    expect(flt_call(FLT_NID_DONELIB, lib, 0u, 0u, 0u) == 0u && s_flt_free_calls == 13u &&
+               s_flt_freed[0] == FLT_FONT && s_flt_freed[12] == FLT_LIB_A,
+           "sceFontDoneLib with a font open retires it and frees the font's and the library's blocks once each");
+    expect(flt_call(FLT_NID_CLOSE, font, 0u, 0u, 0u) == FLT_ERR_INVALID_ARG && s_flt_free_calls == 13u,
            "sceFontClose after sceFontDoneLib fails closed without freeing again");
     expect(flt_call(FLT_NID_INFO, font, FLT_INFO, 0u, 0u) == FLT_ERR_INVALID_ARG,
            "a font retired by sceFontDoneLib is refused");
@@ -106828,8 +107391,8 @@ static void test_font_error_ptr_and_done_lib(uint32_t served_index) {
  * measures about libraries and handles, driven through production dispatch: newlib.expected
  * (numFonts -1, 0, 10 and 100 all succeed: a count above 9 serves 9, 0 is accepted), open.expected
  * (a NULL library is INVALID_LIB, index -1 and 50 are INVALID_ARG, a second open of the same font
- * answers the first handle with no new allocation, and that handle stays usable after one of the
- * two opens is closed; the fifth open of a font in a 4-font library is TOO_MANY), resolution.expected
+ * makes no new allocation, and its handle stays usable after the font is closed; the fifth open of a
+ * font in a 4-font library is TOO_MANY), resolution.expected
  * (sceFontSetResolution's accepted and refused values) and optimum.expected (a NULL library or a
  * NULL style answers 0 with INVALID_LIB). font_find_optimum_index's rules are then checked on a
  * synthetic inventory shaped so each rule decides one answer the PSP gave. */
@@ -106865,9 +107428,26 @@ static void test_font_measured_contract(uint32_t served_index) {
         uint32_t lib = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
         snprintf(msg, sizeof(msg), "sceFontNewLib with numFonts %d succeeds with a %u-font library",
                  (int)counts[i], want);
-        expect(lib == FLT_LIB_A && MEM_R32(FLT_ERR) == 0u && MEM_R32(FLT_LIB_A + 4u) == want, msg);
+        expect(lib == FLT_LIB_A && MEM_R32(FLT_ERR) == 0u && MEM_R32(FLT_LIB_A + 4u) == want &&
+                   flt_asked_for_a_library(want), msg);
         if (lib) (void)flt_call(FLT_NID_DONELIB, lib, 0u, 0u, 0u);
+        expect(s_flt_free_calls == 4u, "sceFontDoneLib gives four blocks back, those of 0 bytes too");
     }
+
+    /* The limit is the library's number of fonts: nine opens of one font, and the tenth is refused. */
+    flt_write_params(FLT_PARAMS, 9u);
+    const uint32_t nine = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
+    int places_ok = nine == FLT_LIB_A;
+    flt_arena(FLT_FONT);
+    for (uint32_t i = 0; i < 9u; i++)
+        if (flt_call(FLT_NID_OPEN, nine, served_index, 1u, FLT_ERR) != FLT_PLACE(nine, i) ||
+            MEM_R32(FLT_ERR) != 0u) places_ok = 0;
+    expect(places_ok && s_flt_alloc_calls == 1u, "nine opens of one font take the nine places and one block");
+    expect(flt_call(FLT_NID_OPEN, nine, served_index, 1u, FLT_ERR) == 0u && MEM_R32(FLT_ERR) == FLT_ERR_TOO_MANY,
+           "the tenth open answers TOO_MANY");
+    for (uint32_t i = 0; i < 9u; i++) (void)flt_call(FLT_NID_CLOSE, FLT_PLACE(nine, i), 0u, 0u, 0u);
+    expect(s_flt_free_calls == 1u && s_flt_freed[0] == FLT_FONT, "the ninth close gives the block back");
+    (void)flt_call(FLT_NID_DONELIB, nine, 0u, 0u, 0u);
 
     flt_write_params(FLT_PARAMS, 4u);
     uint32_t lib = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
@@ -106885,30 +107465,31 @@ static void test_font_measured_contract(uint32_t served_index) {
                MEM_R32(FLT_ERR) == FLT_ERR_INVALID_ARG,
            "sceFontOpen index 50 answers INVALID_ARG");
 
-    s_flt_alloc_ret = FLT_FONT;
-    s_flt_alloc_calls = s_flt_free_calls = 0;
+    flt_arena(FLT_FONT);
     uint32_t f1 = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
     uint32_t allocs = s_flt_alloc_calls;
     uint32_t f2 = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
-    expect(f1 == FLT_FONT && f2 == f1 && MEM_R32(FLT_ERR) == 0u && s_flt_alloc_calls == allocs,
-           "a second sceFontOpen of an open font answers the same handle and allocates nothing");
-    expect(flt_call(FLT_NID_CLOSE, f2, 0u, 0u, 0u) == 0u && s_flt_free_calls == 0u,
+    expect(f1 == FLT_PLACE(lib, 0u) && f2 == FLT_PLACE(lib, 1u) && MEM_R32(FLT_ERR) == 0u &&
+               s_flt_alloc_calls == allocs,
+           "a second sceFontOpen of an open font answers a handle of its own and allocates nothing");
+    expect(flt_call(FLT_NID_CLOSE, f1, 0u, 0u, 0u) == 0u && s_flt_free_calls == 0u,
            "closing one of two opens frees nothing");
-    expect(flt_call(FLT_NID_CHAR, f2, '.', FLT_INFO, 0u) == 0u,
-           "the handle still answers sceFontGetCharInfo after one of its two opens is closed");
+    expect(flt_call(FLT_NID_CHAR, f2, '.', FLT_INFO, 0u) == 0u &&
+               flt_call(FLT_NID_CHAR, f1, '.', FLT_INFO, 0u) == 0u,
+           "both handles still answer sceFontGetCharInfo after the first is closed");
     uint32_t f3 = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
     uint32_t f4 = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
     uint32_t f5 = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
-    expect(f3 == f1 && f4 == f1 && f5 == f1 && MEM_R32(FLT_ERR) == 0u, "four opens share the handle");
+    expect(f3 == f1 && f4 == FLT_PLACE(lib, 2u) && f5 == FLT_PLACE(lib, 3u) && MEM_R32(FLT_ERR) == 0u,
+           "each open takes the lowest free place");
     MEM_W32(FLT_ERR, 0u);
     expect(flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR) == 0u &&
                MEM_R32(FLT_ERR) == FLT_ERR_TOO_MANY,
            "the fifth open of the font answers TOO_MANY");
-    for (int i = 0; i < 4; i++) (void)flt_call(FLT_NID_CLOSE, f1, 0u, 0u, 0u);
-    expect(s_flt_free_calls == 1u && s_flt_last_free == FLT_FONT,
-           "the last close frees the font once");
-    expect(flt_call(FLT_NID_CHAR, f1, '.', FLT_INFO, 0u) == FLT_ERR_INVALID_ARG,
-           "a font closed by all its opens is refused");
+    for (uint32_t i = 0; i < 4u; i++) (void)flt_call(FLT_NID_CLOSE, FLT_PLACE(lib, i), 0u, 0u, 0u);
+    expect(s_flt_free_calls == 9u && s_flt_freed[0] == FLT_FONT, "the last close frees the font's blocks once");
+    expect(flt_call(FLT_NID_CHAR, f1, '.', FLT_INFO, 0u) == 0u,
+           "a font closed by all its opens still answers (openmem.expected: GetCharInfo on closed)");
 
     expect(sr_hle_test_is_registered(FLT_NID_SET_RESOLUTION), "sceFontSetResolution is registered");
     if (sr_hle_test_is_registered(FLT_NID_SET_RESOLUTION)) {
@@ -107129,9 +107710,9 @@ static void test_font_alt_char_contract(uint32_t served_index) {
     sr_test_register_guest_fn(FLT_FREE_ENTRY, flt_free_fn);
     flt_write_params(FLT_PARAMS, 4u);
     const uint32_t lib = flt_new_lib(FLT_PARAMS, FLT_LIB_A);
-    s_flt_alloc_ret = FLT_FONT;
+    flt_arena(FLT_FONT);
     const uint32_t font = flt_call(FLT_NID_OPEN, lib, served_index, 0u, FLT_ERR);
-    expect(lib == FLT_LIB_A && font == FLT_FONT, "a library and a font open for the fallback check");
+    expect(lib == FLT_LIB_A && font == FLT_PLACE(lib, 0u), "a library and a font open for the fallback check");
 
     const uint32_t underscore = flt_char_height(font, 0x5fu);
     expect(flt_char_height(font, 0xffffu) == underscore,
@@ -115749,6 +116330,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_largest_sample_count_5432();
     test_at3_first_frame_3703();
     test_at3_refusals();
+    test_atrac3plus_broken_frame_6251();
     test_at3_starts();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
@@ -115827,6 +116409,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_voice_setter_limits();
     test_sas_reverb_cells();
     test_sas_reverb_over_an_init();
+    test_sas_output_mode_after_a_four_channel_init();
     test_sas_reverb_edges();
     test_direct_state_goes_on_with_the_whole_mixer();
     test_sas_fade_edges();
@@ -116012,6 +116595,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_late_prx_unload_keeps_module_owned_objects();
     test_guest_player_unload_leaves_no_threads_or_queues();
     test_provider_unload_leaves_no_timer_or_callback_work();
+    test_module_unload_cancels_nothing_it_armed();
     test_codec_setup_words();
     test_rtc_callback_and_alarm();
     test_rtc_callback_provider_keeps_pending_notification();

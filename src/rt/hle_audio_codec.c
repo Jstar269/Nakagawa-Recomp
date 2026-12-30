@@ -773,8 +773,10 @@ static int atrac_decode_to_host(Atrac *a, int *decoded) {
         : atrac3p_bridge_decode(a->dec, frame, (int)a->bytesPerFrame, a->host_pcm, &n);
     if (decoded) *decoded = n;
     if (ret >= 0 && n != atrac_samples_per_frame(a)) ret = -1;
-    /* Maintainer report, boot 462: 386 for missing sound units. INFERRED for other AT3 errors. */
-    if (ret < 0 && a->codecType == ATRAC_CODEC_AT3) a->internalError = 386;
+    /* Maintainer report, boot 462: 386 for missing sound units. INFERRED for other AT3 errors.
+     * PSP-recorded: hrydgard/pspautotests c7536502, tests/audio/atrac/stream.expected: 0x20b for a
+     * broken ATRAC3+ frame. */
+    if (ret < 0) a->internalError = a->codecType == ATRAC_CODEC_AT3 ? 386u : 0x20bu;
     return ret;
 }
 static int atrac_decoder_ready(const Atrac *a) {

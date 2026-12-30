@@ -15145,14 +15145,96 @@ static void player_save_name_for_display(const char *name, char *out, size_t out
 static void player_save_refusals_clear(PlayerApp *app) {
     free(app->save_refused);
     app->save_refused = NULL;
+    free(app->save_refused_index);
+    app->save_refused_index = NULL;
     app->save_refused_count = 0u;
     app->save_refused_cap = 0u;
+    app->save_refused_index_cap = 0u;
     app->save_refused_total = 0ul;
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 size_t g_player_state_test_save_refused_rows_max = SIZE_MAX;
+size_t g_player_state_test_save_refused_index_cap_max = SIZE_MAX;
+size_t g_player_state_test_save_refused_compares = 0u;
 #endif
+
+static int player_save_refused_name_cmp(const char *a, const char *b) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    ++g_player_state_test_save_refused_compares;
+#endif
+    return strcmp(a, b);
+}
+
+/* FNV-1a 32-bit over the exact folder name bytes (strcmp distinguishes case). */
+static uint32_t player_save_refused_hash(const char *name) {
+    uint32_t value = 0x811c9dc5u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        value = (value ^ *p) * 0x01000193u;
+    }
+    return value;
+}
+
+/* Slot of name in app->save_refused_index (holding row + 1), or the empty slot where it goes.
+   Returns the row index, or app->save_refused_count when absent. */
+static size_t player_save_refused_index_find(const PlayerApp *app, const char *name,
+                                             size_t *out_slot) {
+    const size_t mask = app->save_refused_index_cap - 1u;
+    size_t slot = (size_t)player_save_refused_hash(name) & mask;
+    while (app->save_refused_index[slot] != 0u) {
+        const size_t row = app->save_refused_index[slot] - 1u;
+        if (player_save_refused_name_cmp(app->save_refused[row], name) == 0) {
+            *out_slot = slot;
+            return row;
+        }
+        slot = (slot + 1u) & mask;
+    }
+    *out_slot = slot;
+    return app->save_refused_count;
+}
+
+/* Rebuild the name index with index_cap slots (a power of two with room for one more row
+   and at least one empty slot). Returns false, leaving the existing index alone, when there
+   is no memory. */
+static bool player_save_refused_index_rebuild(PlayerApp *app, size_t index_cap) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (index_cap > g_player_state_test_save_refused_index_cap_max) return false;
+#endif
+    if (index_cap < 2u || (index_cap & (index_cap - 1u)) != 0u ||
+        index_cap - 1u <= app->save_refused_count ||
+        index_cap > SIZE_MAX / sizeof(*app->save_refused_index)) {
+        return false;
+    }
+    size_t *table = (size_t *)calloc(index_cap, sizeof(*table));
+    if (!table) return false;
+    const size_t mask = index_cap - 1u;
+    for (size_t i = 0u; i < app->save_refused_count; ++i) {
+        size_t slot = (size_t)player_save_refused_hash(app->save_refused[i]) & mask;
+        while (table[slot] != 0u) slot = (slot + 1u) & mask;
+        table[slot] = i + 1u;
+    }
+    free(app->save_refused_index);
+    app->save_refused_index = table;
+    app->save_refused_index_cap = index_cap;
+    return true;
+}
+
+/* Remove hole from app->save_refused_index without tombstones (Knuth Algorithm R), keeping
+   every probe chain valid. Caller keeps at least one empty slot in the table. */
+static void player_save_refused_index_drop(PlayerApp *app, size_t hole) {
+    const size_t mask = app->save_refused_index_cap - 1u;
+    size_t next = (hole + 1u) & mask;
+    while (app->save_refused_index[next] != 0u) {
+        const size_t entry_row = app->save_refused_index[next] - 1u;
+        const size_t home = (size_t)player_save_refused_hash(app->save_refused[entry_row]) & mask;
+        if (((hole - home) & mask) < ((next - home) & mask)) {
+            app->save_refused_index[hole] = app->save_refused_index[next];
+            hole = next;
+        }
+        next = (next + 1u) & mask;
+    }
+    app->save_refused_index[hole] = 0u;
+}
 
 /* The list with room for cap rows, or NULL, the list unchanged, when there is no memory. */
 static void *player_save_refusals_grow(PlayerApp *app, size_t cap) {
@@ -15165,10 +15247,11 @@ static void *player_save_refusals_grow(PlayerApp *app, size_t cap) {
 
 /* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
    recovered line drops the same folder, so the run's end names only the ones still refused. The
-   list grows with the run, so every folder still refused keeps its name. Each line also carries
-   how many the runtime holds refused, which still counts a folder the list had no memory left to
-   keep. The runtime's stderr shares the session file with its event file's lines, so a line can
-   come twice; each name is kept once. */
+   list grows with the run, so every folder still refused keeps its name. A power-of-two index
+   beside it finds each name in constant expected time (#6249); without memory for the index, a
+   scan keeps the same result. Each line also carries how many the runtime holds refused, which
+   still counts a folder the list had no memory left to keep. The runtime's stderr shares the
+   session file with its event file's lines, so a line can come twice; each name is kept once. */
 static void player_consume_savedata_event_line(PlayerApp *app, const char *line) {
     char name[NK_SAVEDATA_EVENT_NAME_MAX] = {0};
     unsigned long refused = 0ul;
@@ -15177,29 +15260,74 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
     app->save_refused_total = refused;
     char shown[NK_SAVEDATA_EVENT_NAME_MAX];
     player_save_name_for_display(name, shown, sizeof(shown));
+    size_t slot = 0u;
     size_t i = 0u;
-    while (i < app->save_refused_count && strcmp(app->save_refused[i], name) != 0) ++i;
+    if (app->save_refused_index) {
+        i = player_save_refused_index_find(app, name, &slot);
+    } else {
+        while (i < app->save_refused_count &&
+               player_save_refused_name_cmp(app->save_refused[i], name) != 0) {
+            ++i;
+        }
+    }
     if (kind == NK_SAVEDATA_EVENT_REFUSED) {
         if (i < app->save_refused_count) return;
         if (app->save_refused_count == app->save_refused_cap) {
-            const size_t cap = app->save_refused_cap ? app->save_refused_cap * 2u : 8u;
-            void *grown = player_save_refusals_grow(app, cap);
-            if (grown) {
-                app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
-                app->save_refused_cap = cap;
+            const size_t cap = app->save_refused_cap
+                ? (app->save_refused_cap <= SIZE_MAX / 2u ? app->save_refused_cap * 2u : 0u)
+                : 8u;
+            if (cap > app->save_refused_cap) {
+                void *grown = player_save_refusals_grow(app, cap);
+                if (grown) {
+                    app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                    app->save_refused_cap = cap;
+                }
             }
         }
         if (app->save_refused_count < app->save_refused_cap) {
+            /* Keep load at or below half; without memory for the index, fall back to a scan. */
+            const size_t next_count = app->save_refused_count + 1u;
+            if (next_count > app->save_refused_index_cap / 2u) {
+                const size_t want_cap = app->save_refused_cap <= SIZE_MAX / 2u
+                    ? app->save_refused_cap * 2u : 0u;
+                if (!player_save_refused_index_rebuild(app, want_cap) &&
+                    next_count >= app->save_refused_index_cap) {
+                    free(app->save_refused_index);
+                    app->save_refused_index = NULL;
+                    app->save_refused_index_cap = 0u;
+                }
+            }
             /* name and each row are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
-            memcpy(app->save_refused[app->save_refused_count++], name, sizeof(name));
+            memcpy(app->save_refused[app->save_refused_count], name, sizeof(name));
+            if (app->save_refused_index) {
+                const size_t mask = app->save_refused_index_cap - 1u;
+                size_t insert_slot = (size_t)player_save_refused_hash(name) & mask;
+                while (app->save_refused_index[insert_slot] != 0u) {
+                    insert_slot = (insert_slot + 1u) & mask;
+                }
+                app->save_refused_index[insert_slot] = app->save_refused_count + 1u;
+            }
+            ++app->save_refused_count;
         }
         player_dev_log_add(app, "saves", "save recovery refused %s; every file was kept", shown);
         return;
     }
     if (i == app->save_refused_count) return;
-    if (i != --app->save_refused_count) {
-        memcpy(app->save_refused[i], app->save_refused[app->save_refused_count],
-               sizeof(app->save_refused[0]));
+    if (app->save_refused_index) {
+        player_save_refused_index_drop(app, slot);
+    }
+    --app->save_refused_count;
+    if (i != app->save_refused_count) {
+        const size_t last = app->save_refused_count;
+        if (app->save_refused_index) {
+            const size_t mask = app->save_refused_index_cap - 1u;
+            size_t last_slot = (size_t)player_save_refused_hash(app->save_refused[last]) & mask;
+            while (app->save_refused_index[last_slot] != last + 1u) {
+                last_slot = (last_slot + 1u) & mask;
+            }
+            app->save_refused_index[last_slot] = i + 1u;
+        }
+        memcpy(app->save_refused[i], app->save_refused[last], sizeof(app->save_refused[0]));
     }
     player_dev_log_add(app, "saves", "save %s recovered", shown);
 }

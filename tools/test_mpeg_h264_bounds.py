@@ -203,9 +203,9 @@ class TestMpegYcbcrContracts(unittest.TestCase):
     def test_ycbcr_operations_preflight_ranges_and_modes(self) -> None:
         block = self.BLOCK
         for contract in (
-            "sr_guest_rect_geometry(dest, 0u, 0u, frameWidth",
             "sr_guest_span_writable_any_view(span.first, span.total_bytes)",
-            "sr_guest_copy_out(rowAddr, out, span.row_bytes)",
+            "sr_guest_rect_geometry(dest, 0u, 0u, frameWidth, reach, (uint32_t)h, bpp, &span)",
+            "sr_guest_copy_out(rowAddr + at * 4u, out + at * bpp, n * bpp)",
             "rangeAddr & 3u",
             "frameWidth == 0",
             "ctx->pixelMode < 0 || ctx->pixelMode > 3",

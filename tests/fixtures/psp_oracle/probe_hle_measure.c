@@ -119,6 +119,8 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_PSMF_PLAYER 261
 #define HLE_CASE_MPEG_YCBCR 262
 #define HLE_CASE_MPEG_FEED 263
+#define HLE_CASE_MPEG_CSC16 305
+#define HLE_CASE_MPEG_REST 301
 #define HLE_CASE_NET_ARGS 230
 #define HLE_CASE_USER_MISC 231
 #define HLE_CASE_UTILITY_ARGS 232
@@ -296,6 +298,14 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-mpeg-feed"
 #define HLE_TEST_ID "PSP-MPEG-FEED-001"
 #define HLE_LOG "host0:/hle_mpeg_feed_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+#define HLE_CAMPAIGN_ID "hle-mpeg-csc16"
+#define HLE_TEST_ID "PSP-MPEG-CSC16-001"
+#define HLE_LOG "host0:/hle_mpeg_csc16_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+#define HLE_CAMPAIGN_ID "hle-mpeg-rest"
+#define HLE_TEST_ID "PSP-MPEG-REST-001"
+#define HLE_LOG "host0:/hle_mpeg_rest_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NET_ARGS
 #define HLE_CAMPAIGN_ID "hle-net-args"
 #define HLE_TEST_ID "PSP-HLE-NET-ARGS-001"
@@ -8466,7 +8476,7 @@ int sceFontGetCharGlyphImage(uint32_t font, uint32_t code, FntImage *image);
 #define FNT_NOT_RESIDENT 0x8002013au    /* the import has no library behind it */
 #define FNT_STALL_US 3000000u
 #define FNT_POLL_US 50000u
-#define FNT_HANGS_MAX 14u
+#define FNT_HANGS_MAX 3u
 #define FNT_WAIT_TIMEOUT 0x800201a8u
 #define FNT_CANVAS 32768u               /* the image buffer lies in the middle of this */
 #define FNT_CANVAS_AT 12288u
@@ -8790,7 +8800,6 @@ static const FntRow k_fnt_open_rows[] = {
     {"font-open-index18", FNT_OPEN_WORDS}, {"font-open-index-minus1", FNT_OPEN_WORDS},
     {"font-close-index1", FNT_CODE_WORDS}, {"font-close-index1-again", FNT_CODE_WORDS},
     {"font-info-after-closes", FNT_INFO_WORDS}, {"font-info-index2", FNT_INFO_WORDS},
-    {"font-donelib-open-fonts", FNT_CODE_WORDS},
 };
 static void fnt_open_row(uint32_t lib, int index, uint32_t mode, uint32_t *font)
 {
@@ -8821,11 +8830,7 @@ static void fnt_open_group(void)
     fnt_end_code(sceFontClose(again));
     /* One open of index 1 is left when mode 0 answered the same handle, none when it did not. */
     fnt_info_row(first);
-    if (!second) return;
-    fnt_info_row(second);
-    fnt_recount();
-    fnt_begin();
-    fnt_end_code(sceFontDoneLib(lib));
+    if (second) fnt_info_row(second);
 }
 
 /* The library's number of fonts: how many opens one library answers. */
@@ -8872,32 +8877,6 @@ static void fnt_limit_group(void)
         s_fnt_progress++;
     }
     fnt_end(w[9], w);
-}
-
-/* An allocator that refuses the first or the second request of an open. */
-static const FntRow k_fnt_refused_rows[] = {
-    {"font-open-refused-0", FNT_OPEN_WORDS}, {"font-open-refused-1", FNT_OPEN_WORDS},
-    {"font-open-after-refusal", FNT_OPEN_WORDS}, {"font-memory-refused-0", FNT_OPEN_WORDS},
-};
-static void fnt_refused_group(void)
-{
-    uint32_t error, font;
-    fnt_reset();
-    const uint32_t lib = fnt_newlib(4u, &error);
-    if (!lib) return;
-    for (unsigned i = 0; i < 2u; i++) {
-        fnt_recount();
-        s_fnt_refuse_at = i;
-        fnt_begin();
-        font = fnt_open(lib, 1, 1u, &error);
-        fnt_end_open(font, error);
-    }
-    fnt_open_row(lib, 1, 1u, &font);
-    fnt_recount();
-    s_fnt_refuse_at = 0u;
-    fnt_begin();
-    font = fnt_open_memory(lib, &error);
-    fnt_end_open(font, error);
 }
 
 /* The font from memory: info, characters it has and lacks. */
@@ -8984,73 +8963,40 @@ static void fnt_image_group(void)
     (void)sceFontDoneLib(s_fnt_lib);
 }
 
-/* NULL handles, each in a thread of its own: the ordinary wrong argument. */
-static const FntRow k_fnt_null_close_rows[] = {{"font-null-close", FNT_CODE_WORDS}};
-static void fnt_null_close_group(void)
-{
-    if (!fnt_fixture()) return;
-    fnt_begin();
-    fnt_end_code(sceFontClose(0u));
-}
-static const FntRow k_fnt_null_info_rows[] = {{"font-null-info", FNT_INFO_WORDS}};
-static void fnt_null_info_group(void)
-{
-    if (fnt_fixture()) fnt_info_row(0u);
-}
-static const FntRow k_fnt_null_char_rows[] = {{"font-null-char", FNT_CHAR_WORDS}};
-static void fnt_null_char_group(void)
-{
-    if (fnt_fixture()) fnt_char_row(0u, 0x41u);
-}
-static const FntRow k_fnt_null_image_rows[] = {{"font-null-image", FNT_IMAGE_WORDS}};
-static void fnt_null_image_group(void)
-{
-    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
-    if (fnt_fixture()) fnt_image_row(0u, &draw);
-}
-/* A closed font whose memory still holds what it held. */
+/* A closed font whose memory still holds what it held: its info and a second close. The run of
+   hle-font-faults answered both for a font whose memory was cleared (0x8046000b and 0), while a character
+   and a picture of such a font, or of one that is only zeros, stopped the thread that asked. So no
+   character and no picture is asked of a closed font here, and nothing of a NULL one. */
 static const FntRow k_fnt_closed_rows[] = {
     {"font-closed-close", FNT_CODE_WORDS}, {"font-closed-info", FNT_INFO_WORDS},
-    {"font-closed-char", FNT_CHAR_WORDS}, {"font-closed-image", FNT_IMAGE_WORDS},
     {"font-closed-close-again", FNT_CODE_WORDS},
 };
 static void fnt_closed_group(void)
 {
-    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
     if (!fnt_fixture()) return;
     fnt_begin();
     fnt_end_code(sceFontClose(s_fnt_font));
     fnt_info_row(s_fnt_font);
-    fnt_char_row(s_fnt_font, 0x41u);
-    fnt_image_row(s_fnt_font, &draw);
     fnt_recount();
     fnt_begin();
     fnt_end_code(sceFontClose(s_fnt_font));
 }
-/* A library finished with a font open. No call is made on a library that is NULL, finished or not a
-   library: sceFontOpenUserMemory with a font as the library stopped every user thread of a PSP-3000, the
-   stronger guard thread included, until a power cycle (hle-font-faults, 2026-12-26, boot 408). */
-static const FntRow k_fnt_done_rows[] = {{"font-done-with-font", FNT_CODE_WORDS}};
-static void fnt_done_group(void)
-{
-    if (!fnt_fixture()) return;
-    fnt_begin();
-    fnt_end_code(sceFontDoneLib(s_fnt_lib));
-}
+/* No call is made on a library that is NULL, finished or not a library: sceFontOpenUserMemory with a font
+   as the library stopped every user thread of a PSP-3000, the stronger guard thread included, until a power
+   cycle (hle-font-faults, 2026-12-26, boot 408). For the same reason nothing here ends a library that has a
+   font open or refuses the memory an open asks for: nobody has recorded either on a PSP. */
 
 #define FNT_GROUP(name) {fnt_##name##_group, k_fnt_##name##_rows, sizeof(k_fnt_##name##_rows) / sizeof(k_fnt_##name##_rows[0])}
 static const FntGroup k_fnt_groups[] = {
-    FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit),
-    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(null_close), FNT_GROUP(null_info),
-    FNT_GROUP(null_char), FNT_GROUP(null_image), FNT_GROUP(closed),
+    FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit), FNT_GROUP(closed),
 };
 
 #else /* HLE_CASE_FONT_FAULTS */
 
 /* One cell a group, so a fault costs only its own row. sceLibFont is a user-mode library, so a bad pointer
    here faults the cell's own user thread; no kernel call is given one. That was not enough for a wrong library:
-   the cell after the last one below stopped the whole program (see fnt_done_group in hle-font-calls), so it
-   and the four of its kind behind it are gone. */
+   the cell after the last one below stopped the whole program, so it and the four of its kind behind it are
+   gone, here and in hle-font-calls. */
 
 enum { FNT_DO_CLOSE, FNT_DO_INFO, FNT_DO_CHAR, FNT_DO_IMAGE, FNT_DO_OPEN,
        FNT_DO_MEMORY_SIZE, FNT_DO_IMAGE_BAD, FNT_DO_NULL_OUT, FNT_DO_NEWLIB };
@@ -9244,8 +9190,19 @@ static int fnt_run_group(const FntGroup *group, int allowed)
         if (still >= FNT_STALL_US) break;
     }
     const int hung = !s_fnt_finished;
-    if (hung) (void)sceKernelTerminateDeleteThread(thread);
-    else (void)sceKernelDeleteThread(thread);
+    if (!hung) {
+        (void)sceKernelDeleteThread(thread);
+    } else {
+        const int ended = sceKernelTerminateDeleteThread(thread);
+        if (ended < 0) {
+            /* Code of this module could still run after an unload: module_stop refuses, nothing more is asked. */
+            char step[48];
+            snprintf(step, sizeof(step), "font-unsafe-thread-still-runs-%08x", (unsigned)ended);
+            s_hle_main_thread = -1;
+            hle_step(step);
+            for (;;) (void)sceKernelSleepThread();
+        }
+    }
     fnt_fill(!hung ? "SKIP" : s_fnt_begun ? "HANG" : "TIMEOUT", "SKIP");
     return hung;
 }
@@ -9796,12 +9753,14 @@ static int hle_run(void)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
-    PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
    hle-psmf-player (261) walks one scePsmfPlayer from Create to Delete and reads its status after
-   every call. hle-mpeg-ycbcr (262) is described at its own section.
+   every call. hle-mpeg-ycbcr (262), hle-mpeg-feed (263), hle-mpeg-csc16 (305) and
+   hle-mpeg-rest (301) are described at their own sections.
 
    scePsmfPlayer is an SDK library that games carry on their own disc; no PSPSDK header names a
    console module that exports it. The case therefore first asks which utility module, if any, brings
@@ -9839,6 +9798,14 @@ static int hle_run(void)
 #define MV_WAIT_TIMEOUT 0x800201a8u
 #define MV_NOT_CALLED 0xffffffffu
 #define MV_CALL_LIMIT_US 5000000u
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+/* The helper thread of a call. In case 305 it is weaker than the main thread (0x20), so that a call that loops without
+   waiting can't keep the main thread's limit from running. The other movie cases were measured with a helper as strong
+   as the main thread and keep it: a call that loops there needs a power cycle. */
+#define MV_CALL_PRIORITY 0x28
+#else
+#define MV_CALL_PRIORITY 0x20
+#endif
 
 typedef struct MvCall {
     uint32_t (*fn)(const uint32_t *a);
@@ -9881,7 +9848,7 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
     s_mv_call.a[6] = a6;
     s_mv_call.rc = MV_NOT_CALLED;
     s_mv_call.done = 0;
-    const SceUID thid = sceKernelCreateThread("nk-movie-call", mv_thread, 0x20, 0x8000, 0, NULL);
+    const SceUID thid = sceKernelCreateThread("nk-movie-call", mv_thread, MV_CALL_PRIORITY, 0x8000, 0, NULL);
     if (thid < 0) {
         s_mv_helper_failed = 1;
         return (uint32_t)thid;
@@ -9899,6 +9866,9 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
         /* The helper may hold library locks. Make no more calls into those modules. */
         (void)sceKernelTerminateDeleteThread(thid);
+#else
+        s_hle_main_thread = -1;     /* The helper is left alone, as it may hold the library's locks. It still
+                                       runs code of this program, so module_stop has to refuse. */
 #endif
         return MV_WAIT_TIMEOUT;
     }
@@ -9935,8 +9905,24 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-/* Cases 262 and 263 share the direct decode path. */
-#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+/* sceMpeg: every case loads it. 260, 262, 263, 301 and 305 call it, the last four with the calls below the first
+   eight, and 301 with eight more. */
+#define MV_REST_STUBS \
+        MV_STUB("mv_sceMpeg", 0xC02CF6B5, nkMpegQueryPcmEsSize) \
+        MV_STUB("mv_sceMpeg", 0x8C1E027D, nkMpegGetPcmAu) \
+        MV_STUB("mv_sceMpeg", 0x01977054, nkMpegGetUserdataAu) \
+        MV_STUB("mv_sceMpeg", 0x9DCFB7EA, nkMpegChangeGetAuMode) \
+        MV_STUB("mv_sceMpeg", 0x500F0429, nkMpegFlushStream) \
+        MV_STUB("mv_sceMpeg", 0x707B7629, nkMpegFlushAllStream) \
+        MV_STUB("mv_sceMpeg", 0x0558B075, nkMpegAvcCopyYCbCr) \
+        MV_STUB("mv_sceMpeg", 0x4571CC64, nkMpegAvcDecodeFlush)
+#else
+#define MV_REST_STUBS
+#endif
+/* Cases 262, 263, 301 and 305 share the direct decode path. */
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED && \
+    PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16 && PSP_ORACLE_CASE != HLE_CASE_MPEG_REST
 #define MV_MORE_STUBS
 #else
 #define MV_MORE_STUBS \
@@ -9963,7 +9949,8 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
         MV_STUB("mv_sceMpeg", 0x67179B1B, nkMpegAvcInitYCbCr) \
         MV_STUB("mv_sceMpeg", 0xF0EB1125, nkMpegAvcDecodeYCbCr) \
         MV_STUB("mv_sceMpeg", 0xF2930C9C, nkMpegAvcDecodeStopYCbCr) \
-        MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc)
+        MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc) \
+        MV_REST_STUBS
 #endif
 #endif
 __asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
@@ -10141,6 +10128,16 @@ static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
     mv_ue(&b, 0u);
     mv_bits(&b, 4u, 3u);
     mv_end_unit(&b);
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+    /* A note of a length of its own, so that an access unit's size names it. */
+    mv_unit(&b, 0x06);
+    mv_bits(&b, 5u, 8u);
+    mv_bits(&b, 16u + 2u * number, 8u);
+    for (uint32_t i = 0u; i < 16u + 2u * number; i++) {
+        mv_bits(&b, 0xA5u, 8u);
+    }
+    mv_end_unit(&b);
+#endif
     mv_unit(&b, 0x25);              /* IDR slice */
     mv_ue(&b, 0u);
     mv_ue(&b, 7u);
@@ -10464,16 +10461,11 @@ static int hle_run(void)
 #endif /* HLE_CASE_MPEG_LIFECYCLE */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
 
-/* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
-   project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
-   that counts: it read a private movie, wrote status RC, had no fixed list of rows, and the second
-   YCbCr decode of mode 3 never returned, so its modules stayed loaded. Here the list is fixed, every
-   row is PASS once its call ran, and mode 3 decodes once.
-
-   Each picture is one grey except for three macroblocks of plain samples with a luma ramp and a colour
-   each (mv_plain_block), so what a row shows of the picture can be worked out from the source. */
+/* What hle-mpeg-ycbcr (262), hle-mpeg-feed (263), hle-mpeg-csc16 (305) and hle-mpeg-rest (301) share: the ring, the
+   handle, the stream and the decode of the project's own movie, and, for all but 263, the YCbCr buffer. */
 uint32_t nkMpegFinish(void);
 uint32_t nkMpegRingbufferQueryMemSize(int packets);
 uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
@@ -10517,18 +10509,20 @@ static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
 static uint32_t s_feed_end, s_feed_requests, s_feed_calls;
 #else
 static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
-static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
 static uint32_t s_yc_put;
-static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
 static int s_yc_range[4] __attribute__((aligned(16)));
 #endif
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
 /* Allow every row of yc-csc-tall. Keep the recorded window at 272 rows. */
 static uint32_t s_yc_to[YC_STRIDE * 288] __attribute__((aligned(64)));
+#endif
 static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
 static uint32_t s_yc_au[16] __attribute__((aligned(64)));
 static void *s_yc_mpeg, *s_yc_stream, *s_yc_es, *s_yc_pointer;
 static int s_yc_value, s_yc_pictures;
 static uint32_t s_yc_cursor, s_yc_ring_size, s_yc_mpeg_size;
+/* The pixel format a set-up ends with: 0 5650, 1 5551, 2 4444, 3 8888. */
+static uint32_t s_yc_format = 3u;
 /* How far a set-up got: 1 ring, 2 handle, 3 stream, 4 elementary stream buffer, 5 ready. */
 static int s_yc_ready;
 
@@ -10591,7 +10585,7 @@ static uint32_t yc_decode_mode(const uint32_t *a)
 static uint32_t yc_available(const uint32_t *a) { (void)a; return nkMpegRingbufferAvailableSize(s_yc_ring); }
 static uint32_t yc_put(const uint32_t *a) { return nkMpegRingbufferPut(s_yc_ring, (int)a[0], (int)a[1]); }
 static uint32_t yc_get_au(const uint32_t *a) { (void)a; return nkMpegGetAvcAu(&s_yc_mpeg, s_yc_stream, s_yc_au, &s_yc_value); }
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
 static uint32_t yc_query_ycbcr(const uint32_t *a)
 {
     return nkMpegAvcQueryYCbCrSize(&s_yc_mpeg, (int)a[0], (int)a[1], (int)a[2], &s_yc_value);
@@ -10612,11 +10606,8 @@ static uint32_t yc_decode_direct(const uint32_t *a)
     return nkMpegAvcDecode(&s_yc_mpeg, s_yc_au, YC_STRIDE, &s_yc_pointer, &s_yc_pictures);
 }
 static uint32_t yc_stop_direct(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStop(&s_yc_mpeg, YC_STRIDE, &s_yc_pointer, &s_yc_value); }
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
 static uint32_t yc_stop_ycbcr(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStopYCbCr(&s_yc_mpeg, &s_yc_pointer, &s_yc_value); }
-static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
-static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
-
 #endif
 
 static uint32_t yc_do(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1, uint32_t a2)
@@ -10680,7 +10671,7 @@ static void yc_open(const char *case_id, int query_header)
             s_yc_ready = 4;
             rc = yc_do(NULL, yc_init_au, 0, 0, 0);
             if (rc == 0u) {
-                rc = yc_do(NULL, yc_decode_mode, 3u, 0, 0);
+                rc = yc_do(NULL, yc_decode_mode, s_yc_format, 0, 0);
             }
             if (rc == 0u) {
                 s_yc_ready = 5;
@@ -10714,7 +10705,7 @@ static void yc_close(const char *case_id)
     mv_row(case_id, made, made && s_mv_blocked ? MV_WAIT_TIMEOUT : 0u, out, 4);
 }
 
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
 /* The next access unit, the ring filled first. */
 static uint32_t yc_next(void)
 {
@@ -10750,6 +10741,83 @@ static int yc_decode(const char *case_id, uint32_t (*fn)(const uint32_t *a))
     mv_row(case_id, made, rc, out, 6);
     return made && rc == 0u && !s_mv_blocked;
 }
+
+/* The size of a mode's buffer for 480x272 and its set-up. out0: the size query's result, out1: the size.
+   Returns the size when the buffer can be used. */
+static uint32_t yc_prepare(const char *case_id, int mode)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        out[0] = yc_do(case_id, yc_query_ycbcr, (uint32_t)mode, YC_W, YC_H);
+        out[1] = (uint32_t)s_yc_value;
+        memset(s_yc_buffer, 0xA5, sizeof(s_yc_buffer));
+        s_yc_pointer = s_yc_buffer;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = out[0] == 0u && out[1] > 0u && out[1] <= YC_BUFFER_CAP ? yc_do(NULL, yc_init_ycbcr, (uint32_t)mode, 0, 0)
+                                                                 : MV_NOT_CALLED;
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    mv_row(case_id, made, rc, out, 2);
+    return made && rc == 0u && !s_mv_blocked ? out[1] : 0u;
+}
+
+/* A stop. out0: the pictures it reported. */
+static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[1] = {0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        rc = yc_do(case_id, fn, 0, 0, 0);
+        out[0] = (uint32_t)s_yc_value;
+    }
+    mv_row(case_id, made, rc, out, 1);
+}
+
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_REST
+/* The movie, the modules, sceMpegInit and the memory the ring and the handle want (out0, out1 of the last
+   row). Returns whether the library is ready. */
+static int yc_begin(const char *load, const char *init, const char *memory)
+{
+    mv_build_movie();
+    const int linked = mv_load_mpeg(load);
+    const uint32_t started = linked ? yc_do(init, yc_init, 0, 0, 0) : 0u;
+    mv_row(init, linked, started, NULL, 0);
+    uint32_t out[2] = {0, 0};
+    const int ready = linked && started == 0u && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do(memory, yc_ring_query, YC_PACKETS, 0, 0);
+        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = out[0];
+            s_yc_mpeg_size = out[1];
+        }
+    }
+    mv_row(memory, ready, 0u, out, 2);
+    return ready;
+}
+#endif /* not HLE_CASE_MPEG_REST */
+#endif /* not HLE_CASE_MPEG_FEED */
+#endif /* the direct decode cases */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+
+/* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
+   project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
+   that counts: it read a private movie, wrote status RC, had no fixed list of rows, and the second
+   YCbCr decode of mode 3 never returned, so its modules stayed loaded. Here the list is fixed, every
+   row is PASS once its call ran, and mode 3 decodes once.
+
+   Each picture is one grey except for three macroblocks of plain samples with a luma ramp and a colour
+   each (mv_plain_block), so what a row shows of the picture can be worked out from the source. */
+static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
+
+static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
+static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
 
 /* The buffer's own bytes. out0: how many of the first `count` differ from the 0xA5 fill, out1: the last
    such offset, out2: the hash of the bytes from 128 on, out3..out18: its first sixteen words, each
@@ -10852,40 +10920,6 @@ static void yc_sizes(void)
     }
 }
 
-/* The size of a mode's buffer for 480x272 and its set-up. out0: the size query's result, out1: the size.
-   Returns the size when the buffer can be used. */
-static uint32_t yc_prepare(const char *case_id, int mode)
-{
-    uint32_t out[2] = {0, 0}, rc = 0;
-    const int made = !s_mv_blocked && s_yc_ready == 5;
-    if (made) {
-        s_yc_value = -1;
-        out[0] = yc_do(case_id, yc_query_ycbcr, (uint32_t)mode, YC_W, YC_H);
-        out[1] = (uint32_t)s_yc_value;
-        memset(s_yc_buffer, 0xA5, sizeof(s_yc_buffer));
-        s_yc_pointer = s_yc_buffer;
-        sceKernelDcacheWritebackInvalidateAll();
-        rc = out[0] == 0u && out[1] > 0u && out[1] <= YC_BUFFER_CAP ? yc_do(NULL, yc_init_ycbcr, (uint32_t)mode, 0, 0)
-                                                                 : MV_NOT_CALLED;
-        sceKernelDcacheWritebackInvalidateAll();
-    }
-    mv_row(case_id, made, rc, out, 2);
-    return made && rc == 0u && !s_mv_blocked ? out[1] : 0u;
-}
-
-/* A stop. out0: the pictures it reported. */
-static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t *a))
-{
-    uint32_t out[1] = {0}, rc = 0;
-    made = made && !s_mv_blocked && s_yc_ready == 5;
-    if (made) {
-        s_yc_value = -1;
-        rc = yc_do(case_id, fn, 0, 0, 0);
-        out[0] = (uint32_t)s_yc_value;
-    }
-    mv_row(case_id, made, rc, out, 1);
-}
-
 static void yc_mode_one(void)
 {
     yc_open("yc-m1-open", 1);
@@ -10974,21 +11008,7 @@ static void yc_mode_one(void)
 
 static int hle_run(void)
 {
-    mv_build_movie();
-    const int linked = mv_load_mpeg("yc-load");
-    const uint32_t started = linked ? yc_do("yc-init", yc_init, 0, 0, 0) : 0u;
-    mv_row("yc-init", linked, started, NULL, 0);
-    uint32_t out[2] = {0, 0};
-    const int ready = linked && started == 0u && !s_mv_blocked;
-    if (ready) {
-        out[0] = yc_do("yc-memory", yc_ring_query, YC_PACKETS, 0, 0);
-        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
-        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
-            s_yc_ring_size = out[0];
-            s_yc_mpeg_size = out[1];
-        }
-    }
-    mv_row("yc-memory", ready, 0u, out, 2);
+    const int ready = yc_begin("yc-load", "yc-init", "yc-memory");
     yc_mode_one();
 
     /* Mode 2, two decodes as before. */
@@ -11160,7 +11180,714 @@ static int hle_run(void)
     return !s_mv_blocked && !s_mv_helper_failed && !finish && !unload[0] && !unload[1];
 }
 #endif /* HLE_CASE_MPEG_FEED */
-#endif /* direct decode cases */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+
+/* #302, PSP-MPEG-CSC16-001: where sceMpegAvcCsc puts a whole movie picture in the three 16-bit pixel
+   formats. Cases 151 and 262 converted {0, 0, 64, 64} only: blocks of 32 pixels, each 128 bytes after the one
+   before, as if a pixel had four bytes. 480 pixels can't lie like that in rows of 1024 bytes, so the
+   player refuses every wider range, and a game that converts whole pictures to 16 bits shows none.
+
+   No layout is taken for granted. The destination has room for rows of four bytes a pixel and 64 KiB behind
+   and before it, all of it holds CV_FILL first, and a row says what changed. The area up to its last changed
+   byte is written to host0:/<row>.bin: the comparison pixel by pixel is made on the computer, and
+   the file stays private.
+
+   Rows:
+   - csc16-game-<format>: the format is set, a picture is decoded and the whole of it converted, in the order
+     of a game. The first format is the one the handle was set up with.
+   - csc16-pattern: from here on the planes hold a fixed series of bytes in place of the picture, which the
+     conversion reads from memory (yc-csc-planes80 of case 262). out0: the buffer's size, out1: their hash.
+   - csc16-full-4444: the pattern in the format of the last decode, with no switch between.
+   - csc16-key: the pattern in 32 bits. It says which source pixel each 16-bit one is.
+   - csc16-full-<format>, then other sizes, origins and frame widths in 5650, and video memory.
+   - csc16-late-5650: a decode in 32 bits, the pattern again, a switch and the whole picture.
+   - csc16-direct-<format>: sceMpegAvcDecode into the area, one picture for each format.
+   Movie mode 3 is never used: its second decode did not return (case 262). */
+#define CV_GUARD 0x10000u
+#define CV_AREA 0xA0000u                /* 272 rows of 2048 bytes, and 48 more */
+#define CV_FILL 0xA5A5A5A5u             /* no 5551 or 4444 pixel has it: their alpha is 0 */
+#define CV_WORDS 15u
+#define CV_VIDEO 0x04040000u            /* in the game context nothing shows this memory */
+#define CV_VIDEO_UNCACHED 0x40000000u
+
+static uint32_t s_cv_memory[(CV_AREA + 2u * CV_GUARD) / 4u] __attribute__((aligned(64)));
+static uint32_t *const s_cv_area = s_cv_memory + CV_GUARD / 4u;
+static uint32_t s_cv_set;               /* what the last switch of the format answered */
+
+typedef struct CvRange {
+    const char *case_id;
+    uint32_t format;                    /* as s_yc_format */
+    int x, y, w, h, frame_width;
+    int video;                          /* into CV_VIDEO instead of the area */
+} CvRange;
+
+static uint32_t cv_csc(const uint32_t *a)
+{
+    return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], (void *)(uintptr_t)a[1]);
+}
+
+/* The bytes at the area's start, whole blocks of 512, as host0:/<row>.bin. Returns how many were written. */
+static uint32_t cv_file(const char *case_id, uint32_t count)
+{
+    char path[64];
+    count = (count + 511u) & ~511u;
+    if (count == 0u || count > CV_AREA) {
+        return 0u;
+    }
+    snprintf(path, sizeof(path), "host0:/%s.bin", case_id);
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) {
+        return (uint32_t)fd;
+    }
+    const int wrote = sceIoWrite(fd, s_cv_area, count);
+    (void)sceIoClose(fd);
+    return (uint32_t)wrote;
+}
+
+static void cv_fill(void)
+{
+    for (uint32_t i = 0u; i < sizeof(s_cv_memory) / sizeof(s_cv_memory[0]); i++) {
+        s_cv_memory[i] = CV_FILL;
+    }
+}
+
+/* What a call left in the area, in units of two bytes. out0: how many changed, out1, out2: the byte
+   offsets of the first and the last of them, out3: the area's hash, out4, out5: how many changed in the 64 KiB
+   before and behind it, out6: how many unbroken stretches they form, out7..out12: offset and length in
+   bytes of the first three, out13: the bytes written to the file, out14: what the switch of the format answered. */
+static void cv_look(const char *case_id, uint32_t *out)
+{
+    const uint16_t *half = (const uint16_t *)s_cv_memory;
+    const uint32_t first = CV_GUARD / 2u, end = first + CV_AREA / 2u;
+    uint32_t last = 0u;
+    memset(out, 0, CV_WORDS * sizeof(out[0]));
+    for (uint32_t i = 0u; i < sizeof(s_cv_memory) / sizeof(half[0]); i++) {
+        if (half[i] == (uint16_t)CV_FILL) {
+            continue;
+        }
+        if (i < first || i >= end) {
+            out[i < first ? 4 : 5]++;
+            continue;
+        }
+        const uint32_t at = 2u * (i - first);
+        if (out[0]++ == 0u) {
+            out[1] = at;
+        }
+        if (out[6] == 0u || at != last + 2u) {
+            if (out[6]++ < 3u) {
+                out[5u + 2u * out[6]] = at;
+            }
+        }
+        if (out[6] <= 3u) {
+            out[6u + 2u * out[6]] += 2u;
+        }
+        last = at;
+    }
+    out[2] = last;
+    out[3] = yc_hash(s_cv_area, CV_AREA);
+    out[13] = out[0] != 0u ? cv_file(case_id, last + 2u) : 0u;
+    out[14] = s_cv_set;
+}
+
+/* Sets the pixel format. The answer stands in the row of the next look. */
+static int cv_format(const char *step, uint32_t format)
+{
+    s_cv_set = yc_do(step, yc_decode_mode, format, 0, 0);
+    return s_cv_set == 0u && !s_mv_blocked;
+}
+
+/* One conversion in the format that is set. */
+static void cv_convert(const CvRange *r, int made)
+{
+    uint32_t out[CV_WORDS], rc = 0;
+    uint32_t *const seen = (uint32_t *)(uintptr_t)(CV_VIDEO | CV_VIDEO_UNCACHED);
+    memset(out, 0, sizeof(out));
+    out[14] = s_cv_set;
+    /* Four bytes a pixel and 16 rows more would still end inside the area. */
+    made = made && !s_mv_blocked && s_yc_ready == 5 && (uint32_t)r->frame_width * 4u * (uint32_t)(r->h + 16) <= CV_AREA;
+    if (made) {
+        cv_fill();
+        if (r->video) {
+            for (uint32_t i = 0u; i < CV_AREA / 4u; i++) {
+                seen[i] = CV_FILL;
+            }
+        }
+        s_yc_range[0] = r->x;
+        s_yc_range[1] = r->y;
+        s_yc_range[2] = r->w;
+        s_yc_range[3] = r->h;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do(r->case_id, cv_csc, (uint32_t)r->frame_width, r->video ? CV_VIDEO : (uint32_t)(uintptr_t)s_cv_area, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        if (r->video) {
+            for (uint32_t i = 0u; i < CV_AREA / 4u; i++) {
+                s_cv_area[i] = seen[i];
+            }
+        }
+        if (!s_mv_blocked) {
+            cv_look(r->case_id, out);
+        }
+    }
+    mv_row(r->case_id, made, rc, out, CV_WORDS);
+}
+
+/* The planes: a fixed series of bytes from 64 to 191, whose colours seldom reach an end of their range. */
+static void cv_pattern(const char *case_id, int made, uint32_t size)
+{
+    uint32_t out[2] = {0, 0}, value = 0x13579BDFu;
+    if (made) {
+        for (uint32_t i = 128u; i < size; i++) {
+            value = value * 1664525u + 1013904223u;
+            s_yc_buffer[i] = (uint8_t)(64u + (value >> 25));
+        }
+        out[0] = size;
+        out[1] = yc_hash(s_yc_buffer + 128, size - 128u);
+    }
+    hle_record(case_id, made ? "PASS" : "SKIP", 0u, out, 2);
+}
+
+/* A picture from sceMpegAvcDecode itself, in `format`, into the area. */
+static int cv_direct(const char *decode, const char *look, uint32_t format, int made)
+{
+    uint32_t out[CV_WORDS];
+    memset(out, 0, sizeof(out));
+    made = made && !s_mv_blocked && s_yc_ready == 5 && cv_format(decode, format);
+    out[14] = s_cv_set;
+    if (made) {
+        cv_fill();
+        s_yc_pointer = s_cv_area;
+        made = yc_decode(decode, yc_decode_direct);
+    } else {
+        mv_row(decode, 0, 0u, out, 6);
+    }
+    if (made) {
+        cv_look(look, out);
+    }
+    hle_record(look, made ? "PASS" : "SKIP", 0u, out, CV_WORDS);
+    return made;
+}
+
+static const CvRange k_cv_game[3] = {
+    {"csc16-game-5650", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-game-5551", 1, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-game-4444", 2, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+};
+
+/* The first one keeps the format of the last decode, as a game does. */
+static const CvRange k_cv_ranges[] = {
+    {"csc16-full-4444", 2, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-key", 3, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-full-5650", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-full-5551", 1, 0, 0, YC_W, YC_H, YC_STRIDE, 0},
+    {"csc16-w64-h64", 0, 0, 0, 64, 64, YC_STRIDE, 0},       /* what case 262 measured */
+    {"csc16-w64", 0, 0, 0, 64, YC_H, YC_STRIDE, 0},
+    {"csc16-h64", 0, 0, 0, YC_W, 64, YC_STRIDE, 0},
+    {"csc16-h16", 0, 0, 0, YC_W, 16, YC_STRIDE, 0},
+    {"csc16-w32", 0, 0, 0, 32, YC_H, YC_STRIDE, 0},
+    {"csc16-w96", 0, 0, 0, 96, YC_H, YC_STRIDE, 0},
+    {"csc16-w128", 0, 0, 0, 128, YC_H, YC_STRIDE, 0},
+    {"csc16-w240", 0, 0, 0, 240, YC_H, YC_STRIDE, 0},
+    {"csc16-w256", 0, 0, 0, 256, YC_H, YC_STRIDE, 0},
+    {"csc16-w464", 0, 0, 0, 464, YC_H, YC_STRIDE, 0},
+    {"csc16-x16", 0, 16, 0, 464, YC_H, YC_STRIDE, 0},
+    {"csc16-y16", 0, 0, 16, YC_W, 256, YC_STRIDE, 0},
+    {"csc16-fw480", 0, 0, 0, YC_W, YC_H, 480, 0},
+    {"csc16-fw768", 0, 0, 0, YC_W, 192, 768, 0},
+    {"csc16-fw1024", 0, 0, 0, YC_W, 128, 1024, 0},
+    {"csc16-fw256", 0, 0, 0, 240, 160, 256, 0},
+    {"csc16-video", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 1},
+};
+
+static const CvRange k_cv_late = {"csc16-late-5650", 0, 0, 0, YC_W, YC_H, YC_STRIDE, 0};
+
+/* No decode after a set-up or a decode that failed: the rows left are SKIP, and yc_close frees everything. */
+static void cv_stop_unless(int ok)
+{
+    if (!ok && s_yc_ready == 5) {
+        s_yc_ready = 4;
+    }
+}
+
+static int hle_run(void)
+{
+    const int ready = yc_begin("csc16-load", "csc16-init", "csc16-memory");
+
+    /* As a game does it: the format before the first decode, then a switch before a decode. */
+    s_yc_format = k_cv_game[0].format;
+    yc_open("csc16-open", 1);
+    const uint32_t size = yc_prepare("csc16-ycbcr", 1);
+    int ok = size > 128u;
+    cv_stop_unless(ok);
+    ok = yc_decode("csc16-decode-1", yc_decode_ycbcr) && ok;
+    ok = yc_decode("csc16-decode-2", yc_decode_ycbcr) && ok && s_yc_pictures > 0;
+    cv_convert(&k_cv_game[0], ok);
+    ok = ok && cv_format("csc16-decode-3", k_cv_game[1].format);
+    ok = yc_decode("csc16-decode-3", yc_decode_ycbcr) && ok;
+    cv_convert(&k_cv_game[1], ok);
+    ok = ok && cv_format("csc16-decode-4", k_cv_game[2].format);
+    ok = yc_decode("csc16-decode-4", yc_decode_ycbcr) && ok;
+    cv_convert(&k_cv_game[2], ok);
+
+    /* The pattern: first in the format of the last decode, then with a switch before every conversion. */
+    ok = ok && !s_mv_blocked;
+    cv_pattern("csc16-pattern", ok, size);
+    for (uint32_t i = 0u; i < sizeof(k_cv_ranges) / sizeof(k_cv_ranges[0]); i++) {
+        const CvRange *r = &k_cv_ranges[i];
+        cv_convert(r, ok && !s_mv_blocked && (i == 0u || cv_format(r->case_id, r->format)));
+    }
+    ok = ok && !s_mv_blocked && cv_format("csc16-decode-5", 3u);
+    ok = yc_decode("csc16-decode-5", yc_decode_ycbcr) && ok;
+    cv_pattern("csc16-pattern-again", ok, size);
+    cv_convert(&k_cv_late, ok && cv_format(k_cv_late.case_id, k_cv_late.format));
+    yc_stop("csc16-stop", ok, yc_stop_ycbcr);
+    cv_stop_unless(ok);
+
+    /* The first direct decode gives no picture, each one after it gives one (case 262). */
+    int direct = ok && !s_mv_blocked && cv_format("csc16-direct-1", 0u);
+    s_yc_pointer = s_cv_area;
+    direct = yc_decode("csc16-direct-1", yc_decode_direct) && direct;
+    direct = cv_direct("csc16-direct-2", "csc16-direct-5650", 0u, direct);
+    direct = cv_direct("csc16-direct-3", "csc16-direct-5551", 1u, direct);
+    direct = cv_direct("csc16-direct-4", "csc16-direct-4444", 2u, direct);
+    s_yc_pointer = s_cv_area;
+    yc_stop("csc16-direct-stop", direct, yc_stop_direct);
+    yc_close("csc16-close");
+
+    const int able = ready && !s_mv_blocked;
+    mv_row("csc16-finish", able, able ? yc_do("csc16-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
+    mv_unload_mpeg("csc16-unload");
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_CSC16 */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+
+/* #302, PSP-MPEG-REST-001: the movie calls that no PSP had answered, on the project's own movie. Its
+   access units have a size of their own each (mv_access_unit), so a row's out0 names the picture.
+
+   Part 1, one handle: the sizes for PCM sound; the PCM and the data getter on streams that the movie does
+   not have; the video getter while its stream is set to skip, and after it; a flush of one stream and of
+   all. Part 2, a second handle: a copy between two YCbCr buffers in both orders of the arguments; the
+   conversion into 16 bits for wider ranges, other origins and frame widths; the direct decode into 16 bits;
+   a decoder flush with one picture still inside.
+
+   Left out: a NULL or foreign pointer, a copy of a mode 2 or an empty buffer (the call follows the plane
+   pointers of a header), and mode 3, whose second decode never returned. */
+uint32_t nkMpegQueryPcmEsSize(void **mpeg, uint32_t *es_size, uint32_t *out_size);
+uint32_t nkMpegGetPcmAu(void **mpeg, void *stream, uint32_t *au, uint32_t *attribute);
+uint32_t nkMpegGetUserdataAu(void **mpeg, void *stream, uint32_t *au, uint32_t *attribute);
+uint32_t nkMpegChangeGetAuMode(void **mpeg, void *stream, int mode);
+uint32_t nkMpegFlushStream(void **mpeg, void *stream);
+uint32_t nkMpegFlushAllStream(void **mpeg);
+uint32_t nkMpegAvcCopyYCbCr(void **mpeg, void *first, void *second);
+uint32_t nkMpegAvcDecodeFlush(void **mpeg);
+
+#define MR_YCBCR_BYTES 0x2FD80u         /* 480x272 in mode 1 (case 262) */
+#define MR_TO_WORDS (1024u * 288u)      /* room for a frame width of 1024 at four bytes a pixel */
+#define MR_HASHED (1024u * 272u * 2u)
+#define MR_FILL 0x5A5Au
+
+static uint32_t s_mr_to[MR_TO_WORDS] __attribute__((aligned(64)));
+static uint8_t s_mr_was[2][MR_YCBCR_BYTES] __attribute__((aligned(64)));
+static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+static uint8_t s_mr_es[4096] __attribute__((aligned(64)));
+static uint32_t s_mr_au[16] __attribute__((aligned(64)));
+static uint32_t s_mr_words[16] __attribute__((aligned(64)));
+static void *s_mr_stream[2];            /* PCM and data */
+
+static uint32_t mr_pcm_size(const uint32_t *a) { (void)a; return nkMpegQueryPcmEsSize(&s_yc_mpeg, &s_mr_words[0], &s_mr_words[1]); }
+static uint32_t mr_regist(const uint32_t *a)
+{
+    s_mr_stream[a[0]] = nkMpegRegistStream(&s_yc_mpeg, (int)a[0] + 2, 0);
+    return s_mr_stream[a[0]] != NULL ? 0u : 1u;
+}
+static uint32_t mr_unregist(const uint32_t *a) { return nkMpegUnRegistStream(&s_yc_mpeg, s_mr_stream[a[0]]); }
+static uint32_t mr_init_au(const uint32_t *a) { (void)a; return nkMpegInitAu(&s_yc_mpeg, s_mr_es, s_mr_au); }
+static uint32_t mr_get_pcm(const uint32_t *a) { (void)a; return nkMpegGetPcmAu(&s_yc_mpeg, s_mr_stream[0], s_mr_au, s_mr_words); }
+static uint32_t mr_get_data(const uint32_t *a) { (void)a; return nkMpegGetUserdataAu(&s_yc_mpeg, s_mr_stream[1], s_mr_au, s_mr_words); }
+static uint32_t mr_mode(const uint32_t *a) { return nkMpegChangeGetAuMode(&s_yc_mpeg, s_yc_stream, (int)a[0]); }
+static uint32_t mr_flush_one(const uint32_t *a) { (void)a; return nkMpegFlushStream(&s_yc_mpeg, s_yc_stream); }
+static uint32_t mr_flush_all(const uint32_t *a) { (void)a; return nkMpegFlushAllStream(&s_yc_mpeg); }
+static uint32_t mr_init_copy(const uint32_t *a) { (void)a; return nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, s_yc_copy); }
+static uint32_t mr_copy(const uint32_t *a) { return nkMpegAvcCopyYCbCr(&s_yc_mpeg, (void *)a[0], (void *)a[1]); }
+static uint32_t mr_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, (void *)a[1], s_yc_range, (int)a[0], s_mr_to); }
+static uint32_t mr_decoder_flush(const uint32_t *a) { (void)a; return nkMpegAvcDecodeFlush(&s_yc_mpeg); }
+
+/* A call whose row has nothing but its result. */
+static uint32_t mr_call(const char *case_id, int usable, uint32_t (*fn)(const uint32_t *a), uint32_t a0)
+{
+    const int made = usable && !s_mv_blocked && s_yc_ready == 5;
+    const uint32_t rc = made ? yc_do(case_id, fn, a0, 0, 0) : 0u;
+    mv_row(case_id, made, rc, NULL, 0);
+    return made ? rc : MV_NOT_CALLED;
+}
+
+/* Fills the ring. out0: the packets put, out1, out2: the free packets before and after, out3: how far the
+   movie is read. */
+static void mr_fill(const char *case_id)
+{
+    uint32_t out[4] = {0, 0, 0, 0};
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        out[1] = yc_do(case_id, yc_available, 0, 0, 0);
+        if (out[1] > 0u && out[1] <= (uint32_t)YC_PACKETS) {
+            out[0] = yc_do(NULL, yc_put, out[1], out[1], 0);
+        }
+        out[2] = yc_do(NULL, yc_available, 0, 0, 0);
+        out[3] = s_yc_cursor;
+    }
+    mv_row(case_id, made, 0u, out, 4);
+}
+
+/* One sceMpegGetAvcAu, nothing put before it. out0: the access unit's size, out1: its time, out2: the
+   attribute, out3: the free packets after it, out4 to out6: the ring's words 1 to 3. The size reads 0, the
+   time and the attribute 0xCAFE000n when the call left them alone. */
+static void mr_au(const char *case_id)
+{
+    uint32_t out[7] = {0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_au[0] = s_yc_au[1] = 0xCAFE0001u;
+        s_yc_au[2] = s_yc_au[3] = 0xCAFE0002u;
+        s_yc_au[5] = 0u;            /* no pattern: a size could be read as one */
+        s_yc_value = (int)0xCAFE0003u;
+        rc = yc_do(case_id, yc_get_au, 0, 0, 0);
+        out[0] = s_yc_au[5];
+        out[1] = s_yc_au[1];
+        out[2] = (uint32_t)s_yc_value;
+        out[3] = yc_do(NULL, yc_available, 0, 0, 0);
+        memcpy(out + 4, s_yc_ring + 1, 12);
+    }
+    mv_row(case_id, made, rc, out, 7);
+}
+
+/* A getter on a stream that the movie does not have. out0, out1: the first two attribute words, out2 to
+   out7: the access unit's six words, the first four filled with 0xCAFE000n before; out6 is 1 when the
+   buffer (word 4) is still the one it was set up with. */
+static void mr_absent(const char *case_id, uint32_t which)
+{
+    uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5 && s_mr_stream[which] != NULL;
+    if (made) {
+        for (uint32_t i = 0u; i < 16u; i++) {
+            s_mr_words[i] = 0xCAFE0010u + i;
+        }
+        rc = yc_do(case_id, mr_init_au, 0, 0, 0);
+        for (uint32_t i = 0u; i < 4u; i++) {
+            s_mr_au[i] = 0xCAFE0000u + i;
+        }
+        const uint32_t buffer = s_mr_au[4];
+        rc = rc == 0u ? yc_do(NULL, which == 0u ? mr_get_pcm : mr_get_data, 0, 0, 0) : MV_NOT_CALLED;
+        memcpy(out, s_mr_words, 8);
+        memcpy(out + 2, s_mr_au, 24);
+        out[6] = s_mr_au[4] == buffer ? 1u : s_mr_au[4];
+    }
+    mv_row(case_id, made, rc, out, 8);
+}
+
+/* A flush. out0, out1: the free packets before and after, out2 to out4, out5 to out7: the ring's words 1 to
+   3 before and after. */
+static void mr_flush(const char *case_id, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        out[0] = yc_do(case_id, yc_available, 0, 0, 0);
+        memcpy(out + 2, s_yc_ring + 1, 12);
+        rc = yc_do(NULL, fn, 0, 0, 0);
+        memcpy(out + 5, s_yc_ring + 1, 12);
+        out[1] = yc_do(NULL, yc_available, 0, 0, 0);
+    }
+    mv_row(case_id, made, rc, out, 8);
+}
+
+/* Where group `number` of the movie starts: the pack with its system header. */
+static uint32_t mr_group_start(uint32_t number)
+{
+    for (uint32_t at = MV_PACK; at < s_mv_movie_bytes; at += MV_PACK) {
+        if (s_mv_movie[at + 17u] == 0xBBu && s_mv_movie[at + 14u] == 0u && number-- == 0u) {
+            return at;
+        }
+    }
+    return MV_PACK;
+}
+
+static void mr_streams(void)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    yc_open("mr-open", 1);
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_mr_words[0] = 0xCAFE0000u;
+        s_mr_words[1] = 0xCAFE0001u;
+        rc = yc_do("mr-pcm-size", mr_pcm_size, 0, 0, 0);
+        memcpy(out, s_mr_words, sizeof(out));
+    }
+    mv_row("mr-pcm-size", made, rc, out, 2);
+    (void)mr_call("mr-pcm-regist", 1, mr_regist, 0u);
+    (void)mr_call("mr-data-regist", 1, mr_regist, 1u);
+    mr_absent("mr-pcm-empty", 0u);
+    mr_absent("mr-data-empty", 1u);
+    mr_au("mr-au-empty");
+    mr_fill("mr-fill");
+    mr_absent("mr-pcm-none", 0u);
+    mr_absent("mr-data-none", 1u);
+    mr_au("mr-au-1");
+    mr_au("mr-au-2");
+    (void)mr_call("mr-pcm-unregist", s_mr_stream[0] != NULL, mr_unregist, 0u);
+    (void)mr_call("mr-data-unregist", s_mr_stream[1] != NULL, mr_unregist, 1u);
+
+    (void)mr_call("mr-skip-on", 1, mr_mode, 1u);
+    mr_au("mr-skip-1");
+    mr_au("mr-skip-2");
+    mr_au("mr-skip-3");
+    (void)mr_call("mr-skip-off", 1, mr_mode, 0u);
+    mr_au("mr-shown-1");
+    mr_au("mr-shown-2");
+    (void)mr_call("mr-mode-2", 1, mr_mode, 2u);
+    mr_au("mr-mode-2-au");
+    (void)mr_call("mr-mode-neg", 1, mr_mode, 0xFFFFFFFFu);
+    mr_au("mr-mode-neg-au");
+    (void)mr_call("mr-mode-0", 1, mr_mode, 0u);
+    mr_au("mr-mode-0-au");
+
+    mr_flush("mr-flush-one", mr_flush_one);
+    mr_au("mr-one-1");
+    mr_fill("mr-one-fill");
+    mr_au("mr-one-2");
+    mr_au("mr-one-3");
+    mr_flush("mr-flush-all", mr_flush_all);
+    mr_au("mr-all-1");
+    s_yc_cursor = mr_group_start(2u);   /* where a player goes on after a jump */
+    mr_fill("mr-all-fill");
+    mr_au("mr-all-2");
+    mr_au("mr-all-3");
+    yc_close("mr-close");
+}
+
+/* How many bytes changed since the copy in `was`, and the first and the last of them. */
+static void mr_changed(const uint8_t *was, const uint8_t *now, uint32_t *out)
+{
+    out[0] = out[1] = out[2] = 0u;
+    for (uint32_t i = 0u; i < MR_YCBCR_BYTES; i++) {
+        if (was[i] != now[i]) {
+            if (out[0]++ == 0u) {
+                out[1] = i;
+            }
+            out[2] = i;
+        }
+    }
+}
+
+/* One copy. The first buffer holds a picture, the second a fresh header over planes of 0x33. out0 to out2:
+   what changed in the buffer with the picture, out3 to out5: in the other one, out6, out7: the hashes of
+   their bytes from 128 on, out8, out9: the other one's words 0 and 1. */
+static void mr_copy_row(const char *case_id, int made, uint8_t *first, uint8_t *second)
+{
+    uint32_t out[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        memcpy(s_yc_buffer, s_mr_was[0], MR_YCBCR_BYTES);
+        memcpy(s_yc_copy, s_mr_was[1], MR_YCBCR_BYTES);
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do(case_id, mr_copy, (uint32_t)first, (uint32_t)second, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        mr_changed(s_mr_was[0], s_yc_buffer, out);
+        mr_changed(s_mr_was[1], s_yc_copy, out + 3);
+        out[6] = yc_hash(s_yc_buffer + 128, MR_YCBCR_BYTES - 128u);
+        out[7] = yc_hash(s_yc_copy + 128, MR_YCBCR_BYTES - 128u);
+        memcpy(out + 8, s_yc_copy, 8);
+    }
+    mv_row(case_id, made, rc, out, 10);
+}
+
+/* The runs of changed halfwords in one row: how many, and where the first three start and how long they are. */
+static void mr_runs(const uint16_t *line, uint32_t width, uint32_t *out)
+{
+    memset(out, 0, 28);
+    for (uint32_t x = 0u; x < width; x++) {
+        if (line[x] == MR_FILL || (x != 0u && line[x - 1u] != MR_FILL)) {
+            continue;
+        }
+        const uint32_t run = out[0]++;
+        if (run < 3u) {
+            uint32_t end = x;
+            for (; end < width && line[end] != MR_FILL; end++) {
+            }
+            out[1u + 2u * run] = x;
+            out[2u + 2u * run] = end - x;
+        }
+    }
+}
+
+/* What a conversion or a direct decode wrote over 0x5A5A. out0: how many halfwords, out1, out2: the first
+   and the last, out3: the hash of the first MR_HASHED bytes, out4 to out10: the runs of row 0 (how many,
+   then start and length of three), out11 to out17: those of row 17, out18 to out21: the words at (0, 0),
+   (0, 1), (16, 17) and (192, 97), where a row has `frame_width` halfwords. */
+static void mr_picture(uint32_t frame_width, uint32_t *out)
+{
+    const uint16_t *to = (const uint16_t *)s_mr_to;
+    sceKernelDcacheWritebackInvalidateAll();
+    for (uint32_t i = 0u; i < MR_TO_WORDS * 2u; i++) {
+        if (to[i] != MR_FILL) {
+            if (out[0]++ == 0u) {
+                out[1] = i;
+            }
+            out[2] = i;
+        }
+    }
+    out[3] = yc_hash(s_mr_to, MR_HASHED);
+    mr_runs(to, frame_width, out + 4);
+    mr_runs(to + 17u * frame_width, frame_width, out + 11);
+    memcpy(out + 18, to, 4);
+    memcpy(out + 19, to + frame_width, 4);
+    memcpy(out + 20, to + 17u * frame_width + 16u, 4);
+    memcpy(out + 21, to + 97u * frame_width + 192u, 4);
+}
+
+static void mr_blank(void)
+{
+    for (uint32_t i = 0u; i < MR_TO_WORDS; i++) {
+        s_mr_to[i] = MR_FILL * 0x10001u;
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+}
+
+typedef struct MrRange {
+    const char *case_id;
+    int x, y, w, h, frame_width;
+} MrRange;
+
+static void mr_convert(const MrRange *r, int made, uint8_t *from)
+{
+    uint32_t out[22], rc = 0;
+    memset(out, 0, sizeof(out));
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_range[0] = r->x;
+        s_yc_range[1] = r->y;
+        s_yc_range[2] = r->w;
+        s_yc_range[3] = r->h;
+        mr_blank();
+        rc = yc_do(r->case_id, mr_csc, (uint32_t)r->frame_width, (uint32_t)from, 0);
+        mr_picture((uint32_t)r->frame_width, out);
+    }
+    mv_row(r->case_id, made, rc, out, 22);
+}
+
+static const MrRange k_mr_whole[] = {
+    {"mr-5650-whole", 0, 0, 480, 272, 512}, {"mr-5551-whole", 0, 0, 480, 272, 512}, {"mr-4444-whole", 0, 0, 480, 272, 512},
+};
+static const char *const k_mr_formats[] = {"mr-format-5650", "mr-format-5551", "mr-format-4444"};
+/* 5650 only: widths, origins and frame widths. */
+static const MrRange k_mr_ranges[] = {
+    {"mr-w16", 0, 0, 16, 64, 512},     {"mr-w32", 0, 0, 32, 64, 512},     {"mr-w48", 0, 0, 48, 64, 512},
+    {"mr-w96", 0, 0, 96, 64, 512},     {"mr-w128", 0, 0, 128, 64, 512},   {"mr-w256", 0, 0, 256, 64, 512},
+    {"mr-x16", 16, 0, 64, 64, 512},    {"mr-x32", 32, 0, 64, 64, 512},    {"mr-y16", 0, 16, 64, 64, 512},
+    {"mr-fw480", 0, 0, 480, 272, 480}, {"mr-fw1024", 0, 0, 480, 272, 1024},
+};
+static const MrRange k_mr_copied[] = {
+    {"mr-copied", 0, 0, 480, 272, 512}, {"mr-swapped", 0, 0, 480, 272, 512},
+};
+
+/* A direct decode into 16 bits and what it wrote. */
+static int mr_direct(const char *decode_id, const char *picture_id)
+{
+    uint32_t out[22];
+    memset(out, 0, sizeof(out));
+    mr_blank();
+    s_yc_pointer = s_mr_to;
+    const int ok = yc_decode(decode_id, yc_decode_direct);
+    if (ok) {
+        mr_picture(YC_STRIDE, out);
+    }
+    hle_record(picture_id, ok ? "PASS" : "SKIP", 0u, out, 22);
+    return ok;
+}
+
+static void mr_pictures(void)
+{
+    static const char *const decodes[] = {"mr-direct-5650", "mr-direct-5551", "mr-direct-4444"};
+    static const char *const pictures[] = {"mr-direct-5650-to", "mr-direct-5551-to", "mr-direct-4444-to"};
+    static const char *const formats[] = {"mr-decode-5650", "mr-decode-5551", "mr-decode-4444"};
+    yc_open("mr-open-2", 1);
+    int ok = yc_prepare("mr-init-1", 1) == MR_YCBCR_BYTES;
+    ok = yc_decode("mr-decode-1", yc_decode_ycbcr) && ok;
+    ok = yc_decode("mr-decode-2", yc_decode_ycbcr) && ok;
+    ok = yc_decode("mr-decode-3", yc_decode_ycbcr) && ok && s_yc_pictures > 0;
+    if (ok) {
+        memset(s_yc_copy, 0x33, sizeof(s_yc_copy));
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    ok = mr_call("mr-init-2", ok, mr_init_copy, 0u) == 0u && ok;
+    if (ok) {
+        sceKernelDcacheWritebackInvalidateAll();
+        memcpy(s_mr_was[0], s_yc_buffer, MR_YCBCR_BYTES);
+        memcpy(s_mr_was[1], s_yc_copy, MR_YCBCR_BYTES);
+    }
+    mr_copy_row("mr-copy", ok, s_yc_buffer, s_yc_copy);
+    mr_convert(&k_mr_copied[0], ok, s_yc_copy);
+    mr_copy_row("mr-copy-swapped", ok, s_yc_copy, s_yc_buffer);
+    mr_convert(&k_mr_copied[1], ok, s_yc_copy);
+    mr_copy_row("mr-copy-same", ok, s_yc_buffer, s_yc_buffer);
+
+    if (ok) {
+        memcpy(s_yc_buffer, s_mr_was[0], MR_YCBCR_BYTES);
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    for (uint32_t f = 0u; f < 3u; f++) {
+        const int able = mr_call(k_mr_formats[f], ok, yc_decode_mode, f) == 0u;
+        mr_convert(&k_mr_whole[f], able, s_yc_buffer);
+        for (uint32_t i = 0u; f == 0u && i < sizeof(k_mr_ranges) / sizeof(k_mr_ranges[0]); i++) {
+            mr_convert(&k_mr_ranges[i], able, s_yc_buffer);
+        }
+    }
+
+    yc_stop("mr-stop", ok, yc_stop_ycbcr);
+    s_yc_pointer = s_mr_to;
+    ok = yc_decode("mr-direct-first", yc_decode_direct) && ok;
+    for (uint32_t f = 0u; f < 3u; f++) {
+        ok = mr_call(formats[f], ok, yc_decode_mode, f) == 0u && ok;
+        ok = mr_direct(decodes[f], pictures[f]) && ok;
+    }
+    (void)mr_call("mr-decoder-flush", ok, mr_decoder_flush, 0u);
+    s_yc_pointer = s_mr_to;
+    yc_stop("mr-direct-stop", ok, yc_stop_direct);
+    yc_close("mr-close-2");
+}
+
+static int hle_run(void)
+{
+    mv_build_movie();
+    const int linked = mv_load_mpeg("mr-load") && mv_linked((const void *)nkMpegAvcCopyYCbCr, 0x0558B075u) == 1u &&
+                       mv_linked((const void *)nkMpegGetPcmAu, 0x8C1E027Du) == 1u &&
+                       mv_linked((const void *)nkMpegAvcDecodeFlush, 0x4571CC64u) == 1u;
+    const uint32_t started = linked ? yc_do("mr-init", yc_init, 0, 0, 0) : 0u;
+    mv_row("mr-init", linked, started, NULL, 0);
+    uint32_t out[2] = {0, 0};
+    const int ready = linked && started == 0u && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do("mr-memory", yc_ring_query, YC_PACKETS, 0, 0);
+        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = out[0];
+            s_yc_mpeg_size = out[1];
+        }
+    }
+    mv_row("mr-memory", ready, 0u, out, 2);
+    mr_streams();
+    mr_pictures();
+    const int able = ready && !s_mv_blocked;
+    mv_row("mr-finish", able, able ? yc_do("mr-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
+    mv_unload_mpeg("mr-unload");
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_REST */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
@@ -11559,6 +12286,7 @@ typedef struct HleArgRow {
 
 static volatile uint32_t s_arg_next;     /* rows written so far */
 static volatile int s_arg_stop;          /* the worker found a state it must not go on from */
+static volatile int s_arg_cut;           /* a worker was ended from outside: a call it made never returned */
 
 static void hle_arg_row(const HleArgRow *rows, uint32_t result, const uint32_t *out)
 {
@@ -11590,11 +12318,12 @@ __attribute__((unused)) static void hle_arg_fill(uint32_t *out, uint32_t words)
     }
 }
 
-/* 1 when the worker ended by itself within `wait_us`, 0 when it did not and is gone now, -1 when it
-   could not be ended. */
+/* 1 when the worker ended by itself within `wait_us`, 0 when it did not (s_arg_cut: it ran and is gone now),
+   -1 when it could not be ended. It is weaker than the main thread (0x20): a PSP does not switch between
+   equal priorities, so a call that loops without waiting would keep the main thread's timeout from running. */
 static int hle_arg_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us)
 {
-    const SceUID worker = sceKernelCreateThread(name, entry, 0x20, 0x8000, THREAD_ATTR_USER, NULL);
+    const SceUID worker = sceKernelCreateThread(name, entry, 0x30, 0x8000, THREAD_ATTR_USER, NULL);
     if (worker < 0) {
         return 0;
     }
@@ -11607,6 +12336,7 @@ static int hle_arg_worker(const char *name, SceKernelThreadEntry entry, uint32_t
         (void)sceKernelDeleteThread(worker);
         return 1;
     }
+    s_arg_cut = 1;
     hle_step("worker-timeout");
     return sceKernelTerminateDeleteThread(worker) >= 0 ? 0 : -1;
 }
@@ -11642,7 +12372,8 @@ __attribute__((unused)) static void hle_arg_unsafe(const char *step)
    - netarg-before-init (4): AddHandler, DelHandler(0), GetState and Term before sceNetAdhocctlInit.
    - netarg-initargs (11): sceNetAdhocctlInit(stack, priority, id type) for k_net_init's sets; one that
      returns 0 is ended again at once.
-   - netarg-init-twice (2): a right Init, and a second one.
+   - netarg-ctl-init (1): a right Init. A second one is not asked: PSPAutotests recorded 0x80410B07 for it, and
+     that it takes the library down (GetState answers 0x80410B08 after it).
    - netarg-handlers (6): AddHandler five times, and once with a NULL handler.
    - netarg-delete (9): DelHandler of 100, -1 and 4; of 1, and of 1 again; AddHandler; DelHandler of 0
      and 2; AddHandler.
@@ -11650,7 +12381,8 @@ __attribute__((unused)) static void hle_arg_unsafe(const char *step)
      with its state word after it.
    - netarg-reinit (5): Init again; DelHandler(0); AddHandler; DelHandler of what it gave; Term.
    - netarg-types (6): Init and Term with id type 1, with 2 and with -1.
-   - netarg-teardown (4): sceNetAdhocTerm, sceNetTerm, unload ADHOC, unload COMMON. */
+   - netarg-teardown (4): sceNetAdhocTerm, sceNetTerm, unload ADHOC, unload COMMON, each only when the one
+     before it worked. After a call that never returned nothing is ended: its library's code could still run. */
 
 #include <pspnet.h>
 #include <pspnet_adhoc.h>
@@ -11671,7 +12403,7 @@ static const HleArgRow k_net_rows[] = {
     {"netarg-ether-4", 3u}, {"netarg-ether-5", 3u}, {"netarg-ether-6", 3u}, {"netarg-ether-7", 3u},
     {"netarg-ether-8", 3u}, {"netarg-ether-9", 3u},
     {"netarg-ntostr", 7u}, {"netarg-before-init", 4u}, {"netarg-initargs", HLE_NET_INITS},
-    {"netarg-init-twice", 2u}, {"netarg-handlers", 6u}, {"netarg-delete", 9u},
+    {"netarg-ctl-init", 1u}, {"netarg-handlers", 6u}, {"netarg-delete", 9u},
     {"netarg-term-held", 6u}, {"netarg-reinit", 5u}, {"netarg-types", 6u},
     {"netarg-teardown", 4u}, {"netarg-switch-end", 2u},
 };
@@ -11704,6 +12436,7 @@ static const HleNetInit k_net_init[HLE_NET_INITS] = {
 };
 
 static volatile int s_net_common, s_net_adhoc, s_net_inited, s_net_adhoc_inited, s_net_ctl;
+static volatile int s_net_down;          /* everything that was begun is ended and unloaded */
 static struct productStruct s_net_product;
 
 /* The PSPSDK declares both as returning nothing; what they leave in $v0 is what this case records. */
@@ -11743,6 +12476,8 @@ static uint32_t hle_net_ctl_term(const char *step)
     const uint32_t rc = (uint32_t)sceNetAdhocctlTerm();
     if (rc == 0u) {
         s_net_ctl = 0;
+        hle_step("netarg-ctl-term-wait");     /* it returns before the library's own thread has ended */
+        (void)sceKernelDelayThread(100000);
     }
     return rc;
 }
@@ -11850,12 +12585,7 @@ static int hle_net_measure(SceSize args, void *argp)
     }
     hle_arg_row(k_net_rows, w[0], w);
 
-    hle_arg_fill(w, 2u);
     w[0] = hle_net_ctl_init("netarg-ctl-init", HLE_NET_STACK, HLE_NET_PRIORITY, 0);
-    if (s_net_ctl) {
-        hle_step("netarg-ctl-init-again");
-        w[1] = (uint32_t)sceNetAdhocctlInit(HLE_NET_STACK, HLE_NET_PRIORITY, &s_net_product);
-    }
     hle_arg_row(k_net_rows, w[0], w);
     if (!s_net_ctl) {
         return 0;
@@ -11940,24 +12670,28 @@ static int hle_net_teardown(SceSize args, void *argp)
     if (s_net_ctl) {
         (void)hle_net_ctl_term("netarg-teardown-ctl");
     }
-    if (!s_net_ctl) {
-        if (s_net_adhoc_inited) {
-            hle_step("netarg-adhoc-term");
-            w[0] = (uint32_t)sceNetAdhocTerm();
-        }
-        if (s_net_inited) {
-            hle_step("netarg-net-term");
-            w[1] = (uint32_t)sceNetTerm();
-        }
-        if (s_net_adhoc) {
-            hle_step("netarg-unload-adhoc");
-            w[2] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
-        }
-        if (s_net_common) {
-            hle_step("netarg-unload-common");
-            w[3] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
-        }
+    int down = !s_net_ctl;
+    if (down && s_net_adhoc_inited) {
+        hle_step("netarg-adhoc-term");
+        w[0] = (uint32_t)sceNetAdhocTerm();
+        down = (int)w[0] >= 0;
     }
+    if (down && s_net_inited) {
+        hle_step("netarg-net-term");
+        w[1] = (uint32_t)sceNetTerm();
+        down = (int)w[1] >= 0;
+    }
+    if (down && s_net_adhoc) {
+        hle_step("netarg-unload-adhoc");
+        w[2] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
+        down = (int)w[2] >= 0;
+    }
+    if (down && s_net_common) {
+        hle_step("netarg-unload-common");
+        w[3] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+        down = (int)w[3] >= 0;
+    }
+    s_net_down = down;
     hle_arg_row(k_net_rows, w[0], w);
     hle_net_switch("netarg-switch-end");
     return 0;
@@ -11967,10 +12701,11 @@ static int hle_run(void)
 {
     const int measured = hle_arg_worker("nk_net_measure", hle_net_measure, HLE_NET_MEASURE_WAIT_US);
     hle_arg_skip_to(k_net_rows, HLE_NET_MEASURE_ROWS);
-    const int torn_down = measured < 0 ? -1
+    /* No library is ended under a call that has not come back. */
+    const int torn_down = measured < 0 || s_arg_cut ? -1
         : hle_arg_worker("nk_net_teardown", hle_net_teardown, HLE_NET_TEARDOWN_WAIT_US);
     hle_arg_skip_to(k_net_rows, HLE_NET_ROWS);
-    if (measured < 0 || torn_down < 0 || s_net_ctl) {
+    if (torn_down != 1 || !s_net_down) {
         hle_arg_unsafe("netarg-unsafe-library-still-runs");
     }
     return measured == 1 && torn_down == 1;
@@ -12269,7 +13004,8 @@ static int hle_run(void)
    where PSPAutotests' list of accepted sizes ends (all of them are below). No dialog may open: netconf,
    game sharing and gamedata install have stayed open until a power cycle (docs/HARDWARE_ORACLE.md,
    PSP-HLE-UTILITY-DIALOG-001 and -002). So an InitStart that returns 0 ends the measuring at once: the
-   dialog is asked to end, for at most HLE_UA_CLOSE_VBLANKS vblanks, and the rows left are SKIP.
+   dialog gets at most HLE_UA_CLOSE_VBLANKS vblanks to finish (Update in each, ShutdownStart once it has
+   finished) and the rows left are SKIP. If it stays open, the program stays parked.
 
    Rows, for savedata, msg, osk, netconf, gamedata and sharing, in this order (the three that never got
    stuck come first):
@@ -12348,7 +13084,9 @@ static uint32_t s_ua_block[HLE_UA_BLOCK_BYTES / 4u] __attribute__((aligned(64)))
 static volatile uint32_t s_ua_opened;
 static volatile uint32_t s_ua_last_status = HLE_SENTINEL;
 
-/* A dialog that should not be there: ask it to end, one Update a vblank. Its status is recorded. */
+/* A dialog that should not be there: one Update a vblank, and ShutdownStart only once it is finished.
+   While a dialog runs, that call never returned on a PSP-3000 (boot 276), and the console switched itself
+   off. A dialog that stays open is left open: hle_run says so. Its status is recorded. */
 static void hle_ua_close(const HleUaDialog *d)
 {
     s_ua_opened++;
@@ -12362,8 +13100,7 @@ static void hle_ua_close(const HleUaDialog *d)
         }
         if (status == 2) {
             (void)d->update(1);
-        }
-        if (status == 2 || status == 3) {
+        } else if (status == 3) {
             (void)d->shutdown();
         }
         (void)sceDisplayWaitVblankStart();
@@ -12403,8 +13140,12 @@ static int hle_ua_measure(SceSize args, void *argp)
         }
         if (!s_arg_stop) {
             w[6] = (uint32_t)d->get_status();
-            w[7] = (uint32_t)d->shutdown();
-            w[8] = (uint32_t)d->get_status();
+            if ((int)w[6] > 0) {
+                hle_ua_close(d);   /* refused, and there all the same */
+            } else {
+                w[7] = (uint32_t)d->shutdown();
+                w[8] = (uint32_t)d->get_status();
+            }
         }
         hle_arg_row(k_ua_rows, w[0], w);
     }
@@ -12417,8 +13158,8 @@ static int hle_run(void)
     hle_arg_skip_to(k_ua_rows, HLE_UA_ROWS - 1u);
     uint32_t w[2] = {s_ua_opened, s_ua_last_status};
     hle_arg_row(k_ua_rows, w[0], w);
-    if (measured < 0 || (s_ua_opened && s_ua_last_status != 0u && (int)s_ua_last_status > 0)) {
-        /* The dialog may still read s_ua_block. */
+    if (measured < 0 || s_arg_cut || (s_ua_opened && s_ua_last_status != 0u)) {
+        /* A dialog, one that a call that never returned had begun included, may still read s_ua_block. */
         hle_arg_unsafe("utilarg-unsafe-dialog-still-open");
     }
     return measured == 1 && !s_ua_opened;
@@ -12442,7 +13183,7 @@ static int hle_run(void)
    Rows, for the states init, running, finished and after, each the first time it is seen:
    - utilbusy-<state>-<dialog> (6), for msg, osk, netconf, gamedata and sharing: savedata's GetStatus;
      the dialog's InitStart, GetStatus, Update(1) and ShutdownStart (the last two only in finished and
-     after, HLE_SENTINEL before); savedata's GetStatus again.
+     after and with no dialog of that kind there, HLE_SENTINEL else); savedata's GetStatus again.
    - utilbusy-<state>-savedata (3): savedata's GetStatus, a second InitStart with the size 0x10, and
      GetStatus.
    A state that was not seen, or was over before its rows, is SKIP.
@@ -12538,7 +13279,7 @@ static void hle_ub_state(uint32_t n)
             s_ub_opened = 1;
         } else {
             w[2] = (uint32_t)d->get_status();
-            if (n >= 2u) {
+            if (n >= 2u && (int)w[2] <= 0) {   /* never to a dialog that runs */
                 w[3] = (uint32_t)d->update(1);
                 w[4] = (uint32_t)d->shutdown();
             }
@@ -12643,8 +13384,8 @@ static int hle_run(void)
     const int measured = hle_arg_worker("nk_ub_measure", hle_ub_measure, HLE_UB_WAIT_US);
     hle_arg_skip_to(k_ub_rows, HLE_UB_ROWS - 1u);
     hle_arg_row(k_ub_rows, s_ub_dialog[1], s_ub_dialog);
-    if (measured < 0 || s_ub_active || s_ub_opened) {
-        /* A dialog may still read one of the blocks. */
+    if (measured < 0 || s_arg_cut || s_ub_active || s_ub_opened) {
+        /* A dialog, one that a call that never returned had begun included, may still read one of the blocks. */
         hle_arg_unsafe("utilbusy-unsafe-dialog-still-open");
     }
     return measured == 1 && s_ub_dialog[1] == 0u;
@@ -12894,14 +13635,15 @@ static int hle_ap_thread(SceSize args, void *argp)
     return 0;
 }
 
-/* One call on its own thread, one step above this one. s_ap.result: what it left in the 64-bit result. */
+/* One call on its own thread, one step above this one (hle_arg_worker's 0x30) and below main, whose time
+   limit can then still end it. s_ap.result: what it left in the 64-bit result. */
 static uint32_t hle_ap_call(uint32_t call, SceUID fd)
 {
     s_ap.fd = fd;
     s_ap.call = call;
     s_ap.result = (SceInt64)(((uint64_t)HLE_SENTINEL << 32) | HLE_SENTINEL);
     s_ap_rc = HLE_AP_BLOCKED;
-    const SceUID thread = sceKernelCreateThread("nk_ap_call", hle_ap_thread, 0x1F, 0x2000, THREAD_ATTR_USER, NULL);
+    const SceUID thread = sceKernelCreateThread("nk_ap_call", hle_ap_thread, 0x2F, 0x2000, THREAD_ATTR_USER, NULL);
     if (thread < 0) {
         return (uint32_t)thread;
     }
@@ -13433,7 +14175,7 @@ static int hle_run(void)
 {
     const int measured = hle_arg_worker("nk_ap", hle_ap_measure, HLE_AP_WAIT_US);
     hle_arg_skip_to(k_ap_rows, HLE_AP_ROWS);
-    if (measured < 0) {
+    if (measured < 0 || s_arg_cut) {
         hle_arg_unsafe("ap-unsafe-worker-still-runs");
     }
     return measured == 1;

@@ -72,9 +72,9 @@ called: `HLE: unverified: <name> (NID 0x<nid>) has no recorded evidence (docs/HL
 Controlled refusals already log their own line once.
 
 The SAS reverb (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and `__sceSasRevVON`) is played
-in stereo output, for all nine types. `test_sas_reverb_cells` compares 36 measured cells sample for sample and 13 more
-by their first and last frame. In four-channel output the game gets its effect sends as they are, because what a PSP
-does there is not measured. The first request there with an active effect type, wet output on and a positive wet volume
+in stereo output, for all nine types. `test_sas_reverb_cells` compares 82 measured cells sample for sample.
+In four-channel output the game gets its effect sends as they are. A PSP gives them so at effect volume 0; what it
+does above that is not measured. The first request there with an active effect type, wet output on and a positive wet volume
 on either side logs `SAS_REVERB_UNMODELED` once per process
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
@@ -325,7 +325,7 @@ a title that translates none has generated code unchanged.
 | `0x3a622550` | `sceCtrlPeekBufferPositive` | input | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x3a807cc8` | `sceRtcSetTime_t` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x3ad58b8c` | `sceKernelSuspendDispatchThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
-| `0x3aea8cb6` | `sceFontClose` | font | `synthetic` | HLE selftest dispatch |
+| `0x3aea8cb6` | `sceFontClose` | font | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x3aee7261` | `sceKernelPowerUnlock` | power | `synthetic` | HLE selftest dispatch |
 | `0x3b183e26` | `sceKernelGetThreadExitStatus` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x3b84732d` | `sceKernelCpuResumeIntrWithSync` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
@@ -470,7 +470,7 @@ a title that translates none has generated code unchanged.
 | `0x67585dfd` | `sceVaudioChRelease` | audio | `synthetic` | HLE selftest dispatch |
 | `0x67af3428` | `sceUtilityMsgDialogShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x67f0ed84` | `sceJpegCsc` | mpeg | `unverified` | no recorded evidence |
-| `0x67f17ed7` | `sceFontNewLib` | font | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x67f17ed7` | `sceFontNewLib` | font | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
 | `0x682a619b` | `sceMpegInit` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x68651cbc` | `sceMp4Init` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x687660fa` | `sceCtrlGetIdleCancelThreshold` | input | `synthetic` | HLE selftest dispatch |
@@ -634,7 +634,7 @@ a title that translates none has generated code unchanged.
 | `0x96beb231` | `sceNetApctlGetBSSDescEntry` | network | `synthetic` | HLE selftest dispatch |
 | `0x977de386` | `sceKernelLoadModule` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x9790b33c` | `sceUtilitySavedataShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x980f4895` | `sceFontGetCharGlyphImage` | font | `synthetic` | HLE selftest dispatch |
+| `0x980f4895` | `sceFontGetCharGlyphImage` | font | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x984c27e7` | `sceDisplayWaitVblankStart` | display | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x98c204c8` | `sceNetAdhocGameModeUpdateMaster` | network | `synthetic` | HLE selftest dispatch |
 | `0x9944f31f` | `sceKernelSuspendThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
@@ -697,7 +697,7 @@ a title that translates none has generated code unchanged.
 | `0xa703fe0f` | `sceMp3GetInfoToAddStreamData` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision; registry notes name PPSSPP |
 | `0xa7144800` | `sceCtrlSetIdleCancelThreshold` | input | `synthetic` | HLE selftest dispatch |
 | `0xa780cf7e` | `sceMpegMallocAvcEsBuf` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; registry notes name PPSSPP |
-| `0xa834319d` | `sceFontOpen` | font | `synthetic` | HLE selftest dispatch |
+| `0xa834319d` | `sceFontOpen` | font | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa83ef139` | `sceDisplayAdjustAccumulatedHcount` | display | `synthetic` | HLE selftest dispatch |
 | `0xa85880d0` | `scePowerCheckWlanCoexistenceClock` | power | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xa8aa591f` | `sceKernelCancelFpl` | kernel_memory | `synthetic` | HLE selftest dispatch |

@@ -4448,20 +4448,18 @@ static int fuzz_pgf_code(const FuzzPgfLayout *layout) {
     }
 }
 
-/* Draw into a guarded RAM target and check that no byte outside the rows the image
- * record describes changed; other targets (VRAM views, aliases, the end of the arena)
+/* Draw into a guarded RAM target and check that no byte before the first row or behind
+ * the last one changed; other targets (VRAM views, aliases, the end of the arena)
  * only have to stay inside what the reader validated. */
 static int fuzz_pgf_draw(const PGF *p, const FuzzPgfLayout *layout) {
-    /* Most records are drawable (a known format, a line wide enough for the width);
+    /* Most records are drawable (4 or 8 bits a pixel, a line wide enough for the width);
      * the rest take any field values. */
     bool plausible = fuzz_rand32() % 4u != 0u;
-    uint32_t format = plausible ? fuzz_pick(0u, 4u) : fuzz_rand32() % 8u;
+    uint32_t format = plausible ? fuzz_pick(0u, 1u) * 2u : fuzz_rand32() % 8u;
     uint16_t width = (uint16_t)(plausible ? fuzz_pick(1u, 160u) : fuzz_rand32());
     uint16_t height = (uint16_t)(plausible ? fuzz_pick(1u, 160u) : fuzz_rand32());
-    static const uint8_t line_units[5] = { 1u, 1u, 2u, 6u, 8u }; /* half-bytes per pixel */
-    uint16_t bpl = (uint16_t)(plausible
-        ? ((uint32_t)width * line_units[format] + 1u) / 2u + fuzz_pick(0u, 8u)
-        : fuzz_rand32());
+    uint32_t row_bytes = format == 0u ? (width + 1u) / 2u : width;
+    uint16_t bpl = (uint16_t)(plausible ? row_bytes + fuzz_pick(0u, 8u) : fuzz_rand32());
     /* Positions are 26.6 fixed point; plausible ones overlap the buffer. */
     int32_t x = plausible ? ((int32_t)fuzz_pick(0u, width + 4u) - 4) * 64 + (int32_t)(fuzz_rand32() % 64u)
                           : (int32_t)fuzz_pick(0u, 64u * 200u) - 64 * 20;
@@ -4483,7 +4481,8 @@ static int fuzz_pgf_draw(const PGF *p, const FuzzPgfLayout *layout) {
     put16le(record + 0x12u, 0u);
     put32le(record + 0x14u, buffer);
 
-    uint64_t extent = (uint64_t)height * bpl;
+    /* A row ends at the width and not at the bytes per line. */
+    uint64_t extent = height == 0u ? 0u : (uint64_t)(height - 1u) * bpl + row_bytes;
     /* A record larger than the guarded window is still drawn, unguarded: the arena
      * covers every span the reader can validate. */
     bool guarded = target_pick == 0u && extent <= 0x00800000u;
