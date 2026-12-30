@@ -623,6 +623,9 @@ more, none of its files are restored, and the message names the folder; add the 
 it once, and restore then. When Nakagawa can't tell the files apart, because its copy is gone or another
 version is in the folder, the backup holds the whole folder. A big file that came with the program is only in
 Nakagawa's copy, so a backup from before you removed or updated the program can't bring it back.
+The backup result names the files left out by these limits. It shows up to six names and a count of the
+rest. For a backup before play, look in the library. Keep a copy of the original folder before you update
+or remove the program.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
 never deletes a folder on the shared stick that is left out like this, also when you chose **Delete
@@ -2500,6 +2503,8 @@ itself. A build that the setup wizard or the build queue starts unpacks them beh
 - The folder gets its name only when every file in it matches the list and is on the disk. A
   **Cancel**, a full disk, a crash or a power cut leaves nothing a build would use, and the next try
   starts over. With too little free space the player says so before it writes anything.
+  If the drive is full, **Report a problem** opens with **Copy details** instead of a ZIP. The next
+  build still unpacks and checks the tools.
 - The ZIP's own folder is only read, so it can be read-only. A file there that differs from the list
   is refused with `PREREQUISITE_BUNDLE_INVALID`.
 - A second window waits for the first one's unpacking and uses its result.
@@ -2599,7 +2604,7 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default), or when you start a game with Online play on after its [newest card allows the check](ONLINE_FEATURES.md#update-check), at most once an hour while Nakagawa is open. **Yes** to "Tell me when a newer version is out?" turns it on and checks right away. No answer leaves it off. | That button, that switch, that question, and the Online play card, which names the check |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
-| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default): up to four requests for each game that Redump lists and that has no cover yet. **Refresh cover art** asks again for every such game. | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
+| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default): up to four requests per game with a missing cover or a cover from another region due for a check. **Refresh cover art** asks again for every such game. | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
 | Steam artwork | `www.steamgriddb.com` for the search and the lists, `cdn2.steamgriddb.com` for a picture (HTTPS) | Only while **Get Steam artwork from SteamGridDB** is on with your own API key, and then one request for each press on the **Find artwork** page of **Add to Steam**: **Search**, a game, a picture | **Settings > Online and developer > Get Steam artwork from SteamGridDB**, off by default |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
@@ -2919,12 +2924,18 @@ Nakagawa finds a cover by the disc's checksum. If the checksum isn't in Redump's
 number, but only if that number belongs to one game. This doesn't change the result of the disc check.
 Nakagawa sends only the address of the picture. If the site doesn't have it, Nakagawa tries the game's other
 names in Redump's list, those of the same region first, and stops after four requests.
+When comparing names it ignores spaces, ASCII case, colons, hyphens and the trademark sign. The kind of
+disc still has to match. A demo does not take the full game's cover.
 
 Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the disc>.png`. **Refresh cover art**
 downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh
 without a connection loses nothing. **Performance mode** downloads no covers, so it holds a refresh back too. To use a
 picture of your own, save it as a PNG under that name: while the switch is on the player shows it, and it never replaces or deletes it. The `.png.sha256` file beside a downloaded cover is how the player tells the two
 apart. A cover from v0.0.4 has no such file, so it is treated as your own unless the download is still the same picture.
+When the site has no picture, Nakagawa waits a day before asking again. If it has a picture from another
+region, Nakagawa keeps showing that one and checks again after seven days. The next start or library
+scan after the wait makes the check. A small file ending in `.retry` records the time. A connection error
+does not start a wait. **Refresh cover art** skips both waits.
 The developer log says what each cover's download gave.
 
 **Post-quantum key exchange.** Your system decides whether these HTTPS connections use a key exchange meant to
@@ -3213,6 +3224,7 @@ other Python, even one on `PATH`; a player built from source also tries `PYTHON`
 command to run yourself instead of failing quietly. Creating
 the report runs the toolchain check, which can take a minute. The Android app has no Python: there the page shows the
 newest log lines, and **Copy details** puts them on the clipboard with the version and the last problem.
+The PC uses the same page if the drive fills while it unpacks the build tools.
 
 ### Windows host pitfalls
 

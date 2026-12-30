@@ -3550,10 +3550,7 @@ int nk_android_open_disc(const char *key, const char *picked, int64_t expected) 
 const char *nk_android_disc_error(const char *path) {
     if (!nk_disc_document(path)) return NULL;
     int fd = nk_android_open_disc(path, NULL, -1);
-    if (fd == -2) return "The disc image may have moved or been deleted. Choose it again.";
-    if (fd == -3) return "Nakagawa lost permission to read the disc image. Choose it again.";
-    if (fd == -4) return "The SD card is unavailable. Put it back and try again.";
-    if (fd < 0) return "Nakagawa couldn't read the original disc image. Check it or add the disc again.";
+    if (fd < 0) return nk_android_disc_advice(fd);
     close(fd);
     return NULL;
 }

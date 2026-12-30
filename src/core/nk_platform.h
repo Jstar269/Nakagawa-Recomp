@@ -1635,6 +1635,24 @@ bool nk_platform_android_import_environment(void *jni_env);
 
 /* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
 #define NK_DISC_DOCUMENT "/nk-disc/"
+
+/* NakagawaHost.openDisc errors. The package worker passes its reason by value.
+   Recognise only these complete messages, without reopening the disc on the UI thread. */
+static inline const char *nk_android_disc_advice(int fd) {
+    if (fd == -2) return "The disc image may have moved or been deleted. Choose it again.";
+    if (fd == -3) return "Nakagawa lost permission to read the disc image. Choose it again.";
+    if (fd == -4) return "The SD card is unavailable. Put it back and try again.";
+    if (fd < 0) return "Nakagawa couldn't read the original disc image. Check it or add the disc again.";
+    return NULL;
+}
+
+static inline bool nk_android_disc_needs_picker(const char *reason) {
+    if (!reason || !*reason) return false;
+    for (int code = -1; code >= -4; --code)
+        if (!strcmp(reason, nk_android_disc_advice(code))) return true;
+    return false;
+}
+
 #if defined(__ANDROID__)
 struct stat;
 static inline bool nk_disc_document(const char *path) {

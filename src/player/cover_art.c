@@ -464,10 +464,51 @@ cleanup:
     return status;
 }
 
-bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached) {
+/* Only a server answer sets a retry date. Keep the picture's ownership record
+   separate: an expired retry never gives us permission to replace a file. */
+static void cover_retry(const char *picture, int64_t now, NkCoverArtStatus status, bool other_region,
+                        NkCoverArtCancelFn cancel, void *context, const NkCoverArtCacheLock *lock) {
+    char path[NK_MAX_PATH + 8];
+    snprintf(path, sizeof(path), "%s.retry", picture);
+    bool locked = lock && lock->lock && lock->unlock;
+    if (locked) lock->lock(lock->context);
+    if (!cancel || !cancel(context)) {
+        if (status == NK_COVER_ART_NOT_FOUND || other_region) {
+            /* A refresh that missed every name keeps any existing cover and
+               its region. Never downgrade a regional retry to a one-day miss. */
+            if (other_region || !nk_platform_file_exists(picture)) {
+                char record[32];
+                int n = snprintf(record, sizeof(record), "%c%lld", other_region ? 'R' : 'M',
+                                 (long long)now);
+                if (now > 0 && n > 0 && (size_t)n < sizeof(record))
+                    (void)write_file_atomic(path, (const uint8_t *)record, (size_t)n);
+            }
+        } else {
+            (void)nk_remove_utf8(path);
+        }
+    }
+    if (locked) lock->unlock(lock->context);
+}
+
+bool nk_cover_art_needs_download(const char *root, const char *sha1, int64_t now,
+                                  bool refresh, bool *cached) {
     char path[NK_MAX_PATH];
-    *cached = nk_cover_art_cache_path(root, sha1, path, sizeof(path)) && nk_platform_file_exists(path);
-    return refresh || !*cached;
+    *cached = false;
+    if (!nk_cover_art_cache_path(root, sha1, path, sizeof(path))) return false;
+    *cached = nk_platform_file_exists(path);
+    if (refresh) return true;
+    char retry[NK_MAX_PATH + 8], record[32];
+    snprintf(retry, sizeof(retry), "%s.retry", path);
+    FILE *f = nk_fopen_utf8(retry, "rb");
+    if (!f) return !*cached;
+    size_t n = fread(record, 1, sizeof(record), f);
+    bool whole = !ferror(f) && n > 1 && n < sizeof(record);
+    fclose(f);
+    if (!whole || record[0] != (*cached ? 'R' : 'M')) return !*cached;
+    record[n] = '\0';
+    if (strspn(record + 1, "0123456789") != n - 1) return !*cached;
+    int64_t then = strtoll(record + 1, NULL, 10);
+    return then <= 0 || now < then || now - then >= (*cached ? 7 : 1) * 86400;
 }
 
 #define COVER_LIMIT 4u
@@ -477,18 +518,38 @@ static size_t title_length(const char *name) {
     return suffix ? (size_t)(suffix - name) : strlen(name);
 }
 
+/* Redump names only. Keep non-ASCII letters intact and compare the disc
+   category and edition markers separately. Never use this for disc identity. */
+static int title_byte(const char **at, const char *end) {
+    while (*at < end) {
+        if (end - *at >= 3 && !memcmp(*at, "\xe2\x84\xa2", 3)) {
+            *at += 3;
+            continue;
+        }
+        unsigned char c = (unsigned char)*(*at)++;
+        if (c != ' ' && c != '-' && c != ':') return nk_ascii_lower(c);
+    }
+    return 0;
+}
+
 static bool same_game(const NkDiscDat *dat, const NkDiscDatGame *a, const NkDiscDatGame *b) {
     const char *left = dat->names + a->name_offset;
     const char *right = dat->names + b->name_offset;
-    size_t n = title_length(left);
-    if (!n || n != title_length(right) || strncmp(left, right, n) ||
-        strcmp(a->category, b->category)) return false;
+    const char *l = left + title_length(left), *r = right + title_length(right);
+    if (strcmp(a->category, b->category)) return false;
+    int c = title_byte(&left, l);
+    if (!c) return false;
+    do {
+        if (c != title_byte(&right, r)) return false;
+        c = title_byte(&left, l);
+    } while (c);
+    if (title_byte(&right, r)) return false;
     /* Some lists put the kind of disc in the name alone. */
     static const char *const kinds[] = {
         "(Demo)", "(Trade Demo)", "(Taikenban)", "(Senkou Taikenban)", "(Video)",
         "(UMD Video)", "(Beta)", "(Proto)", "(Bonus Disc)", "(Data Install Senyou Disc)"};
     for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
-        if (!!strstr(left + n, kinds[i]) != !!strstr(right + n, kinds[i])) return false;
+        if (!!strstr(l, kinds[i]) != !!strstr(r, kinds[i])) return false;
     }
     return true;
 }
@@ -542,7 +603,7 @@ static size_t cover_names(const NkDiscDat *dat, const char *exact, const char *i
 
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,
                                              const NkDiscDat *dat,
-                                             const char *data_root,
+                                             const char *data_root, int64_t now, bool preferred_only,
                                              const char *disc_id,
                                              const char *sha1_hex,
                                              const char *crc32_hex,
@@ -566,23 +627,25 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
     const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
     size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
     for (size_t i = 0; i < count; i++) {
+        if (preferred_only && i && !same_region(names[0], names[i])) continue;
         if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;
         primary_status = nk_cover_art_fetch_url(transport, transport_context, url,
                                                 NK_COVER_ART_HOST, dest_path,
                                                 should_cancel, cancel_ctx, cache_lock);
         if (primary_status == NK_COVER_ART_OK || primary_status == NK_COVER_ART_UNCHANGED) {
+            cover_retry(dest_path, now, primary_status, i && !same_region(names[0], names[i]),
+                        should_cancel, cancel_ctx, cache_lock);
             if (out_source) *out_source = NK_COVER_ART_SOURCE_LIBRETRO;
             return primary_status;
         }
         if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
     }
 
-    if (count == COVER_LIMIT) return primary_status;
     if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
 
     /* RetroAchievements (#1316) fallback seam: only queried when primary lookup
        found no Redump/libretro box art and a provider is installed. */
-    if (providers && providers->fallback) {
+    if (!preferred_only && count < COVER_LIMIT && providers && providers->fallback) {
         char fb_url[NK_COVER_ART_URL_MAX];
         char fb_hosts[256];
         memset(fb_url, 0, sizeof(fb_url));
@@ -598,15 +661,15 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                 transport, transport_context, fb_url, fb_hosts, dest_path,
                 should_cancel, cancel_ctx, cache_lock);
             if (fb_status == NK_COVER_ART_OK || fb_status == NK_COVER_ART_UNCHANGED) {
+                cover_retry(dest_path, now, fb_status, false, should_cancel, cancel_ctx, cache_lock);
                 if (out_source) *out_source = NK_COVER_ART_SOURCE_RETROACHIEVEMENTS;
                 return fb_status;
             }
-            if (fb_status == NK_COVER_ART_CANCELLED || fb_status == NK_COVER_ART_OWN_PICTURE ||
-                fb_status == NK_COVER_ART_UNSUPPORTED) {
-                return fb_status;
-            }
+            if (fb_status != NK_COVER_ART_NOT_FOUND) return fb_status;
         }
     }
 
+    if (primary_status == NK_COVER_ART_NOT_FOUND)
+        cover_retry(dest_path, now, primary_status, preferred_only, should_cancel, cancel_ctx, cache_lock);
     return primary_status;
 }

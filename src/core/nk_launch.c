@@ -11,7 +11,13 @@
  * nk_launch_keep_run_log() keeps the run's output in the player's logs folder.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "nk_launch.h"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include "nk_adhoc_relay.h"
 #include "nk_pbp_homebrew.h"
 #include "nk_memstick_layout.h"
@@ -4644,6 +4650,25 @@ static bool launch_run_log_recover(const char *last, const char *prev, const cha
     return ok;
 }
 
+uint64_t nk_launch_skip_log_hole(FILE *file, uint64_t offset, uint64_t end) {
+#if defined(__linux__) && defined(SEEK_DATA)
+    /* lseek(2) moves the descriptor behind stdio's back. Restore its read-ahead
+       position before seeking the stream. A file system without holes reads normally. */
+    int fd = fileno(file);
+    off64_t saved = lseek64(fd, 0, SEEK_CUR);
+    if (saved < 0 || offset >= end) return offset;
+    off64_t next = lseek64(fd, (off64_t)offset, SEEK_DATA);
+    if (next < 0 && errno != ENXIO) return offset;
+    if (next >= 0 && lseek64(fd, saved, SEEK_SET) < 0) return offset;
+    uint64_t data = next < 0 || (uint64_t)next > end ? end : (uint64_t)next;
+    if (data > offset && nk_fseek64(file, (int64_t)data, SEEK_SET) == 0) return data;
+#else
+    (void)file;
+    (void)end;
+#endif
+    return offset;
+}
+
 /* The problem marks of a run's cut part (LAUNCH_RUN_LOG_MARK_PREFIX). */
 typedef struct {
     uint64_t count;                                     /* all of them; the last ones are kept */
@@ -4661,15 +4686,17 @@ static bool launch_run_log_read_marks(FILE *in, uint64_t cut, LaunchRunLogMarks 
     size_t used = 0; /* of the line read so far; line_max + 1 once it is too long */
     marks->count = 0;
     if (nk_fseek64(in, 0, SEEK_SET) != 0) return false;
-    while (cut > 0) {
-        size_t want = cut < sizeof(buffer) ? (size_t)cut : sizeof(buffer);
+    uint64_t offset = 0;
+    while (offset < cut) {
+        size_t want = cut - offset < sizeof(buffer) ? (size_t)(cut - offset) : sizeof(buffer);
         size_t got = fread(buffer, 1, want, in);
         if (got == 0) return false;
-        cut -= got;
+        offset += got;
+        if (!buffer[got - 1u]) offset = nk_launch_skip_log_hole(in, offset, cut);
         for (size_t at = 0; at < got;) {
             const char *end = (const char *)memchr(buffer + at, '\n', got - at);
             size_t length = end ? (size_t)(end - (buffer + at)) + 1u : got - at;
-            if (used <= line_max && length <= line_max - used) {
+            if (used <= line_max && length <= line_max - used && !memchr(buffer + at, 0, length)) {
                 memcpy(line + used, buffer + at, length);
                 used += length;
             } else {
@@ -4725,6 +4752,8 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
         while ((ch = fgetc(in)) != EOF) {
             ++cut;
             if (ch == '\n') break;
+            if (!ch && cut % 16384u == 0u)
+                cut = nk_launch_skip_log_hole(in, cut, (uint64_t)size);
         }
     }
     /* The pause menu told the player that the problem report lists each mark, so the marks of the

@@ -1063,7 +1063,8 @@ typedef enum {
     PLAYER_UI_REPORT_CREATING,
     PLAYER_UI_REPORT_DONE,
     PLAYER_UI_REPORT_FAILED,
-    PLAYER_UI_REPORT_NO_PYTHON
+    PLAYER_UI_REPORT_NO_PYTHON,
+    PLAYER_UI_REPORT_DISK_FULL
 } PlayerUiReportStep;
 
 #define PLAYER_UI_SETTINGS_TOOLS 16u
@@ -1689,7 +1690,8 @@ typedef struct {
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
-    /* What Replace and play does (#4498); the page draws that button under it. */
+    bool android_inbox_checking; /* wait for this visit and this file before offering Play */
+    /* What Replace and play does (#4498). */
     const char *android_inbox_replace;
     /* The exported file (#4212): the page offers Choose exported file, for a game with no
        package and for one whose package a newer file replaces (#5524). While a copy runs,
@@ -1890,6 +1892,7 @@ enum {
     PLAYER_UI_ID_TITLE_RECORD = 0x2026u,            /* Record the next session (#4969) */
     PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2027u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
+    PLAYER_UI_ID_TITLE_PLAY_INSTALLED = 0x2032u,
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,

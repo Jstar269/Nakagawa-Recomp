@@ -936,7 +936,8 @@ typedef enum {
     PLAYER_REPORT_CREATING,     /* writing the ZIP (runs the toolchain check) */
     PLAYER_REPORT_DONE,         /* the ZIP is at path */
     PLAYER_REPORT_FAILED,
-    PLAYER_REPORT_NO_PYTHON     /* no interpreter: the page gives the command to run */
+    PLAYER_REPORT_NO_PYTHON,    /* no interpreter: the page gives the command to run */
+    PLAYER_REPORT_DISK_FULL    /* Copy details without unpacking the tools */
 } PlayerReportPhase;
 
 #define PLAYER_REPORT_MAX_FILES 24
@@ -4634,6 +4635,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
+    char save_backup_originals[400]; /* unchanged files only the import holds */
     char save_backup_left_out[400]; /* installs too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     bool timing_enabled;

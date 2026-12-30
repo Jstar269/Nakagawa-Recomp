@@ -10,6 +10,7 @@
 #include "nk_nickname.h"
 #include "generated/nk_title_catalog.h"
 #include <stdbool.h>
+#include <stdio.h>
 
 /* One newline-separated selection, from the refusal card through the retry. */
 #define NK_LAUNCH_STICK_FOLDERS_CAPACITY 1024u
@@ -705,6 +706,9 @@ void nk_launch_output_finish(NkLaunchSession *session, NkLaunchOutputLineFn fn, 
 bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_process_id,
                                             unsigned *removed, unsigned *in_use,
                                             unsigned *failed);
+
+/* After a NUL, skip only a hole the file system confirms. Return the new offset. */
+uint64_t nk_launch_skip_log_hole(FILE *file, uint64_t offset, uint64_t end);
 
 /* Keep a finished run's output after its session ends (#1303). The boot-event
  * file holds the runtime's stdout and stderr as well as its BOOT_EVENT lines;

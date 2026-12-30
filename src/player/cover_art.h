@@ -120,8 +120,10 @@ bool nk_cover_art_boxart_url(const char *redump_name, char *out_url, size_t out_
 bool nk_cover_art_cache_dir(const char *data_root, char *out_dir, size_t out_size);
 bool nk_cover_art_cache_path(const char *data_root, const char *sha1_hex,
                              char *out_path, size_t out_size);
-/* Check the disc's cache before scheduling a request. Only Refresh asks again. */
-bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached);
+/* Check before scheduling. Pass Unix seconds here and to fetch_for_disc.
+   Refresh bypasses both the one-day miss and the seven-day regional retry. */
+bool nk_cover_art_needs_download(const char *root, const char *sha1, int64_t now,
+                                  bool refresh, bool *cached);
 
 /* Total bytes stored in `<data_root>/cache/cover-art` (0 if missing). */
 bool nk_cover_art_cache_size(const char *data_root, uint64_t *out_bytes);
@@ -155,10 +157,11 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
 
 /* Match the hashes first, then an unambiguous disc ID. Fetch up to four names from
    thumbnails.libretro.com (or `providers->fallback` when absent), validate and
-   save to `<data_root>/cache/cover-art/<sha1>.png`. */
+   save to `<data_root>/cache/cover-art/<sha1>.png`. A scheduled regional retry
+   sets preferred_only to keep the existing fallback if the local names miss. */
 NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *transport_context,
                                              const NkDiscDat *dat,
-                                             const char *data_root,
+                                             const char *data_root, int64_t now, bool preferred_only,
                                              const char *disc_id,
                                              const char *sha1_hex,
                                              const char *crc32_hex,

@@ -2663,7 +2663,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.report_lines[model.report_line_count++] = player->report_lines[i];
         }
         model.report_file_total = report->file_total > 0 ? (size_t)report->file_total : 0u;
-        if (!player_ui_host_is_pc(model.host)) {
+        if (!player_ui_host_is_pc(model.host) || report->phase == PLAYER_REPORT_DISK_FULL) {
             /* No ZIP: the page shows the log's newest lines, which Copy details takes along. */
             const size_t count = player_dev_log_count(app);
             const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
@@ -3681,7 +3681,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
-                focus = !player_ui_host_is_pc(player_ui_nk_host()) ? PLAYER_UI_ID_REPORT_COPY
+                focus = !player_ui_host_is_pc(player_ui_nk_host()) || app->report.phase == PLAYER_REPORT_DISK_FULL
+                    ? PLAYER_UI_ID_REPORT_COPY
                     : app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
@@ -6745,6 +6746,7 @@ static void player_ui_nk_inbox_not_checked(PlayerUiNk *player, const GameRecord 
     player->inbox_check.game = *game;
     memset(&player->inbox_check.report, 0, sizeof(player->inbox_check.report));
     player->inbox_check.copy = NK_INBOX_UNAVAILABLE;
+    player->inbox_check.report_file_serial = player->inbox_check.file_serial;
     player->inbox_check.report_valid = true;
     player->inbox_check.checked_this_visit = true;
     player_ui_nk_request_present(player);
@@ -6834,6 +6836,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     /* An exported file was just unpacked into the inbox (#4212): look again at once, not at the
        next two-second turn, so the page reaches its ready notice without waiting. */
     if (player->inbox_check.file_serial != app->android_file.finished_serial) {
+        player->inbox_check.checked_this_visit = false;
         player->inbox_check.file_serial = app->android_file.finished_serial;
         player->inbox_check.next_ms = 0u;
     }
@@ -7269,6 +7272,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
            from the build queue); the package card says so. */
         out->primary_action_label = rebuild.kind == PLAYER_QUEUE_BUILD
             ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILDING) : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILDING);
+    } else if (on_title_page && !can_build && !checking && !package_ready &&
+               nk_android_disc_needs_picker(reason)) {
+        out->library_status_detail = reason;
+        player_ui_package_action(out, false, package_status, false, false);
     } else if (player_app_title_60hz_blocked(app, index)) {
         /* 60 FPS game logic is on but its package is gone: neither variant
            builds or plays until the user turns it off or brings it back. */
@@ -8884,7 +8891,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             NkAndroidInboxReport inbox_report = player->inbox_check.report;
             inbox_report.just_added = player_app_android_file_just_added(
                 app, game, player->inbox_check.report_file_serial);
-            if (player->inbox_check.checked_this_visit &&
+            model.android_inbox_checking = nk_platform_android_package_inbox() &&
+                (!player->inbox_check.checked_this_visit ||
+                 !player_android_inbox_same_game(&player->inbox_check.game, game) ||
+                 player->inbox_check.report_file_serial != app->android_file.finished_serial);
+            if (!model.android_inbox_checking && player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
                     &player->inbox_check.game, game, &inbox_report,
                     player_app_count_games_with_disc_id(app, game->disc_id) > 1,
