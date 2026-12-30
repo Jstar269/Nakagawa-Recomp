@@ -1042,7 +1042,8 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                0x8C820000, 0x03E00008, 0]
         for case, body, records, expected in (
             ("adjacent", [*frame, *gap, *frame], [second, a, first, c, b], [first, a, b, c, second]),
-            ("not adjacent", [*frame, *gap, *frame], [second, a, first, c], [first, second]),
+            # The last body ends where the next frame begins, which is evidence of its own.
+            ("not adjacent", [*frame, *gap, *frame], [second, a, first, c], [first, c, second]),
             ("after code", [*frame, *frame, *gap], [first, first + 12, a + 12, b + 12], [first, first + 12]),
         ):
             with self.subTest(case=case):
@@ -1050,6 +1051,30 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                 module, _ = self.fixed_overlay_module(b"".join(struct.pack("<I", w) for w in words))
                 self.assertEqual([p for p, _ in module.functions], expected)
                 self.assertFalse(module.stubbed)
+
+    def test_fixed_overlay_method_table_with_empty_and_foreign_entries(self):
+        # The second stop of #6318: a method between data and a frame. Its table also has
+        # an empty pair and methods the class inherits from the main program.
+        first, leaf, second = (OVERLAY_LINK + off for off in (0, 16, 24))
+        words = [0x27BDFFF0, 0x03E00008, 0x27BD0010, 0x41544144, 0x03E00008, 0,
+                 0x27BDFFF0, 0x03E00008, 0x27BD0010]
+        foreign = 0x08A68F18
+        for case, records, stride, found in (
+            ("foreign", [first, foreign, leaf, second], 4, True),
+            ("foreign pairs", [first, foreign, leaf, second], 8, True),
+            ("empty pair", [first, leaf, 0, second], 8, True),
+            ("two gaps", [first, leaf, 0, foreign, second], 8, True),
+            ("three gaps", [first, leaf, 0, foreign, 0, second], 8, False),
+            ("lone zero", [first, leaf, 0, second], 4, False),
+            ("kernel address", [first, leaf, 0x88000000, second], 4, False),
+            ("unaligned foreign", [first, leaf, foreign + 2, second], 4, False),
+            ("own data", [first, leaf, first + 12, second], 4, False),
+        ):
+            with self.subTest(case=case):
+                data = b"".join(struct.pack("<I", w) for w in words)
+                data += b"".join(struct.pack("<I", w).ljust(stride, b"\0") for w in records)
+                module, _ = self.fixed_overlay_module(data)
+                self.assertEqual([p for p, _ in module.functions], [first, *([leaf] if found else []), second])
 
     def test_fixed_overlay_method_table_needs_evidence(self):
         first, second, leaf = OVERLAY_LINK, OVERLAY_LINK + 12, OVERLAY_LINK + 28

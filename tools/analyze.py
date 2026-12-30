@@ -3102,17 +3102,32 @@ def _seed_overlay_methods(d, shadow, code_candidates):
             pointers[site] = target
             sizes[target] = size
 
+    def foreign(site, stride):
+        # An inherited method in another program file, or an empty {0, 0} pair. A lone zero
+        # is no entry: it is the second half of a pair, or data.
+        target = word_at(site)
+        if target is None or site in d.covered or (stride == 8 and word_at(site + 4) != 0):
+            return False
+        if target == 0:
+            return stride == 8
+        return target & 3 == 0 and 0x08800000 <= target < 0x0C000000 and not lo <= target < hi
+
     # Visit each run once per layout. Newly named methods never count as frames.
+    # Up to two empty or foreign entries in a row do not end a run.
     named, adjacent = set(), set()
     for stride in (4, 8):
         records = pointers if stride == 4 else {
             site: target for site, target in pointers.items() if word_at(site + 4) == 0}
-        for site in records:
-            if site - stride in records:
+        seen = set()
+        for site in sorted(records):
+            if site in seen:
                 continue
             run = set()
-            while site in records:
-                run.add(records[site])
+            while site in records or (foreign(site, stride) and any(
+                    site + stride * k in records for k in (1, 2))):
+                if site in records:
+                    run.add(records[site])
+                    seen.add(site)
                 site += stride
             if len(run & frames) >= 2:
                 methods = run - frames
@@ -3120,8 +3135,8 @@ def _seed_overlay_methods(d, shadow, code_candidates):
                 adjacent.update(a for a in methods if a + sizes[a] in methods
                                 and a + sizes[a] not in d.covered)
 
-    # A method follows a traced return and its slot, possibly after an alignment
-    # nop. Work in code order so consecutive methods can follow one another.
+    # A method ends where a known frame begins, or it follows a traced return and its slot, possibly
+    # after an alignment nop. Work in code order so consecutive methods can follow one another.
     # Inside a gap between frames, two consecutive bodies named by the same
     # table can start a sequence even if the preceding code was never traced.
     # trace_function folds adjacent returns, so even a covered one needs an entry.
@@ -3132,7 +3147,7 @@ def _seed_overlay_methods(d, shadow, code_candidates):
             prev -= 4
         after_return = (prev in d.covered and prev + 4 in d.covered
                         and word_at(prev) == 0x03E00008 and not _in_traced_delay_slot(d, prev))
-        if after_return or (addr in adjacent and first_frame < addr < last_frame
+        if after_return or addr + sizes[addr] in frames or (addr in adjacent and first_frame < addr < last_frame
                             and addr not in d.covered):
             d.functions.add(addr)
             d.covered.update(range(addr, addr + sizes[addr], 4))
