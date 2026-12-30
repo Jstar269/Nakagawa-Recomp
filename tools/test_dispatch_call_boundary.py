@@ -5525,8 +5525,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
 
     def test_a_real_call_to_its_own_link_stops_by_name(self):
         # The first jr returns to the link, so the body would run twice (v0 = 11). Generated
-        # code and the interpreter both read the PC there: a named stop in both, never a
-        # wrong result.
+        # code and the interpreter both read the PC there: a named stop in both. Entered
+        # without a return record, the second run is lost instead (#6332).
         for name, link in (("bal", _regimm(_BAL, 0, 0x101C, 0x1024)),
                            ("bgezall", _regimm(0x13, 0, 0x101C, 0x1024)),
                            ("jal", _jal(0x1024))):
