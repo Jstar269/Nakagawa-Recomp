@@ -2613,7 +2613,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         error.retry_label = "Restart game";
         error.copy_available = true;
         error.report_available = true;
-        error.known_issue = which == FLOW_ERROR_STOP ? 308u : 0u;
+        error.known_issue = which == FLOW_ERROR_STOP ? 4323u : 0u;
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
         return player_ui_screen_error(ui, &error);
@@ -4162,8 +4162,8 @@ static void test_plain_cards(void) {
           "the stopped game's card never offers to continue");
     /* Report this game: a known cause says so and links its issue, and the
        report steps back to a small button; an unknown one leads with it. */
-    CHECK(strstr(dump, "This is a known issue (#308).") != NULL &&
-              strstr(dump, "\"VIEW ISSUE #308 ON GITHUB\"") != NULL &&
+    CHECK(strstr(dump, "This is a known issue (#4323).") != NULL &&
+              strstr(dump, "\"VIEW ISSUE #4323 ON GITHUB\"") != NULL &&
               strstr(dump, "\"REPORT THIS GAME\"") != NULL &&
               strstr(dump, "\"SEE EXISTING REPORTS\"") != NULL,
           "a known stop names its issue next to Report this game and the existing reports");
@@ -6378,6 +6378,10 @@ static void test_online_count_host_sentence(void) {
                   dump_says(dump, "how many people are playing") == (cases[i].said != NULL) &&
                   (cases[i].said == NULL || dump_says(dump, cases[i].said)), message);
     }
+    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ONLINE_DEVICE, 1600, 2000, dump, sizeof(dump)) &&
+              strstr(dump, "Windows Credential Manager") == NULL &&
+              dump_says(dump, "Signing in isn't available on this device yet."),
+          "Android explains why sign-in is unavailable without naming a Windows service");
     g_online_play_host = "socom.cc";
     static const char *const count_host[] = {"www.socom.cc"};
     CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT,

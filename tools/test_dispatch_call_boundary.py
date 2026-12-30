@@ -5007,7 +5007,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
     _NEIGHBOUR_LAYOUT = re.compile(
         r"NEIGHBOUR_LAYOUT probe_low=0x([0-9a-f]+) neighbour_top=0x([0-9a-f]+)")
     _NAMED_STOP_EVENT = ("BOOT_EVENT phase=stop reason=semantic-boundary "
-                         "boundary=host-fiber-stack-exhausted issue=855")
+                         "boundary=host-fiber-stack-exhausted")
     _NO_ENTRY_CHECK = ('return f"    SR_HOST_STACK_CHECK({entry_expr});"', 'return ""')
 
     @staticmethod
@@ -5059,7 +5059,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         self.assertIn("SEMANTIC_BOUNDARY: host-fiber-stack-bounds-unavailable;", stderr, detail)
         self.assertEqual(events.splitlines(), [
             "BOOT_EVENT phase=stop reason=semantic-boundary "
-            "boundary=host-fiber-stack-bounds-unavailable issue=855"], detail)
+            "boundary=host-fiber-stack-bounds-unavailable"], detail)
 
     def test_only_bodies_that_make_a_direct_call_check_their_stack(self):
         # Every native recursion passes through a direct CALL or the dispatcher, which

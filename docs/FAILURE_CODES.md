@@ -592,30 +592,30 @@ in capitals (`SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH`); the player reads 
 
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
-| `aot-return-scope-corrupt` | 1034 | A guest callback or interrupt handler returned with the calls of the code it interrupted changed. This is a defect in Nakagawa. |
-| `aot-return-scope-pop` | 1034 | A guest callback or interrupt handler ended a call that belongs to the code it interrupted. This is a defect in Nakagawa. |
-| `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
-| `aot-return-tracking-corrupt` | 1034 | A translated call ended and the runtime's record of it was gone. This is a defect in Nakagawa. |
-| `aot-return-tracking-unavailable` | 1034 | The host had no memory for the record of another nested call. |
-| `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
-| `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) and ten tries to start the graphics again failed, or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
-| `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. While a VBLANK handler of the game is enabled, the run ends only after the handler ran on 64 VBLANKs with nothing else ahead and no thread became ready, and the line says that it ran. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
-| `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
-| `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
-| `incomplete-executable-span` | 118 | An instruction fetch ran past the end of an executable span. |
-| `interpreter-rejection` | 118 | The interpreter refused a transfer with no more specific name, or the boundary name was empty or invalid. |
-| `invalid-control-flow` | 118 | The game made a control transfer the interpreter cannot follow. |
-| `invalid-guest-memory-access` | 118 | The game accessed memory outside guest memory. |
-| `libfont-startup-unavailable` | 299 | The game's libfont `module_start` could not run, so its font library never becomes ready. |
-| `misaligned-control-target` | 118 | The game jumped to a misaligned address. |
-| `misaligned-guest-memory-access` | 118 | The game made a misaligned memory access. |
-| `null-code-pointer` | 1375 | The game jumped to address 0, a null code pointer. |
-| `null-data-pointer` | 363 | The game read or wrote through a null pointer. |
+| `aot-return-scope-corrupt` | — | A guest callback or interrupt handler returned with the calls of the code it interrupted changed. This is a defect in Nakagawa. |
+| `aot-return-scope-pop` | — | A guest callback or interrupt handler ended a call that belongs to the code it interrupted. This is a defect in Nakagawa. |
+| `aot-return-target-mismatch` | — | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `aot-return-tracking-corrupt` | — | A translated call ended and the runtime's record of it was gone. This is a defect in Nakagawa. |
+| `aot-return-tracking-unavailable` | — | The host had no memory for the record of another nested call. |
+| `display-unsupported` | — | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
+| `graphics-device-lost` | — | The graphics device was lost (the driver may have reset) and ten tries to start the graphics again failed, or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
+| `guest-deadlock` | — | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. While a VBLANK handler of the game is enabled, the run ends only after the handler ran on 64 VBLANKs with nothing else ahead and no thread became ready, and the line says that it ran. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
+| `host-fiber-stack-bounds-unavailable` | — | The dispatcher could not measure the host fiber stack before a nested guest call. |
+| `host-fiber-stack-exhausted` | — | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
+| `incomplete-executable-span` | — | An instruction fetch ran past the end of an executable span. |
+| `interpreter-rejection` | — | The interpreter refused a transfer with no more specific name, or the boundary name was empty or invalid. |
+| `invalid-control-flow` | — | The game made a control transfer the interpreter cannot follow. |
+| `invalid-guest-memory-access` | — | The game accessed memory outside guest memory. |
+| `libfont-startup-unavailable` | — | The game's libfont `module_start` could not run, so its font library never becomes ready. |
+| `misaligned-control-target` | — | The game jumped to a misaligned address. |
+| `misaligned-guest-memory-access` | — | The game made a misaligned memory access. |
+| `null-code-pointer` | — | The game jumped to address 0, a null code pointer. |
+| `null-data-pointer` | — | The game read or wrote through a null pointer. |
 | `resume-fault` | 2172 | A thread restored from a direct save state (a developer switch) could not go on where it was saved. |
-| `target-not-executable` | 118 | The game jumped to an address outside executable code. |
-| `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
-| `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |
-| `window-unavailable` | 5083 | No presenter could open the game window: the Vulkan window did not start (no display, or no Vulkan driver or loader, for example) and no GDI window could take its place, or a frame copy could not be allocated. The player sets `SR_WINDOW_REQUIRED=1` for the games it starts, and `0` for a headless acceptance launch. A launch with `1` stops before the game starts, with status 2, and the runtime prints `WINDOW_UNAVAILABLE` after the line that says what failed. The launcher's card says the game window couldn't open (on Android, that the game's graphics couldn't start), what to check and where the log is. A window launch without `SR_WINDOW_REQUIRED` keeps running with no window, as before. |
+| `target-not-executable` | — | The game jumped to an address outside executable code. |
+| `unsupported-import-<name>` | — | The game called the system function `<name>`, which Nakagawa does not provide. Only infrastructure imports cite #4323 (sceNet except sceNetAdhoc, sceHttp and sceSsl). |
+| `unsupported-interpreter-form` | — | The interpreter met an instruction form it does not run. |
+| `window-unavailable` | — | No presenter could open the game window: the Vulkan window did not start (no display, or no Vulkan driver or loader, for example) and no GDI window could take its place, or a frame copy could not be allocated. The player sets `SR_WINDOW_REQUIRED=1` for the games it starts, and `0` for a headless acceptance launch. A launch with `1` stops before the game starts, with status 2, and the runtime prints `WINDOW_UNAVAILABLE` after the line that says what failed. The launcher's card says the game window couldn't open (on Android, that the game's graphics couldn't start), what to check and where the log is. A window launch without `SR_WINDOW_REQUIRED` keeps running with no window, as before. |
 
 ## Adding a code
 

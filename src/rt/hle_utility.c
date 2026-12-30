@@ -1700,7 +1700,7 @@ static const char k_osk_notice[] =
 static void osk_decline_field(int field, int count) {
     fprintf(stderr, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a live on-screen "
                     "keyboard on this host; field %d of %d ends CANCELLED (result 1) with its "
-                    "initial text, as when a person cancels: no text was entered (#306)\n",
+                    "initial text, as when a person cancels: no text was entered\n",
             field, count);
     if (s_osk_notice == OSK_NOTICE_NONE) s_osk_notice = OSK_NOTICE_DUE;
 }

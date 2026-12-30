@@ -3811,6 +3811,8 @@ const PlayerUiTitle *player_ui_nk_test_title(const PlayerUiNk *player, size_t in
 }
 
 int player_ui_nk_test_route(const PlayerUiNk *player) {
+    /* The start picture covers the router's library. */
+    if (player && player->opening.page == PLAYER_OPEN_START) return 0;
     return player != NULL ? (int)nk_ui_router_current(player->router) : 0;
 }
 
@@ -8158,9 +8160,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_set_prompt_images(player->ui, &player->prompt_images);
         player->prompts_loaded = true;
     }
-    bool leaving_intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
     int destination = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_OPEN_SETUP + (int)app->wizard.step :
-        !player_ui_nk_flow_view(app->active_view) && player_ui_nk_at_library_root(player)
+        !player_ui_nk_flow_view(app->active_view) &&
+            (player_ui_nk_at_library_root(player) || player->update_question_pushed)
             ? PLAYER_OPEN_LIBRARY : PLAYER_OPEN_OTHER;
     player_ui_opening_frame(opening, player->ui, scale, now_s, player_app_reduce_motion(app), destination);
     bool intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
@@ -8282,8 +8284,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     /* The question about newer versions (#5840) follows player_state the same way, over the
        library only. Another view, a game or a build takes it down unanswered. */
-    const bool update_question = !intro && !leaving_intro && !opening->moving &&
-                                 !opening->welcomed && player_app_update_question_visible(app);
+    const bool update_question = !intro && !opening->welcomed &&
+                                 player_app_update_question_visible(app);
     if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
         player->update_question_pushed = false;
         if (update_question) {

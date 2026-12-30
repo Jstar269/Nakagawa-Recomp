@@ -33,6 +33,21 @@ from tools.audit_public_issue_links import (
 
 
 class TestAuditPublicIssueLinks(unittest.TestCase):
+    def test_stop_links_only_name_open_issues(self) -> None:
+        from tools.audit_public_issue_links import stop_issue_findings
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        closed = {118, 280, 283, 299, 306, 308, 313, 363, 474, 730, 855, 1034, 1139, 1375,
+                  1730, 2140, 3382, 3741, 4545, 5083, 5476, 5680}
+        issues = {n: {"state": "closed"} for n in closed}
+        issues.update({n: {"state": "open"} for n in (326, 2172, 4323)})
+        findings = stop_issue_findings(root, issues)
+        self.assertEqual([row for row in findings if not row[4]], [])
+        issues[4323]["state"] = "closed"
+        failed = {row[0] for row in stop_issue_findings(root, issues) if not row[4]}
+        self.assertTrue({"src/player/player_state.c", "src/rt/hle.c", "tools/nk_cli.py",
+                         "assets/bringup_report.schema.json"} <= failed)
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_path = pathlib.Path(self.temp_dir.name)

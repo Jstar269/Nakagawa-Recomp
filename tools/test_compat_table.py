@@ -944,9 +944,9 @@ class UnguardedTierRuleTests(unittest.TestCase):
         ])
         self.assertEqual([row["discs"] for row in summary["settings"]], [5, 1])
         self.assertEqual(summary["settings"][0]["title_timeout_seconds"], 2400)
-        # docs/COMPATIBILITY.md ties the unsupported-instruction stops to #326.
+        # An unsupported instruction need not be a VFPU instruction.
         issues = {row["cause"]: row["issue"] for row in summary["causes"]}
-        self.assertEqual(issues["UNSUPPORTED_INSTRUCTION"], 326)
+        self.assertIsNone(issues["UNSUPPORTED_INSTRUCTION"])
 
 
 class UnguardedRenderTests(unittest.TestCase):

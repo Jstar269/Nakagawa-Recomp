@@ -621,7 +621,7 @@ static uint32_t call_guest3(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, 
     }
     if (!sr_nested_frame_acquire(sched_current_uid(), &frame_sp, &frame)) {
         fprintf(stderr, "MPEG_CALL_GUEST: fn=0x%08" PRIx32 " refused -- no nested guest-call frame "
-                        "available (cur_uid=0x%" PRIx32 "); the run stops here (#308)\n",
+                        "available (cur_uid=0x%" PRIx32 "); the run stops here\n",
                 fn, sched_current_uid());
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fn;

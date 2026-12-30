@@ -6,8 +6,8 @@ the native player and record the result. It covers public synthetic and homebrew
 titles only. Retail titles, including the checked-in HST manifest, are not qualified
 here: `validate` names a checked-in retail manifest as `SKIP`.
 
-How far each
-game gets is in [`COMPATIBILITY.md`](COMPATIBILITY.md).
+How far each game gets is in [`COMPATIBILITY.md`](COMPATIBILITY.md).
+A bring-up report lists only matching open issues in `issue_numbers`. An empty list means no known link.
 
 ## What the route proves
 

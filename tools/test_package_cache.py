@@ -55,7 +55,7 @@ def _per_module_import_rows(module_count: int, nid_count: int,
             "name": name,
             "classification": "missing",
             "status": "in the works",
-            "tracking_issue": 308,
+            "tracking_issue": None,
         }
         for module in range(module_count)
         for nid in range(0x200000, 0x200000 + nid_count)
@@ -1391,7 +1391,7 @@ class PackageCacheTests(unittest.TestCase):
                                             "status", "tracking_issue")},
             {"boundary": "PSP import main:0x00200000", "library": "main", "nid": "0x00200000",
              "name": "sceSyntheticName", "classification": "controlled_unsupported",
-             "status": "in the works", "tracking_issue": 308},
+             "status": "in the works", "tracking_issue": None},
         )
         self.assertEqual(
             [(row["classification"], row["module_count"]) for row in listed[:2]],

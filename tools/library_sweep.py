@@ -1143,7 +1143,7 @@ def _issue_numbers(report: dict | None) -> list[int]:
     if not isinstance(report, dict) or not isinstance(report.get("issue_numbers"), list):
         return []
     return sorted({number for number in report["issue_numbers"]
-                   if isinstance(number, int) and not isinstance(number, bool)})
+                   if isinstance(number, int) and not isinstance(number, bool) and number in _PUBLIC_ISSUE_NUMBERS})
 
 
 def _nonnegative_int(value, field: str) -> int:

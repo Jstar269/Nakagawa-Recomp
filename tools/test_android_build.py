@@ -2151,10 +2151,12 @@ class AndroidAppContractTests(unittest.TestCase):
         "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             text = manifest.read_text(encoding="utf-8")
-            # Only the launcher has a window background. Its theme must keep the same parent.
             for activity in re.findall(r'<activity[^>]*android:theme=[^>]*>', text):
-                self.assertIn('android:name=".LauncherActivity"', activity)
-                self.assertIn('android:theme="@style/LauncherStart"', activity)
+                if 'android:name=".LauncherActivity"' in activity:
+                    self.assertIn('android:theme="@style/LauncherStart"', activity)
+                else:
+                    self.assertIn('android:name=".TitleActivity', activity)
+                    self.assertIn('android:theme="@style/TitleStart"', activity)
         res = ANDROID / "app/src/main/res"
         style = ET.parse(res / "values/styles.xml").find("style[@name='LauncherStart']")
         assert style is not None
@@ -11612,6 +11614,15 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
 
     JAVA = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
 
+    def test_launcher_starts_like_home_then_releases_phones(self) -> None:
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml")
+        launcher = next(a for a in manifest.iter("activity") if a.get(ANDROID_NS + "name") == ".LauncherActivity")
+        self.assertEqual(launcher.get(ANDROID_NS + "screenOrientation"), "behind")
+        java = (self.JAVA / "LauncherActivity.java").read_text()
+        create = _java_method(java, "    protected void onCreate(Bundle savedInstanceState)")
+        self.assertIn("if (!NakagawaHost.holdHandheldLandscape(this))", create)
+        self.assertLess(create.index("SCREEN_ORIENTATION_UNSPECIFIED"), create.index("super.onCreate("))
+
     def test_which_devices_are_held_one_way_up(self) -> None:
         """The decision, and what is read from Android for it and asked of it, compiled and run
         with the host JDK against stand-ins for the few Android classes it uses."""
@@ -11642,7 +11653,7 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
         for name in ("LauncherActivity.java", "TitleActivity.java"):
             java = (self.JAVA / name).read_text(encoding="utf-8")
             create = _java_method(java, "    protected void onCreate(Bundle savedInstanceState)")
-            self.assertLess(create.index("NakagawaHost.holdHandheldLandscape(this);"),
+            self.assertLess(create.index("NakagawaHost.holdHandheldLandscape(this)"),
                             create.index("super.onCreate(savedInstanceState);"), name)
             request = _java_method(java, "    public void setOrientationBis(")
             self.assertLess(request.index("NakagawaHost.holdHandheldLandscape(this)"),
@@ -11682,6 +11693,15 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
                     for activity in manifest.iter("activity")}
         self.assertEqual([declared["." + name][ANDROID_NS + "screenOrientation"] for name in entries],
                          ["landscape", "reverseLandscape", "fullUser"])
+        for name in entries:
+            self.assertEqual(declared["." + name].get(ANDROID_NS + "theme"), "@style/TitleStart")
+        styles = ET.parse(ANDROID / "app/src/main/res/values/styles.xml")
+        theme = next(s for s in styles.iter("style") if s.get("name") == "TitleStart")
+        self.assertEqual(theme.get("parent"), "@android:style/Theme.DeviceDefault.NoActionBar")
+        items = {item.get("name"): item.text for item in theme}
+        self.assertEqual(items["android:windowBackground"], "@android:color/black")
+        self.assertEqual(items["android:windowSplashScreenBackground"], "@android:color/black")
+        self.assertEqual(items["android:windowFullscreen"], "true")
         # Otherwise each entry is the same activity: its process, one instance, private, and the
         # changes it handles without a restart.
         differs = (ANDROID_NS + "name", ANDROID_NS + "screenOrientation")
@@ -11864,6 +11884,9 @@ public class WatchProbe {
         self.assertEqual(main.count("player_host_build_state("), 1)
         build = main.split("static void player_build_host_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;", build)
+        self.assertNotIn("wizard.updates", build)
+        self.assertIn("app->wizard.step == WIZARD_STEP_PLAY", build)
+        self.assertIn("player_host_setup_notifications(true)", build)
 
     def test_a_refusal_leaves_each_feature_working(self) -> None:
         launcher = self._java("LauncherActivity.java")

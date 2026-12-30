@@ -2775,7 +2775,7 @@ static void assert_module_scan_boundary(PlayerApp *app, const char *iso_path,
                 message_fragment, check->message);
     }
     assert(strstr(check->message, message_fragment) != NULL);
-    assert(check->issue_count == 1 && check->issue_numbers[0] == 308);
+    assert(check->issue_count == 0);
 }
 
 /* The package-status identity the validator itself computes for *user_root*
@@ -4096,17 +4096,17 @@ static void test_report_this_game(void) {
             assert(report_utf8_valid(value));
         }
 
-        /* The known cause: the card links the ad hoc issue 1139 (#4317); the copied
-           details name the boundary, the renderer and the known issue. Paths show as "~",
+        /* The ad hoc issue has closed. The copied
+           details name the boundary and the renderer. Paths show as "~",
            and the user name appears nowhere, in a path or out of it. */
-        assert(player_error_known_issue(&app->last_error) == 1139u);
+        assert(player_error_known_issue(&app->last_error) == 0u);
         static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
         assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
                                                   RP_HOME, user, NULL, report, sizeof(report)) > 0);
         assert(strstr(report, "Nakagawa Recomp v0.0.2-dev (commit 3efc890)\n") != NULL);
         assert(strstr(report, "Disc version: 1.00\n") != NULL);
         assert(strstr(report, "Boundary: unsupported-import-scenetadhocinit\n") != NULL);
-        assert(strstr(report, "Known issue: #1139\n") != NULL);
+        assert(strstr(report, "Known issue:") == NULL && strstr(report, "1139") == NULL);
         assert(strstr(report, "Renderer: vulkan\n") != NULL);
         assert(strstr(report, "System: ") != NULL);
         assert(strstr(report, "Details: Seen in ~" RP_SEP "AppData by <user>\n") != NULL);
@@ -4507,18 +4507,17 @@ static void test_report_this_game(void) {
         free(app);
     }
 
-    /* The known causes: network imports are tracked by the ad hoc design (#1139) and the
-       offline infrastructure calls (#4323), other imports and interpreter boundaries by
-       #308; boundaries whose issues are closed, and unknown names, are not. */
-    assert(player_known_issue_for_boundary("unsupported-import-scenetadhocinit") == 1139u);
+    /* Only infrastructure calls and resume faults have open trackers. */
+    assert(player_known_issue_for_boundary("resume-fault") == 2172u);
+    assert(player_known_issue_for_boundary("unsupported-import-scenetadhocinit") == 0u);
     assert(player_known_issue_for_boundary("unsupported-import-scenetinetinit") == 4323u);
     assert(player_known_issue_for_boundary("unsupported-import-scenetapctlgetinfo") == 4323u);
     assert(player_known_issue_for_boundary("unsupported-import-scehttpinit") == 4323u);
     assert(player_known_issue_for_boundary("unsupported-import-scesslinit") == 4323u);
-    assert(player_known_issue_for_boundary("unsupported-import-sceutilitynetconfinitstart") == 308u);
-    assert(player_known_issue_for_boundary("unsupported-import-0x12345678") == 308u);
-    assert(player_known_issue_for_boundary("unsupported-interpreter-form") == 308u);
-    assert(player_known_issue_for_boundary("interpreter-rejection") == 308u);
+    assert(player_known_issue_for_boundary("unsupported-import-sceutilitynetconfinitstart") == 0u);
+    assert(player_known_issue_for_boundary("unsupported-import-0x12345678") == 0u);
+    assert(player_known_issue_for_boundary("unsupported-interpreter-form") == 0u);
+    assert(player_known_issue_for_boundary("interpreter-rejection") == 0u);
     assert(player_known_issue_for_boundary("host-fiber-stack-exhausted") == 0u);
     assert(player_known_issue_for_boundary("libfont-startup-unavailable") == 0u);
     assert(player_known_issue_for_boundary("unsupported-interpreter-form-2") == 0u);
@@ -4529,8 +4528,8 @@ static void test_report_this_game(void) {
     assert(player_report_search_url("TEST00042", url, sizeof(url)));
     assert(strcmp(url, "https://github.com/Jstar269/nakagawa-recomp/discussions/categories/"
                        "compatibility-reports?discussions_q=TEST00042") == 0);
-    assert(player_report_issue_url(308u, url, sizeof(url)));
-    assert(strcmp(url, "https://github.com/Jstar269/nakagawa-recomp/issues/308") == 0);
+    assert(player_report_issue_url(4323u, url, sizeof(url)));
+    assert(strcmp(url, "https://github.com/Jstar269/nakagawa-recomp/issues/4323") == 0);
     assert(!player_report_issue_url(0u, url, sizeof(url)));
 #undef RP_HOME
 #undef RP_SEP
@@ -51728,7 +51727,7 @@ static void test_player_update_question(void) {
     app->active_view = VIEW_LIBRARY;
     assert(player_app_nickname_prompt_visible(app) && !player_app_update_question_visible(app));
     assert(player_app_nickname_prompt_answer(app, NULL));
-    assert(player_app_update_question_visible(app));
+    assert(!player_app_update_question_visible(app));
 
     /* An older version's file: every other value stays, and No is saved, off, and not asked again. */
     write_text_file(path, "{\"schema_version\": 2, \"nickname\": \"Old name\", "
@@ -51737,6 +51736,18 @@ static void test_player_update_question(void) {
     player_app_init(app);
     assert(player_app_load_settings(app, path) == NK_OK);
     app->active_view = VIEW_LIBRARY;
+    assert(!player_app_update_question_visible(app));
+    assert(!app->settings.update_question_asked);
+    NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    player_app_start_setup_wizard(app);
+    assert(app->wizard.updates && !player_app_update_question_visible(app));
+    nk_platform_test_set_host_kind(host);
+    app->active_view = VIEW_LIBRARY;
+    app->game_count = 1;
+    app->games[0].is_showcase_package = true;
+    assert(!player_app_update_question_visible(app));
+    app->game_count = 2;
     assert(player_app_update_question_visible(app));
     assert(strcmp(app->settings.nickname, "Old name") == 0 && app->settings.master_volume == 37);
 
@@ -51778,6 +51789,7 @@ static void test_player_update_question(void) {
     player_app_init(app);
     assert(player_app_load_settings(app, path) == NK_OK);
     app->active_view = VIEW_LIBRARY;
+    app->game_count = 1;
     assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
     assert(strcmp(app->settings.nickname, "Old name") == 0 && app->settings.master_volume == 37);
 
@@ -51795,6 +51807,7 @@ static void test_player_update_question(void) {
     player_app_init(app);
     assert(player_app_load_settings(app, path) == NK_OK);
     app->active_view = VIEW_LIBRARY;
+    app->game_count = 1;
     assert(!app->settings.update_question_asked && !player_app_update_question_visible(app));
     player_app_toggle_update_check_at_start(app);
     assert(!app->settings.check_updates_at_start && !player_app_update_question_visible(app));
@@ -62050,6 +62063,7 @@ static int run_player_state_test(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--online-review") == 0) {
         native_test_create_root("online-review");
         native_test_isolate_user_data_roots();
+        test_player_update_question();
         test_online_start_update_check();
         test_discovery_card();
         test_local_joiner_turn_off_notice();
@@ -64272,7 +64286,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strstr(check->message, decrypted_dir) != NULL);
         assert(strstr(check->message, "key file") == NULL && strstr(check->message, "keyfile") == NULL);
         assert(strstr(check->message, g_decoy_key_path) == NULL);
-        assert(check->issue_count == 1 && check->issue_numbers[0] == 308);
+        assert(check->issue_count == 0);
         /* Nothing was decrypted or staged. */
         {
             FILE *produced = nk_fopen_utf8(decrypted_elf, "rb");
@@ -64677,10 +64691,10 @@ static int run_player_state_test(int argc, char **argv) {
         assert(check && check->status == PREFLIGHT_IN_PROGRESS);
         assert(strstr(check->message,
                       "Experimental: this game has not been verified. Compatibility is unknown.") != NULL);
-        assert(check->issue_count == 1 && check->issue_numbers[0] == 308);
+        assert(check->issue_count == 0);
         check = find_preflight_check(&wiz->wizard.preflight, "RUNTIME_PACKAGE");
         assert(check && check->status == PREFLIGHT_MISSING);
-        assert(check->issue_count == 1 && check->issue_numbers[0] == 308);
+        assert(check->issue_count == 0);
 
         /* Native v1 package checks bind the profile executable hash, the
            player ABI, and a package-contained executable path. */
@@ -65384,7 +65398,7 @@ static int run_player_state_test(int argc, char **argv) {
         {
             const PlayerPreflightCheck *fcheck = find_preflight_check(&font_app->wizard.preflight, "SYSTEM_FONTS");
             assert(fcheck != NULL && fcheck->status == PREFLIGHT_INVALID);
-            assert(fcheck->issue_count == 1 && fcheck->issue_numbers[0] == 313);
+            assert(fcheck->issue_count == 0);
             assert(!strcmp(player_preflight_plain_message(fcheck), damaged));
             assert(!strcmp(fcheck->message, damaged));
         }
@@ -68441,6 +68455,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
             s_app2->online_play_list_downloadable = true;
             s_app2->active_view = VIEW_LIBRARY;
+            s_app2->game_count = 1;
             assert(player_app_update_question_visible(s_app2));
             assert(player_app_online_counts_allowed(s_app2));
             memset(&config, 0, sizeof(config));
@@ -69009,11 +69024,25 @@ static int run_player_state_test(int argc, char **argv) {
         player_app_settings_init_default(&s_app2->settings);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(s_app2->settings.achievements_enabled);
-        if (!s_app2->achievements_store_available) {
+        const NkHostKind original = nk_platform_host_kind();
+        const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+        const bool available = s_app2->achievements_store_available;
+        s_app2->achievements_store_available = false;
+        for (size_t h = 0; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+            nk_platform_test_set_host_kind(hosts[h]);
+            assert(!player_app_open_achievements_sign_in(s_app2));
+            assert((strstr(s_app2->achievements_status, "Credential Manager") != NULL) ==
+                   (hosts[h] == NK_HOST_WINDOWS));
+            if (hosts[h] != NK_HOST_WINDOWS)
+                assert(!strcmp(s_app2->achievements_status, "Signing in isn't available on this device yet."));
+        }
+        nk_platform_test_set_host_kind(original);
+        s_app2->achievements_store_available = available;
+        if (!available) {
             player_app_settings_init_default(&s_app2->settings);
             player_app_set_achievements_enabled(s_app2, true);
             assert(!s_app2->settings.achievements_enabled);
-            assert(strstr(s_app2->achievements_status, "Credential Manager") != NULL);
+            assert(strcmp(s_app2->achievements_status, player_achievements_unavailable()) == 0);
         }
 
         /* #1316: the switch opens the consent card, a launcher page; nothing turns on while it
@@ -69026,7 +69055,7 @@ static int run_player_state_test(int argc, char **argv) {
             player_app_set_view(s_app2, VIEW_ONLINE_SETTINGS);
             assert(!player_app_open_achievements_card(s_app2));
             assert(s_app2->active_view == VIEW_ONLINE_SETTINGS);
-            assert(strstr(s_app2->achievements_status, "Credential Manager") != NULL);
+            assert(strcmp(s_app2->achievements_status, player_achievements_unavailable()) == 0);
 
             s_app2->achievements_store_available = true;
             assert(!player_app_achievements_card_agree(s_app2)); /* no card is open */
@@ -71677,7 +71706,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strstr(rep->last_error.boundary_text,
                       "unsupported-interpreter-form") != NULL);
         assert(strstr(rep->last_error.boundary_text, "not supported yet") != NULL);
-        assert(strstr(rep->last_error.boundary_text, "tracked in issue 308") != NULL);
+        assert(strstr(rep->last_error.boundary_text, "issue") == NULL);
         assert(strchr(rep->last_error.boundary_text, '#') == NULL);
         assert(strcmp(player_error_retry_label(&rep->last_error), "Restart game") == 0);
         /* #1303: the card's log file is the kept run log, which holds the
@@ -71722,31 +71751,27 @@ static int run_player_state_test(int argc, char **argv) {
         if (stop_event_path[0]) remove(stop_event_path);
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
-        /* #4442: an older package's network stop said issue=308. The card's reason and the
-           copied report's known issue both name the issue the boundary maps to; an unmapped
-           stop keeps its own number, the first stop event is the one shown, and the run log and
-           the report's event lines keep the event's bytes. */
+        /* The first stop wins. Only the kept log may quote old issue numbers. */
 #define NK4442_STOP "BOOT_EVENT phase=stop reason=semantic-boundary boundary="
         static const struct {
             const char *events; /* '|' between lines */
             const char *boundary;
             unsigned int known;
-            unsigned int shown;
         } stop_cases[] = {
             {NK4442_STOP "unsupported-import-scenetinetinit issue=308",
-             "unsupported-import-scenetinetinit", 4323u, 4323u},
+             "unsupported-import-scenetinetinit", 4323u},
             {NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
-             "unsupported-import-scenetadhocinit", 1139u, 1139u},
+             "unsupported-import-scenetadhocinit", 0u},
             {NK4442_STOP "unsupported-import-scenetinetinit issue=4323",
-             "unsupported-import-scenetinetinit", 4323u, 4323u},
-            {NK4442_STOP "synthetic-new-boundary issue=9001", "synthetic-new-boundary", 0u, 9001u},
+             "unsupported-import-scenetinetinit", 4323u},
+            {NK4442_STOP "synthetic-new-boundary issue=9001", "synthetic-new-boundary", 0u},
             /* The first stop is the reason (#5913); the report lists the later one too. */
             {NK4442_STOP "synthetic-new-boundary issue=9001|"
              NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
-             "synthetic-new-boundary", 0u, 9001u},
+             "synthetic-new-boundary", 0u},
             {NK4442_STOP "aot-return-target-mismatch issue=1034|"
              NK4442_STOP "invalid-control-flow issue=308",
-             "aot-return-target-mismatch", 0u, 1034u},
+             "aot-return-target-mismatch", 0u},
         };
 #undef NK4442_STOP
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
@@ -71760,9 +71785,8 @@ static int run_player_state_test(int argc, char **argv) {
             assert(strcmp(rep->last_error.stop_boundary, stop_cases[c].boundary) == 0);
             assert(player_error_known_issue(&rep->last_error) == stop_cases[c].known);
             char expect[512];
-            snprintf(expect, sizeof(expect),
-                     "Stopped at %s (not supported yet). A known gap, tracked in issue %u.",
-                     stop_cases[c].boundary, stop_cases[c].shown);
+            snprintf(expect, sizeof(expect), "Stopped at %s (not supported yet).%s",
+                     stop_cases[c].boundary, stop_cases[c].known ? " A known gap, tracked in issue 4323." : "");
             assert(strcmp(rep->last_error.boundary_text, expect) == 0);
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
             assert(player_app_format_error_report(rep, "test", report_text,
@@ -71776,7 +71800,7 @@ static int run_player_state_test(int argc, char **argv) {
             } else {
                 assert(strstr(report_text, "Known issue:") == NULL);
             }
-            /* The kept log holds the events in order, and the report lists each verbatim. */
+            /* The kept log holds the events in order, and the report lists each boundary. */
             char joined[512];
             size_t n = 0;
             for (const char *p = stop_cases[c].events; *p && n + 2u < sizeof(joined); p++) {
@@ -71787,7 +71811,8 @@ static int run_player_state_test(int argc, char **argv) {
             assert(run_log_contains(run_log_last, joined));
             for (const char *p = stop_cases[c].events; *p;) {
                 size_t len = strcspn(p, "|");
-                snprintf(line, sizeof(line), "\n  %.*s\n", (int)len, p);
+                assert(!strstr(report_text, " issue="));
+                snprintf(line, sizeof(line), "\n  %.*s\n", (int)(strstr(p, " issue=") - p), p);
                 assert(strstr(report_text, line) != NULL);
                 p += len;
                 if (*p == '|') p++;

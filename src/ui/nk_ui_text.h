@@ -285,6 +285,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SHARED_NICKNAME_DESCRIPTION "What games show as this PSP's nickname. Never taken from your device's user name."
 #define NK_UI_EN_SHARED_DISCORD_DESCRIPTION "Show the game you play and for how long in Discord, through the Discord app on this " "device. Nakagawa itself connects to nothing."
 #define NK_UI_EN_SHARED_ACHIEVEMENTS_DESCRIPTION "Casual Mode only. Before you sign in, you see what is sent and where."
+#define NK_UI_EN_SHARED_ACHIEVEMENTS_SIGN_IN_UNAVAILABLE "Signing in isn't available on this device yet."
 #define NK_UI_EN_SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE "Sign-in needs Windows Credential Manager, which this device doesn't have."
 #define NK_UI_EN_SHARED_ACHIEVEMENTS_ACCOUNT_NAME "RetroAchievements"
 #define NK_UI_EN_SHARED_DISCORD_STORED_ON "Discord status is on, but this version can't show it. Switch it off so it stays off."

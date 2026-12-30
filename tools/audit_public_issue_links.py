@@ -652,6 +652,45 @@ def audit_markdown_files(
     return findings
 
 
+def stop_issue_findings(root: pathlib.Path, issues_map: dict[int, dict]) -> list[tuple[str, int, str, str, bool]]:
+    """Stop and build links must still be open, even if the code predates closure."""
+    findings = []
+    relay = r"nk_shared_relayed_stop\(.*, (\d+)u\)|issue=(\d+)"
+    for rel, pattern in {
+        "src/player/player_state.c": r', (?:true|false), (\d+)u}|issues\[\] = \{ ([\d, ]+)',
+        "src/rt/hle.c": r"issue=(\d+)",
+        "src/rt/recomp.c": r"dispatch_record_semantic_stop_issue\(.*, (\d+)u\)",
+        "src/rt/sched.c": relay,
+        "src/rt/hle_kernel_module.c": relay,
+        "tools/nk_cli.py": (r"allowed = \{([\d, ]+)}|(?:issues|fail_stage\(|return )[^;\n]*?\[([\d, ]{3,})]"
+                            r"|raise ExperimentalProfileBuildError\(\s*[^,]+,\s*(\d+),"),
+        "tools/codegen.py": r'(?:"null code pointer at base|"code pointer |"not modelled,|no null-page guard).*?#(\d+)',
+        "tools/nk_core/iso_inspect.py": r'"issues": \[([\d, ]+)]',
+        "tools/title_codegen_plan.py": r'"tracking_issue": (\d+)|"fonts: .*?#(\d+)',
+        "tools/title_qualification.py": r"LAUNCH_FAILURE_ISSUES = \[([\d, ]+)]",
+        "tools/compat_table.py": r"CAUSE_ISSUES.*?= \{([^}]*)}|DEFAULT_CAUSE_ISSUE = (\d+)",
+        "assets/failure_codes.json": r'"issue": (\d+)',
+        "assets/bringup_report.schema.json": r'"enum": \[([\d, ]+)]',
+    }.items():
+        path = root / rel
+        if not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8")
+        matches = list(re.finditer(pattern, source))
+        # Only the import classifiers return issue numbers. Ignore other numeric returns.
+        for body in re.finditer(r"^(?:unsigned hle_import_stop_issue|def _import_stop_issue)\(.*\n(?:[ \t].*\n)+",
+                                source, re.M):
+            matches.extend(re.compile(r"return (\d+)u?;? *$", re.M).finditer(source, *body.span()))
+        for match in matches:
+            line = source.count("\n", 0, match.start()) + 1
+            for raw in re.findall(r"\d+", match.group(match.lastindex or 0)):
+                if int(raw):
+                    item = issues_map.get(int(raw), {})
+                    ok = item.get("state") == "open" and not item.get("is_pr")
+                    findings.append((rel, line, "#" + raw, "stop link requires an open issue", ok))
+    return findings
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Public GitHub Issue & PR link verification")
     parser.add_argument("--repo-root", type=pathlib.Path, default=ROOT, help="Repository root path")
@@ -671,6 +710,7 @@ def main() -> int:
         return 0
 
     findings = audit_markdown_files(args.repo_root, issues_map)
+    findings.extend(stop_issue_findings(args.repo_root, issues_map))
     failed = [finding for finding in findings if not finding[4]]
     historical = [finding for finding in findings if finding[3].startswith("HISTORICAL EVIDENCE")]
 

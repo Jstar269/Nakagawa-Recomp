@@ -1965,7 +1965,7 @@ def _make_input_images(
                         "name": row["name"],
                         "classification": row["classification"],
                         "status": "in the works",
-                        "tracking_issue": 308,
+                        "tracking_issue": None,
                     })
             analyzed_sources.append(source)
         unsupported_imports = _imports_no_source_exports(unsupported_imports, analyzed_sources)
@@ -2072,7 +2072,7 @@ def _read_codegen_fallbacks(
             "entry_address": f"0x{entry:08x}",
             "reason": reason,
             "status": "in the works",
-            "tracking_issue": 118,
+            "tracking_issue": None,
         }
         regions.append(region)
 
@@ -2100,7 +2100,7 @@ def _read_codegen_fallbacks(
             "word": f"0x{int.from_bytes(word, 'little'):08x}" if word and len(word) == 4 else None,
             "reason": reason,
             "status": "in the works",
-            "tracking_issue": 118,
+            "tracking_issue": None,
         })
     regions.sort(key=lambda row: (row["module"], row["entry_address"]))
     instructions.sort(key=lambda row: (row["module"], row["address"]))
@@ -3398,7 +3398,7 @@ def build_package(
         cache = package_cache.cache_metadata(cache_key, cache_options)
         backends_mode = "public"
         backend_limits = [
-            "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)",
+            "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs",
         ]
         from package_notices import runtime_source_commit
         # The runtime source commit as the install record (or the checkout) records

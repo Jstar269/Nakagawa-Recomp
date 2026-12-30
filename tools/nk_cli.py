@@ -413,9 +413,9 @@ class PackageDiskFullError(PackageBuildError):
 class ExperimentalProfileBuildError(PackageBuildError):
     """A package-build refusal with a player-safe sentence and local detail."""
 
-    def __init__(self, code: str, issue: int, message: str, detail: str):
+    def __init__(self, code: str, message: str, detail: str):
         self.user_message = message
-        self.detail = f"{code} (#{issue}, in the works): {detail}"
+        self.detail = f"{code}: {detail}"
         super().__init__(self.detail)
 
 
@@ -1370,14 +1370,14 @@ def _experimental_build_modules(
         )
     except ExperimentalModuleIntakeError as exc:
         raise ExperimentalProfileBuildError(
-            exc.boundary_code, 308,
+            exc.boundary_code,
             _EXPERIMENTAL_MODULE_SENTENCES.get(
                 exc.boundary_code, _EXPERIMENTAL_MODULE_UNSUPPORTED_SENTENCE),
             str(exc),
         ) from exc
     except (OSError, IsoInspectionError, PackageBuildError) as exc:
         raise ExperimentalProfileBuildError(
-            "GUEST_MODULE_DISCOVERY_FAILED", 308,
+            "GUEST_MODULE_DISCOVERY_FAILED",
             _EXPERIMENTAL_MODULE_SENTENCES["GUEST_MODULE_DISCOVERY_FAILED"], str(exc),
         ) from exc
     if staged is not None:
@@ -1400,7 +1400,7 @@ def _experimental_build_modules(
         return _write_experimental_module_bindings(profile_path, profile, bindings)
     except (OSError, KeyError, ValueError) as exc:
         raise ExperimentalProfileBuildError(
-            "GUEST_MODULE_STAGE_FAILED", 308,
+            "GUEST_MODULE_STAGE_FAILED",
             _EXPERIMENTAL_MODULE_SENTENCES["GUEST_MODULE_STAGE_FAILED"], str(exc),
         ) from exc
 
@@ -4215,7 +4215,6 @@ def _package_preflight(st):
         ):
             raise ExperimentalProfileBuildError(
                 "EXPERIMENTAL_CODEGEN_PROFILE_MISSING",
-                730,
                 "This experimental profile is missing its generic build setting; "
                 "re-import the disc to rebuild the profile, then retry.",
                 "codegen_profile is absent from a non-default experimental profile",
@@ -4251,12 +4250,11 @@ def _package_preflight(st):
                 "FIXED_ADDRESS_EXECUTABLE_OUTSIDE_GUEST_RAM",
             }:
                 raise ExperimentalProfileBuildError(
-                    boundary_code, 308, f"{boundary_code}: {exc}",
+                    boundary_code, f"{boundary_code}: {exc}",
                     f"{boundary_code}: {exc}",
                 ) from exc
             raise ExperimentalProfileBuildError(
                 "GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE",
-                308,
                 "This executable needs a supported generic MIPS ELF layout; "
                 "provide a decrypted ELF with a documented load binding, then "
                 "retry the build.",
@@ -6370,9 +6368,9 @@ _new_bringup_report = new_bringup_report
 
 
 def _update_issues(report: dict, values) -> None:
-    allowed = {118, 280, 308, 313, 1139, 4323}
+    allowed = {4323}
     report["issue_numbers"] = sorted(
-        set(report["issue_numbers"]) | {value for value in values if value in allowed}
+        allowed.intersection(set(report["issue_numbers"]).union(values))
     )
 
 
@@ -6469,12 +6467,12 @@ def _bringup_import_failure(exc: Exception, checks: dict) -> tuple[str, list[int
         "EXECUTABLE_LOAD_BINDING_REQUIRED",
         "FIXED_ADDRESS_EXECUTABLE_OUTSIDE_GUEST_RAM",
     }:
-        return "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE", [308], detail
+        return "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE", [], detail
     if detail.startswith(("DISC_MODULE_", "DUPLICATE_DISC_MODULE_")):
-        return "GUEST_MODULE_DISCOVERY_FAILED", [308], detail
+        return "GUEST_MODULE_DISCOVERY_FAILED", [], detail
 
     failure = "EXPERIMENTAL_IMPORT_FAILED"
-    issues = [308]
+    issues: list[int] = []
     if isinstance(exc, IsoInspectionError) and "load binding" in detail:
         failure = "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED"
     if checks.get("EXECUTABLE", {}).get("issue_numbers") and \
@@ -6496,7 +6494,7 @@ def _sanitized_checks(preflight: dict) -> list[dict]:
         checks.append({
             "code": check["code"],
             "status": check["status"],
-            "issue_numbers": sorted(set(check.get("issues", []))),
+            "issue_numbers": [],
         })
     return checks
 
@@ -7265,14 +7263,14 @@ def _runtime_import_rows(output: str, imports: list[dict]) -> list[dict]:
 
 # The runtime's named stops (src/rt). The dispatcher, GE and I/O boundaries print
 # "SEMANTIC_BOUNDARY: <code>; ..." (a few "<code>: ..."); an import the runtime cannot serve
-# as called prints "UNSUPPORTED_IMPORT: <import> <detail>; the run stops here (#N)"; other
-# refusals print "<TAG>: ..." ending "the run stops here (#N)" or "stops at <boundary>".
+# as called prints "UNSUPPORTED_IMPORT: <import> <detail>; the run stops here"; other
+# refusals print "<TAG>: ..." ending "the run stops here" or "stops at <boundary>".
 _RUNTIME_SEMANTIC_BOUNDARY = re.compile(r"^SEMANTIC_BOUNDARY: ([A-Za-z][A-Za-z0-9_-]{0,95})[;:] ")
 _RUNTIME_IMPORT_STOP = re.compile(
-    r"^UNSUPPORTED_IMPORT: ([A-Za-z_][A-Za-z0-9_]{0,95}) .*; the run stops here \(#\d+\)$"
+    r"^UNSUPPORTED_IMPORT: ([A-Za-z_][A-Za-z0-9_]{0,95}) .*; the run stops here(?: \(#\d+\))?$"
 )
 _RUNTIME_NAMED_STOP = re.compile(
-    r"^([A-Z][A-Z0-9_]{3,95}): .*(?:the run stops here \(#\d+\)|stops at [a-z0-9-]+)$"
+    r"^([A-Z][A-Z0-9_]{3,95}): .*(?:the run stops here(?: \(#\d+\))?|stops at [a-z0-9-]+)$"
 )
 
 
@@ -7292,6 +7290,9 @@ def runtime_stop(output: str) -> tuple[str, str] | None:
             stop = ("IMPORT", match.group(1))
         elif match := _RUNTIME_SEMANTIC_BOUNDARY.match(line):
             stop = ("BOUNDARY", match.group(1))
+        elif line.startswith(("SEMANTIC_BOUNDARY:", "UNSUPPORTED_IMPORT:")):
+            # A malformed stop has no name. Its tag alone is not a boundary.
+            continue
         elif match := _RUNTIME_NAMED_STOP.fullmatch(line):
             stop = ("BOUNDARY", match.group(1))
     return stop
@@ -7299,12 +7300,9 @@ def runtime_stop(output: str) -> tuple[str, str] | None:
 
 def _import_stop_issue(name: str | None) -> int:
     # Match hle_import_stop_issue in src/rt/hle.c, regardless of the number a log cites.
-    if name:
-        if name.startswith("sceNetAdhoc"):
-            return 1139
-        if name.startswith(("sceNet", "sceHttp", "sceSsl")):
-            return 4323
-    return 308
+    if name and not name.startswith("sceNetAdhoc") and name.startswith(("sceNet", "sceHttp", "sceSsl")):
+        return 4323
+    return 0
 
 
 def _runtime_import_issues(rows: list[dict], stop: tuple[str, str] | None) -> list[int]:
@@ -7318,7 +7316,7 @@ def _runtime_import_issues(rows: list[dict], stop: tuple[str, str] | None) -> li
         issues.append(_import_stop_issue(name))
     if stop and stop[0] == "IMPORT":
         issues.append(_import_stop_issue(stop[1]))
-    return issues or [308]  # Legacy unstructured import diagnostics have no public identifier.
+    return [issue for issue in issues if issue]
 
 
 def runtime_output_kind(output: str, runtime_imports: list[dict]) -> str:
@@ -8401,22 +8399,24 @@ def _bringup_inspect(st, locks=None):
         print(_bringup_human_summary(report))
         return 1
     if preflight.get("modified_dump_cfw_loader") and selected != "EBOOT.elf":
-        fail_stage(report, "inspect", "MODIFIED_DUMP_CFW_LOADER", [308],
+        fail_stage(report, "inspect", "MODIFIED_DUMP_CFW_LOADER", [],
                       int((time.perf_counter() - started) * 1000))
         _write_bringup_report(report, report_path)
         print(_bringup_human_summary(report))
         return 1
     if not executable_ok or selected not in {"EBOOT.BIN", "BOOT.BIN", "EBOOT.elf"}:
-        exec_issues = checks.get("EXECUTABLE", {}).get("issue_numbers", [])
-        failure = "EXECUTABLE_UNSUPPORTED" if exec_issues else "INVALID_ISO"
-        fail_stage(report, "inspect", failure, exec_issues,
+        # A bad copy and an empty executable are invalid even when the format is supported.
+        executable = next((c for c in preflight["checks"] if c["code"] == "EXECUTABLE"), {})
+        unsupported = executable.get("status") == "UNSUPPORTED" and not executable.get("invalid")
+        failure = "EXECUTABLE_UNSUPPORTED" if unsupported else "INVALID_ISO"
+        fail_stage(report, "inspect", failure, [],
                       int((time.perf_counter() - started) * 1000))
         _write_bringup_report(report, report_path)
         print(_bringup_human_summary(report, no_decrypt=_no_decrypt(st.args)))
         return 1
     boot_path = _psp_boot_path(preflight.get("selected_executable_source"))
     if boot_path is None:
-        fail_stage(report, "inspect", "EXECUTABLE_UNSUPPORTED", [308],
+        fail_stage(report, "inspect", "EXECUTABLE_UNSUPPORTED", [],
                       int((time.perf_counter() - started) * 1000))
         _write_bringup_report(report, report_path)
         print(_bringup_human_summary(report, no_decrypt=_no_decrypt(st.args)))
@@ -8503,7 +8503,7 @@ def _bringup_prepare_import(st):
             except (OSError, IsoInspectionError, PackageBuildError) as exc:
                 fail_stage(
                     report, "prepare_import", "GUEST_MODULE_DISCOVERY_FAILED",
-                    [308], int((time.perf_counter() - started) * 1000),
+                    [], int((time.perf_counter() - started) * 1000),
                 )
                 detail = str(exc)
                 if detail.startswith(("DISC_MODULE_", "DUPLICATE_DISC_MODULE_")):
@@ -8536,7 +8536,7 @@ def _bringup_prepare_import(st):
                     )
                 fail_stage(
                     report, "prepare_import", exc.boundary_code,
-                    [308], int((time.perf_counter() - started) * 1000),
+                    [], int((time.perf_counter() - started) * 1000),
                 )
                 _write_bringup_report(report, report_path)
                 print(_bringup_human_summary(report, no_decrypt=_no_decrypt(st.args)))
@@ -8563,7 +8563,7 @@ def _bringup_prepare_import(st):
                     print(_module_stage_reason(exc))
                     fail_stage(
                         report, "prepare_import", "GUEST_MODULE_STAGE_FAILED",
-                        [308], int((time.perf_counter() - started) * 1000),
+                        [], int((time.perf_counter() - started) * 1000),
                     )
                     _write_bringup_report(report, report_path)
                     print(_bringup_human_summary(report))
@@ -8670,7 +8670,7 @@ def _bringup_analyze(st):
                 # Private analyzer telemetry is optional and cannot change the
                 # fail-closed bring-up result.
                 pass
-        fail_stage(report, "analyze", failure, [308],
+        fail_stage(report, "analyze", failure, [],
                       int((time.perf_counter() - started) * 1000))
         _write_bringup_report(report, report_path)
         print(_bringup_human_summary(report))
@@ -8717,7 +8717,7 @@ def _bringup_codegen(st):
                 "utf-8", errors="replace"
             ),
         )
-        fail_stage(report, "codegen", "CODEGEN_FAILED", [308],
+        fail_stage(report, "codegen", "CODEGEN_FAILED", [],
                       int((time.perf_counter() - started) * 1000))
         _write_bringup_report(report, report_path)
         print(_bringup_human_summary(report))
@@ -8784,7 +8784,7 @@ def _bringup_package(st):
                 sources,
             )
         except Exception:
-            fail_stage(report, "build_package", "BUILD_PACKAGE_FAILED", [308], 0)
+            fail_stage(report, "build_package", "BUILD_PACKAGE_FAILED", [], 0)
             _write_bringup_report(report, report_path)
             print(_bringup_human_summary(report))
             return 1
@@ -8799,13 +8799,13 @@ def _bringup_package(st):
     if build_status != 0:
         combined = (stdout_capture.getvalue() + stderr_capture.getvalue()).casefold()
         if codegen_status == "FAIL":
-            failure, stage, issues = "CODEGEN_FAILED", "codegen", [308]
+            failure, stage, issues = "CODEGEN_FAILED", "codegen", []
         elif "production pgf/pgd runtime backends" in combined:
-            failure, stage, issues = "PRODUCTION_RUNTIME_BACKEND_UNAVAILABLE", "compile", [308]
+            failure, stage, issues = "PRODUCTION_RUNTIME_BACKEND_UNAVAILABLE", "compile", []
         elif "package_build_failed" in combined or observer_events.get("compile", (None,))[0] == "FAIL":
-            failure, stage, issues = "COMPILE_FAILED", "compile", [308]
+            failure, stage, issues = "COMPILE_FAILED", "compile", []
         else:
-            failure, stage, issues = "BUILD_PACKAGE_FAILED", "build_package", [308]
+            failure, stage, issues = "BUILD_PACKAGE_FAILED", "build_package", []
         if report["stages"][stage]["status"] == "NOT_RUN":
             fail_stage(report, stage, failure, issues, 0)
         else:
@@ -8896,7 +8896,7 @@ def _bringup_launch(st):
             loose_roots = title_manifest.encode_loose_content_roots(manifest, data_root)
         except (OSError, ValueError) as exc:
             fail_stage(
-                report, "launch", "LOOSE_CONTENT_ROOTS_UNAVAILABLE", [308],
+                report, "launch", "LOOSE_CONTENT_ROOTS_UNAVAILABLE", [],
                 int((time.perf_counter() - started) * 1000),
             )
             print(str(exc), file=sys.stderr)
@@ -8996,12 +8996,12 @@ def _bringup_launch(st):
                     failure = ("RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP" if budget_ended
                                else "EXITED_ZERO_BEFORE_HLE")
                     fail_stage(
-                        report, "launch", failure, [308],
+                        report, "launch", failure, [],
                         int((time.perf_counter() - started) * 1000),
                     )
                 elif hle_observed is None:
                     fail_stage(
-                        report, "launch", "GUEST_ACTIVITY_UNVERIFIED", [308],
+                        report, "launch", "GUEST_ACTIVITY_UNVERIFIED", [],
                         int((time.perf_counter() - started) * 1000),
                     )
                 else:
@@ -9010,22 +9010,22 @@ def _bringup_launch(st):
                     )
                     if framebuffer_observed is False:
                         if _flight_has_hle_call(flight_bundle, _FLIGHT_MODULE_SELF_UNLOAD_NIDS) is True:
-                            failure, issues = "MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP", [280, 308]
+                            failure, issues = "MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP", []
                         elif budget_ended:
-                            failure, issues = "RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP", [308]
+                            failure, issues = "RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP", []
                         else:
-                            failure, issues = "EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP", [308]
+                            failure, issues = "EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP", []
                         fail_stage(report, "launch", failure, issues,
                                       int((time.perf_counter() - started) * 1000))
                     elif framebuffer_observed is None:
                         fail_stage(
-                            report, "launch", "DISPLAY_PROGRESS_UNVERIFIED", [308],
+                            report, "launch", "DISPLAY_PROGRESS_UNVERIFIED", [],
                             int((time.perf_counter() - started) * 1000),
                         )
                     else:
                         if not presentation_evidence_ok:
                             fail_stage(
-                                report, "launch", "NO_FRAME_SUBMISSIONS", [308],
+                                report, "launch", "NO_FRAME_SUBMISSIONS", [],
                                 int((time.perf_counter() - started) * 1000),
                             )
                         else:
@@ -9039,7 +9039,7 @@ def _bringup_launch(st):
                                 "asleep": "GUEST_THREADS_ASLEEP",
                             }.get(_runtime_guest_end(launch_output))
                             if failure is not None:
-                                fail_stage(report, "launch", failure, [308],
+                                fail_stage(report, "launch", failure, [],
                                            int((time.perf_counter() - started) * 1000))
                             else:
                                 set_stage(report, "launch", "PASS",
@@ -9056,28 +9056,28 @@ def _bringup_launch(st):
                     issues = _runtime_import_issues(report["runtime_imports"], stop)
                 elif (report["runtime_output_kind"] == "UNSUPPORTED_INSTRUCTION"
                       or "unsupported instruction" in folded or "aot-gap" in folded):
-                    failure, issues = "UNSUPPORTED_INSTRUCTION", [118]
+                    failure, issues = "UNSUPPORTED_INSTRUCTION", []
                 elif report["runtime_output_kind"] == "ENTRY_NOT_COMPILED":
-                    failure, issues = "ENTRY_NOT_COMPILED", [308]
+                    failure, issues = "ENTRY_NOT_COMPILED", []
                 elif report["runtime_output_kind"] == "DRIVER_INPUT_READ_FAILURE":
-                    failure, issues = "RUNTIME_INPUT_UNAVAILABLE", [308]
+                    failure, issues = "RUNTIME_INPUT_UNAVAILABLE", []
                 elif report["runtime_output_kind"] == "DRIVER_ELF_REJECTION":
-                    failure, issues = "RUNTIME_ELF_REJECTED", [308]
+                    failure, issues = "RUNTIME_ELF_REJECTED", []
                 elif report["runtime_output_kind"] == "DRIVER_TRACE_INPUT_FAILURE":
-                    failure, issues = "RUNTIME_TRACE_UNAVAILABLE", [308]
+                    failure, issues = "RUNTIME_TRACE_UNAVAILABLE", []
                 elif report["runtime_output_kind"] == "DRIVER_ARGUMENT_FAILURE":
-                    failure, issues = "RUNTIME_ARGUMENT_FAILURE", [308]
+                    failure, issues = "RUNTIME_ARGUMENT_FAILURE", []
                 elif report["runtime_output_kind"] == "NATIVE_CRASH_REPORT":
-                    failure, issues = "NATIVE_RUNTIME_CRASH", [308]
+                    failure, issues = "NATIVE_RUNTIME_CRASH", []
                 elif report["runtime_output_kind"] == "DISPATCH_MISS":
-                    failure, issues = "UNRESOLVED_DISPATCH_TARGET", [118]
+                    failure, issues = "UNRESOLVED_DISPATCH_TARGET", []
                 elif report["runtime_output_kind"] == "SEMANTIC_BOUNDARY":
-                    failure, issues = "RUNTIME_SEMANTIC_BOUNDARY", [308]
+                    failure, issues = "RUNTIME_SEMANTIC_BOUNDARY", []
                 elif report["runtime_output_kind"] == "VIDEO_UNAVAILABLE":
-                    failure, issues = "HEADLESS_UNAVAILABLE", [308]
+                    failure, issues = "HEADLESS_UNAVAILABLE", []
                     report["exit_classification"] = "HEADLESS_UNAVAILABLE"
                 else:
-                    failure, issues = "LAUNCH_FAILED", [308]
+                    failure, issues = "LAUNCH_FAILED", []
                 fail_stage(report, "launch", failure, issues,
                               int((time.perf_counter() - started) * 1000))
         except subprocess.TimeoutExpired:
@@ -9109,7 +9109,7 @@ def _bringup_launch(st):
             failure = ("LAUNCH_TIMEOUT_PRESENTING"
                        if report["time_limit"]["state"] == "PRESENTING"
                        else "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
-            fail_stage(report, "launch", failure, [308],
+            fail_stage(report, "launch", failure, [],
                           int((time.perf_counter() - started) * 1000))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         # A package that cannot be launched (its executable missing, a damaged package.json
@@ -9118,17 +9118,13 @@ def _bringup_launch(st):
         # ValueError.
         print(f"LAUNCH_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         report["exit_classification"] = "EXITED_NONZERO"
-        fail_stage(report, "launch", "LAUNCH_FAILED", [308],
+        fail_stage(report, "launch", "LAUNCH_FAILED", [],
                       int((time.perf_counter() - started) * 1000))
 
 
 def _bringup_finish(st: Any) -> int:
     """Write the report and return the exit code."""
     report, report_path = st.report, st.report_path
-    # Experimental intake has its own preflight check. For an import stop, the top-level
-    # issues already describe the import evidence; intake alone is not another blocker.
-    if not st.metadata.matched_profile and report["failure_class"] != "UNSUPPORTED_IMPORT":
-        _update_issues(report, [308])
     report_written = _write_bringup_report(report, report_path)
     print(_bringup_human_summary(report))
     if not report_written:
@@ -9301,7 +9297,7 @@ def _bringup_capture_rounds(st: Any) -> int:
             # PACKAGE_CODE_CAPTURE_INVALID: a capture is damaged or misnamed. Either way this
             # round's codegen cannot translate the folder.
             print(f"{exc.code}: {exc}", file=sys.stderr)
-            st.fail_stage(st.report, "codegen", "CODEGEN_FAILED", [308], 0)
+            st.fail_stage(st.report, "codegen", "CODEGEN_FAILED", [], 0)
             return _bringup_finish(st)
         # The package build's preflight takes them as given (_package_code_captures) and puts
         # them in its codegen arguments (_run_package_stages).

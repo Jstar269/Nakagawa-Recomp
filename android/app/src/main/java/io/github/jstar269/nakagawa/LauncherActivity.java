@@ -1115,7 +1115,10 @@ public class LauncherActivity extends SDLActivity {
         synchronized (sWaitLock) {
             sClosing = false;
         }
-        NakagawaHost.holdHandheldLandscape(this);
+        // Only the starting window follows the activity behind us. Let phones turn again.
+        if (!NakagawaHost.holdHandheldLandscape(this)) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
         if (Build.VERSION.SDK_INT >= 31)
             getSplashScreen().setOnExitAnimationListener(view -> mSplash.hold(view::remove));
         NakagawaHost.prepare(this);

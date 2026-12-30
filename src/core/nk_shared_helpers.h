@@ -284,8 +284,12 @@ static inline void nk_shared_event_write(FILE *stream, bool fresh_line, const ch
 }
 
 static inline void nk_shared_relayed_stop(const char *boundary, unsigned issue) {
-    nk_shared_event_write(stderr, true,
-        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u", boundary, issue);
+    if (issue)
+        nk_shared_event_write(stderr, true,
+            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u", boundary, issue);
+    else
+        nk_shared_event_write(stderr, true,
+            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s", boundary);
 }
 
 /* Writes the formatted line to stderr_stream and, when SR_BOOT_EVENT_FILE names a file and the

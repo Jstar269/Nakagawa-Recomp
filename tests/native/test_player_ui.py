@@ -9882,7 +9882,7 @@ class NativePlayerUiTests(unittest.TestCase):
         if os.name != "nt":
             self.assertNotIn(self.SETTINGS_ACHIEVEMENTS, trail)
             self.assertEqual(
-                said, [catalog_text("SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE")],
+                said, [catalog_text("SHARED_ACHIEVEMENTS_SIGN_IN_UNAVAILABLE")],
                 "no credential store here: the row is its reason, and nothing is asked")
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
@@ -16534,6 +16534,16 @@ class NativePlayerUiTests(unittest.TestCase):
         return any(frame["next_route"] == self.UPDATE_QUESTION_VIEW[1] and
                    int(frame["script_step"]) == last for frame in frames)
 
+    def test_update_question_follows_the_start_picture(self) -> None:
+        run, _, requests, _ = self.update_question_run(
+            "WAIT_MS=2000", env_extra={"NK_UI_TEST_START_PICTURE": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        shown = [frame["next_route"] for frame in frames if frame["presented"] == "1"]
+        self.assertEqual(shown[0], "0")
+        self.assertEqual(next(route for route in shown if route != "0"), self.UPDATE_QUESTION_VIEW[1])
+        self.assertEqual(requests, [])
+
     def test_update_question_yes_turns_the_check_on_and_checks_now(self) -> None:
         """#5840: nothing connects while the question waits; Yes, by mouse, touch, keyboard alone
         or controller alone, asks GitHub once, now."""
@@ -16648,6 +16658,7 @@ class NativePlayerUiTests(unittest.TestCase):
         the runs that name a page."""
         for name, kwargs in {
             "on already": {"settings": {**self.NICKNAME_ANSWERED, "check_updates_at_start": True}},
+            "empty library": {"extra_args": ("--empty",)},
             "no way to check": {"env_extra": {"NK_UI_TEST_NO_UPDATE_CHECK": "1"}},
             "a library run": {"view": "library"},
             "a nickname run": {"view": "nickname-prompt"},
@@ -18609,8 +18620,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(report.group(1), "1", "the report did not reach the clipboard")
         for field in ("Nakagawa Recomp v", "Problem: Game stopped early",
                       "Code: RUNTIME_SEMANTIC_BOUNDARY",
-                      "Reason: Stopped at unsupported-import-scenetadhocinit",
-                      "tracked in issue 1139", "Last boot events:",
+                      "Reason: Stopped at unsupported-import-scenetinetinit",
+                      "tracked in issue 4323", "Last boot events:",
                       "BOOT_EVENT phase=stop reason=semantic-boundary"):
             self.assertIn(field, report.group(2))
         frames = copied["frames"]
@@ -18641,19 +18652,19 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         disc = frames[0]["selected_disc"]
         repo = "https://github.com/Jstar269/nakagawa-recomp"
-        # An unsupported ad hoc import leads with its issue, #1139.
+        # An unsupported infrastructure import leads with its issue, #4323.
         self.assertEqual(len(urls), 3, stdout)
-        self.assertEqual(urls[0], f"{repo}/issues/1139")
+        self.assertEqual(urls[0], f"{repo}/issues/4323")
         report = urlsplit(urls[1])
         self.assertEqual(f"{report.scheme}://{report.netloc}{report.path}",
                          f"{repo}/discussions/new")
         query = parse_qs(report.query)
         self.assertEqual(query["category"], ["compatibility-reports"])
         self.assertTrue(query["title"][0].endswith(
-            f"({disc}): stopped at unsupported-import-scenetadhocinit"), query["title"])
+            f"({disc}): stopped at unsupported-import-scenetinetinit"), query["title"])
         body = query["body"][0]
         for line in (f"- Disc ID: {disc}\n", "- Nakagawa: v",
-                     "- Problem: stopped at unsupported-import-scenetadhocinit\n",
+                     "- Problem: stopped at unsupported-import-scenetinetinit\n",
                      "### What I did\n", "### What I saw\n"):
             self.assertIn(line, body)
         self.assertLessEqual(len(urls[1]), 2000)

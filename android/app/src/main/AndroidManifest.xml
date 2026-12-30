@@ -89,6 +89,7 @@
         <activity
             android:name=".LauncherActivity"
             android:theme="@style/LauncherStart"
+            android:screenOrientation="behind"
             android:label="@string/launcher_label"
             android:exported="true"
             android:launchMode="singleTop"
@@ -112,6 +113,7 @@
              runtime in the same process. Fixed handhelds keep their own rotation. -->
         <activity
             android:name=".TitleActivity"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"
@@ -124,6 +126,7 @@
              launcher starts one of the three, the same one each time on a device. -->
         <activity
             android:name=".TitleActivity$Landscape"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"
@@ -132,6 +135,7 @@
             android:preferMinimalPostProcessing="true" />
         <activity
             android:name=".TitleActivity$ReverseLandscape"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"

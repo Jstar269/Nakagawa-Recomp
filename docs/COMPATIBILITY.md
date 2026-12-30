@@ -320,6 +320,9 @@ middle pair when the count is even. For p95, sort the intervals and use rank
 
 ## Whole library
 
+The issue links in the dated table below are historical. Use **Report this game** on the stop card
+when it has no current link.
+
 The maintainer builds a whole library of their own discs with `tools/library_build.py` (see
 [Building a whole collection](#building-a-whole-collection)), and `tools/compat_table.py` turns that private record
 into the summary below. The summary holds counts only: no titles, disc IDs, file names or hashes. The tool refuses

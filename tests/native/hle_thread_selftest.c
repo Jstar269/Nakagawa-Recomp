@@ -2706,7 +2706,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         if (ev) fclose(ev);
         events[got] = '\0';
         expect(count_occurrences(events, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                                         "boundary=libfont-startup-unavailable issue=299\n") == 4,
+                                         "boundary=libfont-startup-unavailable\n") == 4,
                "each libfont stop writes the player's semantic-boundary event line");
     }
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
@@ -16717,11 +16717,11 @@ static void test_net_apctl_lifecycle_without_network(void) {
                                                     "disconnected Inet stack with WLAN on (UNMEASURED); "
                                                     "the run stops here (#4323)"),
            "Apctl: a network import's named stop cites the offline infrastructure issue, not #308");
-    expect(hle_import_stop_issue("sceNetAdhocInit") == 1139u && hle_import_stop_issue("sceNetInetSocket") == 4323u &&
+    expect(hle_import_stop_issue("sceNetAdhocInit") == 0u && hle_import_stop_issue("sceNetInetSocket") == 4323u &&
                hle_import_stop_issue("sceHttpInit") == 4323u && hle_import_stop_issue("sceSslInit") == 4323u &&
-               hle_import_stop_issue("sceUtilityNetconfInitStart") == 308u &&
-               hle_import_stop_issue("sceKernelAllocMemoryBlock") == 308u && hle_import_stop_issue(NULL) == 308u,
-           "Apctl: import stops cite ad hoc #1139, other network #4323 and everything else #308");
+               hle_import_stop_issue("sceUtilityNetconfInitStart") == 0u &&
+               hle_import_stop_issue("sceKernelAllocMemoryBlock") == 0u && hle_import_stop_issue(NULL) == 0u,
+           "Apctl: only infrastructure stops cite #4323");
 
     expect(resolver_test_start_inet_stack(), "Apctl: the offline utility, Net and Inet startup");
     const uint32_t pool = sr_hle_test_net_pool_uid();
@@ -110435,7 +110435,7 @@ static void test_aot_return_boundary_nonlocal_return(void) {
         if (ev) fclose(ev);
         events[got] = '\0';
         expect(strstr(events, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                              "boundary=aot-return-target-mismatch issue=1034") != NULL,
+                              "boundary=aot-return-target-mismatch\n") != NULL,
                "AOT nonlocal return: the refused return writes the player's stop event");
     }
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
@@ -111200,7 +111200,7 @@ static void test_aot_null_thread_entry(const char *self) {
     size_t got = ev ? fread(events, 1, sizeof(events) - 1u, ev) : 0u;
     if (ev) fclose(ev);
     events[got] = '\0';
-    expect(strstr(events, "boundary=null-code-pointer issue=1375") != NULL,
+    expect(strstr(events, "boundary=null-code-pointer\n") != NULL,
            "null thread entry: the stop records its boot event naming #1375");
     remove(events_path);
 

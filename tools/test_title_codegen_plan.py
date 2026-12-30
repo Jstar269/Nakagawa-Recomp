@@ -1798,7 +1798,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
         plan = self.plan(manifest, module_dir=None)
         self.assertFalse(any(arg.startswith("--extra-elf=") for arg in plan["commands"]["codegen"]))
 
-    def test_missing_import_boundary_points_to_open_product_issue(self) -> None:
+    def test_untracked_import_boundary_has_no_issue(self) -> None:
         base = self.synthetic["executable"]["base"]
         elf_bytes, _stub = build_synthetic_import_prx(b"sceUntrackedSynthetic", base)
         with tempfile.TemporaryDirectory(prefix="title_codegen_missing_import_") as temp_dir:
@@ -1817,7 +1817,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
             "name": None,
             "classification": "missing",
             "status": "in the works",
-            "tracking_issue": 308,
+            "tracking_issue": None,
         }])
 
     def test_ad_hoc_play_imports_are_counted_for_the_player(self) -> None:

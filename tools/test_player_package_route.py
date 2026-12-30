@@ -3668,7 +3668,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 ]
                 failure = next(event for event in events if event["status"] == "FAIL")
                 self.assertEqual(failure["message"], message)
-                self.assertIn(f"{boundary} (#308, in the works)", failure["detail"])
+                self.assertIn(f"{boundary}:", failure["detail"])
                 self.assertEqual(stderr.getvalue(), f"Package build refused: {message}\n")
                 self.assertNotRegex(stderr.getvalue(), r"#\d+")
                 self.assertFalse((user_root / "packages" / DISC_ID).exists())
@@ -3716,10 +3716,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         failure = next(event for event in events if event["status"] == "FAIL")
         self.assertEqual(failure["message"], expected_message)
         self.assertIn(
-            "GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE (#308, in the works)",
+            "GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE:",
             failure["detail"],
         )
-        self.assertIn("GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE (#308, in the works)",
+        self.assertIn("GENERIC_EXPERIMENTAL_PROFILE_UNAVAILABLE:",
                       log_path.read_text(encoding="utf-8"))
         self.assertEqual(
             stderr.getvalue(), f"Package build refused: {expected_message}\n"
@@ -3861,7 +3861,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(failure["message"], expected_message)
         self.assertEqual(
             failure["detail"],
-            "EXPERIMENTAL_CODEGEN_PROFILE_MISSING (#730, in the works): "
+            "EXPERIMENTAL_CODEGEN_PROFILE_MISSING: "
             "codegen_profile is absent from a non-default experimental profile",
         )
         self.assertIn(failure["detail"], log_path.read_text(encoding="utf-8"))

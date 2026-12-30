@@ -2191,8 +2191,7 @@ static const char *dispatch_validated_boundary_name(const char *boundary) {
     return boundary;
 }
 
-/* Every semantic stop names the public issue that tracks lifting it, so the event
- * line keeps one shape for every parser. */
+/* Only a stop with an open tracker carries an issue number. */
 static void dispatch_record_semantic_stop_issue(const char *boundary, unsigned issue) {
     if (!boundary || !boundary[0]) return;
 #if defined(_WIN32)
@@ -2206,9 +2205,12 @@ static void dispatch_record_semantic_stop_issue(const char *boundary, unsigned i
     /* Start a relayed event on its own line even after partial game output (#3750). */
     const int relayed = nk_shared_output_relayed_env();
     char line[192];
-    const int length = snprintf(line, sizeof line,
-            "%sBOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            relayed ? "\n" : "", dispatch_validated_boundary_name(boundary), issue);
+    const char *name = dispatch_validated_boundary_name(boundary);
+    const int length = issue
+        ? snprintf(line, sizeof line, "%sBOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                   relayed ? "\n" : "", name, issue)
+        : snprintf(line, sizeof line, "%sBOOT_EVENT phase=stop reason=semantic-boundary boundary=%s\n",
+                   relayed ? "\n" : "", name);
     if (length <= 0 || (size_t)length >= sizeof line) return;
 #if defined(_WIN32)
     /* The player's path comes in a Unicode environment (sched_record_deadlock_stop). */
@@ -2227,7 +2229,7 @@ static void dispatch_record_semantic_stop_issue(const char *boundary, unsigned i
 }
 
 static void dispatch_record_semantic_stop(const char *boundary) {
-    dispatch_record_semantic_stop_issue(boundary, 308u);
+    dispatch_record_semantic_stop_issue(boundary, 0u);
 }
 
 /* One stop has one name, its first (#5913). A stop whose fatal flow is still pending returns
@@ -2271,7 +2273,7 @@ static void dispatch_report_host_stack_boundary(int result) {
     /* TAIL transfers do not consume host stack (#855); this boundary bounds guest
      * CALL depth, dispatched or direct (sr_host_stack_entry_slow), and interpreter<->AOT
      * crossings, which do nest. */
-    dispatch_record_semantic_stop_issue(boundary, 855u);
+    dispatch_record_semantic_stop_issue(boundary, 0u);
 }
 
 /* A generated body that makes direct calls found its frame outside sr_host_stack_window
@@ -2319,8 +2321,8 @@ void sr_host_stack_entry_slow(uint32_t entry, uintptr_t frame) {
  * its link write and delay slot, and the dispatch table and dispatch core stay keyed on
  * the address alone. On hardware the fetch from address 0 faults; here the run stops. */
 static void dispatch_record_null_code_pointer(void) {
-    fprintf(stderr, "  SEMANTIC_BOUNDARY: null-code-pointer; see #1375\n");
-    dispatch_record_semantic_stop_issue("null-code-pointer", 1375u);
+    fprintf(stderr, "  SEMANTIC_BOUNDARY: null-code-pointer; not supported yet\n");
+    dispatch_record_semantic_stop_issue("null-code-pointer", 0u);
     dump_dispatch_trace();
 }
 
@@ -2372,8 +2374,8 @@ void sr_null_data_pointer(uint32_t address, const char *function) {
             "address ra=0x%08" PRIx32 " sp=0x%08" PRIx32 " uid=0x%" PRIx32 "\n",
             function, address, s_cpu ? s_cpu->r[31] : 0u, s_cpu ? s_cpu->r[29] : 0u,
             sched_current_uid());
-    fprintf(stderr, "  SEMANTIC_BOUNDARY: null-data-pointer; see #363\n");
-    dispatch_record_semantic_stop_issue("null-data-pointer", 363u);
+    fprintf(stderr, "  SEMANTIC_BOUNDARY: null-data-pointer; not supported yet\n");
+    dispatch_record_semantic_stop_issue("null-data-pointer", 0u);
     dump_dispatch_trace();
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0u, address, 0u);
     fflush(stderr);
@@ -2491,7 +2493,7 @@ static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
     free(file);
     if (exists || written)
         fprintf(stderr, "  CODE_CAPTURE: %s %s [0x%08" PRIx32 ",0x%08" PRIx32 ") target=0x%08" PRIx32
-                "; translate it with tools/code_capture.py (#1933)\n",
+                "; translate it with tools/code_capture.py\n",
                 exists ? "already holds" : "wrote", s_code_capture_last, lo, hi, target);
     else
         fprintf(stderr, "  CODE_CAPTURE: failed; cannot write %s to the SR_CODE_CAPTURE folder\n",
@@ -2599,7 +2601,7 @@ static int dispatch_run_interp(
                     "continuation\n",
                     resume_pc - 8u, resume_pc, fault.address, fault.pc);
         }
-        dispatch_record_semantic_stop_issue("aot-return-target-mismatch", 1034u);
+        dispatch_record_semantic_stop_issue("aot-return-target-mismatch", 0u);
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fault.address;
         dispatch_note_pending_stop(s, "aot-return-target-mismatch");
@@ -2619,7 +2621,7 @@ static int dispatch_run_interp(
         dump_dispatch_trace();
         return (int)interp_result;
     }
-    fprintf(stderr, "  SEMANTIC_BOUNDARY: %s; in the works: #308\n",
+    fprintf(stderr, "  SEMANTIC_BOUNDARY: %s; not supported yet\n",
             dispatch_semantic_boundary_name(interp_result));
     /* mfic and mtic (Allegrex SPECIAL2 0x24 and 0x26: rt, and one rd field) reach the CPU's
      * interrupt-enable word. PSP-CPU-EDGES-001 measured it in kernel mode: one state with
@@ -2629,7 +2631,7 @@ static int dispatch_run_interp(
     if (fault.opcode_valid && (fault.opcode & 0xFFE007FDu) == 0x70000024u)
         fprintf(stderr,
                 "  INTERRUPT_WORD: %s at 0x%08" PRIx32 " is kernel code's access to the "
-                "interrupt-enable word, measured (PSP-CPU-EDGES-001) but not modelled (#5476)\n",
+                "interrupt-enable word, measured (PSP-CPU-EDGES-001) but not modelled\n",
                 (fault.opcode & 2u) ? "mtic" : "mfic", fault.pc);
     if (interp_result == SR_GUEST_INTERP_NOT_EXECUTABLE) {
         const char *module_name = NULL;
@@ -2654,7 +2656,7 @@ static int dispatch_run_interp(
  * out, and that is the same stop. */
 static void aot_return_stop(CpuState *s, const char *boundary, uint32_t call_pc) {
     if (s->flow_kind == SR_FLOW_FATAL) return;
-    dispatch_record_semantic_stop_issue(boundary, 1034u);
+    dispatch_record_semantic_stop_issue(boundary, 0u);
     s->flow_kind = SR_FLOW_FATAL;
     s->flow_target = call_pc;
     dispatch_note_pending_stop(s, boundary);
@@ -3296,7 +3298,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
                 "; stopping before the AOT continuation\n",
                 boundary->resume_pc - 8u, boundary->resume_pc, actual_target);
     }
-    dispatch_record_semantic_stop_issue("aot-return-target-mismatch", 1034u);
+    dispatch_record_semantic_stop_issue("aot-return-target-mismatch", 0u);
     s->flow_kind = SR_FLOW_FATAL;
     s->flow_target = actual_target;
     dispatch_note_pending_stop(s, "aot-return-target-mismatch");

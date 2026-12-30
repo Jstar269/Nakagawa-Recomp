@@ -3324,7 +3324,7 @@ def effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
             # plain text below, so its output for a body that reached data does not change.
             name = "mtic" if w & 2 else "mfic"
             raise Unsupported(f"{name} (interrupt-enable word; measured by PSP-CPU-EDGES-001, "
-                              f"not modelled, #5476) at 0x{addr:08x}")
+                              f"not modelled) at 0x{addr:08x}")
         raise Unsupported(f"opcode 0x{op:02x} at 0x{addr:08x}")
     return handler(addr, w, options, delay_branch_pc)
 
@@ -8250,13 +8250,13 @@ def _command_line_parser():
     flag("--stack-census", "run the dynamic stack census (implies --cfg-gate)")
     value("--symbol-map", "guest symbol map naming functions and sites")
     flag("--name-imports", "name each import stub after the function its NID imports")
-    value("--backend", "c (default) or llvm (#330)")
+    value("--backend", "c (default) or llvm")
     value("--miss-seeds", "a dispatch-miss seed list (tools/miss_seeds.py): extra function entries")
     parser.add_argument("--code-capture-list", action="append", default=[], metavar="FILE",
                         help="a UTF-8 list of captures, one full file path per line")
     parser.add_argument("--code-capture", action="append", default=[], metavar="PATH",
                         help="a code capture a run wrote (SR_CODE_CAPTURE), or a folder of them "
-                             "(tools/code_capture.py, #1933)")
+                             "(tools/code_capture.py)")
     parser.add_argument("--omit-aot", action="append", default=[], metavar="ADDR[,ADDR...]",
                         help="leave these entries to the dispatcher instead of direct C calls")
     value("--enhancement-package", "enhancement package to apply")
@@ -8269,7 +8269,7 @@ def _command_line_parser():
     flag("--lle-cpu", "LLE CPU mode: SYSCALL/BREAK raise guest exceptions")
     flag("--lle-import-seam", "route import stubs through sr_import_call")
     flag("--stale-detect", "TD-27 stale-code detection")
-    flag("--promote-registers", "#284 register promotion")
+    flag("--promote-registers", "register promotion")
     flag("--state-resume", "#2172 resume points for direct save states")
     flag("--nan-trap", "SR_NAN_TRAP result checks")
     return parser
@@ -8421,14 +8421,14 @@ def _refuse_offset0_pointers(images):
         except (OSError, prx_reloc_model.RelocationModelError) as exc:
             raise _Refusal(
                 2, f"codegen: {image_path}: cannot tell a pointer to module offset 0 from a "
-                   f"null code pointer at base 0x{image_base or 0:08x} (#1375): {exc}\n") from None
+                   f"null code pointer at base 0x{image_base or 0:08x}: {exc}\n") from None
         if offset0_sites:
             listed = ", ".join(f"{kind} at 0x{site:08x}" for site, kind in offset0_sites[:8])
             more = f" and {len(offset0_sites) - 8} more" if len(offset0_sites) > 8 else ""
             raise _Refusal(
                 2, f"codegen: {image_path}: relocations take the address of module offset 0 "
                    f"({listed}{more}), which a module placed at base 0 cannot tell from a null "
-                   "code pointer (#1375); place it at a nonzero base\n")
+                   "code pointer; place it at a nonzero base\n")
 
 
 def _cfg_report_and_gate(elf, analyzed, ranges, extra_spans, cfg_report_path, cfg_gate,
@@ -9516,7 +9516,7 @@ def _translate(argv):
         if backend != "llvm":
             return text
         if options.null_page_guard:
-            llvm_fallbacks.append((a, "the LLVM backend has no null-page guard (#363)"))
+            llvm_fallbacks.append((a, "the LLVM backend has no null-page guard"))
             return text
         try:
             body = codegen_llvm.lower(sys.modules[__name__], image, a, image_ranges, image_known,

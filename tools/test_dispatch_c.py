@@ -205,10 +205,10 @@ class TestDispatchWiring(unittest.TestCase):
         self.assertIn("test_historical_target_shapes_fail_closed", isolation)
 
     def test_rejections_name_the_semantic_boundary_and_tracker(self):
-        self.assertIn("SEMANTIC_BOUNDARY: %s; in the works: #308", RECOMP_C)
+        self.assertIn("SEMANTIC_BOUNDARY: %s; not supported yet", RECOMP_C)
         self.assertIn('return "target-not-executable";', RECOMP_C)
         self.assertIn('getenv("SR_BOOT_EVENT_FILE")', RECOMP_C)
-        # One recorder shapes every stop line; each stop names the issue that tracks lifting it.
+        # One recorder shapes every stop line; the issue is optional.
         self.assertIn(
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u",
             RECOMP_C,
@@ -217,8 +217,8 @@ class TestDispatchWiring(unittest.TestCase):
         recorder = _strip_comments(RECOMP_C).split(
             "static void dispatch_record_semantic_stop_issue(", 1)[1].split("\n}\n", 1)[0]
         self.assertNotRegex(recorder, r"\b(?:_?w?fopen|fprintf|malloc|calloc)\s*\(")
-        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 308u);", RECOMP_C)
-        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 855u);", RECOMP_C)
+        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 0u);", RECOMP_C)
+        self.assertIn('dispatch_record_semantic_stop_issue("resume-fault", 2172u);', RECOMP_C)
         self.assertIn(
             "dispatch_record_semantic_stop(dispatch_semantic_boundary_name(interp_result));",
             RECOMP_C,
@@ -326,14 +326,14 @@ class ZeroBasedOffsetZeroPointers(unittest.TestCase):
                 rc = self.codegen.main(["codegen.py", str(image), str(Path(tmp) / "out.c"),
                                         "--base=0"])
             self.assertEqual(rc, 2)
-            self.assertIn("#1375", stderr.getvalue())
+            self.assertNotIn("#1375", stderr.getvalue())
             self.assertIn(f"word32 at 0x{addrs[0]:08x}", stderr.getvalue())
             self.assertFalse((Path(tmp) / "out.c").exists())
 
     def test_runtime_refuses_computed_null_at_the_transfer(self):
         code = _strip_comments(RECOMP_C)
         self.assertIn("void sr_null_code_pointer(CpuState *s, uint32_t transfer_pc)", code)
-        self.assertIn('dispatch_record_semantic_stop_issue("null-code-pointer", 1375u);', code)
+        self.assertIn('dispatch_record_semantic_stop_issue("null-code-pointer", 0u);', code)
         self.assertIn('case SR_GUEST_INTERP_NULL_CODE_POINTER: return "null-code-pointer";', code)
         self.assertIn("#1375", DISPATCH_H)
         self.assertNotIn("#20/#45", DISPATCH_H)

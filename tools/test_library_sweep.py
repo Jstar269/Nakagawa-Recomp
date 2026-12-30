@@ -46,7 +46,7 @@ def _write_iso(root: Path, name: str, disc_id: str, title: str) -> Path:
 def _bringup_report(*, failure: str = "UNSUPPORTED_IMPORT") -> dict:
     return {
         "failure_class": failure,
-        "issue_numbers": [308] if failure != "NONE" else [],
+        "issue_numbers": [],
         "stages": {
             "inspect": {"status": "PASS"},
             "prepare_import": {"status": "PASS"},
@@ -857,7 +857,7 @@ class LibrarySweepTests(unittest.TestCase):
         failure_row = {
             **_sweep_row("analyze"),
             "boundary_code": "ANALYZER_INTERNAL_ERROR",
-            "issue_numbers": [308],
+            "issue_numbers": [],
             "stopped_at_stage": "analyze",
             "stage_duration_ms": {**durations, "analyze": 1200},
         }
@@ -1238,10 +1238,9 @@ class LibrarySweepTests(unittest.TestCase):
         # input boundary is the saved JSON. Matching issue sets use the same consumer path.
         cases = (
             ("infrastructure", [4323], "#4323"),
-            ("adhoc", [1139], "#1139"),
-            ("unrelated-or-legacy", [308], "#308"),
-            ("mixed", [308, 1139, 4323], "#308, #1139, #4323"),
+            ("adhoc", [], "no issue: propose one"),
         )
+        self.assertEqual(library_sweep._issue_numbers({"issue_numbers": [308, 1139, 4323]}), [4323])
         for case, issues, tracking in cases:
             with self.subTest(case=case):
                 report = nk_cli.new_bringup_report()

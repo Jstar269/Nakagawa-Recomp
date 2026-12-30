@@ -5910,6 +5910,7 @@ void player_app_toggle_update_check_at_start(PlayerApp *app);
 /* Discord status (#2259). The switch stays off while nk_discord_available() is false. */
 void player_app_toggle_discord_presence(PlayerApp *app);
 /* RetroAchievements is a separate opt-in, not the reserved network_mode setting. */
+const char *player_achievements_unavailable(void);
 void player_app_set_achievements_enabled(PlayerApp *app, bool enabled);
 /* RetroAchievements' consent card (#1316) is the only way to turn it on: the Achievements switch
    opens it, and nothing is enabled, created or sent while it is open. False (and a status that
