@@ -21984,6 +21984,23 @@ static void test_a_listing_that_breaks_is_no_answer(void) {
     removal_test_tree(folder, "one.json", 1u);
     removal_test_tree(folder, "two.json", 1u);
     assert(nk_platform_list_files(folder, listing_test_count, &seen) && seen == 2);
+#if defined(__linux__)
+    /* With read permission alone, readdir works but lstat needs search permission. */
+    int fd = open(folder, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0 && fchmod(fd, 0400) == 0);
+    if (faccessat(fd, ".", X_OK, 0) != 0) {
+        seen = 0;
+        assert(!nk_platform_list_files(folder, listing_test_count, &seen) && seen == 0);
+    }
+    assert(fchmod(fd, 0700) == 0 && close(fd) == 0);
+    /* The directory fits, but appending either file name exceeds PATH_MAX. */
+    char padded[4091];
+    memset(padded, '/', sizeof padded);
+    memcpy(padded, folder, strlen(folder));
+    padded[sizeof padded - 1] = '\0';
+    seen = 0;
+    assert(!nk_platform_list_files(padded, listing_test_count, &seen) && seen == 0);
+#endif
     seen = 0;
     nk_platform_test_break_listing("broken");
     assert(!nk_platform_list_files(folder, listing_test_count, &seen) && seen == 1);

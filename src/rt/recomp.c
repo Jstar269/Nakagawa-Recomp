@@ -2675,6 +2675,7 @@ typedef struct SrSuspendedStack {
     struct SrSuspendedStack *next;
     CpuState *state;
     size_t count;
+    uint32_t min_sp, max_sp;  /* bounds on saved resume SPs from here to the end */
     struct { uint32_t pc, sp; } calls[];  /* outermost first, like the live records */
 } SrSuspendedStack;
 
@@ -2846,6 +2847,8 @@ failed:
     return 1;
 }
 
+static SrSuspendedStack **saved_call(CpuState *s, uint32_t sp);
+
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc) {
     if (sr_aot_return_boundary_depth == sr_aot_return_boundary_capacity &&
@@ -2859,6 +2862,13 @@ int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
     boundary->has_resume_pc = has_resume_pc != 0u;
     boundary->observed_target = 0u;
     boundary->call_sp = s->r[29];
+    /* An alloca before jalr can look like a stack switch. A fresh call at the
+     * saved SP supersedes that continuation before either lane can resume it. */
+    if (suspended && boundary->call_sp >= suspended->min_sp && boundary->call_sp <= suspended->max_sp &&
+        has_resume_pc && !sr_guest_lane_hold.held && !sr_aot_return_boundary_scopes_live) {
+        SrSuspendedStack **link = saved_call(s, boundary->call_sp);
+        if (link) drop_stack(link);
+    }
     boundary->dispatch_owned = 0u;
     boundary->unwinding = 0u;
     boundary->resume_sp = 0u;
@@ -2915,8 +2925,8 @@ static size_t switched_stack(size_t first, size_t depth, uint32_t sp) {
     return (MEM_R32(pc) & 0xfc1fffffu) == 0x0000f809u ? first : 0;  /* jalr $ra, rs */
 }
 
-/* Reusing a stack top supersedes its old calls. Do this lazily at the first
- * nonlocal return, before any lookup, so ordinary calls pay nothing. The
+/* Reusing a stack top supersedes its old calls. Check the outermost SP
+ * lazily at the first nonlocal return, before any lookup. The
  * just-popped call includes Load at the top of a body that finished. */
 static void forget_reused_stacks(CpuState *s) {
     if (sr_aot_return_boundary_scopes_live || sr_guest_lane_hold.held) return;
@@ -3092,6 +3102,10 @@ static int suspend_stack(CpuState *s, size_t first, size_t depth) {
         saved->calls[i].sp = call->call_sp;
     }
     saved->next = suspended;
+    /* Removing a later record can only leave these bounds wider than needed. */
+    const uint32_t sp = saved->calls[count - 1u].sp;
+    saved->min_sp = suspended && suspended->min_sp < sp ? suspended->min_sp : sp;
+    saved->max_sp = suspended && suspended->max_sp > sp ? suspended->max_sp : sp;
     suspended = saved;
     return 1;
 }

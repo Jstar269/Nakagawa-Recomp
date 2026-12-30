@@ -4724,6 +4724,29 @@ class GeneratedCallDepthTests(unittest.TestCase):
                     self.assertEqual(fields.get("v0"), v0, output)
                     self.assertEqual(fields.get("v1"), _PROBE_SP, output)
 
+    def test_longjmp_reuses_an_abandoned_call_frame(self):
+        # #1935 and docs/ARCHITECTURE.md (PR #127). F allocates 16 before
+        # calling G, then saves a fresh context at G's old longjmp call site.
+        for indirect in (False, True):
+            words = list(_longjmp_through_a_computed_call())
+            words[8] = _i(5, _V0, 0, (0x1090 - 0x1024) // 4)
+            words[10:14] = [_addiu(_SP, _SP, -16), _ori(_T9, 0, 0x104C),
+                            _jalr(_T9) if indirect else _jal(0x104C), _addiu(_A0, _SP, 32)]
+            words.extend([
+                _addiu(_SP, _SP, -48), _NOP,
+                _jal(0x1068), _addiu(_A0, _SP, 0x10),
+                _i(5, _V0, 0, 3), _NOP,
+                _jal(0x1078), _addiu(_A1, 0, 9),
+                _j(0x103C), _addiu(_SP, _SP, 48),
+            ])
+            for args in ((), ("--omit-aot=0x00001078",)):
+                with self.subTest(indirect=indirect, args=args):
+                    _, [(rc, output, fields)] = self._probe(tuple(words), (0,), codegen_args=args)
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("fatal"), 0, output)
+                    self.assertEqual(fields.get("v0"), 0x109, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+
     def test_a_longjmp_from_a_native_callee_of_a_computed_call_reaches_the_setjmp_frame(self):
         # F calls native G through `jalr $t9`, a generated dispatch site, and G's longjmp
         # returns into F's setjmp call. Natively the unwind passes the site and F's setjmp

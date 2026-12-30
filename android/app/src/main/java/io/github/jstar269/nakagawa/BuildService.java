@@ -229,9 +229,11 @@ public final class BuildService extends Service {
             // Android can hide a live build's stat file (#6317).
             try {
                 Os.kill(mProcess, 0);
-                exited = false;
+                exited = LauncherActivity.childExitedWithoutReaping(mProcess);
             } catch (ErrnoException e) {
                 exited = e.errno == OsConstants.ESRCH;
+            } catch (UnsatisfiedLinkError unavailable) {
+                exited = false;
             }
         }
         if (exited) {

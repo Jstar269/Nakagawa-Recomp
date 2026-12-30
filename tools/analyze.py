@@ -3081,13 +3081,13 @@ def _seed_overlay_methods(d, shadow, code_candidates):
 
     def method_size(addr):
         # Check the whole body including the slot. Never trace past it into data.
-        if addr in code_candidates or addr + 4 in d.functions:
+        if addr in code_candidates or addr + 4 in code_candidates or addr + 4 in d.functions:
             return 0
         first, second = word_at(addr), word_at(addr + 4)
         if first == 0x03E00008 and (second == 0 or result(second)):
             return 8
         if (result(first) and second == 0x03E00008 and word_at(addr + 8) == 0
-                and addr + 8 not in d.functions):
+                and addr + 8 not in code_candidates and addr + 8 not in d.functions):
             return 12
         return 0
 
@@ -3096,9 +3096,9 @@ def _seed_overlay_methods(d, shadow, code_candidates):
     for site, target in _iter_code_words(d.elf, [(lo, hi)]):
         if site in d.covered or site in blocked or target & 3 or not lo <= target < site:
             continue
-        if target in frames:
+        if target in d.functions:
             pointers[site] = target
-        elif target not in d.functions and (size := method_size(target)) and target + size <= site:
+        elif (size := method_size(target)) and target + size <= site:
             pointers[site] = target
             sizes[target] = size
 
@@ -3130,7 +3130,7 @@ def _seed_overlay_methods(d, shadow, code_candidates):
                     seen.add(site)
                 site += stride
             if len(run & frames) >= 2:
-                methods = run - frames
+                methods = run - d.functions
                 named.update(methods)
                 adjacent.update(a for a in methods if a + sizes[a] in methods
                                 and a + sizes[a] not in d.covered)

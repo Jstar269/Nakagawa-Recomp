@@ -2539,6 +2539,14 @@ static void test_psmf_contract_fragmentation_and_malformed_rejection(void) {
             sr_psmf_producer_close(p);
             CHECK(sr_hle_test_psmf_stream_contract(round + stream, 2047u, 1u, "psmf-header-truncated", 0u),
                   "a header that is cut off is refused by name");
+            /* Apply the file reader's PSMF bounds to a repeated header (#4937). */
+            uint8_t bad[2052] = { 'P', 'S', 'M', 'F', [10] = 8, [2050] = 1, [2051] = 0xb9 };
+            CHECK(sr_hle_test_psmf_stream_contract(bad, sizeof bad, sizeof bad, "psmf-header-invalid", 0u),
+                  "a repeated header must declare a nonempty stream");
+            be32_at(bad + 12, 4u);
+            bad[0x81] = 120;  /* 0x82 + 120 descriptors exceeds 2048 bytes. */
+            CHECK(sr_hle_test_psmf_stream_contract(bad, sizeof bad, sizeof bad, "psmf-header-invalid", 0u),
+                  "the stream descriptors must fit in the repeated header");
             be32_at(round + stream + 8u, 4096u);
             CHECK(sr_hle_test_psmf_stream_contract(round + stream, 12u, 1u, "psmf-header-size", 0u),
                   "a header of another size is refused by name");

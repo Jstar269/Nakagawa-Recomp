@@ -1109,19 +1109,23 @@ bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
     DIR *handle = opendir(dir);
     if (!handle) return false;
     size_t listed = 0u;
+    bool complete = true;
     struct dirent *item;
     /* A name that starts with a dot is listed, as the Win32 backend lists it. */
     while ((item = listing_next(handle, dir, &listed)) != NULL) {
         char path[4096];
         int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
-        if (written < 0 || (size_t)written >= sizeof(path)) continue;
         struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (written < 0 || (size_t)written >= sizeof(path) || lstat(path, &st) != 0) {
+            complete = false;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
         if (!fn(item->d_name, ctx)) break;
     }
     const bool whole = item || errno == 0;
     closedir(handle);
-    return whole;
+    return complete && whole;
 }
 
 /* Count or report skipped entries only for strict walks. */
@@ -3910,6 +3914,18 @@ JNIEXPORT jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeSti
     (void)env;
     (void)cls;
     return (jint)android_stick_take((unsigned)launch);
+}
+
+/* A zombie still answers kill(pid, 0). Leave its status for the player's waitpid. */
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(
+    JNIEnv *env, jclass cls, jint pid);
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(
+    JNIEnv *env, jclass cls, jint pid) {
+    (void)env;
+    (void)cls;
+    siginfo_t info = {0};
+    return pid > 0 && waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+           info.si_pid == pid;
 }
 
 /* Starts the title, which gets the stick's lock when lock_fd is its descriptor (-1: none). */

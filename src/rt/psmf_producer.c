@@ -742,6 +742,12 @@ static int parse_one(SrPsmfProducer *p) {
         if (read_status != 1) return incomplete_input(p, "psmf-header-truncated");
         if (be32(h + 8) != PSMF_HEADER_BYTES) return reject(p, "psmf-header-size");
         if (left < PSMF_HEADER_BYTES) return incomplete_input(p, "psmf-header-truncated");
+        uint8_t meta[0x82];
+        read_status = read_exact(p, p->cursor, meta, sizeof meta);
+        if (read_status == SR_PSMF_SOURCE_PENDING) return 0;
+        if (read_status != 1) return incomplete_input(p, "psmf-header-truncated");
+        if (!be32(meta + 12) || 0x82u + 16u * be16(meta + 0x80) > PSMF_HEADER_BYTES)
+            return reject(p, "psmf-header-invalid");
         p->cursor += PSMF_HEADER_BYTES;
         return 1;
     }

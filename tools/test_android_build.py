@@ -2889,6 +2889,7 @@ int main(int argc, char **argv) {
         self.assertIn('"(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;"\n'
                       '        "Ljava/lang/String;I)Z"', posix)
         self.assertIn("private static native int takeStickLock(int launch);", launcher)
+        self.assertIn("static native boolean childExitedWithoutReaping(int pid);", launcher)
         self.assertIn("jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeStickLock(\n"
                       "    JNIEnv *env, jclass cls, jint launch) {", posix)
         self.assertIn('return "nk_android_title_main";', title)
@@ -9348,6 +9349,8 @@ static FILE *staged_fopen(const char *path, const char *mode) {
 #: For the test of the shared stick's lock: JNI as far as the start needs it, and
 #: LauncherActivity.startTitle, which keeps the launch number it was given.
 _TITLE_STICK_JNI = r"""
+#include <sys/wait.h>
+typedef unsigned char jboolean;
 #include <pthread.h>
 #include <stdint.h>
 #include <sys/file.h>
@@ -9400,6 +9403,16 @@ static bool start(NkFileLock *lock, NkProcessHandle *title) {
 }
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    /* BuildService must leave the child's exit status for the player (#6317). */
+    pid_t child = fork();
+    if (child < 0) return 3;
+    if (!child) _exit(27);
+    siginfo_t info = {0};
+    int status;
+    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT) || kill(child, 0) ||
+        !Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(NULL, NULL, child) ||
+        waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 27 ||
+        Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(NULL, NULL, child)) return 4;
     s_dir = argv[1];
     (void)snprintf(s_lock, sizeof(s_lock), "%s/stick.lock", s_dir);
     NkFileLock lock;
@@ -11810,6 +11823,13 @@ public class WatchProbe {
     static int mProcess = Integer.MAX_VALUE, WATCH_MS, mWatch;
     static WatchProbe mHandler = new WatchProbe();
     static boolean ended, watching;
+    static class LauncherActivity {
+        static boolean zombie;
+        static boolean childExitedWithoutReaping(int pid) {
+            if (pid != mProcess) throw new AssertionError(pid);
+            return zombie;
+        }
+    }
     void end(boolean exited) { ended = exited; }
     void postDelayed(int watch, int delay) { watching = true; }
     static class OsConstants { static int ESRCH = 3; }
@@ -11828,6 +11848,11 @@ public class WatchProbe {
             mHandler.watch();
             if (ended == watching || ended != (error == OsConstants.ESRCH)) throw new AssertionError(error);
         }
+        ended = watching = false;
+        Os.error = 0;
+        LauncherActivity.zombie = true;
+        mHandler.watch();
+        if (!ended || watching) throw new AssertionError("unreaped child");
         System.out.println("WATCH_OK");
     }
 """ + _java_method(service, "    private void watch()")

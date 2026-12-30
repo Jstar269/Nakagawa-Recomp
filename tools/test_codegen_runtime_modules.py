@@ -1033,6 +1033,34 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                                     entries={first, second})
                 self.assertEqual(starts, {first, second})
 
+    def test_fixed_overlay_method_cannot_cover_a_store_target(self):
+        base, ret = OVERLAY_LINK, 0x03E00008
+        for method in ([ret, 0], [0x34020001, ret, 0]):
+            offset = 28 + 4 * (len(method) - 1)  # the slot, not the independently callable jr
+            with self.subTest(method=method, offset=offset):
+                frame = base + 28 + 4 * len(method)
+                words = [0x27BDFFF0, 0x3C0508C0, 0x24A50000 | offset, 0xACA40000, ret, 0x27BD0010,
+                         0x41544144, *method, 0x27BDFFF0, ret, 0x27BD0010,
+                         base, 0, base + 28, 0, frame, 0]
+                module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+                self.assertEqual(module.functions, [(base, 6), (frame, 3)])
+                self.assertEqual(module.spans, [(base, base + 24), (frame, frame + 12)])
+                self.assertEqual(module.code_candidates, (base + offset,))
+
+    def test_fixed_overlay_called_method_connects_table_entries(self):
+        base, ret = OVERLAY_LINK, 0x03E00008
+        for method in ([ret, 0], [0x34020001, ret, 0]):
+            leaf = base + 36 + 4 * len(method)
+            frame = leaf + 4 * len(method)
+            for anchor in (base, frame):
+                with self.subTest(method=method, anchor=anchor):
+                    words = [0x27BDFFF0, 0xAFBF000C, 0x0E300008, 0, 0x8FBF000C, ret, 0x27BD0010,
+                             0x41544144, *method, 0x41544144, *method, 0x27BDFFF0, ret, 0x27BD0010,
+                             base, 0, base + 32, 0, leaf, 0, anchor, 0]
+                    module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
+                    self.assertIn(base + 32, dict(module.functions))
+                    self.assertEqual(leaf in dict(module.functions), anchor == frame)
+
     def test_fixed_overlay_adjacent_methods_in_a_gap(self):
         # Like #6318, three table entries name consecutive short methods. The
         # preceding function was not traced. The table order differs from code order.

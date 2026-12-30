@@ -1180,12 +1180,22 @@ static int display_kernel_pointer(uint32_t a, uint32_t b, uint32_t c) {
     return ((a | b | c) & 0x80000000u) != 0u;
 }
 
+static uint32_t display_kernel_pointer_error(const char *name, int *noted) {
+    if (!*noted) {
+        *noted = 1;
+        fprintf(stderr, "HLE: %s: kernel output pointer (0x80000023)\n", name);
+    }
+    return 0x80000023u;
+}
+
 /* The same recording: without a pointer for the address the call answers 0x80000103 and writes neither
  * the stride nor the format. Those two pointers may be null. */
 static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     if (A3 > 1u) return 0x80000107u;
     const DisplayFrameState *fb = A3 == 1u ? &s_display_latched : &s_display_active;
-    if (display_kernel_pointer(A0, A1, A2)) return 0x80000023u;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, A2))
+        return display_kernel_pointer_error("sceDisplayGetFrameBuf", &kernel_noted);
     if (!A0 || !sr_guest_span_writable(A0, 4u)) return 0x80000103u;
     if (A1 && !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     if (A2 && !sr_guest_span_writable(A2, 4u)) return 0x80000103u;
@@ -1400,7 +1410,9 @@ static uint32_t display_get_mode_bad_span(uint32_t addr) {
 
 static uint32_t h_DisplayGetMode(CpuState *s) {
     /* Every output is checked before any is written. */
-    if (display_kernel_pointer(A0, A1, A2)) return 0x80000023u;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, A2))
+        return display_kernel_pointer_error("sceDisplayGetMode", &kernel_noted);
     if (A0 && !sr_guest_span_writable(A0, 4u)) return display_get_mode_bad_span(A0);
     if (A1 && !sr_guest_span_writable(A1, 4u)) return display_get_mode_bad_span(A1);
     if (A2 && !sr_guest_span_writable(A2, 4u)) return display_get_mode_bad_span(A2);
@@ -1759,7 +1771,9 @@ static uint32_t h_DisplayAdjustAccumulatedHcount(CpuState *s) {
  * sceDisplay.cpp, brightnessLevel and sceDisplayGetBrightness. */
 static uint32_t h_DisplayGetBrightness(CpuState *s) {
     static int noted;
-    if (display_kernel_pointer(A0, A1, 0u)) return 0x80000023u;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, A1, 0u))
+        return display_kernel_pointer_error("sceDisplayGetBrightness", &kernel_noted);
     if (!A0 || !A1 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, 4u))
         return hle_unmodelled_stop("sceDisplayGetBrightness", "cannot write both values");
     if (!noted) {
@@ -1784,7 +1798,9 @@ static uint32_t h_DisplaySetResumeMode(CpuState *s) {
     return 0;
 }
 static uint32_t h_DisplayGetResumeMode(CpuState *s) {
-    if (display_kernel_pointer(A0, 0u, 0u)) return 0x80000023u;
+    static int kernel_noted;
+    if (display_kernel_pointer(A0, 0u, 0u))
+        return display_kernel_pointer_error("sceDisplayGetResumeMode", &kernel_noted);
     if (!A0 || !sr_guest_span_writable(A0, 4u))
         return hle_unmodelled_stop("sceDisplayGetResumeMode", "cannot write the mode");
     MEM_W32(A0, s_resume_mode);

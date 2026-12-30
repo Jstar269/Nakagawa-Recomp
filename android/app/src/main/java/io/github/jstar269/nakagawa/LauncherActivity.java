@@ -101,6 +101,7 @@ public class LauncherActivity extends SDLActivity {
      * libc is not the one Os.setenv changes.
      */
     private static native void nativeImportEnvironment();
+    static native boolean childExitedWithoutReaping(int pid);
 
     // SDL 3.4.22 on Android reports the current mode but no full-screen modes.
     @SuppressWarnings("deprecation") // getDefaultDisplay also works on API 29.

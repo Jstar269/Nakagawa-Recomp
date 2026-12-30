@@ -3317,6 +3317,7 @@ class PackageCacheTests(unittest.TestCase):
             last = int(room[2]) - int(room[1]) - 1
             long = [title_codegen_plan._too_long_for_make("d" * length) for length in (last, last + 1)]
         self.assertEqual(set(special[1].replace('\\"', '"')), unsafe)
+        self.assertEqual(set(title_codegen_plan._MAKE_UNSAFE_PATH_CHARS), unsafe)
         self.assertEqual(others, [True] * 3)
         self.assertEqual(long, [False, True])
 
@@ -5498,13 +5499,19 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
 
     def test_make_translates_200_captures_with_the_old_key(self):
+        self._translate_captures("Jane $HOME # & 雪")
+
+    def test_make_translates_captures_under_parentheses(self):
+        self._translate_captures("Jane(2)")
+
+    def _translate_captures(self, folder):
         # #6307, the project's display-smoke guest and synthetic capture format.
         from test_player_package_route import display_smoke_generator
 
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("needs make")
-        self.user_root = self.root / "Jane $HOME # & 雪"
+        self.user_root = self.root / folder
         self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
         captures = [_write_synthetic_capture(self.folder, 0x08A10000 + i * 16, (0x03E00008, 0))
                     for i in range(200)]

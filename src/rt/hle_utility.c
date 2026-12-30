@@ -24,7 +24,14 @@ static uint32_t h_GetSystemParamInt(CpuState *s) {
      * getter reports: the two surfaces share one value per modeled key. */
     uint32_t v = sreg_systemparam_int(id);
     /* The failure of the string call below: a result that can't be stored isn't a success. */
-    if (out && ((out & 3u) || !sr_guest_span_writable(out, 4u))) return 0x80110103u;
+    if (out && ((out & 3u) || !sr_guest_span_writable(out, 4u))) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceUtilityGetSystemParamInt: invalid output pointer (0x80110103)\n");
+        }
+        return 0x80110103u;
+    }
     if (out) MEM_W32(out, v);
     if (hle_log_on()) fprintf(stderr, "sceUtilityGetSystemParamInt: id=%u -> %u\n", id, v);
     return 0;

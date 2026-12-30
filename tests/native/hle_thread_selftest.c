@@ -15434,11 +15434,15 @@ static void test_sysreg_virtual_registry(void) {
                MEM_R32(SYSREG_VAL2) == 0xdeadbeefu,
            "unknown int ids 0 and 64 fail and leave the output word untouched (measured 0x80110103)");
     MEM_W32(SYSREG_VAL2 + 4u, 0xdeadbeefu);
+    /* PSPSDK psputility_sysparam.h defines the failure code. Bad outputs are a runtime check. */
+    rt_capture_begin();
     expect(sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, SR_GUEST_RAM_END, 0u, 0u, 0u) == 0x80110103u &&
                sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, SYSREG_VAL2 + 2u, 0u, 0u, 0u) == 0x80110103u &&
                MEM_R32(SYSREG_VAL2) == 0xdeadbeefu && MEM_R32(SYSREG_VAL2 + 4u) == 0xdeadbeefu &&
                sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, 0u, 0u, 0u, 0u) == 0u,
            "an int setting refuses an output that isn't four aligned bytes of guest RAM");
+    expect(count_occurrences(rt_capture_end(), "sceUtilityGetSystemParamInt: invalid output pointer (0x80110103)") == 1,
+           "GetSystemParamInt names its output error once");
     MEM_W32(SYSREG_TYPE, 0u);
     MEM_W32(SYSREG_SIZE, 0u);
     title_hle_write_cstr(SYSREG_NAME2, "button_assign");
@@ -40283,6 +40287,7 @@ static void test_display_clock_reads_are_observational(void) {
      * hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceDisplay.cpp, brightnessLevel. */
     MEM_W32(out, 99);
     MEM_W32(out + 4, 98);
+    rt_capture_begin();
     expect(td24b_dispatch4(0x31c4baa8u, out, (out + 4) | 0x80000000u, 0, 0) == 0x80000023u &&
            td24b_dispatch4(0x31c4baa8u, out | 0x80000000u, out + 4, 0, 0) == 0x80000023u &&
            MEM_R32(out) == 99 && MEM_R32(out + 4) == 98, "brightness checks both pointers first");
@@ -40327,6 +40332,12 @@ static void test_display_clock_reads_are_observational(void) {
     MEM_W32(out, 99);
     expect(td24b_dispatch4(0xbf79f646u, out | 0x80000000u, 0, 0, 0) == 0x80000023u &&
            MEM_R32(out) == 99, "a kernel pointer leaves the mode alone");
+    const char *notes = rt_capture_end();
+    expect(count_occurrences(notes, "sceDisplayGetFrameBuf: kernel output pointer (0x80000023)") == 1 &&
+           count_occurrences(notes, "sceDisplayGetMode: kernel output pointer (0x80000023)") == 1 &&
+           count_occurrences(notes, "sceDisplayGetBrightness: kernel output pointer (0x80000023)") == 1 &&
+           count_occurrences(notes, "sceDisplayGetResumeMode: kernel output pointer (0x80000023)") == 1,
+           "each display getter names its kernel pointer error once");
     /* hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceDisplaySetResumeMode. */
     expect(td24b_dispatch4(0xa544c486u, 1, 0, 0, 0) == 0 &&
            td24b_dispatch4(0xbf79f646u, out, 0, 0, 0) == 0 && MEM_R32(out) == 1, "resume mode round trip");
