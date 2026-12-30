@@ -30,6 +30,7 @@ RELEASE = "provenance-attestation.yml"
 HEAD = "a" * 40
 OLD = "b" * 40
 NAME = f"nightly-20261230-{HEAD[:7]}"
+UPDATING = "Nightly build: being updated"
 APK = f"nakagawa-recomp-{NAME}-android-arm64.apk"
 FILES = [f"nakagawa-recomp-{NAME}-{kind}{end}" for kind in ("windows-x64.zip", "linux-x64.tar.gz")
          for end in ("", ".sha256")]
@@ -439,16 +440,17 @@ cp "$3" "$2"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(writes, [])
 
-    def test_renewing_uploads_first_and_deletes_the_old_files_last(self) -> None:
+    def test_renewing_names_the_new_build_only_when_every_file_fits(self) -> None:
         self.published()
         result, writes = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call.replace(_bash_path(self.root), "T") for call in writes], [
+            f"release edit nightly --title {UPDATING} --prerelease --latest=false",
             f"release upload nightly {' '.join(FILES)} --clobber",
             f"api -X PATCH repos/o/r/git/refs/tags/nightly -f sha={HEAD} -F force=false --silent",
+            "api -X DELETE repos/o/r/releases/assets/11 --silent",
             f"release edit nightly --title {NAME} --notes-file T/notes.md "
-            "--prerelease --latest=false",
-            "api -X DELETE repos/o/r/releases/assets/11 --silent"])
+            "--prerelease --latest=false"])
         notes = (self.root / "notes.md").read_text(encoding="utf-8")
         self.assertTrue(notes.startswith(NAME + "\n<!-- android=false sources=false -->"))
         self.assertIn(f"name this build: 2026-12-30, {HEAD[:7]}.", notes)
@@ -481,14 +483,21 @@ cp "$3" "$2"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(writes, [])
 
-    def test_a_failure_on_the_way_leaves_the_old_files(self) -> None:
+    def test_a_failure_on_the_way_leaves_no_title_that_names_a_build(self) -> None:
         self.published()
-        for failing in ("release upload", "-X PATCH", "release edit"):
+        for failing, deletes in (("release upload", 0), ("-X PATCH", 0), ("-X DELETE", 1), ("--notes-file", 1)):
             with self.subTest(failing=failing):
                 (self.root / "calls.txt").unlink(missing_ok=True)
                 result, writes = self.publish(FAIL_ON=failing)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertFalse([call for call in writes if "DELETE" in call])
+                self.assertEqual(len([call for call in writes if "DELETE" in call]), deletes)
+                # The page keeps this title, which the next night's plan does not take for a finished build.
+                self.assertIn(f"--title {UPDATING} ", writes[0])
+                self.assertIn(failing, writes[-1])
+        (self.root / "calls.txt").unlink(missing_ok=True)
+        result, writes = self.publish(FAIL_ON=f"--title {UPDATING}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(writes), 1, writes)
 
     def plan(self, **more: str) -> dict[str, str]:
         script = _step_script(step(NIGHTLY, "plan", "Name the build, and see whether there is anything new"))
@@ -523,6 +532,14 @@ cp "$3" "$2"
         for missing in full:
             check([name for name in full if name != missing], "true", android)
         check(FILES, "true", state="starter")
+        for unfinished in full:
+            assets = [{"name": name, "state": "starter" if name == unfinished else "uploaded"} for name in full]
+            self.write("release", json.dumps({"name": NAME, "body": android, "assets": assets}))
+            with self.subTest(unfinished=unfinished):
+                self.assertEqual(self.plan()["build"], "true")
+        self.write("release", json.dumps({"name": UPDATING, "body": android, "assets": [
+            {"name": name, "state": "uploaded"} for name in full]}))
+        self.assertEqual(self.plan()["build"], "true")
         check(FILES, "true", NAME)
         check(FILES, "true", notes.replace("20261230", "20261229"))
         check([name.replace("20261230", "20261229") for name in FILES], "true")

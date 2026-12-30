@@ -1118,18 +1118,21 @@ jobs:
               exit 1
             fi
             present="$(gh api "$page" --jq '.assets[] | "\(.id) \(.name)"')"
+            # Until every file fits again, the title names no build: the next night then renews the page,
+            # and whoever follows the titles is offered nothing half done.
+            gh release edit nightly --title "Nightly build: being updated" --prerelease --latest=false
             gh release upload nightly "${files[@]}" --clobber
           fi
           if [ -n "$old" ]; then
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=false --silent
           fi
           if [ -n "$release" ]; then
-            gh release edit nightly --title "$NAME" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
             while read -r id name; do
               if [ -n "$id" ] && [[ " ${files[*]} " != *" $name "* ]]; then
                 gh api -X DELETE "repos/$GH_REPO/releases/assets/$id" --silent
               fi
             done <<<"$present"
+            gh release edit nightly --title "$NAME" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
           else
             gh release create nightly "${files[@]}" --target "$GITHUB_SHA" --title "$NAME" \
               --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false

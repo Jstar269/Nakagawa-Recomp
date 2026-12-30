@@ -1034,9 +1034,9 @@ draws a page without a window and builds a source-owned title with `--prepare`. 
 find are the package's own, which it unpacks itself. It must leave nothing in the user's own folders. If anything fails, nothing is
 published and the last build stays.
 
-**How it is published.** There is one tag and one pre-release, both renewed in place: the new files go up, the tag moves
-forward, the title and the notes change, and only then the old files go. The next night finishes a run that stopped
-in between. The job touches no other tag or release and never marks the nightly as the latest release, so the
+**How it is published.** There is one tag and one pre-release, both renewed in place: the title says that
+the build is being updated, the new files go up, the tag moves forward, the old files go, and only then the title
+names the new build. The next night finishes a run that stopped in between. The job touches no other tag or release and never marks the nightly as the latest release, so the
 player's update check never offers it. The text of the page is in the workflow's last step. In a clone that already has
 the `nightly` tag, `git fetch --tags` refuses to move it; that is expected.
 
