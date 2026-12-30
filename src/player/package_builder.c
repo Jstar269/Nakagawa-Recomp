@@ -6041,9 +6041,7 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
 static bool package_folder_suits_make(const char *path) {
     if (strlen(path) + 85u >= 260u) return false;
     for (const unsigned char *c = (const unsigned char *)path; *c; c++) {
-#if defined(_WIN32) || defined(_WIN64)
-        if (*c == '\\') continue;  /* The planner uses forward slashes for separators. */
-#endif
+        if (nk_platform_is_path_separator((char)*c)) continue;
         if (*c <= ' ' || *c >= 0x80u || strchr("$%#&|<>^',\";`()=[]{}*?\\", *c)) return false;
     }
     return true;

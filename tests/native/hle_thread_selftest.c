@@ -6621,7 +6621,7 @@ static void test_fixed_library_modules(int own) {
         const char *log = rt_capture_end();
         char skipped[192];
         snprintf(skipped, sizeof(skipped), "PRX_MODULE_HOST_SKIPPED_STOP: sceKernelStopModule uid=0x%x "
-                 "start entry was host-skipped; stop entry not called", lib);
+                 "start entry was host-skipped; stop entry not called\n", lib);
         expect((strstr(log, skipped) != NULL) == !cases[i].runs &&
                    !strstr(log, "TRACE_STOPMODULE:"), "fixed library: stop reports a skipped start");
         expect(rt_lifecycle(sr_hle_test_unload_module, lib, 0, 0, 0) == lib &&
