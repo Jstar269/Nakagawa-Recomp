@@ -5662,13 +5662,16 @@ static void test_patch_points_and_colours(void) {
 
 /* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
- * Set the unused linear filter so the sampled texel still has a number. */
+ * Set the unused linear filter so the sampled texel still has a number.
+ * A drawing region that starts at column 4 moves a plain picture there and changes none of its
+ * texels: a PSP-3000 drew both the same (#6244, region start x = 4). */
 static void test_picture_unchanged(void) {
-    enum { MAG, MINIFY, MIP, REGION, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+    enum { PLAIN, REGION, MAG, MINIFY, MIP, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
     static const char *const names[] = {
-        "mag", "min", "mip", "region", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
+        "plain", "region", "mag", "min", "mip", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
         "flat-u", "flat-v"
     };
+    uint32_t plain[64 * 32];
     /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
     GeState g = {0};
     GeVtx a = { .rw = 1 }, b = a, c = a;
@@ -5679,13 +5682,13 @@ static void test_picture_unchanged(void) {
                          ge_picture_triangle(&g, &c, &a, &b);
     s_aal_transform = 0;
     expect(!accepted, "picture unchanged", "accepted rw = 0.5");
-    for (int k = MAG; k <= FLAT_V; k++) {
-        const int t = k == MAG ? 16 : 8, start = k == REGION ? 4 : 0;
+    for (int k = PLAIN; k <= FLAT_V; k++) {
+        const int t = k == MAG ? 16 : 8;
         const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
         aal_begin(0);
         memset(SR_HOST(AAL_FB), 0, 64 * 32 * 4);
         aal_texture(AAL_COORD, 9, 9, filter, 3);
-        W(0x9D, 0x040040); W(0xD5, (31 << 10) | 63); W(0x15, start);
+        W(0x9D, 0x040040); W(0xD5, (31 << 10) | 63); W(0x15, k == REGION ? 4 : 0);
         W(0xA1, AAL_COORD & 0xFFFFFFu); W(0xA9, 0x090200); W(0xB9, 0x808);
         W(0xC2, k == MIP ? 1 << 16 : 0); W(0xC8, 1);
         for (int mirror = 0; mirror < 2; mirror++) {
@@ -5702,8 +5705,15 @@ static void test_picture_unchanged(void) {
             prim(4, 4, at);
         }
         aal_end("picture unchanged");
+        if (k == PLAIN) memcpy(plain, SR_HOST(AAL_FB), sizeof plain);
+        if (k == REGION) {
+            unsigned wrong = 0;
+            for (int i = 0; i < 64 * 32; i++) wrong += i % 64 < 60 && MEM_R32(AAL_FB + 4 * i) != plain[i + 4];
+            expect(!wrong, "picture unchanged", "a region start changes a picture's texels");
+        }
+        if (k < MAG) continue;
         for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
-            const int x = 9 + 24 * mirror + 9 * j - start, y = 9 + 9 * j;
+            const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
             const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
             const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
             const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
