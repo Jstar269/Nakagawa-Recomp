@@ -2653,7 +2653,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                                     !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
         } else if (event->key.key == SDLK_ESCAPE) {
-            player_go_back(app, window, running, true);
+            if (!use_next_ui || app->active_view != VIEW_SETTINGS || !player_ui_nk_settings_back(next_ui))
+                player_go_back(app, window, running, true);
         }
         return true;
     case SDL_EVENT_KEY_UP:
@@ -2739,7 +2740,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         }
         if (player_pad_goes_back(next_ui, event) &&
             !player_view_is_library(app->active_view)) {
-            player_go_back(app, window, running, false);
+            if (!use_next_ui || app->active_view != VIEW_SETTINGS || !player_ui_nk_settings_back(next_ui))
+                player_go_back(app, window, running, false);
         }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:

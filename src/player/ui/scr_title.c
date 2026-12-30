@@ -105,12 +105,6 @@
 #define TITLE_ID_ACH_ROW_SPAN 0x1000u
 #define TITLE_ID_ACH_ROW_PARTS 16u
 #define TITLE_ACH_ROWS_MAX (TITLE_ID_ACH_ROW_SPAN / TITLE_ID_ACH_ROW_PARTS)
-#define TITLE_ID_COMPAT TITLE_ID(0x000005u)
-#define TITLE_ID_COMPAT_HEAD TITLE_ID(0x00002Cu)
-#define TITLE_ID_COMPAT_EYEBROW TITLE_ID(0x000006u)
-#define TITLE_ID_COMPAT_TIER TITLE_ID(0x000007u)
-#define TITLE_ID_COMPAT_EXPECT TITLE_ID(0x000008u)
-#define TITLE_ID_COMPAT_ISSUES TITLE_ID(0x00002Eu)
 #define TITLE_ID_COMPAT_CATEGORY TITLE_ID(0x00002Du)
 #define TITLE_ID_COMPAT_UNKNOWN TITLE_ID(0x00002Bu) /* no test results: one line by PLAY */
 #define TITLE_ID_NO_VULKAN TITLE_ID(0x0000DBu)      /* the device has no Vulkan 1.1: one line by PLAY */
@@ -178,20 +172,6 @@ const char *player_ui_tier_word(PlayerUiTier tier) {
         case PLAYER_UI_TIER_WONT_BOOT: return NK_UI_STR(TITLE_TIER_WONT_BOOT);
         case PLAYER_UI_TIER_NONE:
         default: return NULL;
-    }
-}
-
-/* How a tier chip is drawn; the word itself comes from the host's data. */
-static uint32_t tier_rgba(const NkUiTheme *theme, PlayerUiTier tier) {
-    switch (tier) {
-        case PLAYER_UI_TIER_PERFECT:
-        case PLAYER_UI_TIER_PLAYABLE: return theme->ready;
-        case PLAYER_UI_TIER_IN_GAME:
-        case PLAYER_UI_TIER_MENU: return theme->info;
-        case PLAYER_UI_TIER_TITLE_SCREEN: return theme->warning;
-        case PLAYER_UI_TIER_WONT_BOOT: return theme->error;
-        case PLAYER_UI_TIER_NONE:
-        default: return theme->muted;
     }
 }
 
@@ -776,6 +756,518 @@ static void title_page_scroll(NkUi *ui) {
     }
 }
 
+/* All surfaces for a game share the resolved title and the launcher's
+   existing actions. Keep the checks and recovery tools on the details sheet. */
+#define GAME_ID(n) TITLE_ID(0x500u + (n))
+
+static PlayerUiAction game_page(const PlayerUiTitleModel *m, PlayerUiGamePage page) {
+    PlayerUiAction go = action(PLAYER_UI_ACTION_GAME_PAGE, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    go.choice_index = page;
+    return go;
+}
+
+static PlayerUiAction game_setting(const PlayerUiTitleModel *m, PlayerUiSettingsOp op) {
+    return action(PLAYER_UI_ACTION_SETTINGS, m->title_index, (PlayerUiPrimaryAction)op);
+}
+
+static const char *game_region(const char *id) {
+    if (!id || strlen(id) != 9 || strspn(id+4, "0123456789") != 5) return NULL;
+    if (strncmp(id, "UC", 2) && strncmp(id, "UL", 2) && strncmp(id, "NP", 2)) return NULL;
+    switch (id[2]) {
+        case 'U': return NK_UI_STR(GAME_AMERICA);
+        case 'E': return NK_UI_STR(GAME_EUROPE);
+        case 'J': return NK_UI_STR(GAME_JAPAN);
+        case 'K': return NK_UI_STR(GAME_KOREA);
+        case 'A': return NK_UI_STR(GAME_ASIA);
+        default: return NULL;
+    }
+}
+
+static void game_facts(const PlayerUiTitleModel *m, char *facts, size_t cap) {
+    const char *id = m->title->disc_id;
+    const char *region = game_region(id);
+    char version[64];
+    const char *copy = id;
+    if (m->disc_version && *m->disc_version) {
+        snprintf(version, sizeof(version), NK_UI_STR(GAME_DISC), m->disc_version);
+        copy = version;
+    }
+    snprintf(facts, cap, "%s%s%s", region ? region : "", region && copy ? " \xC2\xB7 " : "",
+             copy ? copy : "");
+}
+
+static void game_text(NkUi *ui, NkUiId id, const char *s, float room, int size, uint32_t color) {
+    if (!s || !*s) return;
+    NkUiTextStyle text = scr_type(NK_UI_FONT_BODY, size, color);
+    nk_ui_text(ui, id, nk_ui_text_break(ui, s, &text, room), &text);
+}
+
+static void game_picture(NkUi *ui, NkUiId id, const NkUiImage *image, float w, float h) {
+    if (image)
+        nk_ui_image_art(ui, id, sizing_fixed(w), sizing_fixed(h), &(NkUiImageArt){NULL,image,1});
+}
+
+static const char *game_status(const PlayerUiTitleModel *m, char *buffer, size_t cap) {
+    const PlayerUiTitle *game = m->title;
+    if (m->startup_stop) return NK_UI_STR(TITLE_STARTUP_STOP);
+    if (m->stalled_game_notice_visible)
+        return m->stalled_game_dark_picture ? NK_UI_STR(TITLE_BLACK_SCREEN_STOP_DETAIL)
+                                           : NK_UI_STR(TITLE_NO_NEW_FRAMES_STOP_DETAIL);
+    if (m->vulkan_missing) return NK_UI_STR(ERROR_NO_VULKAN);
+    if (m->android_file_working) return m->android_file_working;
+    if (m->android_inbox_reason && *m->android_inbox_reason) return m->android_inbox_reason;
+    if (game->saves_move_active) return NK_UI_STR(TITLE_SAVES_MOVE_HEADING);
+    if (game->build_preflight_message && *game->build_preflight_message)
+        return game->build_preflight_message;
+    if (game->older_save_detail && *game->older_save_detail) return game->older_save_detail;
+    if (m->render_notice_text && *m->render_notice_text) return m->render_notice_text;
+    if (game->setting_up && game->setup_percent >= 0) {
+        snprintf(buffer, cap, NK_UI_STR(LIBRARY_SETTING_UP), game->setup_percent);
+        return buffer;
+    }
+    if (game->primary_action == PLAYER_UI_PRIMARY_BUILD && game->primary_action_enabled) {
+        if (m->recorded_no_start) return NK_UI_STR(TITLE_WONT_BOOT_BUILD);
+        return NK_UI_STR(GAME_SETUP);
+    }
+    if (game->package_notice && *game->package_notice) return game->package_notice;
+    if (game->queue_remove_offered && game->library_status_detail) return game->library_status_detail;
+    if (game->primary_action == PLAYER_UI_PRIMARY_PLAY && game->last_played &&
+        game->package_state == PLAYER_UI_PACKAGE_READY) {
+        snprintf(buffer, cap, NK_UI_STR(LIBRARY_LAST_PLAYED), game->last_played);
+        return buffer;
+    }
+    return safe_text(game->library_status, game->library_status_detail);
+}
+
+
+static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
+                                  const NkUiPageSize *p, float room) {
+    const PlayerUiTitle *game = m->title;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    PlayerUiAction result = {0};
+    bool mobile = p->portrait;
+    bool play = game->primary_action == PLAYER_UI_PRIMARY_PLAY &&
+                game->package_state != PLAYER_UI_PACKAGE_MISSING;
+    bool build = game->primary_action == PLAYER_UI_PRIMARY_BUILD;
+    bool stall = m->stalled_game_notice_visible;
+    bool pick = m->android_file_offered && !game->primary_action_enabled && !m->android_file_working;
+    const char *verb = stall ? (m->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT) : NK_UI_STR(TITLE_STOP_GAME)) :
+                       pick ? NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE) :
+                       play ? NK_UI_STR(WIZARD_PLAY) : build ? NK_UI_STR(LIBRARY_SET_UP) :
+                       safe_text(game->primary_action_label, NK_UI_STR(TITLE_UNAVAILABLE));
+    NkUiLayout intro = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), 12);
+    if (!nk_ui_begin_container(ui, GAME_ID(10), &intro, NULL)) return result;
+    char facts[160], status[128];
+    game_facts(m, facts, sizeof(facts));
+    scr_name(ui, GAME_ID(11), safe_text(game->title, NK_UI_STR(LIBRARY_UNTITLED_GAME)), room,
+             p->game_name, mobile ? 18 : 24, theme->paper, false);
+    game_text(ui, GAME_ID(12), facts, room, p->caption+1, theme->muted);
+    game_text(ui, GAME_ID(13), m->copy_label, room, p->caption, theme->muted);
+    game_text(ui, GAME_ID(14), game_status(m, status, sizeof(status)), room, p->body, theme->paper);
+
+    if (game->setting_up && game->setup_percent >= 0)
+        nk_ui_progress_bar(ui, GAME_ID(16), room, game->setup_percent / 100.f, 0);
+    if (m->startup_stop) game_text(ui, GAME_ID(17), m->startup_stop, room, p->caption, theme->muted);
+
+    NkUiTextStyle label = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
+    float option = p->options_width;
+    float primary = fmaxf(p->game_play_width, nk_ui_text_width(ui, verb, &label) + 54);
+    bool stack = primary + option + 12 > room;
+    if (stack) primary = option = room;
+    else if (mobile) primary = room - option - 12;
+    NkUiLayout buttons = layout_make(stack ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
+                                      sizing_fixed(room), sizing_fit(), 12);
+    buttons.padding_top = mobile ? 5 : 14;
+    if (nk_ui_begin_container(ui, GAME_ID(15), &buttons, NULL)) {
+        bool enabled = pick ? !m->android_file_busy : game->primary_action_enabled;
+        /* The pad's north button and P perform the normal action only.
+           Stop and the file picker require their own explicit press. */
+        bool shortcut = nk_ui_take_event(ui, NK_UI_EV_DETAILS, NULL);
+        if (stall) {
+            if (scr_command(ui, PLAYER_UI_ID_TITLE_STALL_STOP_GAME, p, SCR_NONE, verb, primary,
+                            NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | NK_UI_BUTTON_NOT_DEFAULT, false))
+                result = action(PLAYER_UI_ACTION_STALL_STOP_GAME, m->title_index, PLAYER_UI_PRIMARY_NONE);
+        } else if (scr_command(ui, PLAYER_UI_ID_TITLE_PRIMARY, p, pick ? SCR_DEVICE :
+                        play ? SCR_PLAY : build ? SCR_BOX : SCR_NONE, verb, primary,
+                        !enabled ? NK_UI_BUTTON_DISABLED : game->primary_action == PLAYER_UI_PRIMARY_STOP_GAME
+                            ? NK_UI_BUTTON_NOT_DEFAULT : NK_UI_BUTTON_PRIMARY, false) ||
+                   (shortcut && enabled && !pick && (play || build)))
+            result = action(pick ? PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE : PLAYER_UI_ACTION_PRIMARY,
+                            m->title_index, game->primary_action);
+        if (scr_command(ui, PLAYER_UI_ID_GAME_OPTIONS, p, SCR_MORE, NK_UI_STR(GAME_OPTIONS),
+                        option, 0, false) || nk_ui_take_event(ui, NK_UI_EV_OPTIONS, NULL))
+            result = game_page(m, PLAYER_UI_GAME_OPTIONS);
+        nk_ui_end_container(ui);
+    }
+    bool queue = game->queue_add_offered || m->play_offer;
+    if (stall && !m->startup_stop) {
+        if (scr_command(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING, p, SCR_NONE,
+                        NK_UI_STR(TITLE_KEEP_WAITING), 0, 0, true))
+            result = action(PLAYER_UI_ACTION_STALL_KEEP_WAITING, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    } else if (game->saves_move_active || (game->build_preflight_message && *game->build_preflight_message)
+               || (game->older_save_detail && *game->older_save_detail) || m->offer_ace ||
+               (m->render_notice_text && *m->render_notice_text)) {
+        const char *more = m->offer_ace ? NK_UI_STR(TITLE_TRY_ACE) : NK_UI_STR(GAME_MORE);
+        if (scr_command(ui, PLAYER_UI_ID_GAME_DETAILS, p, SCR_NEXT, more, 0, 0, true))
+            result = game_page(m, PLAYER_UI_GAME_DETAILS);
+    } else if (queue || game->queue_remove_offered) {
+        const char *label = queue ? NK_UI_STR(TITLE_QUEUE_ADD) : NK_UI_STR(TITLE_QUEUE_REMOVE);
+        if (scr_command(ui, PLAYER_UI_ID_TITLE_QUEUE, p, SCR_LIST, label, 0, 0, true))
+            result = action(PLAYER_UI_ACTION_QUEUE, m->title_index,
+                            (PlayerUiPrimaryAction)(queue ? PLAYER_UI_QUEUE_ADD : PLAYER_UI_QUEUE_REMOVE));
+    } else if (game->ace_shown && !game->setting_up && game->primary_action != PLAYER_UI_PRIMARY_STOP_GAME) {
+        const char *mode = game->play_badge ? game->play_badge :
+                           game->with_cheats || game->with_mods ? NULL : NK_UI_STR(GAME_AUTHENTIC);
+        char line[96];
+        snprintf(line, sizeof(line), NK_UI_STR(GAME_MODE), mode ? mode : "");
+        const char *choice = mode ? line : safe_text(game->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
+        if (scr_command(ui, PLAYER_UI_ID_TITLE_ACE, p, SCR_FILTER, choice, 0,
+                        game->ace_enabled ? NK_UI_BUTTON_NOT_DEFAULT : NK_UI_BUTTON_DISABLED, true))
+            result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    }
+    nk_ui_end_container(ui);
+    return result;
+}
+
+typedef struct {
+    NkUiId id;
+    const char *label, *value;
+    const NkUiImage *image;
+    PlayerUiAction go;
+} GameLink;
+
+static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p,
+                                  float width) {
+    const PlayerUiTitle *game = m->title;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    GameLink links[3];
+    int count = 0;
+    char progress[80];
+    if (game->save_folder_enabled && !game->is_demo)
+        links[count++] = (GameLink){PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES),
+            NK_UI_STR(GAME_FILES), NULL, action(PLAYER_UI_ACTION_OPEN_SAVES, m->title_index, PLAYER_UI_PRIMARY_NONE)};
+    if (m->achievement_total && m->achievements_status) {
+        snprintf(progress, sizeof(progress), NK_UI_STR(GAME_PROGRESS),
+                 m->achievements_unlocked, m->achievement_total);
+        links[count++] = (GameLink){PLAYER_UI_ID_GAME_ACHIEVEMENTS, NK_UI_STR(SETTINGS_ACHIEVEMENTS),
+            progress, NULL, game_page(m, PLAYER_UI_GAME_ACHIEVEMENTS)};
+    }
+    if (count < 2) {
+        const char *input = nk_ui_touch_input(ui) ? NK_UI_STR(GAME_TOUCH) :
+                            nk_ui_prompt_style(ui) == NK_UI_PROMPT_KEYCAPS ? NK_UI_STR(GAME_INPUT) :
+                            NK_UI_STR(CONTROLLER_CONTROLLER);
+        links[count++] = (GameLink){PLAYER_UI_ID_GAME_CONTROLS, NK_UI_STR(SETTINGS_CONTROLS), input,
+            NULL, game_setting(m, PLAYER_UI_SETTINGS_OPEN_CONTROLLER)};
+    }
+    if (!m->performance && (game->picture || game->icon || game->cover))
+        links[count++] = (GameLink){PLAYER_UI_ID_GAME_PICTURES, NK_UI_STR(GAME_GALLERY),
+            NK_UI_STR(GAME_VIEW_GALLERY), game->icon ? game->icon : game->picture,
+            game_page(m, PLAYER_UI_GAME_PICTURES)};
+    else
+        links[count++] = (GameLink){PLAYER_UI_ID_GAME_COPY, NK_UI_STR(GAME_ABOUT),
+            game->disc_id, NULL, game_page(m, PLAYER_UI_GAME_COPY)};
+
+    PlayerUiAction result = {0};
+    bool column = p->portrait;
+    NkUiLayout strip = layout_make(column ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW, sizing_grow(),
+                                 column ? sizing_fit() : sizing_fixed(p->shortcuts), 0);
+    strip.padding_left = strip.padding_right = p->inset;
+    if (!column) strip.padding_top = strip.padding_bottom = p->shortcuts * .12f;
+    NkUiStyle bg = {.fill_rgba = theme->surface};
+    scr_rule(ui, GAME_ID(20), false, theme->line);
+    if (!nk_ui_begin_container(ui, GAME_ID(21), &strip, &bg)) return result;
+    float room = (width - 2*p->inset - (column ? 0 : count-1)) / (column ? 1 : count);
+    for (int i = 0; i < count; ++i) {
+        const GameLink *link = &links[i];
+        if (i) scr_rule(ui, GAME_ID(22+i), !column, theme->line);
+        NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(floorf(room)),
+                                       column ? sizing_fit() : sizing_grow(), p->gap);
+        cell.align_y = NK_UI_ALIGN_CENTER;
+        if (column) {
+            cell.height.min = 84;
+            cell.padding_top = cell.padding_bottom = 12;
+        } else if (i) cell.padding_left = p->gap;
+        NkUiId id = link->id;
+        nk_ui_register_button(ui, id, NK_UI_BUTTON_NOT_DEFAULT);
+        NkUiStyle style = {.fill_rgba = nk_ui_hovered(ui,id) ? theme->surface_high : 0};
+        if (!nk_ui_begin_container(ui, id, &cell, &style)) continue;
+        if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, NK_UI_PAGE_RADIUS);
+        bool thumb = room / nk_ui_text_scale(ui) > 295;
+        float text_room = room - cell.padding_left - 26 - p->gap;
+        if (thumb && !m->performance) {
+            if (link->image) {
+                game_picture(ui, nk_ui_child_id(id, 1), link->image, 80, 45);
+                text_room -= 80 + p->gap;
+            } else {
+                ScrSymbol glyph = id == PLAYER_UI_ID_TITLE_SAVES ? SCR_SAVE :
+                                  id == PLAYER_UI_ID_GAME_CONTROLS ? SCR_PAD :
+                                  id == PLAYER_UI_ID_GAME_ACHIEVEMENTS ? SCR_CUP : SCR_INFO;
+                scr_symbol(ui, nk_ui_child_id(id, 1), glyph, 30, theme->accent_dark);
+                text_room -= 30 + p->gap;
+            }
+        }
+        NkUiLayout words = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(text_room), sizing_fit(), 4);
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 2), &words, NULL)) {
+            NkUiTextStyle label = scr_type(NK_UI_FONT_BODY, p->caption+1, theme->muted);
+            NkUiTextStyle value = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body+2, theme->paper);
+            nk_ui_text(ui, nk_ui_child_id(id,3), nk_ui_text_clamp(ui,link->label,&label,text_room,1), &label);
+            if (link->value) nk_ui_text(ui, nk_ui_child_id(id,4),
+                                        nk_ui_text_clamp(ui,link->value,&value,text_room,1), &value);
+            if (id == PLAYER_UI_ID_GAME_ACHIEVEMENTS)
+                nk_ui_progress_bar(ui, nk_ui_child_id(id,6), fminf(text_room, 154),
+                                   (float)m->achievements_unlocked / m->achievement_total, 0);
+            nk_ui_end_container(ui);
+        }
+        scr_symbol(ui, nk_ui_child_id(id,5), SCR_NEXT, 20, theme->muted);
+        nk_ui_access_set(ui,id,link->label);
+        if (link->value) nk_ui_access_add(ui,id,link->value);
+        if (nk_ui_take_activation(ui,id)) result = link->go;
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+    return result;
+}
+
+static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
+    const PlayerUiTitle *game = m->title;
+    float w = m->logical_width, h = m->logical_height;
+    const NkUiImage *scene = m->performance || nk_ui_high_contrast(ui) ? NULL : game->picture;
+    NkUiTheme saved = *nk_ui_theme(ui);
+    NkUiTheme theme = scene ? nk_ui_game_theme(scene) : saved;
+    nk_ui_set_theme(ui, &theme);
+    bool phone = p->portrait;
+    float room = w - 2*p->inset;
+    float left = phone ? room : w * (scene ? .45f : .52f);
+    float top = phone ? h : h - p->shortcuts;
+    nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,top}, theme.surface,
+                          phone ? NULL : scene, false);
+    PlayerUiAction result = {0};
+    NkUiLayout page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
+    if (nk_ui_begin_container(ui, GAME_ID(2), &page, NULL)) {
+        result.kind = scr_mast(ui, TITLE_ID_TOP, p, w, PLAYER_UI_ROUTE_TITLE, false,
+                               theme.ink == 0xffffffff, m->performance ? -1 : m->music);
+        if (result.kind == PLAYER_UI_ACTION_SETTINGS)
+            result = game_setting(m, PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC);
+        if (result.kind == PLAYER_UI_ACTION_LIBRARY_MENU)
+            result = game_page(m, PLAYER_UI_GAME_MENU);
+        if (result.kind == PLAYER_UI_ACTION_OPEN_LIBRARY) result.kind = PLAYER_UI_ACTION_BACK;
+        NkUiLayout body = layout_make(phone ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
+                                      sizing_grow(), sizing_grow(), phone ? 18 : 0);
+        if (!phone) {
+            body.padding_left = body.padding_right = p->inset;
+            body.align_y = NK_UI_ALIGN_CENTER;
+        }
+        body.scroll = body.scroll_bar = true;
+        if (nk_ui_begin_container(ui, GAME_ID(3), &body, NULL)) {
+            if (phone && scene) game_picture(ui, GAME_ID(4), scene, w, roundf(w * 272 / 480));
+            NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(phone ? w : left),
+                                            sizing_fit(), 12);
+            if (phone) column.padding_left = column.padding_right = p->inset;
+            column.padding_bottom = phone ? 0 : p->gap;
+            if (nk_ui_begin_container(ui, GAME_ID(5), &column, NULL)) {
+                if (phone && !scene && game->icon)
+                    game_picture(ui, GAME_ID(6), game->icon, 144, 80);
+                PlayerUiAction lead = game_intro(ui, m, p, left);
+                if (lead.kind) result = lead;
+                nk_ui_end_container(ui);
+            }
+            if (!phone && !scene) {
+                float art = fminf(.26f*w, NK_UI_TILE_MAX_ART*p->base);
+                NkUiLayout cover = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0);
+                cover.align_x = NK_UI_ALIGN_CENTER;
+                if (nk_ui_begin_container(ui, GAME_ID(7), &cover, NULL)) {
+                    if (game->icon) game_picture(ui, GAME_ID(8), game->icon, art, art/NK_UI_TILE_ASPECT);
+                    else if (game->art_kind != NK_UI_ART_NONE)
+                        nk_ui_hero(ui, GAME_ID(8), game->art_kind, game->disc_id,
+                                   NULL, NULL, art, NULL, NULL);
+                    nk_ui_end_container(ui);
+                }
+            }
+            if (phone) {
+                PlayerUiAction link = game_links(ui, m, p, w);
+                if (link.kind) result = link;
+            }
+            nk_ui_end_container(ui);
+        }
+        if (!phone) {
+            PlayerUiAction link = game_links(ui, m, p, w);
+            if (link.kind) result = link;
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_set_theme(ui, &saved);
+    return result;
+}
+
+static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p,
+                                    float room) {
+    PlayerUiAction result = {0};
+    const PlayerUiTitle *game = m->title;
+    if (scr_row(ui, PLAYER_UI_ID_GAME_DETAILS, p, NK_UI_STR(GAME_MORE),
+                game->library_status_detail, NULL, room, SCR_LINK, 0, SCR_NONE))
+        result = game_page(m, PLAYER_UI_GAME_DETAILS);
+    if (m->play_online) {
+        const char *hint = m->play_online_offline ? NK_UI_STR(SHARED_OFFLINE_REASON)
+                         : m->play_online_builds ? NK_UI_STR(TITLE_PLAY_ONLINE_BUILD_DETAIL)
+                         : NK_UI_STR(TITLE_PLAY_ONLINE_DETAIL);
+        if (scr_row(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE, p, NK_UI_STR(TITLE_PLAY_ONLINE),
+                    hint, NULL, room, SCR_LINK, m->play_online_offline ? NK_UI_BUTTON_DISABLED : 0, SCR_NONE))
+            result = action(PLAYER_UI_ACTION_PLAY_ONLINE, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    }
+    if (game->save_folder_enabled &&
+        scr_row(ui, PLAYER_UI_ID_TITLE_SAVES, p, NK_UI_STR(TITLE_SAVES), NULL, NULL, room, SCR_LINK, 0, SCR_SAVE))
+        result = action(PLAYER_UI_ACTION_OPEN_SAVES, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    if (scr_row(ui, PLAYER_UI_ID_GAME_CONTROLS, p, NK_UI_STR(SETTINGS_CONTROLS), NULL, NULL, room, SCR_LINK, 0, SCR_PAD))
+        result = game_setting(m, PLAYER_UI_SETTINGS_OPEN_CONTROLLER);
+    if (game->options_enabled &&
+        scr_row(ui, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, p, NK_UI_STR(SETTINGS_ENHANCED), NULL,
+                NULL, room, SCR_LINK, 0, SCR_FILTER))
+        result = action(PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    if (m->cheats_shown && scr_row(ui, PLAYER_UI_ID_TITLE_CHEATS, p,
+            safe_text(m->cheats_label, NK_UI_STR(TITLE_CHEATS)), NULL, NULL, room, SCR_LINK, 0, SCR_NONE))
+        result = action(PLAYER_UI_ACTION_OPEN_CHEATS, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    if ((m->achievements_status || m->achievements_notice) &&
+        scr_row(ui, PLAYER_UI_ID_GAME_ACHIEVEMENTS, p, NK_UI_STR(SETTINGS_ACHIEVEMENTS),
+                NULL, NULL, room, SCR_LINK, 0, SCR_CUP))
+        result = game_page(m, PLAYER_UI_GAME_ACHIEVEMENTS);
+    if ((game->picture || game->icon || game->cover) &&
+        scr_row(ui, PLAYER_UI_ID_GAME_PICTURES, p, NK_UI_STR(GAME_VIEW_GALLERY),
+                NULL, NULL, room, SCR_LINK, 0, SCR_NONE))
+        result = game_page(m, PLAYER_UI_GAME_PICTURES);
+    if (game->can_add_to_steam && scr_row(ui, PLAYER_UI_ID_TITLE_STEAM, p,
+            NK_UI_STR(TITLE_ADD_TO_STEAM), NULL, NULL, room, SCR_LINK, 0, SCR_NONE))
+        result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    if (game->can_build_for_android && scr_row(ui, PLAYER_UI_ID_TITLE_ANDROID, p,
+            NK_UI_STR(TITLE_DEVICES), NULL, NULL, room, SCR_LINK, 0, SCR_NONE))
+        result = game_page(m, PLAYER_UI_GAME_DEVICES);
+    if (scr_row(ui, PLAYER_UI_ID_GAME_COPY, p, NK_UI_STR(GAME_ABOUT), NULL, game->disc_id, room, SCR_LINK, 0, SCR_INFO))
+        result = game_page(m, PLAYER_UI_GAME_COPY);
+    if (game->can_remove && scr_row(ui, PLAYER_UI_ID_TITLE_REMOVE, p, NK_UI_STR(TITLE_REMOVE),
+            NULL, NULL, room, SCR_LINK, NK_UI_BUTTON_DANGER, SCR_NONE))
+        result = action(PLAYER_UI_ACTION_REMOVE_TITLE, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    return result;
+}
+
+/* Continue hands the same title to the existing Android export dialog. It
+   still checks the app and tools and asks before starting any work. */
+static PlayerUiAction game_devices(NkUi *ui, const PlayerUiTitleModel *m,
+                                   const NkUiPageSize *p, float room) {
+    PlayerUiAction result = {0};
+    uint32_t ink = nk_ui_theme(ui)->paper;
+    if (!m->title->can_build_for_android) {
+        game_text(ui, GAME_ID(61), NK_UI_STR(DEVICE_UNAVAILABLE), room, p->body, ink);
+        return result;
+    }
+    PlayerUiAction build = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, m->title_index,
+                                  PLAYER_UI_PRIMARY_NONE);
+    if (m->page == PLAYER_UI_GAME_DEVICES) {
+        game_text(ui, GAME_ID(62), NK_UI_STR(DEVICE_LIST), room, p->body, ink);
+        nk_ui_spacer(ui, GAME_ID(63), sizing_fixed(1), sizing_fixed(p->gap));
+        if (scr_row(ui, PLAYER_UI_ID_DEVICE_ANDROID, p, NK_UI_STR(DEVICE_ANDROID),
+                    NK_UI_STR(DEVICE_REQUIREMENT), NK_UI_STR(ADAPTER_EXPERIMENTAL), room, SCR_LINK, 0, SCR_DEVICE))
+            result = m->skip_android_note ? build : game_page(m, PLAYER_UI_GAME_ANDROID_NOTE);
+        if (m->skip_android_note &&
+            scr_row(ui, PLAYER_UI_ID_DEVICE_SHOW, p, NK_UI_STR(DEVICE_SHOW), NULL, NULL, room, SCR_LINK, 0, SCR_NONE))
+            result = game_page(m, PLAYER_UI_GAME_ANDROID_NOTE);
+    } else {
+        game_text(ui, GAME_ID(64), NK_UI_STR(DEVICE_NOTE), room, p->body, ink);
+        nk_ui_spacer(ui, GAME_ID(65), sizing_fixed(1), sizing_fixed(p->gap));
+        game_text(ui, GAME_ID(66), NK_UI_STR(DEVICE_OWN), room, p->body, ink);
+        if (scr_row(ui, PLAYER_UI_ID_DEVICE_REMEMBER, p, NK_UI_STR(DEVICE_SKIP), NULL,
+                    NULL, room, m->remember_android ? SCR_ON : SCR_OFF, 0, SCR_NONE))
+            result.kind = PLAYER_UI_ACTION_ANDROID_NOTE_TOGGLE;
+        nk_ui_spacer(ui, GAME_ID(67), sizing_fixed(1), sizing_fixed(p->gap));
+        if (scr_command(ui, PLAYER_UI_ID_DEVICE_CONTINUE, p, SCR_NEXT, NK_UI_STR(WIZARD_CONTINUE),
+                        room, NK_UI_BUTTON_PRIMARY, false)) result = build;
+    }
+    return result;
+}
+
+static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
+    PlayerUiAction result = {0};
+    const PlayerUiTitle *game = m->title;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    bool gallery = m->page == PLAYER_UI_GAME_PICTURES;
+    float width = gallery ? m->logical_width : p->panel;
+    float pad = p->portrait ? p->inset : 32, room = width - 2*pad;
+    const char *name = gallery ? NK_UI_STR(GAME_GALLERY) :
+        m->page == PLAYER_UI_GAME_MENU ? NK_UI_STR(LIBRARY_PAGE_MENU) :
+        m->page == PLAYER_UI_GAME_DEVICES ? NK_UI_STR(TITLE_DEVICES) :
+        m->page == PLAYER_UI_GAME_ANDROID_NOTE ? NK_UI_STR(DEVICE_ANDROID) :
+        m->page == PLAYER_UI_GAME_ACHIEVEMENTS ? NK_UI_STR(SETTINGS_ACHIEVEMENTS) :
+        m->page == PLAYER_UI_GAME_COPY ? NK_UI_STR(GAME_ABOUT) : NK_UI_STR(GAME_OPTIONS);
+    bool devices = m->page == PLAYER_UI_GAME_DEVICES || m->page == PLAYER_UI_GAME_ANDROID_NOTE;
+    nk_ui_page_background(ui, GAME_ID(30), (NkUiRect){0,0,m->logical_width,m->logical_height},
+                          devices && !m->performance && !nk_ui_high_contrast(ui) ? NK_UI_DEVICE_BACKDROP : theme->surface,
+                          m->performance || gallery || devices ? NULL : game->picture, false);
+    NkUiLayout sheet = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_grow(), 0);
+    NkUiStyle fill = {.fill_rgba = theme->surface};
+    if (!nk_ui_begin_container(ui, GAME_ID(31), &sheet, &fill)) return result;
+    NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->bar), 10);
+    head.padding_left = head.padding_right = pad/2;
+    head.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_begin_container(ui, GAME_ID(32), &head, NULL)) {
+        if (scr_command(ui, PLAYER_UI_ID_TITLE_BACK, p, SCR_BACK, NULL, p->target, 0, true))
+            result.kind = PLAYER_UI_ACTION_BACK;
+        nk_ui_access_set(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK));
+        scr_name(ui, GAME_ID(33), name, width - pad - p->target - 64, 24, 14, theme->paper, false);
+        nk_ui_spacer(ui, GAME_ID(34), sizing_grow(), sizing_fixed(1));
+        scr_brand(ui, GAME_ID(35), p, false, false);
+        nk_ui_end_container(ui);
+    }
+    scr_rule(ui, GAME_ID(36), false, theme->line);
+    NkUiLayout body = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
+    body.padding_left = body.padding_right = pad;
+    body.padding_top = body.padding_bottom = 18;
+    body.scroll = body.scroll_bar = true;
+    if (nk_ui_begin_container(ui, GAME_ID(40 + m->page), &body, NULL)) {
+        scr_name(ui, GAME_ID(50), safe_text(game->title, NK_UI_STR(LIBRARY_UNTITLED_GAME)),
+                 room, p->body+2, 14, theme->paper, false);
+        nk_ui_spacer(ui, GAME_ID(51), sizing_fixed(1), sizing_fixed(16));
+        if (m->page == PLAYER_UI_GAME_MENU) {
+            PlayerUiActionKind link = scr_menu_links(ui, p, room);
+            if (link) result.kind = link;
+        } else if (m->page == PLAYER_UI_GAME_OPTIONS) {
+            PlayerUiAction go = game_options(ui, m, p, room);
+            if (go.kind) result = go;
+        } else if (devices) {
+            PlayerUiAction go = game_devices(ui, m, p, room);
+            if (go.kind) result = go;
+        } else if (m->page == PLAYER_UI_GAME_ACHIEVEMENTS) {
+            title_achievements_card(ui, m, room - 2*NK_UI_SPACE_5);
+        } else if (gallery) {
+            const NkUiImage *images[3];
+            size_t count = 0;
+            if (game->picture) images[count++] = game->picture;
+            if (game->icon) images[count++] = game->icon;
+            if (game->cover) images[count++] = game->cover;
+            if (count) {
+                size_t i = m->picture_index % count;
+                game_picture(ui, GAME_ID(52), images[i], room, m->logical_height * .58f);
+                if (count > 1) {
+                    char label[64];
+                    snprintf(label, sizeof(label), NK_UI_STR(GAME_IMAGE), i+1, count);
+                    if (scr_row(ui, PLAYER_UI_ID_GAME_NEXT, p, NK_UI_STR(LIBRARY_NEXT), NULL,
+                                label, room, SCR_LINK, 0, SCR_NONE)) result.kind = PLAYER_UI_ACTION_GAME_PICTURE;
+                }
+            }
+        } else {
+            char facts[160];
+            game_facts(m, facts, sizeof(facts));
+            game_text(ui, GAME_ID(53), facts, room, p->body, theme->paper);
+            if (m->disc_version && *m->disc_version)
+                game_text(ui, GAME_ID(54), game->disc_id, room, p->body, theme->muted);
+            game_text(ui, GAME_ID(58), game->disc_check_note, room, p->body, theme->muted);
+            game_text(ui, GAME_ID(55), m->copy_label, room, p->body, theme->muted);
+            game_text(ui, GAME_ID(56), game->badge, room, p->body, theme->muted);
+            game_text(ui, GAME_ID(57), game->library_status_detail, room, p->body, theme->muted);
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+    return result;
+}
+
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model) {
     const NkUiTheme *theme;
@@ -788,6 +1280,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     float gutter;
     float aside;
     if (ui == NULL || model == NULL || model->title == NULL) return result;
+    if (model->page != PLAYER_UI_GAME_DETAILS) {
+        NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
+        return model->page == PLAYER_UI_GAME_HOME ? game_home(ui, model, &p) : game_sheet(ui, model, &p);
+    }
     theme = nk_ui_theme(ui);
     title = model->title;
     compat_known = title_compatibility_known(title);
@@ -1211,17 +1707,16 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
-                    /* Build for Android (#3956), which opens its own dialog: the other build this
+                    /* Build for other devices (#3956), which opens the list: the other build this
                        page offers, so it stands with the first, last in the row and smaller, where
                        it shows without scrolling (#4915). */
                     if (title->can_build_for_android) {
-                        const char *android = NK_UI_STR(TITLE_BUILD_FOR_ANDROID);
+                        const char *android = NK_UI_STR(TITLE_DEVICES);
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, android,
                                                                       NK_UI_BUTTON_NOT_DEFAULT));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID, android,
                                          NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
+                            result = game_page(model, PLAYER_UI_GAME_DEVICES);
                         }
                     }
                     nk_ui_flow_end(ui, &flow);
@@ -1472,44 +1967,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
-            /* The player tier, then what to expect in plain words and any
-               known issues (#1297). The docs category describes the
-               project's test route, so only the developer view names it. A game
-               nothing is known about has no card (#4320). */
-            if (compat_known && nk_ui_card_begin(ui, TITLE_ID_COMPAT, sizing_grow(), sizing_fit(),
-                                                 NK_UI_SPACE_3)) {
-                NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                              NK_UI_SPACE_3);
-                head.align_y = NK_UI_ALIGN_CENTER;
-                if (nk_ui_begin_container(ui, TITLE_ID_COMPAT_HEAD, &head, NULL)) {
-                    nk_ui_eyebrow(ui, TITLE_ID_COMPAT_EYEBROW, NK_UI_STR(TITLE_COMPATIBILITY_HEADING));
-                    const char *tier = player_ui_tier_word(title->compatibility_tier);
-                    if (tier != NULL) {
-                        nk_ui_status_pill(ui, TITLE_ID_COMPAT_TIER, NULL, tier,
-                                          tier_rgba(theme, title->compatibility_tier));
-                    }
-                    nk_ui_end_container(ui);
-                }
-                if (title->compatibility_expect != NULL && title->compatibility_expect[0] != '\0') {
-                    nk_ui_text_role(ui, TITLE_ID_COMPAT_EXPECT, title->compatibility_expect,
-                                    NK_UI_TYPE_BODY_S, theme->paper);
-                }
-                if (title->compatibility_known_issues != NULL &&
-                    title->compatibility_known_issues[0] != '\0') {
-                    nk_ui_text_role(ui, TITLE_ID_COMPAT_ISSUES,
-                                    title->compatibility_known_issues,
-                                    NK_UI_TYPE_BODY_S, theme->muted);
-                }
-                if (title->compatibility_category != NULL &&
-                    title->compatibility_category[0] != '\0') {
-                    char line[160];
-                    (void)snprintf(line, sizeof(line),
-                                   NK_UI_STR(TITLE_COMPATIBILITY_DEVELOPER_FORMAT),
-                                   title->compatibility_category);
-                    nk_ui_text_role(ui, TITLE_ID_COMPAT_CATEGORY, nk_ui_frame_text(ui, line),
-                                    NK_UI_TYPE_FOOTNOTE, theme->dim);
-                }
-                nk_ui_end_container(ui);
+            /* Keep the diagnostic category in developer mode. Free-form
+               play reports are historical records, not instructions to players. */
+            if (title->compatibility_category && *title->compatibility_category) {
+                char line[256];
+                snprintf(line, sizeof(line), NK_UI_STR(TITLE_COMPATIBILITY_DEVELOPER_FORMAT),
+                         title->compatibility_category);
+                nk_ui_text_role(ui, TITLE_ID_COMPAT_CATEGORY, nk_ui_frame_text(ui, line),
+                                NK_UI_TYPE_FOOTNOTE, theme->dim);
             }
             if (model->achievements_status != NULL || model->achievements_notice != NULL) {
                 title_achievements_card(ui, model,

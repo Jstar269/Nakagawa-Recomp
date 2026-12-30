@@ -6,6 +6,8 @@
 
 #include "nk_ui.h"
 
+const struct NkUiImage *nk_ui_shelf_wave(bool portrait);
+
 #define NK_UI_WAVES_RIBBON_COUNT 4u
 #define NK_UI_WAVES_TINT_COUNT 12u
 #define NK_UI_WAVES_ALPHA_CAP_MAX 0.24f

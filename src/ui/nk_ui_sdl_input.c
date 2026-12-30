@@ -195,6 +195,7 @@ static size_t nk_ui_sdl_key(NkUiSdlInput *state, const SDL_KeyboardEvent *key, d
     case SDLK_ESCAPE:
     case SDLK_BACKSPACE: button = NK_UI_BTN_BACK; break;
     case SDLK_SPACE: button = NK_UI_BTN_OPTIONS; break;
+    case SDLK_P:
     case SDLK_D: button = NK_UI_BTN_DETAILS; break;
     case SDLK_Q: button = NK_UI_BTN_TAB_PREV; break;
     case SDLK_E: button = NK_UI_BTN_TAB_NEXT; break;

@@ -67,9 +67,33 @@ static inline void access_row(NkUi *ui, NkUiId id, const char *name, const char 
     nk_ui_access_add(ui, id, does);
 }
 
+/* Common launcher parts. A tool is a quiet header action. A command is
+   a primary or outlined button. Only destinations have an arrow. */
+typedef enum {
+    SCR_NONE, SCR_BACK, SCR_NEXT, SCR_PLAY, SCR_MORE, SCR_FIND, SCR_ADD,
+    SCR_SETTINGS, SCR_MENU, SCR_LIST, SCR_GRID, SCR_SORT, SCR_FILTER, SCR_BOX, SCR_INFO,
+    SCR_SOUND, SCR_MUTE, SCR_DEVICE, SCR_SAVE, SCR_PAD, SCR_CUP, SCR_GAMES, SCR_ACCESS, SCR_GLOBE
+} ScrSymbol;
+
+NkUiTextStyle scr_type(int font, int size, uint32_t color);
+void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color);
+void scr_brand(NkUi *ui, NkUiId id, const NkUiPageSize *page, bool word, bool light);
+PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *page, float width,
+                            PlayerUiRoute route, bool games, bool light, int music);
+void scr_rule(NkUi *ui, NkUiId id, bool vertical, uint32_t color);
+bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *page, ScrSymbol symbol,
+                 const char *name, float width, uint32_t flags, bool tool);
+typedef enum { SCR_VALUE, SCR_LINK, SCR_OFF, SCR_ON } ScrRowEnd;
+bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *page, const char *label,
+             const char *hint, const char *value, float width, ScrRowEnd end_kind, uint32_t flags,
+             ScrSymbol icon);
+PlayerUiActionKind scr_menu_links(NkUi *ui, const NkUiPageSize *page, float width);
+void scr_name(NkUi *ui, NkUiId id, const char *name, float width, int size, int least,
+              uint32_t color, bool centered);
+
 /* A page's body between the top bar and the prompt bar is a scroll container at
    every text size: content taller than that room (a title page with its
-   starting card, what to expect and Enhancements in a 1280 x 720 window, say)
+   starting card, recording and Enhancements in a 1280 x 720 window, say)
    scrolls there, with the focused control brought into view, instead of
    pushing the prompt bar off the window or being squeezed under it. Content
    that fits leaves nothing to scroll, so the page looks and behaves as before. */

@@ -14,6 +14,7 @@
 
 #include "nk_ui_image.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -259,6 +260,42 @@ bool nk_ui_image_resample(const NkUiImage *src, uint32_t w, uint32_t h, uint8_t 
             out[3] = (uint8_t)((sum[3] + count / 2u) / count);
         }
     }
+    return true;
+}
+
+/* ICON0 is normally 144 by 80. Fade its four corners in premultiplied
+   space, leaving the original on the disc untouched. */
+void nk_ui_round_icon(NkUiImage *image) {
+    if (!image || !image->rgba_pm || image->width < 8 || image->height < 8) return;
+    uint32_t w = image->width, h = image->height;
+    float radius = fminf(w, h) * (9.f / 80);
+    for (uint32_t y = 0; y < radius; ++y) {
+        for (uint32_t x = 0; x < radius; ++x) {
+            float a = radius + .5f - hypotf(radius-x-.5f, radius-y-.5f);
+            if (a >= 1) continue;
+            for (unsigned corner = 0; corner < 4; ++corner) {
+                size_t row = corner & 1 ? h - 1 - y : y;
+                size_t col = corner & 2 ? w - 1 - x : x;
+                uint8_t *p = image->rgba_pm + 4*(row*w+col);
+                for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(p[i] * fmaxf(0, a));
+            }
+        }
+    }
+}
+
+bool nk_ui_image_grey(const NkUiImage *source, NkUiImage *out) {
+    if (!source || !out || !source->rgba_pm || !source->width || !source->height ||
+        SIZE_MAX / 4 / source->width < source->height) return false;
+    size_t bytes = (size_t)source->width * source->height * 4;
+    uint8_t *pixels = malloc(bytes);
+    if (!pixels) return false;
+    for (size_t i = 0; i < bytes; i += 4) {
+        const uint8_t *p = source->rgba_pm + i;
+        uint8_t grey = (uint8_t)((54 * p[0] + 183 * p[1] + 19 * p[2]) / 256);
+        pixels[i] = pixels[i+1] = pixels[i+2] = grey;
+        pixels[i+3] = p[3];
+    }
+    *out = (NkUiImage){source->width, source->height, pixels, nk_ui_image_new_serial()};
     return true;
 }
 

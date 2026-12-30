@@ -6956,8 +6956,8 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
        never imported by this launch, so its card has no file to choose "again". A refused import
        has one, and only a full device is told to free up space. */
     assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, work),
-                  "The installed build of this game is missing or can't be used. Use Build for Android "
-                  "in Nakagawa on a computer, then copy the build to this device.") == 0);
+                  "The installed build of this game is missing or can't be used. On a computer, choose "
+                  "Build for other devices, then Android. Copy the build to this device.") == 0);
     work->add_android_package = true;
     assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, work),
                   "Choose the game's .nkandroid file again, then try importing.") == 0);
@@ -36334,6 +36334,7 @@ static void test_v004_settings(const PlayerApp *app) {
     assert(settings->online_reports && settings->developer_mode);
     /* Saved on, but before news had a consent of its own (test_news_consent). */
     assert(!settings->online_news);
+    assert(!settings->skip_android_build_note); /* older files still show the introduction */
     assert(!settings->launcher_game_music);
     assert(strcmp(settings->launcher_theme, "wave") == 0);
     assert(settings->theme_unlock_count == 1 && strcmp(settings->theme_unlocks[0], "wave") == 0);
@@ -40457,7 +40458,7 @@ static bool setup_text_matches(NkHostKind host, const char *actual, const char *
     /* The owner's one sentence that sends a phone's user to a computer (#5336); every other
        text on a phone still may not name one. */
     bool to_computer = strcmp(actual,
-        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.") == 0;
+        "On a computer, choose Build for other devices, then Android. Copy the build to this device.") == 0;
     for (size_t i = 0; android && i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         if (to_computer && strcmp(forbidden[i], "computer") == 0) continue;
         if (strstr(actual, forbidden[i]) != NULL) ok = false;
@@ -40469,7 +40470,7 @@ static bool setup_text_matches(NkHostKind host, const char *actual, const char *
 static void test_setup_text_by_host(void) {
     static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
     static const char advice[] =
-        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.";
+        "On a computer, choose Build for other devices, then Android. Copy the build to this device.";
     char desktop_text[512], phone_text[512];
     PlayerApp *app = calloc(1, sizeof(*app));
     bool ok = true;
@@ -51007,6 +51008,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"reduce_motion", "true"}, {"reduce_motion_choice", "\"on\""}, {"high_contrast_focus", "\"on\""},
     {"interface_size", "150"}, {"text_size", "125"}, {"ui_sounds", "true"}, {"launcher_music", "true"},
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
+    {"skip_android_build_note", "true"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
     {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
     {"build_when_added", "false"},
@@ -67120,6 +67122,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app->settings.launcher_music == false);
         assert(s_app->settings.launcher_music_volume == 80);
         /* A highlighted game's own SND0.AT3 clip is on by default, as on a PSP. */
+        assert(!s_app->settings.skip_android_build_note);
         assert(s_app->settings.launcher_game_music == true);
         assert(s_app->settings.launcher_window_width == 1280);
         assert(s_app->settings.launcher_window_height == 720);
@@ -67150,6 +67153,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app->settings.launcher_music == true);
         player_app_adjust_launcher_music_volume(s_app, -45);
         assert(s_app->settings.launcher_music_volume == 35);
+        player_app_skip_android_build_note(s_app, true);
         player_app_toggle_launcher_game_music(s_app);
         assert(s_app->settings.launcher_game_music == false);
         player_app_toggle_pause_in_background(s_app);
@@ -67182,6 +67186,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.master_volume == 55);
         assert(s_app2->settings.launcher_music == true);
         assert(s_app2->settings.launcher_music_volume == 35);
+        assert(s_app2->settings.skip_android_build_note);
         assert(s_app2->settings.launcher_game_music == false);
         assert(s_app2->settings.pause_in_background == true);
         /* A saved off, a file from before the setting, and one with another kind of value read

@@ -146,6 +146,7 @@ typedef enum {
     PLAYER_UI_ACTION_STALL_STOP_GAME,
     PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER, /* fix a package-build preflight blocker */
     PLAYER_UI_ACTION_DISC,             /* a game-found card control; .primary carries the op */
+    PLAYER_UI_ACTION_SETTINGS_SECTION, /* .choice_index names the section */
     PLAYER_UI_ACTION_SETTINGS,         /* a Settings control; .primary carries the op */
     PLAYER_UI_ACTION_CONTROLLER,       /* a controller settings control; .primary carries the
                                           op, .title_index the PSP control it rebinds */
@@ -164,6 +165,13 @@ typedef enum {
                                           Authentic, Enhanced, Ace (#2055) */
     PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS, /* the title page's Enhanced options: Settings >
                                            Enhanced for that game */
+    PLAYER_UI_ACTION_GAME_PAGE,
+    PLAYER_UI_ACTION_GAME_PICTURE,
+    PLAYER_UI_ACTION_ANDROID_NOTE_TOGGLE,
+    PLAYER_UI_ACTION_LIBRARY_VIEW,
+    PLAYER_UI_ACTION_LIBRARY_MENU,
+    PLAYER_UI_ACTION_LIBRARY_FILTER,
+    PLAYER_UI_ACTION_LIBRARY_SHOW,
     PLAYER_UI_ACTION_CYCLE_SORT,        /* the library's next sort */
     PLAYER_UI_ACTION_FIND_OPEN,         /* open the library's find box */
     PLAYER_UI_ACTION_FIND_KEY,          /* the find box's keyboard: title_index is
@@ -402,9 +410,8 @@ typedef struct {
     const char *disc_id;
     const char *library_status;
     const char *library_status_detail;
-    /* What to expect on this PC, in plain words, and the known issues as one
-       sentence (empty when there are none) (#1297). NULL words, no known issues and no tier:
-       nothing is known about the game, and its page has no What to expect card (#4320). */
+    /* The record still distinguishes a known game from an untested one.
+       Its hand-written report is not displayed. */
     const char *compatibility_expect;
     const char *compatibility_known_issues;
     /* The docs/COMPATIBILITY.md category, for the developer view only: NULL
@@ -516,6 +523,10 @@ typedef struct {
        button doesn't say it at any width. Last, as above. */
     bool with_cheats;
     bool with_mods;
+    const struct NkUiImage *grey;
+    const char *last_played;
+    bool setting_up;
+    int setup_percent;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -533,6 +544,13 @@ void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 /* A checked package that is missing, stale or incompatible. */
 void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
                               bool import_ready, bool blocked);
+
+typedef enum {
+    PLAYER_UI_SHOW_ALL, PLAYER_UI_SHOW_READY, PLAYER_UI_SHOW_SETUP, PLAYER_UI_SHOW_ACE,
+    PLAYER_UI_SHOW_COUNT
+} PlayerUiFilter;
+
+bool player_ui_library_matches(const PlayerUiTitle *game, PlayerUiFilter filter);
 
 typedef struct {
     const PlayerUiTitle *titles;
@@ -555,7 +573,7 @@ typedef struct {
     /* The sort on the SORT button ("Recently played"), or NULL for no button. */
     const char *sort_label;
     /* The find box is open: the grid holds the games that match find_query (the
-       host filters `grid`), the add card and the demos are left out, and the
+       host filters `grid`), demos are left out, and the
        box and its on-screen keyboard sit above the grid. game_total is the
        number of games, for "3 of 40 titles". The box's keys are the shared
        on-screen keyboard (#2206): it edits find_keyboard's text, which is
@@ -578,11 +596,9 @@ typedef struct {
     bool rebuild_notice_offers_all;
     /* Games wait in the build queue: the line offers Queue, which opens it. */
     bool rebuild_notice_offers_queue;
-    /* The art rest (#1299 launcher work): the picture of the game whose card focus
-       has rested on, drawn behind the library while `backdrop_shown`, and still
-       passed while it fades out after focus moves on. NULL draws nothing. */
-    const struct NkUiImage *backdrop;
-    bool backdrop_shown;
+    bool performance, list, menu, filters;
+    PlayerUiFilter filter;
+    size_t first, visible; /* bounded art and layout window, in grid order */
     /* Disc verification: "Checking disc image: 40%" with Cancel while an added
        image is hashed, or a check that could not finish with Hide. NULL draws
        nothing. */
@@ -1082,7 +1098,14 @@ typedef enum {
     PLAYER_UI_UPDATE_FAILED
 } PlayerUiUpdateStep;
 
+typedef enum {
+    PLAYER_UI_GAMES, PLAYER_UI_CONTROLS, PLAYER_UI_LIBRARY, PLAYER_UI_SOUND,
+    PLAYER_UI_ACCESS, PLAYER_UI_SAVES, PLAYER_UI_CONNECTIONS, PLAYER_UI_DEVICE,
+    PLAYER_UI_DISPLAY, PLAYER_UI_SECTIONS
+} PlayerUiSection;
+
 typedef struct {
+    PlayerUiSection section;
     PlayerUiSettingsPage page;
     /* Main page: the current value of each control, in words */
     const char *resolution;         /* "2x (960x544)" */
@@ -1681,8 +1704,22 @@ typedef struct {
     const struct NkUiImage *badge;
 } PlayerUiAchievementRow;
 
+/* The detail sheet also serves direct links to recovery and package checks. */
+typedef enum {
+    PLAYER_UI_GAME_DETAILS, PLAYER_UI_GAME_HOME, PLAYER_UI_GAME_OPTIONS,
+    PLAYER_UI_GAME_PICTURES, PLAYER_UI_GAME_ACHIEVEMENTS, PLAYER_UI_GAME_COPY,
+    PLAYER_UI_GAME_DEVICES, PLAYER_UI_GAME_ANDROID_NOTE, PLAYER_UI_GAME_MENU,
+    PLAYER_UI_GAME_PAGE_COUNT
+} PlayerUiGamePage;
+
 typedef struct {
     const PlayerUiTitle *title;
+    PlayerUiGamePage page;
+    const char *disc_version;
+    const char *copy_label;
+    bool performance, music;
+    bool skip_android_note, remember_android;
+    size_t picture_index;
     const char *inbox_folder; /* The destination for a missing package. */
     bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
@@ -1798,6 +1835,12 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND = 0x1007u,          /* FIND in the heading */
     PLAYER_UI_ID_LIBRARY_FIND_DONE = 0x1008u,     /* the find box keyboard's Done */
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
+    PLAYER_UI_ID_LIBRARY_VIEW = 0x100Au,
+    PLAYER_UI_ID_LIBRARY_PLAY = 0x100Bu,
+    PLAYER_UI_ID_LIBRARY_OPEN = 0x100Cu,
+    PLAYER_UI_ID_LIBRARY_MENU = 0x100Du,
+    PLAYER_UI_ID_LIBRARY_FILTER = 0x100Eu,
+    PLAYER_UI_ID_LIBRARY_SHOW = 0x1010u, /* + PlayerUiFilter */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
     PLAYER_UI_ID_JOB_KEEP = 0x4002u,
@@ -1891,6 +1934,18 @@ enum {
     PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2027u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
+    PLAYER_UI_ID_GAME_OPTIONS = 0x2040u,
+    PLAYER_UI_ID_GAME_DETAILS = 0x2041u,
+    PLAYER_UI_ID_GAME_COPY = 0x2042u,
+    PLAYER_UI_ID_GAME_PICTURES = 0x2043u,
+    PLAYER_UI_ID_GAME_ACHIEVEMENTS = 0x2044u,
+    PLAYER_UI_ID_GAME_CONTROLS = 0x2045u,
+    PLAYER_UI_ID_GAME_MUSIC = 0x2046u,
+    PLAYER_UI_ID_GAME_NEXT = 0x2047u,
+    PLAYER_UI_ID_DEVICE_ANDROID = 0x2048u,
+    PLAYER_UI_ID_DEVICE_REMEMBER = 0x2049u,
+    PLAYER_UI_ID_DEVICE_CONTINUE = 0x204au,
+    PLAYER_UI_ID_DEVICE_SHOW = 0x204bu,
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
@@ -1923,6 +1978,10 @@ enum {
     PLAYER_UI_ID_DISC_CHOOSE_FILES = 0x4805u,
     PLAYER_UI_ID_IMPORT_CANCEL = 0x4804u,            /* Cancel copying, on every page (#4917) */
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
+    PLAYER_UI_ID_SETTINGS_SECTION = 0x4740u,
+    PLAYER_UI_ID_SETTINGS_DISPLAY = 0x4750u,
+    PLAYER_UI_ID_SETTINGS_ENHANCED = 0x4751u,
+    PLAYER_UI_ID_SETTINGS_SECTIONS = 0x4752u,
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */
     PLAYER_UI_ID_SETTINGS_VSYNC = 0x4503u,
@@ -2132,6 +2191,7 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_LIBRARY_SHOW_SPAN 4u /* PlayerUiFilter */
 #define PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE_SPAN 0x40u  /* UI_KEYBOARD_KEY_COUNT */
 #define PLAYER_UI_ID_SAVES_RESTORE_BASE_SPAN 0x08u     /* a page of backups */
 #define PLAYER_UI_ID_SAVES_ASIDE_BASE_SPAN 0x04u       /* PLAYER_UI_SAVES_UNIT_CAP */
@@ -2174,6 +2234,7 @@ enum {
    range, the rest in the second (player_ui_nk.c checks that both hold every row). */
 #define PLAYER_UI_ENHANCED_FIRST_IDS 13u
 #define PLAYER_UI_ENHANCED_MORE_IDS 32u
+#define PLAYER_UI_ID_SETTINGS_SECTION_SPAN 8u
 #define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_SPAN PLAYER_UI_ENHANCED_FIRST_IDS
 #define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE_SPAN PLAYER_UI_ENHANCED_MORE_IDS
 #define PLAYER_UI_ID_ENHANCED_PART(part)                                                     \
@@ -2207,11 +2268,8 @@ bool nk_ui_route_is_question(PlayerUiRoute route);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
-/* Library grid for a logical window size: the number of columns that fit at the
-   minimum tile width, and the number of grid slots (titles plus the add card)
-   one page shows. */
-/* The page size while the find box and its keyboard take the room of TEST THIS
-   PC. */
+/* Page keys and Performance mode use the same number of rows and
+   columns as the visible shelf. Find also reserves its keyboard. */
 size_t player_ui_library_page_size_finding(float logical_width, float logical_height,
                                            size_t *columns_out);
 size_t player_ui_library_page_size(float logical_width, float logical_height,
@@ -2222,6 +2280,7 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
                                               size_t demo_count, size_t *columns_out);
 bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact);
 /* Returns the display scale in percent for Accessibility. */
+int player_ui_fit_panel(NkUiViewport *viewport, bool compact);
 int player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
 bool player_ui_compact(int form, float width_dp, float height_dp);
 
@@ -2229,6 +2288,7 @@ bool player_ui_compact(int form, float width_dp, float height_dp);
    above are 1, the design text size. A larger text size widens the narrowest
    card and makes cards, the heading row and TEST THIS DEVICE taller, so a page
    holds fewer cards. `finding` is the find box's page; it ignores demo_count. */
+void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump);
 size_t player_ui_library_grid_size(float width, float height, bool finding, size_t demos,
                                    float text_scale, bool compact, size_t *columns, float *card_height);
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
@@ -2648,6 +2708,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
 PlayerUiAction player_ui_screen_about(NkUi *ui,
                                       const PlayerUiAboutModel *model);
 PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model);
+NkUiId player_ui_section_first(PlayerUiSection section);
 PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *model);
 /* Frees the in-app document viewer's wrapped rows when the UI's screen cache holds them;
    another screen's cache stays (#5031). */
@@ -2832,6 +2893,7 @@ bool player_ui_nk_queue_open(const PlayerUiNk *player);
 bool player_ui_nk_confirm_choice_focused(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
+bool player_ui_nk_settings_back(PlayerUiNk *player);
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 /* True when the latest frame drew About and its route is still current. */
 bool player_ui_nk_about_open(const PlayerUiNk *player);

@@ -280,7 +280,7 @@ bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact) {
     return w > h && !compact;
 }
 
-int player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+int player_ui_fit_panel(NkUiViewport *viewport, bool compact) {
     int system_scale_pct = (int)(viewport->display_scale * 100.0f + 0.5f);
     viewport->min_logical_w = compact ? 960 : PLAYER_UI_DESIGN_WIDTH;
     viewport->min_logical_h = compact ? 540 : PLAYER_UI_DESIGN_HEIGHT;
@@ -290,6 +290,18 @@ int player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
         viewport->display_scale = x < y ? x : y;
     }
     return system_scale_pct;
+}
+
+/* The safe area is in physical pixels. Keep a phone close to its native
+   density, allowing space for the keyboard and two full-size tile columns.
+   Older dialogs that still need a wide canvas use player_ui_fit_panel. */
+int player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+    if (viewport->pixel_w >= .96f * viewport->pixel_h)
+        return player_ui_fit_panel(viewport, compact);
+    int system = (int)(viewport->display_scale * 100.0f + .5f);
+    viewport->min_logical_w = 390;
+    viewport->min_logical_h = 640;
+    return system;
 }
 
 PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active) {

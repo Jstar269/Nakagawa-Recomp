@@ -526,3 +526,308 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                  sizeof(prompts_first) / sizeof(prompts_first[0]));
     return result;
 }
+
+NkUiTextStyle scr_type(int font, int size, uint32_t color) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, color);
+    text.font = font;
+    text.size_px = size;
+    text.line_height = ceilf(size * 1.2f);
+    return text;
+}
+
+/* The small signs use the same 24-unit drawing grid. */
+#define STROKE(x,y,w,h) {NK_UI_SHAPE_RECT, 0, .85f, 0, {x,y,w,h}}
+#define RING(x,y,r) {NK_UI_SHAPE_RING, 0, 0, 0, {x,y,r,1.8f}}
+#define DOT(x,y) {NK_UI_SHAPE_CIRCLE, 0, 0, 0, {x,y,2}}
+#define QUAD(...) {NK_UI_SHAPE_POLY, 0, 0, 4, {__VA_ARGS__}}
+#define CHEVRON(a,b) QUAD(a,4, a+1.4f,5.4f, b+1.4f,12, b-1.4f,12), \
+                      QUAD(b-1.4f,12, b+1.4f,12, a+1.4f,18.6f, a,20)
+#define FRAME(x,y,w,h) STROKE(x,y,w,1.8f), STROKE(x,y+h-1.8f,w,1.8f), \
+                       STROKE(x,y,1.8f,h), STROKE(x+w-1.8f,y,1.8f,h)
+static const NkUiShape signs[][14] = {
+    [SCR_BACK] = {QUAD(15,4,16.4f,5.4f,10,12,7.2f,12), QUAD(7.2f,12,10,12,16.4f,18.6f,15,20)},
+    [SCR_NEXT] = {CHEVRON(8,15)},
+    [SCR_PLAY] = {{NK_UI_SHAPE_POLY, 0, 0, 3, {5,2,22,12,5,22}}},
+    [SCR_MORE] = {DOT(4,12), DOT(12,12), DOT(20,12)},
+    [SCR_FIND] = {RING(10,10,9), QUAD(14,15.5f,15.5f,14,22,20.5f,20.5f,22)},
+    [SCR_ADD] = {STROKE(2,11,20,2), STROKE(11,2,2,20)},
+    [SCR_SETTINGS] = {RING(12,12,9), RING(12,12,4), STROKE(11,0,2,4), STROKE(11,20,2,4), STROKE(0,11,4,2), STROKE(20,11,4,2),
+                      DOT(5,5), DOT(19,5), DOT(5,19), DOT(19,19)},
+    [SCR_MENU] = {STROKE(2,4,20,2), STROKE(2,11,20,2), STROKE(2,18,20,2)},
+    [SCR_LIST] = {STROKE(7,4,15,2), STROKE(7,11,15,2), STROKE(7,18,15,2),
+                  STROKE(2,4,2,2), STROKE(2,11,2,2), STROKE(2,18,2,2)},
+    [SCR_GRID] = {STROKE(2,2,8,8), STROKE(14,2,8,8), STROKE(2,14,8,8), STROKE(14,14,8,8)},
+    [SCR_SORT] = {STROKE(5,3,2,17), QUAD(1,15,2,14,7,19,6,21), QUAD(6,21,5,19,10,14,11,15),
+                  STROKE(11,4,11,2), STROKE(11,10,8,2), STROKE(11,16,5,2)},
+    [SCR_FILTER] = {STROKE(2,6,20,1.8f), DOT(16,7), STROKE(2,16,20,1.8f), DOT(8,17)},
+    [SCR_BOX] = {QUAD(2,6,12,1,12,3,2,8), QUAD(12,1,22,6,22,8,12,3),
+                 QUAD(2,6,12,11,12,13,2,8), QUAD(12,11,22,6,22,8,12,13),
+                 QUAD(2,16,12,21,12,23,2,18), QUAD(12,21,22,16,22,18,12,23),
+                 STROKE(2,6,1.8f,12), STROKE(20.2f,6,1.8f,12), STROKE(11,11,2,11)},
+    [SCR_INFO] = {RING(12,12,11), STROKE(11,10,2,8), STROKE(11,6,2,2)},
+    [SCR_SOUND] = {QUAD(2,9,12,3,12,21,2,15), STROKE(15,8,2,8), STROKE(20,5,2,14)},
+    [SCR_MUTE] = {QUAD(2,9,12,3,12,21,2,15), STROKE(15,11,8,2)},
+    [SCR_DEVICE] = {FRAME(5,1,14,22), STROKE(10,18,4,2)},
+    [SCR_SAVE] = {FRAME(3,2,18,20), STROKE(8,3,2,5), STROKE(14,3,2,5), FRAME(7,12,10,9)},
+    [SCR_PAD] = {STROKE(6,5,12,2), QUAD(5,5,7,6,3,19,1,19), QUAD(17,6,19,5,23,19,21,19),
+                 QUAD(1,19,3,20,8,16,7,14), QUAD(16,16,17,14,23,19,21,20), STROKE(7,14,10,2),
+                 STROKE(6,10,5,1.5f), STROKE(8,8,1.5f,5), DOT(15,11), DOT(18,9)},
+    [SCR_CUP] = {FRAME(6,2,12,12), STROKE(11,14,2,6), STROKE(6,20,12,2),
+                 FRAME(1,4,6,6), FRAME(17,4,6,6)},
+    [SCR_GAMES] = {FRAME(3,3,12,18), STROKE(7,7,4,1.8f), STROKE(7,16,4,1.8f),
+                   STROKE(18,3,3,1.8f), STROKE(19,3,1.8f,18), STROKE(18,19,3,1.8f)},
+    [SCR_ACCESS] = {RING(12,4,3), QUAD(2,7,12,9,12,11,2,9), QUAD(12,9,22,7,22,9,12,11),
+                    STROKE(11,9,2,6), QUAD(11,14,13,15,7,23,5,22), QUAD(11,15,13,14,19,22,17,23)},
+    [SCR_GLOBE] = {RING(12,12,11), STROKE(2,11,20,2), QUAD(8,12,11,2,13,2,10,12),
+                   QUAD(8,12,10,12,13,22,11,22), QUAD(14,12,11,2,13,2,16,12), QUAD(14,12,16,12,13,22,11,22)}
+};
+#undef FRAME
+#undef CHEVRON
+#undef QUAD
+#undef STROKE
+#undef DOT
+#undef RING
+
+void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color) {
+    if (symbol == SCR_NONE) return;
+    NkUiShapeArt art = {0, 0, 24, 24, signs[symbol], 0};
+    while (art.count < 14 && art.shapes[art.count].kind) ++art.count;
+    nk_ui_symbol(ui, id, &art, size, color);
+}
+
+void scr_brand(NkUi *ui, NkUiId id, const NkUiPageSize *page, bool word, bool light) {
+    static const NkUiShape mark[] = {
+        {NK_UI_SHAPE_POLY, NK_UI_MARK_PAPER, 0, 4, {0,0,10,0,32,32,23,32}},
+        {NK_UI_SHAPE_RECT, NK_UI_MARK_PAPER, 0, 0, {23,0,9,32}},
+        {NK_UI_SHAPE_POLY, NK_UI_MARK_MINT, 0, 3, {0,5,9,17,0,17}},
+        {NK_UI_SHAPE_RECT, NK_UI_MARK_MINT, 0, 0, {0,20,9,5}},
+        {NK_UI_SHAPE_RECT, NK_UI_MARK_MINT, 0, 0, {0,28,9,4}}
+    };
+    NkUiShapeArt art = {0, 0, 32, 32, mark, 5};
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 10);
+    row.align_y = NK_UI_ALIGN_CENTER;
+    if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &row, NULL)) return;
+    nk_ui_symbol(ui, nk_ui_child_id(id, 2), &art, fmaxf(30, 30 * page->base),
+                 light ? NK_UI_MARK_INK : 0);
+    if (word) {
+        NkUiTextStyle style = scr_type(NK_UI_FONT_DISPLAY_BOLD, page->portrait && page->large ?
+                                      16 : (int)roundf(19 * page->base), nk_ui_theme(ui)->paper);
+        style.letter_spacing = .03f * style.size_px;
+        nk_ui_text(ui, nk_ui_child_id(id, 6), NK_UI_STR(SHARED_LAUNCHER_WORDMARK), &style);
+    }
+    nk_ui_end_container(ui);
+}
+
+void scr_rule(NkUi *ui, NkUiId id, bool vertical, uint32_t color) {
+    NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, vertical ? sizing_fixed(1) : sizing_grow(),
+                                  vertical ? sizing_grow() : sizing_fixed(1), 0);
+    NkUiStyle style = {.fill_rgba = color};
+    if (nk_ui_begin_container(ui, id, &line, &style)) nk_ui_end_container(ui);
+}
+
+void scr_name(NkUi *ui, NkUiId id, const char *name, float width, int size, int least,
+              uint32_t color, bool centered) {
+    NkUiTextStyle text = scr_type(NK_UI_FONT_DISPLAY_BOLD, size, color);
+    float measured = nk_ui_text_width(ui, name, &text);
+    if (measured > width - 1 && size > least) {
+        size = (int)fmaxf(least, floorf(size * (width - 5) / fmaxf(measured, 1)));
+        text.size_px = size;
+        while (size > least && nk_ui_text_width(ui, name, &text) > width - 1)
+            text.size_px = --size;
+    }
+    text.line_height = ceilf(1.1f * size);
+    text.center = centered;
+    nk_ui_text(ui, id, nk_ui_text_break(ui, name, &text, width), &text);
+}
+
+bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *p, ScrSymbol symbol,
+                 const char *name, float width, uint32_t flags, bool tool) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    bool primary = (flags & NK_UI_BUTTON_PRIMARY) != 0;
+    bool disabled = (flags & NK_UI_BUTTON_DISABLED) != 0;
+    bool labeled = name && *name;
+    float em = p->body * nk_ui_text_scale(ui);
+    float sign = tool ? 21 : fminf(24, em * 1.05f);
+    float gap = symbol && labeled ? 9 : 0;
+    float h = fmaxf(p->target, em * (tool ? 1.35f : 3.05f));
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, width > 0 ? sizing_fixed(width) : sizing_fit(),
+                                 sizing_fixed(roundf(h)), gap);
+    row.align_x = row.align_y = NK_UI_ALIGN_CENTER;
+    NkUiTextStyle text = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, nk_ui_theme(ui)->paper);
+    if (width <= 0) row.padding_left = row.padding_right = tool ? 8 : em;
+    else if (labeled) {
+        float content = nk_ui_text_width(ui, name, &text) + gap + (symbol ? sign : 0);
+        row.padding_left = row.padding_right = floorf(fmaxf(0, (width - content - 2) / 2));
+    }
+    nk_ui_register_button(ui, id, flags);
+    bool hot = nk_ui_hovered(ui, id);
+    NkUiStyle style = {.corner_radius = NK_UI_PAGE_RADIUS, .transition = NK_UI_TRANSITION_COLOR,
+                       .transition_s = NK_UI_MOTION_FAST};
+    style.fill_rgba = disabled ? theme->surface_raised :
+                      primary ? (hot ? theme->accent_hover : theme->accent_dark) :
+                      hot ? theme->surface_high : tool ? 0 : NK_UI_ACTION_FILL;
+    if (!tool && !primary) {
+        style.border_width = 1;
+        style.border_rgba = NK_UI_ACTION_EDGE;
+        if (theme->ink == 0xffffffff) {
+            style.border_rgba = theme->line_strong;
+            if (!hot) style.fill_rgba = theme->surface;
+        }
+    }
+    if (nk_ui_pressed(ui, id)) style.fill_rgba = primary ? theme->accent_pressed : theme->pressed;
+    uint32_t ink = disabled ? theme->muted : primary ? theme->ink : theme->paper;
+    if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
+    if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, style.corner_radius);
+    if (symbol != SCR_NEXT) scr_symbol(ui, nk_ui_child_id(id, 1), symbol, sign, ink);
+    if (labeled) {
+        text.rgba = ink;
+        float room = width - (symbol ? sign + gap : 0) - 8;
+        nk_ui_text(ui, nk_ui_child_id(id, 2),
+                   width > 0 ? nk_ui_text_clamp(ui, name, &text, fmaxf(1,room), 1) : name, &text);
+        nk_ui_access_set(ui, id, name);
+    }
+    if (symbol == SCR_NEXT) scr_symbol(ui, nk_ui_child_id(id, 1), symbol, sign, ink);
+    nk_ui_end_container(ui);
+    return !disabled && nk_ui_take_activation(ui, id);
+}
+
+bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
+             const char *hint, const char *value, float width, ScrRowEnd end_kind, uint32_t flags,
+             ScrSymbol icon) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    float em = p->body * nk_ui_text_scale(ui);
+    float gap = .75f * em;
+    NkUiTextStyle name = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body,
+                                  nk_ui_button_text_rgba(ui, flags));
+    NkUiTextStyle help = scr_type(NK_UI_FONT_BODY, p->caption, theme->muted);
+    NkUiTextStyle end = scr_type(NK_UI_FONT_BODY_MEDIUM, p->body - 1, theme->muted);
+    bool destination = end_kind == SCR_LINK;
+    bool toggle = end_kind == SCR_ON || end_kind == SCR_OFF;
+    float tail = toggle ? nk_ui_toggle_width(ui, value) :
+                 value ? ceilf(nk_ui_text_width(ui, value, &end)) + 2 : 0;
+    float room = width - 16 - (destination ? em + gap : 0);
+    if (icon) room -= 20 + gap;
+    bool stack = value && !toggle && room - tail - gap < 13 * em;
+    if (tail && !stack) room -= tail + gap;
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width), sizing_fit(), gap);
+    row.align_y = NK_UI_ALIGN_CENTER;
+    row.height.min = fmaxf(p->target, 54 * p->base);
+    row.padding_top = row.padding_bottom = .72f * em;
+    row.padding_left = row.padding_right = 8;
+    nk_ui_register_button(ui, id, flags);
+    bool active = nk_ui_button_focused(ui, id) && !nk_ui_touch_input(ui);
+    NkUiStyle style = {.corner_radius = 7, .transition = NK_UI_TRANSITION_COLOR,
+                       .transition_s = NK_UI_MOTION_FAST};
+    if (active || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
+    if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
+    if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
+    if (active) nk_ui_focus_ring(ui, id, 7);
+    if (icon) scr_symbol(ui, nk_ui_child_id(id, 8), icon, 20, theme->accent_dark);
+    NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), em * .25f);
+    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &column, NULL)) {
+        nk_ui_text(ui, nk_ui_child_id(id, 2), nk_ui_text_break(ui, label, &name, room), &name);
+        if (hint && *hint)
+            nk_ui_text(ui, nk_ui_child_id(id, 3), nk_ui_text_break(ui, hint, &help, room), &help);
+        if (stack) nk_ui_text(ui, nk_ui_child_id(id, 4), nk_ui_text_break(ui, value, &end, room), &end);
+        nk_ui_end_container(ui);
+    }
+    if (toggle) {
+        /* Reserve both words' width so changing state never shifts the track. */
+        NkUiLayout slot = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(tail), sizing_fit(), 0);
+        slot.align_x = NK_UI_ALIGN_END;
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 9), &slot, NULL)) {
+            nk_ui_toggle_content(ui, id, value, end_kind == SCR_ON, (flags & NK_UI_BUTTON_DISABLED) != 0);
+            nk_ui_end_container(ui);
+        }
+    } else if (value && !stack)
+        nk_ui_text(ui, nk_ui_child_id(id, 4), value, &end);
+    if (destination) scr_symbol(ui, nk_ui_child_id(id, 5), SCR_NEXT, em, theme->muted);
+    access_row(ui, id, label, value, NULL);
+    nk_ui_end_container(ui);
+    scr_rule(ui, nk_ui_child_id(id, 7), false, theme->line);
+    return !(flags & NK_UI_BUTTON_DISABLED) && nk_ui_take_activation(ui, id);
+}
+
+static bool mast_tool(NkUi *ui, NkUiId id, const NkUiPageSize *p, ScrSymbol symbol,
+                      const char *name, bool label) {
+    bool hit = scr_command(ui, id, p, symbol, label ? name : NULL,
+                           label ? 0 : p->target, NK_UI_BUTTON_NOT_DEFAULT, true);
+    nk_ui_access_set(ui, id, name);
+    return hit;
+}
+
+PlayerUiActionKind scr_mast(NkUi *ui, NkUiId id, const NkUiPageSize *p, float width,
+                            PlayerUiRoute route, bool games, bool light, int music) {
+    bool home = route == PLAYER_UI_ROUTE_LIBRARY;
+    bool title = route == PLAYER_UI_ROUTE_TITLE;
+    float room = width / nk_ui_text_scale(ui);
+    bool compact = p->portrait || room < 770;
+    bool word = home ? width >= 355 && room > 265 : !title && room >= 800;
+    NkUiBarStatus *bar = nk_ui_bar_status(ui);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->bar-1),
+                                 compact ? 4 : 10);
+    row.align_y = NK_UI_ALIGN_CENTER;
+    row.padding_left = row.padding_right = p->inset;
+    PlayerUiActionKind result = PLAYER_UI_ACTION_NONE;
+    if (!nk_ui_begin_container(ui, id, &row, NULL)) return result;
+    scr_brand(ui, id, p, word, light);
+    if (!home) {
+        if (mast_tool(ui, PLAYER_UI_ID_TAB_LIBRARY, p, SCR_BACK, NK_UI_STR(SHARED_NAV_LIBRARY),
+                      room > 310)) result = PLAYER_UI_ACTION_OPEN_LIBRARY;
+        if (!title && room > 455 &&
+            mast_tool(ui, PLAYER_UI_ID_TAB_SETTINGS, p, SCR_NONE, NK_UI_STR(SHARED_NAV_SETTINGS), true))
+            result = PLAYER_UI_ACTION_OPEN_SETTINGS;
+        if (!title && room > 455) nk_ui_access_tab(ui, PLAYER_UI_ID_TAB_SETTINGS, true);
+    }
+    if (title && music >= 0 && room >= 270) {
+        if (mast_tool(ui, PLAYER_UI_ID_GAME_MUSIC, p, music ? SCR_SOUND : SCR_MUTE,
+                      NK_UI_STR(SETTINGS_GAME_PAGE_MUSIC), false)) result = PLAYER_UI_ACTION_SETTINGS;
+        nk_ui_access_switch(ui, PLAYER_UI_ID_GAME_MUSIC, music != 0);
+    }
+    if (!title) nk_ui_spacer(ui, nk_ui_child_id(id, 4), sizing_grow(), sizing_fixed(1));
+    if (home && games && !p->portrait &&
+        mast_tool(ui, PLAYER_UI_ID_LIBRARY_FIND, p, SCR_FIND, NK_UI_STR(LIBRARY_FIND), !compact))
+        result = PLAYER_UI_ACTION_FIND_OPEN;
+    if (bar->build) {
+        char progress[96] = "";
+        if (!compact && bar->progress >= 0 && !title && room > 885)
+            snprintf(progress, sizeof(progress), NK_UI_STR(LIBRARY_SETTING_UP), bar->progress);
+        else if (!compact) snprintf(progress, sizeof(progress), "%s", NK_UI_STR(LIBRARY_ACTIVITY));
+        nk_ui_bar_build(ui, bar, progress);
+    }
+    if (home && games && !p->portrait) {
+        if (mast_tool(ui, PLAYER_UI_ID_LIBRARY_ADD, p, SCR_ADD, NK_UI_STR(LIBRARY_ADD_GAME),
+                      !compact)) result = PLAYER_UI_ACTION_ADD_DISC;
+        nk_ui_access_add(ui, PLAYER_UI_ID_LIBRARY_ADD, NK_UI_STR(LIBRARY_ADD_DISC_TITLE));
+    }
+    if (title && p->portrait)
+        nk_ui_spacer(ui, nk_ui_child_id(id, 4), sizing_grow(), sizing_fixed(1));
+    if ((home || title) && p->portrait) {
+        if (mast_tool(ui, PLAYER_UI_ID_LIBRARY_MENU, p, SCR_MENU, NK_UI_STR(LIBRARY_PAGE_MENU), false))
+            result = PLAYER_UI_ACTION_LIBRARY_MENU;
+    } else if (home || title) {
+        if (mast_tool(ui, PLAYER_UI_ID_TAB_SETTINGS, p, SCR_SETTINGS,
+                      NK_UI_STR(SHARED_NAV_SETTINGS), false)) result = PLAYER_UI_ACTION_OPEN_SETTINGS;
+    } else if (mast_tool(ui, PLAYER_UI_ID_TAB_ABOUT, p, SCR_INFO, NK_UI_STR(SHARED_NAV_ABOUT), false))
+        result = PLAYER_UI_ACTION_OPEN_ABOUT;
+    nk_ui_end_container(ui);
+    if (!title) scr_rule(ui, nk_ui_child_id(id, 5), false, nk_ui_theme(ui)->line);
+    if (nk_ui_take_event(ui, NK_UI_EV_MENU, NULL)) result = PLAYER_UI_ACTION_OPEN_SETTINGS;
+    NkUiNavDir dir;
+    if (!title && nk_ui_take_event(ui, NK_UI_EV_TAB, &dir)) {
+        if (home && dir == NK_UI_DIR_RIGHT) result = PLAYER_UI_ACTION_OPEN_ABOUT;
+        if (!home && dir == NK_UI_DIR_LEFT) result = PLAYER_UI_ACTION_OPEN_ABOUT;
+    }
+    return result;
+}
+
+PlayerUiActionKind scr_menu_links(NkUi *ui, const NkUiPageSize *p, float width) {
+    PlayerUiActionKind result = PLAYER_UI_ACTION_NONE;
+    if (scr_row(ui, PLAYER_UI_ID_TAB_SETTINGS, p, NK_UI_STR(SHARED_NAV_SETTINGS),
+                NULL, NULL, width, SCR_LINK, 0, SCR_SETTINGS))
+        result = PLAYER_UI_ACTION_OPEN_SETTINGS;
+    if (scr_row(ui, PLAYER_UI_ID_TAB_ABOUT, p, NK_UI_STR(SHARED_NAV_ABOUT),
+                NULL, NULL, width, SCR_LINK, 0, SCR_INFO))
+        result = PLAYER_UI_ACTION_OPEN_ABOUT;
+    return result;
+}

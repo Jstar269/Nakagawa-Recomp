@@ -709,6 +709,7 @@ typedef struct {
        Music volume (player_ui_snd0.h): "launcher_game_music" in settings.json, on by
        default, as a PSP's home menu plays it. */
     bool launcher_game_music;
+    bool skip_android_build_note; /* only the introduction, never the export checks */
     /* The launcher's colour theme (src/player/ui/launcher_themes.h): the id chosen, "" for
        none (the launcher picks), and the unlocks found (the classic cheat code's "wave").
        "launcher_theme" and "theme_unlocks" in settings.json, additions to schema version 2
@@ -4034,6 +4035,7 @@ bool player_app_reduce_motion(const PlayerApp *app);
 bool player_app_high_contrast_focus(const PlayerApp *app);
 void player_app_toggle_ui_sounds(PlayerApp *app);
 void player_app_toggle_launcher_music(PlayerApp *app);
+void player_app_skip_android_build_note(PlayerApp *app, bool skip);
 void player_app_toggle_launcher_game_music(PlayerApp *app);
 /* The launcher theme's settings (PlayerSettings.launcher_theme, theme_unlocks). An id is
  * 1-23 lower-case letters, digits or '-'; anything else is refused. Recording an unlock

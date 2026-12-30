@@ -21,6 +21,7 @@ typedef enum {
 typedef struct {
     char iso_path[PLAYER_UI_ART_PATH_MAX];  /* "" : free slot */
     char cover_path[PLAYER_UI_ART_PATH_MAX];
+    NkUiImage grey;
     NkUiImage icon;
     NkUiImage picture;
     NkUiImage cover;
@@ -97,6 +98,7 @@ static int SDLCALL player_ui_art_worker(void *data) {
         if ((job->wanted & PLAYER_UI_ART_ICON) != 0u) {
             player_ui_art_decode(icon, icon_size, PLAYER_UI_ART_MAX_BYTES,
                                  PLAYER_UI_ART_ICON_MAX_SIDE, &job->icon);
+            nk_ui_round_icon(&job->icon);
         }
         if ((job->wanted & PLAYER_UI_ART_PICTURE) != 0u) {
             player_ui_art_decode(picture, picture_size, PLAYER_UI_ART_MAX_BYTES,
@@ -125,6 +127,7 @@ PlayerUiArt *player_ui_art_create(PlayerUiArtReader reader) {
 }
 
 static void player_ui_art_entry_clear(PlayerUiArtEntry *entry) {
+    nk_ui_image_free(&entry->grey);
     nk_ui_image_free(&entry->icon);
     nk_ui_image_free(&entry->picture);
     nk_ui_image_free(&entry->cover);
@@ -314,6 +317,23 @@ void player_ui_art_get_title(PlayerUiArt *art, const char *iso_path, const char 
     if (icon != NULL && entry->icon.rgba_pm != NULL) *icon = &entry->icon;
     if (picture != NULL && entry->picture.rgba_pm != NULL) *picture = &entry->picture;
     if (cover != NULL && has_cover && entry->cover.rgba_pm != NULL) *cover = &entry->cover;
+}
+
+/* Keep the optional grey icon in its source's slot. Only visible games
+   awaiting setup need a second copy. Release it on completion or eviction. */
+const NkUiImage *player_ui_art_grey(PlayerUiArt *art, const NkUiImage *icon, bool needed) {
+    if (!art || !icon) return NULL;
+    for (size_t i = 0; i < PLAYER_UI_ART_SLOTS; ++i) {
+        PlayerUiArtEntry *entry = &art->entries[i];
+        if (&entry->icon != icon) continue;
+        if (!needed) {
+            nk_ui_image_free(&entry->grey);
+            return NULL;
+        }
+        if (!entry->grey.rgba_pm && !nk_ui_image_grey(icon, &entry->grey)) return NULL;
+        return &entry->grey;
+    }
+    return NULL;
 }
 
 void player_ui_art_get(PlayerUiArt *art, const char *iso_path, bool want_picture,

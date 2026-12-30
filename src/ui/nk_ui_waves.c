@@ -3,6 +3,7 @@
 
 #include "nk_ui_waves.h"
 #include "nk_ui.h"
+#include "nk_ui_image.h"
 #include "nk_ui_theme.h"
 
 #include <math.h>
@@ -349,4 +350,67 @@ bool nk_ui_waves_render_command(const NkUiWavesCommand *source, uint32_t width,
         }
     }
     return true;
+}
+
+/* A still for the library. Solve each cubic once per column, then paint
+   the layers together. Both sizes stay valid across resizes and fades. */
+static float wave_curve(float a, float b, float c, float d, float t) {
+    float s = 1 - t;
+    return s*s*s*a + 3*s*t*(s*b + t*c) + t*t*t*d;
+}
+
+static float wave_at(float x, float b, float c, float y0, float y1, float y2, float y3) {
+    float lo = 0, hi = 1;
+    for (int i = 0; i < 12; ++i) {
+        float t = (lo + hi) * .5f;
+        if (wave_curve(0, b, c, 1200, t) < x) lo = t;
+        else hi = t;
+    }
+    return wave_curve(y0, y1, y2, y3, lo);
+}
+
+const NkUiImage *nk_ui_shelf_wave(bool portrait) {
+    enum { W = 960, H = 540 };
+    static uint8_t pixels[2][W * H * 4];
+    static NkUiImage cache[2];
+    NkUiImage *image = &cache[portrait];
+    if (image->serial) return image;
+    int w = portrait ? H : W, h = portrait ? W : H;
+    *image = (NkUiImage){w, h, pixels[portrait], nk_ui_image_new_serial()};
+    for (int i = 0; i < w; ++i) {
+        float x = 1200.f * i / w;
+        float first = wave_at(x, 350, 420, 60, 60, 315, 18);
+        float last = wave_at(x, 300, 923, 176, 344, -23, 107);
+        float crest = wave_at(x, 535, 825, 151, 310, -13, 111);
+        float foot = wave_at(x, 312, 890, 155, 360, 48, 140);
+        float line[7];
+        for (int k = 0; k < 7; ++k)
+            line[k] = wave_at(x, 540, 842, 152+7*k, 338+7*k, -45+10*k, 105+2*k);
+        for (int j = 0; j < h; ++j) {
+            float y = 380 * ((float)j/h - (portrait ? .47f : .46f)) / (portrait ? .36f : .60f);
+            float light = fminf(1, fmaxf(0, (float)j/h + .25f*i/w - .1f));
+            float back = fminf(1, fmaxf(0, y-first+.5f));
+            float front = fminf(1, fmaxf(0, y-last+.5f));
+            float blue = (back + front * (1 - .55f*back)) * fminf(1, fmaxf(0, (295-y)/210));
+            float foam = fminf(1, fmaxf(0, fminf(y-crest, foot-y)+.5f)) * .20f;
+            for (int k = 0; k < 7; ++k) {
+                float edge = fmaxf(0, 1 - fabsf(y-line[k])) * (.85f-.1f*k);
+                foam = fmaxf(foam, edge);
+            }
+            foam *= (.16f + .84f*i/w) * .65f;
+            float a = portrait ? .65f : 1;
+            uint8_t *p = image->rgba_pm + 4*(j*w+i);
+            p[0] = (uint8_t)(7 + 9*light + a*(13*blue + 20*foam));
+            p[1] = (uint8_t)(19 + 18*light + a*(42*blue + 88*foam));
+            p[2] = (uint8_t)(33 + 44*light + a*(68*blue + 82*foam));
+            /* The brightest possible pixel under a transparent tile must
+               still contrast with its smaller copy label. */
+            for (int channel = 0; channel < 3; ++channel) {
+                uint8_t limit = (uint8_t)(NK_UI_SHELF_LIMIT >> (24 - 8*channel));
+                if (p[channel] > limit) p[channel] = limit;
+            }
+            p[3] = 255;
+        }
+    }
+    return image;
 }

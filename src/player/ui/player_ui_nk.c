@@ -253,14 +253,20 @@ struct PlayerUiNk {
     Uint64 next_power_ms;
     Uint64 clock_minute;
     size_t library_page;
+    PlayerUiSection settings_section;
+    bool settings_portrait;
+    NkUiId settings_return;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
-    /* The art rest: the card focus rests on and since when, and the game whose
-       picture is behind the library (SIZE_MAX: none) and when it stopped being
-       shown, so it is kept while it fades out. */
-    size_t rest_index;
-    double rest_since_s;
-    size_t backdrop_index;
-    double backdrop_hidden_s;
+    PlayerUiGamePage game_page;
+    /* Each sheet can be reached from more than one place. Remember the
+       incoming edge until Back, including the control that opened it. */
+    PlayerUiGamePage game_parent[PLAYER_UI_GAME_PAGE_COUNT];
+    NkUiId game_return[PLAYER_UI_GAME_PAGE_COUNT];
+    bool remember_android;
+    size_t game_picture;
+    bool library_list, library_menu, library_jump, library_filters;
+    PlayerUiFilter library_filter;
+    size_t library_preview;
     PlayerUiTitle titles[PLAYER_UI_TITLE_CAP];
     /* The library grid in its sort order: indices into titles, no demos; while
        the find box is open, only the games that match. */
@@ -910,8 +916,7 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
        waits for focus (SDL_EVENT_WINDOW_FOCUS_GAINED) rather than assuming it. */
     player->window_unfocused =
         window != NULL && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0;
-    player->rest_index = SIZE_MAX;
-    player->backdrop_index = SIZE_MAX;
+    player->library_preview = SIZE_MAX;
     player->ace_offer_unseen = -1;
     player->window_seen = true;
     player->router =nk_ui_router_create();
@@ -1151,14 +1156,6 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
         return idle_ms;
     }
     wait_s = nk_ui_wait_s(player->ui, now_s, (double)idle_ms / 1000.0);
-    /* A rest still under way wakes the loop when it ends. Once it has ended the
-       picture's read is the art worker's: the loop polls about once a frame only
-       while a read runs or waits to start, so a disc with no picture never keeps
-       it from sleeping. */
-    if (player->rest_index != SIZE_MAX && player->rest_index != player->backdrop_index) {
-        double rest_s = player->rest_since_s + NK_UI_MOTION_ART_REST - now_s;
-        if (rest_s > 0.0 && rest_s < wait_s) wait_s = rest_s;
-    }
     /* The hidden moment and Love All's roll move every frame. */
     const double frame_s = nk_ui_frame_wait_s(player->ui, now_s);
     if (player->secret_animating && wait_s > frame_s) wait_s = frame_s;
@@ -2037,6 +2034,28 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
 bool player_ui_test_online_rows_all(void);
 #endif
 
+static void player_ui_choose_section(PlayerUiNk *player, PlayerUiSection section) {
+    PlayerUiSection from = player->settings_section;
+    player->settings_section = section;
+    NkUiId focus = player_ui_section_first(section);
+    if (section == PLAYER_UI_SECTIONS && from < PLAYER_UI_DISPLAY)
+        focus = PLAYER_UI_ID_SETTINGS_SECTION + from;
+    if (section == PLAYER_UI_GAMES && from == PLAYER_UI_DISPLAY)
+        focus = PLAYER_UI_ID_SETTINGS_DISPLAY;
+    nk_ui_focus(player->ui, focus);
+}
+
+bool player_ui_nk_settings_back(PlayerUiNk *player) {
+    if (!player || player->last_view != VIEW_SETTINGS ||
+        player->last_move_page || player->last_performance_page) return false;
+    if (player->settings_section == PLAYER_UI_DISPLAY)
+        player_ui_choose_section(player, PLAYER_UI_GAMES);
+    else if (player->settings_portrait && player->settings_section != PLAYER_UI_SECTIONS)
+        player_ui_choose_section(player, PLAYER_UI_SECTIONS);
+    else return false;
+    return true;
+}
+
 static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *app,
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
@@ -2702,7 +2721,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         int chosen_tab = -1;
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
+        model.section = player->settings_section;
         action = player_ui_screen_settings(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_SETTINGS_SECTION) {
+            player_ui_choose_section(player, (PlayerUiSection)action.choice_index);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_SETTINGS && model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
+            player->settings_return = nk_ui_focused(player->ui);
+        }
         if (chosen_tab >= 0 && chosen_tab < PLAYER_UI_ENHANCED_GROUP_COUNT)
             player->enhanced_tab = chosen_tab;
         return action;
@@ -3581,6 +3607,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                         ? PLAYER_UI_ID_SETTINGS_CONTROLLER
                         : PLAYER_UI_ID_SETTINGS_RESOLUTION;
                 returns = focus != PLAYER_UI_ID_SETTINGS_RESOLUTION;
+                if (screen != player->flow_screen && !app->move.open && !app->performance_page) {
+                    if (!returns) {
+                        player->settings_section = player->settings_portrait ? PLAYER_UI_SECTIONS : PLAYER_UI_GAMES;
+                        player->settings_return = 0;
+                        focus = player_ui_section_first(player->settings_section);
+                    } else if (player->settings_return) {
+                        focus = player->settings_return;
+                    }
+                }
                 break;
             case VIEW_CONTROLLER_SETTINGS: {
                 /* Each calibration step is a screen of its own; the mapping
@@ -3980,11 +4015,9 @@ int player_ui_nk_test_prompt_style(const PlayerUiNk *player) {
 }
 
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown) {
-    if (shown != NULL) *shown = false;
-    if (player == NULL || player->backdrop_index == SIZE_MAX) return -1;
-    if (shown != NULL) *shown = player->backdrop_hidden_s >= player->rest_since_s &&
-                                player->rest_index == player->backdrop_index;
-    return (int)player->backdrop_index;
+    /* The library never requests PIC1. Report any unexpected request. */
+    if (shown) *shown = player && player->library_preview != SIZE_MAX;
+    return !player || player->library_preview == SIZE_MAX ? -1 : (int)player->library_preview;
 }
 
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player) {
@@ -4106,6 +4139,7 @@ static void player_ui_ask_no_backup(PlayerUiNk *player, PlayerApp *app) {
     player->remove_no_backup = ask.why;
     app->selected_game_index = index;
     player->title_game = ask.game;
+    player->game_page = PLAYER_UI_GAME_HOME;
     (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
     (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
     nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TITLE_REMOVE);
@@ -5718,16 +5752,22 @@ size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap)
     return count;
 }
 
+static void player_ui_library_start(PlayerUiNk *player) {
+    player->library_page = 0;
+    player->library_jump = true;
+}
+
 /* The library's find box. From a hardware keyboard, which types straight into
    it, focus goes to DONE, so Enter moves on to the matches; otherwise to the
    on-screen keyboard's q, ready for a controller or the mouse. */
 static void player_ui_find_open(PlayerUiNk *player, bool from_keyboard) {
+    player->library_menu = player->library_filters = false;
     player->find_open = true;
     player->find_query[0] = '\0';
     ui_keyboard_init(&player->find_keyboard, player->find_query,
                      sizeof(player->find_query) - 1u, player_ui_find_accepts, NULL);
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
-    player->library_page = 0u;
+    player_ui_library_start(player);
     player->find_focus = from_keyboard
         ? PLAYER_UI_ID_LIBRARY_FIND_DONE
         : PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE + UI_KEYBOARD_KEY_DEFAULT;
@@ -5739,7 +5779,7 @@ static void player_ui_find_close(PlayerUiNk *player) {
     player->find_open = false;
     player->find_query[0] = '\0';
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
-    player->library_page = 0u;
+    player_ui_library_start(player);
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND;
 }
 
@@ -5774,7 +5814,7 @@ static UiKeyboardPaste player_ui_paste_clipboard(UiKeyboard *keyboard) {
 /* Ctrl+V (Cmd+V on a Mac) or the on-screen keyboard's PASTE in the find box. */
 static void player_ui_find_paste(PlayerUiNk *player) {
     player->find_paste = player_ui_paste_clipboard(&player->find_keyboard);
-    if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player->library_page = 0u;
+    if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player_ui_library_start(player);
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
 }
 
@@ -5783,7 +5823,7 @@ static void player_ui_find_paste(PlayerUiNk *player) {
    a whole UTF-8 character are left out. */
 static void player_ui_find_type(PlayerUiNk *player, const char *text) {
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
-    if (ui_keyboard_type(&player->find_keyboard, text)) player->library_page = 0u;
+    if (ui_keyboard_type(&player->find_keyboard, text)) player_ui_library_start(player);
     /* As in a box opened from the keyboard: Enter after typing moves on to the
        matches, never types the on-screen key that had focus. */
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
@@ -5792,7 +5832,7 @@ static void player_ui_find_type(PlayerUiNk *player, const char *text) {
 /* Removes the last character, all of its UTF-8 bytes. */
 static void player_ui_find_delete(PlayerUiNk *player) {
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
-    if (ui_keyboard_delete(&player->find_keyboard)) player->library_page = 0u;
+    if (ui_keyboard_delete(&player->find_keyboard)) player_ui_library_start(player);
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
 }
 
@@ -5951,7 +5991,8 @@ static bool player_ui_route_shown(const PlayerUiNk *player, PlayerUiRoute route,
 
 /* The find box is open and on the screen: only then does it take keys and text input. */
 static bool player_ui_find_shown(const PlayerUiNk *player, PlayerView view) {
-    return player->find_open && player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, view);
+    return player->find_open && !player->library_menu && !player->library_filters &&
+           player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, view);
 }
 
 bool player_ui_nk_find_open(const PlayerUiNk *player) {
@@ -6156,7 +6197,13 @@ static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *eve
     }
 }
 
-/* With `stay`, what would leave the page is dropped (player_ui_nk_try_pad_button). */
+static void player_ui_game_back(PlayerUiNk *player) {
+    PlayerUiGamePage closing = player->game_page;
+    player->game_page = player->game_parent[closing];
+    nk_ui_focus(player->ui, player->game_return[closing]);
+}
+
+/* With stay, what would leave the page is dropped (player_ui_nk_try_pad_button). */
 static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, bool stay) {
     NkUiEvent translated[8];
     size_t count;
@@ -6220,6 +6267,19 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
         if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_nickname_open(player)) {
             /* The editor answers Back itself (Skip or Cancel); the routes stay. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK &&
+                   player_ui_route_shown(player, PLAYER_UI_ROUTE_TITLE, player->last_view) &&
+                   player->game_page != PLAYER_UI_GAME_HOME) {
+            if (translated[i].down) player_ui_game_back(player);
+        } else if (translated[i].type == NK_UI_EV_BACK && player->library_filters &&
+                   player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view)) {
+            if (translated[i].down) {
+                player->library_filters = false;
+                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_FILTER);
+            }
+        } else if (translated[i].type == NK_UI_EV_BACK && player->library_menu &&
+                   player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view)) {
+            if (translated[i].down) player->library_menu = false;
         } else if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_find_open(player)) {
             if (translated[i].down) player_ui_find_close(player);
         } else if (translated[i].type == NK_UI_EV_BACK &&
@@ -6481,12 +6541,8 @@ static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const G
     return NULL;
 }
 
-/* The title's compatibility record: its player tier, what to expect and its
-   known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
-   the developer view. A title with no record gets a sentence for its general
-   state and the tier its category maps to, or NULL words when nothing is known
-   about it: its page then shows no What to expect card, only one plain line by
-   PLAY (#4320). */
+/* Preserve the record for state, warnings and developer category.
+   The game page no longer prints the authored report. */
 static const char *player_ui_compatibility_words(const GameRecord *game,
                                                  const PlayerUiCompatibilityRecord *record,
                                                  const char **expect,
@@ -7204,6 +7260,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     /* Disc art is asked for by the screen that shows it
        (player_ui_title_art), not for every title in the library. */
     out->icon = NULL;
+    out->grey = NULL;
+    out->last_played = game->last_played[0] >= '0' && game->last_played[0] <= '9'
+                           ? game->last_played : NULL;
+    out->setting_up = player_app_game_build_running(app, game);
+    out->setup_percent = out->setting_up ? nk_ui_bar_status(player->ui)->progress : -1;
     out->picture = NULL;
     out->cover = NULL;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -7350,7 +7411,7 @@ static void player_ui_title_art(PlayerUiNk *player, const PlayerApp *app, size_t
     const char *cover_arg = NULL;
     player_ui_note_shown(player, index);
     if (title->art_kind != NK_UI_ART_NONE) return;
-    if (app->settings.download_cover_art &&
+    if (want_picture && !app->settings.performance_mode && app->settings.download_cover_art &&
         app->cover_art_state[index] == PLAYER_COVER_CACHED &&
         player->cover_data_root[0] != '\0' &&
         nk_cover_art_cache_path(player->cover_data_root, app->games[index].content_sha1,
@@ -7360,6 +7421,9 @@ static void player_ui_title_art(PlayerUiNk *player, const PlayerApp *app, size_t
     player_ui_art_get_title(player->art, app->games[index].iso_path, cover_arg, want_picture,
                             &title->icon, want_picture ? &title->picture : NULL,
                             &title->cover);
+    title->grey = player_ui_art_grey(player->art, title->icon,
+        !app->settings.performance_mode && (title->setting_up ||
+        title->primary_action == PLAYER_UI_PRIMARY_BUILD || title->package_state == PLAYER_UI_PACKAGE_MISSING));
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (title->icon != NULL && !player->icon_reported[index]) {
         player->icon_reported[index] = true;
@@ -7442,10 +7506,12 @@ static void player_ui_library_order(PlayerUiNk *player, const PlayerApp *app, si
     for (size_t i = 0u; i < count; ++i) {
         if (player->titles[i].is_demo) continue;
         ++total;
+        if (!player_ui_library_matches(&player->titles[i], player->library_filter)) continue;
         /* The find box keeps the games whose name or disc ID holds what is typed. */
         if (player->find_open &&
             !player_ui_contains(app->games[i].title_name, player->find_query) &&
-            !player_ui_contains(app->games[i].disc_id, player->find_query)) {
+            !player_ui_contains(app->games[i].disc_id, player->find_query) &&
+            !(player->image_labels[i] && player_ui_contains(player->image_labels[i], player->find_query))) {
             continue;
         }
         player->library_grid[n++] = i;
@@ -7495,65 +7561,23 @@ static void player_ui_library_focus_place_of(PlayerUiNk *player, const PlayerApp
     player_ui_library_focus_place(player, player_ui_library_grid_position(&view, index));
 }
 
-/* The disc art of the games on the library page shown: grid positions
-   [page * page_size, (page + 1) * page_size), as the library screen lays
-   them out. Every page shows the demos. */
+/* Request just the rows the scroller lays out, including its margin. */
 static void player_ui_library_page_art(PlayerUiNk *player, const PlayerApp *app,
-                                       size_t count, size_t page, size_t page_size) {
-    size_t first;
-    if (page_size == 0u || page > SIZE_MAX / page_size) return;
-    first = page * page_size;
-    for (size_t i = 0u; i < count; ++i) {
-        if (player->titles[i].is_demo) player_ui_note_shown(player, i);
+                                       const PlayerUiLibraryModel *model) {
+    player->library_preview = SIZE_MAX;
+    for (size_t i = 0; i < model->title_count; ++i)
+        if (model->titles[i].is_demo) player_ui_note_shown(player, i);
+    /* Fill visible slots before requesting any overscan. */
+    size_t last = model->first + model->visible;
+    if (last > model->grid_count) last = model->grid_count;
+    size_t start = model->first;
+    if (last > start + PLAYER_UI_ART_SLOTS && start > 0) start += model->columns;
+    if (last > start + PLAYER_UI_ART_SLOTS) last = start + PLAYER_UI_ART_SLOTS;
+    for (size_t i = start; i < last; ++i) {
+        size_t index = model->grid[i];
+        player_ui_title_art(player, app, index, false);
+        if (model->titles[index].picture) player->library_preview = index;
     }
-    for (size_t position = first;
-         position < player->library_grid_count && position - first < page_size; ++position) {
-        player_ui_title_art(player, app, player->library_grid[position], false);
-    }
-}
-
-
-/* The art rest (docs/PLAYER_UI_DESIGN.md, Motion): focus resting on a game's card
-   for NK_UI_MOTION_ART_REST asks for that disc's picture, and once it is read it
-   fades in behind the library. Moving on fades it out, so browsing past cards reads
-   no pictures and changes nothing behind them. Not for the demos, whose art is the
-   project's own drawing, not while finding, and not under Reduce motion. */
-static size_t player_ui_focused_title_index(NkUiId focused, size_t count);
-static void player_ui_library_backdrop(PlayerUiNk *player, const PlayerApp *app, size_t count,
-                                       double now_s, PlayerUiLibraryModel *model) {
-    size_t focused = player_ui_focused_title_index(nk_ui_focused(player->ui), count);
-    bool shown = false;
-    if (player_app_reduce_motion(app) || model->find_open ||
-        (focused < count && player->titles[focused].art_kind != NK_UI_ART_NONE)) {
-        focused = SIZE_MAX;
-    }
-    if (focused >= count) focused = SIZE_MAX;
-    if (focused != player->rest_index) {
-        player->rest_index = focused;
-        player->rest_since_s = now_s;
-    }
-    if (focused != SIZE_MAX && now_s - player->rest_since_s >= NK_UI_MOTION_ART_REST) {
-        player_ui_title_art(player, app, focused, true);
-        if (player->titles[focused].picture != NULL) {
-            player->backdrop_index = focused;
-            shown = true;
-        }
-    }
-    if (player->backdrop_index >= count) {
-        player->backdrop_index = SIZE_MAX;
-        return;
-    }
-    if (shown) {
-        player->backdrop_hidden_s = now_s;
-    } else if (now_s - player->backdrop_hidden_s > NK_UI_MOTION_SLOW + 0.1) {
-        player->backdrop_index = SIZE_MAX;   /* faded out */
-        return;
-    }
-    /* Asked for every frame it is drawn, so the cache keeps it through the fade. */
-    player_ui_title_art(player, app, player->backdrop_index, true);
-    model->backdrop = player->titles[player->backdrop_index].picture;
-    model->backdrop_shown = shown;
-    if (model->backdrop == NULL) player->backdrop_index = SIZE_MAX;
 }
 
 static size_t player_ui_focused_title_index(NkUiId focused, size_t count) {
@@ -7565,8 +7589,7 @@ static size_t player_ui_focused_title_index(NkUiId focused, size_t count) {
 
 /* Shows library page `page`. A card with focus hands it to the card in the
    same place on the new page (the last one when the page is shorter), since
-   the page shown follows the focused card. The grid's last slot is the add
-   card only outside find mode; while finding, every slot is a match. */
+   each slot in the grid belongs to a game. */
 static void player_ui_library_turn_page(PlayerUiNk *player, size_t count, size_t page_size,
                                         size_t slots, size_t page) {
     NkUiId focused = nk_ui_focused(player->ui);
@@ -7576,15 +7599,12 @@ static void player_ui_library_turn_page(PlayerUiNk *player, size_t count, size_t
     if (index < count) {
         size_t position = player_ui_library_grid_position(&view, index);
         if (position < count) slot = position % page_size;
-    } else if (focused == PLAYER_UI_ID_LIBRARY_ADD) {
-        slot = (slots - 1u) % page_size;
     }
     player->library_page = page;
     if (slot != SIZE_MAX) {
         size_t position = page * page_size + slot;
         if (position >= slots) position = slots - 1u;
-        index = !player->find_open && position + 1u == slots
-            ? count : player_ui_library_grid_title(&view, position);
+        index = player_ui_library_grid_title(&view, position);
         nk_ui_focus(player->ui, index < count ? PLAYER_UI_ID_LIBRARY_ITEM(index)
                                               : PLAYER_UI_ID_LIBRARY_ADD);
     }
@@ -8035,7 +8055,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         PlayerUiDisplay display;
         player_app_read_system_preferences(app);
         memset(&display, 0, sizeof(display));
-        display.reduce_motion = player_app_reduce_motion(app);
+        display.reduce_motion = app->settings.performance_mode || player_app_reduce_motion(app);
         display.high_contrast_focus = player_app_high_contrast_focus(app);
         display.interface_size_pct = app->settings.interface_size_pct;
         display.text_size_pct = app->settings.text_size_pct;
@@ -8049,7 +8069,15 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                      pixel_h / display_scale);
     player_ui_status(player, app, compact);
     player->launcher_fullscreen_choice = player_ui_launcher_fullscreen_choice(pixel_w, pixel_h, compact);
-    player->system_scale_pct = player_ui_fit_viewport(&player->viewport, compact);
+    PlayerUiRoute current = nk_ui_router_current(player->router);
+    bool responsive = app->active_view == VIEW_SETTINGS
+        ? !app->move.open && !app->performance_page
+        : !player_ui_nk_flow_view(app->active_view) &&
+          ((current == PLAYER_UI_ROUTE_LIBRARY && player->opening.page != PLAYER_OPEN_START &&
+            player->opening.page != PLAYER_OPEN_WELCOME) ||
+           (current == PLAYER_UI_ROUTE_TITLE && player->game_page != PLAYER_UI_GAME_DETAILS));
+    player->system_scale_pct = responsive ? player_ui_fit_viewport(&player->viewport, compact)
+                                          : player_ui_fit_panel(&player->viewport, compact);
     scale = nk_ui_scale_for_viewport(&player->viewport);
     point_to_pixel = window_w > 0 ? (float)pixel_w / (float)window_w
                                   : display_scale;
@@ -8075,6 +8103,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (index >= 0 && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY) {
             app->selected_game_index = index;
             player->title_game = player_game_identity(&app->games[index]);
+            player->game_page = PLAYER_UI_GAME_HOME;
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push_by_launcher(player->router, PLAYER_UI_ROUTE_TITLE);
         }
@@ -8086,6 +8115,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (index >= 0) {
             app->selected_game_index = index;
             player->title_game = app->added_title;
+            player->game_page = PLAYER_UI_GAME_HOME;
             (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
             nk_ui_router_set_focus(player->router, PLAYER_UI_ID_LIBRARY_ITEM(index));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
@@ -8107,6 +8137,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (index >= 0) {
             app->selected_game_index = index;
             player->title_game = player_game_identity(&app->games[index]);
+            player->game_page = PLAYER_UI_GAME_HOME;
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
             nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TITLE_ANDROID);
             player_ui_open_android(player, app);
@@ -8124,8 +8155,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
            rest of the click cancelled the copy. A click that began on another
            screen activates nothing on this one, and a direction held since then
            moves nothing on it (#5916). */
-        unsigned screen = player_ui_flow_screen(app) * 16u +
-                          (unsigned)nk_ui_router_current(player->router);
+        /* A sheet or a Settings group can replace its parent's controls
+           without pushing a new router entry. Give it a distinct press and
+           scroll scope, including when going back to the virtual shelf. */
+        unsigned flow = player_ui_flow_screen(app);
+        route = nk_ui_router_current(player->router);
+        unsigned part = 0;
+        if (app->active_view == VIEW_SETTINGS) part = player->settings_section;
+        else if (!flow && route == PLAYER_UI_ROUTE_TITLE) part = player->game_page;
+        else if (!flow && route == PLAYER_UI_ROUTE_LIBRARY)
+            part = player->library_menu ? 1 : player->library_filters ? 2 : player->find_open ? 3 : 0;
+        unsigned screen = flow * (PLAYER_UI_ROUTE_ONLINE_UPDATE + 1u) + route;
+        screen = screen * (PLAYER_UI_GAME_PAGE_COUNT + PLAYER_UI_SECTIONS + 1u) + part;
         unsigned page = screen * 4u + (player->nickname_open ? 2u : 0u) +
                         (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open ? 1u : 0u);
         if (screen != player->press_screen) {
@@ -8137,6 +8178,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* Every page opens at its top (#4817). The nickname editor and a licence text are
            pages over the ones they open from. */
         if (page != player->open_page) {
+            if (!flow && route == PLAYER_UI_ROUTE_LIBRARY) player->library_jump = true;
             nk_ui_open_page(player->ui);
             player->open_page = page;
         }
@@ -8164,7 +8206,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         !player_ui_nk_flow_view(app->active_view) &&
             (player_ui_nk_at_library_root(player) || player->update_question_pushed)
             ? PLAYER_OPEN_LIBRARY : PLAYER_OPEN_OTHER;
-    player_ui_opening_frame(opening, player->ui, scale, now_s, player_app_reduce_motion(app), destination);
+    player_ui_opening_frame(opening, player->ui, scale, now_s,
+                            app->settings.performance_mode || player_app_reduce_motion(app), destination);
     bool intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
     nk_ui_begin(player->ui, now_s);
     if (player->online_start_back) {
@@ -8180,6 +8223,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     route = nk_ui_router_current(player->router);
     const bool love_all_shown = player->love_all_drawn;
     player->love_all_drawn = false;
+    player->settings_portrait = nk_ui_page(scale.logical_w, scale.logical_h, nk_ui_text_scale(player->ui)).portrait;
+    if (!player->settings_portrait && player->settings_section == PLAYER_UI_SECTIONS)
+        player->settings_section = PLAYER_UI_GAMES;
     player_ui_flow_focus(player, app);
     if (route == PLAYER_UI_ROUTE_LEAVE && player_ui_nk_flow_view(app->active_view)) {
         /* A card or another view over the quit question is Cancel: once it closes, the library
@@ -8546,15 +8592,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
     } else if (route == PLAYER_UI_ROUTE_LIBRARY) {
         size_t count = app->game_count > 0 ? (size_t)app->game_count : 0u;
-        size_t columns = 1u;
         size_t page_size;
-        size_t demo_count;
         size_t games;
         size_t slots;
         PlayerUiLibraryModel view;
         if (count > PLAYER_UI_TITLE_CAP) count = PLAYER_UI_TITLE_CAP;
         player_ui_fill_titles(player, app, count);
-        if (!player->find_open && nk_ui_take_event(player->ui, NK_UI_EV_OPTIONS, NULL) &&
+        if (!player->find_open && !player->library_menu && !player->library_filters &&
+            nk_ui_take_event(player->ui, NK_UI_EV_OPTIONS, NULL) &&
             player_ui_library_demo_count(player->titles, count) < count) {
             /* The library's Options action (the pad's west button, Space) is Find. */
             player_ui_find_open(player, false);
@@ -8566,38 +8611,42 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         player_ui_library_order(player, app, count);
         view = player_ui_library_view(player, count);
-        /* The grid holds the user's games and ends with the add card, so it has
-           one slot more than games; the demos sit under it, under TEST THIS DEVICE. */
-        demo_count = player_ui_library_demo_count(player->titles, count);
         games = player->library_grid_count;
-        /* While finding, the box takes TEST THIS DEVICE's room, and the grid is the
-           matches alone, without the add card. */
+        view.logical_width = scale.logical_w;
+        view.logical_height = scale.logical_h;
+        view.performance = app->settings.performance_mode;
+        view.list = player->library_list;
+        view.menu = player->library_menu;
+        view.filters = player->library_filters;
+        view.filter = player->library_filter;
+        view.find_open = player->find_open;
+        view.game_total = player->library_game_total;
+        view.page_index = player->library_page;
+        player_ui_library_window(player->ui, &view, false);
+        bool jump = player->library_jump || player->library_focus_pending;
+        player->library_jump = false;
         const NkAdhocStatusReport *online = player->find_open ? NULL
             : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
         const unsigned online_players = online != NULL ? online->players : 0u;
-        page_size = player_ui_library_grid_size(scale.logical_w, scale.logical_h, player->find_open,
-                                                demo_count, nk_ui_text_scale(player->ui), compact,
-                                                &columns, &view.card_height);
-        slots = player->find_open ? games : games > 0u ? games + 1u : 0u;
+        page_size = view.page_size;
+        slots = games;
         {
             size_t focused_index = player_ui_focused_title_index(
                 nk_ui_focused(player->ui), count);
             if (focused_index < count) {
                 size_t position = player_ui_library_grid_position(&view, focused_index);
-                app->selected_game_index = (int)focused_index;
+                float x, y;
+                if (!nk_ui_pointer_at(player->ui, &x, &y) && !nk_ui_touch_input(player->ui))
+                    app->selected_game_index = (int)focused_index;
                 if (position < count) player->library_page = position / page_size;
             }
-        }
-        if (nk_ui_focused(player->ui) == PLAYER_UI_ID_LIBRARY_ADD && slots > 0u) {
-            player->library_page = (slots - 1u) / page_size;
         }
         if (player->library_focus_pending) {
             size_t index = player->library_focus_index;
             size_t position;
             if (player->library_focus_by_place) {
-                /* Nothing took the place of the last match, which no add card follows: the
-                   one before it. */
-                if (player->find_open && games > 0u && index >= games) index = games - 1u;
+                /* If the last match went away, select the preceding one. */
+                if (games > 0u && index >= games) index = games - 1u;
                 index = index < games ? player_ui_library_grid_title(&view, index) : count;
             }
             position = player_ui_library_grid_position(&view, index);
@@ -8608,7 +8657,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->library_page = position / page_size;
             } else if (player->find_open) {
                 /* No match is left, or the game is none: DONE under the field, where a press
-                   types no letter. The add card is not there while finding. */
+                   types no letter. */
                 nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_FIND_DONE);
             } else if (games > 0u) {
                 nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_ADD);
@@ -8628,7 +8677,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             NkUiNavDir dir = NK_UI_DIR_NONE;
             size_t last_page = (slots - 1u) / page_size;
             while (nk_ui_take_event(player->ui, NK_UI_EV_PAGE, &dir) ||
-                   nk_ui_take_event(player->ui, NK_UI_EV_WHEEL, &dir)) {
+                   (view.performance && nk_ui_take_event(player->ui, NK_UI_EV_WHEEL, &dir))) {
                 size_t page = player->library_page;
                 if ((dir == NK_UI_DIR_RIGHT || dir == NK_UI_DIR_DOWN) && page < last_page) {
                     ++page;
@@ -8637,6 +8686,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     continue;
                 }
+                jump = true;
                 player_ui_library_turn_page(player, count, page_size, slots, page);
             }
         }
@@ -8647,12 +8697,15 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 size_t position = dir == NK_UI_DIR_DOWN ? games - 1u : 0u;
                 size_t index = player_ui_library_grid_title(&view, position);
                 if (index >= count) continue;
+                jump = true;
                 player->library_page = position / page_size;
                 nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(index));
                 app->selected_game_index = (int)index;
             }
         }
-        player_ui_library_page_art(player, app, count, player->library_page, page_size);
+        view.page_index = player->library_page;
+        player_ui_library_window(player->ui, &view, jump);
+        player_ui_library_page_art(player, app, &view);
         PlayerUiLibraryModel model = view;
         model.online_players = online_players;
         model.online_nakagawa = online != NULL ? online->nakagawa : 0u;
@@ -8664,7 +8717,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.game_total = player->library_game_total;
         model.page_index = player->library_page;
         model.page_size = page_size;
-        model.columns = columns;
         model.selected_index = app->selected_game_index >= 0
             ? (size_t)app->selected_game_index : 0u;
         model.logical_width = scale.logical_w;
@@ -8717,8 +8769,31 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 opening->welcomed = true;
             }
         } else {
-            player_ui_library_backdrop(player, app, count, now_s, &model);
             action = player_ui_screen_library(player->ui, &model);
+            if (!model.menu && !model.filters && action.kind == PLAYER_UI_ACTION_NONE && action.title_index < count)
+                app->selected_game_index = (int)action.title_index;
+        }
+        if (action.kind != PLAYER_UI_ACTION_NONE) player->library_menu = false;
+        if (action.kind == PLAYER_UI_ACTION_LIBRARY_FILTER) {
+            player->library_filters = !model.filters;
+            nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_FILTER);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_LIBRARY_SHOW) {
+            player->library_filter = (PlayerUiFilter)action.choice_index;
+            player->library_filters = false;
+            player_ui_library_focus_place(player, 0);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_LIBRARY_MENU) {
+            player->library_menu = !model.menu;
+            nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_MENU);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_LIBRARY_VIEW) {
+            player->library_filters = false;
+            player->library_list = !player->library_list;
+            player_ui_library_start(player);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_PRIMARY && action.title_index < count) {
+            app->selected_game_index = (int)action.title_index;
         }
         bool demo = action.kind == PLAYER_UI_ACTION_WELCOME && action.choice_index == 1;
         if ((demo || action.kind == PLAYER_UI_ACTION_OPEN_TITLE) && action.title_index < count) {
@@ -8727,6 +8802,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             app->selected_game_index = (int)action.title_index;
             app->play_cache[action.title_index].next_ms = 0;
             player->title_game = player_game_identity(&app->games[action.title_index]);
+            player->game_page = PLAYER_UI_GAME_HOME;
             nk_ui_router_set_focus(player->router, demo ? PLAYER_UI_ID_LIBRARY_ITEM(action.title_index)
                                                         : nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
@@ -8765,18 +8841,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             } else if (action.title_index == PLAYER_UI_FIND_PASTE) {
                 /* PASTE (#4542); the focus stays on it. */
                 player->find_paste = player_ui_paste_clipboard(&player->find_keyboard);
-                if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player->library_page = 0u;
+                if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player_ui_library_start(player);
             } else {
                 /* A key edited the text (or the letter case): the matches start over. */
                 player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
-                player->library_page = 0u;
+                player_ui_library_start(player);
             }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_CYCLE_SORT) {
             /* The next frame lays the grid out in the new order, from its
                first page; focus stays on the button. */
             player_app_cycle_library_sort(app);
-            player->library_page = 0u;
+            player_ui_library_start(player);
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_TITLE) {
@@ -8816,7 +8892,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
-            player_ui_title_art(player, app, (size_t)index, true);
+            model.skip_android_note = app->settings.skip_android_build_note;
+            model.remember_android = player->remember_android;
+            model.page = player->game_page;
+            model.picture_index = player->game_picture;
+            model.disc_version = game->disc_version;
+            model.copy_label = player_app_image_label(app, index);
+            model.performance = app->settings.performance_mode;
+            model.music = player_app_launcher_game_music_on(app);
+            player_ui_title_art(player, app, (size_t)index,
+                                !model.performance || model.page == PLAYER_UI_GAME_PICTURES);
             model.title = &player->titles[index];
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {
@@ -9058,7 +9143,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.now_s =player_app_reduce_motion(app) ? 0.0 : now_s;
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
-            {
+            if (model.page == PLAYER_UI_GAME_HOME || model.page == PLAYER_UI_GAME_DETAILS) {
                 /* Keep PLAY or BUILD PACKAGE focused across a game's start
                    and exit: while it is off (STARTING..., STOP GAME is not
                    offered as a default) focus waits on the fallback, and
@@ -9104,6 +9189,27 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->test_no_start_note = model.recorded_no_start;
 #endif
             action = player_ui_screen_title(player->ui, &model);
+            if (action.kind == PLAYER_UI_ACTION_GAME_PAGE) {
+                player->game_page = (PlayerUiGamePage)action.choice_index;
+                player->game_return[player->game_page] = nk_ui_focused(player->ui);
+                player->game_parent[player->game_page] = model.page;
+                if (player->game_page == PLAYER_UI_GAME_ANDROID_NOTE)
+                    player->remember_android = app->settings.skip_android_build_note;
+                player->game_picture = 0;
+                player->title_primary_refocus = false;
+                nk_ui_focus(player->ui, player->game_page == PLAYER_UI_GAME_DETAILS ?
+                            PLAYER_UI_ID_TITLE_PRIMARY : PLAYER_UI_ID_TITLE_BACK);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_ANDROID_NOTE_TOGGLE) {
+                player->remember_android = !player->remember_android;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_GAME_PICTURE) {
+                ++player->game_picture;
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_BACK && model.page != PLAYER_UI_GAME_HOME) {
+                player_ui_game_back(player);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            }
             /* The package worker checks the newly selected variant. Never build
                on an empty cache, a failed check, a different card or a later visit. */
             if (player->ace_build.disc_id[0]) {
@@ -9209,6 +9315,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_BUILD_FOR_ANDROID) {
                 if (player->titles[index].can_build_for_android) {
+                    if (model.page == PLAYER_UI_GAME_ANDROID_NOTE) {
+                        player_app_skip_android_build_note(app, player->remember_android);
+                        player_ui_game_back(player);
+                    }
                     player_ui_open_android(player, app);
                     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
                     (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ANDROID);

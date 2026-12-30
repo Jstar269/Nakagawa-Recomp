@@ -415,16 +415,6 @@ static const NkUiShapeArt g_showcase_breakout_art = {
     sizeof(g_showcase_breakout) / sizeof(g_showcase_breakout[0])
 };
 
-/* The add-a-disc plus sign, drawn inside a 44 px outlined square. */
-static const NkUiShape g_plus[] = {
-    {NK_UI_SHAPE_RECT, NK_UI_ACCENT_RGBA, 1.5f, 0u, {22.5f, 12.0f, 3.0f, 24.0f}},
-    {NK_UI_SHAPE_RECT, NK_UI_ACCENT_RGBA, 1.5f, 0u, {12.0f, 22.5f, 24.0f, 3.0f}}
-};
-
-static const NkUiShapeArt g_plus_art = {
-    0.0f, 0.0f, 48.0f, 48.0f, g_plus, sizeof(g_plus) / sizeof(g_plus[0])
-};
-
 const NkUiShapeArt *nk_ui_art_n1_mark(void) {
     return &g_n1_mark_art;
 }
@@ -634,225 +624,136 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
 
 /* ---- Game card ------------------------------------------------------------------- */
 
-/* The card body's two text boxes: the name's two lines and the meta row's one. */
-static float nk_ui_tile_name_height(float text_scale) {
-    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0u);
-    float height = 2.0f * nk_ui_line_height_at(&text, text_scale);
-    return height > 40.0f ? height : 40.0f;
-}
-
-static float nk_ui_tile_meta_height(float text_scale) {
-    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
-    float height = nk_ui_line_height_at(&text, text_scale);
-    return height > 16.0f ? height : 16.0f;
-}
-
 float nk_ui_tile_body_height(float text_scale) {
-    return NK_UI_TILE_BODY_HEIGHT + (nk_ui_tile_name_height(text_scale) - 40.0f) +
-           (nk_ui_tile_meta_height(text_scale) - 16.0f);
+    NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0);
+    return 9 + NK_UI_TILE_TITLE_LINES * nk_ui_line_height_at(&title, text_scale);
 }
 
-bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
-    const NkUiTheme *theme;
-    NkUiLayout layout;
-    NkUiStyle style;
-    bool focused;
-    bool activated;
-    float art_h;
-    char meta[96];
-    if (ui == NULL || spec == NULL) {
-        return false;
+/* Use the first two words for a missing icon. Never split a UTF-8 sequence. */
+static void tile_initials(NkUi *ui, NkUiId id, const char *name, float height) {
+    char initials[9] = {0};
+    size_t length = 0;
+    for (int word = 0; word < 2 && *name; ++word) {
+        name += strspn(name, " :\t");
+        if (!*name) break;
+        initials[length++] = *name++;
+        while (length < sizeof(initials)-1 && ((unsigned char)*name & 0xc0) == 0x80)
+            initials[length++] = *name++;
+        name += strcspn(name, " :\t");
     }
-    theme = nk_ui_theme(ui);
-    nk_ui_register_button(ui, id, 0u);
-    focused = nk_ui_button_focused(ui, id);
-    art_h = (float)(int)(spec->width * NK_UI_TILE_ART_RATIO + 0.5f);
-    float name_h = nk_ui_tile_name_height(nk_ui_text_scale(ui));
-    if (spec->height > 0) {
-        NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0u);
-        float line = nk_ui_line_height(ui, &title);
-        art_h = spec->height - nk_ui_tile_body_height(nk_ui_text_scale(ui)) + name_h - line + NK_UI_SPACE_4;
-        name_h = line;
-    }
-    layout = nk_ui_column(nk_ui_fixed(spec->width), nk_ui_fit(), 0.0f);
-    style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->pressed :
-                       nk_ui_hovered(ui, id) ? theme->surface_high : theme->surface_raised,
-                       focused || nk_ui_hovered(ui, id) ? theme->line_strong : theme->line,
-                       NK_UI_RADIUS_TILE);
-    nk_ui_ease_fills(&style);
-    if (!nk_ui_begin_container(ui, id, &layout, &style)) {
-        return false;
-    }
-    if (focused) {
-        nk_ui_focus_ring(ui, id, NK_UI_RADIUS_TILE);
-    }
-    activated = nk_ui_take_activation(ui, id);
-    /* The whole name first, then what the card's badges and meta row say. */
-    nk_ui_access_set(ui, id, spec->title != NULL && spec->title[0] != '\0'
-                                 ? spec->title : NK_UI_STR(SHARED_DISC_TILE_UNTITLED));
-    nk_ui_access_add(ui, id, spec->status_word);
-    nk_ui_access_add(ui, id, spec->note_badge);
-    nk_ui_access_add(ui, id, spec->badge_right);
-    nk_ui_access_add(ui, id, spec->badge);
-    nk_ui_access_add(ui, id, spec->disc_id);
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DISPLAY, nk_ui_theme(ui)->paper);
+    text.size_px = (int)fminf(40, .58f * height / nk_ui_text_scale(ui));
+    text.line_height = text.size_px * 1.1f;
+    nk_ui_text(ui, id, initials, &text);
+}
 
-    /* Art panel: flush with the card's top edge, square at the bottom. */
-    layout = nk_ui_column(nk_ui_grow(), nk_ui_fixed(art_h), 0.0f);
-    nk_ui_pad(&layout, NK_UI_SPACE_2, NK_UI_SPACE_2, NK_UI_SPACE_2, NK_UI_SPACE_2);
-    style = nk_ui_fill(nk_ui_art_fill(spec->art, spec->art_key != NULL ? spec->art_key
-                                                                       : spec->disc_id),
-                       0u, NK_UI_RADIUS_TILE);
-    style.square_corners = NK_UI_CORNER_SQUARE_BL | NK_UI_CORNER_SQUARE_BR;
-    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1u), &layout, &style)) {
-        const char *badge = spec->badge != NULL && spec->badge[0] != '\0'
-                               ? spec->badge : NK_UI_STR(SHARED_DISC_TILE_BADGE);
-        bool has_right = spec->badge_right != NULL && spec->badge_right[0] != '\0';
-        bool has_note = spec->note_badge != NULL && spec->note_badge[0] != '\0';
-        const float room = spec->width - 2.0f * NK_UI_SPACE_2;
-        const NkUiTextStyle micro = nk_ui_type(NK_UI_TYPE_MICRO, 0u);
-        const float note_w = has_note ? nk_ui_badge_width(ui, spec->note_badge) : 0.0f;
-        /* The first badge and the note, with the gap element's own two gaps between them. */
-        const float both_w = nk_ui_badge_width(ui, badge) +
-                             (has_note ? 2.0f * NK_UI_SPACE_2 + note_w : 0.0f);
-        /* A row too narrow for every badge gives up the play mode first: the player chose it
-           and the game's page names it, while the note is news. Then it gives up what the
-           disc is, which the page shows too. */
-        if (has_right && both_w + (has_note ? 1.0f : 2.0f) * NK_UI_SPACE_2 +
-                                 nk_ui_badge_width(ui, spec->badge_right) > room) {
-            has_right = false;
+static void tile_caption(NkUi *ui, NkUiId id, const NkUiTileSpec *tile, float room) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const char *name = tile->title && *tile->title ? tile->title : NK_UI_STR(SHARED_DISC_TILE_UNTITLED);
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TILE_TITLE, tile->muted_title ? theme->muted : theme->paper);
+    const char *colon = strstr(name, ": ");
+    char split[512];
+    if (colon && strlen(name) < sizeof(split)) {
+        strcpy(split, name);
+        split[colon - name + 1] = '\n';
+        name = split;
+    }
+    int lines = NK_UI_TILE_TITLE_LINES - (tile->art_key || tile->list);
+    nk_ui_text(ui, nk_ui_child_id(id, 6), nk_ui_text_clamp(ui, name, &text, room, lines), &text);
+    if (tile->art_key) {
+        NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+        nk_ui_text(ui, nk_ui_child_id(id, 10),
+                   nk_ui_text_clamp(ui, tile->disc_id, &file, room, 1), &file);
+    }
+}
+
+bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
+    if (!ui || !tile) return false;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    float h = tile->art_height > 0 ? tile->art_height : floorf(tile->width / NK_UI_TILE_ASPECT);
+    float width = fminf(tile->width, floorf(h * NK_UI_TILE_ASPECT));
+    float height = tile->height > 0 ? tile->height : h + nk_ui_tile_body_height(nk_ui_text_scale(ui));
+    NkUiLayout card = tile->list ? nk_ui_row(nk_ui_fixed(tile->width), nk_ui_fixed(height), 12)
+                                 : nk_ui_column(nk_ui_fixed(tile->width), nk_ui_fixed(height), 0);
+    if (!tile->list) card.align_x = NK_UI_ALIGN_CENTER;
+    nk_ui_register_button(ui, id, 0);
+    NkUiStyle style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->pressed :
+                                 nk_ui_hovered(ui, id) ? theme->surface_high : 0, 0, NK_UI_ICON_RADIUS);
+    nk_ui_ease_fills(&style);
+    if (!nk_ui_begin_container(ui, id, &card, &style)) return false;
+    if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, NK_UI_ICON_RADIUS);
+    nk_ui_access_set(ui, id, tile->title);
+    nk_ui_access_add(ui, id, tile->status_word);
+    nk_ui_access_add(ui, id, tile->note_badge);
+    nk_ui_access_add(ui, id, tile->badge_right);
+    nk_ui_access_add(ui, id, tile->badge);
+    nk_ui_access_add(ui, id, tile->disc_id);
+    NkUiLayout image = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(h), 0);
+    image.align_x = image.align_y = NK_UI_ALIGN_CENTER;
+    style = nk_ui_fill(tile->icon ? 0 : nk_ui_art_fill(tile->art, tile->art_key ?
+                       tile->art_key : tile->disc_id), 0, NK_UI_ICON_RADIUS);
+    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1), &image, &style)) {
+        if (tile->icon) {
+            nk_ui_disc_icon(ui, nk_ui_child_id(id, 3), width, h, tile->icon,
+                            tile->grey, tile->building ? tile->percent : 0);
+        } else if (tile->art != NK_UI_ART_NONE) {
+            nk_ui_art_content(ui, nk_ui_child_id(id, 3), tile->art, NULL, NULL, h, .9f, NULL);
+        } else if (tile->title) {
+            float tag_height = tile->note_badge ? nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT,
+                                             NK_UI_TYPE_MICRO) : tile->needs_setup ? 21 : 0;
+            tile_initials(ui, nk_ui_child_id(id, 3), tile->title, fmaxf(12, h - tag_height * 2));
         }
-        const bool has_first = !has_note || both_w <= room;
-        if (has_right || has_note) {
-            /* The other badges sit at the top right, on the row of the first, as tall as
-               it, so the art panel and the card keep their size. */
-            NkUiLayout badges = nk_ui_row(nk_ui_grow(), nk_ui_fit(), NK_UI_SPACE_2);
-            if (nk_ui_begin_container(ui, nk_ui_child_id(id, 11u), &badges, NULL)) {
-                NkUiLayout gap = nk_ui_row(nk_ui_grow(), nk_ui_fixed(1.0f), 0.0f);
-                if (has_first) nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
-                if (nk_ui_begin_container(ui, nk_ui_child_id(id, 12u), &gap, NULL)) {
-                    nk_ui_end_container(ui);
+        if (tile->note_badge || (tile->needs_setup && !tile->building)) {
+            NkUiLayout tags = nk_ui_row(nk_ui_fixed(width), nk_ui_fixed(h), 3);
+            tags.align_y = NK_UI_ALIGN_END;
+            if (nk_ui_begin_decoration(ui, nk_ui_child_id(id, 11), &tags)) {
+                if (tile->note_badge) {
+                    nk_ui_badge(ui, nk_ui_child_id(id, 14), tile->note_badge);
+                    if (tile->badge_right && nk_ui_badge_width(ui, tile->note_badge) + 3 +
+                        nk_ui_badge_width(ui, tile->badge_right) <= width)
+                        nk_ui_badge(ui, nk_ui_child_id(id, 13), tile->badge_right);
+                } else {
+                    static const NkUiShape box[] = {
+                        {NK_UI_SHAPE_POLY, 0xffffffff, 0, 4, {1,4,7,1,13,4,7,7}},
+                        {NK_UI_SHAPE_POLY, 0xffffffff, 0, 4, {1,5,6.5f,8,6.5f,14,1,11}},
+                        {NK_UI_SHAPE_POLY, 0xffffffff, 0, 4, {13,5,7.5f,8,7.5f,14,13,11}}
+                    };
+                    static const NkUiShapeArt parcel = {0,0,14,14,box,3};
+                    NkUiLayout badge = nk_ui_row(nk_ui_fixed(27), nk_ui_fixed(21), 0);
+                    badge.align_x = badge.align_y = NK_UI_ALIGN_CENTER;
+                    style = nk_ui_fill(theme->art_scrim, 0, 6);
+                    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 2), &badge, &style)) {
+                        nk_ui_symbol(ui, nk_ui_child_id(id, 12), &parcel, 13, theme->paper);
+                        nk_ui_end_container(ui);
+                    }
                 }
-                if (has_note) nk_ui_badge(ui, nk_ui_child_id(id, 14u), spec->note_badge);
-                if (has_right) nk_ui_badge(ui, nk_ui_child_id(id, 13u), spec->badge_right);
                 nk_ui_end_container(ui);
             }
-        } else {
-            nk_ui_badge(ui, nk_ui_child_id(id, 2u),
-                        nk_ui_text_clamp(ui, nk_ui_caps(ui, badge), &micro,
-                                         room - 2.0f * NK_UI_BADGE_PAD, 1));
-        }
-        nk_ui_art_content(ui, nk_ui_child_id(id, 3u), spec->art, spec->icon, NULL,
-                          art_h - NK_UI_SPACE_2 * 2.0f -
-                              nk_ui_chip_height(ui, NK_UI_BADGE_HEIGHT, NK_UI_TYPE_MICRO),
-                          0.82f,
-                          NK_UI_STR(SHARED_DISC_ART_BADGE));
-        nk_ui_end_container(ui);
-    }
-
-    /* Body: the name (two lines at most) and the meta row, each as tall as its
-       text at the current text size (nk_ui_tile_body_height). */
-    layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), NK_UI_SPACE_2);
-    if (spec->height > 0) nk_ui_pad(&layout, NK_UI_SPACE_1, 14.0f, 6.0f, 14.0f);
-    else nk_ui_pad(&layout, NK_UI_SPACE_3, 14.0f, 14.0f, 14.0f);
-    if (nk_ui_begin_container(ui, nk_ui_child_id(id, 4u), &layout, NULL)) {
-        NkUiLayout name = nk_ui_column(nk_ui_grow(),
-                                       nk_ui_fixed(name_h),
-                                       0.0f);
-        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 5u), &name, NULL)) {
-            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_TILE_TITLE,
-                                            spec->muted_title ? theme->muted : theme->paper);
-            const char *title = spec->title != NULL && spec->title[0] != '\0'
-                ? spec->title : NK_UI_STR(SHARED_DISC_TILE_UNTITLED);
-            nk_ui_text(ui, nk_ui_child_id(id, 6u),
-                       nk_ui_text_clamp(ui, title, &text, spec->width - 28.0f, spec->height > 0 ? 1 : 2), &text);
-            nk_ui_end_container(ui);
-        }
-        layout = nk_ui_row(nk_ui_grow(),
-                           nk_ui_fixed(nk_ui_tile_meta_height(nk_ui_text_scale(ui))),
-                           NK_UI_SPACE_2);
-        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 7u), &layout, NULL)) {
-            const char *word = nk_ui_caps(ui, spec->status_word);
-            if (spec->status_marker != NULL && spec->status_marker[0] != '\0') {
-                (void)snprintf(meta, sizeof(meta), NK_UI_STR(SHARED_DISC_TILE_STATUS_MARKED), spec->status_marker, word);
-            } else {
-                (void)snprintf(meta, sizeof(meta), NK_UI_STR(SHARED_DISC_TILE_STATUS), word);
-            }
-            NkUiTextStyle meta_style = nk_ui_type(NK_UI_TYPE_LABEL_S,
-                spec->status_rgba != 0u ? spec->status_rgba : theme->muted);
-            nk_ui_text(ui, nk_ui_child_id(id, 8u), meta, &meta_style);
-            nk_ui_spacer(ui, nk_ui_child_id(id, 9u), nk_ui_grow(), nk_ui_fixed(1.0f));
-            if (spec->disc_id != NULL && spec->disc_id[0] != '\0') {
-                /* An image's file name in its place (#4415) can be longer than a disc ID:
-                   it keeps to the room the status leaves. */
-                NkUiTextStyle id_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
-                float room = spec->width - 28.0f - NK_UI_SPACE_2 -
-                             nk_ui_text_width(ui, meta, &meta_style);
-                nk_ui_text(ui, nk_ui_child_id(id, 10u),
-                           nk_ui_text_clamp(ui, spec->disc_id, &id_style,
-                                            room > 1.0f ? room : 1.0f, 1), &id_style);
-            }
-            nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
     }
-    nk_ui_end_container(ui);
-    return activated;
-}
-
-bool nk_ui_add_tile(NkUi *ui, NkUiId id, const char *title, const char *detail,
-                    float width, float height) {
-    const NkUiTheme *theme;
-    NkUiLayout layout;
-    NkUiStyle style;
-    bool focused;
-    bool activated;
-    if (ui == NULL) {
-        return false;
-    }
-    theme = nk_ui_theme(ui);
-    nk_ui_register_button(ui, id, 0u);
-    focused = nk_ui_button_focused(ui, id);
-    bool compact = nk_ui_bar_status(ui)->compact;
-    layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fixed(height),
-                          compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3);
-    layout.align_x = NK_UI_ALIGN_CENTER;
-    layout.align_y = NK_UI_ALIGN_CENTER;
-    float pad = compact ? NK_UI_SPACE_2 : NK_UI_SPACE_5;
-    nk_ui_pad(&layout, pad, pad, pad, pad);
-    style = nk_ui_fill(nk_ui_pressed(ui, id) ? theme->surface_high :
-                       focused || nk_ui_hovered(ui, id) ? theme->surface_raised : theme->surface,
-                       theme->line_strong, NK_UI_RADIUS_TILE);
-    nk_ui_ease_fills(&style);
-    if (!nk_ui_begin_container(ui, id, &layout, &style)) {
-        return false;
-    }
-    if (focused) {
-        nk_ui_focus_ring(ui, id, NK_UI_RADIUS_TILE);
-    }
-    activated = nk_ui_take_activation(ui, id);
-    {
-        float side = compact ? NK_UI_SPACE_6 : 44.0f;
-        NkUiLayout icon = nk_ui_row(nk_ui_fixed(side), nk_ui_fixed(side), 0.0f);
-        NkUiStyle outline = nk_ui_fill(0u, theme->placeholder, NK_UI_RADIUS_TILE);
-        outline.border_width = 2.0f;
-        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 1u), &icon, &outline)) {
-            nk_ui_shapes(ui, nk_ui_child_id(id, 2u), nk_ui_grow(), nk_ui_grow(), &g_plus_art);
+    float room = tile->list ? tile->width - width - 12 : tile->width;
+    if (!tile->list && tile->building) {
+        int percent = tile->percent < 0 ? 0 : tile->percent > 100 ? 100 : tile->percent;
+        nk_ui_spacer(ui, nk_ui_child_id(id, 15), nk_ui_fixed(1), nk_ui_fixed(2));
+        NkUiLayout rail = nk_ui_row(nk_ui_fixed(width), nk_ui_fixed(3), 0);
+        style = nk_ui_fill(NK_UI_SETUP_RAIL, 0, 2);
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 16), &rail, &style)) {
+            rail.width = nk_ui_fixed(width * percent / 100);
+            style.fill_rgba = theme->accent_dark;
+            if (percent && nk_ui_begin_container(ui, nk_ui_child_id(id, 17), &rail, &style))
+                nk_ui_end_container(ui);
             nk_ui_end_container(ui);
         }
     }
-    {
-        NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_TILE_TITLE, theme->paper);
-        heading.wrap = compact;
-        heading.center = compact;
-        nk_ui_text(ui, nk_ui_child_id(id, 3u), title != NULL ? title : "", &heading);
-    }
-    if (!compact && detail != NULL && detail[0] != '\0') {
-        NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
-        text.wrap = false;
-        nk_ui_text(ui, nk_ui_child_id(id, 4u), detail, &text);
+    NkUiLayout body = nk_ui_column(nk_ui_fixed(room), nk_ui_fit(), 0);
+    if (!tile->list) body.padding_top = tile->building ? 3 : 8;
+    if (!tile->solo && nk_ui_begin_container(ui, nk_ui_child_id(id, 4), &body, NULL)) {
+        tile_caption(ui, id, tile, room);
+        nk_ui_end_container(ui);
     }
     nk_ui_end_container(ui);
-    return activated;
+    return nk_ui_take_activation(ui, id);
 }
 
 void nk_ui_hero(NkUi *ui, NkUiId id, NkUiArtKind art, const char *art_key,
@@ -1004,10 +905,10 @@ static bool nk_ui_prompt_tappable(NkUiPromptAction action) {
     return action != NK_UI_PROMPT_ACT_CONFIRM && action != NK_UI_PROMPT_ACT_MOVE;
 }
 
-static void bar_build(NkUi *ui, NkUiBarStatus *bar, const char *percent) {
+void nk_ui_bar_build(NkUi *ui, NkUiBarStatus *bar, const char *percent) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiId id = bar->build;
-    NkUiLayout row = nk_ui_row(nk_ui_fit(), nk_ui_fixed(NK_UI_CONTROL_HEIGHT), NK_UI_SPACE_1);
+    NkUiLayout row = nk_ui_row(nk_ui_fit(), nk_ui_fixed(NK_UI_CONTROL_HEIGHT), 10);
     NkUiShapeArt art = {0, 0, 28, 28, bar->ring, sizeof(bar->ring) / sizeof(bar->ring[0])};
     nk_ui_register_button(ui, id, NK_UI_BUTTON_NOT_DEFAULT);
     if (!nk_ui_begin_container(ui, id, &row, NULL)) return;
@@ -1021,8 +922,12 @@ static void bar_build(NkUi *ui, NkUiBarStatus *bar, const char *percent) {
         bar->ring[i] = (NkUiShape){NK_UI_SHAPE_CIRCLE, lit ? theme->accent_dark : theme->line_strong,
                                    0, 0, {14 + 12 * sinf(angle), 14 - 12 * cosf(angle), 2}};
     }
-    nk_ui_shapes(ui, nk_ui_child_id(id, 1), nk_ui_fixed(28), nk_ui_fixed(28), &art);
-    if (*percent) nk_ui_text_role(ui, nk_ui_child_id(id, 2), percent, NK_UI_TYPE_LABEL_L, theme->accent_dark);
+    nk_ui_shapes(ui, nk_ui_child_id(id, 1), nk_ui_fixed(20), nk_ui_fixed(20), &art);
+    if (*percent) {
+        NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_BODY, theme->accent_dark);
+        label.font = NK_UI_FONT_BODY_SEMIBOLD;
+        nk_ui_text(ui, nk_ui_child_id(id, 2), percent, &label);
+    }
     nk_ui_end_container(ui);
 }
 
@@ -1105,7 +1010,7 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
         nk_ui_end_container(ui);
     }
     int chosen = section_tabs(ui, id, sections, count, NK_UI_TOP_BAR_HEIGHT - 1.0f, tab, pad);
-    if (bar->build) bar_build(ui, bar, build);
+    if (bar->build) nk_ui_bar_build(ui, bar, build);
     if (bar->compact && (bar->battery || clock)) {
         layout = nk_ui_row(nk_ui_fit(), nk_ui_fit(), NK_UI_SPACE_4);
         nk_ui_pad(&layout, 0.0f, 0.0f, 3.0f, 0.0f); /* level with the tabs, which stand on their line */

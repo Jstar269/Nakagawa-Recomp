@@ -23,9 +23,9 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 
 ## Principles
 
-- **One dark theme, one accent.** Ground `#0B0F14`; every surface steps up in colour, not with shadows. The
-  accent is the brand blue the project website uses (`#6B9FF0`); the status colours keep clear of it (`info` is
-  violet).
+- **One family of surfaces.** The shelf and settings share a navy ground and mint actions.
+  A game page picks its ink, ground and accent from a small sample of its picture. Performance mode
+  keeps the default colours and omits the picture and waves.
 - **Controller first.** Every action is reachable with a D-pad and two buttons, focus is always visible, and the
   prompt bar names the buttons that work on this screen. Nothing needs a pointer or hover.
 - **Status is a word and a shape, then a colour:** `●` Ready, `▲` needs setup, `◆` experimental, `?` untested,
@@ -51,33 +51,33 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 
 | Token (`NkUiTheme`) | Value | Use |
 | --- | --- | --- |
-| `surface` | `#0B0F14` | window ground, add card |
-| `surface_raised` | `#121821` | cards, panels, prompt bar |
-| `surface_high` | `#18202B` | chips, focused secondary button, focused row |
-| `line` | `#1C232D` | hairlines, card edges |
-| `line_strong` | `#2E3846` | control and chip borders, focused card edge |
-| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
-| `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
-| `paper` | `#F5F7FA` | primary text |
+| `surface` | `#081222` | page background |
+| `surface_raised` | `#14243B` | cards, panels, prompt bar |
+| `surface_high` | `#21354D` | chips, focused secondary button, focused row |
+| `line` | `#34455D` | hairlines, card edges |
+| `line_strong` | `#536780` | control and chip borders, focused card edge |
+| `selected_neutral_edge` | `#889DB5` | neutral selected value and scroll thumb |
+| `selected_neutral_edge_dimmed` | `#778AA3` | edge of an inert selected value |
+| `paper` | `#F5F8FF` | primary text |
 | `welcome_intro` | `#E3EAF2` | welcome tagline |
 | `welcome_edge` | `#8A95A5` | secondary buttons on the welcome page |
-| `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
-| `dim` | `#6B7684` | disabled text, disabled switch knobs and footnotes (4.2:1, not for body text) |
-| `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 against its dark edge, whatever is under it (see [Focus](#focus)) |
-| `focus` | `#6B9FF0` | the focus ring (`nk_ui_focus_ring` draws this field); the same value as `accent_dark`, kept as its own field; its dark edge is `surface`, 19.2:1 on a white picture |
-| `ink` | `#10151C` | text on an accent fill (6.8:1 on `accent_dark`) |
-| `accent_hover` | `#8FB8F2` | primary button under the pointer, the website's mark blue (ink on it 9.0:1) |
-| `accent_pressed` | `#4F86DC` | pressed primary button (ink on it 5.0:1) |
-| `pressed` / `pressed_danger` | `#222C39` / `#2A1A1C` | pressed secondary or row / danger button |
-| `ready` | `#2DD4BF` | Ready; never the accent |
-| `warning` | `#DBB024` | needs setup |
-| `info` | `#C29AF4` | experimental, informational notes: violet, 50 degrees of hue from the blue accent (8.4:1 on the ground, 7.2:1 on `surface_high`) |
-| `error` | `#FF7B72` | unsupported, failed, remove |
+| `muted` | `#B5C5DA` | secondary text and copy labels |
+| `dim` | `#98A7BC` | disabled controls and footnotes |
+| `accent_dark` | `#80F6DA` | primary actions, current selection and progress |
+| `focus` | `#80F6DA` | keyboard and controller focus ring |
+| `ink` | `#071927` | text on an accent fill |
+| `accent_hover` | `#ACFFEB` | primary button under the pointer |
+| `accent_pressed` | `#59CBB5` | pressed primary button |
+| `pressed` / `pressed_danger` | `#21354D` / `#2A1A1C` | pressed secondary or row / danger button |
+| `ready` | `#2DD4BF` | ready status |
+| `warning` | `#FFDA87` | needs setup |
+| `info` | `#C29AF4` | experimental features and notes |
+| `error` | `#FF9D97` | unsupported, failed, remove |
 | `scrim` | ground at 78% | over the frozen game frame behind the in-game overlay (`src/rt/gui.c`); the launcher's dialogs draw no scrim (see [Loose ends](#loose-ends-in-the-code)) |
 | `art_scrim` | ground at 72% | under a badge on title art |
 | `art_label` | `#C9D6E3` | captions over title art |
 | `placeholder` | `#3A4552` | art placeholder outline, inactive glyph dots |
-| `capture` | `#223046` | a row waiting for a button press (C6 controls): the accent at 18% over `surface_raised`, paper on it 12.4:1; no screen draws it on `main` (see [Loose ends](#loose-ends-in-the-code)) |
+| `capture` | `#223046` | control waiting for input |
 | `accent_light` | `#2F6FD0` | accent on a light surface, the website's light accent (4.9:1 on white; reserved, the UI has none) |
 
 ### Spacing, radii, borders
@@ -107,7 +107,7 @@ letter-spacing (it follows every character).
 | `TITLE_XL` | Geist SemiBold | 30 / 34 | 0 | a game's name on its page |
 | `TITLE` | Geist SemiBold | 22 / 28 | 0 | dialog and panel titles |
 | `HEADING` | Geist SemiBold | 17 / 24 | 0 | card headings |
-| `TILE_TITLE` | Geist SemiBold | 15 / 20 | 0 | game card names (two lines, then an ellipsis) |
+| `TILE_TITLE` | Geist SemiBold | 15 / 18 | 0 | game names, up to three lines |
 | `BODY_L` | Geist | 17 / 26 | 0 | lead paragraphs |
 | `BODY` | Geist | 15 / 22 | 0 | running text |
 | `BODY_S` | Geist | 14 / 21 | 0 | card paragraphs |
@@ -318,8 +318,8 @@ touch never clicks. A pen can still hover. Hover never moves focus, and only the
 | Top bar / prompt bar | 64 / 56 px, separated from the body by a `line` hairline |
 | Page gutter | 32 px; 16 px below 900 px wide (`NK_UI_GUTTER`, `NK_UI_GUTTER_NARROW`) |
 | Body padding | 24 px top, 16 px bottom; 16 px between blocks |
-| Library grid | columns = how many 236 px cards fit with 20 px gaps (1 to 6); rows = how many fit; 16 px row gap |
-| Game card | art panel 0.53 x width, body 90 px |
+| Library grid | At 100% text aim for 177 px per column including a 20 px gap, 158 px including a 16 px gap on smaller windows. In portrait use two columns with a 14 px gap where they fit. |
+| Game card | Disc icon at 144 by 80 proportions above three lines of text. A copy label takes the last line. |
 | Title detail | 520 px aside (at most 45% of the body) and a growing column, 32 px apart; hero at 480:272 |
 | Minimum target | 44 px high (`NK_UI_CONTROL_HEIGHT`); large 52, small 34 |
 | Safe area | nothing closer than 16 px to a window edge |
@@ -1843,9 +1843,9 @@ How the backgrounds are measured:
 
 - A colour with alpha is composited over what it is drawn on before measuring, channel by channel in sRGB bytes
   as `nk_ui_composite_luminance` does. The worst case is used: `art_scrim` under a badge over a white picture.
-- Text on the ground can sit over the waves or the library backdrop. Their brightness is capped at a luminance of
-  `NK_UI_WAVES_LUMINANCE_MAX` (`nk_ui_waves_compute_cap`, `nk_ui_backdrop_scrim`), so the record measures the
-  ground pairs a second time against a background of exactly that luminance (`wave_limit`).
+- The animated background uses `NK_UI_WAVES_LUMINANCE_MAX`. The library still has a separate ceiling
+  for each channel. The core test checks every pixel in both orientations against the ceiling and
+  the token test checks lettering against that brightest possible pixel.
 - Text inside a box that is filled with the ground (a details box, a Settings stepper) counts as text on the ground.
 
 The default theme's enabled switches meet the 3:1 non-text target. The token record below measures each
@@ -1853,33 +1853,16 @@ pair once. A pair also used for lettering keeps the stricter text check.
 
 | Switch part | `surface` | `surface_raised` | `surface_high` |
 | --- | ---: | ---: | ---: |
-| OFF edge (`selected_neutral_edge`) | 4.16:1 | 3.86:1 | 3.55:1 |
-| ON track (`accent_dark`) | 7.18:1 | 6.66:1 | 6.13:1 |
+| OFF edge (`selected_neutral_edge`) | 6.73:1 | 5.60:1 | 4.48:1 |
+| ON track (`accent_dark`) | 14.39:1 | 11.98:1 | 9.58:1 |
 
-The OFF knob (`muted` on `line_strong`) measures 4.70:1. The ON knob (`ink` on `accent_dark`) measures 6.84:1.
-
-Not measured, because the code has no rule for them yet: control and card edges (`line` is 1.2:1 and `line_strong`
-1.6:1 on the ground), decorative vector art, the waves themselves, and the inactive prompt glyph dots
-(`placeholder`).
+The OFF knob on its track measures 3.31:1. The ON knob measures 13.69:1.
 
 ### Known shortfalls
 
-These pairs are drawn today and fall below their target. They are recorded, not fixed: how the UI looks is the
-owner's decision. `KNOWN_SHORTFALLS` in `tests/native/test_player_ui.py` holds the same list with the same ratios,
-so an improvement or a further drop fails the test until both are updated.
-
-| Text or edge | On | Ratio | Target | Where |
-| --- | --- | --- | --- | --- |
-| `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
-| `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
-| `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
-
-WCAG's contrast rule exempts the disabled controls among these; the footnotes and notes are not exempt. A game card's
-disc ID, the art placeholder's caption and the in-game overlay's footnotes are drawn in `muted`, and must not fall
-short: `PlayerUiDesignTokenTests` holds them at 4.5:1 on every fill the source draws under them, and
-`launcher-secret-selftest` draws the card in every launcher theme, at rest, focused, hovered and pressed, on each art
-tint.
+The default palette has no exceptions in the measured pairs. The disabled label and the weaker
+selection edge meet the same targets as enabled controls. Copy labels, missing-icon initials and
+overlay footnotes must each reach 4.5:1 on all their backgrounds.
 
 ## Building and checking a screen
 
@@ -1928,7 +1911,7 @@ Found while writing the [Token record](#token-record). None is changed here: eac
 until one is settled the record lists the code as it is.
 
 - `capture` is in the theme and in the Colour table, but no screen draws it.
-- `focus` and `accent_dark` are two fields with one value (`#6B9FF0`): the ring reads `focus`, while focused
+- `focus` and `accent_dark` are two fields with one value (`#80F6DA`): the ring reads `focus`, while focused
   steppers and overlay rows draw their edge in `accent_dark`.
 - Copies of theme colours outside the theme, which a theme change would not reach: `NK_UI_ACCENT_RGBA` and
   `NK_UI_PAPER_RGBA` (the N1 mark and the showcase art, `nk_ui_widgets.c`), and the empty library's disc icon
@@ -1981,37 +1964,46 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
 ```json
 {
   "colours": [
-    {"name": "ink", "value": "#10151C", "role": "text and icons on an accent fill"},
-    {"name": "paper", "value": "#F5F7FA", "role": "primary text; prompt glyph tint"},
-    {"name": "surface", "value": "#0B0F14", "role": "window ground; boxes inside cards (details, steppers, wizard boxes)"},
-    {"name": "surface_raised", "value": "#121821", "role": "cards, panels, dialogs, flow cards, prompt bar"},
-    {"name": "surface_high", "value": "#18202B", "role": "chips, pills, tags; focused or hovered secondary button, row and tab; disabled primary button"},
-    {"name": "accent_dark", "value": "#6B9FF0", "role": "brand blue: primary button, lit option, active tab rule, progress, accent eyebrows and text"},
+    {"name": "ink", "value": "#071927", "role": "text on an accent fill"},
+    {"name": "paper", "value": "#F5F8FF", "role": "primary text; prompt glyph tint"},
+    {"name": "surface", "value": "#081222", "role": "page background"},
+    {"name": "surface_raised", "value": "#14243B", "role": "cards, panels, dialogs, flow cards, prompt bar"},
+    {"name": "surface_high", "value": "#21354D", "role": "chips, pills, tags; focused or hovered secondary button, row and tab; disabled primary button"},
+    {"name": "accent_dark", "value": "#80F6DA", "role": "primary actions, current selection and progress"},
     {"name": "accent_light", "value": "#2F6FD0", "role": "accent on a light surface; reserved, the UI has none"},
-    {"name": "accent_pressed", "value": "#4F86DC", "role": "pressed primary button or lit option"},
-    {"name": "ready", "value": "#2DD4BF", "role": "Ready, done steps, a written report"},
-    {"name": "warning", "value": "#DBB024", "role": "needs setup, failed stage, developer mode"},
-    {"name": "info", "value": "#C29AF4", "role": "experimental, informational notes"},
-    {"name": "error", "value": "#FF7B72", "role": "unsupported, failed, remove; danger button text"},
-    {"name": "muted", "value": "#9AA4B2", "role": "secondary text"},
-    {"name": "focus", "value": "#6B9FF0", "role": "the focus ring"},
-    {"name": "line", "value": "#1C232D", "role": "hairlines, card edges, disabled button edge"},
+    {"name": "accent_pressed", "value": "#59CBB5", "role": "pressed primary button"},
+    {"name": "ready", "value": "#2DD4BF", "role": "ready status"},
+    {"name": "warning", "value": "#FFDA87", "role": "needs setup, failed stage, developer mode"},
+    {"name": "info", "value": "#C29AF4", "role": "experimental features and notes"},
+    {"name": "error", "value": "#FF9D97", "role": "unsupported, failed, remove; danger button text"},
+    {"name": "muted", "value": "#B5C5DA", "role": "secondary text and copy labels"},
+    {"name": "focus", "value": "#80F6DA", "role": "keyboard and controller focus ring"},
+    {"name": "line", "value": "#34455D", "role": "hairlines, card edges, disabled button edge"},
     {"name": "welcome_intro", "value": "#E3EAF2", "role": "welcome tagline"},
     {"name": "welcome_edge", "value": "#8A95A5", "role": "welcome button edge"},
-    {"name": "line_strong", "value": "#2E3846", "role": "control and chip edges, focused card edge, progress track"},
-    {"name": "dim", "value": "#6B7684", "role": "disabled text and footnotes"},
-    {"name": "pressed", "value": "#222C39", "role": "pressed secondary button, row, tab or card"},
+    {"name": "line_strong", "value": "#536780", "role": "control and chip edges, focused card edge, progress track"},
+    {"name": "dim", "value": "#98A7BC", "role": "disabled controls and footnotes"},
+    {"name": "pressed", "value": "#21354D", "role": "pressed secondary button, row, tab or card"},
     {"name": "pressed_danger", "value": "#2A1A1C", "role": "pressed danger button"},
-    {"name": "scrim", "value": "#0B0F14C7", "role": "the ground at 78% over the frozen game frame under the in-game overlay"},
-    {"name": "art_scrim", "value": "#0B0F14B8", "role": "the ground at 72% under a badge on title art"},
+    {"name": "scrim", "value": "#081222C7", "role": "the ground at 78% over the frozen game frame under the in-game overlay"},
+    {"name": "art_scrim", "value": "#081222B8", "role": "the ground at 72% under a badge on title art"},
     {"name": "art_label", "value": "#C9D6E3", "role": "the size note on the hero art"},
     {"name": "placeholder", "value": "#3A4552", "role": "art placeholder outline, inactive prompt glyph dots"},
-    {"name": "capture", "value": "#223046", "role": "a row waiting for a button press; drawn nowhere on main"},
-    {"name": "accent_hover", "value": "#8FB8F2", "role": "primary button or lit option under the pointer"},
-    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent; a page's scroll bar thumb"},
-    {"name": "selected_neutral_edge_dimmed", "value": "#576270", "role": "that edge on a dimmed row"}
+    {"name": "capture", "value": "#223046", "role": "control waiting for input"},
+    {"name": "accent_hover", "value": "#ACFFEB", "role": "primary button under the pointer"},
+    {"name": "selected_neutral_edge", "value": "#889DB5", "role": "neutral selected value and scroll thumb"},
+    {"name": "selected_neutral_edge_dimmed", "value": "#778AA3", "role": "edge of an inert selected value"}
   ],
   "outside_theme": [
+    {"name": "mark_paper", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_MARK_PAPER", "value": "#F5F8FF", "role": "white strokes of the mark"},
+    {"name": "mark_ink", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_MARK_INK", "value": "#0D223E", "role": "the mark on pale artwork"},
+    {"name": "mark_mint", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_MARK_MINT", "value": "#80F6DA", "role": "mint strokes of the mark"},
+    {"name": "shelf_limit", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_SHELF_LIMIT", "value": "#244C9B", "role": "brightest permitted library pixel"},
+    {"name": "action_edge", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_ACTION_EDGE", "value": "#8193A9", "role": "secondary action outline"},
+    {"name": "action_fill", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_ACTION_FILL", "value": "#101E33", "role": "secondary action fill"},
+    {"name": "dock_color", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_DOCK_COLOR", "value": "#081427", "role": "launch bar"},
+    {"name": "device_backdrop", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_DEVICE_BACKDROP", "value": "#0A1B1A", "role": "device panel surround"},
+    {"name": "setup_rail", "source": "src/ui/nk_ui_theme.h", "symbol": "NK_UI_SETUP_RAIL", "value": "#557087", "role": "remaining setup progress"},
     {"name": "hc_ring_white", "source": "src/ui/nk_ui.c", "symbol": "nk_ui_focus_ring", "value": "#FFFFFF", "role": "high-contrast focus ring"},
     {"name": "hc_keyline_black", "source": "src/ui/nk_ui.c", "symbol": "nk_ui_focus_ring", "value": "#000000", "role": "the keylines either side of the high-contrast ring"},
     {"name": "log_box_build", "source": "src/player/ui/scr_build.c", "symbol": "scr_flow_box_style fill", "value": "#080B0F", "role": "the build log box"},
@@ -2053,6 +2045,17 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "theme_contrast_black", "source": "src/player/ui/launcher_themes.c", "symbol": "RGBA_BLACK", "value": "#000000", "role": "the darkest end a derived colour is moved toward for contrast"}
   ],
   "metrics": [
+    {"name": "NK_UI_MARK_PAPER", "source": "src/ui/nk_ui_theme.h", "value": "0xF5F8FFFFu", "role": "white strokes of the mark"},
+    {"name": "NK_UI_MARK_INK", "source": "src/ui/nk_ui_theme.h", "value": "0x0D223EFFu", "role": "the mark on pale artwork"},
+    {"name": "NK_UI_MARK_MINT", "source": "src/ui/nk_ui_theme.h", "value": "0x80F6DAFFu", "role": "mint strokes of the mark"},
+    {"name": "NK_UI_SHELF_LIMIT", "source": "src/ui/nk_ui_theme.h", "value": "0x244C9BFFu", "role": "brightest permitted library pixel"},
+    {"name": "NK_UI_ACTION_EDGE", "source": "src/ui/nk_ui_theme.h", "value": "0x8193A9FFu", "role": "secondary action outline"},
+    {"name": "NK_UI_ACTION_FILL", "source": "src/ui/nk_ui_theme.h", "value": "0x101E33FFu", "role": "secondary action fill"},
+    {"name": "NK_UI_DOCK_COLOR", "source": "src/ui/nk_ui_theme.h", "value": "0x081427FFu", "role": "launch bar"},
+    {"name": "NK_UI_DEVICE_BACKDROP", "source": "src/ui/nk_ui_theme.h", "value": "0x0A1B1AFFu", "role": "device panel surround"},
+    {"name": "NK_UI_SETUP_RAIL", "source": "src/ui/nk_ui_theme.h", "value": "0x557087FFu", "role": "remaining setup progress"},
+    {"name": "NK_UI_PAGE_RADIUS", "source": "src/ui/nk_ui_theme.h", "value": 12, "role": "action corners"},
+    {"name": "NK_UI_ICON_RADIUS", "source": "src/ui/nk_ui_theme.h", "value": 9, "role": "disc icon corners"},
     {"name": "NK_UI_SPACE_1", "source": "src/ui/nk_ui_theme.h", "value": 4, "role": "spacing step, px"},
     {"name": "NK_UI_SPACE_2", "source": "src/ui/nk_ui_theme.h", "value": 8, "role": "spacing step, px"},
     {"name": "NK_UI_SPACE_3", "source": "src/ui/nk_ui_theme.h", "value": 12, "role": "spacing step, px"},
@@ -2087,12 +2090,12 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_NARROW_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 900, "role": "logical width below which the gutter narrows"},
     {"name": "NK_UI_BODY_PAD_TOP", "source": "src/ui/nk_ui_theme.h", "value": 24, "role": "body padding above"},
     {"name": "NK_UI_BODY_PAD_BOTTOM", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "body padding below"},
-    {"name": "NK_UI_TILE_MIN_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 236, "role": "narrowest game card; the library's columns are how many fit"},
+    {"name": "NK_UI_TILE_MIN_PITCH", "source": "src/ui/nk_ui_theme.h", "value": 124, "role": "minimum pitch to save a third shelf row"},
     {"name": "NK_UI_TILE_GAP", "source": "src/ui/nk_ui_theme.h", "value": 20, "role": "gap between game cards"},
-    {"name": "NK_UI_TILE_ROW_GAP", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "gap between rows of game cards"},
-    {"name": "NK_UI_TILE_MAX_COLUMNS", "source": "src/ui/nk_ui_theme.h", "value": 6, "role": "most library columns"},
-    {"name": "NK_UI_TILE_ART_RATIO", "source": "src/ui/nk_ui_theme.h", "value": 0.53, "role": "game card art height / card width"},
-    {"name": "NK_UI_TILE_BODY_HEIGHT", "source": "src/ui/nk_ui_theme.h", "value": 90, "role": "game card body at the 100% text size"},
+    {"name": "NK_UI_TILE_ROW_GAP", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "gap between rows"},
+    {"name": "NK_UI_TILE_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": 1.8, "role": "disc icon width over height"},
+    {"name": "NK_UI_TILE_MAX_ART", "source": "src/ui/nk_ui_theme.h", "value": 216, "role": "maximum icon width on the main grid"},
+    {"name": "NK_UI_TILE_TITLE_LINES", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "caption lines including the copy label"},
     {"name": "NK_UI_DETAIL_ASIDE_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 520, "role": "title page hero column"},
     {"name": "NK_UI_DETAIL_GAP", "source": "src/ui/nk_ui_theme.h", "value": 32, "role": "title page column gap"},
     {"name": "NK_UI_HERO_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": "NK_PSP_DISPLAY_HEIGHT_F / NK_PSP_DISPLAY_WIDTH_F", "role": "hero art height / width, the PSP screen's 272:480"},
@@ -2131,7 +2134,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "TITLE_XL", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 30, "line_px": 34, "tracking_em": 0, "wraps": true, "role": "a game's name on its page, a wizard step's title"},
     {"name": "TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 22, "line_px": 28, "tracking_em": 0, "wraps": true, "role": "dialog and panel titles"},
     {"name": "HEADING", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 17, "line_px": 24, "tracking_em": 0, "wraps": true, "role": "card headings"},
-    {"name": "TILE_TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 15, "line_px": 20, "tracking_em": 0, "wraps": true, "role": "game card names"},
+    {"name": "TILE_TITLE", "font": "NK_UI_FONT_BODY_SEMIBOLD", "size_px": 15, "line_px": 18, "tracking_em": 0, "wraps": true, "role": "game card names"},
     {"name": "BODY_L", "font": "NK_UI_FONT_BODY", "size_px": 17, "line_px": 26, "tracking_em": 0, "wraps": true, "role": "lead paragraphs"},
     {"name": "BODY", "font": "NK_UI_FONT_BODY", "size_px": 15, "line_px": 22, "tracking_em": 0, "wraps": true, "role": "running text"},
     {"name": "BODY_S", "font": "NK_UI_FONT_BODY", "size_px": 14, "line_px": 21, "tracking_em": 0, "wraps": true, "role": "card paragraphs"},
@@ -2149,6 +2152,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "BRAND_WIDE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 24, "line_px": 28, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"}
   ],
   "backgrounds": [
+    {"name": "shelf", "colour": "shelf_limit", "role": "brightest allowed pixel under the library"},
     {"name": "ground", "colour": "surface", "role": "the page, and ground-filled boxes inside cards"},
     {"name": "welcome_buttons", "colour": "scrim", "over": "#FFFFFF", "role": "welcome button backing even over white"},
     {"name": "welcome", "luminance": "NK_UI_WAVES_WELCOME_MAX", "role": "brightest welcome wave"},
@@ -2173,6 +2177,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
+    {"text": "paper", "on": "shelf", "kind": "text", "roles": ["TILE_TITLE", "CAPTION"], "where": "titles and copy labels under icons"},
+    {"text": "muted", "on": "shelf", "kind": "text", "roles": ["TILE_TITLE", "CAPTION"], "where": "titles and copy labels under icons"},
     {"text": "paper", "on": "welcome", "kind": "text", "roles": ["DISPLAY", "WORDMARK"], "where": "welcome heading and start name"},
     {"text": "welcome_intro", "on": "welcome", "kind": "text", "roles": ["BODY_L"], "where": "welcome tagline"},
     {"text": "welcome_edge", "on": "welcome_buttons", "kind": "edge", "where": "welcome secondary buttons"},

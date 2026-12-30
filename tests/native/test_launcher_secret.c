@@ -427,7 +427,7 @@ static void test_theme_colors(void) {
     }
 }
 
-/* #4543: a game card's disc ID and the caption of its art placeholder, as nk_ui_tile draws them,
+/* #4543: a game's copy label and the initials of its missing icon, as nk_ui_tile draws them,
    read at 4.5:1 on what they are drawn on, in every shipped theme, in each state of the card
    (at rest, focused, hovered, pressed) and on each art tint. What lies under a text is the last
    rectangle drawn before it that covers it. */
@@ -467,7 +467,8 @@ static const NkUiDrawList *card_frame(NkUi *ui, const char *art_key, NkUiId focu
     spec.width = CARD_TEST_WIDTH;
     nk_ui_begin(ui, 1.0);
     if (focus != 0u) nk_ui_focus(ui, focus);
-    if (nk_ui_begin_container(ui, 1u, &layout, NULL)) {
+    const NkUiStyle page = {.fill_rgba = NK_UI_SHELF_LIMIT};
+    if (nk_ui_begin_container(ui, 1u, &layout, &page)) {
         (void)nk_ui_button(ui, CARD_TEST_BUTTON, "Other", 0u);
         (void)nk_ui_tile(ui, CARD_TEST_ID, &spec);
         nk_ui_end_container(ui);
@@ -503,8 +504,8 @@ static bool card_text_look(const NkUiDrawList *draw, NkUiId element, CardTextLoo
 static void check_card_texts(const NkUiDrawList *draw, const char *theme, const char *state,
                              uint32_t want_fill, uint32_t tint) {
     const NkUiId texts[2] = {nk_ui_child_id(CARD_TEST_ID, 10u),
-                             nk_ui_child_id(nk_ui_child_id(CARD_TEST_ID, 3u), 3u)};
-    const char *names[2] = {"the disc ID", "the art placeholder's caption"};
+                             nk_ui_child_id(CARD_TEST_ID, 3u)};
+    const char *names[2] = {"the copy label", "the game's initials"};
     for (size_t k = 0u; k < 2u; ++k) {
         CardTextLook look;
         char what[160];
@@ -519,8 +520,8 @@ static void check_card_texts(const NkUiDrawList *draw, const char *theme, const 
                     (unsigned)look.fill, (unsigned)want_fill);
             ++g_failures;
         }
-        /* The disc ID sits on the card's fill, the caption on the art tint; both are opaque. */
-        if (look.under != (k == 0u ? want_fill : tint) || (look.text & 0xFFu) != 0xFFu) {
+        /* The copy label sees the shelf through an unfilled card. The initials see the tint. */
+        if (look.under != (k == 0u ? (want_fill ? want_fill : NK_UI_SHELF_LIMIT) : tint) || (look.text & 0xFFu) != 0xFFu) {
             fprintf(stderr, "FAIL %s, %s card: %s is %08X over %08X\n", theme, state, names[k],
                     (unsigned)look.text, (unsigned)look.under);
             ++g_failures;
@@ -810,21 +811,18 @@ static void test_card_text_contrast(void) {
             for (int frame = 0; frame < 3; ++frame) {
                 draw = card_frame(ui, keys[k], frame == 0 ? CARD_TEST_BUTTON : 0u);
             }
-            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
-                if (draw->cmd[i].element_id == CARD_TEST_ID &&
-                    draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
-                    x = 0.5f * (float)(draw->cmd[i].bounds[0] + draw->cmd[i].bounds[2]);
-                    y = 0.5f * (float)(draw->cmd[i].bounds[1] + draw->cmd[i].bounds[3]);
-                }
-            }
+            NkUiRect at = {0};
+            CHECK(nk_ui_element_rect(ui, CARD_TEST_ID, &at));
+            x = at.x + at.w / 2;
+            y = at.y + at.h / 2;
             CHECK(x > 0.0f && y > 0.0f);
             CHECK(nk_ui_focused(ui) == CARD_TEST_BUTTON);
-            check_card_texts(draw, theme->id, "resting", colors.surface_raised, tints[k]);
+            check_card_texts(draw, theme->id, "resting", 0u, tints[k]);
 
             (void)card_frame(ui, keys[k], CARD_TEST_ID);
             draw = card_frame(ui, keys[k], 0u);
             CHECK(nk_ui_focused(ui) == CARD_TEST_ID);
-            check_card_texts(draw, theme->id, "focused", colors.surface_raised, tints[k]);
+            check_card_texts(draw, theme->id, "focused", 0u, tints[k]);
 
             (void)card_frame(ui, keys[k], CARD_TEST_BUTTON);
             card_push_pointer(ui, x, y, false);

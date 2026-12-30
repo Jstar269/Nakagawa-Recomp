@@ -2329,6 +2329,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->launcher_music = false;
     settings->launcher_music_volume = 80;
     settings->save_backup_keep = 5;
+    settings->skip_android_build_note = false;
     settings->launcher_game_music = true;
     settings->launcher_theme[0] = '\0';
     memset(settings->theme_unlocks, 0, sizeof(settings->theme_unlocks));
@@ -3663,6 +3664,9 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         if (backup_keep > PLAYER_SAVE_BACKUP_KEEP_MAX) backup_keep = PLAYER_SAVE_BACKUP_KEEP_MAX;
         app->settings.save_backup_keep = (int)backup_keep;
     }
+    bool skip = false;
+    if (nk_json_get_bool(nk_json_obj_get(root, "skip_android_build_note"), &skip))
+        app->settings.skip_android_build_note = skip;
     NkJsonNode *game_music_node = nk_json_obj_get(root, "launcher_game_music");
     bool game_music_val = true;
     if (game_music_node && nk_json_get_bool(game_music_node, &game_music_val)) {
@@ -3956,6 +3960,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"launcher_music\": %s,\n", app->settings.launcher_music ? "true" : "false");
     fprintf(f, "  \"launcher_music_volume\": %d,\n", app->settings.launcher_music_volume);
     fprintf(f, "  \"save_backup_keep\": %d,\n", app->settings.save_backup_keep);
+    fprintf(f, "  \"skip_android_build_note\": %s,\n",
+            app->settings.skip_android_build_note ? "true" : "false");
     fprintf(f, "  \"launcher_game_music\": %s,\n",
             app->settings.launcher_game_music ? "true" : "false");
     fprintf(f, "  \"launcher_theme\": \"%s\",\n",
@@ -5065,6 +5071,12 @@ void player_app_toggle_ui_sounds(PlayerApp *app) {
 void player_app_toggle_launcher_music(PlayerApp *app) {
     if (!app) return;
     app->settings.launcher_music = !app->settings.launcher_music;
+    maybe_persist_settings(app);
+}
+
+void player_app_skip_android_build_note(PlayerApp *app, bool skip) {
+    if (!app || app->settings.skip_android_build_note == skip) return;
+    app->settings.skip_android_build_note = skip;
     maybe_persist_settings(app);
 }
 

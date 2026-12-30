@@ -225,8 +225,12 @@ static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
                                      nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
                                  0.0f};
     layout.direction = NK_UI_LAYOUT_ROW;
-    layout.padding_left = NK_UI_SPACE_2;
-    layout.padding_right = NK_UI_SPACE_2;
+    if (nk_ui_layout_width(ui) < 600) {
+        /* Ten letter keys across: the gutter is the only horizontal padding. */
+        layout.height.value = 44;
+    } else {
+        layout.padding_left = layout.padding_right = NK_UI_SPACE_2;
+    }
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.align_y = NK_UI_ALIGN_CENTER;
     return draw_key(ui, id, flags, &layout, label, text, usable);
@@ -311,7 +315,9 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
         nk_ui_end_container(ui);
     }
     {
-        const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW;
+        bool narrow = nk_ui_layout_width(ui) < 600;
+        const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_ROW |
+                               (narrow ? NK_UI_BUTTON_GROW : 0);
         NkUiLayout row = keyboard_row(NK_UI_SPACE_1);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, view->part_base + 1u + UI_KEYBOARD_CHAR_ROWS, &row, NULL)) {
@@ -329,6 +335,13 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
                              NK_UI_STR(SHARED_KEYBOARD_DELETE), flags) &&
                 ui_keyboard_delete(keyboard)) {
                 result = UI_KEYBOARD_EDITED;
+            }
+            if (narrow) {
+                nk_ui_end_container(ui);
+                if (!nk_ui_begin_container(ui, view->part_base + 2u + UI_KEYBOARD_CHAR_ROWS, &row, NULL)) {
+                    nk_ui_end_container(ui);
+                    return result;
+                }
             }
             /* The keyboard never reads the clipboard: the caller does, and types it
                with ui_keyboard_paste. */

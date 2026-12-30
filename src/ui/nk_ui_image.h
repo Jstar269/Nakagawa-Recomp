@@ -47,6 +47,11 @@ NkUiImageStatus nk_ui_image_decode_png(const uint8_t *bytes, size_t size,
    texture by the old serial uploads the new pixels. */
 uint64_t nk_ui_image_new_serial(void);
 
+/* A desaturated copy of a decoded image, with the original alpha. */
+/* Once at load time, before the renderer sees this serial. */
+void nk_ui_round_icon(NkUiImage *image);
+bool nk_ui_image_grey(const NkUiImage *source, NkUiImage *out);
+
 /* Frees the pixels and zeroes the image. NULL and an empty image are fine. */
 void nk_ui_image_free(NkUiImage *image);
 

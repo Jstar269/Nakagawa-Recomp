@@ -73,6 +73,8 @@ void player_ui_art_get_title(PlayerUiArt *art, const char *iso_path, const char 
                              bool want_picture, const NkUiImage **icon,
                              const NkUiImage **picture, const NkUiImage **cover);
 
+const NkUiImage *player_ui_art_grey(PlayerUiArt *art, const NkUiImage *icon, bool needed);
+
 /* Clear all decoded cover art thumbnails so subsequent requests reload from
    the cache folder (used when a refresh put a new picture in an old one's place). */
 void player_ui_art_invalidate_covers(PlayerUiArt *art);

@@ -59,7 +59,7 @@ enum {
 /* The key a keyboard opens on: q, the first letter. */
 #define UI_KEYBOARD_KEY_DEFAULT UI_KEYBOARD_KEYS_PER_ROW
 /* The layout's own elements: part_base + 0 is the key block, + 1 to 6 its rows. */
-#define UI_KEYBOARD_PART_COUNT (UI_KEYBOARD_CHAR_ROWS + 2u)
+#define UI_KEYBOARD_PART_COUNT (UI_KEYBOARD_CHAR_ROWS + 3u)
 
 /* Whether `codepoint` may be typed into the text; `user` is the caller's. */
 typedef bool (*UiKeyboardFilter)(uint32_t codepoint, void *user);

@@ -2124,15 +2124,8 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
     # WCAG large text is 24 px, or 18.66 px (14 pt) bold; these slots count as bold.
     BOLD_FONTS = {"NK_UI_FONT_BODY_SEMIBOLD", "NK_UI_FONT_DISPLAY_BOLD"}
     TARGETS = {"text": 4.5, "large_text": 3.0, "focus": 4.5, "edge": 3.0}
-    # Pairs drawn today below their target. The owner decides what changes; until then each
-    # is pinned at its measured ratio, so a better or a worse colour fails here.
-    KNOWN_SHORTFALLS = {
-        ("dim", "ground"): (4.16, "the update link, disabled labels and a dimmed row's chips on the page"),
-        ("dim", "panel"): (3.86, "notes in cards and disabled buttons on a card"),
-        ("dim", "control"): (3.55, "a disabled primary button"),
-        ("selected_neutral_edge_dimmed", "control"): (
-            2.64, "a dimmed row's value edge against its own box, accepted as the row is inert"),
-    }
+    # No disabled-text or dimmed-edge exceptions in the new palette.
+    KNOWN_SHORTFALLS: dict[tuple[str, str], tuple[float, str]] = {}
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -2355,7 +2348,7 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
             self.assertGreaterEqual(wcag_contrast(focus, wcag_luminance(ground)), self.TARGETS["focus"], what)
 
     def test_disc_id_art_caption_and_overlay_footnotes_meet_the_text_target(self) -> None:
-        """#4543: a game card's disc ID, the art placeholder's caption and the in-game overlay's
+        """#4543: a copy's label, the icon's initials and the in-game overlay's
         footnotes are text a player needs, so each meets 4.5:1 on every fill the source draws
         under it, with the colour each site names in the source. tests/native/test_launcher_secret.c
         draws the card in every launcher theme and state."""
@@ -2366,22 +2359,28 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
 
         widgets = _c_code("src/ui/nk_ui_widgets.c")
         tile = _c_function_body(widgets, "nk_ui_tile")
-        disc = re.search(r"NkUiTextStyle id_style\s*=\s*nk_ui_type\(NK_UI_TYPE_LABEL_S,\s*theme->(\w+)\)", tile)
-        self.assertRegex(tile, r"nk_ui_text\(ui, nk_ui_child_id\(id, 10u\),\s*"
-                               r"nk_ui_text_clamp\(ui, spec->disc_id, &id_style,[^,]+,\s*1\), &id_style\)")
-        card = re.search(r"style = nk_ui_fill\((.*?),\s*focused \|\|", tile, re.S)
-        caption = re.search(r"placeholder, NK_UI_TYPE_MICRO,\s*theme->(\w+)\)",
-                            _c_function_body(widgets, "nk_ui_art_content"))
+        label = _c_function_body(widgets, "tile_caption")
+        disc = re.search(r"NkUiTextStyle file\s*=\s*nk_ui_type\(NK_UI_TYPE_CAPTION,\s*theme->(\w+)\)", label)
+        self.assertIn("tile_caption(ui, id, tile, room)", tile)
+        self.assertRegex(label, r"nk_ui_text\(ui, nk_ui_child_id\(id, 10\),\s*"
+                         r"nk_ui_text_clamp\(ui, tile->disc_id, &file, room, 1\), &file\)")
+        card = re.search(r"style = nk_ui_fill\((.*?), 0, NK_UI_ICON_RADIUS", tile, re.S)
+        caption = re.search(r"nk_ui_type\(NK_UI_TYPE_DISPLAY, nk_ui_theme\(ui\)->(\w+)\)",
+                            _c_function_body(widgets, "tile_initials"))
+        self.assertIn("tile_initials(ui, nk_ui_child_id(id, 3)", tile)
         dialog = re.search(r"nk_ui_fill\(theme->(\w+),",
                            _c_function_body(widgets, "nk_ui_dialog_begin_scroll"))
         self.assertIsNotNone(disc, "nk_ui_tile's disc ID")
         self.assertIsNotNone(card, "nk_ui_tile's card fill")
-        self.assertIsNotNone(caption, "nk_ui_art_content's placeholder caption")
+        self.assertIsNotNone(caption, "initials for a missing icon")
         self.assertIsNotNone(dialog, "nk_ui_dialog_begin_scroll's card fill")
         assert disc and card and caption and dialog
         card_fills = re.findall(r"theme->(\w+)", card.group(1))
-        self.assertEqual(sorted(card_fills), ["pressed", "surface_high", "surface_raised"],
-                         "a card is filled at rest, hovered and pressed")
+        self.assertEqual(sorted(card_fills), ["pressed", "surface_high"])
+        self.assertRegex(card.group(1), r"theme->surface_high : 0$", "the resting tile is transparent")
+        card_fills.extend(("surface", "surface_raised"))
+        self.assertIn("NK_UI_SHELF_LIMIT", self.read("src/ui/nk_ui_waves.c"))
+        self.assertIn(("muted", "shelf"), self.measured_pairs())
         art_fills = re.findall(r"0x([0-9A-Fa-f]{6})FFu",
                                _c_function_body(widgets, "nk_ui_art_tint") +
                                _c_function_body(widgets, "nk_ui_art_fill"))
@@ -2393,7 +2392,7 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
                           "a card with a foot has the same fill")
         sites = [(f"a game card's disc ID (theme->{disc.group(1)})", disc.group(1),
                   [(name, theme[name]) for name in card_fills]),
-                 (f"the art placeholder's caption (theme->{caption.group(1)})", caption.group(1),
+                 (f"the icon's initials (theme->{caption.group(1)})", caption.group(1),
                   [("#" + rgb, rgb + "FF") for rgb in art_fills])]
         footnotes = 0
         for path in sorted((ROOT / "src" / "rt" / "overlay").glob("*.c")):
@@ -20195,7 +20194,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(any("package-import" in line for line in draws), developer_mode,
                                  "only Developer mode draws the import folder's path")
                 self.assertTrue(any(
-                    "Build this game with Build for Android in Nakagawa on a computer, then choose "
+                    "On a computer, choose Build for other devices, then Android. Choose "
                     "its .nkandroid file here." in " ".join(line.split()) for line in draws),
                     "the page asks for the exported file either way")
                 self.assertIn("pick_file answered", str(run["stdout"]),
