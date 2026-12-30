@@ -546,10 +546,27 @@ class RunEvidence:
     save_files: list[Path] = field(default_factory=list)
 
 
+def _pixels(rgb: bytes) -> zip[tuple[int, int, int]]:
+    return zip(rgb[::3], rgb[1::3], rgb[2::3], strict=True)
+
+
+def _background_and_drawn(rgb: bytes) -> tuple[tuple[int, int, int], int]:
+    """The picture's most common colour and how many pixels differ from it."""
+    pixels = Counter(_pixels(rgb))
+    background, count = pixels.most_common(1)[0]
+    return background, pixels.total() - count
+
+
 def drawn_pixels(rgb: bytes) -> int:
     """How many pixels differ from the picture's most common colour."""
-    pixels = Counter(zip(rgb[::3], rgb[1::3], rgb[2::3], strict=True))
-    return pixels.total() - max(pixels.values())
+    return _background_and_drawn(rgb)[1]
+
+
+def _has_extra_pixels(rgb: bytes, complete: bytes, background: tuple[int, int, int]) -> bool:
+    """Whether ``rgb`` has a non-background pixel that differs from ``complete``."""
+    return rgb != complete and any(
+        pixel != ref and pixel != background for pixel, ref in zip(_pixels(rgb), _pixels(complete), strict=True)
+    )
 
 
 def pad_reads(log: str) -> list[tuple[int, int]]:
@@ -574,9 +591,10 @@ def check_nonblank_frame(evidence: RunEvidence) -> str:
 def check_scripted_input(evidence: RunEvidence) -> str:
     """The first press must change a picture that stood still before it.
 
-    A program that redraws its one framebuffer in place can be caught half drawn, so no single
-    picture decides: most pictures before the press must be the same one, and most pictures
-    while the button is held must be none of those seen before it.
+    A program that redraws its one framebuffer in place can be caught half drawn, lacking only
+    drawn pixels of its finished picture. So the fullest picture before the press must appear at
+    least twice, no other picture before it may have pixels the fullest lacks, and a picture while
+    the button is held counts as changed only if it has a non-background pixel the fullest lacks.
     """
     reads = pad_reads(evidence.log)
     press = next((index for index, (_, mask) in enumerate(reads) if mask), None)
@@ -586,10 +604,23 @@ def check_scripted_input(evidence: RunEvidence) -> str:
     end = reads[press + 1][0] if press + 1 < len(reads) else sys.maxsize
     # A picture shown in the VBlank of the read was drawn before the program could react to it.
     before, held = _pictures(evidence, 0, start), _pictures(evidence, start, end)
-    if len(before) < 4 or 2 * max(Counter(before).values()) <= len(before):
+    counts = Counter(before)
+    if len(before) < 4:
+        most_same = max(counts.values(), default=0)
         raise SmokeFailure("scripted_input", "PICTURE_NOT_STILL",
-                           "the picture did not stand still before the press, so a change would prove nothing")
-    changed = sum(rgb not in before for rgb in held)
+                           f"only {len(before)} pictures before the press ({most_same} the same), "
+                           "so a change would prove nothing")
+    drawn = {rgb: _background_and_drawn(rgb) for rgb in counts}
+    complete = max(counts, key=lambda rgb: (drawn[rgb][1], counts[rgb]))
+    background, _ = drawn[complete]
+    same = counts[complete]
+    extra = sum(count for rgb, count in counts.items() if _has_extra_pixels(rgb, complete, background))
+    if same < 2 or extra:
+        raise SmokeFailure("scripted_input", "PICTURE_NOT_STILL",
+                           f"the picture did not stand still before the press ({same} of {len(before)} matched the "
+                           f"fullest, {extra} had pixels it lacked), so a change would prove nothing")
+    extra_in_held = {rgb: _has_extra_pixels(rgb, complete, background) for rgb in set(held) - counts.keys()}
+    changed = sum(extra_in_held.get(rgb, False) for rgb in held)
     if 2 * changed <= len(held):
         raise SmokeFailure("scripted_input", "PICTURE_UNCHANGED",
                            f"the press was read, but only {changed} of {len(held)} pictures while it was held are new")

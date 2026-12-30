@@ -1306,10 +1306,10 @@ static int test_wave_picture(void) {
         for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
             const unsigned *size = sizes[(tint + i) % (sizeof(sizes) / sizeof(sizes[0]))];
             unsigned w = size[0], h = size[1], stride = 4 * w + 3;
-            uint8_t *pixels = malloc(h * stride);
+            uint8_t *pixels = malloc((size_t)h * stride);
             NkUiWavesCommand cmd;
             CHECK(pixels, "allocate padded wave picture");
-            memset(pixels, 0xA5, h * stride);
+            memset(pixels, 0xA5, (size_t)h * stride);
             nk_ui_waves_command(times[i], w, h, &palette, &cmd);
             cmd.level = (i % 3) * 0.5f;
             cmd.cap += cmd.level * (palette.welcome_cap - palette.cap);
@@ -1783,6 +1783,52 @@ static int test_final_button_waits(void) {
     push_press(ui, true, true);
     (void)draw_question(ui, true, 32.5);
     CHECK(nk_ui_pressed(ui, 20u), "a later one does");
+    /* nk_ui_finals_ready matches nk_ui_final_early against the clock the next event gets. */
+    CHECK(!nk_ui_finals_ready(NULL), "null context is not ready");
+    nk_ui_open_page(ui);
+    CHECK(nk_ui_finals_ready(ui), "a page with no final button is ready");
+    (void)draw_question(ui, true, 40.0);
+    CHECK(!nk_ui_finals_ready(ui), "first frame has not started the second");
+    (void)draw_question(ui, true, 40.5);
+    CHECK(!nk_ui_finals_ready(ui), "second frame starts the wait");
+    (void)draw_question(ui, true, 41.0);
+    CHECK(!nk_ui_finals_ready(ui), "before the second ends is not ready");
+    (void)draw_question(ui, true, 41.5);
+    CHECK(nk_ui_finals_ready(ui), "ready once the previous frame reaches the end of the second");
+    nk_ui_focus(ui, 20u);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 42.0) == 20u, "a press pushed once ready counts");
+    /* nk_ui_input_read advances the press clock without another frame. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 50.0);
+    (void)draw_question(ui, true, 50.5);
+    CHECK(!nk_ui_finals_ready(ui), "still waiting before input_read advances");
+    nk_ui_input_read(ui, 51.5);
+    CHECK(nk_ui_finals_ready(ui), "ready once input_read reaches the end of the second");
+    /* A final button that disappeared on the last frame no longer blocks readiness. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 52.0);
+    CHECK(!nk_ui_finals_ready(ui), "newly drawn final button blocks readiness");
+    (void)draw_question(ui, false, 52.5);
+    CHECK(nk_ui_finals_ready(ui), "disappeared final button does not block readiness");
+    /* More than NK_UI_FINALS (8) on one page refuses presses and stays not ready. */
+    {
+        NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
+        size_t frame, k;
+        nk_ui_open_page(ui);
+        nk_ui_set_viewport(ui, &viewport);
+        for (frame = 0u; frame < 4u; ++frame) {   /* two seconds: the eight that have a place are ready by then */
+            nk_ui_begin(ui, 68.5 + 0.5 * (double)frame);
+            for (k = 0u; k < 9u; ++k) {
+                (void)nk_ui_button(ui, (NkUiId)(100u + k), "Final", NK_UI_BUTTON_FINAL);
+            }
+            (void)nk_ui_end(ui);
+        }
+        CHECK(!nk_ui_finals_ready(ui), "overflowed final list is not ready");
+        nk_ui_begin(ui, 71.5);
+        (void)nk_ui_end(ui);
+        CHECK(nk_ui_finals_ready(ui), "overflow clears once those buttons are gone");
+    }
     nk_ui_destroy(ui);
     return 1;
 }

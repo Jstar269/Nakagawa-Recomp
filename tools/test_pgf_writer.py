@@ -772,7 +772,8 @@ class PgfWriterReaderRoundTripTests(unittest.TestCase):
         lines = self._read_back(sparse, codes)
         self.assertEqual(lines[0], "open ok")
         font = bytes.fromhex(lines[1].removeprefix("font "))
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], 0x3042 - 0x41 + 1)
+        # A PSP reports the letters the font has, not the codes its map covers (PSP-HLE-FONT-CALLS-001).
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(sparse))
         self.assertEqual(struct.unpack_from("<I", font, 0x58)[0], 0)
         records = lines[2 : 2 + len(codes) * 2]
         for index, code in enumerate(codes):

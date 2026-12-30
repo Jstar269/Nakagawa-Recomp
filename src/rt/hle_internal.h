@@ -1558,6 +1558,8 @@ void hle_fd_init(void);
 void hle_io_assign_reset(void);   /* sceIoAssign alias table (hle_io.c) */
 /* 0, or NO_SUCH_DEVICE (logged) for a path on a device the game unassigned (hle_io.c). */
 uint32_t hle_io_assign_path_check(const char *path);
+/* 1 when the path names a PSP device this runtime knows (without unit number) or no device. */
+int io_path_device_known(const char *path);
 int hle_fd_is_file(uint32_t fd);
 int hle_fd_is_raw_device(uint32_t fd);
 uint32_t hle_io_raw_device_boundary(IoRawDeviceBoundary operation, const char *api, const char *path, uint32_t fd);

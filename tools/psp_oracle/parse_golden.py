@@ -2206,7 +2206,7 @@ HLE_NET_ARGS_ROWS = (
     ("netarg-ether-0", 3), ("netarg-ether-1", 3), ("netarg-ether-2", 3), ("netarg-ether-3", 3),
     ("netarg-ether-4", 3), ("netarg-ether-5", 3), ("netarg-ether-6", 3), ("netarg-ether-7", 3),
     ("netarg-ether-8", 3), ("netarg-ether-9", 3), ("netarg-ntostr", 7), ("netarg-before-init", 4),
-    ("netarg-initargs", 11), ("netarg-init-twice", 2), ("netarg-handlers", 6), ("netarg-delete", 9),
+    ("netarg-initargs", 11), ("netarg-ctl-init", 1), ("netarg-handlers", 6), ("netarg-delete", 9),
     ("netarg-term-held", 6), ("netarg-reinit", 5), ("netarg-types", 6), ("netarg-teardown", 4),
     ("netarg-switch-end", 2),
 )
@@ -2352,6 +2352,51 @@ _register_campaign_probe("hle-mpeg-feed", "PSP-MPEG-FEED-001", (
     *(row for name in ("dry", "more", "empty", "early", "whole") for row in _mpeg_feed_rows(name)),
     ("mf-finish", 0), ("mf-unload", 2),
 ))
+
+
+# hle-mpeg-csc16 (305, probe_hle_measure.c): #302's conversion of a whole picture into 5650, 5551 and 4444.
+# A 15-word row says what changed in the destination; the pixels themselves are in the run's private files.
+HLE_MPEG_CSC16_ROWS = (
+    ("csc16-load", 4), ("csc16-init", 0), ("csc16-memory", 2), ("csc16-open", 7), ("csc16-ycbcr", 2),
+    ("csc16-decode-1", 6), ("csc16-decode-2", 6), ("csc16-game-5650", 15), ("csc16-decode-3", 6),
+    ("csc16-game-5551", 15), ("csc16-decode-4", 6), ("csc16-game-4444", 15), ("csc16-pattern", 2),
+    *((f"csc16-{name}", 15) for name in (
+        "full-4444", "key", "full-5650", "full-5551", "w64-h64", "w64", "h64", "h16", "w32", "w96", "w128", "w240",
+        "w256", "w464", "x16", "y16", "fw480", "fw768", "fw1024", "fw256", "video")),
+    ("csc16-decode-5", 6), ("csc16-pattern-again", 2), ("csc16-late-5650", 15), ("csc16-stop", 1), ("csc16-direct-1", 6),
+    *(row for number, name in ((2, "5650"), (3, "5551"), (4, "4444"))
+      for row in ((f"csc16-direct-{number}", 6), (f"csc16-direct-{name}", 15))),
+    ("csc16-direct-stop", 1), ("csc16-close", 4), ("csc16-finish", 0), ("csc16-unload", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-csc16", "PSP-MPEG-CSC16-001", HLE_MPEG_CSC16_ROWS,
+)
+
+# hle-mpeg-rest (301, probe_hle_measure.c): #302's calls that no PSP had answered. A sceMpegGetAvcAu row starts
+# with the access unit's size, which names the picture; a picture row with what was written over 0x5A5A.
+HLE_MPEG_REST_ROWS = (
+    ("mr-load", 4), ("mr-init", 0), ("mr-memory", 2), ("mr-open", 7), ("mr-pcm-size", 2),
+    ("mr-pcm-regist", 0), ("mr-data-regist", 0), ("mr-pcm-empty", 8), ("mr-data-empty", 8), ("mr-au-empty", 7),
+    ("mr-fill", 4), ("mr-pcm-none", 8), ("mr-data-none", 8), ("mr-au-1", 7), ("mr-au-2", 7),
+    ("mr-pcm-unregist", 0), ("mr-data-unregist", 0),
+    ("mr-skip-on", 0), ("mr-skip-1", 7), ("mr-skip-2", 7), ("mr-skip-3", 7),
+    ("mr-skip-off", 0), ("mr-shown-1", 7), ("mr-shown-2", 7),
+    ("mr-mode-2", 0), ("mr-mode-2-au", 7), ("mr-mode-neg", 0), ("mr-mode-neg-au", 7), ("mr-mode-0", 0), ("mr-mode-0-au", 7),
+    ("mr-flush-one", 8), ("mr-one-1", 7), ("mr-one-fill", 4), ("mr-one-2", 7), ("mr-one-3", 7),
+    ("mr-flush-all", 8), ("mr-all-1", 7), ("mr-all-fill", 4), ("mr-all-2", 7), ("mr-all-3", 7), ("mr-close", 4),
+    ("mr-open-2", 7), ("mr-init-1", 2), ("mr-decode-1", 6), ("mr-decode-2", 6), ("mr-decode-3", 6), ("mr-init-2", 0),
+    ("mr-copy", 10), ("mr-copied", 22), ("mr-copy-swapped", 10), ("mr-swapped", 22), ("mr-copy-same", 10),
+    ("mr-format-5650", 0), ("mr-5650-whole", 22),
+    *((f"mr-{name}", 22) for name in ("w16", "w32", "w48", "w96", "w128", "w256", "x16", "x32", "y16", "fw480", "fw1024")),
+    ("mr-format-5551", 0), ("mr-5551-whole", 22), ("mr-format-4444", 0), ("mr-4444-whole", 22),
+    ("mr-stop", 1), ("mr-direct-first", 6),
+    *(row for name in ("5650", "5551", "4444")
+      for row in ((f"mr-decode-{name}", 0), (f"mr-direct-{name}", 6), (f"mr-direct-{name}-to", 22))),
+    ("mr-decoder-flush", 0), ("mr-direct-stop", 1), ("mr-close-2", 4), ("mr-finish", 0), ("mr-unload", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-rest", "PSP-MPEG-REST-001", HLE_MPEG_REST_ROWS,
+)
 
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
@@ -3399,27 +3444,12 @@ HLE_FONT_CALLS_ROWS = (
     ("font-open-index1-mode1", 9), ("font-open-index1-again", 9), ("font-open-index1-mode0", 9),
     ("font-open-index2", 9), ("font-open-index18", 9), ("font-open-index-minus1", 9), ("font-close-index1", 6),
     ("font-close-index1-again", 6), ("font-info-after-closes", 9), ("font-info-index2", 9),
-    ("font-donelib-open-fonts", 6),
     # limit
     ("font-limit1-open1", 9), ("font-limit1-open2", 9), ("font-limit1-memory", 9),
     ("font-limit1-after-close", 9), ("font-limit2-memory1", 9), ("font-limit2-memory2", 9),
     ("font-limit2-memory3", 9), ("font-limit9-same1", 10),
-    # refused
-    ("font-open-refused-0", 9), ("font-open-refused-1", 9), ("font-open-after-refusal", 9),
-    ("font-memory-refused-0", 9),
-    # done
-    ("font-done-with-font", 6),
-    # null_close
-    ("font-null-close", 6),
-    # null_info
-    ("font-null-info", 9),
-    # null_char
-    ("font-null-char", 9),
-    # null_image
-    ("font-null-image", 10),
     # closed
-    ("font-closed-close", 6), ("font-closed-info", 9), ("font-closed-char", 9), ("font-closed-image", 10),
-    ("font-closed-close-again", 6),
+    ("font-closed-close", 6), ("font-closed-info", 9), ("font-closed-close-again", 6),
     ("font-hangs", 2),
 )
 HLE_FONT_FAULTS_ROWS = (
@@ -4531,6 +4561,12 @@ _register_campaign_probe(
 # audio-chan (223, probe.c): #6094, in run_audio_chan's order.
 AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
 _register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))
+# audio-calls (300, probe.c): #2807, in run_audio_calls' order.
+AUDIO_CALLS_CASES = tuple(f"auc-{cell}" for cell in (
+    "free", "free-more", "reserve", "reserve-args", "reserve-more", "volume", "volume-more", "null", "busy",
+    "wait", "wait-ended", "oneshot", "oneshot-play", "out2-free", "out2-held", "out2-play", "src-args",
+    "src-held"))
+_register_campaign_probe("audio-calls", "PSP-HLE-AUDIO-CALLS-001", dict.fromkeys(AUDIO_CALLS_CASES, 16))
 
 # sas-rev and sas-rev-set (224 and 225, probe.c): #3413 and #5864, in run_sas_rev's order. A cell has 16 words, a piece
 # of the packed sample stream 64.
@@ -4559,6 +4595,14 @@ SAS_VOICE_CELLS = (
 )
 SAS_VOICE_STREAM_RECORDS = 832
 
+# sas-effect (302): the effect after each of its calls, in the form of sas-rev.
+SAS_EFFECT_CELLS = (
+    "fresh-type", "fresh-von", "fresh-evol", "loud", "evol-once", "evol-twice", "evol-von", "evol-type",
+    "evol-param", "evol-init", "evol-grains", "evol-before", "wet-once", "wet-twice", "wet-evol", "wet-type",
+    "wet-grains", "init-echo", "init-dry", "param-later", "evol-later", "raw", "two-loud", "send-odd",
+)
+SAS_EFFECT_STREAM_RECORDS = 480
+
 
 def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dict[str, int]:
     return {f"{case}-load": 4, **{f"{case}-{cell}": 16 for cell in cells},
@@ -4568,6 +4612,9 @@ def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dic
 _register_campaign_probe("sas-rev", "PSP-SAS-009", _sas_rev_counts("sas-rev", SAS_REV_CELLS, SAS_REV_STREAM_RECORDS))
 _register_campaign_probe(
     "sas-rev-set", "PSP-SAS-010", _sas_rev_counts("sas-rev-set", SAS_REV_SET_CELLS, SAS_REV_SET_STREAM_RECORDS)
+)
+_register_campaign_probe(
+    "sas-effect", "PSP-SAS-013", _sas_rev_counts("sas-effect", SAS_EFFECT_CELLS, SAS_EFFECT_STREAM_RECORDS)
 )
 _register_campaign_probe("sas-voice", "PSP-SAS-012", {
     "sas-voice-load": 4,
@@ -5206,6 +5253,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr", "hle-mpeg-feed",
+    "hle-mpeg-csc16", "hle-mpeg-rest",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",
@@ -5349,11 +5397,47 @@ _register_campaign_probe(
 )
 
 
+# ge-region (304, the same file, PSP-GE-REGION-001): each cell numbers 64x48 pixels and records where they land with a
+# drawing region that does not start at 0: 31 words and a map in six records. A cell that writes depth, z* and c*, has
+# 22 words and a map for that too.
+GE_REGION_CELLS: tuple[str, ...] = (
+    "8888-512-0-0", "565-512-0-0", "8888-128-0-4", "8888-128-8-0", "8888-128-17-3", "8888-128-18-0",
+    "8888-128-19-9", "8888-256-0-4", "8888-256-8-0", "8888-256-17-3", "8888-256-18-0", "8888-256-19-9",
+    "8888-512-0-4", "8888-512-8-0", "8888-512-17-3", "8888-512-18-0", "8888-512-19-9", "8888-64-18-3",
+    "8888-64-19-9", "8888-128-66-16", "8888-512-70-20", "8888-512-131-33", "8888-512-1-17", "8888-192-19-9",
+    "8888-480-18-3", "565-64-8-4", "565-64-18-0", "565-64-19-9", "565-128-8-4", "565-128-18-0", "565-128-19-9",
+    "565-256-8-4", "565-256-18-0", "565-256-19-9", "565-512-8-4", "565-512-18-0", "565-512-19-9", "565-480-17-5",
+    "5551-64-18-3", "5551-512-19-9", "4444-64-18-3", "4444-512-19-9", "tri-8888-64-18-3", "tri-8888-512-19-9",
+    "dot-8888-512-19-9", "add-8888-64-18-3", "add-8888-512-19-9", "z512-8888-512-0-0", "z512-565-512-0-0",
+    "z512-8888-512-19-9", "z512-565-512-19-9", "z512-8888-256-18-3", "z256-565-256-8-4", "z64-8888-64-18-3",
+    "c64-8888-64-18-3", "c512-8888-512-19-9", "t64-8888-64-18-3", "t512-8888-512-19-9",
+)
+_register_campaign_probe(
+    "ge-region", "PSP-GE-REGION-001",
+    {name: count for cell in GE_REGION_CELLS for part in (("", "z") if cell[0] in "cz" else ("",))
+     for name, count in (((f"{cell}-z", 22) if part else (cell, 31)), *((f"{cell}-{part or 'm'}{i}", 64) for i in range(6)))},
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
     "ge-exact-rest": ("ge-exact-target", "ge-exact-filter", "ge-exact-raster"),
 }
+
+
+# ge-exact-steps (289, the same file, PSP-GE-EXACT-007): raw cells only, so its stream has one shape.
+GE_EXACT_STEPS: tuple[tuple[str, int], ...] = (
+    *((cell, 64) for cell in (
+        "pw-16", "pw-64", "pw-1000", "pw-floor", "pw-near", "pu-neg", "pu-8", "pu-100", "pu-narrow",
+        "pa-1", "pa-3", "pa-thru", "pa-thru-neg", "gt-0", "gt-1", "gt-2")),
+    ("gl-left", 24), ("gl-down", 64), ("pc", 64),
+)
+_register_campaign_probe(
+    "ge-exact-steps", "PSP-GE-EXACT-007",
+    {name: count for cell, records in GE_EXACT_STEPS
+     for name, count in ((cell, 8), *((f"{cell}-{n}", 64) for n in range(records)))},
+)
 
 
 def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> SequenceReport:
@@ -5387,6 +5471,12 @@ def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> Sequen
     return sequence
 
 
+# Every probe of CAMPAIGN_PROBE_CASES writes its result and out words with 0x%08x. A shorter word lost
+# digits on its way here and would read as another, smaller number (#6273). protocol._HEX_RE stays
+# wider: other probes write fields of their own in other widths.
+_CAMPAIGN_WORD_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+
+
 def parse_campaign_probe_output(
     text: str, campaign_case: str, *, require_complete: bool = True
 ) -> SequenceReport:
@@ -5398,6 +5488,12 @@ def parse_campaign_probe_output(
         raise ProtocolError(f"unknown campaign probe {campaign_case!r}") from exc
     sequence = parse_sequence(text, spec, require_complete=require_complete)
     _validate_scalar_shape(sequence, counts)
+    for record in sequence.results.values():
+        for name, value in record.values:
+            if (name == "result" or name.startswith("out")) and not _CAMPAIGN_WORD_HEX_RE.fullmatch(value):
+                raise ProtocolError(
+                    f"{spec.test_id}: {record.case_id} {name}={value!r} must have 8 hex digits"
+                )
     if campaign_case == GE_SOLID_TRIANGLE_CASE and require_complete:
         ge_solid_triangle_readback(sequence)
     if campaign_case in HLE_MACHINERY_STATUS_CASES:

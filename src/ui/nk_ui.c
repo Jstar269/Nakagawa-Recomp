@@ -188,6 +188,7 @@ struct NkUi {
     } finals[NK_UI_FINALS];
     size_t final_count;
     NkUiId final_id;
+    bool finals_full;
     /* Where the pointer is, in logical px, and whether it is over the window.
        Hover shows only while the pointer was the last input: a key or a pad
        button hides it until the pointer moves again. hover_id is the control
@@ -378,7 +379,10 @@ static void nk_ui_final_register(NkUi *ui, NkUiId id, uint32_t flags) {
     ui->final_id = (flags & NK_UI_BUTTON_FINAL) != 0u ? id : 0u;
     if (ui->final_id == 0u) return;
     for (i = 0u; i < ui->final_count && ui->finals[i].id != id; ++i) {}
-    if (i == NK_UI_FINALS) return;
+    if (i == NK_UI_FINALS) {
+        ui->finals_full = true;
+        return;
+    }
     if (i == ui->final_count) {
         ui->finals[i].id = id;
         ui->finals[i].since_s = INFINITY;
@@ -400,6 +404,7 @@ static void nk_ui_final_frame(NkUi *ui, double now_s) {
     }
     ui->final_count = kept;
     ui->final_id = 0u;
+    ui->finals_full = false;
 }
 
 static void nk_ui_consume_event(NkUi *ui, size_t index) {
@@ -797,6 +802,7 @@ void nk_ui_cancel_press(NkUi *ui) {
 void nk_ui_open_page(NkUi *ui) {
     if (ui == NULL) return;
     ui->final_count = 0u;   /* the new page's are not on the screen yet */
+    ui->finals_full = false;
     /* Pages share container ids (every card page is one card), so the old page's scroll would
        carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
     nk_ui_clay_open_page(ui->clay);
@@ -3178,6 +3184,22 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
 
 bool nk_ui_laid_out(const NkUi *ui) {
     return ui != NULL && !ui->graph_unplaced;
+}
+
+bool nk_ui_finals_ready(const NkUi *ui) {
+    double after_s;
+    size_t i;
+    if (ui == NULL || ui->finals_full) {
+        return false;
+    }
+    after_s = fmax(ui->now_s, ui->input_read_s);
+    for (i = 0u; i < ui->final_count; ++i) {
+        if (ui->finals[i].drawn &&
+            !(after_s >= ui->finals[i].since_s + ui->final_wait_s)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool nk_ui_next_wake(const NkUi *ui, double *at_s) {

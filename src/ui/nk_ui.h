@@ -725,6 +725,11 @@ bool nk_ui_in_motion(const NkUi *ui);
    frame this is false, and nk_ui_begin holds such input one frame for the
    laid-out focus graph. */
 bool nk_ui_laid_out(const NkUi *ui);
+/* Every NK_UI_BUTTON_FINAL button drawn on the last frame would accept a press
+   begun now (nk_ui_push_event dates one by the later of nk_ui_begin and
+   nk_ui_input_read). False when one is still inside NK_UI_FINAL_WAIT_S, or when
+   the page drew more than NK_UI_FINALS of them. */
+bool nk_ui_finals_ready(const NkUi *ui);
 /* Clay's layout inspector (Clay_SetDebugModeEnabled), for developer mode: a
    panel down the window's right side that lists the layout and outlines the
    element under the pointer. Clay narrows the layout by the panel's width, so

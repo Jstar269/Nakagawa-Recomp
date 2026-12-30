@@ -223,10 +223,11 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_ids_loadexec_322
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_state_write_322
 - **`h_AtracGetInternalErrorInfo`** (`sceAtrac`): `sceAtracGetInternalErrorInfo` (0xe88f759b)
-  - Limitation: 386 is measured for one kind of broken ATRAC3 frame and given for every other one too; after an ATRAC3+ error the word stays 0, where a PSP recorded 0x20b (PSPAutotests tests/audio/atrac/stream.expected); a null or unwritable pointer answers 0x80000103, unmeasured
+  - Limitation: 386 is measured for one kind of broken ATRAC3 frame and given for every other one too; 0x20b is recorded for one kind of broken ATRAC3+ frame (PSPAutotests tests/audio/atrac/stream.expected) and given for every other one too; a null or unwritable pointer answers 0x80000103, unmeasured
   - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-006
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-006): 0, and 386 after an ATRAC3 frame without sound units
   - Evidence: tests/native/hle_thread_selftest.c:test_at3_refusals
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac3plus_broken_frame_6251
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
 - **`h_AtracGetLoopStatus`** (`sceAtrac`): `sceAtracGetLoopStatus` (0xfaa4f89b)
   - Limitation: Status drops to zero past the loop end on the last pass. Bad output addresses and larger loop counts are unmeasured.
@@ -676,12 +677,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_dmac_active_transfer_across_threads
   - Evidence: tests/native/hle_thread_selftest.c:test_dmac_refused_try_copies_head_and_tail
 - **`h_FontClose`** (`sceFont`): `sceFontClose` (0x3aea8cb6)
-  - Limitation: one close per open, and the last one frees the font once; a close of a closed or unknown handle answers 0x80460003, which is not measured
+  - Limitation: one close per open, and the last one frees the font's memory once; a closed font and the library's own handle answer 0; any other handle answers 0x80460003, which is not measured
   - Evidence: PSPAutotests tests/font/open.expected (e37443a6, recorded on a PSP): an open font closes and its number of opens goes down
+  - Evidence: hardware oracle 2026-12-29 PSP-HLE-FONT-CALLS-001: a closed font closes again with 0, and the last close of a font gives its memory back
   - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
   - Evidence: tests/native/hle_thread_selftest.c:test_font_glyph_image_and_handles
 - **`h_FontDoneLib`** (`sceFont`): `sceFontDoneLib` (0x574b6fbc)
-  - Limitation: retires the library and any open font and frees each block once; a second call answers 0x80460002, which is not measured, and later calls on the closed library are refused or stop by name here where the recording still accepts them
+  - Limitation: retires the library and any open font and gives each block back once, the library's four in the measured order; that the open fonts' memory goes back first and that a second call answers 0x80460002 are not measured, and later calls on the closed library are refused or stop by name here where the recording still accepts them
   - Evidence: PSPAutotests tests/font/resolution.expected (e37443a6, recorded on a PSP): a library that was closed is still accepted by later calls
   - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_font_error_ptr_and_done_lib
@@ -690,16 +692,17 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/font/optimum.expected (e37443a6, recorded on a PSP): 0 with 0x80460002 for a NULL library or style, and the index chosen for each size and style
   - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
 - **`h_FontGetCharGlyphImage`** (`sceFont`): `sceFontGetCharGlyphImage` (0x980f4895)
-  - Limitation: the NULL refusal and drawing in 4, 8, 24 and 32-bit formats are implemented; a closed font is refused here where the recording still draws, the pixels are those of the served font file, and an unusable image, bitmap or format stops by name
+  - Limitation: the NULL refusal and the drawing are reproduced; adding with 4 bits a pixel and Korean letters of several parts are not measured, the pixels are those of the served font file, a closed font draws until its place is taken, and an unusable image or bitmap stops by name
   - Evidence: PSPAutotests tests/font/charglyphimage.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font; the drawn pixels of the system font
+  - Evidence: hardware oracle 2026-12-29 PSP-HLE-FONT-CALLS-001: the letter is added to the buffer, a row is cut at the buffer's width, and only the pixel formats 0 and 2 draw
   - Evidence: tests/native/hle_thread_selftest.c:test_font_glyph_image_and_handles
 - **`h_FontGetCharInfo`** (`sceFont`): `sceFontGetCharInfo` (0xdcc80c2f)
-  - Limitation: the NULL refusals are reproduced; a closed font is refused here where the recording still answers it, and the metrics are those of the served font file
+  - Limitation: the NULL refusals are reproduced, and a closed font answers until its place is taken; after sceFontDoneLib it is refused, and the metrics are those of the served font file
   - Evidence: PSPAutotests tests/font/charinfo.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font or a missing output; characters the font lacks take the alternate character
   - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
   - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
 - **`h_FontGetFontInfo`** (`sceFont`): `sceFontGetFontInfo` (0x0da7535e)
-  - Limitation: the NULL refusals are reproduced; a closed font is refused here where the recording still answers it, and the 0x108-byte record's values are those of the served font file
+  - Limitation: the NULL refusals are reproduced, and a closed font answers until its place is taken; after sceFontDoneLib it is refused, and the 0x108-byte record's values are those of the served font file
   - Evidence: PSPAutotests tests/font/fontinfo.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font or a missing output; a closed font still answers
   - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
 - **`h_FontGetFontList`** (`sceFont`): `sceFontGetFontList` (0xbc75d85b)
@@ -712,20 +715,22 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/font/fontlist.expected (2ed7c9c5, the console's libfont on a PSP): 18 and error 0 for a live library, 0 and 0x80460002 for a NULL library
   - Evidence: hardware measurement 2026-10-15, PSP-3000 6.6.1: the system font list holds 18 fonts (src/rt/flash0_font.c registry rows)
 - **`h_FontNewLib`** (`sceFont`): `sceFontNewLib` (0x67f17ed7)
-  - Limitation: the clamped font count and the refused allocation are pinned and missing callbacks answer 0x80460003 as recorded; a block that overlaps a live library or ends past memory is refused without a measurement, and the library's layout beyond the words the tests read is not PSP-checked
+  - Limitation: the clamped font count, the four blocks and the refused allocation are pinned and missing callbacks answer 0x80460003 as recorded; a block that overlaps a live library or ends past memory is refused without a measurement, and the library's layout beyond the words the tests read is not PSP-checked
   - Evidence: PSPAutotests tests/font/newlib.expected (e37443a6, recorded on a PSP): counts above 9 ask for the block of 9 fonts; missing callbacks answer 0x80460003 and a failed allocation 0x80460001
+  - Evidence: hardware oracle 2026-12-29 PSP-HLE-FONT-CALLS-001: four blocks of 0x4C, 0x4C n, 0x230 n and 0xBD0 bytes for n fonts
   - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
 - **`h_FontOpen`** (`sceFont`): `sceFontOpen` (0xa834319d)
-  - Limitation: the recorded refusals and the four opens that share one handle are reproduced; the open mode is accepted and ignored, and the amount of memory asked from the allocator per font does not follow the recording
+  - Limitation: the recorded refusals, the handles and the blocks of modes 0 and 1 are reproduced; the blocks have the sizes of the served font, at most those of the console's largest font of its kind, and the order of the last four of the nine is not measured
   - Evidence: PSPAutotests tests/font/open.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, 0x80460003 for index -1 and 50, 0x80460009 for a fifth open
+  - Evidence: hardware oracle 2026-12-29 PSP-HLE-FONT-CALLS-001: a handle for each open, as many as the library has fonts, and the memory shared by opens of the same font
   - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
 - **`h_FontOpenUserFile`** (`sceFont`): `sceFontOpenUserFile` (0x57fcb733)
   - Limitation: mode 1 opens a file the runtime serves; mode 0, which the recording reads through the game's own open, seek and read callbacks, is refused by name with 0x80010086
   - Evidence: PSPAutotests tests/font/openfile.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, and mode 0 reads through the library's callbacks
   - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
 - **`h_FontOpenUserMemory`** (`sceFont`): `sceFontOpenUserMemory` (0xbb8e7fe6)
-  - Limitation: a complete font in memory opens and a NULL library is refused; a size of -1 or one shorter than the font opens on the PSP and is refused here, and a NULL buffer or size 0 answers 0x8046000A here where the PSP recorded 0x80460003
+  - Limitation: the recorded refusals and the block of 0x0C bytes are reproduced, and a size of -1 opens; a size shorter than the font opens on the PSP and is refused here with 0x8046000A
   - Evidence: PSPAutotests tests/font/openmem.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, 0x80460003 for a NULL buffer or size 0; sizes -1 and half the file open
   - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
 - **`h_FontPixelToPointH`** (`sceFont`): `sceFontPixelToPointH` (0x74b21701)
@@ -2346,11 +2351,12 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
 - **`h_MpegAvcCsc`** (`sceMpeg`): `sceMpegAvcCsc` (0x31bd0272)
-  - Limitation: converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to its decoded picture in 8888 (MEASURED by probe case 262, boot 416), is refused in 16-bit as not measured, and is refused when its header names a picture that was not decoded into it; that y must be a multiple of 16 is inferred from three refused values (#302)
+  - Limitation: converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and put the pixels where the PSP does (PSP-MPEG-CSC16-001, boot 503): plain rows for the picture's whole height, 32-pixel blocks 64 pixels apart for less, and shorter pieces for a range that starts inside a block (PSP-MPEG-REST-001, boot 486); a whole picture of another height than 272 gets plain rows too, which is not measured and is logged once; a mode-2 buffer converts to its decoded picture in 8888 (MEASURED by probe case 262, boot 416), is refused in 16-bit as not measured, and is refused when its header names a picture that was not decoded into it; that y must be a multiple of 16 is inferred from three refused values (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_swizzled_vram_mirrors
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_measured_range_and_16bit
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_recorded_16bit
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours
 - **`h_MpegAvcDecodeDetail`** (`sceMpeg`): `sceMpegAvcDecodeDetail` (0x0f6c18d7)
@@ -3407,29 +3413,34 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 - **`h_SasInit`** (`sceSas`): `__sceSasInit` (0x42778a9f)
   - Limitation: One bad argument at a time. In-range grains divisible by 32 but not 64 return 0x80420001 pending measurement. Error order is unknown. A second core replaces the first here
   - Evidence: PSPAutotests tests/audio/sascore/sascore.expected (e37443a6, recorded on a PSP): a NULL or unaligned core 0x80420005, bad grains 0x80420001, voices 0x80420002, output modes 0x80420003, rates 0x80420004; a second init 0
+  - Evidence: PSP-3000 run of sas-effect, 2026-12-29 (#6230): a later init takes the effect's type, volumes and wet switch away and switches the dry sound on
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_over_an_init
 - **`h_SasRevEVOL`** (`sceSas`): `__sceSasRevEVOL` (0xd5a229c9)
-  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one of the same core keeps it, and a game that sets a type and never this is named once
+  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023, and a new volume is taken in the measured steps; whether a step without an effect type moves over 32 frames too is not measured, and it is taken at once here
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output
+  - Evidence: PSP-3000 run of sas-effect, 2026-12-29 (#6230): one step of 31/32 of the way at the next grain, over its first 32 frames, however many calls there were
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevParam`** (`sceSas`): `__sceSasRevParam` (0x267a6dd2)
-  - Limitation: 0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430); what a change does to an echo that sounds is not measured
+  - Limitation: 0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430), and a change ends it; what a call does to a sounding effect of the other types, which do not use the values, is not measured, and it goes on here
   - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021
+  - Evidence: PSP-3000 run of sas-effect, 2026-12-29 (#6230): an echo of type 6 that sounds ends
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevType`** (`sceSas`): `__sceSasRevType` (0x33d4ab37)
-  - Limitation: the recorded range is reproduced, and all nine types play as in sas-rev (boot 428) in stereo output; what four-channel output does with a type is not measured and is reported by name
+  - Limitation: the recorded range is reproduced, and every recorded sample of the nine types is, in stereo output; four-channel output gives the sends as they are, as measured at effect volume 0, and above that it is not measured and is reported by name
   - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevVON`** (`sceSas`): `__sceSasRevVON` (0xf983b186)
-  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one of the same core switches the dry sound on and keeps the wet switch; a game that sets a type and a volume and never this is named once
+  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as measured; whether the wet switch moves over 32 frames as the volumes do is not measured, and it is taken at once here; in four-channel output neither is applied, which is measured only with both on
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output
+  - Evidence: PSP-3000 run of sas-effect, 2026-12-29 (#6230): the wet switch starts off and moves in the same steps as the volumes, on a scale of 32
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
@@ -3467,11 +3478,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_state_contracts
 - **`h_SasSetOutputmode`** (`sceSas`): `__sceSasSetOutputmode` (0xe855bf76)
-  - Limitation: modes 0 and 1 are stored and any other is refused with 0x80420003, as measured; a change while a voice plays is not measured
+  - Limitation: modes 0 and 1 are stored and any other is refused with 0x80420003, and what __sceSasCore writes after either init is as measured; a change while a voice plays is not measured
   - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_rest_args_psp_sas_008
-  - Evidence: PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003
+  - Evidence: PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003; after an init with four channels both change what is written
+  - Evidence: PSP-3000 run of sas-effect, 2026-12-29 (#6230): after an init in stereo mode 1 leaves the output in stereo
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_output_mode_after_a_four_channel_init
 - **`h_SasSetPause`** (`sceSas`): `__sceSasSetPause` (0x787d04d5)
   - Limitation: the recorded cells are reproduced for voice 0; masks of several voices are PPSSPP-derived
   - Evidence: PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): 1, 2, -1 and 0x80000000 pause, 0 resumes, twice changes nothing, and a paused voice keeps its height

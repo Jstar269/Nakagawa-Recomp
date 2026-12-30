@@ -329,7 +329,9 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     **{case: 180 for case in _parse_golden.GE_EXACT_COMPARED},
     "ge-exact-rest": 300,               # starts no cell after 240 s
     "ge-exact-prims": 300,              # the same limit
+    "ge-exact-steps": 300,              # the same limit
     "ge-depth-views": 300,              # the same limit
+    "ge-region": 300,                   # the same limit
     # ge-time-*: up to 127 cells of ten lists each, with the same risk when stopped mid-list.
     **{case: 180 for case in _parse_golden.GE_TIME_CELLS},
     "ge-time-all": 300,                 # starts no cell after 240 s
@@ -350,6 +352,8 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-mpeg-ycbcr": 120,
     "hle-mpeg-feed": 120,
     "vcodec-words": 120,
+    "hle-mpeg-csc16": 180,              # and writes about 8 MB to host0
+    "hle-mpeg-rest": 120,
     # #6094's five cases end themselves: their watchdogs allow 80, 40, 40, 20 and 60 s. Stopping one earlier
     # could leave a net library running, the menu language changed or a dialog reading its block.
     "hle-net-args": 120,
@@ -357,6 +361,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-utility-args": 60,
     "hle-impose-language": 60,
     "hle-utility-busy": 120,
+    "hle-font-calls": 90,               # a group that stalls is ended after 3 s, three at most
     "hle-libc-pointers": 60,
     "hle-async-pools": 90,              # its watchdog allows 60 s
     "vfpu-prefix-forms": 120,           # 489 records
@@ -365,6 +370,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "at3-starts": 120,                  # 434 records
     "at3-refusals": 120,                # 386 records
     "ge-signal-handlers": 120,          # 38 cells of up to half a second
+    "sas-effect": 240,                  # starts no cell after 170 s
 }
 
 

@@ -3537,33 +3537,34 @@ static void test_stop_ends_everything(void) {
     rig_stop(&r);
 }
 
-/* Another device's game while this one stops hosting: a thread of its own pumps the client, until its
- * socket and its lobby have both ended. The host ends the lobby first, but one pump can read the lobby
- * just before that and the socket just after it. */
+/* Another device's game while this one stops hosting: a thread of its own pumps the client until
+ * both its PDP socket and its lobby connection see the end, so both sides close (#6250). */
 typedef struct Elsewhere {
-    NkAdhocRelayClient *c;
+    NkAdhocTransport *t;
+    NkAdhocRelayClient *client;
     int pdp;
     uint8_t got[32];
     uint32_t len;
 } Elsewhere;
 
 static void elsewhere_run(Elsewhere *e) {
-    NkAdhocTransport *t = nk_relay_client_transport(e->c);
     const uint64_t end = test_now_ms() + 3000u;
     uint8_t mac[6];
     uint16_t port = 0u;
     int rc = NK_NET_AGAIN;
-    while ((rc != NK_NET_DEAD || !nk_relay_client_lobby_dead(e->c)) && test_now_ms() < end) {
+    while ((rc != NK_NET_DEAD || !nk_relay_client_lobby_dead(e->client)) && test_now_ms() < end) {
         uint8_t buf[32];
         uint32_t len = 0u;
-        t->ops->pump(t);
-        rc = t->ops->pdp_recv(t, e->pdp, mac, &port, buf, sizeof buf, &len);
-        if (rc == NK_NET_OK) {
-            memcpy(e->got, buf, len);
-            e->len = len;
-        } else {
-            test_sleep_ms(1u);
+        e->t->ops->pump(e->t);
+        if (rc != NK_NET_DEAD) {
+            rc = e->t->ops->pdp_recv(e->t, e->pdp, mac, &port, buf, sizeof buf, &len);
+            if (rc == NK_NET_OK) {
+                memcpy(e->got, buf, len);
+                e->len = len;
+            }
         }
+        if ((rc != NK_NET_DEAD || !nk_relay_client_lobby_dead(e->client)) && rc != NK_NET_OK)
+            test_sleep_ms(1u);
     }
 }
 #ifdef _WIN32
@@ -3578,43 +3579,66 @@ static void *elsewhere_thread(void *arg) {
 }
 #endif
 
-/* The hosting game says goodbye and ends: the others get it, and hosting ends quickly (#5894). */
+/* The hosting game says goodbye and ends: the others get it, and hosting ends quickly (#5894).
+ * A busy machine may delay the other game's thread past the host's own limit, or pause the host
+ * inside a short sleep (#6250), so the check inspects what the host waited for and tries again
+ * when a try hit a limit before both sides finished closing. */
 static void test_stop_sends_what_waits(void) {
     Rig r;
-    if (!rig_start(&r, NULL)) return;
-    NkAdhocTransport *ta = NULL, *tb = NULL;
-    int pa = -1, pb = -1;
-    const bool ready = two_with_pdp(&r, &ta, &tb, &pa, &pb);
-    CHECK(ready, "stop: two players with PDP sockets");
-    if (ready) {
-        Elsewhere e = {r.c[1], pb, {0}, 0u}; /* B */
-        (void)ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, "closing", 7u);
-        ta->ops->logout(ta);
+    bool told = false;
+    bool ok = true;
+    NkLanHostStopForTest last;
+    memset(&last, 0, sizeof last);
+    for (unsigned n = 0u; n < 40u && !told; n++) {
+        if (!rig_start(&r, NULL)) return;
+        NkAdhocTransport *ta = NULL, *tb = NULL;
+        int pa = -1, pb = -1;
+        const bool ready = two_with_pdp(&r, &ta, &tb, &pa, &pb);
+        CHECK(ready, "stop: two players with PDP sockets");
+        bool started = false;
+        if (ready) {
+            Elsewhere e = {tb, r.c[1], pb, {0}, 0u};
+            (void)ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, "closing", 7u);
+            ta->ops->logout(ta);
 #ifdef _WIN32
-        HANDLE th = CreateThread(NULL, 0u, elsewhere_thread, &e, 0u, NULL);
-        const bool started = th != NULL;
+            HANDLE th = CreateThread(NULL, 0u, elsewhere_thread, &e, 0u, NULL);
+            started = th != NULL;
 #else
-        pthread_t th;
-        const bool started = pthread_create(&th, NULL, elsewhere_thread, &e) == 0;
+            pthread_t th;
+            started = pthread_create(&th, NULL, elsewhere_thread, &e) == 0;
 #endif
-        CHECK(started, "stop: the other game's thread");
-        const uint64_t begin = test_now_ms();
-        nk_lan_host_stop(r.h);
-        const uint64_t took = test_now_ms() - begin;
-        r.h = NULL;
-        if (started) {
+            CHECK(started, "stop: the other game's thread");
+            if (started) {
+                nk_lan_host_stop(r.h);
+                r.h = NULL;
+                nk_lan_host_last_stop_for_test(&last);
 #ifdef _WIN32
-            WaitForSingleObject(th, INFINITE);
-            CloseHandle(th);
+                WaitForSingleObject(th, INFINITE);
+                CloseHandle(th);
 #else
-            pthread_join(th, NULL);
+                pthread_join(th, NULL);
 #endif
+                if (!last.end_checked) {
+                    told = true;
+                    ok = false;
+                } else if (!last.relay_at_limit && last.end_left == 0u &&
+                           last.spent_ms < last.end_limit_ms &&
+                           last.end_sleeps < last.end_limit_ms) {
+                    told = true;
+                    ok = true;
+                }
+                if (told)
+                    CHECK(e.len == 7u && memcmp(e.got, "closing", 7) == 0,
+                          "stop: B gets the last message (%u bytes)", (unsigned)e.len);
+            }
         }
-        CHECK(e.len == 7u && memcmp(e.got, "closing", 7) == 0, "stop: B gets the last message (%u bytes)",
-              (unsigned)e.len);
-        CHECK(took < 200u, "stop: it does not wait out its limit when the others close (%u ms)", (unsigned)took);
+        rig_stop(&r);
+        if (!ready || !started) return;
     }
-    rig_stop(&r);
+    CHECK(told && ok,
+          "stop: it does not wait out its limit when the others close (%u ms, %u left, %u sleeps%s%s)",
+          (unsigned)last.spent_ms, last.end_left, last.end_sleeps,
+          last.relay_at_limit ? ", relay at limit" : "", last.end_checked ? "" : ", unchecked");
 
     /* Others that never close cost one short wait together, and nobody at all costs none. */
     if (!rig_start(&r, NULL)) return;

@@ -2059,10 +2059,17 @@ static uint64_t settle_ms(const NkLanHost *h) {
     return LAN_HOST_SETTLE_MS;
 }
 
+#ifdef NK_LAN_HOST_TEST_HOOKS
+static NkLanHostStopForTest s_last_stop_for_test;
+#endif
+
 /* The end of hosting (#5894): what the players have sent is relayed, then every connection ends as
  * Ending says, within LAN_HOST_STOP_MS for all of them together. */
 static void finish_all(NkLanHost *h) {
     NkLanHostStats held;
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    memset(&s_last_stop_for_test, 0, sizeof s_last_stop_for_test);
+#endif
     if (nk_offline()) return;   /* Go offline (#4959): nothing more is sent, the last words included */
     nk_lan_host_stats(h, &held);
     if (held.lobby_conns == 0u && held.data_conns == 0u && endings_step(h, h->clock_ms) == 0u) return;
@@ -2085,11 +2092,23 @@ static void finish_all(NkLanHost *h) {
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
         if (data_bound(&h->data[i])) link_mark(&h->data[i].link, WHY_FOLLOWS);
     sweep(h, h->clock_ms);
-    for (unsigned n = 0u; endings_step(h, h->clock_ms) > 0u && n < LAN_HOST_STOP_MS &&
-                          spent < LAN_HOST_STOP_MS; n++) {
+    unsigned end_left = LAN_HOST_ENDINGS + 1u;
+    unsigned end_sleeps = 0u;
+    for (; (end_left = endings_step(h, h->clock_ms)) > 0u && end_sleeps < LAN_HOST_STOP_MS &&
+           spent < LAN_HOST_STOP_MS; end_sleeps++) {
         host_sleep_1ms();
         spent = host_now_ms() - begin;
     }
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    s_last_stop_for_test.end_checked = end_left <= LAN_HOST_ENDINGS;
+    s_last_stop_for_test.relay_at_limit = more;
+    s_last_stop_for_test.end_left = end_left;
+    s_last_stop_for_test.end_sleeps = end_sleeps;
+    s_last_stop_for_test.spent_ms = spent;
+    s_last_stop_for_test.end_limit_ms = LAN_HOST_STOP_MS;
+#else
+    (void)end_left;
+#endif
 }
 
 void nk_lan_host_stop(NkLanHost *h) {
@@ -2209,6 +2228,10 @@ bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
 
 void nk_lan_host_pause_for_test(NkLanHost *h, uint32_t ms) {
     if (h) h->paused_ms += ms;
+}
+
+void nk_lan_host_last_stop_for_test(NkLanHostStopForTest *out) {
+    if (out) *out = s_last_stop_for_test;
 }
 #endif
 

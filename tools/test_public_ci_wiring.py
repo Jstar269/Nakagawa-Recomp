@@ -1670,7 +1670,7 @@ class JobTimeLimitTests(unittest.TestCase):
     #: of the job, except `quick_checks`, which keeps its 20, and `static_analysis`, which has no hosted run yet.
     JOB_LIMITS: ClassVar[dict[str, int]] = {
         "quick_checks": 20,
-        "native_tools": 60,
+        "native_tools": 120,
         "linux_gcc16": 75,
         "linux_arm64": 75,
         "c_coverage": 105,

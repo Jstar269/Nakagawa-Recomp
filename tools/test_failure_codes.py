@@ -1729,10 +1729,10 @@ class LiveCodeTests(unittest.TestCase):
 class CitedRecordTests(unittest.TestCase):
     """A PSP record that a source or a page cites has its row in ``tools/psp_oracle/manifest.json``."""
 
-    #: Cited records that have no row: older runs, a program that prints an id of its own, the host's stand-in for a
-    #: probe, and PSP-GE-EXACT-007, whose row comes with the other PSP records of 29 December 2026.
+    #: Cited records that have no row: older runs, a program that prints an id of its own and the host's stand-in for a
+    #: probe.
     WITHOUT_ROW = frozenset({
-        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-GE-EXACT-007", "PSP-HLE-MODULE-RESULT-001",
+        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001",
         "PSP-MPEG-001", "PSP-REGISTRY-002", "PSP-SAS-001", "PSP-THREAD-K0-001", "PSP-VFPU-001",
     })
 
@@ -1742,7 +1742,7 @@ class CitedRecordTests(unittest.TestCase):
         cited: dict[str, str] = {}
         for folder in ("src", "docs", "tests/native"):
             for path in sorted((ROOT / folder).rglob("*")):
-                if path.suffix in {".c", ".h", ".md", ".py", ".inc"}:
+                if path.suffix in {".c", ".h", ".md", ".py", ".inc", ".vert", ".frag", ".comp"}:
                     for record in re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")):
                         cited.setdefault(record, path.relative_to(ROOT).as_posix())
         self.assertIn("PSP-VFPU-PREFIX-004", cited)
