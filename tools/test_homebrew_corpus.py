@@ -791,9 +791,8 @@ class CubeFrameChecksTests(unittest.TestCase):
 
 def picture(drawn: int, shade: int = 255, *, offset: int = 0, background: int = 0) -> bytes:
     """A 480x272 picture on ``background`` with ``drawn`` grey pixels starting at ``offset``."""
-    return (bytes((background,)) * 3 * offset
-            + bytes((shade,)) * 3 * drawn
-            + bytes((background,)) * 3 * (WIDTH * HEIGHT - offset - drawn))
+    start = bytes((background,)) * 3 * offset + bytes((shade,)) * 3 * drawn
+    return start.ljust(3 * WIDTH * HEIGHT, bytes((background,)))
 
 
 class SmokeCheckTests(unittest.TestCase):
