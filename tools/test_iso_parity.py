@@ -4201,7 +4201,8 @@ int main(int argc, char **argv) {
         """#5703: a very long data folder is one reason for the work folder; the files in it
         were written through a shorter name and are past the limit through the real one."""
         folder = self.temp_dir / ".build-package-abcd1234"
-        deep = "\\\\?\\" + str(folder.resolve()) + ("\\" + "d" * 100) * 3
+        # MSYS2's Python writes forward slashes, which Windows refuses behind this prefix.
+        deep = "\\\\?\\" + str(folder.resolve()).replace("/", "\\") + ("\\" + "d" * 100) * 3
         os.makedirs(deep)
         with open(deep + "\\chunk.o", "wb") as handle:
             handle.write(b"synthetic")
