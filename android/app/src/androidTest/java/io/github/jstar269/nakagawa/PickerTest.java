@@ -134,7 +134,7 @@ public final class PickerTest extends Instrumentation {
         press("2025"); // Choose exported file
 
         String id = "unreadable".equals(scenario) ? "broken" : "game";
-        Uri uri = DocumentsContract.buildDocumentUri(ExportProvider.AUTHORITY, id);
+        Uri uri = DocumentsContract.buildDocumentUri(getContext().getPackageName() + ".exports", id);
         pick(id + ".nkandroid");
         await("[PLAYER] ANDROID_FOCUS 4416\n"); // Add this game build? Cancel has focus.
         check(granted(uri), "No read grant");

@@ -7,7 +7,7 @@ SLH-DSA-SHA2-128s (FIPS 205). This page is the owner's procedure: making the key
 release, and replacing a key. The signing tool is [minisign](https://github.com/jedisct1/minisign) 2.0.0 or
 later. The player reads minisign's Ed25519 format (`nk_minisign_verify` in `src/core/nk_sig.c`; minisign 2 still
 writes it with `-E`) and minisign 2's SLH-DSA format (`nk_minisign2_verify`, same file). Signing happens on an
-offline machine. No secret key, password or signing step is ever in the repository or in CI.
+offline machine. All release keys and passwords stay out of the repository and CI.
 
 ## What is signed and what the player checks
 
@@ -385,9 +385,58 @@ Instead of step 2, the owner's own signing machine can let Gradle sign the relea
 settings in [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk) name the keystore
 and alias, with both passwords in the environment, and Gradle writes `app-release.apk`, signed with
 the v2 scheme. Either route's APK updates the other's, because Android compares the certificate, not
-the scheme. Hosted CI
-never signs: a keystore held as a CI secret would put the key within reach of every workflow change,
-and is the owner's decision alone.
+the scheme. Hosted CI never signs the normal app.
+
+## The key for nightly Android apps
+
+The owner does this once with PowerShell 7.4 or later, a JDK on PATH and `gh` signed in.
+Use a private folder outside the checkout and an encrypted USB drive. Never use the release key.
+
+The `nightly-android` environment already allows only the `main` branch. **Only for a new environment**,
+set that rule before adding secrets.
+
+```powershell
+$api = 'repos/Jstar269/Nakagawa-Recomp/environments/nightly-android'
+'{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' |
+    gh api -X PUT $api --input - --silent
+gh api -X POST "$api/deployment-branch-policies" -f name=main -f type=branch --silent
+```
+
+Run this block once. If an upload fails, retry with the saved files. Keep the drive offline.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$repo = 'Jstar269/Nakagawa-Recomp'
+$dir = Join-Path $HOME 'nakagawa-keys\nightly-android'
+$usb = Read-Host 'Folder on the USB drive for the second copy'
+New-Item -ItemType Directory -Path $dir | Out-Null
+icacls $dir /inheritance:r /grant:r "$([Security.Principal.WindowsIdentity]::GetCurrent().Name):(OI)(CI)F" | Out-Null
+$key = Join-Path $dir 'nakagawa-nightly.keystore'
+$cert = Join-Path $dir 'nakagawa-nightly.cer'
+$env:NK_NIGHTLY_PASS = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+try {
+    keytool -genkeypair -keystore $key -storetype PKCS12 -alias nakagawa-nightly -keyalg RSA `
+        -keysize 4096 -validity 12775 -dname 'CN=Nakagawa Nightly' -storepass:env NK_NIGHTLY_PASS
+    [IO.File]::WriteAllText("$dir\password.txt", $env:NK_NIGHTLY_PASS)
+    keytool -exportcert -keystore $key -alias nakagawa-nightly -file $cert -storepass:env NK_NIGHTLY_PASS
+    Copy-Item $dir $usb -Recurse
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes($key)) |
+        gh secret set NK_NIGHTLY_ANDROID_KEYSTORE --env nightly-android --repo $repo
+    $env:NK_NIGHTLY_PASS | gh secret set NK_NIGHTLY_ANDROID_PASSWORD --env nightly-android --repo $repo
+    (Get-FileHash $cert -Algorithm SHA256).Hash.ToLowerInvariant()
+} finally { Remove-Item Env:NK_NIGHTLY_PASS }
+```
+
+Put only the printed public hash in `NK_NIGHTLY_ANDROID_CERT_SHA256` in
+[`nightly.yml`](../.github/workflows/nightly.yml). Keep both secrets at environment scope only.
+If the key or password is lost, use a new app ID or have people reinstall and risk losing their data.
+
+Someone with the key and password can sign a false nightly update.
+If installed, it could read or erase the nightly app's saves.
+The key alone gives no right to publish on GitHub.
+Android keeps the normal app's data under a separate ID.
+Even an APK made with the normal ID cannot update it without its own release certificate.
 
 ## Tests
 

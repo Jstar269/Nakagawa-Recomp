@@ -32,6 +32,8 @@
 //               release APK (releaseSigning, below). Without them assembleRelease writes it unsigned.
 
 import java.io.File
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 plugins {
     id("com.android.application")
@@ -191,6 +193,16 @@ fun playerVersionFrom(header: String, source: String): String {
 }
 
 val playerVersion: String = playerVersionFrom(playerVersionHeader.readText(), playerVersionHeader.path)
+
+// Use the plan's UTC date, even if the build finishes after midnight (#6302).
+val nightly = providers.gradleProperty("nk.nightly.versionName").orNull
+
+fun nightlyVersionCode(name: String): Int {
+    val date = Regex("""nightly-(20[0-9]{6})-[0-9a-f]{7}""").matchEntire(name)?.groupValues?.get(1)
+        ?: throw IllegalArgumentException("Expected nightly-YYYYMMDD and a seven-digit commit ID")
+    LocalDate.parse(date, DateTimeFormatter.BASIC_ISO_DATE)
+    return date.toInt()
+}
 
 /** The versionCode of a player version (above), or a refusal naming the version. */
 fun androidVersionCode(version: String): Int {
@@ -363,6 +375,7 @@ val releaseSigning: ReleaseSigning? = releaseSigningFrom(
         "nk.titles".takeIf { !(findProperty("nk.titles") as String?).isNullOrBlank() },
     ),
 ) { it.isFile }
+require(nightly == null || releaseSigning == null) { "A nightly build cannot use release signing" }
 
 val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile
 val toolchain: File? = (findProperty("nk.toolchain") as String?)?.let { File(it) }?.also { dir ->
@@ -522,7 +535,9 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "io.github.jstar269.nakagawa"
+        applicationId = if (nightly == null) "io.github.jstar269.nakagawa" else "io.github.jstar269.nakagawa.nightly"
+        manifestPlaceholders["appLabel"] = if (nightly == null) "@string/app_name" else "Nakagawa Nightly"
+        manifestPlaceholders["launcherLabel"] = if (nightly == null) "@string/launcher_label" else "Nakagawa Nightly"
         testInstrumentationRunner = "io.github.jstar269.nakagawa.PickerTest"
         // API 30 (Android 11) is the supported minimum (#5129). API 29 already gave ELF TLS for
         // the runtime's _Thread_local state and Vulkan 1.1 on 64-bit devices. A title library still links for API 29
@@ -530,8 +545,8 @@ android {
         // are out of scope (#360).
         minSdk = 30
         targetSdk = 37
-        versionCode = androidVersionCode(playerVersion)
-        versionName = playerVersion
+        versionCode = nightly?.let { nightlyVersionCode(it) } ?: androidVersionCode(playerVersion)
+        versionName = nightly ?: playerVersion
         ndk {
             abiFilters += abis
         }
