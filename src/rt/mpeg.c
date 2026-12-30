@@ -1901,7 +1901,7 @@ uint32_t mpeg_avc_decode_detail(uint32_t mpegAddr, uint32_t detailAddr) {
 #define YCBCR_HEADER_BYTES 128u
 #define YCBCR_ALIGNMENT 16u
 #define YCBCR_MODE2_PLANE 2u    /* what a mode-2 header holds where mode 1 has its plane pointers */
-#define YCBCR_SLOT_COUNT 16
+#define YCBCR_SLOT_COUNT 64    /* the buffers are the game's memory, so the PSP has no such limit; one game sets up over 16 (#4937) */
 #define YCBCR_MODE1_MAX_W 480u
 #define YCBCR_MODE1_MAX_H 272u
 #define YCBCR_SCRATCH_W 512u   /* wide enough to see a picture past the mode-1 limit */

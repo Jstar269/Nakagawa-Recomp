@@ -2599,6 +2599,7 @@ static void test_mpeg_ycbcr_measured_contract(void) {
         YM_FULL = 0x08230000u,                       /* 480x272: 195968 bytes */
         YM_SMALL = 0x08260000u, YM_COPY = 0x08262000u, /* 64x32: 3200 bytes each */
         YM_DEST = 0x08270000u,                       /* 64x32 RGBA8888 */
+        YM_MANY = 0x08280000u,                       /* 40 of 64x32 */
     };
     const uint32_t full_size = 195968u, small_size = 3200u, dest_bytes = 64u * 32u * 4u;
     MEM_W32(YM_DESC, 0u);
@@ -2656,6 +2657,15 @@ static void test_mpeg_ycbcr_measured_contract(void) {
           "ycbcr: InitYCbCr refuses modes 0 and 4, an odd strip count (not measured), a size past "
           "the mode-1 limits and an unaligned buffer");
     CHECK(MEM_R32(YM_FULL + 16u) == YM_FULL + 0x80u, "ycbcr: a refused InitYCbCr writes nothing");
+    /* A movie player that decodes ahead sets up many buffers (#4937: at least 17). Each stays the game's own. */
+    int many = 1;
+    for (uint32_t i = 0; i < 40u; i++) {
+        const uint32_t buf = YM_MANY + i * small_size;
+        if (guest_mpeg_import(NID_INIT_YCBCR, YM_DESC, 1u, 64u, 32u, buf) != 0u || !ycbcr_find(YM_DESC, buf) ||
+            MEM_R32(buf + 16u) != buf + 0x80u) many = 0;
+    }
+    CHECK(many, "ycbcr: InitYCbCr sets up 40 buffers at once");
+    memset(SR_HOST(YM_MANY), 0, 40u * small_size);
 
     MEM_W32(YM_MODE, 0u);
     MEM_W32(YM_MODE + 4u, 3u);
