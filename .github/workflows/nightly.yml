@@ -909,7 +909,7 @@ jobs:
     permissions: {}
     environment: nightly-android
     env:
-      NK_NIGHTLY_ANDROID_CERT_SHA256: ""
+      NK_NIGHTLY_ANDROID_CERT_SHA256: "ac47a319fe28d995fd50da8515803e345a240f2a37885468e9197d53e77995a0"
       NAME: ${{ needs.plan.outputs.name }}
     outputs:
       signed: ${{ steps.ready.outputs.enabled }}
