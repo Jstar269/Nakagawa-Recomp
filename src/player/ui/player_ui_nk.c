@@ -1812,7 +1812,8 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 snprintf(player->enhanced_smooth_sentence,
                          sizeof(player->enhanced_smooth_sentence),
                          NK_UI_STR(ADAPTER_SMOOTH_AT_60_DESCRIPTION), row->value);
-                row->value = ENHANCED_SMOOTH_AT_60_VALUE;
+                row->value = player_ui_host() == NK_HOST_ANDROID ? NK_UI_STR(SETTINGS_OFF)
+                                                                : ENHANCED_SMOOTH_AT_60_VALUE;
                 row->sentence = player->enhanced_smooth_sentence;
                 /* The row marks what runs, Off; its sentence names the choice it keeps. */
                 row->selected_index = player_ui_enhanced_value_index(p, 0) + 1;
@@ -6685,7 +6686,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
                  ace && out->enhancement_on ? NK_UI_STR(ADAPTER_TITLE_LOGIC_60) : "",
                  ace && out->enhancement_on && count ? ", " : "",
                  count ? words : (ace && out->enhancement_on ? "" : NK_UI_STR(ADAPTER_TITLE_ALL_PARTS_OFF)),
-                 smooth_held ? NK_UI_STR(ADAPTER_TITLE_SMOOTH_HELD) : "",
+                 !smooth_held ? "" : player_ui_host() == NK_HOST_ANDROID
+                     ? NK_UI_STR(ADAPTER_TITLE_SMOOTH_HELD_ANDROID) : NK_UI_STR(ADAPTER_TITLE_SMOOTH_HELD),
                  cull_problem[0] ? NK_UI_STR(ADAPTER_TITLE_CULL_UNSUPPORTED) : "",
                  cull_problem);
         out->ace_line = player->ace_line;

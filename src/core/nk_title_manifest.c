@@ -4632,12 +4632,19 @@ static bool package_validate_current_identity(
     const char *title_id,
     const char *selected_executable,
     const char *current_disc_version,
+    bool enhanced,
     const JsonNode *package_identity,
     char out_file_digest[65],
     char *error,
     size_t error_size
 ) {
     const JsonNode *package_disc = obj_get(package_identity, "disc");
+    if (enhanced && current_disc_version && *current_disc_version &&
+        nk_platform_host_kind() == NK_HOST_ANDROID &&
+        !package_string(obj_get(package_disc, "disc_version"), NULL)) {
+        snprintf(error, error_size, "The Ace build does not name its disc revision.");
+        return false;
+    }
     const JsonNode *package_disc_id = obj_get(package_disc, "id");
     if (package_disc_id->type == JSON_NULL) {
         out_file_digest[0] = '\0';
@@ -4881,6 +4888,10 @@ static bool package_validate_cache(const JsonNode *package,
     }
     /* NakagawaHost names the APK's extracted libraries. A different SDL can break the link. */
     const char *native_dir = getenv("NK_ANDROID_NATIVE_LIB_DIR");
+    if (nk_platform_host_kind() == NK_HOST_ANDROID && (!android || !native_dir || !*native_dir)) {
+        snprintf(error, error_size, "This build cannot be checked against this Android app.");
+        return false;
+    }
     if (android && native_dir && *native_dir) {
         char path[NK_MAX_PATH], actual[65];
         if (!package_join_path(path, sizeof(path), native_dir, "libSDL3.so") ||
@@ -6336,7 +6347,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     char validated_identity_file_digest[65] = "";
     if (!package_validate_current_identity(
             user_data_root, normalized, title_id, selected_executable,
-            current_disc_version,
+            current_disc_version, enhanced,
             obj_get(package, "title_input_identity"),
             validated_identity_file_digest, parse_error, sizeof(parse_error)) ||
         strcmp(validated_identity_file_digest, current_identity_file_digest) != 0) {

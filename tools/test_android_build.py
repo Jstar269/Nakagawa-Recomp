@@ -6054,6 +6054,14 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertEqual(records(self.user, disc, True), [export, pc])
         self.assertEqual(records(self.user, disc, False), [pc])
 
+        # Only the Ace export has a record (#6315).
+        root = self.nk_cli.android_export_root(self.user, disc + "-enhanced-timing")
+        self.nk_cli._write_title_input_identity(self.user, export, root / "packages" / disc)
+        for folder in (self.user, self.nk_cli.android_export_root(self.user, disc)):
+            (folder / "title-input-identities" / disc / "title-input-identity.json").unlink()
+        self.assertEqual(records(self.user, disc, True), [export])
+        self.assertEqual(records(self.user, disc, False), [])
+
     def test_a_pc_build_keeps_the_exports_cache_entry(self) -> None:
         import nk_core.package_cache as package_cache  # noqa: PLC0415
 

@@ -337,8 +337,8 @@ bool nk_title_manifest_no_package(const char *root, const char *disc_id);
  * is no build. A link, a file or a folder without one is left alone. */
 void nk_title_manifest_retire_package(const char *package_dir);
 
-/* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
- * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
+/* The exported file (#4212): <disc-id>.nkandroid or <disc-id>-enhanced-<variant>.nkandroid.
+ * Each holds packages/<disc>/ and title-input-identities/<disc>/ uncompressed. The file is
  * hostile input. On true, both folders for `disc_id` are in `inbox` (the same layout
  * nk_title_manifest_inspect_inbox reads), a folder already there for that disc replaced. On false
  * nothing in `inbox` changed and `error` holds one plain sentence for the player. An unpacked copy

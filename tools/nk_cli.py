@@ -5251,10 +5251,19 @@ def _recorded_title_input_identities(user_root: Path, disc_id: str,
                                      android_export: bool) -> list[dict[str, Any]]:
     """The identities a local compatibility record accepts for this build.
 
-    The PC's record holds one. An export may match its own record or the PC's, because
-    the PC's was registered for exactly the inputs it names.
+    Exports may also use records beside any version of this disc. The inputs must match.
     """
-    roots = [android_export_root(user_root, disc_id)] if android_export else []
+    roots = []
+    if android_export:
+        try:
+            folders = _android_package_folders(user_root, disc_id)
+        except OSError:
+            folders = [android_export_root(user_root, disc_id) / "packages"]
+        for folder in folders:
+            # As with an unreadable record, skip an export we cannot check.
+            with contextlib.suppress(OSError):
+                if not package_cache.has_link(user_root, folder.parent):
+                    roots.append(folder.parent)
     records = (package_cache.read_local_title_input_identity(root, disc_id)
                for root in (*roots, user_root))
     return [record for record in records if record is not None]

@@ -8788,10 +8788,22 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     }
     scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
                                   NULL, scan->build_root, "packages", name, NULL) && scan->ok;
-    char record[NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
-    snprintf(record, sizeof(record), "%s.json", name);
+    return true;
+}
+
+/* An interrupted removal can leave the import record without its package. */
+static bool player_removal_variant_record(const char *name, void *ctx) {
+    PlayerRemovalVariantScan *scan = ctx;
+    if (strncmp(name, scan->prefix, scan->prefix_length) != 0) return true;
+    const char *id = name + scan->prefix_length;
+    const char *ext = strrchr(id, '.');
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    if (!ext || strcmp(ext, ".json") != 0 || (size_t)(ext - id) >= sizeof(variant)) return true;
+    memcpy(variant, id, (size_t)(ext - id));
+    variant[ext - id] = '\0';
+    if (!nk_title_manifest_enhancement_variant_valid(variant)) return true;
     scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
-                                  NULL, scan->build_root, "imported-packages", record, NULL) && scan->ok;
+                                  NULL, scan->build_root, "imported-packages", name, NULL) && scan->ok;
     return true;
 }
 
@@ -8893,6 +8905,12 @@ bool player_app_list_game_removal(const PlayerApp *app, int game_index,
             scan.prefix_length = strlen(scan.prefix);
             if (nk_platform_dir_exists(packages_dir) &&
                 !nk_platform_list_dir(packages_dir, player_removal_variant_entry, &scan)) {
+                ok = false;
+            }
+            char records[NK_MAX_PATH];
+            if (!player_join_path(records, sizeof(records), build_root, "imported-packages") ||
+                (nk_platform_dir_exists(records) &&
+                 !nk_platform_list_files(records, player_removal_variant_record, &scan))) {
                 ok = false;
             }
             ok = scan.ok && ok;
@@ -16310,7 +16328,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     const GameRecord *game = &app->games[game_index];
-    if (android_apk && !player_app_android_export_variant(app, game_index, &target)) {
+    if (android_apk && !pinned && !player_app_android_export_variant(app, game_index, &target)) {
         player_app_set_build_refusal(app, game, false, NK_UI_STR(ADAPTER_TITLE_ENHANCEMENT_MISSING));
         return false;
     }
@@ -16675,7 +16693,7 @@ void player_app_android_export_leave_ndk(PlayerApp *app) {
     }
 }
 
-bool player_app_start_android_export(PlayerApp *app, int game_index) {
+static bool player_start_android_export(PlayerApp *app, int game_index, PlayerRebuildEntry *target) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !app->android_export.apk_path[0] || app->build_session.is_building ||
         /* android_export can hold what that download is for: nothing here may change it. */
@@ -16694,7 +16712,7 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     export_state->log_file_path[0] = '\0';
     export_state->resume_after_tools = false;
     /* The dialog shows the build, so the build card does not open. */
-    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL,
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, target,
                                              false, NULL) ||
         !app->build_session.is_building) {
         return false;
@@ -16704,6 +16722,10 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     snprintf(export_state->log_file_path, sizeof(export_state->log_file_path), "%s",
              app->build_session.log_file_path);
     return true;
+}
+
+bool player_app_start_android_export(PlayerApp *app, int game_index) {
+    return player_start_android_export(app, game_index, NULL);
 }
 
 bool player_app_build_session_is_android_export(const PlayerApp *app) {
@@ -17503,7 +17525,11 @@ static bool player_prereq_resume_build(PlayerApp *app) {
         if (app->active_view == VIEW_PREREQ_PROGRESS || app->active_view == VIEW_PREREQ_CONSENT) {
             app->active_view = VIEW_LIBRARY;
         }
-        return player_app_start_android_export(app, game_index);
+        /* Play mode may have changed while the tools were downloading. */
+        PlayerRebuildEntry target = {0};
+        target.pinned = true;
+        snprintf(target.variant, sizeof(target.variant), "%s", app->android_export.variant);
+        return player_start_android_export(app, game_index, &target);
     }
     /* The queue's build when its entry waits on this fetch with no build yet. A pending
        entry for the same game can still be built from its own page, and stays the person's. */
