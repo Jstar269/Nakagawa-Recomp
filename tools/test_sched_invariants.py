@@ -175,11 +175,13 @@ class DisplayObservationTests(unittest.TestCase):
         self.assertLess(body.index("sched_vtime_refresh()"), body.index("return s_vcount"))
 
     def test_isvblank_refresh_does_not_advance_turbo_time(self):
-        body = strip_comments(function_body(SCHED, "sched_display_is_vblank"))
-        self.assertIn(
-            "vtime_refresh()",
+        for name in ("sched_display_is_vblank", "sched_display_is_vsync"):
+            self.assertRegex(strip_comments(function_body(SCHED, name)), r"^\{\s*return display_blank_after\(\d+\);\s*\}$")
+        body = strip_comments(function_body(SCHED, "display_blank_after"))
+        self.assertRegex(
             body,
-            "sceDisplayIsVblank must sample time and latch due display edges",
+            r"^\{\s*vtime_refresh\(\);",
+            "sceDisplayIsVblank and sceDisplayIsVsync must sample time and latch due display edges",
         )
         self.assertNotIn(
             "scheduler_progress_time()",
@@ -898,7 +900,7 @@ def thread_start_callers(root):
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
     RetroAchievements frame service, Linux keep-awake request, side-by-side file opens,
-    the launcher's game-output relay and game starter, shown-picture watch,
+    the launcher's game-output relay, game starter and file check, shown-picture watch,
     texture-scaling workers, GE thread, pipeline-prewarm worker, host worker and preemption timer may
     create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
@@ -938,9 +940,9 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         # else in that file.
         source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
         self.assertEqual(win32_thread_creation_problems(source), [])
-        # The platform's thread is the launcher's output relay only: the runtime never starts
-        # one through it.
-        self.assertEqual(thread_start_callers(ROOT), ["src/core/nk_launch.c"])
+        # The platform's thread is the launcher's only: its output relay (#3750) and the check of
+        # its own files (#6172). The runtime never starts one through it.
+        self.assertEqual(thread_start_callers(ROOT), ["src/core/nk_launch.c", "src/player/player_state.c"])
 
     def test_validation_errors_of_every_thread_are_counted(self):
         """The validation layer calls back on the thread that called Vulkan. The prewarm worker

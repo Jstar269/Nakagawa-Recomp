@@ -11,7 +11,7 @@ import argparse
 import ast
 from collections import Counter
 import csv
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field as dataclass_field, replace
 import hashlib
 import io
 import json
@@ -1143,6 +1143,11 @@ class TrustedWaiverBase:
     # Why the local hooks found no merge base (#5111), or empty when they did. With no base the
     # hooks cannot tell an approved binary from a re-pinned replacement, so no waiver holds.
     unavailable: str = ""
+    # Git blob IDs for the same paths as blob_sha256, to check the index in a worktree audit.
+    blob_ids: dict[str, str] = dataclass_field(default_factory=dict)
+    # ``(path, SHA-256)`` of every binary the maintainer's trusted ledger admits (#6157), read by the
+    # local hooks only. It speaks for a path new to the base and for nothing else.
+    admitted: frozenset[tuple[str, str]] = frozenset()
 
     def holds(self, rel: str) -> bool:
         """Whether the base already has ``rel``: it carries the file, waives it or declares it."""
@@ -1397,6 +1402,82 @@ def pending_binary_refusal(rel: str, data: bytes | None) -> str | None:
     return None
 
 
+# Where the maintainer's detailed ledger is, for the local hooks (#6157). It is the variable that
+# ``make provenance-refresh`` and ``make readiness`` already read.
+TRUSTED_LEDGER_ENV = "NK_TRUSTED_LEDGER"
+# The font endings under ``assets/fonts/ui``: the only high-risk endings an admission clears locally.
+ADMITTED_FONT_SUFFIXES = (".ttf", ".otf")
+
+
+def load_admitted_binaries(ledger: Path, repo_root: Path) -> frozenset[tuple[str, str]]:
+    """``(path, SHA-256)`` of every binary that the maintainer's trusted ledger admits.
+
+    A ledger record names paths and no bytes. The bytes of an admitted binary are in the V4 policy
+    delta beside the ledger (``policy-deltas-v4/``), the document the hosted attestation asks for. An
+    entry counts when it binds bytes and its claim is still the one the ledger makes for that path.
+    Anything missing, unreadable or malformed raises ``RuntimeError``: a named ledger that cannot be
+    used must not count as no ledger. The error names a file or folder without its private location.
+    """
+    import provenance_ledger  # noqa: PLC0415  (only the maintainer's local hooks need these two)
+    import provenance_attest_verify as verifier  # noqa: PLC0415
+
+    admitted: set[tuple[str, str]] = set()
+    subject = "the ledger"
+    try:
+        # A ledger inside the audited tree would let the branch admit its own files.
+        ledger = verifier._external_input(ledger, repo=repo_root, label="trusted ledger")
+        records, _patterns, _ids = verifier.load_trusted_records(ledger.read_bytes())
+        # iterdir, because glob hides a folder that cannot be read.
+        folder = ledger.parent / PurePosixPath(provenance_ledger.POLICY_DELTA_V4_DIR).name
+        if verifier._path_is_within(folder, repo_root):
+            raise RuntimeError(f"{folder.name} leads into the repository under verification")
+        for path in sorted(item for item in folder.iterdir() if item.suffix == ".json"):
+            subject = f"the admission {path.name}"
+            document = provenance_ledger._read_policy_delta_v4_document(path.read_bytes())
+            selector = {**document, "include_added": [item["path"] for item in document["include_added"]]}
+            key = hashlib.sha256(provenance_ledger.policy_delta_v3_bytes(selector)).hexdigest()
+            if path.stem != key:
+                raise RuntimeError(f"{subject} is not stored under the name of its content")
+            for item in document["include_added"]:
+                if item["binding"] != "bytes":
+                    continue
+                try:
+                    claim = provenance_ledger.admission_claim(item["path"], records.get(item["path"]))
+                except provenance_ledger.RefreshError:
+                    continue  # the ledger no longer speaks for the path
+                if claim == item["claim"]:
+                    admitted.add((item["path"], item["sha256"]))
+    except (verifier.VerifyError, provenance_ledger.RefreshError, ValueError) as error:
+        raise RuntimeError(f"{subject}: {error}") from error
+    except OSError as error:
+        name = Path(error.filename).name if error.filename else subject
+        raise RuntimeError(f"{name} cannot be read: {error.strerror or type(error).__name__}") from error
+    return frozenset(admitted)
+
+
+def _ledger_admits(entry: GitEntry, sha256: str, content_source: str, base: TrustedWaiverBase) -> bool:
+    """Whether the trusted ledger admits exactly these bytes at this path new to ``base`` (#6157).
+
+    Only for a regular file read from the index: a worktree audit reads bytes that may not be the ones
+    a commit or a push carries. A high-risk name is never accepted here, except a font that is one only
+    by its ending: the rest of its path is held to the same list.
+    """
+    from policy_sync import is_high_risk  # noqa: PLC0415  (only a named ledger needs it)
+
+    name = entry.path
+    for suffix in ADMITTED_FONT_SUFFIXES:
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    return (
+        (entry.path, sha256) in base.admitted
+        and not base.unavailable
+        and content_source == CONTENT_INDEX
+        and entry.mode in ("100644", "100755")
+        and not is_high_risk(name)
+    )
+
+
 def _waives_extension_rule(reason: str, disp: str) -> bool:
     """Whether an ``approved_binary`` waiver, when it holds, covers this PATH finding.
 
@@ -1437,9 +1518,26 @@ def is_keystore_content(rel: str, text: str | None) -> bool:
     return PurePosixPath(rel).suffix.lower() not in KEYSTORE_MARKER_TEXT_EXEMPT
 
 
+def _guest_header_kind(prefix: bytes) -> str | None:
+    if prefix.startswith(b"\0PSF"):
+        return "PSP PSF"
+    if prefix.startswith(b"\0PBP"):
+        return "PSP PBP"
+    if prefix.startswith((b"~PSP", b"~SCE")):
+        return "encrypted PSP module"
+    if prefix.startswith(b"\x7fELF") and len(prefix) >= 20 and prefix[5] in (1, 2):
+        byte_order: Literal["little", "big"] = "little" if prefix[5] == 1 else "big"
+        if int.from_bytes(prefix[18:20], byte_order) == 8:  # EM_MIPS
+            return "MIPS ELF"
+    return None
+
+
 def _magic_kind(data: bytes | None, path: str = "") -> str | None:
     if not data:
         return None
+    guest = _guest_header_kind(data)
+    if guest:
+        return guest
     if data.startswith(b"\x7fELF"):
         return "ELF executable"
     if data.startswith(b"MZ"):
@@ -1448,10 +1546,6 @@ def _magic_kind(data: bytes | None, path: str = "") -> str | None:
         return "ZIP archive"
     if data.startswith(b"SQLite format 3\0"):
         return "SQLite database"
-    if data.startswith(b"\0PBP"):
-        return "PSP PBP"
-    if data.startswith((b"~PSP", b"~SCE")):
-        return "encrypted PSP module"
     if data.startswith(b"\x03\x02\x23\x07") or data.startswith(b"\x07\x23\x02\x03"):
         return "SPIR-V shader bytecode"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1551,15 +1645,10 @@ def _artifact_role(path: str) -> str:
 
 
 def _artifact_guest_kind(prefix: bytes) -> str | None:
-    if prefix.startswith(b"\0PSF"):
-        return "PSP PSF"
-    if prefix.startswith(b"\x7fELF") and len(prefix) >= 20 and prefix[5] in (1, 2):
-        byte_order: Literal["little", "big"] = "little" if prefix[5] == 1 else "big"
-        if int.from_bytes(prefix[18:20], byte_order) == 8:  # EM_MIPS
-            return "MIPS ELF"
-    if prefix.startswith((b"\0PBP", b"~PSP", b"~SCE")) or prefix[0x8001:0x8006] == b"CD001":
+    # A disc marker must not hide another format at the start of a showcase image.
+    if prefix[0x8001:0x8006] == b"CD001":
         return _magic_kind(prefix)
-    return None
+    return _guest_header_kind(prefix)
 
 
 def _artifact_is_pe(prefix: bytes) -> bool:
@@ -2272,7 +2361,7 @@ def _c_key_assignment_lines(code: str) -> list[int]:
     # a struct initializer nests its byte groups, so every innermost brace group of the
     # initializer is checked, not only the text up to the first closing brace.
     var_pat = re.compile(
-        r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\[[^\]]*\])*\s*=\s*(?:(?:"
+        r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\[[^\]]*\]\s*)*=\s*(?:(?:"
         r'"([0-9a-fA-F]{32})"'
         r")|(\{))",
         re.MULTILINE,
@@ -3009,17 +3098,17 @@ ADMISSION_PENDING_NOTE = (
 
 
 def admission_base_commit(ref: str, repo_root: Path) -> str:
-    """The merge base of ``HEAD`` and ``ref``; ``RuntimeError`` when there is none."""
-    if not ref.strip() or ref.startswith("-"):
-        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
-    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
-    if not base:
-        raise RuntimeError(f"HEAD and {ref} share no history")
+    """The local hooks' admission base. Raise if it cannot be read."""
+    from policy_sync import admission_base  # noqa: PLC0415
+
+    base: str | None = admission_base(repo_root, ref, env=isolated_git_env(root=repo_root))
+    if base is None:
+        raise RuntimeError(f"cannot read the admission base for {ref!r}")
     return base
 
 
 def admission_base_paths(ref: str, repo_root: Path) -> frozenset[str]:
-    """Every path of the merge base of ``HEAD`` and ``ref``: the paths the branch did not add.
+    """Every path of the admission base.
 
     Raises ``RuntimeError`` when the base cannot be read (no such ref, no common history, no commit yet); the
     caller then treats no path as pending.
@@ -3951,7 +4040,13 @@ def audit_entries_with_semantics(
     provenance_self_consistency: bool = False,
     extra_private_roots: list[str] | None = None,
     trusted_waiver_base: TrustedWaiverBase | None = None,
+    ledger_accepted: list[Finding] | None = None,
 ) -> tuple[list[Finding], list[FileSemantics]]:
+    """The findings and the semantics of every entry.
+
+    ``ledger_accepted`` receives a note for each binary that passes only because the trusted ledger
+    admits its bytes.
+    """
 
     content_source = _resolve_content_source(content_source, is_candidate_root)
     findings: list[Finding] = []
@@ -4197,8 +4292,22 @@ def audit_entries_with_semantics(
                 "fetch origin/main and run the hook again"
                 if trusted_waiver_base.unavailable else pending_binary_refusal(rel, raw_bytes)
             )
+            if pending_refusal is not None and _ledger_admits(entry, sha256, content_source, trusted_waiver_base):
+                pending_refusal = None
+                if ledger_accepted is not None:
+                    ledger_accepted.append(Finding(
+                        "BINARY_ADMITTED", rel, f"the trusted ledger admits exactly these bytes (sha256 {sha256})"))
             if pending_refusal is not None:
                 waiver_refusal = ("BINARY_NOT_ADMITTED", pending_refusal)
+        # A matching working file cannot vouch for different bytes staged for the commit.
+        if (
+            content_source == CONTENT_WORKTREE and waiver_refusal is None
+            and trusted_waiver_base is not None and trusted_waiver_base.before_admission
+            and rel in trusted_waiver_base.blob_ids
+            and entry.sha != trusted_waiver_base.blob_ids[rel]
+        ):
+            entry_findings.append(Finding("APPROVED_BINARY_CHANGED", rel,
+                                          "the staged bytes differ from the approved binary"))
         waiver_holds = waiver_claimed and waiver_refusal is None
         waiver_refused_a_finding = False
 
@@ -4781,6 +4890,7 @@ def _load_trusted_waiver_base(ref: str, source_repo: Path) -> TrustedWaiverBase:
         paths=frozenset(blob_ids),
         waivers=waivers,
         blob_sha256={path: hashlib.sha256(data).hexdigest() for path, data in read(carried).items()},
+        blob_ids={path: blob_ids[path][1] for path in carried},
         declared=frozenset(declared),
     )
 
@@ -4955,11 +5065,13 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         metavar="REF",
         default=None,
         help=(
-            "Local hooks only: for a path absent from merge-base(HEAD, REF) whose only findings say the "
+            "Local hooks only: for a path absent from the admission base whose only findings say the "
             "maintainer has not admitted it yet (" + ", ".join(sorted(ADMISSION_PENDING_CODES)) + "), report "
             "them as an ADMISSION_PENDING warning instead of failing. A high-risk name, and every other "
             "finding, stays fatal. Ignored on a hosted runner (GITHUB_ACTIONS=true). Refused with "
-            "--committed-tree and --candidate-root, the trusted and release audits"
+            "--committed-tree and --candidate-root, the trusted and release audits. With "
+            f"{TRUSTED_LEDGER_ENV} naming the maintainer's detailed ledger, a new binary also passes when an "
+            "admission beside that ledger binds exactly its path and bytes"
         ),
     )
     parser.add_argument(
@@ -5073,6 +5185,15 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
                 trusted_waiver_base = TrustedWaiverBase(
                     paths=frozenset(), waivers={}, blob_sha256={}, declared=frozenset(),
                     before_admission=True, unavailable=" ".join(str(error).split()) or "no base")
+            ledger_name = os.environ.get(TRUSTED_LEDGER_ENV, "").strip()
+            if ledger_name:
+                try:
+                    trusted_waiver_base = replace(
+                        trusted_waiver_base, admitted=load_admitted_binaries(Path(ledger_name), audit_repo_root))
+                except RuntimeError as error:
+                    print(f"publication audit failed: cannot use the trusted ledger that {TRUSTED_LEDGER_ENV} "
+                          f"names: {error}", file=sys.stderr)
+                    return 2
     manifest_path = args.manifest or (audit_root / "assets" / "release_manifest.json")
     is_exhaustive = args.candidate_tree or bool(args.manifest_out) or bool(args.csv_out) or args.public_scope
     is_cand_root = bool(args.candidate_root)
@@ -5101,6 +5222,7 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         print(f"publication audit failed: {error}", file=sys.stderr)
         return 2
 
+    ledger_accepted: list[Finding] = []
     findings, semantics = audit_entries_with_semantics(
         entries,
         manifest_path=manifest_path,
@@ -5126,7 +5248,10 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         tree_repo_root=audit_repo_root,
         extra_private_roots=args.private_root,
         trusted_waiver_base=trusted_waiver_base,
+        ledger_accepted=ledger_accepted,
     )
+    for finding in ledger_accepted:
+        print(f"{finding.code}: {finding.path}: {finding.detail}", file=sys.stderr)
     pending: list[Finding] = []
     if args.admission_pending_base is not None:
         from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)

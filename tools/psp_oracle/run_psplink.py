@@ -348,6 +348,8 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-mpeg-lifecycle": 90,
     "hle-psmf-player": 120,
     "hle-mpeg-ycbcr": 120,
+    "hle-mpeg-feed": 120,
+    "vcodec-words": 120,
     # #6094's five cases end themselves: their watchdogs allow 80, 40, 40, 20 and 60 s. Stopping one earlier
     # could leave a net library running, the menu language changed or a dialog reading its block.
     "hle-net-args": 120,
@@ -359,6 +361,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-async-pools": 90,              # its watchdog allows 60 s
     "vfpu-prefix-forms": 120,           # 489 records
     "vfpu-prefix-widths": 120,          # 468 records
+    "vfpu-prefix-rest": 120,            # 380 records
     "at3-starts": 120,                  # 434 records
     "at3-refusals": 120,                # 386 records
     "ge-signal-handlers": 120,          # 38 cells of up to half a second
@@ -1289,6 +1292,9 @@ _SERVER_OUTPUT_TAIL_LINES = 8
 # usbhostfs_pc reads shell commands on stdin; `exit` runs its exit_app, which releases the PSPLink
 # USB interface and resets the device before the process ends (psplinkusb usbhostfs_pc/main.c).
 USBHOSTFS_EXIT_COMMAND = "exit\n"
+# `-t 0` reads without a time limit. With its one-second default usbhostfs_pc drops a message that arrives as the
+# limit runs out (its euid_usb_bulk_read returns the error alone, not the bytes it got), and the PSP waits for ever.
+USBHOSTFS_DEFAULT_ARGV = ["usbhostfs_pc", "-t", "0", "{host0_root}"]
 USBHOSTFS_EXIT_TIMEOUT = 5.0
 _USBHOSTFS_NOT_RELEASED = "terminated, so the PSPLink USB interface was not released"
 
@@ -4987,8 +4993,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--usbhostfs-argv-json",
-        default='["usbhostfs_pc", "{host0_root}"]',
-        help="JSON argv template for usbhostfs_pc; supports {host0_root} and {host0_root_wsl}",
+        default=json.dumps(USBHOSTFS_DEFAULT_ARGV),
+        help="JSON argv template for usbhostfs_pc, with its `-t 0`; supports {host0_root} and {host0_root_wsl}",
     )
     parser.add_argument("--out", type=Path)
     parser.add_argument(

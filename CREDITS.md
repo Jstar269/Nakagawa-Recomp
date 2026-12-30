@@ -16,16 +16,28 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   project-written detector for silent disc loads, and its texture packs the search for a pack in the folders emulators
   keep them in and the count of its missing images. The three encryption modes of PSP saves in
   [`src/core/nk_psp_savecrypt.c`](src/core/PROVENANCE.md) are translated from its `savedata_crypto.cpp`
-  (Copyright (c) 2026 PSPRecomp contributors, Copyright (c) 2026 Yakumo contributors). Its caller-naming write
+  (Copyright (c) 2026 PSPRecomp contributors, Copyright (c) 2026 Yakumo contributors).
+  Two ideas for drawing pictures between two frames ([`src/rt/ge_interp.c`](src/rt/ge_interp.c)) come from Yakumo
+  (`frame_interpolation.cpp` and `frame_interpolation.hpp` at
+  [revision `14f14d2a`](https://github.com/TeamGDB/Yakumo/tree/14f14d2ae33c1066c7ec445b781f5eadab26787d)): use one
+  camera for the whole frame, the one most of the picture shares, and limit how far a single object may move. We wrote
+  the code ourselves and took no line.
+  Its caller-naming write
   watches, its per-entry count of interpreted instructions, its live debug commands, its confirm-button setting and its
   mapping wizard inspired Nakagawa's own; no code was taken for those. [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
   Ideas for the Vulkan renderer come from the same revision, written anew for Nakagawa's own GE rules with
   no code taken: pipelines without a discard for draws that can drop no pixel, a check of the GPU at start
   that falls back to the software renderer, and pipelines made ahead from a saved list of keys.
+  The same revision gave us ideas for checking release archives, for two kinds of code checks, and for the notes on
+  testing, packaging and Steam Input on Steam Deck. We read its
+  [ad hoc server](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/host/adhoc)
+  (GPL-3.0-or-later with the Classpath exception) only to compare how a lobby behaves.
+  [We took no code for any of this](https://github.com/Jstar269/nakagawa-recomp/issues/2575).
 - **psprecomp — sp00nznet** — MIT. Its write-watch context inspired Nakagawa's; no code was taken.
   [Upstream revision `5ca18fac`](https://github.com/sp00nznet/psprecomp/tree/5ca18fac1691a4a7b40ae683dabdf72a5703d2b8).
 - **Ridge Racer PSP Static Recomp — SpeedyJustice2** — idea only, no code taken: the power state and refresh rate
-  in a problem report.
+  in a problem report. The notes and code of its beta 1.1, 1.2 and 1.4 also led us to check replay timing at odd
+  update counts, game logic above 60 Hz, movie sound buffers and palettes in framebuffer columns 480–511.
   [Upstream revision `42f4de75`](https://github.com/SpeedyJustice2/Ridge-Racer-PSP-Static-Recomp/tree/42f4de75b3955465309557dc7007753dee1a2090).
 - **FFmpeg n4.4 — the FFmpeg developers** — LGPL-2.1-or-later. The ATRAC3 and ATRAC3+ decoder subsets in [`src/rt/atrac3p/`](src/rt/atrac3p/) and the H.264 video decoder subset in [`src/rt/h264_ffmpeg_sub/`](src/rt/h264_ffmpeg_sub/); two imported ATRAC files also carry a MIPS Technologies, Inc. BSD-3-Clause notice.
 - **pspdecrypt — John Kelley (John-K) and contributors** — GNU GPL version 3, pinned at

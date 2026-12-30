@@ -53,6 +53,13 @@ it **Showcase demo**. Games you add yourself keep using your own library
 and its package folder. The launcher still gives the runtime a writable Memory Stick folder in your user data, so the
 bundled demo folder stays read-only while saving works.
 
+If you add a copy of a demo that comes with Nakagawa, that demo's page opens. If you drop several files,
+Nakagawa counts such copies as already in your library. It compares the whole file, so a different image
+with the same disc ID gets its own card.
+
+If you added a demo in v0.1.0, its history shows on the demo's card, and your library file stays as it is.
+If your Nakagawa came without the demos, you can add and build your copy like any other game.
+
 ## Smoke evidence and limits
 
 `mingw32-make showcase-smoke` starts each package with a scripted controller press and a time limit on the process.
@@ -108,5 +115,5 @@ reports the modelled scheduler state, but its run clock is the host scheduler's 
 thread-preemption and release counters are not measured PSP behaviour yet. The profile-zero production
 ladder and its second-title checks are described under #309.
 
-PSPDEV/PSPSDK is BSD-licensed. Any demo image or package you share that contains linked PSPSDK library code must carry
+PSPSDK is BSD-licensed (BSD-3-Clause). Any demo image or package you share that contains linked PSPSDK library code must carry
 the applicable copyright and licence notice; generated build output does not replace that notice.

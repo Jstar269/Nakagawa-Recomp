@@ -60,7 +60,7 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
         o->since = now;
         o->moving = change && page != PLAYER_OPEN_OTHER &&
             (o->from == PLAYER_OPEN_START || o->from == PLAYER_OPEN_WELCOME ||
-             (o->from >= PLAYER_OPEN_SETUP && page >= PLAYER_OPEN_SETUP));
+             o->from >= PLAYER_OPEN_SETUP);
     }
     float target = page == PLAYER_OPEN_WELCOME || (page == PLAYER_OPEN_START && o->welcome);
     if (page >= PLAYER_OPEN_SETUP)
@@ -74,15 +74,22 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
     o->tick = tick;
     o->drawn = true;
     bool steps = o->from >= PLAYER_OPEN_SETUP;
-    if (reduce || now >= o->since + (steps ? 0.6 : 0.65)) o->moving = false;
+    double duration = steps ? (page == PLAYER_OPEN_LIBRARY ? 0.45 : 0.6) : 0.65;
+    if (reduce || now >= o->since + duration) o->moving = false;
     NkUiPage in = {0, 0, 1, 1, 0, 0}, out = in;
     float glide = 1;
     bool start = o->from == PLAYER_OPEN_START;
+    NkUiRect from = mark_box(w, h, start);
     if (o->moving) {
         double elapsed = now - o->since;
         in.alpha = (float)fmin(1, elapsed / 0.45);
         out.alpha = 1 - in.alpha;
-        if (!steps) {
+        if (steps && page == PLAYER_OPEN_LIBRARY) {
+            out.mark = nk_ui_child_id(FLOW_ID_TOP, 2u);
+            in.mark = nk_ui_child_id(NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x10u), 2u);
+            if (change) (void)nk_ui_element_rect(ui, out.mark, &from);
+            glide = ease(elapsed / duration, 0.4f, 0.2f);
+        } else if (!steps) {
             NkUiId top = page >= PLAYER_OPEN_SETUP ? FLOW_ID_TOP : NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x10u);
             in.mark = page == PLAYER_OPEN_WELCOME ? WELCOME_MARK : nk_ui_child_id(top, 2u);
             out.mark = WELCOME_MARK;
@@ -97,13 +104,13 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
             if (steps) out.divider = in.divider;
         } else if (start && page == PLAYER_OPEN_LIBRARY) {
             in.y = h * 0.05f * (1 - in.alpha);
-        } else if (!start) {
+        } else if (!start && !steps) {
             out.zoom += 0.04f * in.alpha;
             out.x = w * (1 - out.zoom) / 2;
             out.y = h * (1 - out.zoom) / 2;
         }
     }
-    nk_ui_pages(ui, change, out, in, mark_box(w, h, start), glide, o->level);
+    nk_ui_pages(ui, change, out, in, from, glide, o->level);
 }
 
 static void welcome_line(NkUi *ui, NkUiId id, const char *text, NkUiTextStyle style,
@@ -119,7 +126,8 @@ static void welcome_line(NkUi *ui, NkUiId id, const char *text, NkUiTextStyle st
     nk_ui_text(ui, id, text, &style);
 }
 
-PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start) {
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
+                                        const PlayerUiTitle *titles, size_t count) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0, PLAYER_UI_PRIMARY_NONE);
     NkUiRect mark = mark_box(w, h, start);
@@ -146,20 +154,35 @@ PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start) 
                          nk_ui_type(NK_UI_TYPE_BODY_L, theme->welcome_intro),
                          fminf(fminf(h * 0.065f, w * 0.036f), 40), w);
             const char *labels[] = {NK_UI_STR(WELCOME_ADD), NK_UI_STR(WELCOME_DEMO), NK_UI_STR(WELCOME_LOOK)};
+            /* The demo row uses title order, outside the sorted grid. A demo whose package
+               check still runs holds the button's place, so nothing moves under a finger. */
+            size_t demo = count;
+            for (size_t i = 0; i < count; i++) {
+                if (!titles[i].is_demo) continue;
+                if (titles[i].primary_action_enabled && titles[i].primary_action == PLAYER_UI_PRIMARY_PLAY) {
+                    demo = i;
+                    break;
+                }
+                if (demo == count && titles[i].package_state == PLAYER_UI_PACKAGE_CHECKING) demo = i;
+            }
+            int choices = demo < count ? 3 : 2;
+            int order[] = {0, demo < count ? 1 : 2, 2};
             uint32_t flags = NK_UI_BUTTON_WELCOME;
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_4);
             row.padding_top = h * 0.045f;
-            float width = 2 * row.gap;
-            for (int i = 0; i < 3; i++)
-                width += nk_ui_button_width(ui, labels[i], flags | (i ? 0 : NK_UI_BUTTON_PRIMARY));
-            int columns = width > w ? 2 : 3;
-            for (int first = 0; first < 3; first += columns) {
+            float width = (choices - 1) * row.gap;
+            for (int i = 0; i < choices; i++)
+                width += nk_ui_button_width(ui, labels[order[i]], flags | (i ? 0 : NK_UI_BUTTON_PRIMARY));
+            int columns = width > w ? choices - 1 : choices;
+            for (int first = 0; first < choices; first += columns) {
                 if (!nk_ui_begin_container(ui, WELCOME_ID_ROW + first, &row, NULL)) continue;
-                for (int i = first; i < first + columns && i < 3; i++) {
+                for (int j = first; j < first + columns && j < choices; j++) {
+                    int i = order[j];
                     if (nk_ui_button(ui, WELCOME_ID_CHOICE + i, labels[i],
                                      flags | (i ? 0 : NK_UI_BUTTON_PRIMARY))) {
                         result.kind = PLAYER_UI_ACTION_WELCOME;
                         result.choice_index = i;
+                        if (i == 1) result.title_index = demo;
                     }
                 }
                 nk_ui_end_container(ui);

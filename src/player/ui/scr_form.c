@@ -365,6 +365,14 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                                   model->logical_height > 80.0f ? model->logical_height : 800.0f,
                                   640.0f * nk_ui_text_scale(ui));
     if (inner <= 0.0f) return result;
+    /* At Larger text, put the eyebrow beside the title so the first line of help
+       still fits above the keyboard and a refusal (#4817). */
+    const NkUiLayout intro = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
+    NkUiLayout heading = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_DIALOG_GAP);
+    heading.align_y = NK_UI_ALIGN_CENTER;
+    const bool compact = nk_ui_text_scale(ui) > 1.25f &&
+                         nk_ui_begin_container(ui, FLOW_ID_FIT, &intro, NULL);
+    const bool row = compact && nk_ui_begin_container(ui, FLOW_ID_ROWS, &heading, NULL);
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
                      : model->steam_key_mode || model->steam_text_mode ? NK_UI_STR(STEAM_ART_TITLE)
@@ -383,6 +391,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         : model->first_launch ? NK_UI_STR(FORM_CHOOSE_A_NICKNAME)
                             : NK_UI_STR(FORM_CHANGE_YOUR_NICKNAME),
                     NK_UI_TYPE_TITLE, theme->paper);
+    if (row) nk_ui_end_container(ui);
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     model->ra_username_mode
                         ? NK_UI_STR(FORM_USERNAME_HELP)
@@ -400,6 +409,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_NICKNAME_FIRST_LAUNCH_HELP)
                         : NK_UI_STR(FORM_NICKNAME_EDIT_HELP),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    if (compact) nk_ui_end_container(ui);
     /* What is typed, why Done was refused and the keys stay together in view; the help above them
        scrolls. */
     const bool foot = scr_flow_foot(ui);

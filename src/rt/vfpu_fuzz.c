@@ -330,13 +330,16 @@ int main(int argc, char **argv) {
             s0.vfpuCtrl[3] = rng() & 0x3Fu;     /* VFPU_CC */
             for (int i = 4; i < 16; i++) s0.vfpuCtrl[i] = rng();
 
-            /* Keep the mixed matrix encodings at identity here. The alias sweep also tries
-             * pending prefixes and checks refusals for the unrecorded widths and overlaps. */
+            /* PSP-VFPU-PREFIX-004 covers overlaps too. Keep unrecorded encodings at identity. */
             uint32_t sub3 = (w >> 23) & 7;
             const uint32_t which = (w >> 16) & 0xF;
             const int constant_matrix = sub3 == 7 && ((w >> 21) & 0x1F) == 28 &&
                                         (which == 3u || which == 6u || which == 7u);
-            if (top == 0x3c && sub3 != 0 && !constant_matrix) {
+            const unsigned width = 1u + ((w >> 7) & 1u) + ((w >> 14) & 2u);
+            const int transform = sub3 >= 1 && sub3 <= 3 && (width == sub3 || width == sub3 + 1);
+            const int columns = width >= 2 && (sub3 == 4 || (w >> 21 == 0x79c && !which));
+            /* Alternate with plain inputs so the direct matrix code also runs. */
+            if (top == 0x3c && (!(t & 1) || (sub3 != 0 && !constant_matrix && !transform && !columns))) {
                 s0.vfpuCtrl[0] = 0xe4; s0.vfpuCtrl[1] = 0xe4; s0.vfpuCtrl[2] = 0;
             }
             /* A swizzle outside an unpack or a pair pack replays an earlier prefix-unit

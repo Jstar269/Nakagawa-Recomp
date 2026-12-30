@@ -1534,7 +1534,8 @@ class TitleCodegenPlanTests(unittest.TestCase):
             game_elf.write_bytes(elf_bytes)
             observed: list[tuple[Path, Path, bytes, bytes]] = []
 
-            def inspect_staged_inputs(_manifest, staged_elf, *_args):
+            def inspect_staged_inputs(_manifest, staged_elf, *_args, cheat_variant):
+                self.assertFalse(cheat_variant)
                 staged_manifest = Path(_manifest_path_seen[0])
                 staged_executable = Path(staged_elf)
                 observed.append((staged_manifest, staged_executable,
@@ -2080,6 +2081,50 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     cheat_patch=patch, enhancement_package_path=manifest_path,
                 )
 
+    def test_cheat_caves_in_loaded_prx(self) -> None:
+        # Synthetic PRX. src/rt/cheats.c (CHEATS_PSP_IMAGE_BASE) and nk_cheats.h give the bases.
+        import hashlib
+        from import_fixtures import _elf
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            elf, patch = root / "stock.elf", root / "patch.ini"
+            base = 0x08804000
+            segment = struct.pack("<3I", 0x03E00008, 0, 0) * 3 + bytes(52)
+            stock = _elf(segment, 36, e_type=0xFFA0, base_vaddr=0, extra_sections=[(b".text", 0, 8)])
+            elf.write_bytes(stock)
+            patch.write_text(f"# sha256 {hashlib.sha256(stock).hexdigest()}\n_C1 Two caves\n"
+                             "_L 0x20004000 0x0A201003\n_L 0x2000400C 0x0A201006\n"
+                             "_L 0x2000401C 0x24020009\n")
+            spans = [{"start": base + i, "end": base + i + 8} for i in (12, 24)]
+            self.synthetic["executable"].update(base=base, entry=base, extra_executable_spans=spans)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(self.synthetic))
+            out = root / "variant"
+            title_codegen_plan.build_package(
+                self.synthetic, manifest_path=manifest, game_elf=elf, aot_stage=True,
+                output_dir=out, cheat_patch=patch, python_command=sys.executable,
+            )
+            generated = (out / "synthetic_recomp.c").read_text()
+            for span in spans:
+                self.assertIn(f"sr_exec_span_register({span['start']:#010x}u, {span['end']:#010x}u)", generated)
+            self.assertEqual(struct.unpack_from("<I", (out / "synthetic_image.bin").read_bytes(), 28)[0], 0x24020009)
+            self.assertEqual(elf.read_bytes(), stock)
+            staged, _ = title_codegen_plan._patch_code(elf, patch, self.synthetic["executable"], root)
+            _, summary, _, _ = title_codegen_plan._make_input_images(
+                self.synthetic, staged, None, None, set(), cheat_variant=True)
+            self.assertEqual(summary["executable_regions"], 3)
+            moved = dict(self.synthetic["executable"], base=0x08810000)
+            with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, "PSP load address"):
+                title_codegen_plan._patch_code(elf, patch, moved, root)
+            spans[1]["end"] = base + len(segment) + 4
+            manifest.write_text(json.dumps(self.synthetic))
+            with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, "file-backed"):
+                title_codegen_plan.build_package(
+                    self.synthetic, manifest_path=manifest, game_elf=elf,
+                    output_dir=root / "bad", cheat_patch=patch,
+                )
+
     def test_extra_spans(self) -> None:
         manifest = copy.deepcopy(self.synthetic)
         manifest["executable"] = dict(manifest["executable"])
@@ -2435,6 +2480,33 @@ class WorkFolderTests(unittest.TestCase):
         self.assertFalse(title_codegen_plan._make_unsafe(seen[0].as_posix()))
         self.assertFalse(seen[0].parent.exists())
         self.assertEqual(self.notes(data), [])
+
+    def test_linux_package_refuses_old_tools_before_codegen(self) -> None:
+        # docs/SETUP.md. Reaching the cache lookup means both tools passed preflight.
+        reached_cache = title_codegen_plan.PackageRouteError("CACHE_PROBE", "reached cache")
+        manifest = ROOT / "assets" / "titles" / "synthetic.json"
+        elf = self.root / "game.elf"
+        elf.write_bytes(b"fixture")
+        for linux, target, make, gcc, need in (
+                (True, "host", "3.82", "11.2.0", "GNU Make 4.0"),
+                (True, "host", "4.3", "4.8.5", "GCC 4.9"),
+                (True, "host", "3.99", "4.9.0", "GNU Make 4.0"),
+                (True, "host", "4.0", "4.9.0", None),
+                (False, "host", "3.82", "4.8.5", None),
+                (True, "android", "3.82", "4.8.5", None)):
+            with self.subTest(linux=linux, target=target, make=make, gcc=gcc), mock.patch.dict(os.environ, CC="gcc"), \
+                    mock.patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
+                    mock.patch.object(package_cache, "android_sdl3_library_sha256", return_value="a" * 64), \
+                    mock.patch.object(title_codegen_plan, "_make_input_images", return_value=([], {}, [], [])), \
+                    mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      side_effect=[("make", f"GNU Make {make}"), ("gcc", f"gcc (GNU) {gcc}")]), \
+                    mock.patch.object(title_codegen_plan, "_cache_key_for_build", side_effect=reached_cache):
+                with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, need or "reached cache") as error:
+                    title_codegen_plan.build_package(
+                        title_manifest.load_manifest(manifest), manifest_path=manifest, game_elf=elf,
+                        output_dir=self.root / "package", game_name="synthetic", target=target)
+                self.assertEqual(error.exception.code, "PACKAGE_TOOLCHAIN_MISSING" if need else "CACHE_PROBE")
 
     def test_the_linux_library_check_gets_a_build_folder_make_can_read(self) -> None:
         import nk_doctor_checks

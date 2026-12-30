@@ -17,15 +17,15 @@ Experimental ones for Linux x64 and Android arm64.
 | Exists | Linux x64 | Experimental | Runtime and player, built and tested in hosted CI. A player archive for glibc 2.39 or newer is Experimental: one title was imported, built and run through its scripted route from a test build of the archive, on Ubuntu 24.04 under WSL 2 without a display or a graphics card, and a window, a graphics card, sound and controllers on a real desktop are unreported ([install and what to check](SETUP.md#linux-x64-archive-experimental)). For development see [Linux development](LINUX_DEVELOPMENT.md). |
 | Untested | Steam Deck (SteamOS, x86_64 Linux) | None | The Linux x64 build is expected to apply, but no device result exists yet. |
 | In progress | Android arm64 | Experimental | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
-| In progress | New Nintendo 3DS Lite | None | Separate static homebrew build. The public gu-cube with the software GE has run once on a physical New 3DS, at `52ee761ed` ([#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) records the run). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
+| In progress | New Nintendo 3DS Lite | None | Separate static homebrew build. The public gu-cube ran on a New 3DS in [#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) and [#5643](https://github.com/Jstar269/Nakagawa-Recomp/pull/5643). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
 | Exists | Linux arm64 | None | Runtime only: the [Linux arm64 canary](CI.md#linux-arm64-canary), which runs nightly and on manual runs, builds and runs the native core tests, the FPU conversion and H.264 media selftests and the headless display smoke on an arm64 runner. It does not block a merge. No Linux arm64 player release. Still planned: reuse the Linux providers on Raspberry Pi 4/5 and ARM handhelds, and qualify OpenGL ES presentation independently of hardware GE. |
 | Planned | Windows ARM64 | None | Reuse Win32 providers. Validate the calling convention, PE machine and arm64 dependencies. |
 | Planned | macOS arm64 and x86_64 | None | Reuse POSIX/SDL3. Qualify MoltenVK portability or GL on each architecture through a dedicated hosted CI change. |
 | Planned | Nintendo Switch homebrew | None | devkitA64/libnx adapter, initially with software GE and a statically linked showcase. |
 | Planned | PS Vita homebrew | None | VitaSDK adapter. Prove the 32-bit ABI, memory budget and software GE showcase. |
 | In progress in the iOS lane | iOS sideloading | None | First candidate is iPod touch (7th generation, A10 Fusion, about 2 GB RAM, iOS 15). The sixth generation is arm64 and ends on iOS 12. Start with a signed source-owned showcase and measure device memory. See [issue #3489](https://github.com/Jstar269/Nakagawa-Recomp/issues/3489). |
-| Planned, design only | tvOS sideloading | None | Establish the tvOS app lifecycle, signed-code route and storage contract before bring-up. |
-| Planned, design only | Xbox Dev Mode | None | Establish sandbox and lifecycle requirements before choosing build and presentation routes. |
+| Planned, design only | tvOS sideloading | None | [Signed Apple TV showcase](#tvos). Durable local saves remain open. |
+| Planned, design only | Xbox Dev Mode | None | [Packaged x64 showcase](#xbox-dev-mode) on a development console. |
 | Planned, design only | WebAssembly | None | Account for browser scheduling, persistent storage, memory and workers. Coordinate with the WebAssembly lane. |
 
 Big-endian Wii, Wii U, GameCube, PS3 and Xbox 360 are excluded because the
@@ -102,6 +102,73 @@ app and runtime with Xcode on macOS. A first frame through software GE and
 SDL3's Metal presentation would establish device launch and frame presentation.
 Track memory headroom on the device. Keep Vulkan through MoltenVK as a
 separate acceleration check.
+
+## Two proposed hosts
+
+These are design notes for [#3688](https://github.com/Jstar269/Nakagawa-Recomp/issues/3688).
+Neither port exists. The routes below assume local development on the developer's own device.
+They make no claim about distribution, store approval or legal rights. Both designs use one
+call to `sr_runtime_run` per process ([recomp.h](../src/rt/recomp.h)). Resume the same worker after a
+pause. Check that the host can handle the runtime's exit paths before trying a second launch.
+
+### tvOS
+
+- **Build and load.** Share the iOS build work in [#3489](https://github.com/Jstar269/Nakagawa-Recomp/issues/3489).
+  Use Xcode on a Mac with a [development profile](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
+  for the app ID, signing certificate and registered Apple TV. Apple requires
+  [signed executable code](https://support.apple.com/guide/security/app-code-signing-process-sec7c917bf14/web).
+  Compile the translated C for arm64 and link it into the app before signing. Changing the
+  program means rebuilding, signing and installing again. No JIT or code loaded from cache.
+- **Start and suspend.** On [UIKit activation](https://developer.apple.com/documentation/uikit/managing-your-app-s-life-cycle),
+  open the display and start `sr_runtime_run` on a worker. On loss of focus pause guest time,
+  silence audio and release held buttons. Finish pending writes and stop Metal submissions
+  before suspension. On return restore the drawable, audio and pad and reset the host clock
+  baseline. After termination start cold.
+- **Memory and files.** Measure peak memory and headroom on each model with guest RAM,
+  code, stacks and frame buffers live. Drop rebuildable textures under
+  [memory pressure](https://developer.apple.com/documentation/xcode/reduce-terminations-in-your-app) and refuse a run that cannot fit.
+  Bundle the demo read-only. Apple's [tvOS storage guide](https://developer.apple.com/library/archive/documentation/General/Conceptual/AppleTV_PG)
+  reserves only a small defaults store for preferences. The system can purge cached files
+  between runs. Test a cold launch with an empty cache. Keep Memory Stick saves unavailable
+  until a durable offline route survives that test. Never upload saves.
+- **First picture.** Show the public PSPSDK `gu-cube` through software GE and an SDL3 window
+  with [Metal presentation](https://developer.apple.com/documentation/metal/onscreen-presentation). Map a [full gamepad](https://developer.apple.com/documentation/gamecontroller/gcextendedgamepad)
+  to PSP controls. Keep the remote for menus and check disconnect and reconnect.
+  Feed [AVAudioSourceNode](https://developer.apple.com/documentation/avfaudio/avaudiosourcenode)
+  from `sr_audio_host_pull_frames` and test an interruption.
+
+### Xbox Dev Mode
+
+- **Build and load.** Use Microsoft's [Developer Mode setup](https://learn.microsoft.com/en-us/windows/uwp/xbox-apps/getting-started)
+  to activate a console through Partner Center. Sign in on the console and pair it with
+  Visual Studio on Windows. Build an x64 UWP app and
+  [sign the test package](https://learn.microsoft.com/en-us/windows/msix/package/sign-app-package-using-signtool)
+  with a certificate matching its manifest publisher. Verify deployment on that console.
+  [Packaged library loading](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-loadpackagedlibrary)
+  searches the package and declared dependencies. Link the translated C into the app and
+  redeploy for each change. Do not launch a desktop child process or load DLLs from saves.
+- **Start and suspend.** On [UWP activation](https://learn.microsoft.com/en-us/windows/uwp/launch-resume/app-lifecycle)
+  start `sr_runtime_run` on a worker once the window is ready. On suspension pause guest time, release
+  input, stop sound and finish pending writes within the deferral deadline. Trim graphics
+  resources. On resume check for a lost device, rebuild surfaces, reopen audio and controllers
+  and rebase host time. A terminated app starts cold.
+- **Memory and files.** Microsoft's [foreground limits](https://learn.microsoft.com/en-us/Windows/uwp/xbox-apps/system-resource-allocation)
+  list 1 GB for apps and 5 GB for games. Plan for the app budget. Check `MemoryManager`
+  outside the debugger with guest RAM, code, stacks and textures allocated. Refuse a run
+  that exceeds the reported limit. Keep the package read-only and contain the Memory Stick
+  under [local app data](https://learn.microsoft.com/en-us/windows/apps/develop/data/store-and-retrieve-app-data).
+  Test full storage, restart and update. Uninstall removes this data.
+- **First picture.** Upload software GE's `gu-cube` to a Direct3D 11 texture at feature level
+  10.1 on Xbox One. Map [Gamepad](https://learn.microsoft.com/en-us/windows/uwp/gaming/gamepad-and-vibration)
+  buttons and sticks, including removal while pressed. Feed the same host audio pull to
+  [XAudio2](https://learn.microsoft.com/en-us/windows/uwp/gaming/working-with-audio-in-your-directx-game) and test restart.
+
+For each host follow [Adding a platform](#adding-a-platform). Record revision, tools, target ABI,
+model, OS, peak memory and pass, failure or skip per test. Keep simulator, build-host and device
+results separate. On device compare the same 480×272 cube frame with the software reference,
+inspect the displayed crop and orientation and repeat after suspend. Use separate synthetic
+tests for button edges, stereo sample order, underruns and a save read back after relaunch.
+Check that time away adds no guest ticks. Report counts and frame hashes without private logs.
 
 ## Build contract
 

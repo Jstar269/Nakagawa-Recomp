@@ -280,9 +280,10 @@ class TestRouting(unittest.TestCase):
     def test_a_build_file_or_script_no_test_covers_is_not_run_by_name(self) -> None:
         """Failing-before (#5963): only Python tooling files were named, so a change to a Make fragment
         or a PowerShell tool chose no test and ended OK with no word about it."""
+        # The Android app's files are no longer among them: ANDROID_TESTS selects their tests (#5498).
         unseen = ["Makefile", "mk/smoke_gates.mk", "tools/manager.ps1", "CMakeLists.txt",
-                  ".devcontainer/Dockerfile", "android/app/build.gradle.kts", ".github/workflows/ci.yml",
-                  "android/app/gone.c", "third_party/shade.comp", "mk/test_gone.py"]
+                  ".devcontainer/Dockerfile", ".github/workflows/ci.yml",
+                  "third_party/shade.comp", "third_party/gone.c", "mk/test_gone.py"]
         reported = ["docs/a.md", "PUBLIC_EXPORT.json", "assets/public_provenance_ledger.json",
                     "assets/public_source_profile.json", "src/rt/unit.c", "src/rt/unit.h"]
         with tempfile.TemporaryDirectory() as scratch:
@@ -422,6 +423,21 @@ class TestRouting(unittest.TestCase):
         for path in ("docs/PLATFORMS.md", "docs/RELEASE_NOTES_v0.0.4.md", "docs/RELEASE_NOTES_v9.9.9.md"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+
+    def test_an_android_app_change_selects_the_android_tests(self) -> None:
+        """Failing-before (#5498): a change to only TitleLibrary.java selected no module, so contrib-check
+        and the quick run both passed it without the tests that compile it."""
+        java = "android/app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java"
+        self.assertTrue((ROOT / java).is_file())
+        both = ["tools.test_android_build", "tools.test_android_toolchain"]
+        for path, expected in ((java, both), ("android/app/src/main/AndroidManifest.xml", both[:1]),
+                               ("android/app/build.gradle.kts", both[:1])):
+            with self.subTest(path=path):
+                self.assertEqual(contrib_check.python_test_modules([path]), expected)
+                self.assertEqual(contrib_check.ci_paths.classify([path])["run_python"], "true")
+        for path in ("androidx/Other.java", "docs/android/Other.java"):
+            with self.subTest(refused=path):
+                self.assertNotIn(both[0], contrib_check.python_test_modules([path]))
 
     def test_a_document_change_selects_the_tests_that_read_it(self) -> None:
         """Failing-before (#3361): hosted CI runs the Python suite for a document a tools
@@ -1664,7 +1680,9 @@ class TestSourceFileTestSelection(unittest.TestCase):
         for path in ("src/rt/zz_new_unit.c", "src/player/zz_new.c", "src/core/sub/zz_new.h"):
             with self.subTest(path=path):
                 self.assertLessEqual(guards, set(contrib_check.python_test_modules([path])))
-        self.assertFalse(guards & set(contrib_check.python_test_modules(["tests/native/zz_new_selftest.c"])))
+        # Of these only tools.test_failure_codes reads the native tests: the PSP records they cite have a row.
+        self.assertEqual(guards & set(contrib_check.python_test_modules(["tests/native/zz_new_selftest.c"])),
+                         {"tools.test_failure_codes"})
         # tools/test_dispatch_fatal_policy.py walks src/rt and src/core through one loop name, and names
         # neither new file (second review of #3706: only its flat src/rt/*.c glob was seen).
         for path in ("src/core/zz_new.c", "src/core/sub/zz_new.h", "src/rt/zz_new.h", "src/rt/sub/zz_new.c"):
@@ -5066,6 +5084,7 @@ class TestStrictCompileOnUnchangedMain(unittest.TestCase):
         "tests/native/domain_mode_selftest.c",
         "tests/native/ge_patch_tess_selftest.c",
         "tests/native/nkstate_selftest.c",
+        "tests/native/psmf_media_selftest.c",
         "tests/native/videocodec_selftest.c",
         "tests/native/hle_thread_selftest.c",
         "tests/native/sched_selftest.c",

@@ -330,6 +330,13 @@ typedef enum {
     MODULE_LIBRARY_STRONG
 } ModuleLibraryKind;
 
+/* Keep the old host_served values in saved module records. */
+typedef enum {
+    MODULE_EXPORTS_OTHER = 0,
+    MODULE_EXPORTS_HOST = 1,
+    MODULE_EXPORTS_MEDIA
+} ModuleExports;
+
 typedef struct {
     uint32_t uid;
     char path[256];
@@ -347,12 +354,11 @@ typedef struct {
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module
-     * is optional and absent, so host HLE serves it). `host_served` records that host HLE
-     * implements one of its named exports. `gp` is the module's own $gp, which its entry
+     * is optional and absent, so host HLE serves it). `gp` is the module's own $gp, which its entry
      * points run with, as the kernel starts a module; a module the manifest places at a
      * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
-    int host_served;
+    ModuleExports exports;
     uint32_t gp;
     const SrModuleCode *code;
     /* `library_passed_over`: the last start left the weak library to the instance of this module
@@ -1245,6 +1251,7 @@ extern uint32_t s_heap;
 extern uint32_t sr_last_alloc_addr;
 void user_partition_init(void);
 extern Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
+uint32_t user_partition_size(void);
 uint32_t user_partition_top(void);
 uint32_t partition_gap_bytes(uint32_t *largest);
 extern int s_nblocks;
@@ -1297,6 +1304,7 @@ void sreg_ensure_loaded(void);
 void sreg_note_placeholder_read(int node, const char *caller);
 extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
+uint32_t hle_note_error(const char *name, uint32_t value, uint32_t error);
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
 uint32_t hle_wait_refused(void);   /* 0 when a call may wait here, else the PSP's refusal (hle.c) */
 const char *hle_import_name(uint32_t nid);
@@ -1320,6 +1328,7 @@ int hle_utility_inet_modules_loaded(void);
 /* sceReg handles (hle_system.c): closed at LoadExec; the registry stays. */
 void hle_sysreg_loadexec_reset(void);
 void sr_hle_umd_loadexec_reset(void);  /* LoadExec: drop the UMD callback, drive at entry state */
+void hle_display_loadexec_reset(void); /* LoadExec: the line count without an offset, resume mode 0 */
 void hle_font_loadexec_reset(void);    /* LoadExec: drop the old program's sceFont libraries and fonts */
 int sr_hle_test_net_inited(void);
 uint32_t sr_hle_test_net_pool_uid(void);
@@ -1371,6 +1380,7 @@ extern PrxImage s_prx_images[HLE_MAX_LOADED_MODULES];
 extern unsigned s_prx_image_count;
 extern atomic_int s_prx_started_count;
 void mark_module_started(uint32_t entry);
+uint32_t hle_cosim_export(uint32_t nid);
 extern SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
 extern unsigned s_var_export_count;
 extern SrVarLink s_var_links[SR_VAR_LINK_MAX];
@@ -1685,6 +1695,7 @@ void hle_state_sample_close(void);
 void hle_debug_commands_vblank(uint32_t vcount);
 void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
+uint32_t ge_subintr(CpuState *s, int release);
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
 int ge_signal_masked_pending(void);
 void ge_signal_deliver_masked(CpuState *s);

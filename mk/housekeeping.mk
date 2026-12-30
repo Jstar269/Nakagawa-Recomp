@@ -247,7 +247,10 @@ compile: shader-verify $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATR
 	$(file >$(LINK_OBJECTS_RSP),$(subst \,/,$(LINK_OBJECTS)))
 	$(CC) $(CFLAGS) $(LDFLAGS) $(LINK_MAP_ARG) $(REPRODUCIBLE_LINK_FLAG) $(TITLE_LINK_FLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(TITLE_OUTPUT) \
 		@$(LINK_OBJECTS_RSP) \
-		$(LIBS)
+		$(patsubst -lSDL3,$(NK_SDL_GAME_LINK),$(LIBS))
+ifeq ($(NK_TARGET_OS)-$(SDL3_TTF_AVAILABLE),windows-yes)
+	"$(PYTHON)" tools/stage_runtime_dlls.py --target "$(BUILD_DIR)" --no-notices --refresh
+endif
 	$(ASSET_COPY_STEP)
 	@"$(PYTHON)" -c "print('Build finished: $(TITLE_OUTPUT)')"
 

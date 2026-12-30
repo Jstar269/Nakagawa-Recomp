@@ -30,8 +30,9 @@ With ``--start-disc`` (a synthetic disc image), the installed player is also sta
 person's is beside it (#5733): ``--version``, ``--help`` and ``--stage-only``, in the install folder and in a copy
 of it below a name with a space and accented letters. Its environment is made from nothing, with only Windows' own
 folders on ``PATH``, so a DLL missing from the package is missing there too. The copy then loses its ``SDL3.dll``
-and must fail to start, which proves that no other folder supplies one. ``--start-only <folder>`` runs that part
-alone on any folder that holds ``bin/``, such as an unzipped release: it installs nothing and touches no user data.
+and must refuse to start by the player's own check (#6168), which shows that this check sees a failed start.
+``--start-only <folder>`` runs that part alone on any folder that holds ``bin/``, such as an unzipped release: it
+installs nothing and touches no user data.
 
 WARNING: it plants and removes marker files in the real ``%LOCALAPPDATA%\\Nakagawa`` folders, and writes the real
 per-user uninstall entry, Start-menu shortcut and Desktop shortcut while it runs, because the installer uses those
@@ -466,8 +467,10 @@ def _hold_open(path: Path):
 WINDOWS_PATH_FOLDERS = ("System32", "", "System32\\Wbem", "System32\\WindowsPowerShell\\v1.0")
 #: A folder name as a person's own may be: a space and accented letters.
 ACCENTED_FOLDER = "Ren\u00e9e \u00c9t\u00e9"
-#: The DLL the player imports that the control takes away.
+#: The DLL that the control takes away. The player loads it itself, names it and ends with its own exit code
+#: (``NK_LAUNCH_EXIT_SDL`` in ``src/core/nk_launch.h``, #6168); Windows ends it with DLL_NOT_FOUND for any other.
 CONTROL_DLL = "SDL3.dll"
+CONTROL_EXIT = 10
 DLL_NOT_FOUND = 0xC0000135
 #: Exit codes Windows gives a program that never reached its own code, or crashed; it prints nothing for them.
 WINDOWS_EXIT_MEANINGS = {
@@ -492,7 +495,8 @@ def windows_only_environment(system_root: str, home: Path) -> dict[str, str]:
     """A started player's whole environment: Windows' own folders on ``PATH`` and every user folder under ``home``.
 
     It is made from nothing, never from this process's environment less an entry, so nothing the build machine
-    sets can reach the player. ``SDL_VIDEODRIVER`` is the no-window driver of the staging smoke."""
+    sets can reach the player. ``SDL_VIDEODRIVER`` is the no-window driver of the staging smoke, and with
+    ``SR_WINDOW_HIDDEN`` the player prints a message instead of opening a box that nobody would close."""
     root = system_root.rstrip("\\")
     return {
         "SystemRoot": root,
@@ -507,6 +511,7 @@ def windows_only_environment(system_root: str, home: Path) -> dict[str, str]:
         "TEMP": str(home / "AppData" / "Local" / "Temp"),
         "TMP": str(home / "AppData" / "Local" / "Temp"),
         "SDL_VIDEODRIVER": "offscreen",
+        "SR_WINDOW_HIDDEN": "1",
     }
 
 
@@ -582,15 +587,16 @@ def check_player_starts(folder: Path, disc: Path, temp: Path) -> list[str]:
         problems = start_problems(folder, disc, plain_home) + start_problems(copy, accented_disc, accented_home)
         if problems:
             raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: " + "; ".join(problems))
-        # The control: without one DLL the same start must fail, for that reason. If it does not, the player
-        # finds that DLL outside its folder and the starts above prove nothing about the package.
+        # The control: without SDL3.dll the same start must fail, by the player's own check and with its exit
+        # code. If it does not, this check can't tell a failed start and the starts above prove nothing. The
+        # player looks for that file only beside itself, so the control says nothing about other folders.
         (copy / "bin" / CONTROL_DLL).rename(copy / "bin" / f"{CONTROL_DLL}.away")
-        code, _ = _start_player(copy, ["--version"], accented_home)
-        if code is None or code & 0xFFFFFFFF != DLL_NOT_FOUND:
+        code, output = _start_player(copy, ["--version"], accented_home)
+        if code != CONTROL_EXIT or CONTROL_DLL not in output:
             ended = "it did not end in time" if code is None else explain_exit(code)
             raise build_installer.InstallerError(
-                f"INSTALLER_START_CONTROL_FAILED: without {CONTROL_DLL} the player must end with "
-                f"{explain_exit(DLL_NOT_FOUND)}, but: {ended}")
+                f"INSTALLER_START_CONTROL_FAILED: without {CONTROL_DLL} the player must name it and end with "
+                f"{explain_exit(CONTROL_EXIT)}, but: {ended}: {output.strip()[-2000:] or 'no output'}")
     finally:
         shutil.rmtree(accented, ignore_errors=True)
         shutil.rmtree(plain_home, ignore_errors=True)

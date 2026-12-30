@@ -131,8 +131,8 @@ values as a guide for the launcher only.
 - **Text size.** *Settings > Accessibility > Text size* makes the launcher's text Standard (100%), Large (125%) or
   Larger (150%) without growing the rest of the layout, in any window size. Most controls keep their size, a few
   grow to hold their text (see Targets, above), and the screens make room for the text: columns widen, rows of
-  buttons wrap, the Library shows fewer, wider cards, and a page or card that no longer fits between the bars
-  scrolls. It is saved as `text_size` in `settings.json` (100, 125 or 150). The in-game overlay keeps its own text
+  buttons wrap, disc checks grow to show each sentence, the Library shows fewer, wider cards, and a page or
+  card that no longer fits between the bars scrolls. The size is saved as `text_size` in `settings.json` (100, 125 or 150). The in-game overlay keeps its own text
   at 100%.
 - **High-contrast focus.** *Settings > Accessibility > Contrast* draws the focus ring in white between black
   lines, so it shows on any background. Automatic, the default, turns it on while Windows uses a contrast theme. It

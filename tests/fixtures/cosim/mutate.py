@@ -112,7 +112,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "skip delay slot",
         [(
             "            SrGuestInterpResult delay_result = execute_noncontrol(\n"
-            "                s, pc + 4u, delay_opcode, &delay_store_address, "
+            "                s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, "
             "&delay_store_size, fault);\n",
             "            SrGuestInterpResult delay_result = SR_GUEST_INTERP_AOT_HANDOFF;\n",
             1,
@@ -176,12 +176,12 @@ MUTANTS: tuple[Mutant, ...] = (
         "wrong-branch-target",
         "incorrect branch target",
         [(
-            # Six decoders share this expression: beq/bne and their likely
-            # forms, blez/bgtz, blezl/bgtzl, bltz/bgez/bltzal/bgezal,
-            # bltzl/bgezl, and the bc1 group.
+            # Five decoders share this expression: beq/bne and their likely
+            # forms, blez/bgtz, the bltz/bgez group with its linking and
+            # likely forms, blezl/bgtzl, and the bc1 and bv group.
             "        out->target = pc + 4u + (sign_extend_16(opcode) << 2);",
             "        out->target = pc + 8u + (sign_extend_16(opcode) << 2);",
-            6,
+            5,
         )],
     ),
     Mutant(
@@ -356,10 +356,11 @@ MUTANTS: tuple[Mutant, ...] = (
         "codegen-likely-slot-always-runs",
         "GENERATOR: a not-taken branch-likely still runs its delay slot",
         [(
-            # In-body labels, entry crossings of split bodies, and foreign targets.
+            # Linking branches, in-body labels, entry crossings of split bodies, and
+            # foreign targets.
             "        if is_likely(w):\n",
             "        if False and is_likely(w):\n",
-            3,
+            4,
         )],
         target="generator",
     ),

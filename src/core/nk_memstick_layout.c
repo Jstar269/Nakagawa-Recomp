@@ -3133,7 +3133,7 @@ static NkMemstickCollisionResult move_read_progress(const char *path, const char
         if (!valid) read = NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     }
     free(bytes);
-    return read == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ? NK_MEMSTICK_COLLISION_COPIED : read;
+    return read;
 }
 
 /* Where the unit's copy is: Memory Stick.moving, or Kept copies/<slot>. */
@@ -3244,8 +3244,10 @@ NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root
 static NkMemstickCollisionResult move_load_progress(const char *directory, const char *hash,
                                                      const NkMemstickSavePlan *plan, size_t *next) {
     char checkpoint[NK_MAX_PATH];
-    return layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint)
-        ? move_read_progress(checkpoint, hash, plan, next) : NK_MEMSTICK_COLLISION_IO;
+    if (!layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint)) return NK_MEMSTICK_COLLISION_IO;
+    /* Only the checkpoint is optional. Even an empty move needs its promotion record. */
+    NkMemstickCollisionResult read = move_read_progress(checkpoint, hash, plan, next);
+    return read == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ? NK_MEMSTICK_COLLISION_COPIED : read;
 }
 
 /* Read every old folder, and every copy the log counts as done, against the plan. */
@@ -3643,7 +3645,8 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
         NkMemstickCollisionResult result = move_resume_plan(paths, plan, directory, hash,
                                                             0u, &complete);
         if (result != NK_MEMSTICK_COLLISION_COPIED || !complete) {
-            const char *name = result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
+            const char *name = result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE
+                ? "MIGRATION_SOURCE_UNREADABLE" : result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
                 ? "MIGRATION_SOURCE_CHANGING" : result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT
                 ? "MIGRATION_DESTINATION_CONFLICT" : result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED
                 ? "MIGRATION_JOURNAL_DAMAGED" : result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
@@ -4432,25 +4435,41 @@ static bool move_stage_choice(const NkMemstickPaths *paths, const NkMemstickPlan
     return false;
 }
 
+static const char *move_read_error(NkMemstickCollisionResult result) {
+    if (result == NK_MEMSTICK_COLLISION_JOURNAL_MISSING) return "MIGRATION_JOURNAL_MISSING";
+    if (result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED) return "MIGRATION_JOURNAL_DAMAGED";
+    return "MIGRATION_PLAN_IO";
+}
+
 bool nk_memstick_review_move(const NkMemstickPaths *paths, NkMemstickMoveReview *review,
                              bool remove_old, NkMemstickReplacement *swap) {
     NkMemstickLayout layout;
-    if (nk_memstick_layout_read(paths->saves, &layout, NULL, 0u) != NK_MEMSTICK_LAYOUT_OK)
+    review->error_code = NULL;
+    NkMemstickLayoutResult read = nk_memstick_layout_read(paths->saves, &layout, NULL, 0u);
+    if (read != NK_MEMSTICK_LAYOUT_OK) {
+        review->error_code = nk_memstick_layout_result_code(read);
         return false;
+    }
     NkMemstickSavePlan plan = {0};
     NkMemstickMoveReview now = {0};
     char directory[NK_MAX_PATH], marker[NK_MAX_PATH];
     size_t sealed;
-    bool ok = layout.state == NK_MEMSTICK_STATE_READY && unit_plain_directory(paths->stick) &&
-              move_load_plan(paths, directory, &plan, now.hash) == NK_MEMSTICK_COLLISION_COPIED &&
-              plan.complete_legacy_scope && layout_join(directory, SAVEDATA_MOVE_PROMOTION, marker) &&
-              !nk_platform_path_missing(marker) &&
-              move_read_progress(marker, now.hash, &plan, &sealed) == NK_MEMSTICK_COLLISION_COPIED &&
-              sealed == plan.unit_count;
-    if (!ok || ((remove_old || swap) && strcmp(now.hash, review->hash))) {
-        ok = false;
+    bool ok = false;
+    if (layout.state != NK_MEMSTICK_STATE_READY || !unit_plain_directory(paths->stick)) goto done;
+    NkMemstickCollisionResult journal = move_load_plan(paths, directory, &plan, now.hash);
+    if (journal == NK_MEMSTICK_COLLISION_COPIED)
+        journal = layout_join(directory, SAVEDATA_MOVE_PROMOTION, marker)
+            ? move_read_progress(marker, now.hash, &plan, &sealed) : NK_MEMSTICK_COLLISION_IO;
+    if (journal != NK_MEMSTICK_COLLISION_COPIED) {
+        review->error_code = move_read_error(journal);
         goto done;
     }
+    if (!plan.complete_legacy_scope || sealed != plan.unit_count) {
+        review->error_code = "MIGRATION_JOURNAL_DAMAGED";
+        goto done;
+    }
+    if ((remove_old || swap) && strcmp(now.hash, review->hash)) goto done;
+    ok = true;
     for (size_t i = 0; i < layout.source_count; ++i)
         now.skipped += layout.sources[i].status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE;
     for (size_t i = 0; i < plan.source_count; ++i) {
@@ -6084,10 +6103,7 @@ NkMemstickOwnershipResult nk_memstick_look_game_units(const char *saves_root,
     NkMemstickCollisionResult journal = move_load_plan(&paths, directory, &plan, hash);
     if (journal != NK_MEMSTICK_COLLISION_COPIED) {
         nk_memstick_save_plan_free(&plan);
-        layout_error(err, err_size, "MIGRATION_PLAN_UNREADABLE: %s",
-                     journal == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ? "MIGRATION_JOURNAL_MISSING"
-                     : journal == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED ? "MIGRATION_JOURNAL_DAMAGED"
-                     : "MIGRATION_PLAN_IO");
+        layout_error(err, err_size, "MIGRATION_PLAN_UNREADABLE: %s", move_read_error(journal));
         return NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
     }
     NkMemstickClaims *claims = calloc(game_count, sizeof(*claims));

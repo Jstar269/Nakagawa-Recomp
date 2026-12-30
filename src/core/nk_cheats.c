@@ -329,7 +329,7 @@ static void stray_line(NkCheatSet *set, Cheat *cur, uint32_t file_line, const ch
     else note_add(set, file_line, what);
 }
 
-static void parse_text(NkCheatSet *set, const char *text, size_t size) {
+static void parse_text(NkCheatSet *set, const char *text, size_t size, bool database) {
     size_t pos = 0u;
     uint32_t file_line = 0u;
     Cheat *cur = NULL;
@@ -387,7 +387,7 @@ static void parse_text(NkCheatSet *set, const char *text, size_t size) {
             if (!cur) break;
             clean_name(cur->name, sizeof(cur->name), len > 3u ? line + 3u : "", len > 3u ? len - 3u : 0u);
             if (len >= 3u && line[2] >= '0' && line[2] <= '9' && (len == 3u || is_blank(line[3]))) {
-                cur->enabled = line[2] != '0';
+                cur->enabled = !database && line[2] != '0';
             } else {
                 /* On or off cannot be told, so it is shown as refused rather than left out. */
                 cur->enabled = true;
@@ -1035,8 +1035,8 @@ bool nk_cheats_toggle(NkCheatSet *set, size_t index) {
     return true;
 }
 
-NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *config,
-                           const NkCheatHost *host, char *error, size_t error_size) {
+static NkCheatSet *load_text(const char *text, size_t size, const NkCheatConfig *config,
+                             const NkCheatHost *host, char *error, size_t error_size, bool database) {
     NkCheatSet *set;
     Choices choices;
     uint32_t undo_records = 0u, undo_bytes = 0u;
@@ -1078,7 +1078,7 @@ NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *c
     if (config->disc_id) {
         normal_disc_id(set->disc_id, sizeof(set->disc_id), config->disc_id, strlen(config->disc_id));
     }
-    parse_text(set, text, size);
+    parse_text(set, text, size, database);
     for (size_t i = 0u; i < set->count && !set->out_of_memory; i++) {
         Cheat *c = &set->cheats[i];
         /* The key is made while the lines are still as the file gave them; with saved choices
@@ -1109,6 +1109,11 @@ NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *c
     return set;
 }
 
+NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *config,
+                           const NkCheatHost *host, char *error, size_t error_size) {
+    return load_text(text, size, config, host, error, error_size, false);
+}
+
 #ifndef NK_CHEATS_NO_HOST_IO
 NkCheatSet *nk_cheats_load_file(const char *path, const NkCheatConfig *config,
                                 const NkCheatHost *host, char *error, size_t error_size) {
@@ -1120,9 +1125,14 @@ NkCheatSet *nk_cheats_load_file(const char *path, const NkCheatConfig *config,
         set_error(error, error_size, "no cheat file is named");
         return NULL;
     }
+    /* A database copied into the folder by hand has not passed through Settings. */
+    const char *name = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') name = p + 1;
+    }
     switch (nk_read_file_bounded(path, NK_CHEATS_MAX_FILE_BYTES, &text, &size)) {
     case NK_READ_FILE_OK:
-        set = nk_cheats_load((const char *)text, size, config, host, error, error_size);
+        set = load_text((const char *)text, size, config, host, error, error_size, strcmp(name, "cheat.db") == 0);
         break;
     case NK_READ_FILE_OPEN_FAILED:
         set_error(error, error_size, "the cheat file cannot be opened");

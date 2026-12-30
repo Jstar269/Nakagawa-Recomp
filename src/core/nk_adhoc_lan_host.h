@@ -11,9 +11,8 @@
  * another (27313). The host joins its own server through that same client, at the address it
  * serves on, and the other players type that address.
  *
- * Opt-in and Experimental (docs/ONLINE_FEATURES.md, "Local play"). Nothing in this file runs
- * unless the caller starts a host: no socket exists before nk_lan_host_start and none after
- * nk_lan_host_stop.
+ * Opt-in and Experimental (docs/ONLINE_FEATURES.md, "Local play"). The TCP listeners live from
+ * nk_lan_host_start to nk_lan_host_stop. The card controls UDP separately.
  *
  * Every byte a peer sends is treated as hostile:
  *   - the listeners bind only the IPv4 address the caller names, which must be a loopback,
@@ -176,6 +175,27 @@ typedef struct NkLanHostAddress {
  * interfaces that are up, at most `cap`. It reads the interface list only: nothing is sent and
  * nothing listens. */
 size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
+
+/* The Local play card owns this search or invitation. Close on leaving.
+ * A finished search keeps its results until the card clears them. */
+typedef struct NkLanDiscovery {
+    NkLanHostAddress net;
+    uintptr_t fd;
+    uint32_t broadcast;
+    uint64_t start, next;
+    unsigned reads, count;
+    unsigned unsent; /* answers in a row that couldn't be sent */
+    bool open, hosting;
+    struct { char address[16], label[68]; } rooms[8];
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    int recv_error_for_test;
+    unsigned fail_sends_for_test;   /* this many of the next sends fail */
+#endif
+} NkLanDiscovery;
+
+bool nk_lan_discovery_start(NkLanDiscovery *d, NkLanHostAddress net, bool hosting, uint64_t now);
+bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, const char *name);
+void nk_lan_discovery_close(NkLanDiscovery *d);
 
 /* True when no interface of this device that is up has `address` (host order), so nothing can be
  * hosted there now. False when one has it, and when the interface list cannot be read. */

@@ -299,6 +299,26 @@ It matches the `.json` extension case-insensitively. For non-experimental librar
 eight-overlay cap. Use lowercase `.json` so both tools can find the file on case-sensitive systems.
 Experimental entries require the manifest from their saved profile.
 
+## Authentic limits
+
+Authentic comes close to a PSP, but a few things still differ. The log lists them at the start of each run, in lines
+that begin with `AUTHENTIC:`.
+
+**Colours.** With Vulkan, a colour can be one or two steps off in these tests:
+
+- Blending colours — `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`.
+- Mixing a texture with a colour — `tf-mod-rgb`, `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`,
+  `tf-dec-rgba`, `tf-dec-rgba-x2`, `tf-bld-rgb`, `tf-bld-rgb-x2`, `tf-bld-rgba`, `tf-bld-rgba-x2`,
+  `tf-mod-rgba-1`, `tfa-mod-rgba`, `tfa-bld-rgba`, `tfa-add-rgba`.
+- Highlights on a texture — `sp-one`.
+- Blending compressed textures — `al-dxt1`, `al-dxt3`, `al-dxt5-a`, `al-dxt5-b`.
+
+**Speed.** The processor and the graphics chip don't keep a PSP's exact timing. `SR_GE_TIMING=1` turns that on for the
+graphics chip. Reading from the Memory Stick takes no extra time, and the times for reading a disc are estimates.
+
+When Vulkan can't draw something and the software renderer takes over, the log gives each reason once. Enhanced and
+Ace don't write these lines.
+
 ## Graphics presets
 
 **Settings > Enhanced > Graphics preset** picks a set of display settings and up to three Enhanced options in one choice. A
@@ -346,9 +366,9 @@ choose. Turn HDR on in your system's display settings first; without it the opti
 follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
 the option's panel says that it has no effect.
 
-To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
-page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
-to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
+In Enhanced and Ace, **Advanced > Loading speed** starts at **Automatic**, which speeds up disc loading while
+the game is silent. Choose **Off** for the library or for one game to keep normal speed. A game you built with
+an older Nakagawa needs a rebuild for this. Its other enhancements work without one.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
 
 **Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
@@ -394,8 +414,9 @@ the most speed:
 The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
 time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
 when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
-60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
-much faster a game gets has not been measured yet.
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. On
+one Android handheld, a tennis match at 2x with the extras on took 11 ms of graphics time per picture. With Performance
+mode it took 4.5 ms.
 
 ## Texture packs
 
@@ -466,9 +487,9 @@ The details, including what a pack made for an emulator cannot match here, are i
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
 PPSSPP. Cheats are **Experimental** and off until you turn them on. A game with them on isn't called Authentic, its
-window marks a run that applies one, and a code that would patch the game's instructions is
-refused by name, because a recompiled game does not read its code from memory again. Where the file goes, the code forms that run and
-what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
+window marks a run that applies one, and the pause menu lets you change data cheats.
+Cheats that change the game's code need a [separate build](TITLE_CODEGEN_PLAN.md#private-code-patches).
+See [Setup](SETUP.md#cheats-cwcheat-files) for file names, code types and limits.
 
 ## Keep it to your own games
 

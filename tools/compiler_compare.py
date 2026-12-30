@@ -7,7 +7,7 @@
 The source-owned semantic gates are a hard veto. No timing or size is attached
 to a compiler/linker pair unless all gates pass first. Measurements rebuild and
 run the synthetic smoke and cosimulation corpus at least three times, then run
-the existing #282 runtime workload matrix once with the same compiler/linker
+the #282 workloads repeatedly after one build with the same compiler/linker
 settings. Callers must run this program through their machine RAM lock; it does
 not acquire one. Compiler defaults remain untouched. lld is an independently
 selected factor. Runtime workload rows run sequentially, each under a BUILD_ROOT
@@ -42,6 +42,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from nk_core.package_cache import PACKAGE_RECOMP_OPT, PACKAGE_RUNTIME_OPT  # noqa: E402
+from run_perf_benchmarks import WORKLOADS  # noqa: E402
 
 SCHEMA = "nakagawa-compiler-compare-v3"
 PERF_SCHEMA = "nakagawa-perf-benchmark-v1"
@@ -144,7 +145,7 @@ CLEAR_BUILD_PREFIXES = ("GAME_", "TITLE_", "CODEGEN_", "SYMBOL_MAP", "NAME_IMPOR
                         "ENHANCEMENT_", "NAN_TRAP", "TRACE", "SR_", "NK_", "SDL3_", "COSIM_")
 TIMING_KEYS = frozenset({
     "generated_c_compile_wall_seconds", "link_wall_seconds", "peak_working_set_bytes",
-    "duration_s", "build_seconds", "disabled_median_s", "enabled_median_s", "ratio",
+    "duration_s", "cpu_s", "wall_s", "build_seconds", "disabled_median_s", "enabled_median_s", "ratio",
     "object_bytes", "executable_bytes", "min", "median", "max",
 })
 
@@ -694,10 +695,7 @@ def _normalise_semantic_output(text: str, build_root: Path) -> str:
     result = _TIMING_FIELD_RE.sub(r"\1=<HOST_TIME>", result)
     result = _HOST_PRESENT_RE.sub("host_present=<HOST_TIME>", result)
     result = result.replace("\r\n", "\n").replace("\r", "\n")
-    result = _BUILD_PROFILE_RE.sub(r"\1<BUILD_PROFILE>", result)
-    # The Makefile's compiler probe quotes $(CC), which the wrapper's command line does not survive;
-    # the shell's complaint names the compiler and says nothing about the guest.
-    return "".join(line for line in result.splitlines(keepends=True) if "--_compiler-wrapper" not in line)
+    return _BUILD_PROFILE_RE.sub(r"\1<BUILD_PROFILE>", result)
 
 
 def _digest_normalised_outputs(records: list[dict[str, str]]) -> str:
@@ -1237,7 +1235,7 @@ def _unavailable(compiler: str, linker: str, *, reason: str) -> dict[str, Any]:
 
 def _workload_measurements(compiler_path: str, make: str, python: str, settings: dict[str, str],
                            perf_dir: Path, build_prefix: Path, *,
-                           env: dict[str, str]) -> dict[str, Any]:
+                           env: dict[str, str], repeats: int = MIN_REPEATS) -> dict[str, Any]:
     """Run the existing public #282 runtime matrix after the semantic veto.
 
     Every compiler/linker pair gets a disjoint make-relative BUILD_DIR prefix
@@ -1249,6 +1247,7 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
     command = [
         python, str(ROOT / "tools" / "run_perf_benchmarks.py"),
         "--make", make, "--python", python,
+        "--runtime-repeats", str(repeats),
         "--output", str(perf_dir), "--build-prefix", _make_build_path(build_prefix),
     ]
     # Runtime workload rows choose their own game/title inputs and codegen tool; pin only
@@ -1267,13 +1266,13 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
         *_pinned_assignments("measurement_codegen", "measurement_tail"),
         f"RECOMP_CC_IS_CLANG={settings.get('RECOMP_CC_IS_CLANG_OVERRIDE', '')}",
     ]
-    for assignment in make_assignments:
-        command.extend(("--make-arg", assignment))
+    pins = dict(item.split("=", 1) for item in make_assignments)
+    pins["PERF_AOT_INSTRUCTIONS"] = "1"
+    for key, value in pins.items():
+        command.extend(("--make-arg", f"{key}={value}"))
     workload_env = env.copy()
     workload_env.update({"MAKE": make, "PYTHON": python})
-    for assignment in make_assignments:
-        key, value = assignment.split("=", 1)
-        workload_env[key] = value
+    workload_env.update(pins)
 
     outcome = _run(command, env=workload_env)
     report_path = perf_dir / "benchmark.json"
@@ -1305,11 +1304,19 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
         status = run["status"]
         if status not in (GATE_PASS, GATE_SKIP, GATE_FAIL):
             status = GATE_FAIL
+        samples = run.get("samples", [])
+        fields = {"cpu_s", "wall_s", "result_sha256", "aot_instruction_count", "interpreter_instructions"}
+        if status == GATE_PASS and (
+            not isinstance(samples, list) or len(samples) != repeats
+            or any(not isinstance(s, dict) or not fields <= s.keys() for s in samples)
+        ):
+            return {"status": GATE_FAIL, "detail": f"{run['name']}: incomplete runtime samples", "workloads": []}
         workloads.append({
             "name": run["name"],
             "targets": run["targets"],
             "status": status,
             "duration_s": run["duration_s"],
+            "samples": samples,
             "summary": run["summary"],
             **({"note": run["note"]} if "note" in run else {}),
             "output": str(run.get("output", ""))[-OUTPUT_TAIL:],
@@ -1317,7 +1324,11 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
     status = (GATE_FAIL if any(run["status"] == GATE_FAIL for run in workloads)
               else GATE_SKIP if any(run["status"] != GATE_PASS for run in workloads)
               else GATE_PASS)
-    return {"status": status, "detail": None, "workloads": workloads}
+    detail = None
+    if status == GATE_PASS and (outcome.returncode != 0
+                                or [row["name"] for row in workloads] != [name for name, _ in WORKLOADS]):
+        status, detail = GATE_FAIL, f"incomplete workload matrix or runner exit {outcome.returncode}"
+    return {"status": status, "detail": detail, "workloads": workloads}
 
 
 def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str,
@@ -1371,7 +1382,7 @@ def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str
         generated_runtime = _generated_runtime(build_root / "veto", repeats, env=env)
         workloads = _workload_measurements(
             compiler_path, make, python, settings,
-            build_root / "perf", build_root / "perf-build", env=env,
+            build_root / "perf", build_root / "perf-build", env=env, repeats=repeats,
         )
     except CompareError as exc:
         record["status"] = STATUS_FAILED_MEASUREMENT
@@ -1498,6 +1509,13 @@ def _semantic_hash_comparison(entries: list[dict[str, Any]]) -> dict[str, Any]:
         entry["name"]: entry["measurements"]["summary"]["semantic_sha256"]
         for entry in measured
     }
+    results: dict[str, set[tuple[str, int | None, int | None]]] = {}
+    for entry in measured:
+        for row in entry["measurements"]["workloads"]:
+            for sample in row["samples"]:
+                results.setdefault(row["name"], set()).add((
+                    sample["result_sha256"], sample["aot_instruction_count"], sample["interpreter_instructions"]))
+    differences = [name for name, values in results.items() if len(values) > 1]
     if not measured:
         status = "NOT_COMPARABLE"
     elif len(measured) != len(entries):
@@ -1505,8 +1523,8 @@ def _semantic_hash_comparison(entries: list[dict[str, Any]]) -> dict[str, Any]:
     elif any(not entry["measurements"]["summary"]["semantic_hash_stable"] for entry in measured):
         status = "UNSTABLE"
     else:
-        status = "MATCH" if len(set(hashes.values())) == 1 else "DIFFERENT"
-    return {"status": status, "sha256_by_toolchain": hashes}
+        status = "MATCH" if len(set(hashes.values())) == 1 and not differences else "DIFFERENT"
+    return {"status": status, "sha256_by_toolchain": hashes, "different_workloads": differences}
 
 
 def _format_range(value: Any, divisor: float = 1.0, suffix: str = "") -> str:
@@ -1583,7 +1601,24 @@ def render_markdown(report: dict[str, Any]) -> str:
             cells = (runtime["seconds"][name] for name in RUNTIME_CALLS)
             lines.append(f"| {entry['name']} | {runtime['clock']} | " + " | ".join(
                 f"{cell['min']:.2f}/{cell['median']:.2f}/{cell['max']:.2f}" for cell in cells) + " |")
+    lines.extend(["", "| Toolchain | Workload | Build + check (s) | CPU (ms) min/median | Wall (ms) min/median | AOT | Interpreted |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: |"])
+    for entry in report["toolchains"]:
+        if entry["status"] != STATUS_MEASURED:
+            continue
+        for row in entry["measurements"]["workloads"]:
+            samples = row["samples"]
+            metrics = []
+            for key in ("cpu_s", "wall_s"):
+                values = [sample[key] for sample in samples]
+                metrics.append("—" if None in values else _format_range(_min_median(values), 0.001))
+            for key in ("aot_instruction_count", "interpreter_instructions"):
+                value = samples[0][key]
+                metrics.append("—" if value is None else str(value))
+            lines.append(f"| {entry['name']} | {row['name']} | {row['duration_s']:.3f} | " + " | ".join(metrics) + " |")
     comparison = report.get("semantic_hash_comparison", {})
+    if comparison.get("different_workloads"):
+        lines.append("Workload results differ for " + ", ".join(comparison["different_workloads"]) + ".")
     lines.extend([
         "",
         f"Semantic hash comparison across toolchains: {comparison.get('status', 'NOT_RECORDED')}.",
@@ -1687,7 +1722,7 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
             "peak_memory": f"sampled aggregate process-tree working set; {int(SAMPLE_INTERVAL_SECONDS * 1000)} ms interval",
             "link_wall_time": "sum of serial compiler-driver wall times for link invocations under each isolated trial root",
             "generated_runtime": "process time of calls into the verify gate's module: CPU time, or wall time on Windows",
-            "runtime_workloads": "existing #282 run_perf_benchmarks matrix after the complete veto, with a row-specific BUILD_ROOT and the row's compiler/linker flags",
+            "runtime_workloads": "#282 after veto, PERF_AOT_INSTRUCTIONS=1. duration_s includes build and check. Each sample times only native children.",
             "semantic_hash": "SHA-256 of combined stdout/stderr from repeated fixture targets after normalizing build roots, host addresses and host timing fields",
             "inputs": "clears ambient game, title, codegen, SR and NK overrides; uses only pinned source-owned fixtures and toolchain paths",
         },

@@ -317,6 +317,17 @@
       }
     },
     {
+      "path": ".github/workflows/nightly.yml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "nightly_dev_build_5104_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": ".github/workflows/osv-scanner.yml",
       "classification": "project_authored_attested",
       "evidence": {
@@ -551,6 +562,39 @@
       }
     },
     {
+      "path": "android/app/src/androidTest/AndroidManifest.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_picker_test_4972_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/androidTest/java/io/github/jstar269/nakagawa/ExportProvider.java",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_picker_test_4972_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/androidTest/java/io/github/jstar269/nakagawa/PickerTest.java",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_picker_test_4972_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "android/app/src/debug/AndroidManifest.xml",
       "classification": "project_authored_attested",
       "evidence": {
@@ -672,11 +716,33 @@
       }
     },
     {
+      "path": "android/app/src/main/res/drawable-xhdpi/tv_banner.png",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_tv_banner_3897_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "android/app/src/main/res/drawable/ic_launcher_foreground.xml",
       "classification": "project_authored_attested",
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "android_device_resources_20261208",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/main/res/drawable/launcher_start.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_launcher_start_6185_20261229",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -699,6 +765,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "android_host_360_20261029",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/main/res/values/styles.xml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_launcher_start_6185_20261229",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -3688,6 +3765,17 @@
       }
     },
     {
+      "path": "src/core/nk_sdl_startup_win32.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "sdl_startup_check_6168_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/core/nk_shared_helpers.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -3792,6 +3880,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "user_data_schema_20261029",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/core/nk_win32_path.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "win32_long_paths_6040_20261229",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -6132,6 +6231,28 @@
         "record_id": "ge-float24-ref-695",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/ge_interp.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "ge_interp_1272_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored, behavior-informed record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/ge_interp.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "ge_interp_1272_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored, behavior-informed record",
         "upstream_attribution": null
       }
     },
@@ -14210,6 +14331,17 @@
       }
     },
     {
+      "path": "tests/native/ge_public_recordings.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "ge_public_recordings_2808_20261229",
+        "evidence_tier": "A",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tests/native/ge_raster_ref_selftest.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -21769,6 +21901,14 @@
       }
     },
     {
+      "path": "tools/test_ge_light_curves.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_ge_nonfinite_vertex.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -22523,6 +22663,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_nightly_workflow.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -24151,6 +24299,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "publication-and-provenance-tooling-20260909",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/verify_offline_rebuild.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "offline_rebuild_check_6170_20261229",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null

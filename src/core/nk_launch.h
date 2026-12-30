@@ -22,6 +22,15 @@
 extern "C" {
 #endif
 
+/* Windows startup failures, before the first boot event (nk_sdl_startup_win32.c). A text is
+ * one of the two errors and then a repair: a game has its own copies of both files. */
+#define NK_LAUNCH_EXIT_SDL 10
+#define NK_LAUNCH_EXIT_TTF 11
+#define NK_SDL_LOAD_ERROR "Windows couldn't load SDL3.dll"
+#define NK_TTF_LOAD_ERROR "Windows couldn't load SDL3_ttf.dll"
+#define NK_SDL_REPAIR ". Unpack or install Nakagawa again."
+#define NK_SDL_REPAIR_GAME " for this game. Rebuild the game."
+
 /* Child process exit codes used by the opt-in headless presentation check.
  * Ordinary guest exits keep their existing status. */
 #define NK_LAUNCH_EXIT_ACCEPTANCE_REACHED 42
@@ -245,6 +254,9 @@ typedef struct {
        through SR_USER_DATA_ROOT. Filled by nk_launch_prepare_session, whatever package root
        was named. Empty only when the platform cannot resolve a per-user directory. */
     char user_data_root[NK_MAX_PATH];
+    bool learn_from_play;
+    NkFileLock play_lock;
+    char miss_path[NK_MAX_PATH]; /* Private, per run. Empty unless the player opted in. */
     /* Memory Stick root handed to the runtime as SR_MEMSTICK. Resolved by
        nk_launch_prepare_session to a directory that is known to be writable and that
        nk_launch_memstick_root_verdict allows: an explicit SR_MEMSTICK, else for a package
@@ -536,6 +548,8 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
 bool nk_launch_runtime_reads_second_stick(const char *executable_path);
 /* The same for smooth lines (lines=, contract 11.3.14). */
 bool nk_launch_runtime_reads_smooth_lines(const char *executable_path);
+bool nk_launch_play_pending(const char *folder, NkFileLock *lock);
+bool nk_launch_play_folder(const char *root, const char *disc_id, char out[NK_MAX_PATH]);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.

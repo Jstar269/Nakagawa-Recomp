@@ -384,7 +384,7 @@ enum {
     UI_TEST_VPAD_UP,
     UI_TEST_VPAD_AXIS
 };
-static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite"};
+static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite", "xinput"};
 static SDL_JoystickID s_ui_test_vpad_id[UI_TEST_VPAD_SLOTS + 1];
 static SDL_Joystick *s_ui_test_vpad_joy[UI_TEST_VPAD_SLOTS + 1];
 static bool s_ui_test_vpads_used;
@@ -475,6 +475,7 @@ static bool player_ui_test_vpad_attach(int slot, int kind) {
         {"Nakagawa test remote", 0x0000, 0x0000, false},
         /* SDL's family name for an Elite Series 2 on Bluetooth LE (#4481). */
         {"Xbox Elite Wireless Controller", 0x045e, 0x0b22, true},
+        {"Xbox One Controller", 0x045e, 0x02ff, true},
     };
     SDL_VirtualJoystickDesc desc;
     if (s_ui_test_vpad_id[slot] != 0 || kind < 0 || kind >= (int)(sizeof(pads) / sizeof(pads[0])))
@@ -2738,15 +2739,22 @@ static uint64_t player_ui_test_late_limit_ms(void) {
 
 /* What a WAIT_MS whose time is over still waits for: PLAYER_UI_TEST_LATE_* bits, or 0. On a busy
    computer the time alone does not mean that the launcher has caught up: a build check, a size or a
-   player count can still be on its way. A copy of saves or a removal can still run too, and a script
-   that ends then closes the launcher, which stops it. */
+   player count can still be on its way, and so can the disc's reader before a build. A copy of saves
+   or a removal can still run too, and a script that ends then closes the launcher, which stops it. */
 enum {
     PLAYER_UI_TEST_LATE_BUILD_CHECK = 1u,
     PLAYER_UI_TEST_LATE_PLAYER_COUNT = 2u,
     PLAYER_UI_TEST_LATE_SIZE = 4u,
     PLAYER_UI_TEST_LATE_SAVES = 8u,
-    PLAYER_UI_TEST_LATE_REMOVAL = 16u
+    PLAYER_UI_TEST_LATE_REMOVAL = 16u,
+    PLAYER_UI_TEST_LATE_DISC_READER = 32u
 };
+/* A reader that the script itself holds (NK_UI_TEST_BUILD_DISC_HOLD) is not late. */
+static bool player_ui_test_build_disc_held(void) {
+    const char *hold = getenv("NK_UI_TEST_BUILD_DISC_HOLD");
+    return hold && hold[0] && !SDL_GetAtomicInt(&s_ui_test_build_disc_released);
+}
+
 static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
     unsigned late = 0;
     if (t->build_check_runs) late |= PLAYER_UI_TEST_LATE_BUILD_CHECK;
@@ -2755,6 +2763,7 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
     if (player_ui_nk_saves_job_runs(g_ui_test_next_ui)) late |= PLAYER_UI_TEST_LATE_SAVES;
     if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
+    if (app->build_disc_worker && !player_ui_test_build_disc_held()) late |= PLAYER_UI_TEST_LATE_DISC_READER;
     return late;
 }
 
@@ -3059,12 +3068,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
         } else if (late && ui_test_now >= t->wait_deadline + player_ui_test_late_limit_ms()) {
-            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s%s%s frame=%d\n",
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s%s%s%s frame=%d\n",
                     late & PLAYER_UI_TEST_LATE_BUILD_CHECK ? "build_check," : "",
                     late & PLAYER_UI_TEST_LATE_PLAYER_COUNT ? "player_count," : "",
                     late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "",
                     late & PLAYER_UI_TEST_LATE_SAVES ? "saves," : "",
-                    late & PLAYER_UI_TEST_LATE_REMOVAL ? "removal," : "", t->frame);
+                    late & PLAYER_UI_TEST_LATE_REMOVAL ? "removal," : "",
+                    late & PLAYER_UI_TEST_LATE_DISC_READER ? "disc_reader," : "", t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -4290,6 +4300,7 @@ void player_ui_test_hold_build_disc_check(void) {
     const uint64_t expired = SDL_GetTicks() + 60000u;
     while (!SDL_GetAtomicInt(&s_ui_test_build_disc_released) && SDL_GetTicks() < expired)
         SDL_Delay(1u);
+    SDL_Delay((Uint32)strtoul(hold, NULL, 10));
     printf("[PLAYER_UI_TEST] build_disc_check released\n");
     fflush(stdout);
 }

@@ -3686,6 +3686,22 @@ static void test_touch_pad_schema(void) {
     assert(nk_input_profile_save(&def, path, diag, sizeof(diag)) == NK_OK);
     char *on_text = versioned_read(path);
     assert(on_text != NULL && strstr(on_text, "\"touch_pad\"") == NULL);
+    /* Host layout only (#6169). Older readers skip extra mapping members in schema 6. */
+    assert(!strstr(on_text, "touch_sideways") && !strstr(on_text, "touch_upright"));
+    const char *binding = strstr(on_text, "\"keyboard_bindings\"");
+    assert(binding);
+    snprintf(text, sizeof(text), "%.*s\"touch_sideways\": [[5, 480, 600, 125]], %s",
+             (int)(binding - on_text), on_text, binding);
+    assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_save(&parsed, path, diag, sizeof(diag)) == NK_OK);
+    char *custom = versioned_read(path);
+    assert(custom && strstr(custom, "\"schema_version\": 6,"));
+    assert(strstr(custom, "\"touch_sideways\"") && strstr(custom, "[5, 480, 600, 125]"));
+    free(custom);
+    snprintf(text, sizeof(text), "%.*s\"touch_upright\": [[5, 480, 600, -1]], %s",
+             (int)(binding - on_text), on_text, binding);
+    assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) != NK_OK);
+    assert(strstr(diag, "touch_upright"));
     free(on_text);
 
     off = def;

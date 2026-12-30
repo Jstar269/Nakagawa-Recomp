@@ -22,6 +22,7 @@ import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
@@ -30,6 +31,7 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -100,6 +102,21 @@ public class LauncherActivity extends SDLActivity {
      */
     private static native void nativeImportEnvironment();
 
+    // SDL 3.4.22 on Android reports the current mode but no full-screen modes.
+    @SuppressWarnings("deprecation") // getDefaultDisplay also works on API 29.
+    private float launcherMaxHz() {
+        Display display = getWindowManager().getDefaultDisplay();
+        Display.Mode current = display.getMode();
+        float hz = current.getRefreshRate();
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
+                hz = Math.max(hz, mode.getRefreshRate());
+            }
+        }
+        return hz;
+    }
+
     /** Called by the import worker. A document ID can be opaque, and a pipe has no seekable size. */
     private byte[][] queryImportMetadata(String uri) {
         byte[][] metadata = new byte[2][];
@@ -119,6 +136,10 @@ public class LauncherActivity extends SDLActivity {
                 }
             }
         } catch (RuntimeException failure) {
+            // A missing name or size is fine. A lost read grant must stop the open in SDL.
+            if (failure instanceof SecurityException && checkUriPermission(Uri.parse(uri),
+                    Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    != PackageManager.PERMISSION_GRANTED) return null;
             Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable: "
                     + NakagawaHost.reason(failure));
         }
@@ -950,6 +971,7 @@ public class LauncherActivity extends SDLActivity {
             return;
         }
         boolean notifications = NOTIFICATIONS.equals(permission);
+        finishSplash();
         mShowing.add(permission);
         new AlertDialog.Builder(this)
             .setMessage(notifications ? R.string.ask_notifications : R.string.ask_local_network)
@@ -1023,6 +1045,68 @@ public class LauncherActivity extends SDLActivity {
         return allowed(LOCAL_NETWORK);
     }
 
+    /* Android may hand us the splash after the first picture. Both calls run on the UI thread. */
+    private static final class StartCover {
+        private Runnable remove;
+        private boolean finished;
+
+        void hold(Runnable action) {
+            if (finished) action.run();
+            else remove = action;
+        }
+
+        void finish() {
+            finished = true;
+            if (remove != null) remove.run();
+            remove = null;
+        }
+    }
+
+    private final StartCover mSplash = new StartCover();
+    private View mGround;
+    private volatile long mJavaReady;
+    private long mNativeMain, mWindow, mPicture, mLibrary;
+
+    private void finishSplash() {
+        runOnUiThread(() -> {
+            mSplash.finish();
+            if (mGround != null) {
+                if (mGround.getParent() instanceof ViewGroup)
+                    ((ViewGroup)mGround.getParent()).removeView(mGround);
+                mGround = null;
+            }
+        });
+    }
+
+    /* Called on SDL's thread. A failed present can put the first picture after the library. */
+    private void nativeMainStarted() { mNativeMain = SystemClock.elapsedRealtime(); }
+    private void windowCreated() { mWindow = SystemClock.elapsedRealtime(); }
+
+    private void firstPicture() {
+        mPicture = SystemClock.elapsedRealtime();
+        finishSplash();
+        logStart();
+    }
+
+    private void libraryLoaded() {
+        mLibrary = SystemClock.elapsedRealtime();
+        logStart();
+    }
+
+    private void logStart() {
+        if (mPicture == 0 || mLibrary == 0) return;
+        long start = Process.getStartElapsedRealtime();
+        Log.i(NakagawaHost.TAG, "ANDROID_START_MS process=0 java_ready=" + (mJavaReady - start)
+                + " native_main=" + (mNativeMain - start) + " window=" + (mWindow - start)
+                + " first_picture=" + (mPicture - start) + " library_loaded=" + (mLibrary - start));
+    }
+
+    @Override
+    protected void messageboxCreateAndShow(Bundle args) {
+        finishSplash();
+        super.messageboxCreateAndShow(args);
+    }
+
     private UnpackPanel mUnpackPanel;
 
     @Override
@@ -1032,6 +1116,8 @@ public class LauncherActivity extends SDLActivity {
             sClosing = false;
         }
         NakagawaHost.holdHandheldLandscape(this);
+        if (Build.VERSION.SDK_INT >= 31)
+            getSplashScreen().setOnExitAnimationListener(view -> mSplash.hold(view::remove));
         NakagawaHost.prepare(this);
         File inbox = new File(getNoBackupFilesDir(), "save-import");
         mSaveInbox = inbox;
@@ -1063,7 +1149,16 @@ public class LauncherActivity extends SDLActivity {
         // Before onResume, where SDL starts its thread and so main().
         ToolchainArchive.Install install = NakagawaHost.startToolchain(this);
         sToolchain = install;
+        if (mBrokenLibraries || unpackFailure != null || install != null) {
+            finishSplash();
+        } else if (mLayout != null) {
+            // Cover SDL's empty surface too, including on Android 11.
+            mGround = new View(this);
+            mGround.setBackgroundResource(R.drawable.launcher_start);
+            mLayout.addView(mGround, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
         if (install != null && mLayout != null) mUnpackPanel = new UnpackPanel(this, install);
+        mJavaReady = SystemClock.elapsedRealtime();
     }
 
     /**
@@ -1083,6 +1178,7 @@ public class LauncherActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        finishSplash();
         if (sCurrent == this) sCurrent = null;
         synchronized (mSaveLock) {
             // An unpublished copy cannot be in use by the native save writer.
@@ -1139,7 +1235,11 @@ public class LauncherActivity extends SDLActivity {
                 return;
             }
         }
-        super.main();
+        try {
+            super.main();
+        } finally {
+            finishSplash();
+        }
     }
 
     @Override

@@ -3282,6 +3282,44 @@ class PackageCacheTests(unittest.TestCase):
         other = {"aot": {"digest": "a" * 64}, "native": {"digest": "c" * 64}}
         self.assertNotEqual(package_cache.cache_entry_key(other), entry.name)
 
+    def test_the_launcher_checks_the_longest_name_of_a_build(self) -> None:
+        """#6040, #6050: package_builder_path_problem (src/player/package_builder.c) refuses a data folder
+        before any tool starts. It spells the longest name itself: the settings stamp in the package's folder, or
+        in the one that _promote_package fills beside it when Make could not build in the package's folder."""
+        source = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+        check = source.split("const char *package_builder_path_problem(", 1)[1].split("\n}\n", 1)[0]
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=InterruptedError) as made, \
+                self.assertRaises(InterruptedError):
+            title_codegen_plan._promote_package(self.root / "work", self.root / "package")
+        self.assertIn("TITLE_CONFIG_STAMP := $(TITLE_CONFIG_DIR)/.title-config-$(TITLE_CONFIG_IDENTITY)\n",
+                      read_makefile(ROOT))
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        root = self.root.resolve()
+        entry = package_cache.cache_entry_root(package_cache.cache_root(root, "TEST00001"), key)
+        folders = re.search(r'package_folder_suits_make\(build\) \? "([^"]*)" : "([^"]*)";', check)
+        spelled = re.search(r'int longest = snprintf\(stamp, sizeof\(stamp\),\s*"([^"]*)"', check)
+        assert folders is not None and spelled is not None
+        self.assertEqual(folders.groups(), ("package", made.call_args.kwargs["prefix"] + "0" * 8))
+        for folder in folders.groups():
+            longest = entry.parent / ("0" * len(entry.name)) / folder / (
+                ".title-config-" + "0" * hashlib.sha256().digest_size * 2)
+            self.assertEqual(spelled[1] % (root.as_posix(), "TEST00001", folder, 0), longest.as_posix())
+
+        # The launcher and the planner agree on the paths that Make can build in.
+        suits = source.split("static bool package_folder_suits_make(", 1)[1].split("\n}\n", 1)[0]
+        special = re.search(r'strchr\("([^"]*)", \*c\)', suits)
+        room = re.search(r"strlen\(path\) \+ (\d+)u >= (\d+)u", suits)
+        assert special is not None and room is not None
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(sys, "platform", "win32"):
+            unsafe = {chr(code) for code in range(0x21, 0x7f)
+                      if title_codegen_plan._make_unsafe("C:/d" + chr(code))}
+            others = [title_codegen_plan._make_unsafe("C:/d" + char) for char in (" ", "\t", "\u00e9")]
+            last = int(room[2]) - int(room[1]) - 1
+            long = [title_codegen_plan._too_long_for_make("d" * length) for length in (last, last + 1)]
+        self.assertEqual(set(special[1]), unsafe)
+        self.assertEqual(others, [True] * 3)
+        self.assertEqual(long, [False, True])
+
     def test_cache_cleanup_is_bounded_and_preserves_protected_entry(self) -> None:
         cache_root = package_cache.cache_root(self.root / "user-data", "TEST00001")
         entries_root = cache_root / "entries"
@@ -3354,7 +3392,8 @@ class PackageCacheTests(unittest.TestCase):
         lstat = Path.lstat
 
         def marked(checked: Path) -> Any:
-            if checked == path:
+            # MSYS2's Python writes a resolved path with other separators.
+            if os.path.normpath(checked) == os.path.normpath(path):
                 return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=JUNCTION_TAG)
             return lstat(checked)
 
@@ -3375,6 +3414,8 @@ class PackageCacheTests(unittest.TestCase):
                     folder.mkdir(parents=True)
                     os.utime(folder, (index + 1, index + 1))
                 with self.subTest(name, link=link.__name__):
+                    with link(cache_root):
+                        self.assertEqual(prune(cache_root, **keep_one), (0, 0))
                     with link(parent):
                         self.assertEqual(prune(cache_root, **keep_one), (0, 0))
                     with link(folders[0]):
@@ -3393,7 +3434,7 @@ class PackageCacheTests(unittest.TestCase):
                 # What cleanup cannot see is not read or written either, so it cannot grow.
                 self.assertFalse(objects.fetch(key, self.root / "b.o"))
                 self.assertFalse(objects.store("11" + "2" * 62, source))
-            self.assertEqual(objects.entries(), [objects.path_for(key)])
+            self.assertEqual([path.resolve() for path in objects.entries()], [objects.path_for(key).resolve()])
 
     def test_an_object_cache_moved_to_another_drive_keeps_its_limit(self) -> None:
         """The user may link the cache's own folder: reads, writes and cleanup all go through."""
@@ -3418,10 +3459,112 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual(objects.clear(), 2)
                 self.assertEqual([path for path in objects.root.rglob("*") if path.is_file()], [])
 
+    def test_package_walks_refuse_linked_folders(self) -> None:
+        """#5447: a Windows junction has a directory mode and a mount point reparse tag."""
+        for link in (self._junction_mark, self._real_link):
+            package, key = self._completed_package(link.__name__)
+            staging = self.root / (link.__name__ + "-copy")
+            for folder in (package, package / "assets"):
+                with link(folder):
+                    with self.subTest("validate", folder=folder):
+                        self.assertFalse(package_cache.validate_package_cache(package)[0])
+                        self.assertFalse(package_cache.validate_completion_manifest(package)[0])
+                    if folder != package:
+                        with self.subTest("resolve", folder=folder), self.assertRaises(package_cache.PackageCacheError):
+                            package_cache._resolve_within(package, "assets/nested.bin")
+                    with self.subTest("record", folder=folder), self.assertRaises(package_cache.PackageCacheError):
+                        package_cache.write_completion_manifest(package, key, title_input_identity=self.identity)
+                    with self.subTest("size", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._package_tree_file_bytes(package)
+                    with self.subTest("outputs", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._package_build_output_paths(package)
+                    with self.subTest("copy", folder=folder), self.assertRaises(nk_cli.PackageBuildError):
+                        nk_cli._copy_package_tree_with_space_diagnostics(package, staging / folder.name, self.root, 0)
+                    with self.subTest("no copy", folder=folder):
+                        self.assertFalse((staging / folder.name / "assets" / "nested.bin").exists())
+            stage, key = self._aot_stage(link.__name__ + "-stage")
+            with self.subTest("stage", link=link.__name__), link(stage):
+                self.assertEqual(self._stage_decision(stage, key).code, package_cache.AOT_STAGE_RECORD_MISSING)
+
+    def test_cleanup_rechecks_folders_after_listing_build_outputs(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            root = self.root / link.__name__
+            folder = root / "staged-inputs" / "nested"
+            for parent in (folder, folder.parent):
+                folder.mkdir(parents=True, exist_ok=True)
+                with self.subTest("empty", parent=parent), link(parent):
+                    nk_cli._remove_package_build_outputs(root, "test", frozenset())
+                    self.assertTrue(folder.is_dir())
+            with self.subTest("root", root=root), link(root), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._remove_package_build_outputs(root, "test", frozenset())
+            folder.mkdir(parents=True, exist_ok=True)
+            output = folder / "file.o"
+            output.write_bytes(b"keep")
+            outputs = nk_cli._package_build_output_paths(root)
+            with self.subTest("listed", link=link.__name__), link(folder.parent):
+                with self.assertRaises(nk_cli.PackageBuildError):
+                    nk_cli._remove_package_build_outputs(root, "test", outputs)
+                self.assertEqual(output.read_bytes(), b"keep")
+
+    def test_linked_module_cache_is_never_emptied(self) -> None:
+        from test_iso_parity import build_plain_mips_elf
+
+        for link in (self._junction_mark, self._real_link):
+            cache = self.root / link.__name__
+            modules = cache / "modules"
+            modules.mkdir(parents=True)
+            keep = modules / "old.prx"
+            keep.write_bytes(b"keep")
+            manifest = {"modules": [{"role": "guest-prx", "required": True, "name": "new.prx"}]}
+            (cache / "new.prx").write_bytes(build_plain_mips_elf())
+            with self.subTest(link=link.__name__), link(modules):
+                with self.assertRaisesRegex(nk_cli.PackageBuildError, "link"):
+                    nk_cli._copy_optional_modules(self.root / "unused.iso", manifest, cache, cache)
+                self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_android_library_cache_refuses_a_linked_folder(self) -> None:
+        from test_android_build import _arm64_library, _fake_apk
+
+        apk = _fake_apk(self.root / "app.apk", {nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
+        folder = nk_cli._android_sdl3_from_apk(apk, self.root)
+        for link in (self._junction_mark, self._real_link):
+            with self.subTest(link=link.__name__), link(folder), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._android_sdl3_from_apk(apk, self.root)
+
+    def test_source_digest_follows_a_linked_source_folder_and_no_link_below(self) -> None:
+        """Make compiles through a linked src, src/rt or mk, so a changed file there makes a new package."""
+        for link in (self._junction_mark, self._real_link):
+            root = self.root / link.__name__
+            self._digest_tree(root)
+            for relative, name, counts in (
+                ("mk", "extra.mk", True), ("src/rt", "extra.h", True), ("src", "rt/other.h", True),
+                ("third_party", "stb/extra.h", True), ("assets", "vfpu/extra.bin", True),
+                ("src/rt/sub", "extra.h", False), ("assets/vfpu", "more.bin", False),
+            ):
+                folder = root / relative
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                plain = package_cache.source_tree_digest(root)
+                with self.subTest(folder=folder), link(folder):
+                    linked = package_cache.source_tree_digest(root)
+                    if counts:
+                        self.assertEqual(linked, plain, "the same files behind a link")
+                    (folder / name).write_bytes(b"changed")
+                    self.assertEqual(package_cache.source_tree_digest(root) != linked, counts)
+
+    def test_a_file_where_a_folder_belongs_makes_the_package_invalid(self) -> None:
+        package, _ = self._completed_package("damaged")
+        (package / "assets").rename(self.root / "moved-assets")
+        (package / "assets").write_bytes(b"a file")
+        self.assertFalse(package_cache.is_link(package / "assets" / "nested.bin"))
+        self.assertFalse(package_cache.validate_package_cache(package)[0])
+
     def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
         for link in (self._junction_mark, self._real_link):
             user_root = self.root.resolve() / link.__name__
             path = package_cache.write_local_title_input_identity(user_root, self.identity)
+            for folder in (path.parent, path.parent.parent):
+                with self.subTest("read", folder=folder), link(folder):
+                    self.assertIsNone(package_cache.read_local_title_input_identity(user_root, path.parent.name))
             path.unlink()
             for folder in (path.parent, path.parent.parent):
                 with self.subTest(folder.name, link=link.__name__), link(folder):
@@ -3445,8 +3588,11 @@ class PackageCacheTests(unittest.TestCase):
         stages = {package_cache.aot_stage_cache_key(key)}
         references = nk_cli._installed_package_cache_references
         self.assertEqual(references(cache_root), ({entry}, stages))
+        export = nk_cli.android_export_root(user_root, "TEST00001")
+        export.mkdir(parents=True)
         for link in (self._junction_mark, self._real_link):
-            for path in (cache_root, package.parent, package):
+            for path in (cache_root.parent.parent, cache_root.parent, cache_root, package.parent, package,
+                         export, export.parent, export.parent.parent):
                 with self.subTest(path.name, link=link.__name__), link(path):
                     self.assertIsNone(references(cache_root))
             with self.subTest("entry", link=link.__name__), link(entry):
@@ -3847,6 +3993,9 @@ class PackageCacheTests(unittest.TestCase):
         valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
         self.assertTrue(valid, reason)
         nk_cli._require_packaged_modules(package_dir, package)
+        for link in (self._junction_mark, self._real_link):
+            with self.subTest(link=link.__name__), link(modules), self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._require_packaged_modules(package_dir, package)
 
         (modules / "STAGE.MAP").unlink()
         package_cache.write_completion_manifest(
@@ -5291,6 +5440,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("CODEGEN_USER_ARGS", None)
+        self.entry: dict[str, Any] = {}
 
     def _build(self, **extra: Any) -> dict[str, Any]:
         import argparse
@@ -5303,6 +5453,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         def preflight(st: Any) -> None:
             # The real preflight's last check (_package_preflight); the rest needs a disc image.
             st.code_captures = nk_cli._package_code_captures(st, user_root)
+            st.entry = self.entry
             st.user_root = user_root
 
         def cache_check(st: Any) -> int:
@@ -5339,6 +5490,122 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
     @staticmethod
     def _codegen_args(paths: list[Path]) -> str:
         return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
+
+    def test_play_seeds_are_private_sorted_and_opt_in(self):
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        run = folder / "miss-1.txt"
+        run.write_text("0x10028\n0x10000\n0x10028\n")
+        self.assertIsNone(self._build()["user_args"])
+        self.entry["learn_from_play"] = True
+        first = self._build()
+        self.assertIn("--miss-seeds=", first["user_args"])
+        self.assertEqual(first["options"]["miss_seeds"], 2)
+        self.assertNotIn(str(folder), str(first["options"]))
+        run.write_text("0x10000\n")
+        self.assertEqual(self._build()["options"], first["options"])
+        run.write_text("0x10004\n")
+        self.assertNotEqual(self._build()["options"], first["options"])
+        kept = self._build()["options"]
+        short, large, other = "it is cut short", "it is over 32 KiB", "it isn't a list of code addresses"
+        for bad, why in ((b"", short), (b"# miss_targets=2 entry_points_overflow=0\n0x10008\n", short),
+                         (b"0x10008\n0x1000", short), (b"0x10008\n" * 4097, large), (b"broken\n", other),
+                         (b"\xff\n", other), (bytes(4096), other),   # the last: zeros after a power cut
+                         (b"# entry_points_overflow=" + b"9" * 5000 + b"\n", other)):
+            with self.subTest(list=bad[:40]):
+                run.write_bytes(bad)
+                seen = self._build()
+                self.assertEqual(seen["options"], kept)
+                self.assertIn(f"Left out miss-1.txt: {why}.\n", seen["stderr"])
+                self.assertFalse(run.exists())
+        # Another program holds the list: the build goes on without it, and the list waits.
+        run.write_text("0x1000c\n")
+        read: Callable[[Path], bytes] = Path.read_bytes
+
+        def held(path: Path) -> bytes:
+            if path.name == run.name:
+                raise PermissionError(13, "in use", str(path))
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", held):
+            seen = self._build()
+        self.assertEqual((seen["status"], seen["options"]), (0, kept))
+        self.assertIn("miss-1.txt can't be read now", seen["stderr"])
+        self.assertTrue(run.exists())
+        with run.open("rb"):   # Windows can read this one, not remove it
+            self.assertEqual(self._build()["options"]["miss_seeds"], kept["miss_seeds"] + 1)
+        # The longest list a game can write, half of the runtime's table in Windows lines, is taken.
+        table = re.search(r"#define SR_EXEC_ENTRY_POINT_SLOTS (\d+)u",
+                          (ROOT / "src" / "rt" / "perf.c").read_text(encoding="utf-8"))
+        most = int(table[1]) // 2
+        run.write_bytes(b"".join(
+            [b"# nakagawa-miss-seeds-v1\r\n",
+             b"# miss_targets=%d entry_points_overflow=18446744073709551615\r\n" % most,
+             *(b"0x%08x\r\n" % (0x10000 + 4 * i) for i in range(most))]))
+        self.assertEqual(self._build()["options"]["miss_seeds"], most)
+        self.entry["learn_from_play"] = False
+        self.assertIsNone(self._build()["user_args"])
+
+    def test_unusable_play_notes_name_the_setting_and_keep_the_cause_in_the_log(self):
+        """Five causes, one thing to do. The build's log says which it was."""
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        self.entry["learn_from_play"] = True
+        seeds, run = folder / "seeds.txt", folder / "miss-1.txt"
+
+        def many() -> None:
+            for i in range(9):
+                (folder / f"miss-{i}.txt").write_text("0x10000\n")
+
+        for cause, arrange in (
+                ("Too many code path lists.", many),
+                ("The code path list must be a regular file.", run.mkdir),
+                ("The code path list is too large.", lambda: seeds.write_bytes(bytes(2097153))),
+                ("Could not read the saved code addresses.", lambda: seeds.write_text("broken\n")),
+                ("The code path list is full.", lambda: seeds.write_text(
+                    "".join(f"0x{0x10000 + 4 * i:x}\n" for i in range(65537))))):
+            with self.subTest(cause=cause):
+                for old in folder.glob("*.txt"):
+                    old.rmdir() if old.is_dir() else old.unlink()
+                arrange()
+                seen = self._build()
+                self.assertEqual(seen["status"], 1)
+                self.assertIn(f"{cause}\n", seen["stderr"])
+                self.assertIn("Package build refused: Nakagawa can't use the notes it kept while you played this game. "
+                              "Turn off Learn from play on the game's page, then build again.\n", seen["stderr"])
+
+    def test_only_new_proved_entries_offer_a_rebuild(self):
+        # The frame and closure contract of docs/DEBUGGING.md, on our synthetic ELF.
+        from test_miss_seeds import ENTRY, TARGET, WORDS, _synthetic_elf
+
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        self.entry["learn_from_play"] = True
+        cache = self.user_root / "cache" / "packages" / self.DISC
+        cache.mkdir(parents=True)
+        (cache / "manifest.json").write_text(json.dumps({"executable": {"base": ENTRY}}))
+        (cache / "selected.elf").write_bytes(_synthetic_elf(WORDS, ENTRY))
+        run = folder / "miss-1.txt"
+        bad = _write_synthetic_capture(self.folder, 0x08A10000, (0x4C000000, 0))
+        run.write_text("0x10000\n0x10014\n0x10029\n0x20000\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertFalse((folder / "rebuild").exists())
+        run.write_text(f"0x{TARGET:x}\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertTrue((folder / "rebuild").is_file())
+        evidence = json.loads((folder / "review.json").read_bytes())
+        self.assertEqual(evidence["code_captures"][bad.name], "no-translation")
+        self.assertEqual(evidence["executable_ranges"], [[ENTRY, ENTRY + 4 * len(WORDS)]])
+        review = evidence["miss_seeds"]
+        self.assertEqual(review["0x00010000"], "known")
+        self.assertIn("not-callable", review["0x00010014"])
+        self.assertEqual(review["0x00010029"], "unaligned")
+        self.assertEqual(review["0x00020000"], "outside-executable-ranges")
+        self.assertEqual(review["0x00010028"], "applied")
+        self.assertEqual(self._build()["status"], 0)
+        run.write_text(f"0x{TARGET:x}\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertFalse((folder / "rebuild").exists())
 
     def test_build_package_translates_the_titles_recorded_captures_in_name_order(self) -> None:
         later = _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))

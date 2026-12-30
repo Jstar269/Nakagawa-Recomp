@@ -255,6 +255,10 @@ static VkFormat       s_swap_fmt;
 static VkColorSpaceKHR s_swap_color_space;   /* the colour space it was made with (#4545) */
 static uint32_t       s_pdev_api_version;    /* the device's apiVersion, read at init */
 static VkExtent2D     s_swap_ext;
+#ifdef SR_WINDOW_SELFTEST
+static int s_window_readable;
+static void window_record(VkCommandBuffer cmd, VkImage image);
+#endif
 static uint32_t       s_swap_n;
 static VkImage        s_swap_img[8];
 /* HDR10 output (#2298). With s_hdr_on the swapchain is HDR10 and the window is drawn into s_hdr's
@@ -1681,6 +1685,10 @@ static int create_swapchain(void) {
     sci.imageExtent      = ext;
     sci.imageArrayLayers = 1;
     sci.imageUsage       = (VkImageUsageFlags)SDL3VK_SWAP_IMAGE_USAGE;   /* checked above */
+#ifdef SR_WINDOW_SELFTEST
+    s_window_readable = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (s_window_readable) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -4234,6 +4242,7 @@ static bool touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, 
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
     if (area.h <= 0.0f) return false;
+    s_touch.layout = &sdl3vk_get_input_profile()->touch[wh > ww];
     nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
                         x, y, shape);
     return true;
@@ -4263,6 +4272,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     out->area.w = area.w * sx;
     out->area.h = area.h * sy;
     out->area.per_mm = area.per_mm * sy;
+    out->layout = &sdl3vk_get_input_profile()->touch[wh > ww];
     nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
     float cx = 0.0f, cy = 0.0f;
     out->stick_down = nk_touch_controls_stick_centre(&s_touch, &cx, &cy);
@@ -5109,35 +5119,18 @@ static void poll_input_on_this_stack(void *arg) {
 static int s_play_paused;
 static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
 
-/* Project only the outer controls' vertical spans to their edge. SDL's safe area
- * starts inside the gesture strip, so the buttons alone would miss it. */
-enum { TOUCH_EDGE_INTS = 5 * 4 };
-static int touch_edges(int edges[TOUCH_EDGE_INTS]) {
-    static const int ids[] = { NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_CIRCLE,
-                               NK_TOUCH_ZONE_DPAD, NK_TOUCH_ZONE_STICK };
-    float w, h;
-    NkTouchArea area;
-    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
-    if (!touch_pad_active() || padscript_active()) return 0;
-    touch_window_area(&w, &h, &area);
-    nk_touch_zones(&area, zones);
-    int n = 0;
-    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
-        const NkTouchZone z = zones[ids[i]];
-        const int left = ids[i] != NK_TOUCH_ZONE_R && ids[i] != NK_TOUCH_ZONE_CIRCLE;
-        edges[n++] = left ? 0 : (int)floorf(z.x);
-        edges[n++] = (int)floorf(z.y);
-        edges[n++] = left ? (int)ceilf(z.x + z.w) : (int)w;
-        edges[n++] = (int)ceilf(z.y + z.h);
-    }
-    return n;
+static int touch_edges(int edges[NK_TOUCH_EDGE_INTS]) {
+    float w = 0, h = 0;
+    NkTouchArea area = {0};
+    if (touch_pad_active() && !padscript_active()) touch_window_area(&w, &h, &area);
+    return nk_touch_edges(&area, w, h, sdl3vk_get_input_profile()->touch, edges);
 }
 
 #ifdef SDL_PLATFORM_ANDROID
 static void android_play_state(void *arg) {
-    static int last_playing = -1, last_count, last_edges[TOUCH_EDGE_INTS];
+    static int last_playing = -1, last_count, last_edges[NK_TOUCH_EDGE_INTS];
     const int playing = *(int *)arg;
-    int edges[TOUCH_EDGE_INTS];
+    int edges[NK_TOUCH_EDGE_INTS];
     const int count = playing ? touch_edges(edges) : 0;
     if (playing == last_playing && count == last_count &&
         !memcmp(edges, last_edges, count * sizeof(int))) return;
@@ -5560,6 +5553,9 @@ static void present_canvas_finish(VkCommandBuffer cmd, uint32_t idx) {
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         hdr_encode(s_hdr, cmd, s_swap_img[idx], (float)s_hdr_nits, s_hdr_red_high);
     }
+#ifdef SR_WINDOW_SELFTEST
+    window_record(cmd, s_swap_img[idx]);
+#endif
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -6435,6 +6431,8 @@ static int64_t android_thread_cpu_ns(void) {
  * counted (ace_display_rate_hz). */
 static float android_title_rate_hz(void) {
     const AceConfig *cfg = ace_effective();
+    /* ANativeWindow_setFrameRate: zero clears the fixed-rate request. */
+    if (cfg && cfg->smooth == ACE_SMOOTH_MATCH) return 0.0f;
     return ace_display_rate_hz(ace_rate_stable(), cfg && cfg->smooth != ACE_SMOOTH_OFF);
 }
 
@@ -6546,7 +6544,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     int pass_ran = 0;                /* the show pass recorded into this present (Sdl3VkShowDone) */
     int ui_ran = 0;                  /* the UI pass ran during this present (sdl3vk_set_ui_done) */
     uint64_t pass_submission = 0;
-    poll_input(&quit);
+    /* Extra refreshes must not consume input before the next guest poll. */
+    if (src || upload || ace_effective()->smooth != ACE_SMOOTH_MATCH) poll_input(&quit);
     if (quit) { why = "window closed during present"; goto fail_quit; }
     /* A lost window surface is replaced first; while there is none (the app is in the
      * background, or the platform has no window surface) the frame is not shown and nothing

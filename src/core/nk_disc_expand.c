@@ -34,7 +34,7 @@
 #include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #else
 #include <sys/stat.h>
 #endif
@@ -792,7 +792,7 @@ static bool file_modified_time(const char *path, uint64_t *out) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[32768];
     WIN32_FILE_ATTRIBUTE_DATA data;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) <= 0 ||
+    if (!nk_win32_path(path, wide, 32768) ||
         !GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) {
         return false;
     }

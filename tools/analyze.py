@@ -448,7 +448,8 @@ def _fixed_address_elf(load, image, memsz, sections):
 
 
 class Elf:
-    def __init__(self, path, base=None):
+    def __init__(self, path, base=None, *, cheat_variant=False):
+        self.cheat_variant = cheat_variant
         memory_input = isinstance(path, (bytes, bytearray, memoryview))
         input_label = "<ELF memory buffer>" if memory_input else path
         if memory_input:
@@ -808,11 +809,16 @@ def exec_ranges(elf, extra_spans=None):
     # Extra code spans that live outside the section table are *caller-supplied title
     # configuration*, never a built-in default. They are guest addresses. A base-zero
     # image and a fixed-address executable (one GAME_BASE does not move) are analyzed at
-    # those addresses, so the span applies as written. A relocated image was moved by
-    # GAME_BASE, and a span written for it could name either address space, so that
-    # combination still fails closed instead of analyzing the wrong bytes.
+    # those addresses. Only a cheat build explicitly names caves in the loaded image.
     if extra_spans:
-        if elf.reloc is not None and elf.base:
+        if elf.cheat_variant:
+            for lo, hi in extra_spans:
+                if lo % 4 or hi % 4 or not any(
+                    s["type"] == 1 and s["vaddr"] <= lo and hi <= s["vaddr"] + s["filesz"]
+                    for s in elf.segments
+                ):
+                    raise RuntimeError(f"cheat span {lo:#x}..{hi:#x} needs aligned, file-backed words")
+        elif elf.reloc is not None and elf.base:
             raise RuntimeError(
                 "explicit extra executable spans cannot be applied to an image relocated "
                 "to GAME_BASE=0x%x" % elf.base
@@ -1873,11 +1879,7 @@ def is_cond_branch(w):
     if op in (6, 7, 22, 23):
         return (w >> 16) & 0x1F == 0
     if op == 1:
-        # REGIMM trap-immediates (tgei..tnei) are not branches. BLTZALL/BGEZALL
-        # (rt 0x12/0x13) are left out too: no codegen semantics test pins their link
-        # and nullify behaviour, so they reach effect() and are refused there, as on
-        # origin/main.
-        return (w >> 16) & 0x1F in (0, 1, 2, 3, 0x10, 0x11)
+        return (w >> 16) & 0x1F in _REGIMM_RTS
     if op in (0x11, 0x12) and (w >> 21) & 0x1F == 8:
         return True
     return False
@@ -2428,8 +2430,10 @@ def _seed_module_exports(d):
             idx += size * 4
 
 
-def _seed_import_stubs(d):
-    elf, ranges, file_exec_ranges, hc = d.elf, d.ranges, d.file_exec_ranges, d.hc
+def _seed_import_stubs(d, hc=None):
+    elf, ranges, file_exec_ranges = d.elf, d.ranges, d.file_exec_ranges
+    if hc is None:
+        hc = d.hc
     # Reconstruct stubs from .sceStub.text or imports
     stubs_sec = elf.sec(".sceStub.text")
     if has_import_table(elf):
@@ -3022,10 +3026,13 @@ def _owned_spans(d):
 
 def _run_off_ends(d, owned):
     """The ends of the image's code, named or owned, that traced code runs off, by a line, or by a
-    call, a jump or the image's own start in the padding before one."""
+    call, a jump, a code pointer or the image's own start in the padding before one."""
     ends = set(d.run_off)
+    # A computed jump can reach a pointer's entry without adding it to calls (#6200).
+    # A materialized address counts only where it already has a body.
+    targets = d.calls | {d.elf.entry} | (d.functions & (d.pointers | d.materialized.keys()))
     for spans in (span_index(d.ranges), span_index(owned)):
-        ends.update(spans.end_of(a) for a in d.calls | {d.elf.entry} if ends_in_padding(d.elf, a, spans))
+        ends.update(spans.end_of(a) for a in targets if ends_in_padding(d.elf, a, spans))
     return ends
 
 
@@ -3407,11 +3414,14 @@ def _discover(elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_da
     _seed_entry_point(d)
     _seed_prologues_and_terminators(d)
     _seed_module_exports(d)
-    _seed_import_stubs(d)
     structural = set(d.hc)
+    _seed_import_stubs(d, structural)
     _seed_function_pointer_tables(d, entry_hints)
     _seed_computed_goto_pads(d)
     _seed_address_materializations(d)
+    # Neither the eight-byte stub sweep nor a gap kept across a withdrawal is a pointer.
+    d.pointers = d.hc
+    d.hc = structural | d.pointers
     if mixed_code_data:
         _keep_prologue_seeds(d)
     if entries is not None:

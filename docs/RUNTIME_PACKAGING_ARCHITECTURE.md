@@ -105,8 +105,8 @@ first and each OS is a thin wrapper around them):
 
 Roadmap items decided with the table:
 
-* **C toolchain on Linux:** use the distribution's gcc, make and SDL3/Vulkan development packages,
-  with guided install commands in the player. The project ships and downloads nothing for them.
+* **C toolchain on Linux:** the [archive](SETUP.md#linux-x64-archive-experimental) supplies SDL3.
+  The host supplies gcc, Make and the Vulkan development files.
   Where the system's own files are read-only (SteamOS, Fedora Silverblue), the player names an Ubuntu 24.04 container
   that the user makes with distrobox ([steps](SETUP.md#build-games-on-a-read-only-system), Experimental, #4057).
 * **Python on Linux:** the builder and `pyproject.toml` accept CPython 3.14 and 3.15
@@ -123,6 +123,25 @@ Roadmap items decided with the table:
   explain the SmartScreen prompt. The signing procedure is prepared
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-the-windows-binaries-authenticode)) and waits for the
   maintainer's certificate, which stays a maintainer decision.
+
+### Packaging lessons from Yakumo
+
+* **Linux** ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). Yakumo's
+  [Flatpak manifest][flatpak] packs the same ready-built files as its tarball. It requests GPU, controller,
+  display and sound access. Its file picker needs read access to home and removable drives when the desktop
+  picker is missing in Game Mode. Its [AppStream entry][appstream] lists the controls and tells players to
+  bring their own game. Nakagawa builds each game locally, so a Flatpak would still need a way to run the compiler.
+* **macOS** ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)). Yakumo's [Info.plist][plist]
+  sets the minimum OS and build version, opts into Game Mode and explains why the app reads files in user
+  folders and on removable drives. Keep games, builds and saves outside the planned Nakagawa app bundle.
+* **Windows**. Yakumo's [portable ZIP guide][portable] explains where the marker puts saves and how to copy
+  existing data without losing the original. Nakagawa's [portable mode](SETUP.md#portable-mode-portabletxt)
+  needs a writable folder too.
+
+[flatpak]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/linux/io.github.teamgdb.Yakumo.yml
+[appstream]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/linux/io.github.teamgdb.Yakumo.metainfo.xml
+[plist]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/macos/Info.plist.in
+[portable]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/windows/README-portable.txt.in
 
 ## 5. Local AOT package contract (v3)
 
@@ -353,15 +372,22 @@ DLLs with one mechanical step, `tools/stage_runtime_dlls.py`: `SDL3.dll` and
 `SDL3_ttf.dll` (each overridable via `SDL3_DLL` / `SDL3_TTF_DLL`, otherwise
 resolved from `C:/msys64/ucrt64/bin`), plus the SDL3_ttf dependency closure
 resolved by walking PE import tables recursively and stopping at Windows system
-DLLs. The step runs from the Makefile's `player` target (beside
-`build/nakagawa_player.exe`) and from `tools/nk_cli.py build-package` (into each
-built package). It never stages a partial closure: when an import is
-unresolved, it names it. The player target then fails. A package build still
-succeeds with its required SDL3, libiconv and Vulkan runtimes, and prints the
-unresolved import as a warning. The prerequisite installer pins SDL3_ttf and its
-closure (`assets/prereq_manifest.json`), so this happens only on a host without
-them; that player's launcher cannot start, and it says why and exits with code 4. Licence texts for
-every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
+DLLs. The `player` target stages them beside `build/nakagawa_player.exe`. A Windows
+title built with text support stages them before the asset copy writes the notices.
+A build without the text headers can still run without the overlay. The prerequisite
+installer pins SDL3_ttf and its dependencies (`assets/prereq_manifest.json`).
+
+The MinGW player and game use a delay library for SDL3 so Windows can start them
+without it. Before the first SDL call, `src/core/nk_sdl_startup_win32.c` loads
+SDL3 and, for builds with text support, SDL3_ttf from beside the executable.
+It checks the functions each program uses. A load failure names the file in a
+system box and on standard error. Hidden runs print only the line, and so does a
+game that the launcher started (`SR_BOOT_EVENT_FILE` is set): the launcher
+recognizes exit 10 (SDL3) and 11 (SDL3_ttf) before the first game boot event and
+names the file on its own card. A start with `--launch-title`, such as a Steam
+shortcut's, has no launcher window: there the launcher opens the message box.
+
+Licence texts for every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
 `assets/third_party_components.json`. A build on your own computer copies the
 libraries of its own MSYS2, so it also takes the licence text that came with
 them when that differs from the recorded one, or when a library has no record
@@ -461,7 +487,10 @@ entry; a cross-volume promotion copies them. Cleanup protects every cache entry
 named by an installed package variant and retains at most one unreferenced
 previous entry per disc. AOT-stage directories share generated C by its
 generated-code digest and keep the active stages plus at most one previous
-stage. Cleanup never follows symlinks or junctions. The completion manifest contains the
+stage. Cleanup skips links. If a link hides an installed package or its Android
+export, pruning stops for that disc. Package checks and copies refuse symlinks
+and Windows junctions. The identity reader and writer also refuse either kind
+of link in the two folders below the data root. The completion manifest contains the
 canonical cache key and a SHA-256 record for every retained package file.
 Because hard-linked package and cache files share bytes, damage to an installed
 artifact also invalidates its cache copy. The next build verifies the AOT stage
@@ -646,8 +675,11 @@ What the player does (it suggests a rebuild and never forces one):
   queue beside BUILD GAME on its page, and Remove from queue while it
   waits. A game just added joins the queue by itself, once its setup has ended and its package
   check has found no package (Settings > Build tools and cache > **Build games when added**, on by
-  default, #4009; `build_when_added` in `settings.json`). It is not queued when its own files stop the
-  build, which its page explains. The build tools download still asks first, and a
+  default, #4009; `build_when_added` in `settings.json`). While the check is pending, the game stays
+  in `added-games.json` beside the queue, even after a restart or a failed check. The next
+  regular check supplies the answer. Turning the switch off clears this list. Removing a game
+  drops it from the list once the library can be read. A missing disc or other missing build
+  input keeps the game out of the queue, as its page explains. The build tools download still asks first, and a
   queue that paused because it was refused, or that the user paused, stays paused.
   The library line's Queue opens the queue: the game building first,
   then the ones that wait, each with Up, Down and Remove, and one Pause button
@@ -763,9 +795,15 @@ that still runs holds open, and never through a link.
 Android has no relay: its game writes the run log itself, and gives the blocks
 between the first 1 MiB and the last 16 MiB back to the file system while it
 runs. Those parts read as zeros and the file's length and offsets stay as they
-were. Blocks with a `BOOT_EVENT`, `SEMANTIC_BOUNDARY` or `SR_MARK` line stay
-too, up to 4 MiB of them, so the file takes about 21 MiB at most. The kept log
-is the last 16 MiB, as before. Where the file system refuses, the file ends with an
+were. Up to 1,024 blocks with `BOOT_EVENT` or `SEMANTIC_BOUNDARY` lines stay.
+With 4 KiB blocks that is 1 + 16 + 4 = 21 MiB. With 16 KiB blocks it is
+1 + 16 + 16 = 33 MiB. Both figures are approximate since trimming runs in
+64 KiB steps. Blocks with problem marks do not count against the event limit.
+A mark starts with `SR_MARK:` and a space and fits in 160 bytes with its newline.
+The first 256 marks in the middle can add up to two blocks each, including
+the preceding newline, or another 2 or 8 MiB respectively. This bounds even
+a game that prints marks. The launcher saves the last 16 MiB and up to 64
+earlier marks. Where the file system refuses, the file ends with an
 `OUTPUT_STOPPED` line and the rest is only in the system log
 ([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 
@@ -1145,6 +1183,39 @@ layout. Nothing in it is written at run time, so it can sit in a read-only folde
 The image never holds a game, decrypted module, generated title code, save, key or firmware
 font: the release script's forbidden-file and private-path scans refuse them.
 
+### Offline source rebuild
+
+The portable ZIP carries Nakagawa's buildable tree in `source/`. The separate
+`prerequisite-sources.zip` carries the upstream sources for `prereqs/`. Keep the
+approved commit and [artifact pin JSON](PREVIEW_RELEASE.md#recreate-the-package)
+outside the ZIPs. Save the packer's `--record` and the JSON printed by the
+fetcher's `--source-archive` step.
+
+Run the check on Linux with CPython 3.14 or 3.15 and the packer's zlib version.
+It needs libseccomp.so.2, a POSIX shell, GNU Make, GCC, binutils, libc headers,
+pkg-config, uname and mkdir. The synthetic test also needs Git to export HEAD.
+
+~~~bash
+NK_TEST_TIER=full python -m unittest tools.test_stage_install.OfflineRebuildTests
+
+python -I -S tools/verify_offline_rebuild.py portable.zip --revision "$commit" \
+  --artifact-reference pins.json --record record.json \
+  --source-archive prerequisite-sources.zip --source-record sources.json \
+  --original-bytes "$local_inputs"
+~~~
+
+Use the ZIP's recorded file name. The verifier blocks sockets before unpacking.
+It checks the archive against the pins, then checks the notices, runtime manifest,
+prerequisite inventory and both receipts. Both ZIPs get the
+[original byte scan](PREVIEW_RELEASE.md#recreate-the-package) with its usual limits.
+Keep the inputs local. The tests use only synthetic bytes.
+
+In an empty temporary folder the verifier runs the
+[`cpu-lle-selftest` recipe](LINUX_DEVELOPMENT.md#makefile) from the extracted tree.
+It checks the build stamp against the commit and requires the generated guest C,
+the native program and its success line. This checks a headless guest build and
+launch. It does not rebuild the player or the upstream tools.
+
 ### Runtime identity manifest
 
 `bin/runtime-manifest.json` (format `nakagawa-runtime-manifest`, schema 1) lists every
@@ -1166,8 +1237,18 @@ The Linux HTTPS transport of [#5102](https://github.com/Jstar269/nakagawa-recomp
 the host's libcurl by name, and the player's `$ORIGIN` run path would find such a copy first
 ([#5169](https://github.com/Jstar269/nakagawa-recomp/issues/5169)).
 `tools/stage_install.py` writes the same file into an installed `bin/`, so portable and
-installed layouts share one identity contract. The player does not read it yet; a start-time
-check is open under #324.
+installed layouts share one identity contract.
+
+On Windows and Linux the player checks the manifest beside its executable before the window
+opens: every listed file has to be there with its size. A file that the list doesn't name is
+left alone, because a ZIP unpacked over an older version leaves old libraries behind.
+One worker checks SHA-256 hashes while the library opens. Play waits for the result.
+Command-line and windowless runs wait for all checks before they start. A missing or damaged
+file stops the player with a message. Windowless runs log the reason.
+Without a manifest, the player looks above `bin/` for `.nakagawa-install.json`, `SHA256SUMS.txt`
+or `source/`. These mark a package that needs the manifest. A developer build needs none.
+This check can catch a damaged install. It runs after the system has loaded the player and
+its startup libraries and cannot prove who made the package.
 
 ### Reproducible portable ZIP
 

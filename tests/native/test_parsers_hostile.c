@@ -3100,7 +3100,7 @@ static bool host_file_holds(const char *path, const char *bytes) {
     size_t length = strlen(bytes);
     char buf[64];
     if (length > sizeof(buf) || nk_platform_get_file_size(path) != (int64_t)length) return false;
-    FILE *f = fopen(path, "rb");
+    FILE *f = nk_fopen_utf8(path, "rb");   /* Windows' own fopen ends at 259 characters */
     if (!f) return false;
     size_t got = fread(buf, 1, sizeof(buf), f);
     fclose(f);
@@ -3689,19 +3689,16 @@ static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
     memset(archive, 0xB1, 84);   /* 252 stored characters and ".XB" are 255 */
     memcpy(archive + 84, ".XB;1", 6);
     StageDataFile longest = { most, "longest" };
-    /* The name fits every host, but Windows without long paths takes 259 characters for the
-     * whole path: there the member is refused for its path, with nothing written. */
+    /* The name fits every host, and the whole path too: over 259 characters it goes to Windows in
+     * the extended form (#6040). */
     char stored[85 * 3 + 1];
     for (size_t i = 0; i < 85; i++) memcpy(stored + i * 3u, "%B1", 3);
     stored[85 * 3] = '\0';
     snprintf(probe, sizeof(probe), "%s%cstage_non_ascii_longest%cDATA%c%s", test_dir, sep, sep,
              sep, stored);
-    const bool path_fits = !nk_platform_path_exceeds_limit(probe, false);
-    stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots,
-                     path_fits ? NK_OK : NK_ERROR_PATH_TOO_LONG, host_root, sizeof(host_root),
-                     NULL);
-    if (path_fits) assert(host_file_holds(probe, "longest"));
-    else assert(!nk_platform_dir_exists(host_root));
+    stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots, NK_OK, host_root,
+                     sizeof(host_root), NULL);
+    assert(host_file_holds(probe, "longest"));
     const char *const too_long[] = { over, archive };
     for (size_t i = 0; i < 2; i++) {
         StageDataFile pair[2] = { { "PLAIN.DAT;1", "plain" }, { too_long[i], "long" } };

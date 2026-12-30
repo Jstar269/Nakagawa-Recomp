@@ -70,6 +70,7 @@
 
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay.h"
+#include "nk_nickname.h"
 #include "nk_shared_helpers.h"
 
 #include <stdarg.h>
@@ -85,6 +86,10 @@
 #  include <ws2tcpip.h>
 #  include <windows.h>
 typedef SOCKET HostSock;
+#  define HOST_BROADCAST_BIND net.address
+#  define HOST_MSG_TOO_LONG WSAEMSGSIZE
+#  define HOST_CONN_RESET WSAECONNRESET
+#  define HOST_CONN_REFUSED WSAECONNREFUSED
 #  define HOST_BAD_SOCK INVALID_SOCKET
 #  define HOST_END_SENDING SD_SEND
 #  define HOST_SEND_FLAGS 0
@@ -160,6 +165,10 @@ static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
 #  include <time.h>
 #  include <unistd.h>
 typedef int HostSock;
+#  define HOST_BROADCAST_BIND broadcast
+#  define HOST_MSG_TOO_LONG EMSGSIZE
+#  define HOST_CONN_RESET ECONNRESET
+#  define HOST_CONN_REFUSED ECONNREFUSED
 #  define HOST_BAD_SOCK (-1)
 #  define HOST_END_SENDING SHUT_WR
 #  ifdef MSG_NOSIGNAL
@@ -472,6 +481,176 @@ static void addr_find(uint32_t address, uint32_t mask, void *ctx) {
 bool nk_lan_host_address_missing(uint32_t address) {
     AddrFind find = {address, false};
     return host_list_ipv4(addr_find, &find) && !find.found;
+}
+
+/* Local play discovery (#4085). NKQ1 asks on the subnet. NKR1 carries the
+ * sender's IPv4 address, lobby port (network order) and two zero-padded
+ * UTF-8 strings. Only the launcher opens this socket, for one card. */
+enum { ROOM_PORT = 27314, FIND_PORT = 27315, REPLY_SIZE = 76 };
+
+void nk_lan_discovery_close(NkLanDiscovery *d) {
+    if (!d->open) return;
+    host_close_sock((HostSock)d->fd);
+    host_net_unref();
+    d->open = false;
+}
+
+bool nk_lan_discovery_start(NkLanDiscovery *d, NkLanHostAddress net, bool hosting, uint64_t now) {
+    nk_lan_discovery_close(d);
+    memset(d, 0, sizeof *d);
+    uint32_t broadcast = net.address | ~prefix_mask(net.prefix_len);
+    if (nk_offline() || net.prefix_len < 8 || net.prefix_len > 30 ||
+        !nk_relay_lan_address_ok(net.address, net.prefix_len, NULL) ||
+        !nk_relay_lan_peer_ok(net.address, net.prefix_len, broadcast)) return false;
+#if defined(NK_LAN_HOST_TEST_HOOKS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (net.address != 0x7f000001u) return false;
+    broadcast = net.address;
+#else
+    if (ip_loopback(net.address)) return false;
+#endif
+    if (!host_net_ref()) return false;
+    HostSock fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    const int one = 1;
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(hosting ? ROOM_PORT : FIND_PORT);
+    sa.sin_addr.s_addr = htonl(hosting ? HOST_BROADCAST_BIND : net.address);
+    if (fd == HOST_BAD_SOCK || !host_sock_setup(fd) ||
+        setsockopt(fd, SOL_SOCKET, SO_DONTROUTE, (const char *)&one, sizeof one) ||
+        setsockopt(fd, IPPROTO_IP, IP_TTL, (const char *)&one, sizeof one) ||
+        (!hosting && setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof one)) ||
+        bind(fd, (struct sockaddr *)&sa, sizeof sa)) {
+        host_close_sock(fd);
+        host_net_unref();
+        return false;
+    }
+    d->fd = (uintptr_t)fd;
+    d->open = true;
+    d->hosting = hosting;
+    d->net = net;
+    d->broadcast = broadcast;
+    d->start = d->next = now;
+    return true;
+}
+
+static bool discovery_send(NkLanDiscovery *d, uint32_t ip, const char *data, int size) {
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(d->hosting ? FIND_PORT : ROOM_PORT);
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    if (d->fail_sends_for_test) {
+        d->fail_sends_for_test--;
+        return false;
+    }
+#endif
+    to.sin_addr.s_addr = htonl(ip);
+    return !nk_offline() && sendto((HostSock)d->fd, data, size, 0,
+                                    (struct sockaddr *)&to, sizeof to) == size;
+}
+
+static bool discovery_text(const char *s) {
+    if (s[32] || !nk_nickname_valid(s)) return false;
+    for (size_t i = strlen(s); i < 32; i++) if (s[i]) return false;
+    return true;
+}
+
+/* The title in an answer: 32 bytes at most, never half a letter. A disc's title may hold line breaks
+ * and tabs, which discovery_text() refuses, so each control character becomes a space. */
+static void discovery_title(char *out, const char *game) {
+    size_t bytes = strlen(game);
+    if (bytes > 32) {
+        bytes = 32;
+        while (bytes && (game[bytes] & 0xc0) == 0x80) bytes--;
+    }
+    for (size_t i = 0; i < bytes; i++) {
+        const unsigned char c = (unsigned char)game[i];
+        const bool c1 = c == 0xc2u && (unsigned char)game[i + 1] < 0xa0u; /* U+0080 to U+009F, two bytes */
+        out[i] = c < 0x20u || c == 0x7fu || c1 ? ' ' : game[i];
+        if (c1 && i + 1 < bytes) out[++i] = ' ';
+    }
+}
+
+bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, const char *name) {
+    if (!d->open) return false;
+    if (nk_offline() || (d->hosting && (!game || !nk_nickname_valid(name)))) goto failed;
+    if (!d->hosting && now - d->start >= 10000u) {
+        nk_lan_discovery_close(d);
+        return true;
+    }
+    if (now >= d->next) {
+        d->next = now + 1000u;
+        d->reads = 0;
+        if (!d->hosting && !discovery_send(d, d->broadcast, "NKQ1", 4)) goto failed;
+    }
+    /* Count even discarded packets against the budget. The extra byte
+     * distinguishes a long datagram from a complete reply after truncation. */
+    while (d->reads < 16) {
+        char msg[REPLY_SIZE + 1];
+        struct sockaddr_in from = {0};
+        socklen_t len = sizeof from;
+        int n = (int)recvfrom((HostSock)d->fd, msg, sizeof msg, 0, (struct sockaddr *)&from, &len);
+        if (n < 0) {
+            int err = host_sock_err();
+#ifdef NK_LAN_HOST_TEST_HOOKS
+            if (d->recv_error_for_test && host_would_block(err)) {
+                err = d->recv_error_for_test;
+                d->recv_error_for_test = 0;
+            }
+#endif
+            if (host_would_block(err)) break;
+            /* A peer can close its UDP port before the answer arrives.
+             * Winsock reports that lost packet on a later read. */
+            if (err != HOST_MSG_TOO_LONG && err != HOST_CONN_RESET && err != HOST_CONN_REFUSED) goto failed;
+            d->reads++;
+            continue;
+        }
+        d->reads++;
+#ifdef NK_LAN_HOST_TEST_HOOKS
+        if (!d->hosting && s_addr_hook)
+            from.sin_addr.s_addr = htonl(s_addr_hook(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port),
+                                                    s_addr_hook_ctx));
+#endif
+        uint32_t ip = ntohl(from.sin_addr.s_addr);
+        if (from.sin_family != AF_INET || ntohs(from.sin_port) != (d->hosting ? FIND_PORT : ROOM_PORT) ||
+            ip_loopback(ip) != ip_loopback(d->net.address) ||
+            !nk_relay_lan_peer_ok(d->net.address, d->net.prefix_len, ip) ||
+            !nk_relay_lan_address_ok(ip, d->net.prefix_len, NULL)) continue;
+        uint16_t port = htons(NK_RELAY_LOBBY_PORT);
+        if (d->hosting) {
+            if (n != 4 || memcmp(msg, "NKQ1", 4)) continue;
+            uint32_t addr = htonl(d->net.address);
+            char reply[REPLY_SIZE] = "NKR1";
+            memcpy(reply + 4, &addr, 4);
+            memcpy(reply + 8, &port, 2);
+            memcpy(reply + 10, name, strlen(name));
+            discovery_title(reply + 43, game);
+            if (!discovery_text(reply + 43)) goto failed;
+            /* Losing one answer must not hide the room from other players. The second try is for an
+             * error that an earlier answer left on the socket. Five answers in a row that can't be
+             * sent mean that nobody sees this room (a firewall, for example). */
+            if (discovery_send(d, ip, reply, sizeof reply) || discovery_send(d, ip, reply, sizeof reply)) {
+                d->unsent = 0;
+            } else if (++d->unsent >= 5) {
+                goto failed;
+            }
+        } else {
+            if (n != REPLY_SIZE || memcmp(msg, "NKR1", 4) ||
+                memcmp(msg + 4, &from.sin_addr.s_addr, 4) || memcmp(msg + 8, &port, 2) ||
+                !discovery_text(msg + 10) || !discovery_text(msg + 43) || d->count >= 8) continue;
+            char address[16];
+            fmt_ip(address, ip);
+            unsigned i = 0;
+            while (i < d->count && strcmp(address, d->rooms[i].address)) i++;
+            if (i < d->count) continue;
+            memcpy(d->rooms[i].address, address, strlen(address) + 1u);
+            snprintf(d->rooms[i].label, sizeof d->rooms[i].label, "%.32s / %.32s", msg + 10, msg + 43);
+            d->count++;
+        }
+    }
+    return true;
+failed:
+    nk_lan_discovery_close(d);
+    return false;
 }
 
 /* ---- logging and counting ------------------------------------------------------------------ */

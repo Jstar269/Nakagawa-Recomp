@@ -172,6 +172,10 @@ struct NkUi {
     /* The primary pointer button, and the control it went down on: a click
        activates a control only when its press and its release both land on it. */
     bool pointer_down;
+    bool finger_down;
+    bool pointer_lifted;        /* a press ended in this frame, first at lift_x, lift_y */
+    float lift_x;
+    float lift_y;
     NkUiId pointer_press_id;
     double pointer_press_after_s;   /* that press's NkUiEvent.after_s */
     /* NK_UI_BUTTON_FINAL: the buttons this frame and the last drew, and since when each is on the
@@ -332,6 +336,7 @@ bool nk_ui_clay_element_rect(void *clay, NkUiId id, NkUiRect *out);
 void nk_ui_clay_set_pointer(void *clay, float x, float y, bool down);
 bool nk_ui_clay_press(void *clay);
 bool nk_ui_clay_dragged(void *clay);
+void nk_ui_clay_open_page(void *clay);
 void nk_ui_clay_scroll_to(void *clay, NkUiId id, float offset);
 bool nk_ui_clay_scroll_state(void *clay, NkUiId id, NkUiScrollState *out);
 bool nk_ui_clay_wheel_scrolls(void *clay);
@@ -503,6 +508,17 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
+            if (release && !event->cancelled && !ui->pointer_lifted) {
+                ui->pointer_lifted = true;
+                ui->lift_x = event->x;
+                ui->lift_y = event->y;
+            }
+            /* Hit-test the lift at the end of the drag before retiring the finger. */
+            if (press || release) ui->finger_down = press && event->finger;
+            if (event->finger && !event->down) {
+                ui->pointer_hover = false;
+                ui->pointer_inside = false;
+            }
             if (press) {
                 if (nk_ui_clay_press(ui->clay)) focused = 0u;
                 ui->pointer_press_id = focused;
@@ -517,7 +533,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             if (ui->pointer_press_id != 0u && nk_ui_clay_dragged(ui->clay)) {
                 ui->pointer_press_id = 0u;
             }
-            if (release && focused != 0u && focused == ui->pointer_press_id &&
+            if (release && !event->cancelled && focused != 0u && focused == ui->pointer_press_id &&
                 nk_ui_focus_press(ui->focus_graph, focused)) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->pointer_press_id = 0u;
@@ -779,22 +795,26 @@ void nk_ui_cancel_press(NkUi *ui) {
 }
 
 void nk_ui_open_page(NkUi *ui) {
-    size_t i;
     if (ui == NULL) return;
     ui->final_count = 0u;   /* the new page's are not on the screen yet */
     /* Pages share container ids (every card page is one card), so the old page's scroll would
        carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
-    for (i = 0u; i < ui->laid_count; ++i) {
-        nk_ui_clay_scroll_to(ui->clay, ui->laid_ids[i], 0.0f);
-    }
+    nk_ui_clay_open_page(ui->clay);
     nk_ui_focus_open_page(ui->focus_graph);
 }
 
 void nk_ui_drop_input(NkUi *ui) {
     if (ui == NULL) return;
+    /* A closed overlay misses the lift. */
+    if (ui->finger_down) {
+        ui->finger_down = ui->pointer_down = false;
+        ui->pointer_hover = ui->pointer_inside = false;
+        ui->pointer_press_id = ui->hover_id = 0u;
+    }
     ui->event_count = 0u;
     ui->held_count = 0u;
     ui->input_held = false;
+    ui->pointer_lifted = false;
     ui->stick_push = 0.0f;
 }
 
@@ -3127,6 +3147,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
     nk_ui_focus_end_frame(ui->focus_graph);
     ui->focused = nk_ui_focus_current(ui->focus_graph);
     ui->frame_open = false;
+    ui->pointer_lifted = false;
     ui->event_count = 0;
     ui->graph_unplaced = ui->layout_pending;
     memcpy(ui->events, ui->taps, ui->tap_count * sizeof(ui->events[0]));
@@ -3386,6 +3407,13 @@ bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y) {
     }
     *x = ui->pointer_x;
     *y = ui->pointer_y;
+    return true;
+}
+
+bool nk_ui_pointer_lift(const NkUi *ui, float *x, float *y) {
+    if (ui == NULL || x == NULL || y == NULL || !ui->pointer_lifted) return false;
+    *x = ui->lift_x;
+    *y = ui->lift_y;
     return true;
 }
 

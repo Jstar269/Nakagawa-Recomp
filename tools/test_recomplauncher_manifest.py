@@ -327,13 +327,9 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
         self.assertIn('nk_json_obj_get(root, "title_play")', source)
 
     def test_the_enhanced_block_it_makes_keeps_the_players_defaults(self) -> None:
-        """In an "enhanced" block a part it does not name reads as value 0, off for most
-        (docs/ENHANCEMENT_CONTRACT.md), and the ensured parts make the block exist from the
-        launcher's first start. So every part whose fresh default is not off is ensured with
-        that default, written by a setting or not: otherwise a block the launcher makes turns
-        crisp text, the game badge or texture filtering off (#3183 reviews). A setting's own
-        default for a part is the player's. Nothing else of the block is ensured: a value the
-        player saved is the user's."""
+        """Ensure the player's fresh defaults without replacing saved choices.
+        Only Loading speed keeps its default when missing from an existing block
+        (enhancement contract 10.9)."""
         (config,) = self.manifest["config"]
         ensured = {key.split("/", 1)[1]: json_literal(value)
                    for key, value in config["ensure"].items() if key.startswith("enhanced/")}
@@ -362,7 +358,7 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
             defaults[part] = words[values.index(default)]
             if default != "0" and defaults[part] not in ("off", "0", "adaptive"):
                 expected[part] = defaults[part]
-        self.assertEqual(expected, {"af": "16", "text": "on", "notice": "on"})
+        self.assertEqual(expected, {"af": "16", "text": "on", "notice": "on", "load": "auto"})
         self.assertEqual(ensured, expected)
         for part, value in setting_defaults.items():
             self.assertEqual(value, defaults[part], part)

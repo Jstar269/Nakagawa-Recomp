@@ -1844,6 +1844,8 @@ def _make_input_images(
     module_dir: Path | None,
     psp_header: Path | None,
     selected_optional: set[str],
+    *,
+    cheat_variant: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[dict[str, str]]]:
     """Validate source ELF inputs and collect deterministic analysis/import counts."""
     try:
@@ -1893,7 +1895,8 @@ def _make_input_images(
         for source in sources:
             base = source["base"]
             try:
-                elf = analyze.Elf(str(source["path"]), base=base)
+                elf = analyze.Elf(str(source["path"]), base=base,
+                                  cheat_variant=cheat_variant and source["name"] == "executable")
             except analyze.InvalidCodeOverlayInitTarget as exc:
                 # Only runtime-placed code overlays have a codegen refusal descriptor.
                 if source["module_name"] is None or base is not None:
@@ -2157,14 +2160,15 @@ def _required_local_assets(
                 "name": "SDL3.dll",
                 "required": True,
                 "bundled": (output_dir / "SDL3.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
+                # Only a title built with text support needs it (src/core/nk_sdl_startup_win32.c, #6168).
                 "kind": "host-runtime-library",
                 "name": "SDL3_ttf.dll",
                 "required": False,
                 "bundled": (output_dir / "SDL3_ttf.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
                 "kind": "host-runtime-library",
@@ -2642,7 +2646,9 @@ def _patch_code(path: Path, patch: Path, executable: dict, stage: Path) -> tuple
         return PackageRouteError("PACKAGE_CHEAT_REFUSED", reason)
 
     base = executable["base"]
-    elf = analyze.Elf(path, base)
+    elf = analyze.Elf(path, base, cheat_variant=True)
+    if elf.reloc is not None and base not in (0, 0x08804000):
+        raise refusal("relocated code needs the PSP load address or a base of zero")
     digest = hashlib.sha256(elf.data).hexdigest()
     with patch.open("rb") as source:
         text = source.read(64 * 1024 * 1024 + 1)
@@ -2988,6 +2994,7 @@ def build_package(
                     module_dir,
                     psp_header,
                     selected_optional,
+                    cheat_variant=stock_digest is not None,
                 )
             except PackageRouteError:
                 raise
@@ -3092,6 +3099,12 @@ def build_package(
                 raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", str(exc)) from exc
         make_display_name, make_identity = _version_identity(make_executable, "Make")
         cc_display_name, cc_identity = _version_identity(cc_executable, "C compiler")
+        if target == "host" and _linux_host():
+            import nk_doctor_checks
+
+            for code, banner in (("TOOL_MAKE", make_identity), ("TOOL_GCC", cc_identity)):
+                if gap := nk_doctor_checks.linux_tool_version_gap(code, banner):
+                    raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", gap)
         try:
             cache_key, cache_options, tool_digests = _cache_key_for_build(
                 input_hashes=input_hashes,
@@ -3387,7 +3400,6 @@ def build_package(
         backends_mode = "public"
         backend_limits = [
             "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)",
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
         ]
         from package_notices import runtime_source_commit
         # The runtime source commit as the install record (or the checkout) records

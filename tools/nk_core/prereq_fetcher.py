@@ -35,7 +35,10 @@ ProgressCallback = Callable[[str, int, int], None]
 CancelCheck = Callable[[], bool]
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHUNK_SIZE = 64 * 1024
-MERGE_BACKUP_PREFIX = ".prereq-merge-backup-"
+# Where a tool's old files wait while its new ones move in. Short: package_builder_path_problem
+# (src/player/package_builder.c) counts the longest name of a download by .staging, not by this.
+MERGE_BACKUP_PREFIX = ".old-"
+LEFT_BACKUPS = (MERGE_BACKUP_PREFIX + "*", ".prereq-merge-backup-*")  # the second: before #6050
 CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes to see a cancel
 
 
@@ -43,7 +46,7 @@ CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes
 # what "exists" means, and the table of cases that tools/test_prereq_fetcher.py shares with the
 # player's test; src/core/nk_platform_posix.c is the player's side of it.
 _PATH_LIMIT = 512  # NK_MAX_PATH: the player cannot name a folder whose path is this long
-_LAYOUT_DECISIONS: dict[tuple[str, ...], bool] = {}
+_LAYOUT_DECISIONS: dict[tuple[str, ...], tuple[bool, str]] = {}
 
 
 def _named(path: str) -> str:
@@ -90,7 +93,7 @@ def _exists(folders: tuple[str, str, str]) -> bool:
     return any(folder and os.path.lexists(folder) for folder in folders)
 
 
-def _old_layout_in_use(platform: str) -> bool:
+def _old_layout_in_use(platform: str, notice: bool) -> bool:
     """The player's rule: the old layout when it exists, else the new one. Decided once per process
     for the same HOME and XDG variables, as in the player; nothing is recorded on disk."""
     key = (platform,) + tuple(
@@ -98,8 +101,19 @@ def _old_layout_in_use(platform: str) -> bool:
         for value in (os.environ.get(name) for name in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"))
     )
     if key not in _LAYOUT_DECISIONS:
-        _LAYOUT_DECISIONS[key] = _exists(_layout_folders(True, platform))
-    return _LAYOUT_DECISIONS[key]
+        old = _layout_folders(True, platform)
+        new = _layout_folders(False, platform)
+        use_old = _exists(old)
+        message = ""
+        if use_old and old[1] and new[1] and _exists(new):
+            message = (f"Nakagawa uses your old data folder, {old[1]}. There's also a new one, {Path(new[1]).parent}. "
+                       'To switch, see "Switching to the new data folder" in docs/SETUP.md.')
+        _LAYOUT_DECISIONS[key] = use_old, message
+    use_old, message = _LAYOUT_DECISIONS[key]
+    if notice and message:
+        print(message, file=sys.stderr)
+        _LAYOUT_DECISIONS[key] = use_old, ""
+    return use_old
 
 
 def _data_root_before_324() -> Path:
@@ -115,7 +129,7 @@ def _data_root_before_324() -> Path:
     return Path(data)
 
 
-def default_data_root() -> Path:
+def default_data_root(*, notice: bool = False) -> Path:
     """Return the player's per-user data root; never place downloads by an ISO."""
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
@@ -125,7 +139,7 @@ def default_data_root() -> Path:
                 "does not identify an application-data directory."
             )
         return Path(base) / "Nakagawa" / "data"
-    if _old_layout_in_use(sys.platform):
+    if _old_layout_in_use(sys.platform, notice):
         return _data_root_before_324()
     data = _layout_folders(False, sys.platform)[1]
     if not data:
@@ -970,7 +984,7 @@ def _install_artifacts(
 
     # What an install that was killed had unpacked. Every file is unpacked again below, from the
     # archives that were already checked, so nothing here is needed.
-    for leftover in (staging_root, *install_root.glob(MERGE_BACKUP_PREFIX + "*")):
+    for leftover in (staging_root, *(path for name in LEFT_BACKUPS for path in install_root.glob(name))):
         shutil.rmtree(leftover, ignore_errors=True)
     if record_each:
         # Earlier fetchers used filename.part. Current downloads own hidden random names,
@@ -999,12 +1013,10 @@ def _install_artifacts(
             and _is_running_executable(python_root / "python.exe")
         )
         staging_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=f"{item['id']}-", dir=staging_root) as temporary:
-            item_stage = Path(temporary)
-            staged_payload = item_stage / "payload"
-            staged_notices = item_stage / "notices"
-            staged_payload.mkdir()
-            staged_notices.mkdir()
+        # Short names: Windows may allow only 259 characters, and one of GCC's headers has 110 below here.
+        with tempfile.TemporaryDirectory(prefix="", dir=staging_root) as payload, \
+                tempfile.TemporaryDirectory(prefix="", dir=staging_root) as notices:
+            staged_payload, staged_notices = Path(payload), Path(notices)
             if format_name == "zip":
                 notice_paths = _extract_zip(item, archive, staged_payload,
                                             staged_notices, cancelled)

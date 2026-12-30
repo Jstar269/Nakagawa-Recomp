@@ -1293,6 +1293,49 @@ int main(int argc, char **argv) {
             )
         self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_FORMAT_UNSUPPORTED")
 
+    def test_a_module_that_cannot_be_copied_names_the_cause_without_a_path(self) -> None:
+        """#6165: a full drive is one cause of several. Bring-up prints the lines, the log keeps the path."""
+        path = str(self.temp_dir / "private")
+        for error, reason in ((OSError(28, "No space left on device", path), "No space left on device"),
+                              (nk_cli.IsoInspectionError("The disc ends too early."), "The disc ends too early.")):
+            with self.subTest(reason=reason), patch.object(nk_cli, "_stage_iso_modules", side_effect=error):
+                with self.assertRaises(nk_cli.ExperimentalModuleIntakeError) as ctx:
+                    nk_cli._declare_experimental_disc_modules(
+                        self.temp_dir / "disc.iso", self.temp_dir, "TEST00083",
+                        [{"name": "game.prx", "kind": "plain-elf"}], self.temp_dir / "selected.elf", {})
+                self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_STAGE_FAILED")
+                self.assertEqual(ctx.exception.lines, (reason,))
+                self.assertIn(str(error), ctx.exception.log_lines[0])
+        # A build in the player says the same of every cause: a copy that failed and a damaged settings file of the game.
+        profile = self.temp_dir / "profile.json"
+        profile.write_text("[]", encoding="utf-8")
+        failed = nk_cli.ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", "The disc ends too early.")
+        for declared, reason in ((failed, "The disc ends too early."), ([([], [], None)], "not an object")):
+            with self.subTest(build=reason), patch.object(nk_cli, "_discover_iso_module_candidates", return_value=[]), \
+                    patch.object(nk_cli, "_declare_experimental_disc_modules", side_effect=declared), \
+                    self.assertRaises(nk_cli.ExperimentalProfileBuildError) as refused:
+                nk_cli._experimental_build_modules(
+                    self.temp_dir / "disc.iso", self.temp_dir, "TEST00083", "EBOOT.BIN",
+                    self.temp_dir / "selected.elf", profile, {})
+            self.assertEqual(refused.exception.user_message,
+                             "Nakagawa couldn't set up the game's program files. The build log says why.")
+            self.assertIn(reason, refused.exception.detail)
+        # The same for a decrypted copy out of the game's own folder.
+        folder, stage = self.temp_dir / "decrypted", self.temp_dir / "stage"
+        folder.mkdir()
+        stage.mkdir()
+        (folder / "game.prx").write_bytes(build_plain_mips_elf(0xFFA0, vaddr=0, entry=0xFFFFFFFF))
+        error = OSError(13, "Permission denied", path)
+        with patch.object(nk_cli, "decrypted_module_dir", return_value=folder), \
+                patch.object(nk_cli, "_stage_iso_modules", return_value=stage), \
+                patch.object(nk_cli, "_write_private_file", side_effect=error), \
+                self.assertRaises(nk_cli.ExperimentalModuleIntakeError) as ctx:
+            nk_cli._declare_experimental_disc_modules(
+                self.temp_dir / "disc.iso", self.temp_dir, "TEST00083",
+                [{"name": "game.prx", "kind": "encrypted-prx"}], self.temp_dir / "selected.elf", {})
+        self.assertEqual(ctx.exception.lines, ("Permission denied",))
+        self.assertFalse(stage.exists())
+
     def test_container_with_an_empty_data_segment_is_an_encrypted_module(self) -> None:
         # Small user libraries declare two segments in their ~PSP header, the second
         # (data) of size 0 when they have no data. That is a container the decryption
@@ -4453,7 +4496,6 @@ int main(int argc, char **argv) {
                     "backends": "public" if public else "private",
                     "limits": [
                         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-                        "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
                     ] if public else [],
                 }),
                 encoding="utf-8",
@@ -4482,7 +4524,6 @@ int main(int argc, char **argv) {
             self.assertEqual(completion.get("backends"), "public")
             self.assertEqual(completion.get("limits"), [
                 "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-                "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
             ])
 
 

@@ -32,7 +32,8 @@ that address, it opens the app's page instead
   leading `v`. A suffix such as `-beta` is not ignored.
 - **The same signing certificate every time.** Android refuses an update signed with another key
   ([Android signing](RELEASE_SIGNING.md)).
-- **Nightlies** ([#5104](https://github.com/Jstar269/Nakagawa-Recomp/issues/5104)) are a separate track: a
+- **Nightlies**: the [nightly dev builds](PREVIEW_RELEASE.md#nightly-dev-builds) are for Windows and Linux only. An
+  Android one ([#6302](https://github.com/Jstar269/Nakagawa-Recomp/issues/6302)) would be a separate track: a
   Nightly's version name must match its tag exactly, and it needs its own application ID to install beside a
   release.
 

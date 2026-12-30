@@ -329,14 +329,27 @@ LINUX_BUILD_TOOLS: tuple[tuple[str, str, str], ...] = (
 _PYTHON_VERSION_LINE = re.compile(r"^Python (\d+)\.(\d+)(?:\.\d+)?\S*$")
 
 
+def linux_tool_version_gap(code: str, banner: str) -> str | None:
+    """Apply the release toolchain policy to GNU version lines, leaving other compilers alone."""
+    if code == "TOOL_MAKE":
+        match = re.match(r"GNU Make (\d+)\.(\d+)", banner)
+        name, minimum = "GNU Make", (4, 0)
+    else:
+        match = re.match(r"(?:\S+-)?(?:gcc|cc)(?:-[\d.]+)? (?:\(.*\) )?(\d+)\.(\d+)", banner)
+        name, minimum = "GCC", (4, 9)
+    if match and (int(match[1]), int(match[2])) < minimum:
+        return (f"Found {name} {match[1]}.{match[2]}. "
+                f"Install {name} {minimum[0]}.{minimum[1]} or newer to build a game.")
+    return None
+
+
 def check_linux_build_tools(report: Report) -> None:
     """On a non-Windows host: gcc, make and the Makefile's `python` are on PATH and run."""
     python_name = os.environ.get("PYTHON") or "python"
     tools = (
         *LINUX_BUILD_TOOLS,
         ("TOOL_PYTHON", python_name,
-         "Install CPython 3.15 (deadsnakes PPA: sudo apt install python3.15 python3.15-venv) and activate "
-         "the project environment so `python` resolves to it, or run make with PYTHON=python3.15"),
+         "Install CPython 3.14 or 3.15 and set PYTHON to its path. See docs/SETUP.md."),
     )
     for code, name, remediation in tools:
         found = shutil.which(name)
@@ -365,6 +378,9 @@ def check_linux_build_tools(report: Report) -> None:
                     remediation=remediation,
                 )
                 continue
+        elif gap := linux_tool_version_gap(code, version):
+            report.fail(code, gap, path=executable, detail=version, remediation=remediation)
+            continue
         report.pass_(code, f"`{name}` is on PATH and runs", path=executable, detail=version)
 
 
@@ -1807,7 +1823,7 @@ def sdl3_make_fragment(
     """
     exp = explicit if explicit and explicit.strip() else None
     values = {"SDL3_DIR": "", "SDL3_ERROR": "", "SDL3_PROVIDER": "none",
-              "SDL3_VERSION": "none", "SDL3_DLL": "",
+              "SDL3_VERSION": "none", "SDL3_DLL": "", "SDL3_IMPORT_LIB": "",
               "SDL3_INC_FLAGS": "", "SDL3_LDFLAGS": ""}
     try:
         p = discover_sdl3_provider(explicit=exp, vulkan_sdk=vulkan_sdk or None)
@@ -1818,6 +1834,7 @@ def sdl3_make_fragment(
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
         values["SDL3_DLL"] = _folder_for_make(p.runtime_dll) if p.runtime_dll else ""
+        values["SDL3_IMPORT_LIB"] = _folder_for_make(p.import_lib)
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime

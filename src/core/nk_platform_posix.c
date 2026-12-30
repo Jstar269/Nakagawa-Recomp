@@ -2589,6 +2589,12 @@ static bool posix_child_spawn(
     return true;
 }
 
+bool nk_platform_external_path_too_long(const char *path, bool build) {
+    /* Also exercise the Windows preflight with ASCII fixtures on Linux. */
+    return nk_platform_host_kind() == NK_HOST_WINDOWS && path &&
+           strlen(path) > (build ? 247u : 259u);
+}
+
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
     (void)is_directory;
     if (!path || !*path) return false;
@@ -4208,12 +4214,12 @@ static bool s_android_log_thread_running;
    by offset while the game appends to it, but not on the disk: beyond its first
    NK_ANDROID_RUN_LOG_HEAD_BYTES and its last NK_ANDROID_RUN_LOG_TAIL_BYTES (what
    nk_launch_keep_run_log keeps: NK_LAUNCH_RUN_LOG_MAX_BYTES) its blocks are given back and read
-   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY, a player's
-   SR_MARK) stay, up to NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only
-   once the game ends. */
+   as zeros. The launcher may read only once the game ends. Keep problem marks apart from
+   events, with room for four times the 64 marks the launcher saves, even if a game prints them. */
 #define NK_ANDROID_RUN_LOG_HEAD_BYTES ((int64_t)1 << 20)
 #define NK_ANDROID_RUN_LOG_TAIL_BYTES ((int64_t)16 << 20)
 #define NK_ANDROID_RUN_LOG_EVENT_BLOCKS 1024u
+#define NK_ANDROID_RUN_LOG_MARKS 256u
 #define NK_ANDROID_RUN_LOG_STEP_BYTES ((int64_t)64 << 10)
 #define NK_ANDROID_RUN_LOG_BLOCK ((int64_t)4096)
 /* fallocate's flags (linux/falloc.h), named here so no kernel header is needed. */
@@ -4223,30 +4229,54 @@ static bool s_android_log_thread_running;
 static int64_t s_android_run_log_settled;
 static unsigned s_android_run_log_event_blocks;
 static bool s_android_run_log_events_dropped;
+static unsigned s_android_run_log_marks;
+static bool s_android_run_log_marks_dropped;
+
+enum AndroidRunLogBlock { LOG_DROP, LOG_EVENT, LOG_MARK };
 
 /* Mark the blocks of data[at, at + STEP) that hold part of an event line or the newline before
    it (the launcher's reader needs that newline: a line it joins after zeros is no line). The
    launcher takes no line longer than 1023 bytes, so one block on either side is enough. */
-static void android_run_log_mark_events(const char *data, size_t size, bool *keep) {
-    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: ", "SR_MARK: " };
+static void android_run_log_mark_events(const char *data, size_t size, enum AndroidRunLogBlock *keep) {
+    static const char mark[] = "SR_MARK: ";
+    /* Process marks last so a shared block never costs an event block. */
+    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: ", mark };
     const size_t block = (size_t)NK_ANDROID_RUN_LOG_BLOCK;
     const size_t blocks = (size_t)(NK_ANDROID_RUN_LOG_STEP_BYTES / NK_ANDROID_RUN_LOG_BLOCK);
     for (size_t m = 0; m < sizeof(marks) / sizeof(marks[0]); ++m) {
         const size_t length = strlen(marks[m]);
+        const bool problem = marks[m] == mark;
         const char *from = data;
         while ((from = memchr(from, marks[m][0], size - (size_t)(from - data))) != NULL) {
-            size_t first = (size_t)(from - data);
-            size_t last = first;
+            const size_t at = (size_t)(from - data);
+            size_t first = at;
+            size_t last = at;
             if (size - first < length || memcmp(from, marks[m], length) != 0) {
                 ++from;
                 continue;
             }
             while (first > 0 && data[first] != '\n') --first;
             while (last + 1u < size && data[last] != '\n') ++last;
-            for (size_t b = first / block; b <= last / block; ++b) {
-                if (b >= 1u && b <= blocks) keep[b - 1u] = true;
-            }
             from += length;
+            if (problem) {
+                /* Match launch_run_log_read_marks: start of line, at most 160 bytes with LF. */
+                if (last < block || first >= size - block || data[first] != '\n' ||
+                    first + 1u != at || last - first > 160u) continue;
+                if (s_android_run_log_marks == NK_ANDROID_RUN_LOG_MARKS) {
+                    if (!s_android_run_log_marks_dropped) {
+                        s_android_run_log_marks_dropped = true;
+                        __android_log_print(ANDROID_LOG_WARN, s_android_log_tag,
+                                            "NK_RUN_LOG_MARKS_DROPPED: the run log already keeps "
+                                            "%u problem marks", NK_ANDROID_RUN_LOG_MARKS);
+                    }
+                    continue;
+                }
+                /* A line across two steps is seen twice. Count it where it ends. */
+                if (last < size - block) ++s_android_run_log_marks;
+            }
+            for (size_t b = first / block; b <= last / block; ++b) {
+                if (b >= 1u && b <= blocks) keep[b - 1u] = problem ? LOG_MARK : LOG_EVENT;
+            }
         }
     }
 }
@@ -4264,7 +4294,7 @@ static bool android_run_log_trim(int fd) {
     while (s_android_run_log_settled + NK_ANDROID_RUN_LOG_STEP_BYTES <=
            (int64_t)info.st_size - NK_ANDROID_RUN_LOG_TAIL_BYTES) {
         const int64_t start = s_android_run_log_settled;
-        bool keep[BLOCKS + 1] = { false };
+        enum AndroidRunLogBlock keep[BLOCKS + 1] = { LOG_DROP };
         size_t got = 0;
         while (got < sizeof(data)) {
             ssize_t n = pread(fd, data + got, sizeof(data) - got,
@@ -4276,12 +4306,12 @@ static bool android_run_log_trim(int fd) {
         }
         android_run_log_mark_events(data, sizeof(data), keep);
         for (int b = 0; b < BLOCKS; ++b) {
-            if (!keep[b]) continue;
+            if (keep[b] != LOG_EVENT) continue;
             if (s_android_run_log_event_blocks < NK_ANDROID_RUN_LOG_EVENT_BLOCKS) {
                 ++s_android_run_log_event_blocks;
                 continue;
             }
-            keep[b] = false;
+            keep[b] = LOG_DROP;
             if (!s_android_run_log_events_dropped) {
                 s_android_run_log_events_dropped = true;
                 __android_log_print(ANDROID_LOG_WARN, s_android_log_tag,
@@ -4290,7 +4320,7 @@ static bool android_run_log_trim(int fd) {
                                     NK_ANDROID_RUN_LOG_EVENT_BLOCKS);
             }
         }
-        keep[BLOCKS] = true;   /* ends the last run */
+        keep[BLOCKS] = LOG_EVENT;   /* ends the last run */
         for (int b = 0; b < BLOCKS; ++b) {
             int end = b;
             while (!keep[end]) ++end;
@@ -4445,6 +4475,8 @@ bool nk_platform_host_startup(const char *log_tag) {
         s_android_run_log_settled = 0;
         s_android_run_log_event_blocks = 0;
         s_android_run_log_events_dropped = false;
+        s_android_run_log_marks = 0;
+        s_android_run_log_marks_dropped = false;
         pthread_mutex_unlock(&s_android_log_lock);
     }
     /* O_CLOEXEC: a child the runtime starts keeps no copy of the pipe's own write end, which would

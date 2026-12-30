@@ -152,7 +152,7 @@ native-core-tests: profiler-selftest
 gui-present-selftest:
 	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_VIDEOREC_SELFTEST -ffunction-sections -fdata-sections \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(BUILD_DIR)/gui_present_selftest.exe \
-		src/rt/gui.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
+		src/rt/gui.c src/rt/sr_coro.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
 	$(BUILD_DIR)/gui_present_selftest.exe
 
 # vfpu-tables-selftest — fail-closed VFPU table loader regression suite (issue #187):
@@ -289,12 +289,12 @@ ace-selftest:
 
 # motion-match-selftest - the draw matcher of render-state motion (src/rt/motion_match.c, #2081):
 # anchors, reorder, spawn and despawn, rebuilds at a new address, ties, teleports and each
-# frame cut, on synthetic PRIM lists. Built from motion_match.c and its test alone (pure C).
+# frame cut, plus matrix interpolation (#1272) on synthetic scene records.
 native-core-tests: motion-match-selftest
 motion-match-selftest:
-	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DGE_INTERP_SELFTEST \
 		-o $(BUILD_DIR)/motion_match_selftest$(EXE_EXT) tests/native/motion_match_selftest.c \
-		src/rt/motion_match.c -lm
+		src/rt/motion_match.c src/rt/ge_interp.c -lm
 	$(BUILD_DIR)/motion_match_selftest$(EXE_EXT)
 
 # motion-tap-selftest - the frame store, the bridge to the matcher and the in-between builder of
@@ -998,7 +998,7 @@ native-core-tests: psmf-media-focused-selftest
 endif
 
 audio-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
+	$(CC) $(CFLAGS) $(LDFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
 		src/rt/audio_sdl3.c src/rt/perf.c -lSDL3 -lm \
 		-o $(BUILD_DIR)/audio_selftest$(EXE_EXT)
 	$(BUILD_DIR)/audio_selftest$(EXE_EXT)
@@ -1007,7 +1007,7 @@ audio-selftest:
 # sr_audio_resampler_* streaming converter. Uses $(CFLAGS) so RUNTIME_OPT (default -O0)
 # selects the optimisation level for both sides of a comparison.
 audio-resampler-bench:
-	$(CC) $(CFLAGS) -Isrc/rt -o $(BUILD_DIR)/audio_resampler_bench$(EXE_EXT) \
+	$(CC) $(CFLAGS) $(LDFLAGS) -Isrc/rt -o $(BUILD_DIR)/audio_resampler_bench$(EXE_EXT) \
 		tests/fixtures/audio_resampler_bench/audio_resampler_bench.c src/rt/audio_resample.c src/rt/perf.c -lm
 	$(BUILD_DIR)/audio_resampler_bench$(EXE_EXT)
 
@@ -1700,6 +1700,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
 	$(GPU_COHERENCE_RUN)
+	$(GPU_COHERENCE_RUN) --case fallback-counts
+	$(GPU_COHERENCE_RUN) --case fallback-counts --twin-key off
+	$(GPU_COHERENCE_RUN) --case fallback-counts --smooth-lines off
+	$(GPU_COHERENCE_RUN) --case fallback-counts-timing
 	@export SR_GPU_STATS=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
 	@export SR_GPU_STATS=0 SR_GPU_LOG=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
 	$(GPU_COHERENCE_RUN) --case image-failure-restart
@@ -2785,9 +2789,10 @@ GPU_CAPTURE_BIN := $(BUILD_DIR)/gpu_capture_selftest.exe
 
 $(GPU_CAPTURE_BIN): shader-verify
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DSR_VIDEOREC_SELFTEST \
+		-DSR_VIDEOREC_SELFTEST -DSR_WINDOW_SELFTEST $(RT_NK_UI_FLAGS) \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(GPU_CAPTURE_BIN) \
 		tests/native/gpu_capture_selftest.c src/rt/perf.c \
+		$(if $(filter yes,$(SDL3_TTF_AVAILABLE)),$(filter-out src/ui/backend/nk_ui_vk.c,$(RT_NK_UI_SRCS))) \
 		$(SDL3VK_SRCS) $(LIBS)
 
 # The present-fault legs gpu-capture-selftest runs after its default run: unclassified and

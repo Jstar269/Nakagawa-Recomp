@@ -276,7 +276,7 @@ class CosimControlTests(unittest.TestCase):
                 if re.search(r"\bSR_COSIM_(?:OUTCOME|DIFF)_|\bSrCosimResult\b|\bsr_domain_cosim_", text):
                     users.append(path)
                     self.assertEqual(uncontrolled_matches(text), [], path.name)
-        self.assertEqual(users, [SELFTEST])
+        self.assertEqual(users, [SELFTEST, SELFTEST.with_name("hle_thread_selftest.c")])
 
     def test_the_lint_refuses_a_match_without_controls(self):
         text = SELFTEST.read_text(encoding="utf-8")

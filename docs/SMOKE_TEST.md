@@ -75,6 +75,8 @@ moves or deletes it.
    - Use a synthetic test image or a showcase demo image when you have one ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).
 
 **Expected result:** Pass if the player moves through its checking step (`VIEW_INSPECTING`), reads `PSP_GAME/PARAM.SFO` itself in C with no outside tools, finds the title and disc ID, and shows the game's card.
+If you added a copy of a demo that comes with Nakagawa, check that its page offers **PLAY** and that it has only one
+card, under **Test this device**.
 
 ### Step 7: Encrypted executables are refused by name
 

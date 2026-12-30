@@ -930,7 +930,7 @@ def source_reference(repo_root: Path = ROOT) -> dict[str, Any]:
     resolved = runtime_source_commit(repo_root)
     commit = resolved["commit"]
     from_git = resolved["origin"] == "git"
-    tag = _git_text(repo_root, "describe", "--tags", "--exact-match", "HEAD") if from_git else None
+    tag = _git_text(repo_root, "describe", "--tags", "--match", "v*", "--exact-match", "HEAD") if from_git else None
     status = _git_text(repo_root, "status", "--porcelain", "--untracked-files=no") if from_git else None
     return {
         "repository": PROJECT_REPOSITORY_URL,

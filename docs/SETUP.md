@@ -107,11 +107,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
   pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
-- **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
-  detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
-  and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
-  their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
-  **Off** is the default. **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
+- **Loading speed.** Enhanced and Ace speed up disc loading while the game is silent. Authentic keeps the PSP's
+  loading times. To keep normal speed, choose **Off** under **Settings > Enhanced > Advanced** or on a game's page.
+  Choices you already made stay. A game you built with an older Nakagawa needs a rebuild for this. Its other
+  enhancements work without one. Sound, a button press or a pause brings back normal speed.
+  **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
 - **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
   turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
   works in Enhanced and Ace. A PC that cannot keep up runs as fast as it can. Game packages built before this setting stay at
@@ -263,8 +263,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   A packaged game can still copy old saves to the shared Memory Stick inside the active profile. If the new
   `Nakagawa` folder exists too, the library screen and the log
   name both and point to [Switching to the new data folder](#switching-to-the-new-data-folder),
-  which has the steps and two known limits. Windows and Android have one data folder and nothing
-  to switch.
+  which has the steps and two known limits. The command-line tool also names both folders when it
+  uses the default one. Windows and Android have one data folder
+  and nothing to switch.
 
 ### Switching to the new data folder
 
@@ -397,6 +398,7 @@ The next start copies from the old folders. An existing `Memory Stick` stays in 
 restart fails, leave everything intact and use **Copy details** on the launch error.
 
 After the move, this page shows counts from the first copy and how many old folders remain.
+If there were no old saves to move, the page shows zero save groups.
 Use **Next** to browse different versions by path and source folder. **Use the other copy**
 checks the selected version against the move record. Confirming changes the whole save for all
 games. The previous version stays in `Kept copies/Move-add-<date>`. A file that conflicts with
@@ -497,6 +499,9 @@ from the library. On a device that cannot build games, import a package built on
 While the game builds, choose how games look, set up a connected controller, choose a nickname and game
 language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
 when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
+
+On Windows, the picture and sound pause while you move or resize the game window.
+When you let go, the game picks up where it stopped.
 
 **Game language** in Settings beside Nickname sets the language many PSP games start in. In
 `settings.json`, `"game_language": "auto"` uses the device language if the PSP supports it and English
@@ -686,10 +691,11 @@ behind a link are never deleted: the reset names their folder instead. If anothe
 the reset works, the reset deletes none of the folders it moved and names them.
 
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
-data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
-the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
-folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
-`--user-data-root` set to a new empty folder.
+data name the same existing Nakagawa folder directly. On Android, a reset moves all of the app's data at once.
+The backup stays in the app's private storage. If you chose the data folder yourself (portable mode or
+`--user-data-root`), it may hold other files. Nakagawa then leaves it alone and stops with
+`FACTORY_RESET_UNVERIFIED_ROOT`. On desktop, you can start with a fresh profile by
+closing the player and launching it with `--user-data-root` set to a new empty folder.
 
 ## Linux x64 archive (Experimental)
 
@@ -699,7 +705,7 @@ archive, on Ubuntu 24.04 under WSL 2, without a display or a graphics card
 ([the run](https://github.com/Jstar269/nakagawa-recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a
 window, a graphics card, sound or a controller on a real Linux desktop, and the Steam Deck is untested. If you try
 it, the checklist at the end of this section is what we would like to hear about
-([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). The archive that `make linux-portable` writes is a
+([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)). The archive that `make linux-portable` writes is a
 separate one for developers ([Linux portable archive](#linux-portable-archive-experimental)).
 
 **What you need.** An x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04 is the tested system) and a Vulkan
@@ -773,10 +779,27 @@ keyboard can be drawn, the game is told the entry was cancelled and goes on
 ([#3737](https://github.com/Jstar269/nakagawa-recomp/issues/3737)). **Add to Steam** and the **Open folder** buttons
 exist and are untested on a real desktop.
 
-**If you try it, please tell us** in [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306): your
+**If you try it, please tell us** in [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166): your
 distribution, desktop and GPU, and which of these worked: the launcher window opens; a disc image imports and BUILD GAME
 finishes; a game shows its picture and plays its sound; a controller works in the launcher and in the game;
 fullscreen; an **Open folder** button; **Add to Steam**; the desktop entry starts the player.
+
+### Steam Deck and Steam Input
+
+Nobody has tried Nakagawa's Linux version on a Steam Deck yet. If you want to be the first:
+
+1. In Desktop Mode, [build the game in a container](#build-games-on-a-read-only-system).
+2. Leave the container, quit Steam and choose **Add to Steam** on the game's page in Nakagawa.
+3. Start Steam again and open the game in Game Mode with a gamepad layout.
+
+The back buttons may need a key of their own.
+[Yakumo's Deck notes](https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/README.md#steam-deck)
+say that Steam's virtual gamepad doesn't have them. In Steam's layout, set L4, L5, R4 or R5 to a keyboard key.
+`X`, for example, is Cross in Nakagawa. Nobody has tested this yet.
+
+Then tell us in [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166) how it went. Give your SteamOS
+version, and say whether the build worked and whether the game started. In both modes, please try the controller,
+fullscreen on and off, suspend and resume, and loading a save after a restart.
 
 ### Build games on a read-only system
 
@@ -820,7 +843,7 @@ an update that asks you to build a game again, repeat steps 4 and 5. `distrobox 
 its tools, and keeps your games and saves. A game that was built this way needs only the Vulkan loader and driver
 to run.
 
-If you try it, please tell us in [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057): the device, the
+If you try it, please tell us in [#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166): the device, the
 system and its version, and whether the build finished in the container and the game then started outside it.
 
 ## Wine and Proton
@@ -964,8 +987,8 @@ make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-porta
 `tools/stage_install.py` in a temporary folder and packs it under one top-level folder that holds:
 
 - the launcher script, `nakagawa-recomp`;
-- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, the UI fonts, `THIRD_PARTY_NOTICES/`
-  and `runtime-manifest.json`;
+- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, SDL3's headers, the UI fonts,
+  `THIRD_PARTY_NOTICES/` and `runtime-manifest.json`;
 - `source/`, the source of the commit the player was built from;
 - `LICENSE`, `NOTICE.md`, `CREDITS.md`, a short `README.txt` and `SHA256SUMS.txt`, every other file's SHA-256.
 
@@ -1127,9 +1150,17 @@ tree when a user-profile path or a workspace root appears in a first-party file.
 
 ### Runtime DLLs (SDL3.dll, SDL3_ttf.dll & vulkan-1.dll)
 
-The native player (`nakagawa_player.exe`) requires `SDL3.dll` and the host Vulkan loader (`vulkan-1.dll`). It also loads `SDL3_ttf.dll` at run time for the readable UI font: `mingw32-make player` stages `SDL3_ttf.dll` and its full runtime dependency closure beside `build\nakagawa_player.exe` (`tools/stage_runtime_dlls.py`, with `SDL3_TTF_DLL` as the override in the same pattern as `SDL3_DLL`), so the same TTF font path is used whether the player is started from Explorer, a plain `cmd.exe` with no MSYS2 on `PATH`, a built title package, or the release layout. In a release archive, the matching `SDL3.dll`, `SDL3_ttf.dll` and its closure are already beside `bin/nakagawa_player.exe`; leave those files in `bin/`. In a source checkout, `tools/copy_build_assets.ps1` copies SDL3 and any imported MinGW runtime DLLs beside the built game executable and generates their third-party notices; the player target stages its own typography runtime the same way. Without `SDL3_ttf.dll` the launcher cannot start: the player says why in a message box and on stderr and exits with code 4, and the workspace doctor reports it as `RUNTIME_SDL3_TTF`.
+Keep `SDL3.dll`, `SDL3_ttf.dll` and their dependencies beside `nakagawa_player.exe` in `bin/`.
+A built game needs its own copies. Windows also needs the Vulkan loader (`vulkan-1.dll`).
 
-The player and every title executable start by limiting where Windows looks for a library they load after start-up (`SetDefaultDllDirectories`): the executable's own folder and System32, so such a library in the folder they were started from or on `PATH` is not picked up. This does not change how the DLLs an executable imports are found (Windows resolves those before the program starts, beside the executable first); the staged DLLs keep loading as before. `SDL3_ttf.dll`, which the player and the in-game overlay load after start-up, must be beside the executable or beside the `SDL3.dll` in use, not only on `PATH`.
+If Windows cannot load `SDL3.dll` (exit 10) or `SDL3_ttf.dll` (exit 11), the program names the file
+in a system message box and on standard error. With `SR_WINDOW_HIDDEN=1`, only the line on standard
+error appears. If you started the game from Nakagawa or from Steam, Nakagawa names the file instead.
+Unpack or install Nakagawa again. If the error comes from a game, rebuild it.
+
+The Windows Make build loads both files by full path from the program's folder. A copy in the
+working folder or on `PATH` cannot stand in for either one. The player and games also limit later
+library searches with `SetDefaultDllDirectories`. Windows still resolves ordinary imports before startup.
 
 #### 1. SDL3.dll
 
@@ -1593,12 +1624,14 @@ Exit codes of a start from the command line (`--help` prints the same list; a co
 - `1`: The launcher window could not be created, a UI test failed, a --screenshot could not be saved, the manifest overlay could not be loaded, or a --stage-only, --prepare or --headless-launch run could not read, convert or inspect the disc image.
 - `2`: The command line, the data folder, the --launch-title name or the library entry was refused, staging needs a supported --iso, or the --prepare disc is not the one --expect-disc names.
 - `3`: The game has no runtime prepared for this device (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking.
-- `4`: The game or the launcher could not start (a missing SDL3_ttf.dll included), an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed.
+- `4`: The game or the launcher could not start, an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed.
 - `5`: The game's window request was lost.
 - `6`: The game ended abnormally (a crash), or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's folder path is too long for the library record.
 - `7`: A headless run timed out, or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game could not be saved to the library.
 - `8`: A headless acceptance checkpoint was not reached, or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's data folder could not be checked.
 - `9`: In staging (--stage-only, --prepare, or --launch-now with --headless-launch), another run holds the game's staging, or a file takes the game's folder name.
+- `10`: Windows couldn't load SDL3.dll.
+- `11`: Windows couldn't load SDL3_ttf.dll.
 
 When a `--launch-title` start is refused, the player also shows a message box, so a front-end with no console still tells the user. With `SR_WINDOW_HIDDEN=1` (a test or scripted run) no box opens: the box's title and text go to standard error on a `[PLAYER] DIALOG_HIDDEN` line instead.
 
@@ -2073,9 +2106,11 @@ The full `make verify` command needs external trace data that is not in the repo
 ### Cheats (CWCheat files)
 
 **Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
-The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
-per-game cheat files and `cheat.db` use, or you ask the player to download a community database
-(below).
+Nakagawa doesn't come with cheats yet. You can use your own CWCheat files offline, or download a
+community list. Each download starts only after you choose **Download** and confirm the source.
+
+We add only cheats made for this project. Each needs a check of where it comes from, the right to share
+it and the [exact game build](ENHANCEMENT_CONTRACT.md#51-published-site-data).
 
 **Where the file goes.** One file per game, named by the disc ID without its hyphen, in the
 `cheats` folder of the user data folder (create the folder if it is not there):
@@ -2144,18 +2179,18 @@ your own cheat file and one for the database, and your cheat file is never rewri
 - Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
   still reads it. It is never changed, and an older version you go back to reads only that file, so
   it has the choices it saved last.
-- Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
-  and `_C1` decide, as described under **The file** below.
+- Until you choose for yourself, your own `.ini` file decides: `_C0` is off and `_C1` is on.
+  In `cheat.db`, all cheats start off, even if you copied the file there yourself.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
   new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
-  is one, to go back to the cheat file's own `_C` lines.
+  is one, to go back to those defaults.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
 - A package built before the panel existed would ignore your choices, so the launcher refuses to
   start it with cheats on and choices saved, and says to rebuild the package.
-- `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
+- `--cheats-file=<path>` ignores the choices you saved. In a file named `cheat.db`, all cheats still start off.
 
 **While playing.** Start with Cheats on and a file for this game. Pause and choose **Cheats**.
 Use **Next** and **Previous** to check each entry. The page shows the line and reason for a
@@ -2551,13 +2586,6 @@ UCRT64 package set. Linux prerequisite installation is not supported
 ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)); the wider
 distribution and update contract remains tracked by [#324](https://github.com/Jstar269/nakagawa-recomp/issues/324).
 
-The player's UI typography loads `SDL3_ttf.dll` by full path from beside the
-executable, then from beside the `SDL3.dll` it runs (with that folder searched for
-the library's own dependencies); it is never searched for by name, so a copy that
-is only in the current folder or on `PATH` is not used. Placing `SDL3_ttf.dll`
-(and its dependency closure) next to `nakagawa_player.exe` is enough — no rebuild
-required.
-
 ### Network use
 
 Nakagawa works offline. The player and the runtime make no network connection unless you
@@ -2568,16 +2596,17 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
 | Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD GAME consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
-| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default), or when you start a game with Online play on after its [newest card allows the check](ONLINE_FEATURES.md#update-check), at most once an hour while Nakagawa is open. **Yes** to "Tell me when a newer version is out?", which the player asks once, turns it on and checks right away; no answer means off, and Android doesn't ask | That button, that switch, that question, and the Online play card, which names the check |
+| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default), or when you start a game with Online play on after its [newest card allows the check](ONLINE_FEATURES.md#update-check), at most once an hour while Nakagawa is open. **Yes** to "Tell me when a newer version is out?" turns it on and checks right away. No answer leaves it off. Android skips this question during setup. | That button, that switch, that question, and the Online play card, which names the check |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
-| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached, and once for each verified disc when you select **Refresh cover art** | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
+| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default): up to four requests for each game that Redump lists and that has no cover yet. **Refresh cover art** asks again for every such game. | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
 | Steam artwork | `www.steamgriddb.com` for the search and the lists, `cdn2.steamgriddb.com` for a picture (HTTPS) | Only while **Get Steam artwork from SteamGridDB** is on with your own API key, and then one request for each press on the **Find artwork** page of **Add to Steam**: **Search**, a game, a picture | **Settings > Online and developer > Get Steam artwork from SteamGridDB**, off by default |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only after **TURN ON** on the [newest Online play card](ONLINE_FEATURES.md#update-check), while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
-| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
+| Find or show rooms (Experimental) | Your home network only. **Find rooms** asks all devices on it for rooms (UDP 27314). **Show room** answers with your device's address, the port, the game and your nickname (UDP 27315). Other devices see the address of the device that asks. | Only after you press one of these buttons. A search lasts ten seconds, and only a device that is hosting can answer. | Leave the page or choose **Go offline**. Nakagawa saves neither choice. |
+| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed or picked, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Check online features (Experimental) | No host of its own: for each feature that is on, the host that feature already uses in this table | Only when you select **CHECK NOW** on **Check online features** (Settings > Online and developer); a feature that is off is not contacted | That button, per check, and each feature's own switch |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
@@ -2663,7 +2692,7 @@ everyone plays the original game ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#onli
 own device, so it cannot stop a person who changes the program. Custom server entries stay local in `settings.json`. Starting a game with Online play on also asks
 GitHub whether a newer version is out, when its newest card allows the check, the same request as **Check for updates**
 ([when, and what you see](ONLINE_FEATURES.md#update-check)). When Online play and Local play are
-both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
+both off, games open no host sockets and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
 `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`,
@@ -2711,13 +2740,17 @@ shipped with the player has no count.
 Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the
 same ad hoc multiplayer between devices on one home network, with no server on the internet. One
 device hosts the room: its game serves the lobby and data relay (`src/core/nk_adhoc_lan_host.c`) on
-the one address its card names, and its own game joins it there; the others choose **Join another
-device** on their card and type that address. The card is the only way to turn it on: it names the
+the one address its card names, and its own game joins it there. The others choose **Join another
+device** and type the address, or use **Find rooms** and pick one. Either way, check the address
+before you choose **TURN ON**. To let others find you, start hosting in the game, then open
+**Settings > Online and developer > Room details** and choose **Show room**. Keep that page open.
+These messages go over your home network [without encryption](ONLINE_FEATURES.md#local-play).
+The card is the only way to turn Local play on. It names the
 exact address and role (host, with the subnet it accepts, or join), what the other players'
 devices receive (the same items Online play sends a server), and that the traffic is unencrypted
 plain TCP on ports `27312` and `27313`, so devices on the network can read it and any program that
 speaks this protocol can join the room. **Host here** names this device's next private or link-local
-IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
+IPv4 address. The game listens on that address only, never on
 every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
 private or link-local devices inside that address's subnet, at most 16 players, with bounded
 buffers, rates and timeouts, and it never opens an outbound connection. A player who
@@ -2815,21 +2848,32 @@ setting ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#reports)).
 
 The update check asks GitHub's public Releases API for the full release selected as **Latest** for
 `Jstar269/nakagawa-recomp` (`releases/latest`), and nothing else. The request is anonymous. It names itself
-`NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
+`NakagawaRecomp/UpdateCheck` and carries no ID and no information about your device or your games. The
 Updates page then shows this version, the selected release, the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
 both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
 which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
-are present at build time (committing them is an owner step, tracked in
-[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the release file for this system (the Windows ZIP, or on Linux the
-`linux-x64.tar.gz` archive), and it keeps the
+are present at build time. Only then does it fetch the Windows ZIP, the Linux `linux-x64.tar.gz` archive or
+the Android `android-arm64.apk`. It keeps the
 file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPDATA%\Nakagawa\data\downloads`) only
-if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
+if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the file when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures or a build without both signing keys
 gets no download from the player: the Updates page offers the release page instead. A signature that doesn't match
 or that was made with another key gets no download either, and the page then doesn't offer the release page.
-**INSTALL** is a separate click: it unpacks the checked file into a new folder
+
+**Android (Experimental).** Choose **Check for updates**, **Download**, then **Install**, and confirm when Android
+asks. On a connection that may cost money, Nakagawa asks before it downloads.
+
+The first time, Android asks you to allow Nakagawa to install apps. Turn it on, go back and choose **Install**
+again. If Android closed Nakagawa, open it, check and download again.
+
+If you say no to the update, nothing changes and **Install** stays.
+
+Android takes an update only if it is signed with the same key as your copy. If it refuses for that reason, don't
+uninstall your copy. You can lose your library and saves.
+
+**Windows and Linux.** **INSTALL** unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. If it fails
 and the download is still good, **INSTALL** stays on the page to try again without another download. It never
@@ -2870,6 +2914,11 @@ download whose connection has stalled. A DNS lookup in progress can delay a canc
 with a synchronous DNS resolver it can also exceed the connection timeout. The same
 transport carries **Download cover art**, Steam artwork, the Online play server list and player count, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
+
+Nakagawa finds a cover by the disc's checksum. If the checksum isn't in Redump's list, it goes by the disc
+number, but only if that number belongs to one game. This doesn't change the result of the disc check.
+Nakagawa sends only the address of the picture. If the site doesn't have it, Nakagawa tries the game's other
+names in Redump's list, those of the same region first, and stops after four requests.
 
 Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the disc>.png`. **Refresh cover art**
 downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh
@@ -3109,8 +3158,7 @@ outside the published repository.
 
 - **Preflight diagnostics:** run `.\nk.ps1 Doctor -TitleManifest C:\path\to\manifest.json -GameName game` (or `python tools/nk_doctor.py --title-manifest C:\path\to\manifest.json --game-name game`) to validate the toolchain, build dependencies, and the selected title's local inputs. Without a title selection, Doctor uses the public synthetic manifest.
 - **Missing Vulkan headers:** pass the correct `-VulkanSdk` path or `VULKAN_SDK=...` Make variable.
-- **`SDL3.dll` missing:** for the release package, keep `bin/SDL3.dll` beside `bin/nakagawa_player.exe`; for a source build, install the MSYS2 UCRT64 SDL3 package so `tools/copy_build_assets.ps1` stages it beside `build/nakagawa_player.exe`.
-- **The player says its launcher cannot start (exit code 4):** the launcher needs `SDL3_ttf.dll` and the DLLs it depends on beside `nakagawa_player.exe` (the player never searches for it by name, so a copy only on `PATH` is not used), and its UI fonts in the `assets/fonts/ui` folder beside it. The player names the missing part in its message.
+- **Windows cannot load SDL3.dll or SDL3_ttf.dll (exit 10 or 11), or the launcher cannot start (exit 4):** check the DLLs and the UI fonts in `assets/fonts/ui` beside the player.
   - **From the release ZIP:** the `bin` folder must hold `nakagawa_player.exe` together with `SDL3.dll`, `SDL3_ttf.dll` and the other `.dll` files the ZIP puts there, and the `bin/assets/fonts/ui` folder. Extract the ZIP again, keeping every folder, and start `bin\nakagawa_player.exe` from the extracted folder; do not move the executable out of `bin` on its own.
   - **From a source build:** install the MSYS2 UCRT64 `sdl3-ttf` package and re-run `mingw32-make player`, which stages the whole closure, the fonts and their licence notices beside `build/nakagawa_player.exe`; the workspace doctor reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.
 - **`PUBLIC_SAFE=1` active:** the runtime always compiles with `PUBLIC_SAFE=1`; the private-backend mode was retired on 2026-10-25. This mode links the public replacements — `iso_public.c` for ISO9660 lookups driven by `PSP_ISO`, `pgf_public.c` for fonts, the SDL3 audio backend and the disc PGD reader. The runtime refuses encrypted `~PSP` executables; the player decrypts them before a build (see [Encrypted executables](#encrypted-executables)).
@@ -3168,11 +3216,17 @@ newest log lines, and **Copy details** puts them on the clipboard with the versi
 
 ### Windows host pitfalls
 
-The player and games built with the Windows resource generator can use paths of 260 characters
-or more when Windows has **Enable Win32 long paths** turned on. With it off, the usual Windows
-limits still apply. Leave room for save names and temporary files. Many paths in the player
-must fit in 511 UTF-8 bytes, and build tools may have shorter limits. If a path is too long,
-choose a folder closer to the drive root.
+Windows limits how long a folder path can be. Choose a data folder near the top of a drive, such as
+`C:\Nakagawa`, to leave room for saves and builds.
+
+If **Enable Win32 long paths** is off in Windows:
+
+- To build games, the path of your data folder can have at most 104 characters, or 114 if it has no spaces,
+  accents or special characters.
+- The path of a game's program can have at most 259 characters.
+
+Saves work with longer paths either way. The limit there is 511 bytes, and a backup can add 71 characters to the
+path of your data folder.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |

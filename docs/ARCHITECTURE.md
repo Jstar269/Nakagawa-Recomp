@@ -101,7 +101,7 @@ and omits raw payload bytes. It deliberately does not apply relocations or repla
 legacy `Prx` loader, so the current HST path remains authoritative while synthetic tests
 compare both representations.
 
-`tools.analyze.canonical_cfg_report()` emits schema version 1 as an observation-only
+`tools.analyze.canonical_cfg_report()` emits schema version 2 as an observation-only
 ownership report. Its instruction rows carry address, raw word, opcode identity,
 delay-slot attachment, branch-likely annulment, owners and reasons. Edge rows distinguish
 direct branches/jumps, calls, tail transfers, fallthrough, delay slots, and unresolved
@@ -156,7 +156,8 @@ and jump-table candidates) and, per instruction, the guest registers it reads an
 memory access. An encoding the register table does not name stays `gpr_known: false`; nothing is
 guessed. The IR is a projection, never an input: codegen does not read it, building it leaves the
 report unchanged, and `analysis_ir.py verify` fails unless every function, block and instruction
-owner matches the report it came from (`ANALYSIS_IR_PARITY PASS`).
+owner matches the report it came from (`ANALYSIS_IR_PARITY PASS`). It checks the owner of each
+resume entry and the continuation edges listed under each function.
 
 External annotations (`nakagawa-analysis-annotations-v1`: address, kind, source, evidence class
 and confidence) from Ghidra, decomp.me, manual review, runtime traces or hardware are compared
@@ -164,7 +165,8 @@ with the IR by `analysis_ir.py annotate`, which lists agreements, advisories and
 counts disagreements backed by runtime or hardware evidence separately. An annotation never adds,
 removes or renames an analyzer fact. `export-annotations` writes the analyzer's own entries in the
 same format, and importing it back gives only agreements. `explain <address>` prints why a word is
-owned, how control reaches it and what annotations say about it.
+owned, how control reaches it and what annotations say about it. It checks the annotation
+report's schema and IR hash before showing any verdicts. If the IR changes, run `annotate` again.
 
 The main image's function imports and named library function exports travel with the ownership
 map. The IR joins stub addresses to the [public prototype table](DECOMPME_INTEGRATION.md#the-exporter--toolsdecompme_exportpy)
@@ -800,6 +802,23 @@ generated chunk policy.
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
 - **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **Issue #5706:** both paths link before the slot even when a likely branch annuls it. The interpreter also
+  accepts VFPU condition branches, CC transfers, `vcmp` and the three prefix barriers. On straight-line paths
+  a compare leaves the old condition visible to the next `bc1` or `mfvc`, respectively. After an isolated
+  `mtvc` to CC, a VFPU branch reads the old value after zero to two intervening words and the new one after
+  six. Gaps of three to five stop. Adding or subtracting a zero and a denormal preserves the tiny result
+  even with FS set. See the pspautotests replays in `tools/test_codegen_pairs.py`.
+- **Issue #326:** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
+  overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
+  including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
+  With prefixes, `vcmp` updates only lanes supplied by both operands and leaves CC alone if none qualify.
+  When the destination of `vtfm`, `vmmul`, `vmscl` or `vmmov` lies over an operand, a PSP writes one part of it before
+  it reads the next, and so do both lanes. `vtfm` writes from the last lane down, `vmmul` the last lane of every column
+  before the next lane, and `vmscl` and `vmmov` one column at a time from the last. A PSP recorded this at every width
+  without a prefix (issue #40; `vmmov.q` in `PSP-VFPU-PREFIX-004`) and for the `.q` forms and `vmmov.t` under prefixes
+  (`PSP-VFPU-PREFIX-004`, which also has `vrcp.q` and `vdiv.q`, last lane first). By extension the same order holds for
+  `vhtfm`, for the other widths under a prefix, for `vmmul`, `vmscl` and `vmmov` into a transposed matrix, and for the
+  other functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
@@ -1065,11 +1084,11 @@ ends the section is stepped over in translated code, and the interpreter stops a
 with `unsupported-interpreter-form`. The words after the section are no part of the body, unless a
 branch of the body goes there: whatever they hold, they cannot make it untranslatable.
 
-The padding that ends a section can be an entry of its own: the word after the last return, or one
-that a pointer names. As a rule nothing runs it, and then its body has no such exit, so the output
-of a program that runs off nowhere holds none. Where the analysis finds a call, a jump or a line
-that comes to it, it leaves as any other code does. Only a computed jump to padding that nothing
-else reaches still returns to its caller.
+The word after the last return can start a body of padding. Where a line, a direct transfer or a
+code pointer reaches it, that body leaves by the same TAIL as any other (#6200). A `jr` or `jalr`
+through a pointer to the final `nop` words thus stops at the same address as in the interpreter.
+Padding found only because it follows a return keeps its old output. A computed jump to an
+address without a body still goes through runtime dispatch.
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not
@@ -1351,11 +1370,11 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Loaded modules, their images, where their code is bound, export and variable links, the imports whose module is gone | `s_loaded_modules`, `s_prx_images`, `s_late_imports`, `s_var_exports`, `s_var_links` and `s_unlinked_imports`, `src/rt/hle.c`; `s_module_bindings`, `src/rt/guest_interp.c` | held (`MODL`); refused by the module's name once one has had two images at the same time (#3974) |
 | Open files of the disc and `flash0:` font files with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc or among the installed fonts, and an open font's bytes have to be the same (SHA-256) |
 | An open Memory Stick, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
-| Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
+| Display: scanout, pending latch, VCOUNT, what the program added to the line count, the mode after sleep | `s_display_active`, `s_hcount_offset` and `s_resume_mode`, `src/rt/hle_display.c`; `s_vcount`, `src/rt/hle_route.c` | held (`DISP`) |
 | GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, the vertices a PRIM of type 7 goes on with, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end`, `s_region_end` and `s_prim_tail`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
 | Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest, short presses the next samples still carry | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn` and `s_ctrl_taps`, `src/rt/hle_input.c` | held (`CTRL`) |
-| Sound channels with the queue the guest sees; the mixer's voices (SAS), each with its noise, the voices a new sound fades out, and the reverb | `s_audio_len`, `s_vq_frames`, `s_sasv`, `s_sas_old` and `s_sas_reverb`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate, and while a voice plays an ATRAC track |
+| Sound channels with the queue the guest sees, the chosen output, whether the microphone was started; the mixer's voices (SAS), each with its noise, the voices a new sound fades out, and the reverb | `s_audio_len`, `s_vq_frames`, `s_routing_mode`, `s_routing_volume`, `s_input_ready`, `s_sasv`, `s_sas_old` and `s_sas_reverb`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate, and while a voice plays an ATRAC track |
 | ATRAC tracks: stream window, position, loops, and the decoder's whole history | `s_atrac`, `src/rt/hle_audio_codec.c`; `atrac3p_bridge_state` and `atrac3_bridge_state`, `src/rt/atrac3p_bridge.c` | held (`ATRC`) |
 | MP3 decoders, with their history | `s_mp3`, `src/rt/hle_audio_codec.c`; `Mp3Bridge`, `src/rt/mp3_bridge.c` | refused |
 | Video decoders and players, motion JPEG | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`, and `jpeg` there; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
@@ -1363,7 +1382,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | On-screen keyboard, the web browser | `s_session`, `src/rt/osk_overlay.c`; `s_html_viewer`, `src/rt/hle_utility.c` | refused |
 | Calendar (RTC); the clocks asked for, and what their changes left in the CPU's cycle count (COP0 `Count`), power callbacks and locks | `s_rtc_epoch_tick`, `src/rt/hle.c`; `s_pll_freq`, `s_cpu_cycle_offset` and `s_power_cb_slots`, `src/rt/hle_power.c` | held (`RTC`, `POWR`); a load in another time zone is refused |
 | Font libraries and open fonts, the game's own with their bytes | `s_fontlibs` and `s_fonts`, `src/rt/hle_font.c` | held (`FONT`); a load with other system fonts installed is refused |
-| The system registry: the program's handles, and a SHA-256 of its entries' order and names; language and button of `sceImpose` | `s_sreg_reg` and `s_sreg_cat`, `src/rt/hle_system.c`; `s_impose_language`, `src/rt/hle_utility.c` | held (`SREG`, `UTIL`); the settings' values are the host's and not in a state; refused while the program has changed the registry and not written it |
+| The system registry: the program's handles, and a SHA-256 of its entries' order and names; language, button, UMD popup and backlight time of `sceImpose` | `s_sreg_reg` and `s_sreg_cat`, `src/rt/hle_system.c`; `s_impose_language`, `s_impose_popup` and `s_impose_timer`, `src/rt/hle_utility.c` | held (`SREG`, `UTIL`); the settings' values are the host's and not in a state; refused while the program has changed the registry and not written it |
 | Network, DRM | `s_adhocctl`, `src/rt/hle_network.c:784`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
 | Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
 | Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
@@ -1786,6 +1805,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Request to keep the PC awake (`src/core/nk_platform_posix.c` `awake_linux_thread`, [#5855](https://github.com/Jstar269/nakagawa-recomp/issues/5855)) | A native thread in the player's process, not the runtime's, Linux only, while a game is built or the request for that is still open | It asks the desktop, else logind, over a local D-Bus socket, holds the request and gives it back. Only the player's build calls it (`player_app_update_build_awake`). It has no access to guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Game output relay (`src/core/nk_launch.c`, [#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)) | A native thread in the player's process, not the runtime's, one per launch with a run file, Windows and desktop POSIX | It reads the game's stdout and stderr from a pipe, writes the run file within its bound and queues each line that holds `BOOT_EVENT` for the player. It reads no guest memory and writes nothing the guest reads. The game waits on its own writes only while the player has not taken 256 KiB of queued lines, so a paused guest observes nothing. |
 | Game starter (`src/core/nk_platform_posix.c` `posix_game_starter`, [#5756](https://github.com/Jstar269/nakagawa-recomp/pull/5756)) | A native thread in the player's process, not the runtime's, Linux only, started with the first game | It starts each game's process and waits for the next one. A game ends with its launcher through the kernel's parent-death signal, which follows the thread that started the process, so that thread lives as long as the launcher. It touches no guest memory. |
+| Check of the player's own files (`src/player/player_state.c` `runtime_hashes`, [#6172](https://github.com/Jstar269/nakagawa-recomp/issues/6172)) | A native thread in the player's process, not the runtime's, one per start of a player with a `runtime-manifest.json` | It reads the files the list names and compares their SHA-256 values with it. No game starts before it has ended. It touches no guest memory. |
 | Shown-picture watch (`src/rt/gpu_sdl3vk/sdl3vk.c`, `nk-shown`, [#5856](https://github.com/Jstar269/nakagawa-recomp/issues/5856)) | One native thread, started with the graphics device of an Enhanced or Ace run with VSync on, where the driver has `VK_KHR_present_wait` | It waits for each presented picture to reach the screen and writes the host time to a list under its own lock. The runtime thread takes the list at a paced VBLANK and adjusts how much host time a VBLANK period takes, never what guest time counts. It touches no guest memory, leaves the swapchain before the presenter destroys it, and ends with the graphics device: when the presenter closes, and when the graphics restart, after which a new thread starts with the new device. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
 | Pipelines made ahead (`src/rt/gpu_sdl3vk/ge_gpu.c`, `nk-prewarm`, [#2578](https://github.com/Jstar269/nakagawa-recomp/issues/2578)) | One low-priority native thread, started by `gegpu_init` in a run with `SR_GPU_PREWARM=1` (off by default) whose saved key list names a pipeline to make; it ends with the list | It only calls `vkCreateGraphicsPipelines`. It reads the device, the pipeline cache, the shader modules, the layouts and the render passes `gegpu_init` made, none of which changes while it runs, and writes each pipeline into its own entry of the list. One atomic state per entry says who has it: a draw takes a finished pipeline or makes its own, and never waits for the thread, though the driver may let the two calls take turns. It touches no guest memory, and a pipeline made ahead draws what one made at the draw does, so a paused guest observes nothing while the thread goes on. `gegpu_shutdown` joins it before it destroys anything the thread reads, after a lost device too, and an exit handler joins it when the run ends by `exit()` (`pipeline-prewarm-exit` of `gpu-coherence-selftest`). Each waits for the one pipeline in the making at most. |
@@ -1819,6 +1839,9 @@ and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.
   reads or changes them, and returns once the GE thread has stopped. While it owns the GE,
   `g_sr_vram_read_pending` stays set, so every CPU access to VRAM takes the checked path, where the
   gates are.
+- **Data cache.** A valid range or inline cache line waits for the GE once (`cache`). For RAM the
+  renderer then gets one write notice. If the range touches VRAM, even through an uncached alias,
+  it gets none. The stores already reported those writes.
 - **Order.** One list is in flight at a time. A sync call, a new enqueue, break, continue, dequeue,
   unset callback and `sceGeGetCmd` first wait for it and do everything the synchronous path does
   after a run (`ge_async_collect`). A list no call asks about is collected by the scheduler as a GE
@@ -1826,11 +1849,11 @@ and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.
   callbacks run in list order. A stall address for the list in flight joins a queue instead: the
   thread runs to each address in turn, as the synchronous calls would. The queue holds 64; a call that
   finds it full waits for room, and stronger guest threads run meanwhile.
-- **What differs.** A finish callback runs after the call that enqueued its list, not inside it. Main
-  RAM has no gate: a guest that rewrites a list's vertices, texels or commands, or reads what a
-  transfer writes to RAM, without a sync races the GE, as it presumably does on a PSP (inferred, not
-  measured). A list held at a SIGNAL for its handler has drawn only up to there when a VRAM access's
-  wait ends.
+- **What differs.** A finish callback runs after the call that enqueued its list, not inside it.
+  Ordinary RAM loads and stores have no gate. Without a sync, a guest that rewrites a list's vertices,
+  texels or commands or reads what a transfer writes to RAM races the GE, as it presumably does on a
+  PSP (inferred, not measured). A list held at a SIGNAL for its handler has drawn only up to there
+  when a VRAM access's wait ends.
 - **Where it stays off.** The turbo and deterministic clocks, so replays and recordings keep the
   synchronous path, and the diagnostics [DEBUGGING.md](DEBUGGING.md) names. A build without SDL3 has no
   host thread and says so.

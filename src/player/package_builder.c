@@ -3110,57 +3110,13 @@ done:
 }
 
 #if defined(_WIN32) || defined(_WIN64)
-/* The CPython staging tree lives under the per-user app-data root, whose name
- * may hold non-ASCII characters, so the narrow *A file APIs would re-read it
- * in the active ANSI code page. Every filesystem call below therefore takes a
- * wide name. */
-static bool bootstrap_utf8_to_wide(const char *utf8, WCHAR *out_wide, size_t max_wide_chars) {
-    if (!utf8 || !out_wide || max_wide_chars == 0) return false;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, out_wide,
-                            (int)max_wide_chars) <= 0) {
-        out_wide[0] = L'\0';
-        return false;
-    }
-    return true;
-}
-
 static bool bootstrap_path_is_link(const char *path) {
-    WCHAR wide[NK_MAX_PATH];
-    if (!bootstrap_utf8_to_wide(path, wide, NK_MAX_PATH)) return false;
-    DWORD attributes = GetFileAttributesW(wide);
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-}
-
-static bool bootstrap_remove_tree_wide(const WCHAR *wpath) {
-    DWORD attributes = GetFileAttributesW(wpath);
-    if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND ||
-                                                          GetLastError() == ERROR_PATH_NOT_FOUND;
-    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(wpath) != 0;
-    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return RemoveDirectoryW(wpath) != 0;
-    WCHAR wpattern[NK_MAX_PATH];
-    if (swprintf(wpattern, sizeof(wpattern) / sizeof(wpattern[0]), L"%s\\*", wpath) < 0) return false;
-    WIN32_FIND_DATAW data;
-    HANDLE find = FindFirstFileW(wpattern, &data);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
-            WCHAR wchild[NK_MAX_PATH];
-            if (swprintf(wchild, sizeof(wchild) / sizeof(wchild[0]), L"%s\\%s", wpath,
-                         data.cFileName) < 0 ||
-                !bootstrap_remove_tree_wide(wchild)) {
-                FindClose(find);
-                return false;
-            }
-        } while (FindNextFileW(find, &data));
-        FindClose(find);
-    }
-    return RemoveDirectoryW(wpath) != 0;
+    uint64_t size;
+    return nk_platform_inspect_entry(path, &size) == NK_ENTRY_OTHER;
 }
 
 static bool bootstrap_remove_tree(const char *path) {
-    WCHAR wpath[NK_MAX_PATH];
-    if (!bootstrap_utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return false;
-    return bootstrap_remove_tree_wide(wpath);
+    return nk_platform_remove_tree(path, NULL);
 }
 
 static bool bootstrap_cancel_requested(PackageBootstrapSession *session) {
@@ -6080,6 +6036,39 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
     session->prerequisite_install_complete = false;
 }
 
+/* Whether Make builds in this folder itself. For a path with a space or a special character, and
+   for a long one, title_codegen_plan.py uses another folder (_make_unsafe, _too_long_for_make). */
+static bool package_folder_suits_make(const char *path) {
+    if (strlen(path) + 85u >= 260u) return false;
+    for (const unsigned char *c = (const unsigned char *)path; *c; c++)
+        if (*c <= ' ' || *c >= 0x80u || strchr("$%#&|<>^',;`()=[]{}*?", *c)) return false;
+    return true;
+}
+
+/* Make, the compiler and Python run in their own processes, so check the longest names they use
+   before any of them starts. In the package cache (nk_core/package_cache.py, 16 hex digits) that is
+   the stamp of the title's settings (mk/title_config.mk). A package that was built in another folder
+   is first copied to a new one beside its own (_promote_package in title_codegen_plan.py).
+   The longest name of a tool download has 145 characters below the data folder. */
+const char *package_builder_path_problem(const char *root, const char *disc_id) {
+    char build[NK_MAX_PATH * 2], stamp[NK_MAX_PATH * 2], tool[NK_MAX_PATH * 2];
+    int n = snprintf(build, sizeof(build), "%s/cache/packages/%s/entries/0000000000000000/package",
+                     root, disc_id);
+    const char *folder = package_folder_suits_make(build) ? "package" : ".package.staging-00000000";
+    int longest = snprintf(stamp, sizeof(stamp),
+                           "%s/cache/packages/%s/entries/0000000000000000/%s/.title-config-%064d",
+                           root, disc_id, folder, 0);
+    int download = snprintf(tool, sizeof(tool), "%s/%0144d", root, 0);
+    if (n < 0 || longest < 0 || (size_t)longest >= sizeof(stamp) ||
+        download < 0 || (size_t)download >= sizeof(tool) ||
+        nk_platform_external_path_too_long(build, true) ||
+        nk_platform_external_path_too_long(stamp, false) ||
+        nk_platform_external_path_too_long(tool, false))
+        return "The path to your data folder is too long to build a game. "
+               "Use a shorter one, such as C:\\Nakagawa.";
+    return NULL;
+}
+
 NkResult package_builder_start(
     PackageBuildSession *session,
     const char *python_path,
@@ -6100,15 +6089,24 @@ NkResult package_builder_start(
      * previous build's elapsed time or outcome. */
     package_builder_reset_run_state(session);
 
-    /* Set up progress file and log file paths */
     const char *ldir = (log_dir && log_dir[0]) ? log_dir : ".";
-    nk_platform_mkdir_p(ldir);
-
-    /* A build for Android has its own log, so the PC build's log for the disc stays. */
+    const char *root = user_data_root && *user_data_root ? user_data_root : ldir;
+    const char *problem = package_builder_path_problem(root, session->disc_id);
     const bool android = session->android_apk_path[0] != '\0';
-    snprintf(session->progress_file_path, sizeof(session->progress_file_path),
-             "%s%cbuild_%s%s_progress.jsonl", ldir, nk_platform_path_separator(),
-             session->disc_id, android ? "_android" : "");
+    int progress = snprintf(session->progress_file_path, sizeof(session->progress_file_path),
+                            "%s%cbuild_%s%s_progress.jsonl", ldir, nk_platform_path_separator(),
+                            session->disc_id, android ? "_android" : "");
+    if (problem || progress < 0 || (size_t)progress >= sizeof(session->progress_file_path)) {
+        session->progress_file_path[0] = session->log_file_path[0] = '\0';
+        session->is_failed = true;
+        session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
+        if (!problem) problem = nk_platform_host_kind() == NK_HOST_WINDOWS
+            ? "The path to the log folder is too long. Use a shorter data folder, such as C:\\Nakagawa."
+            : "The path to the log folder is too long. Use a shorter data folder.";
+        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), problem);
+        return NK_ERROR_PATH_TOO_LONG;
+    }
+    nk_platform_mkdir_p(ldir);
     snprintf(session->log_file_path, sizeof(session->log_file_path),
              "%s%cbuild_%s%s.log", ldir, nk_platform_path_separator(), session->disc_id,
              android ? "_android" : "");

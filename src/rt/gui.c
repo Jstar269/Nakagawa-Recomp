@@ -704,6 +704,65 @@ static AceMotionQueue s_ace_motion_queue;
 static void selftest_frame_keep(void);
 #define sr_videorec_frame_keep selftest_frame_keep
 #endif
+static AceMatch s_match;
+static uint64_t s_match_period, s_match_next, s_match_limit, s_match_caption;
+static const char *s_match_reason;
+static uint64_t gui_match_pump(uint64_t now);
+
+/* AceMatch carries fractional positions across flips. Never schedule a
+ * real picture more than 31 ms after its flip, even at a fractional ratio. */
+static void match_advance(uint64_t now) {
+    s_match_next += s_match_period;
+    if (s_match_next <= now) s_match_next = now + s_match_period;
+    if (now < s_match_limit && s_match_next > s_match_limit) s_match_next = s_match_limit;
+}
+
+static void match_reset(void) {
+    ace_match_reset(&s_match);
+    s_match_next = 0;
+    ace_match_pump = NULL;
+}
+
+static VkImage match_picture(VkCommandBuffer cmd) {
+    AceMatchShow pic = ace_match_present(&s_match);
+    if (pic.kind != ACE_MATCH_BETWEEN || sched_host_now_ns() >= s_match_limit) return VK_NULL_HANDLE;
+    return ace_smooth_compose(s_ace_smooth, cmd, (float)pic.at);
+}
+
+static uint64_t match_period(void) {
+    uint64_t period = sdl3vk_display_period_ns();
+    const uint64_t fastest = 1000000000u / 360u;
+    return period && period < fastest ? fastest : period;
+}
+
+static VkImage match_flip(VkCommandBuffer cmd, AceShow show) {
+    uint64_t period = match_period();
+    if (period != s_match_period || show != ACE_SHOW_BETWEEN || s_match.newest != s_match.shown) match_reset();
+    if (!s_match.newest) {
+        /* The previous real frame was shown before this pair began. */
+        ace_match_frame(&s_match);
+        (void)ace_match_present(&s_match);
+    }
+    s_match_period = period;
+    const char *reason = ace_match_configure(&s_match, period);
+    if (reason && *reason && reason != s_match_reason)
+        gui_toast(NK_UI_STR(RUNTIME_TOAST_SMOOTH_ASIDE_HEAD), reason);
+    s_match_reason = reason;
+    if (reason) {
+        match_reset();
+        return VK_NULL_HANDLE;
+    }
+    const uint64_t now = sched_host_now_ns();
+    s_match_next = now;
+    s_match_limit = now + 31000000u;
+    match_advance(now);
+    if (show != ACE_SHOW_BETWEEN) return VK_NULL_HANDLE;
+    ace_match_frame(&s_match);
+    VkImage image = match_picture(cmd);
+    if (!image && s_match.newest != s_match.shown) match_reset();
+    return image;
+}
+
 /* Software keys are part of a real picture. The next upload reuses its
  * map, so keep a copy with the frame that smooth motion holds. */
 static const OskHitMap *s_ace_held_keyboard, *s_ace_recorded_keyboard;
@@ -738,6 +797,23 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
     gui_ace_collect_motion();
     /* What the pass changes is kept until its present ends: undone if it is never submitted. */
     ace_smooth_begin(s_ace_smooth);
+    const int match = ace_effective()->smooth == ACE_SMOOTH_MATCH;
+    const AceSmoothAux *aux = src ? ace_hud_take((VkImage)src) : NULL;
+    AceShow show = src ? ace_smooth_take() : ACE_SHOW_REAL;
+    const int interrupted = match && src && (*keyboard || sr_osk_overlay_active() || sr_capture_is_armed());
+    /* A repeat flip can supply one refresh without recording the same frame twice. */
+    if (match && show == ACE_SHOW_REAL && ace_match_pump && s_match.newest > s_match.shown &&
+        !s_match.tick && !interrupted && (!src || sdl3vk_present_backlog() < GUI_ACE_BACKLOG)) {
+        VkImage image = match_picture(vk_cmd);
+        if (image) {
+            if (src) match_advance(sched_host_now_ns());
+            g_ace_frame_caption = s_match_caption;
+            ace_smooth_size(s_ace_smooth, w, h);
+            s_ace_between_serial = ace_smooth_between_serial(s_ace_smooth);
+            s_ace_present_kind = ACE_PRESENT_BETWEEN;
+            return (void *)image;
+        }
+    }
     if (!src) {
         VkImage held = ace_smooth_held(s_ace_smooth, vk_cmd);
         if (!held) return NULL;
@@ -747,10 +823,10 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
         g_ace_frame_caption = s_ace_held_caption;
         return (void *)held;
     }
-    /* What the GPU GE published for this image (its HUD boxes and depth), taken on every real
-     * present so it never outlives its frame; NULL for a CPU frame or another image. */
-    const AceSmoothAux *aux = ace_hud_take((VkImage)src);
-    AceShow show = ace_smooth_take();
+    if (match && (show == ACE_SHOW_REAL || interrupted)) {
+        match_reset();
+        if (show == ACE_SHOW_BETWEEN) show = ACE_SHOW_KEEP;
+    }
     /* Show a software keyboard directly unless an older picture is owed.
      * In that case keep this upload for the following VBLANK. Neither
      * side of an in-between may contain painted keys. */
@@ -769,7 +845,19 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
         s_ace_recorded_caption = g_ace_frame_caption;
         s_ace_show_pending = ACE_SHOW_KEEP;
         between = ace_smooth_record_aux(s_ace_smooth, vk_cmd, (VkImage)src, *w, *h,
-                                        show == ACE_SHOW_BETWEEN && !s_ace_held_keyboard, aux);
+                                        !match && show == ACE_SHOW_BETWEEN && !s_ace_held_keyboard, aux);
+        if (match) {
+            int width, height;
+            ace_smooth_size(s_ace_smooth, &width, &height);
+            if (width == *w && height == *h && !s_ace_held_keyboard)
+                between = match_flip(vk_cmd, show);
+            else {
+                match_reset();
+                if (show == ACE_SHOW_OWED) ace_smooth_held_missed(0);
+                ace_smooth_untake();
+                return NULL;
+            }
+        }
     }
     /* The report's counts of boxes, frames and pairs with and without mask or depth. */
     AceSmoothAuxStats st;
@@ -783,7 +871,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
          * VBLANK (ace.h). A pass that no longer has it (the picture changed size) shows the new
          * frame as it is, and the owed one is counted as never shown. */
         VkImage owed = ace_smooth_previous(s_ace_smooth, vk_cmd);
-        if (!owed) {
+        if (!owed || (match && !s_match_period)) {
             ace_smooth_held_missed(0);
             return NULL;
         }
@@ -796,6 +884,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
     }
     if (!between) return NULL;
     g_ace_frame_caption = s_ace_held_caption;
+    s_match_caption = s_ace_held_caption;
     s_ace_show_pending = ACE_SHOW_BETWEEN;
     s_ace_between_serial = ace_smooth_between_serial(s_ace_smooth);
     s_ace_present_kind = ACE_PRESENT_BETWEEN;
@@ -833,6 +922,16 @@ static void gui_ace_show_done(int result, uint64_t submission) {
         s_ace_held_caption = s_ace_recorded_caption;
     }
     s_ace_recorded_keyboard = NULL;
+    if (ace_effective()->smooth == ACE_SMOOTH_MATCH && shown != ACE_SHOW_REAL) {
+        if (result != 1) match_reset();
+        else if (shown == ACE_SHOW_BETWEEN || shown == ACE_SHOW_OWED) {
+            if (shown == ACE_SHOW_OWED) {
+                ace_match_reset(&s_match);
+                s_match_next = sched_host_now_ns() + s_match_period;
+            }
+            ace_match_pump = gui_match_pump;
+        }
+    }
     if (shown == ACE_SHOW_OWED) {
         if (result == 1) {
             ace_smooth_shown_owed(SDL_GetTicksNS());
@@ -843,8 +942,8 @@ static void gui_ace_show_done(int result, uint64_t submission) {
             if (submission) s_ace_held_caption = s_ace_recorded_caption;
             ace_smooth_held_missed(0);
         }
-    } else if (shown == ACE_SHOW_BETWEEN && result == 1) {
-        ace_smooth_shown_between(SDL_GetTicksNS());
+    } else if (s_ace_present_kind == ACE_PRESENT_BETWEEN && result == 1) {
+        if (shown == ACE_SHOW_BETWEEN) ace_smooth_shown_between(SDL_GetTicksNS());
         if (!ace_motion_queue_made(&s_ace_motion_queue, s_ace_between_serial, submission))
             ace_smooth_note_motion_unread();
     }
@@ -859,7 +958,8 @@ static void gui_ace_presented(int accepted, int display_busy) {
         ace_smooth_note_present(s_ace_smooth ? s_ace_present_kind : ACE_PRESENT_REAL, SDL_GetTicksNS());
         /* An in-between stays on screen until the held frame's VBLANK, so a recording keeps it
          * for its own VBLANK and writes the held frame at the next (videorec.h). */
-        if (s_ace_smooth && s_ace_present_kind == ACE_PRESENT_BETWEEN) sr_videorec_frame_keep();
+        if (s_ace_smooth && s_ace_present_kind == ACE_PRESENT_BETWEEN &&
+            ace_effective()->smooth == ACE_SMOOTH_X2) sr_videorec_frame_keep();
     }
     if (display_busy) ace_smooth_flip_busy();
     ace_smooth_note_unseen(sdl3vk_present_unseen());
@@ -1086,7 +1186,7 @@ static int s_dialog_ui_unavailable;
  * (gui_dialog_box_begin). */
 static int s_dialog_box;
 static int gui_dialog_box_begin(const char *why);
-#ifndef SR_GUI_PRESENT_SELFTEST
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 static void gui_dialog_box_step(void);
 #endif
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
@@ -2497,14 +2597,6 @@ static bool sr_host_notification(char *out, size_t out_size) {
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
-/* As the pause overlay: the system is asked only on Automatic, which on Android is a Java call (#5951). */
-static bool gui_reduced_motion(void) {
-    const char *motion = getenv("SR_REDUCE_MOTION");
-    return nk_overlay_system_choice(motion, false) ||
-           (nk_overlay_system_choice(motion, true) &&
-            nk_platform_prefers_reduced_motion());
-}
-
 static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
@@ -2527,7 +2619,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
     f.now_s = (double)now / 1e9;
     /* The same accessibility choices as the pause overlay. */
-    f.reduce_motion = gui_reduced_motion();
+    f.reduce_motion = nk_overlay_reduced_motion();
     f.high_contrast = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                nk_platform_high_contrast());
     /* The readout steps aside while the developer HUD shows. A UI made only for the render
@@ -2849,6 +2941,10 @@ static void gui_ace_smooth_init(void) {
     char error[160] = "";
     Sdl3VkInfo vi;
     if (!g_ace_on || !ace_effective()->smooth) return;
+    if (g_timing_package_on) {
+        ace_feature_unavailable(ACE_FEATURE_SMOOTH, NK_UI_STR(RUNTIME_SMOOTH_LOGIC));
+        return;
+    }
     memset(&vi, 0, sizeof(vi));
     if (sdl3vk_get_vk(&vi) && vi.get_instance_proc_addr) {
         AceSmoothInit init;
@@ -2865,6 +2961,8 @@ static void gui_ace_smooth_init(void) {
         ace_feature_unavailable(ACE_FEATURE_SMOOTH, error[0] ? error : "no Vulkan device");
         return;
     }
+    match_reset();
+    s_match_reason = NULL;
     ace_motion_queue_reset(&s_ace_motion_queue);
     s_ace_held_keyboard = NULL;
     s_ace_held_caption = 0;
@@ -3174,6 +3272,7 @@ static void gui_upscale_release(void) {
 
 #ifndef SR_GUI_PRESENT_SELFTEST
 static void gui_ace_smooth_release(void) {
+    match_reset();
     if (s_ace_smooth) {
         sdl3vk_set_show_pass(NULL);
         sdl3vk_set_show_done(NULL);
@@ -3902,6 +4001,52 @@ static void gui_present_flip(int accepted) {
     s_last_ns = SDL_GetTicksNS();
 }
 
+#ifdef SR_SDL3VK
+/* A refresh between flips uses only the presenter's private images. A busy
+ * display gets another try next refresh. */
+static uint64_t gui_match_pump(uint64_t now) {
+    if (now < s_match_next) return s_match_next;
+    if (!s_ace_smooth || !s_on || s_quit_requested || s_offscreen ||
+        sr_capture_is_armed() || sr_osk_overlay_active() || sdl3vk_present_unseen()) {
+        ace_smooth_held_missed(0);
+        match_reset();
+        return 0;
+    }
+    if (match_period() != s_match_period || now >= s_match_next + s_match_period ||
+        (s_match.tick && now >= s_match_limit)) {
+        ace_smooth_note_dropped();
+        ace_match_reset(&s_match);
+    }
+    match_advance(now);
+    if (s_match.tick) {
+        (void)ace_match_present(&s_match);
+        return s_match_next;
+    }
+    if (sdl3vk_present_backlog() >= GUI_ACE_BACKLOG) {
+        ace_match_reset(&s_match);
+        ace_smooth_note_dropped();
+        return s_match_next;
+    }
+    int result = sdl3vk_present_held();
+    if (!result) gui_quit_request();
+    gui_renderer_lost_check();
+    if (!ace_match_pump) return 0;
+    if (result != 1) {
+        /* A missed refresh gives the next slot to the real frame. */
+        ace_match_reset(&s_match);
+        ace_smooth_note_dropped();
+        if (result == SDL3VK_PRESENT_DISPLAY_BUSY) ace_smooth_held_missed(1);
+    } else {
+        ace_smooth_note_present(s_ace_present_kind, SDL_GetTicksNS());
+        if (s_ace_present_kind == ACE_PRESENT_HELD) {
+            s_match.tick = 0;
+            ace_match_pump = NULL;
+        }
+    }
+    return ace_match_pump ? s_match_next : 0;
+}
+#endif
+
 /* The VBLANK after an in-between: its held frame goes to the screen. Nothing of the guest runs
  * and no capture can be armed here, and the VBLANK's timing is the host's present cost, like any
  * other. The present reads the window's events, so, as after every present, they go to the
@@ -4580,6 +4725,9 @@ static int s_running_menu;   /* the menu is open over a game that goes on (gui_r
  * page turns the counters on when nothing else had: they collect from then on. */
 static void gui_pause_describe_profile(void) {
     NkOverlayProfile *p = &s_pause_profile;
+    /* The guest cannot enter another block during a pause. Keep the populated page
+     * until the next pause, but refresh it over a running game. */
+    if (s_pause_open && p->row_count) return;
     const SrPerfHistory *history = sr_perf_history();
     int was_on = sr_perf_enabled;
     unsigned rows, hot_rows = 0;
@@ -5049,6 +5197,7 @@ void gui_pause_enter(void) {
 #endif
     s_pause_open = 1;
     sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
+    s_pause_profile.row_count = 0;
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     gui_pause_show_reset();
     s_pause_resume = 0;
@@ -5089,7 +5238,7 @@ static int gui_pause_settings_changed(void) {
     static const char *stopped;   /* gegpu_texdump_status returns a fixed string per reason */
     static bool motion, contrast;
     if (!s_pause_host) return 0;
-    const bool reduce = gui_reduced_motion();
+    const bool reduce = nk_overlay_reduced_motion();
     const bool high = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                 nk_platform_high_contrast());
     int changed = motion != reduce || contrast != high;
@@ -5843,6 +5992,11 @@ static int gui_dialog_box_allowed(void) {
                                  dialog_ui_unwatched_env());
 }
 
+typedef struct {
+    const char *title, *text;
+    int yesno, cursor, answer;
+} GuiDialogBox;
+
 #if defined(SR_GUI_PRESENT_SELFTEST)
 /* The selftest's system: what it was asked to show, and the button it answers with. */
 static int s_stub_dialog_box_window;
@@ -5850,14 +6004,20 @@ static int s_stub_dialog_box_answer = GUI_DIALOG_BOX_FAILED;
 static unsigned s_stub_dialog_box_opens;
 static char s_stub_dialog_box_title[256], s_stub_dialog_box_text[1024];
 static int s_stub_dialog_box_yesno, s_stub_dialog_box_cursor;
+static uintptr_t s_stub_thread_low, s_stub_thread_top;
+static int s_stub_dialog_on_thread;
 static int gui_dialog_box_window(void) { return s_stub_dialog_box_window; }
-static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+static void gui_dialog_box_open(void *arg) {
+    GuiDialogBox *call = arg;
+    int marker;
+    s_stub_dialog_on_thread = (uintptr_t)&marker >= s_stub_thread_low && (uintptr_t)&marker < s_stub_thread_top;
     s_stub_dialog_box_opens++;
-    snprintf(s_stub_dialog_box_title, sizeof(s_stub_dialog_box_title), "%s", title);
-    snprintf(s_stub_dialog_box_text, sizeof(s_stub_dialog_box_text), "%s", text);
-    s_stub_dialog_box_yesno = yesno;
-    s_stub_dialog_box_cursor = cursor;
-    return s_stub_dialog_box_answer;
+    gui_dialog_box_step();   /* A nested pump while the box is up must not open another. */
+    snprintf(s_stub_dialog_box_title, sizeof(s_stub_dialog_box_title), "%s", call->title);
+    snprintf(s_stub_dialog_box_text, sizeof(s_stub_dialog_box_text), "%s", call->text);
+    s_stub_dialog_box_yesno = call->yesno;
+    s_stub_dialog_box_cursor = call->cursor;
+    call->answer = s_stub_dialog_box_answer;
 }
 #elif defined(SR_SDL3VK)
 /* A box belongs to the SDL window; the GDI window draws its dialogs itself. A renderer that has
@@ -5866,20 +6026,21 @@ static int gui_dialog_box_window(void) { return s_sdl3 && s_on && !sdl3vk_render
 
 /* Yes beside No, or OK alone. Enter takes the button the game's cursor starts on; Esc and
  * closing the box are No for a question. */
-static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+static void gui_dialog_box_open(void *arg) {
+    GuiDialogBox *call = arg;
     SDL_MessageBoxButtonData buttons[2];
     SDL_MessageBoxData box;
     int count = 0, pressed = -1;
     memset(buttons, 0, sizeof(buttons));
     memset(&box, 0, sizeof(box));
-    if (yesno) {
+    if (call->yesno) {
         buttons[0].buttonID = GUI_DIALOG_BOX_FIRST;
         buttons[0].text = NK_UI_STR(RUNTIME_DIALOG_YES);
-        buttons[0].flags = cursor == 0 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0;
+        buttons[0].flags = call->cursor == 0 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0;
         buttons[1].buttonID = GUI_DIALOG_BOX_SECOND;
         buttons[1].text = NK_UI_STR(RUNTIME_DIALOG_NO);
         buttons[1].flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT |
-                           (cursor == 1 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0);
+                           (call->cursor == 1 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0);
     } else {
         buttons[0].buttonID = GUI_DIALOG_BOX_FIRST;
         buttons[0].text = NK_UI_STR(RUNTIME_DIALOG_OK);
@@ -5888,9 +6049,9 @@ static int gui_dialog_box_open(const char *title, const char *text, int yesno, i
     SDL_Window **windows = SDL_GetWindows(&count);
     box.flags = SDL_MESSAGEBOX_INFORMATION | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT;
     box.window = windows && count > 0 ? windows[0] : NULL;
-    box.title = title;
-    box.message = text;
-    box.numbuttons = yesno ? 2 : 1;
+    box.title = call->title;
+    box.message = call->text;
+    box.numbuttons = call->yesno ? 2 : 1;
     box.buttons = buttons;
     sched_host_pump_enter();
     sched_host_pump_held();
@@ -5899,25 +6060,25 @@ static int gui_dialog_box_open(const char *title, const char *text, int yesno, i
     SDL_free(windows);
     if (!opened) {
         fprintf(stderr, "DIALOG_UI: the system message box could not be opened: %s\n", SDL_GetError());
-        return GUI_DIALOG_BOX_FAILED;
+        return;
     }
-    return pressed == GUI_DIALOG_BOX_FIRST || pressed == GUI_DIALOG_BOX_SECOND ? pressed : GUI_DIALOG_BOX_CLOSED;
+    call->answer = pressed == GUI_DIALOG_BOX_FIRST || pressed == GUI_DIALOG_BOX_SECOND
+                 ? pressed : GUI_DIALOG_BOX_CLOSED;
 }
 #else   /* no SDL window in this build */
 static int gui_dialog_box_window(void) { return 0; }
-static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
-    (void)title;
-    (void)text;
-    (void)yesno;
-    (void)cursor;
-    return GUI_DIALOG_BOX_FAILED;
+static void gui_dialog_box_open(void *arg) {
+    (void)arg;
 }
 #endif
 
 /* The seam: a box for a person, a refusal for every run that nobody watches. */
 static int gui_dialog_box_show(const char *title, const char *text, int yesno, int cursor) {
     if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;
-    return gui_dialog_box_open(title, text, yesno, cursor);
+    /* SDL opens the box through Java on Android. The call returns before the text goes away. */
+    GuiDialogBox call = { title, text, yesno, cursor, GUI_DIALOG_BOX_FAILED };
+    sr_coro_call_on_thread_stack(gui_dialog_box_open, &call);
+    return call.answer;
 }
 
 /* From here on the dialogs are asked in a message box, because of `why`: 1, or 0 where no box
@@ -6817,6 +6978,9 @@ uint64_t sched_host_now_ns(void) { return s_stub_now_ns; }
 /* The keyboard hand-off (sr_gui_feed_keyboard): only the test that opens a keyboard or a dialog
  * expects the claim, queues keys and reads what the keyboard and the dialog were given. */
 static int      s_stub_osk_active;
+/* Normally the open keyboard is painted on the upload. A GPU overlay has no map,
+ * and a painted upload can still have one after the keyboard closes. */
+static int      s_stub_painted_keys, s_stub_gpu_keyboard;
 static int      s_stub_text_claim_expected;
 static int      s_stub_text_claim;
 static int      s_stub_text_rows[2];
@@ -7737,6 +7901,8 @@ static uint32_t s_busy_unsubmitted_vcount = BUSY_NO_FAIL;
 static struct {
     int have_new, have_old;     /* the frames the pass keeps, by number */
     int newest, older;
+    int size_failed;
+    float last_position;
     uint64_t serial;            /* in-betweens made */
     uint64_t submission[ACE_SMOOTH_MOTION_RING];  /* the submission carrying each one's measurement */
     uint64_t completed;         /* what sdl3vk_present_completed reports */
@@ -7817,8 +7983,8 @@ int sdl3vk_start_closed(void) { return 0; }
 
 void ace_smooth_size(const AceBetween *s, int *w, int *h) {
     (void)s;
-    if (w) *w = PSP_W;
-    if (h) *h = PSP_H;
+    if (w) *w = s_stub_smooth.size_failed ? 0 : PSP_W;
+    if (h) *h = s_stub_smooth.size_failed ? 0 : PSP_H;
 }
 
 VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, int w, int h, int between,
@@ -7829,10 +7995,23 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
     s_stub_smooth.have_old = had;
     s_stub_smooth.newest = (int)(uintptr_t)src - BUSY_IMG_FRAME;
     s_stub_smooth.have_new = 1;
+    s_stub_smooth.last_position = 0;
     if (!between || !had) return VK_NULL_HANDLE;
     if (s_busy && s_stub_smooth.newest != s_stub_smooth.older + 1) s_busy->gaps++;
     s_stub_smooth.serial++;
     s_stub_smooth.submission[s_stub_smooth.serial % ACE_SMOOTH_MOTION_RING] = 0;   /* not submitted yet */
+    return busy_image(BUSY_IMG_BETWEEN, s_stub_smooth.newest);
+}
+
+VkImage ace_smooth_compose(AceBetween *s, VkCommandBuffer cmd, float at) {
+    (void)s; (void)cmd;
+    assert(at > 0 && at < 1);
+    if (!s_stub_smooth.have_old) return VK_NULL_HANDLE;
+    assert(s_stub_smooth.newest == s_stub_smooth.older + 1);
+    /* Counts alone would accept a presenter that always asked for the midpoint. */
+    assert(at > s_stub_smooth.last_position);
+    s_stub_smooth.last_position = at;
+    s_stub_smooth.serial++;
     return busy_image(BUSY_IMG_BETWEEN, s_stub_smooth.newest);
 }
 
@@ -7903,7 +8082,7 @@ static int busy_present(VkImage src) {
     /* Like the CPU painter, reuse the same map for successive uploads. */
     static OskHitMap upload;
     const OskHitMap *keyboard = NULL;
-    if (src && s_stub_osk_active) {
+    if (src && (s_stub_painted_keys || (s_stub_osk_active && !s_stub_gpu_keyboard))) {
         const int n = (int)(uintptr_t)src - BUSY_IMG_FRAME;
         upload.field = (uint64_t)n + 1u;
         upload.cell[10][0] = n;
@@ -8524,6 +8703,334 @@ static void cadence_returns_to_30(void) {
             busy_check_motion(&r, 0u);
         }
     }
+}
+
+static void match_run_start(BusyRun *r, int hz) {
+    *r = (BusyRun){.order_ok = 1, .last_real = -1, .busy_at = busy_never};
+    assert(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;"
+                         "smooth=match;sas=off;tess=off;twin=off", NULL));
+    s_on = s_sdl3 = 1;
+    s_offscreen = s_quit_requested = 0;
+    s_match_reason = NULL;
+    s_ace_smooth = (AceBetween *)&s_stub_held;
+    memset(&s_stub_smooth, 0, sizeof(s_stub_smooth));
+    ace_motion_queue_reset(&s_ace_motion_queue);
+    match_reset();
+    s_pt.period = 1000000000u / hz;
+    s_busy = r;
+    s_stub_presenter = busy_present;
+}
+
+static uint64_t match_drops(void) {
+    AceStepStats step;
+    ace_step_stats(&step);
+    return step.dropped;
+}
+
+static void match_test_flip(int frame, int repeat) {
+    ace_note_display_vblank(1, 1);
+    if (!repeat) ace_note_target_draw(BUSY_FB);
+    assert(ace_flip(BUSY_FB, 512u * 272u * 4u, s_busy->vcount, s_stub_now_ns) == !repeat);
+    busy_flip(frame);
+}
+
+/* Reach a steady 30 FPS through real flips (contract 10.5). Stop before frame 120. */
+static void match_ready(BusyRun *r) {
+    match_run_start(r, 360);
+    for (int n = 0; n < 120; n++) {
+        r->vcount = 2 * n;
+        s_stub_now_ns = SELFTEST_T0_NS + r->vcount * PSP_SCANOUT_PERIOD_NS;
+        match_test_flip(n, 0);
+        while (ace_match_pump) {
+            assert(s_match_next > s_stub_now_ns && s_match_next <= s_match_limit);
+            s_stub_now_ns = s_match_next;
+            ace_match_pump(s_stub_now_ns);
+        }
+    }
+    assert(r->between[119] == (s_stub_gpu_ns ? 5 : 11) && r->real[119] == 1);
+    r->vcount = 240;
+    s_stub_now_ns = SELFTEST_T0_NS + r->vcount * PSP_SCANOUT_PERIOD_NS;
+}
+
+static int match_backlog(uint32_t v) { (void)v; return 2; }
+static int match_busy(uint32_t v) { (void)v; return 1; }
+
+static void selftest_match_interrupts(void) {
+    BusyRun r;
+    AcePaceStats pace;
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    match_ready(&r);
+    s_pt.period = 0;
+    match_test_flip(120, 0);
+    assert(!ace_match_pump && !s_match.newest && r.real[120] && !r.between[120]);
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(!strcmp(text, "The display refresh rate is unknown."));
+    r.vcount += 2;
+    s_stub_now_ns += 2 * PSP_SCANOUT_PERIOD_NS;
+    match_test_flip(121, 0);
+    assert(!gui_toast_take(head, sizeof head, text, sizeof text));
+
+    /* Test the first flip, a repeat of it and a refresh with no guest flip. */
+    enum { FIRST, REPEAT, REFRESH };
+    enum { CAPTURE, PAINTED, GPU_KEYS, BACKLOG, HIDDEN, OFFSCREEN, QUIT, DISABLED, RELEASED, PAUSED };
+    for (int when = FIRST; when <= REFRESH; when++) {
+        for (int why = CAPTURE; why <= (when == REFRESH ? PAUSED : BACKLOG); why++) {
+            if (when == REFRESH && why == PAINTED) continue;  /* no upload */
+            match_ready(&r);
+            if (when != FIRST) {
+                match_test_flip(120, 0);
+                assert(ace_match_pump && r.between[120] == 1);
+                s_stub_now_ns = s_match_next;
+            }
+            uint64_t submitted = r.submitted;
+            s_stub_capture_armed = why == CAPTURE;
+            s_stub_painted_keys = why == PAINTED;
+            s_stub_osk_active = why == GPU_KEYS;
+            s_stub_gpu_keyboard = why == GPU_KEYS;
+            s_stub_backlog_at = why == BACKLOG ? match_backlog : NULL;
+            s_stub_unseen_at = why == HIDDEN ? match_busy : NULL;
+            s_offscreen = why == OFFSCREEN;
+            s_quit_requested = why == QUIT;
+            s_on = why != DISABLED;
+            if (why == RELEASED) s_ace_smooth = NULL;
+            if (why == PAUSED) ace_pause_readout();
+            if (when == REFRESH) {
+                if (why != PAUSED) {
+                    uint64_t next = ace_match_pump(s_stub_now_ns);
+                    assert(next == (why == BACKLOG ? s_stub_now_ns + s_pt.period : 0));
+                }
+                assert(r.submitted == submitted);
+            } else {
+                match_test_flip(120, when == REPEAT);
+                assert(r.real[120] == 1 && r.field[120] == (why == PAINTED ? 121u : 0u));
+            }
+            s_stub_capture_armed = s_stub_osk_active = s_stub_gpu_keyboard = s_stub_painted_keys = 0;
+            s_stub_backlog_at = s_stub_unseen_at = NULL;
+            assert(match_drops() == (why == BACKLOG && when != REPEAT));
+            if (why == BACKLOG && when == REFRESH) {
+                assert(ace_match_pump && s_match_next == s_stub_now_ns + s_pt.period);
+                s_stub_now_ns = s_match_next;
+                assert(!ace_match_pump(s_stub_now_ns) && r.real[120]);
+            }
+            assert(!ace_match_pump && !ace_smooth_holds_newest());
+            assert(r.between[120] == (when != FIRST));
+            ace_pace_stats(&pace);
+            assert(pace.superseded == (when == REFRESH && why != BACKLOG));
+        }
+    }
+
+    /* One queued submission still leaves room. A miss gives the next slot to the real frame. */
+    for (int busy = 0; busy <= 1; busy++) {
+        match_ready(&r);
+        s_stub_backlog_at = match_busy;
+        match_test_flip(120, 0);
+        assert(ace_match_pump && r.between[120] == 1);
+        assert(!ace_smooth_vblank(r.vcount + 1));
+        const uint64_t due = s_stub_now_ns + s_pt.period;
+        assert(ace_match_pump(due - 1) == due && r.between[120] == 1);
+        s_stub_now_ns = due;
+        assert(ace_match_pump(due) == due + s_pt.period && r.between[120] == 2);
+        r.busy_at = busy ? match_busy : busy_never;
+        r.fail_vcount = r.vcount;
+        r.fails = !busy;
+        /* The busy case also misses its deadline. Count each loss once. */
+        s_stub_now_ns = busy ? s_match_limit : s_match_next;
+        assert(ace_match_pump(s_stub_now_ns) == s_stub_now_ns + s_pt.period);
+        ace_pace_stats(&pace);
+        assert(match_drops() == 1u + busy && pace.busy == (unsigned)busy && !pace.superseded);
+        assert(ace_smooth_holds_newest() && !r.real[120]);
+        r.busy_at = busy_never;
+        s_stub_now_ns = s_match_next;
+        assert(!ace_match_pump(s_stub_now_ns) && r.real[120] == 1 && r.between[120] == 2);
+        assert(!ace_match_pump && !ace_smooth_holds_newest() && match_drops() == 1u + busy);
+        s_stub_backlog_at = NULL;
+    }
+
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_now_ns = s_match_next;
+    match_test_flip(120, 1);
+    assert(r.between[120] == 2 && s_match_next == s_stub_now_ns + s_pt.period);
+    /* An early frame breaks cadence. The held picture still goes first. */
+    r.vcount++;
+    s_stub_now_ns += PSP_SCANOUT_PERIOD_NS;
+    match_test_flip(121, 0);
+    assert(r.real[120] == 1 && !r.real[121] && !r.between[121]);
+    assert(ace_match_pump && s_match_next == s_stub_now_ns + s_pt.period);
+    s_stub_now_ns = s_match_next;
+    assert(!ace_match_pump(s_stub_now_ns) && r.real[121] == 1 && r.order_ok);
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(!strcmp(text, "This needs steady 30 or 60 FPS."));
+}
+
+static int match_restart(VkImage src) {
+    assert(!src);
+    match_reset();  /* the presenter was released during this call */
+    return -1;
+}
+
+static void selftest_match_fallbacks(void) {
+    BusyRun r;
+    match_ready(&r);
+    ace_note_display_vblank(0, 1);
+    assert(ace_match_configure(&s_match, s_pt.period));
+
+    /* A size change can lose the previous picture or both private images. */
+    for (int failed = 0; failed <= 1; failed++) {
+        match_ready(&r);
+        s_stub_smooth.size_failed = failed;
+        if (!failed) s_stub_smooth.have_new = 0;
+        match_test_flip(120, 0);
+        assert(r.real[120] && !r.between[120] && !ace_match_pump && !s_match.newest);
+    }
+
+    match_ready(&r);
+    r.fail_vcount = r.vcount;
+    r.fails = 1;
+    ace_note_target_draw(BUSY_FB);
+    assert(ace_flip(BUSY_FB, 512u * 272u * 4u, r.vcount, s_stub_now_ns));
+    assert(busy_present(busy_image(BUSY_IMG_FRAME, 120)) == -1);
+    assert(!ace_match_pump && !s_match.newest && !s_match_next);
+    assert(busy_present(busy_image(BUSY_IMG_FRAME, 120)) == 1 && r.real[120]);
+
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_presenter = match_restart;
+    s_stub_now_ns = s_match_next;
+    assert(!ace_match_pump(s_stub_now_ns) && !match_drops());
+
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_now_ns += 31000000u;
+    match_test_flip(120, 1);
+    assert(!ace_match_pump && r.real[120] && r.between[120] == 1);
+
+    /* At half rate, a late repeat must leave the real picture its 31 ms slot. */
+    s_stub_gpu_ns = 2000000u;
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_stub_gpu_ns = 0;
+    const uint64_t limit = s_stub_now_ns + 31000000u;
+    s_stub_now_ns = s_match_next;
+    assert(ace_match_pump && ace_match_pump(s_stub_now_ns) && r.between[120] == 1);
+    s_stub_now_ns = limit - 1000000u;
+    match_test_flip(120, 1);
+    assert(r.between[120] == 2 && s_match_next == limit);
+    s_stub_now_ns = limit;
+    assert(!ace_match_pump(limit) && r.real[120] && match_drops() == 1);
+
+    /* The display rate vanishes while a real picture is owed. */
+    match_ready(&r);
+    match_test_flip(120, 0);
+    s_pt.period = 0;
+    r.vcount += 2;
+    s_stub_now_ns += 2 * PSP_SCANOUT_PERIOD_NS;
+    match_test_flip(121, 0);
+    assert(!ace_match_pump && r.real[121] && !r.between[121]);
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(!strcmp(text, "The display refresh rate is unknown."));
+}
+
+/* The PSP clock is sched.c's 60000/1001 Hz. Only host refreshes run between flips. */
+static void selftest_match_display(void) {
+    static const int hz[] = {60, 90, 120, 144, 240, 345, 360, 480, 360};
+    selftest_match_interrupts();
+    selftest_match_fallbacks();
+    for (int gap = 1; gap <= 3; gap++) {
+        for (unsigned i = 0; i < sizeof(hz) / sizeof(*hz); i++) {
+            /* The last run gives each composition a cost above the full budget. */
+            int slow = i + 1 == sizeof(hz) / sizeof(*hz);
+            s_stub_gpu_ns = slow ? 4000000u : 0;
+            BusyRun r;
+            match_run_start(&r, hz[i]);
+            for (int n = 0; n < BUSY_FRAMES; n++) {
+                r.vcount = n * gap;
+                s_stub_now_ns = SELFTEST_T0_NS + r.vcount * PSP_SCANOUT_PERIOD_NS;
+                if (hz[i] == 360 && !slow && gap <= 2) {
+                    if (n == 120) s_pt.period = 1000000000u / 120u;
+                    if (n == 122) s_pt.period = 1000000000u / 360u;
+                    if (n == 125 || n == 127) ace_note_fast_forward(n == 125);
+                }
+                match_test_flip(n, 0);
+                gui_ace_vblank(r.vcount);
+                const uint64_t limit = s_stub_now_ns + 31000000u;
+                uint64_t end = s_stub_now_ns + gap * PSP_SCANOUT_PERIOD_NS;
+                if (hz[i] == 360 && !slow && gap <= 2) {
+                    if (n == 120 || n == 122) assert(s_match_next == s_stub_now_ns + s_pt.period);
+                    if (n == 125 || n == 126) assert(!ace_match_pump && !r.between[n]);
+                    if (n == 128) {
+                        const uint64_t drops = match_drops();
+                        s_pt.period = 1000000000u / 144u;
+                        s_stub_now_ns = s_match_next;
+                        assert(ace_match_pump && !ace_match_pump(s_stub_now_ns) && r.real[n]);
+                        assert(match_drops() == drops + 1);
+                        s_pt.period = 1000000000u / 360u;
+                    }
+                    if (n == 130) {
+                        const uint64_t drops = match_drops();
+                        assert(ace_match_pump && r.between[n] == 1);
+                        s_stub_now_ns = s_match_next + s_pt.period;
+                        assert(!ace_match_pump(s_stub_now_ns) && r.real[n] && r.between[n] == 1);
+                        assert(match_drops() == drops + 1);
+                    }
+                }
+                if (ace_match_pump) {
+                    uint64_t period = hz[i] > 360 ? 1000000000u / 360u : s_pt.period;
+                    assert(s_match_next == s_stub_now_ns + period);
+                }
+                while (ace_match_pump && s_match_next < end) {
+                    assert(s_match_next > s_stub_now_ns && s_match_next <= limit);
+                    s_stub_now_ns = s_match_next;
+                    unsigned tick = s_match.tick;
+                    ace_match_pump(s_stub_now_ns);
+                    if (tick) assert(s_match.tick == tick - 1 && ace_match_pump);
+                    if (!ace_match_pump) assert(!s_match.tick);
+                }
+            }
+            AceCounters counts;
+            ace_counters(&counts);
+            assert(counts.new_frames == BUSY_FRAMES && counts.flips == BUSY_FRAMES);
+            assert(r.order_ok && !r.keeps && busy_count(r.real, 0, BUSY_FRAMES) == BUSY_FRAMES);
+            assert(busy_most(r.real) == 1);
+            int added = 0;
+            for (int n = BUSY_FRAMES - 100; n < BUSY_FRAMES; n++) added += r.between[n];
+            int rate = hz[i] > 360 ? 360 : hz[i];
+            int want = gap > 2 ? 0 : rate * gap * 100 / 60 - 100;
+            if (rate == 345 && gap <= 2) want++;  /* 60000/1001, outside the rounding band */
+            if (slow && gap <= 2) {
+                AceStepStats step;
+                ace_step_stats(&step);
+                assert(step.steps[ACE_STEP_DEAR] && added > 0 && added < want);
+            } else assert(added >= want - 1 && added <= want + 1);
+            if (gap == 1) {
+                if (hz[i] == 60) {
+                    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+                    assert(!busy_sum(r.between) && gui_toast_take(head, sizeof head, text, sizeof text));
+                    assert(!strcmp(text, "The display needs to be faster than the game."));
+                }
+                assert(!strcmp(ace_match_configure(&s_match, 0), "The display refresh rate is unknown."));
+                assert(!strcmp(ace_match_configure(&s_match, PSP_SCANOUT_PERIOD_NS),
+                               "The display needs to be faster than the game."));
+                g_timing_package_on = 1;
+                assert(!strcmp(ace_match_configure(&s_match, s_pt.period), "60 FPS game logic is on"));
+                g_timing_package_on = 0;
+                ace_note_fast_forward(1);
+                assert(ace_match_configure(&s_match, s_pt.period));
+                ace_note_fast_forward(0);
+            }
+            if (gap == 3) {
+                char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+                assert(!busy_sum(r.between) && gui_toast_take(head, sizeof head, text, sizeof text));
+                assert(!strcmp(text, "This needs steady 30 or 60 FPS."));
+            }
+        }
+    }
+    s_stub_gpu_ns = 0;
+    s_stub_presenter = NULL;
+    s_busy = NULL;
+    s_ace_smooth = NULL;
+    ace_init_spec("off", NULL);
 }
 
 /* A graphics chip that falls behind (#5721), in a run paced to real time. */
@@ -9666,8 +10173,9 @@ unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned 
 }
 
 /* recomp.c's block counts: none until the test sets some. */
-static unsigned s_stub_hot_blocks;
+static unsigned s_stub_hot_blocks, s_stub_hot_scans;
 unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    s_stub_hot_scans++;
     assert(max == NK_OVERLAY_PROFILE_HOT_BLOCKS && s_stub_hot_blocks <= max);
     for (unsigned i = 0; i < s_stub_hot_blocks; i++)
         out[i] = (SrProfBlock){ 0x2000u + 4u * i, 500u - 100u * i };
@@ -9711,6 +10219,32 @@ static void selftest_pause_profile(void) {
     assert(p->row_count == NK_OVERLAY_PROFILE_ROWS && strcmp(p->rows[10].label, "Picture") == 0);
     assert(strcmp(p->rows[10].value, "20 changed  39 repeated  1 not sampled") == 0);
     assert(strcmp(p->rows[11].label, "Hot block 1") == 0);
+
+    /* The scheduler stops the guest during a pause (#5042). Redrawing that page should
+     * scan the block table once. A new pause and a running menu need fresh counts. */
+    const int sdl3 = s_sdl3;
+    s_sdl3 = 1;
+    s_stub_hot_scans = 0;
+    pause_test_open(16683333ull);
+    gui_pause_describe_profile();
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 1u && p->row_count == NK_OVERLAY_PROFILE_ROWS);
+    assert(strcmp(p->rows[13].value, "0x00002008  30.0% of block entries") == 0);
+    gui_pause_leave();
+    s_stub_hot_blocks = 0;
+    pause_test_open(16683333ull);
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 2u && !strstr(p->note, "Hot blocks"));
+    gui_pause_leave();
+    s_pause_host = NULL;
+    s_pause_host_tried = 0;
+    s_sdl3 = sdl3;
+    s_running_menu = 1;
+    gui_pause_describe_profile();
+    s_stub_hot_blocks = 1;
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 4u && p->row_count == 12u);
+    s_running_menu = 0;
     sr_perf_enabled = was_enabled;
     fprintf(stderr, "gui-present-selftest: developer pages' profile model OK\n");
 }
@@ -9899,7 +10433,7 @@ const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
     return NULL;
 }
 bool nk_platform_high_contrast(void) { return true; }
-bool nk_platform_prefers_reduced_motion(void) { return s_pt.reduce_motion; }
+bool nk_overlay_reduced_motion(void) { return s_pt.reduce_motion; }
 bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
@@ -10531,6 +11065,7 @@ static void selftest_dialog_box(void) {
     s_dialog_ui_unavailable = 0;
     s_stub_dialog_draw_fails = 0u;
     s_stub_dialog_box_opens = 0u;
+    s_stub_dialog_shown_whole = 0u;
     s_stub_dialog_box_answer = GUI_DIALOG_BOX_FIRST;
 
     /* Each kind of run that nobody watches: the host does not turn to the box (the answer is the
@@ -10619,7 +11154,9 @@ static void selftest_dialog_box(void) {
         s_stub_dialog_draw_oks = 0u;
         s_stub_dialog_box_opens = 0u;
         s_stub_dialog_box_answer = answers[a].answer;
+        s_stub_dialog_on_thread = 0;
         gui_dialog_box_step();
+        assert(!sr_coro_thread_stack_calls_switch() || s_stub_dialog_on_thread);
         assert(s_stub_dialog_box_opens == 1u && strcmp(s_stub_dialog_box_text, "Save? \xE3\x82\xBB") == 0 &&
                strcmp(s_stub_dialog_box_title, SR_APP_TITLE) == 0 && s_stub_dialog_box_yesno == 1 &&
                s_stub_dialog_box_cursor == 1);
@@ -10627,7 +11164,7 @@ static void selftest_dialog_box(void) {
     }
     /* Each answer told the session that the person saw the whole text (S1 of the review: a
      * message that scrolled in the window takes Yes; dialog-ui-selftest runs the session's side). */
-    assert(s_stub_dialog_shown_whole >= 3u);
+    assert(s_stub_dialog_shown_whole == 3u);
 
     /* A window that can show no box any more (its renderer stopped) asks nothing: the dialog is
      * given up, as before there was a box. */
@@ -10706,6 +11243,30 @@ static void selftest_dialog_box(void) {
     s_stub_msg_active = s_stub_list_active = 0;
     s_stub_dialog_presenter = s_stub_dialog_ui_ok = 1;
     s_stub_dialog_draw_fails = s_stub_dialog_draw_oks = 0u;
+}
+
+/* The same host contract from a guest stack (#360, sr_coro.h). The stack switch leaves
+ * sr_coro_current() unchanged, so the box checks a local address as in sr_coro_selftest.c. */
+static void selftest_dialog_guest(void *arg) {
+    assert(sr_coro_current() != arg);
+    selftest_dialog_box();
+    sr_coro_switch(arg);
+}
+
+static void selftest_dialog_stacks(void) {
+    SrCoro *main_coro = sr_coro_main();
+    assert(main_coro);
+    if (sr_coro_thread_stack_calls_switch()) {
+        size_t remaining;
+        assert(sr_coro_stack_remaining(&remaining) && sr_coro_stack_top(&s_stub_thread_top));
+        s_stub_thread_low = (uintptr_t)&remaining - remaining;
+    }
+    selftest_dialog_box();
+    SrCoro *guest = sr_coro_create(selftest_dialog_guest, main_coro, SR_GUEST_CORO_STACK_SIZE);
+    assert(guest);
+    sr_coro_switch(guest);
+    assert(sr_coro_current() == main_coro);
+    sr_coro_destroy(guest);
 }
 
 #ifdef SR_SDL3VK
@@ -11916,6 +12477,7 @@ int main(int argc, char **argv) {
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_smooth_steps_aside();
+    selftest_match_display();
     selftest_render_fallback_rule(argc, argv);
     selftest_render_path_features();
     selftest_display_options_reported();
@@ -11930,7 +12492,7 @@ int main(int argc, char **argv) {
     selftest_pause_menu_fallbacks();
     selftest_pause_pictures_follow_the_cutout();
 #endif
-    selftest_dialog_box();
+    selftest_dialog_stacks();
 #ifdef _WIN32
     selftest_gdi_dialog_wiring();
 #endif

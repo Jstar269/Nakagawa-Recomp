@@ -77,6 +77,8 @@ unsupported form or ambiguous write refuses the build with `PACKAGE_CHEAT_REFUSE
 
 Only aligned, file-backed code words qualify. Declare each cave outside the text section in
 the manifest's `executable.extra_executable_spans` as a `start` and an exclusive `end`.
+Use the addresses after loading. For a relocatable module use the PSP base `0x08804000`
+or a base of zero. Each span must fit in one load segment's file data.
 The planner patches a private copy before analysis and image generation. The cache key covers
 the original and patched digests and the spans. The original file stays unchanged.
 
@@ -148,9 +150,8 @@ report SKIP with the printed reason, while a missing PSPDEV toolchain does not.
 Current fail-closed limits are deliberate:
 
 - the manifest accepts up to 64 disjoint extra executable spans with exclusive ends;
-- an explicit span is written in guest addresses, and the analyzer refuses one for an
-  image that `GAME_BASE` relocates (a fixed-address or base-zero image takes it as
-  written); and
+- the analyzer refuses extra spans for an image moved by `GAME_BASE` outside the
+  [private code patch](#private-code-patches) route; and
 - only the generator's current `hst` and `none` profile choices are accepted.
 
 The manager adapter is deliberately fail-closed: this slice accepts only the

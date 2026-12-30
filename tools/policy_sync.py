@@ -19,7 +19,7 @@ decision. It was the absence of any such moment -- new paths under ``src/`` and
 ``tools/`` being assumed publishable -- that produced the 2026-08-11 breach.
 
 ``--admission-pending-base REF`` (the local commit and push hooks) reports an
-unclassified path that ``merge-base(HEAD, REF)`` does not carry, and whose name
+unclassified path that the admission base does not carry, and whose name
 is not high-risk, as awaiting the maintainer's admission, and passes when every
 unclassified path is such a one (rules relief, owner decision 2026-12-01). A
 hosted run (``GITHUB_ACTIONS=true``) ignores the option, so the hosted hygiene
@@ -81,13 +81,36 @@ def hosted_runner() -> bool:
     return os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
 
 
-def base_paths(repo_root: Path, ref: str) -> frozenset[str] | None:
-    """Every path of ``merge-base(HEAD, ref)``, or ``None`` when that base cannot be read."""
+def admission_base(repo_root: Path, ref: str, *, env: dict[str, str] | None = None) -> str | None:
+    """Use the incoming commit during a merge from ref, otherwise the usual merge base."""
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", *args], cwd=repo_root, env=env, capture_output=True, check=False)
+
     if not ref.strip() or ref.startswith("-"):
         return None
-    base = subprocess.run(["git", "merge-base", "HEAD", ref], cwd=repo_root, capture_output=True, check=False)
+    base = git("merge-base", "HEAD", ref)
     sha = base.stdout.decode("ascii", errors="replace").strip()
     if base.returncode != 0 or not sha:
+        return None
+
+    # rev-parse MERGE_HEAD can return only the first head of an octopus merge.
+    path = git("rev-parse", "--git-path", "MERGE_HEAD")
+    if path.returncode != 0:
+        return sha
+    try:
+        heads = (repo_root / os.fsdecode(path.stdout.rstrip(b"\n"))).read_bytes().splitlines()
+    except OSError:
+        return sha
+    if len(heads) != 1 or len(heads[0]) != len(sha) or not re.fullmatch(rb"[0-9a-f]+", heads[0]):
+        return sha
+    incoming = heads[0].decode("ascii")
+    return incoming if git("merge-base", "--is-ancestor", incoming, ref).returncode == 0 else sha
+
+
+def base_paths(repo_root: Path, ref: str) -> frozenset[str] | None:
+    """Every path of the admission base, or ``None`` when that base cannot be read."""
+    sha = admission_base(repo_root, ref)
+    if sha is None:
         return None
     listing = subprocess.run(["git", "ls-tree", "-r", "-z", "--full-tree", "--name-only", f"{sha}^{{tree}}"],
                              cwd=repo_root, capture_output=True, check=False)
@@ -131,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--regen-export", action="store_true",
                         help="regenerate the committed PUBLIC_EXPORT.json control from the current policy")
     parser.add_argument("--admission-pending-base", metavar="REF", default=None,
-                        help="local hooks: an unclassified path absent from merge-base(HEAD, REF) with a name "
+                        help="local hooks: an unclassified path absent from the admission base with a name "
                              "that is not high-risk awaits admission and does not fail the check; "
                              "ignored on a hosted runner (GITHUB_ACTIONS=true)")
     args = parser.parse_args(argv)

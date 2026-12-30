@@ -198,6 +198,22 @@ typedef struct GeGpuCpuProfileStats {
     unsigned long long append_merges;
 } GeGpuCpuProfileStats;
 
+/* The PSP windows for which the Vulkan tests allow a difference in a native colour field.
+ * Shared with the Authentic start log (#6092). All other windows in these tests must match. */
+#define GR_VK_DIVERGENT_MAX_DELTA 2u
+static const char *const k_gr_vk_divergent[] = {
+    "b-sa-isa", "b-dc-sc", "b-idc-isc", "b-da-ida", "b-sub-sa-fix", "b-rsub-sa-isa",
+    "tf-mod-rgb", "tf-mod-rgb-x2", "tf-mod-rgba", "tf-mod-rgba-x2", "tf-dec-rgba",
+    "tf-dec-rgba-x2", "tf-bld-rgb", "tf-bld-rgb-x2", "tf-bld-rgba", "tf-bld-rgba-x2",
+    "tf-mod-rgba-1", "tfa-mod-rgba", "tfa-bld-rgba", "tfa-add-rgba",
+};
+static const char *const k_gf_vk_near[] = {
+    "sp-one",      /* the highlight times the texture: 1 off */
+};
+static const char *const k_dxt_vk_near[] = {
+    "al-dxt1", "al-dxt3", "al-dxt5-a", "al-dxt5-b",
+};
+
 /* Why a primitive left the Vulkan batch model for ge.c's software rasterizer. psp.frag runs the
  * color test; COLOR_TEST names only the color-test draws whose colour psp.frag cannot reproduce exactly
  * (ge_gpu.c color_test_colour_inexact), and the exact ones ge.c draws after them in the same

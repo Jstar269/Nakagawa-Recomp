@@ -6,9 +6,9 @@ package build compiles it with GCC at `-O1` (`PACKAGE_RECOMP_OPT` in
 [#317](https://github.com/Jstar269/nakagawa-recomp/issues/317) asks whether another compiler or
 another set of options would be worth a change.
 
-This page holds two measurements. The first is the speed of generated code with GCC, Clang and other
-options, taken on 2026-12-28. The second is the correctness gates with GCC and Clang, taken on
-2026-12-24 ([The gates](#the-gates)). Both used public programs only, on Linux.
+This page records three experiments with public programs on Linux. The first measured generated
+code on 2026-12-28. The second ran [the gates](#the-gates) on 2026-12-24. The third checked
+[the nine workloads](#the-nine-workloads) on 2026-12-29.
 
 ## The answer
 
@@ -310,13 +310,69 @@ workload, so they are not runtime comparisons.
 | platform-ladder-sched | 149.7 | 162.6 | 120.8 | 112.4 |
 | platform-ladder-fs | 157.5 | 145.9 | 120.6 | 110.5 |
 
+## The nine workloads
+
+**The veto stopped all four rows.** On base `501af486f2bd` with the workload changes, each row
+passed production-smoke and production-smoke-gap. Gate 3 of 13, display-smoke, failed in each.
+The remaining gates and all comparison timings are `NOT_RUN`.
+
+| Compiler and linker | First failure in display-smoke |
+| --- | --- |
+| GCC and GNU ld | The glyph scene without the key differed from Authentic in VRAM at 0x04000000 on VBLANK 1. |
+| GCC and lld | Loading the direct save left different PRX staging base, length and capacity. |
+| Clang and GNU ld | After loading the direct save, the CTRL segment differed at frame 50. |
+| Clang and lld | After loading the direct save, the CTRL segment differed at frame 50. |
+
+The shared Debian 13 x86-64 container had four CPUs worth of quota on a Xeon Platinum 8573C
+and 16 GiB of memory. It used Python 3.12.14, GNU Make 4.4.1, GCC 14.2.0, Clang 19.1.7,
+GNU ld 2.44, lld 19.1.7, SDL 3.4.22 offscreen and Mesa 25.0.7 lavapipe. We ran the tool's
+veto with four Make jobs, direct levels (`-O0` for runtime and generated C), the same three
+floating-point flags as above and `-fuse-ld=lld` only for lld.
+
+To repeat the comparison on Linux, run
+
+```sh
+python tools/compiler_compare.py --make make --compilers gcc,clang --linkers default,lld --optimization direct --repeats 3 --veto-jobs 4 --output build/cc317
+```
+
+Separately, we checked the workload programs without timing them. With
+`PERF_AOT_INSTRUCTIONS=1`, the counts per run agreed across all four builds.
+
+| Workload | Translated | Interpreted |
+| --- | ---: | ---: |
+| production-smoke-gap | 40 | 7 |
+| cosim | 30,943 | 2,925 |
+| psmf-media, audio, audio-resampler and atrac3p | 0 | 0 |
+| platform-ladder-gap, platform-ladder-sched and platform-ladder-fs | unavailable | unavailable |
+
+The ladder drivers clear `SR_*` and check their own guest results. Eight workloads gave the
+same result across compilers. In psmf-media both compilers reported zero failed checks,
+but GCC logged 32 ATRAC3 decoder refusals and Clang logged 34 across the two invocations,
+with either linker. That difference alone would invalidate a speed comparison. These checks
+cannot tell us whether the decoders received identical inputs or which compiler is faster.
+
+After all gates pass, the tool builds each workload once per row and checks it. That step
+keeps its own `duration_s`. Each repeat then starts the finished program. The JSON `samples`
+record wall seconds from launch through exit and user plus kernel CPU seconds. The clocks
+exclude Make, compilation and the Python fixture drivers. Media adds both runs when FFmpeg
+is enabled. Windows reads the child handle with `GetProcessTimes`. Unavailable values are
+`null` in JSON and a dash in the table.
+
+The tool compares the checked results and both instruction counts within and across rows.
+It ignores host addresses, build paths, resampler pass times and audio starvation times.
+For audio it compares the test output on stdout. The device log includes live queue levels.
+A failed run or a mismatch invalidates the comparison.
+
 ## What remains for #317
 
-1. Windows: run the matrix again with the UCRT64 toolchains. The fixes made for this snapshot were
-   built and tested on Linux only, and the speed of Windows code above was measured under Wine.
-2. Repeat on a dedicated machine. Both measurements ran on a shared one. The speed of generated code
-   above is the fastest of 11 to 13 runs for that reason; the times in the gates' snapshot are not, so
-   they allow no conclusion about speed.
+1. Resolve the display failures and the media difference, then repeat the comparison on Linux.
+2. Run the same comparison on a quiet Windows PC with both UCRT64 compilers and linkers.
+
+   ```sh
+   python tools/compiler_compare.py --make mingw32-make --compilers gcc,clang --linkers default,lld --optimization direct --repeats 3 --veto-jobs 4 --output build/cc317
+   ```
+
+   The Windows child clock test passed under Wine. A Windows comparison still needs Windows.
 3. A default-compiler change also needs the private-title evidence and the maintainer's decision
    that #317 asks for.
 

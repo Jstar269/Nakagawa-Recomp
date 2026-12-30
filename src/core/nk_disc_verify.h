@@ -177,12 +177,23 @@ typedef struct {
     uint32_t listed; /* its place in the datafile, so a repeated SHA-1 keeps the first */
 } NkDiscDatRom;
 
+/* Games with a readable ROM, in file order before the SHA-1 sort. */
+typedef struct {
+    uint32_t name_offset;
+    char category[64];
+    uint32_t first_serial;
+    uint32_t serial_count;
+} NkDiscDatGame;
+
 /* The parts of one datafile verification uses. roms is sorted by SHA-1 and
    serials (nine-character disc IDs, "TEST71002") are sorted, both for binary
    search. Free with nk_disc_dat_free. */
 typedef struct {
     NkDiscDatRom *roms;
     size_t rom_count;
+    NkDiscDatGame *rows;
+    size_t row_count;
+    char (*row_serials)[10]; /* file order, before sorting and removing repeats */
     char (*serials)[10];
     size_t serial_count;
     char *names;
@@ -226,7 +237,7 @@ bool nk_disc_dat_path(const char *data_root, char *out, size_t out_size);
    base_dir is the player's folder; it may end in a separator (as
    SDL_GetBasePath's does) or not. */
 bool nk_disc_bundled_dat_path(const char *base_dir, char *out, size_t out_size);
-/* Check a datafile the user chose (a .dat, or Redump's zip) and keep a copy
+/* Check the format and Redump PSP header of a .dat or zip and keep a copy
    of the .dat in their data folder, replacing an earlier import whole
    (written beside it, then renamed). From then on it takes precedence over the
    bundled list. out (optional) receives the parsed list. */
@@ -253,6 +264,8 @@ bool nk_disc_dat_load_active(const char *data_root, const char *bundled_path, Nk
 /* Whether the list names this disc ID in a <serial>, compared after ASCII
    upper-casing (rule 9). */
 bool nk_disc_dat_has_serial(const NkDiscDat *dat, const char *disc_id);
+/* A partial hash match must not be mistaken for an unlisted image. */
+bool nk_disc_dat_has_hash(const NkDiscDat *dat, const char *sha1_hex, const char *crc32_hex);
 
 /* The tier of one image. dat or digest NULL (or an empty digest) is
    NOT_CHECKED. disc_id_verified_elsewhere says a verified image in the same

@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -398,9 +398,9 @@ def write_local_title_input_identity(
 
 def read_local_title_input_identity(user_data_root: Path | str, disc_id: str) -> dict[str, Any] | None:
     path = local_title_input_identity_path(user_data_root, disc_id)
-    if not path.is_file() or path.is_symlink():
-        return None
     try:
+        if has_link(path.parents[2], path) or not path.is_file():
+            return None
         return validate_title_input_identity(_read_json(path))
     except (OSError, ValueError, PackageCacheError):
         return None  # malformed or hostile identity input is simply absent
@@ -779,11 +779,9 @@ def _safe_relative(value: Any) -> str:
 
 def _resolve_within(root: Path, relative: str) -> Path:
     safe = _safe_relative(relative)
-    candidate_path = root
-    for part in PurePosixPath(safe).parts:
-        candidate_path = candidate_path / part
-        if candidate_path.is_symlink():
-            raise PackageCacheError("cache artifact path is a symlink")
+    candidate_path = root / safe
+    if has_link(root, candidate_path):
+        raise PackageCacheError("cache artifact path contains a link")
     candidate = candidate_path.resolve(strict=False)
     resolved_root = root.resolve(strict=False)
     try:
@@ -858,8 +856,36 @@ def is_link(path: Path) -> bool:
     """Whether path is a symlink or a junction, which Path.is_symlink() does not report."""
     try:
         return is_link_entry(path.lstat())
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # the second: a file where a folder belongs
         return False
+
+
+def has_link(root: Path, path: Path) -> bool:
+    """Check each component below root before looking through it."""
+    for part in path.relative_to(root).parts:
+        root /= part
+        if is_link(root):
+            return True
+    return False
+
+
+def tree_entries(root: Path, *, link_error: ValueError | None = None,
+                 follow_root: bool = False) -> Iterator[Path]:
+    """Skip links or refuse the tree before descending into a linked folder.
+
+    With follow_root, root itself may be a link.
+    """
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        if is_link(path) and not (follow_root and path == root):
+            if link_error is not None:
+                raise link_error
+            continue
+        if path != root:
+            yield path
+        if path.is_dir():
+            pending.extend(path.iterdir())
 
 
 def cache_root_is_private(user_data_root: Path | str, repository_root: Path | str) -> bool:
@@ -954,8 +980,10 @@ def prune_cache(
 ) -> tuple[int, int]:
     if type(max_entries) is not int or max_entries < 1:
         raise PackageCacheError("cache entry limit must be a positive integer")
-    root = Path(cache_root_path).expanduser().resolve(strict=False)
-    entries_root = root.joinpath("entries")
+    root = Path(cache_root_path).expanduser()
+    if is_link(root):
+        return 0, 0
+    entries_root = root.resolve(strict=False) / "entries"
     if not entries_root.is_dir() or is_link(entries_root):
         return 0, 0
     candidates: list[tuple[int, Path]] = []
@@ -1011,8 +1039,10 @@ def prune_aot_stages(
     """Retain active generated-code stages plus a bounded previous stage."""
     if type(max_previous) is not int or max_previous < 0:
         raise PackageCacheError("AOT stage history limit must be a non-negative integer")
-    cache_root = Path(cache_root_path).expanduser().resolve(strict=False)
-    root = cache_root / "aot-stages"
+    cache_root = Path(cache_root_path).expanduser()
+    if is_link(cache_root):
+        return 0, 0
+    root = cache_root.resolve(strict=False) / "aot-stages"
     if not root.is_dir() or is_link(root):
         return 0, 0
     protected = set()
@@ -1087,23 +1117,20 @@ def source_tree_digest(
 ) -> str:
     root = Path(repository_root).resolve(strict=False)
     entries: list[tuple[str, Path]] = []
+    # A checkout may keep src, src/rt or mk behind a link. Make compiles through it, so its files count.
+    # Links below a listed folder, and assets/vfpu as a link, don't. The launcher's own digest
+    # (package_runtime_source_digest in src/core/nk_title_manifest.c) follows the same rules.
     for pattern in RUNTIME_BUILD_RULE_GLOBS:
         for rule in sorted(root.glob(pattern)):
             if rule.is_file() and not rule.is_symlink():
                 entries.append((rule.relative_to(root).as_posix(), rule))
     for directory in directories:
-        base = root / directory
-        if not base.is_dir():
-            continue
-        for path in base.rglob("*"):
-            if (path.is_file() and not path.is_symlink()
-                    and path.suffix.lower() in RUNTIME_SOURCE_SUFFIXES):
+        for path in tree_entries(root / directory, follow_root=True):
+            if path.is_file() and path.suffix.lower() in RUNTIME_SOURCE_SUFFIXES:
                 entries.append((path.relative_to(root).as_posix(), path))
-    assets_root = root / "assets" / "vfpu"
-    if assets_root.is_dir() and not assets_root.is_symlink():
-        for path in assets_root.rglob("*"):
-            if path.is_file() and not path.is_symlink():
-                entries.append((path.relative_to(root).as_posix(), path))
+    for path in tree_entries(root / "assets" / "vfpu"):
+        if path.is_file():
+            entries.append((path.relative_to(root).as_posix(), path))
     digest = hashlib.sha256()
     for relative, path in sorted(entries):
         digest.update(relative.encode("utf-8"))
@@ -1805,9 +1832,16 @@ def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
+def capture_key(captures) -> str:
+    import code_capture
+
+    digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
+    return f"--code-capture-sha256={_digest(digests)}"
+
+
 def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> dict[str, str | int]:
-    """Project capture arguments onto content digests for the cache and package metadata."""
-    if "--code-capture" not in codegen_user_args:
+    """Project capture and seed arguments onto content digests for the cache and package metadata."""
+    if "--code-capture" not in codegen_user_args and "--miss-seeds" not in codegen_user_args:
         return {}
 
     import code_capture
@@ -1820,8 +1854,17 @@ def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> di
 
     args: list[str] = []
     count = 0
+    options: dict[str, str | int] = {}
     try:
         for token in lexer:
+            if token == "--miss-seeds" or token.startswith("--miss-seeds="):
+                import miss_seeds
+
+                path = next(lexer) if token == "--miss-seeds" else token.partition("=")[2]
+                seeds = sorted(miss_seeds.read_seed_file(repository_root / path).seeds)
+                options["miss_seeds"] = len(seeds)
+                args.append(f"--miss-seeds-sha256={_digest(seeds)}")
+                continue
             if token == "--code-capture":
                 capture_path = next(lexer)
             elif token.startswith("--code-capture="):
@@ -1832,15 +1875,16 @@ def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> di
             if not capture_path or capture_path.startswith("--"):
                 raise ValueError("missing capture path")
             captures = code_capture.read_captures([repository_root / capture_path])
-            digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
-            args.append(f"--code-capture-sha256={_digest(digests)}")
+            args.append(capture_key(captures))
             count += 1
     except (OSError, ValueError, StopIteration) as exc:
         raise CodeCaptureCacheError("Could not read a code capture named in the build options.") from exc
 
-    if not count:
-        return {}
-    return {"codegen_user_args": shlex.join(args), "code_captures": count}
+    if count:
+        options["code_captures"] = count
+    if options:
+        options["codegen_user_args"] = shlex.join(args)
+    return options
 
 
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
@@ -2197,11 +2241,9 @@ def _record_order(relative: str) -> tuple[str, str]:
 def _artifact_candidates(package_dir: Path) -> Iterator[tuple[str, Path]]:
     """Yield (raw relative path, file) for each artifact in record order, without reading any bytes."""
     for path in sorted(
-        package_dir.rglob("*"),
+        tree_entries(package_dir, link_error=PackageCacheError("package contains a symlink artifact or junction")),
         key=lambda item: _record_order(item.relative_to(package_dir).as_posix()),
     ):
-        if path.is_symlink():
-            raise PackageCacheError("package contains a symlink artifact")
         if not path.is_file():
             continue
         relative = path.relative_to(package_dir).as_posix()
@@ -2359,6 +2401,8 @@ def write_completion_manifest(
     backends: str | None = None,
     limits: list[str] | None = None,
 ) -> Path:
+    if is_link(package_dir):
+        raise PackageCacheError("package folder is a link")
     package_dir = package_dir.resolve(strict=False)
     artifacts = _artifact_records(package_dir)
     if title_input_identity is None:
@@ -2435,6 +2479,8 @@ def _check_completion_manifest(
     required_paths: set[str] | None = None,
     file_digests: dict[Path, str] | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
+    if is_link(package_dir):
+        return _COMPLETION_MISSING, "package folder is a link", None
     package_dir = package_dir.resolve(strict=False)
     path = package_dir / COMPLETION_MANIFEST
     if not path.is_file() or path.is_symlink():
@@ -2537,6 +2583,8 @@ def validate_package_cache(
     require_authentic: bool = False,
 ) -> tuple[bool, str]:
     """Check a built package and any input or authentic-folder binding its caller requires."""
+    if is_link(package_dir):
+        return False, "package folder is a link"
     package_dir = package_dir.resolve(strict=False)
     try:
         package = _read_json(package_dir / "package.json")
@@ -2790,7 +2838,7 @@ def evaluate_aot_stage(
     bytes it copies against the record rather than against a second read of the stage.
     """
     stage = Path(stage_dir)
-    if stage.is_symlink() or not stage.is_dir():
+    if is_link(stage) or not stage.is_dir():
         return _refused_stage(AOT_STAGE_RECORD_MISSING, "generated-code stage directory is missing")
     failure, reason, document = _check_completion_manifest(stage, required_paths=required_paths)
     if failure != _COMPLETION_OK or document is None:

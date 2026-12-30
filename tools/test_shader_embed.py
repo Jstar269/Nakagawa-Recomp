@@ -23,7 +23,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import shader_embed
-from test_ge_nonfinite_vertex import CC, GE_HARNESS_PRELUDE_C, compile_ge_harness  # noqa: E402
 
 
 class ShaderEmbedTests(unittest.TestCase):
@@ -873,48 +872,6 @@ class Fsr3FrameGenerationShaderSetTests(unittest.TestCase):
         self.assertIsNone(skipped)
 
 
-# ---- ge_light_pow: one text in src/rt/ge.c and shaders/psp_tnl.vert (#318, #5687) -------------
-
-GE_C = shader_embed.ROOT / "src" / "rt" / "ge.c"
-TNL_VERT = shader_embed.GPU_DIR / "shaders" / "psp_tnl.vert"
-POW_BEGIN, POW_END = "/* ---- BEGIN ge_light_pow", "/* ---- END ge_light_pow ---- */"
-
-
-def _pow_block(text: str) -> str:
-    start = text.find(POW_BEGIN)
-    stop = text.find(POW_END, start)
-    return text[start:stop + len(POW_END)] if start >= 0 and stop >= 0 else ""
-
-
-# The shader's copy compiled as C, linked with the production ge.c.
-POW_HARNESS_C = r"""
-#define GE_POW_FN static
-static int floatBitsToInt(float f) { int32_t i; memcpy(&i, &f, 4); return i; }
-static float intBitsToFloat(int i) { float f; memcpy(&f, &i, 4); return f; }
-static float ge_f(int i) { return (float)i; }
-static int ge_i(float f) { return (int)f; }
-@POW@
-
-static uint32_t s_seed = 0x5687u;
-static uint32_t rnd(void) { s_seed = s_seed * 1664525u + 1013904223u; return s_seed; }
-
-int main(void) {
-    unsigned long n = 2000000ul, differ = 0, range = 0;
-    for (unsigned long k = 0; k < n; k++) {
-        uint32_t xb = (k & 1u) ? 0x3F000000u + (rnd() & 0x7FFFFFu) : rnd() % 0x3F800001u;
-        uint32_t eb = 0x20000000u + rnd() % 0x3F800000u;      /* 2^-63 to 2^64 */
-        float x = intBitsToFloat((int)xb), e = intBitsToFloat((int)eb);
-        if (k % 7u == 0u) e = -e;
-        float a = ge_light_pow_for_test(x, e), b = ge_light_pow(x, e);
-        if (memcmp(&a, &b, 4) != 0) differ++;
-        if (!(a >= 0.0f && a <= 1.0f)) range++;
-    }
-    printf("RANDOM n=%lu differ=%lu out_of_range=%lu\n", n, differ, range);
-    return 0;
-}
-"""
-
-
 # SPIR-V opcodes and operands the destination-read checks read (SPIR-V 1.0 with
 # SPV_EXT_fragment_shader_interlock).
 SPV_OP_CAPABILITY, SPV_OP_EXECUTION_MODE, SPV_OP_DECORATE, SPV_OP_VARIABLE = 17, 16, 71, 59
@@ -1006,27 +963,6 @@ class DstReadVariantTests(unittest.TestCase):
         atomics = [i for i, op in enumerate(ops) if op in (SPV_OP_ATOMIC_OR, SPV_OP_ATOMIC_XOR)]
         self.assertEqual(sorted(ops[i] for i in atomics), [SPV_OP_ATOMIC_OR, SPV_OP_ATOMIC_XOR])
         self.assertTrue(all(begin < i < end for i in atomics))
-
-
-class GeLightPowSharedTextTests(unittest.TestCase):
-    def test_ge_c_and_the_tnl_shader_carry_one_text(self) -> None:
-        ge_block = _pow_block(GE_C.read_text(encoding="utf-8"))
-        self.assertTrue(ge_block, "ge.c lacks the ge_light_pow shared text")
-        self.assertEqual(ge_block, _pow_block(TNL_VERT.read_text(encoding="utf-8")))
-        # No library call, and one float operation (the product): nothing the two languages could
-        # round differently or fuse.
-        code = re.sub(r"/\*.*?\*/", "", ge_block, flags=re.S)
-        self.assertIsNone(re.search(r"\b(?:powf?|expf?|logf?|exp2f?|log2f?|fmaf?|sqrtf?)\s*\(", code))
-        self.assertEqual(re.findall(r"\bfloat\s+\w+\s*=[^;]*;", code), ["float p = ge_f(l) * e;"])
-
-    @unittest.skipUnless(CC, "no C compiler on PATH")
-    def test_shader_copy_gives_ge_c_bits(self) -> None:
-        source = GE_HARNESS_PRELUDE_C + POW_HARNESS_C.replace(
-            "@POW@", _pow_block(TNL_VERT.read_text(encoding="utf-8")))
-        with tempfile.TemporaryDirectory(prefix="nakagawa-ge-light-pow-") as temp_name:
-            exe = compile_ge_harness(Path(temp_name), source, "ge_light_pow_harness")
-            run = subprocess.run([os.fspath(exe)], capture_output=True, text=True, check=True)
-        self.assertIn("RANDOM n=2000000 differ=0 out_of_range=0", run.stdout, run.stdout)
 
 
 if __name__ == "__main__":

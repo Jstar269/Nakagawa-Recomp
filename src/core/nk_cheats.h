@@ -107,7 +107,7 @@
  * Saved choices (this project's own; no CWCheat tool has them). The player's Cheats panel
  * turns a cheat on or off without rewriting the user's file: it writes a choices text, and
  * NkCheatConfig hands that text to the reader. With choices, a cheat is on only when the
- * choices name it, whatever its _C line says; without them the _C lines decide. A choice names
+ * choices name it. Without choices, cheat.db starts off and a personal file uses its _C lines. A choice names
  * a cheat by its key (NkCheatInfo.key), which is made from the cheat's name and its code lines,
  * so a cheat whose codes were edited is a new cheat and starts off. Two cheats with the same
  * name and the same lines share a key and a choice. The text:
@@ -257,7 +257,7 @@ typedef struct NkCheatSet NkCheatSet;
 NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *config,
                            const NkCheatHost *host, char *error, size_t error_size);
 #ifndef NK_CHEATS_NO_HOST_IO
-/* The same for a file (a UTF-8 path). */
+/* The same for a file (a UTF-8 path). In cheat.db every entry starts off without saved choices. */
 NkCheatSet *nk_cheats_load_file(const char *path, const NkCheatConfig *config,
                                 const NkCheatHost *host, char *error, size_t error_size);
 #endif

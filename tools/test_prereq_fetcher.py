@@ -282,6 +282,8 @@ class TestPrerequisiteFetcher(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "the rule is for Linux and macOS paths")
     def test_tools_follow_the_shared_rule_table(self) -> None:
         """#324: every case of the player's rule, from the one table both suites read."""
+        import nk_cli
+
         cases = self._rule_cases()
         self.assertGreaterEqual(len(cases), 14)
         for platform in ("linux", "darwin"):
@@ -296,7 +298,16 @@ class TestPrerequisiteFetcher(unittest.TestCase):
                         self._make_state(new, self._cache_folders(root, platform, False), case["new"])
                         self._make_state(old, self._cache_folders(root, platform, True), case["old"])
                         got = default_data_root()
+                        with contextlib.redirect_stderr(io.StringIO()) as notice:
+                            self.assertEqual(nk_cli.default_user_data_root(), got)
+                            self.assertEqual(nk_cli.default_user_data_root(), got)
                         before_324 = _data_root_before_324()
+                    if case["notice"] == "yes":
+                        self.assertEqual(len(notice.getvalue().splitlines()), 1)
+                        self.assertIn(f"Nakagawa uses your old data folder, {before_324}.", notice.getvalue())
+                        self.assertIn(str(Path(new[1]).parent), notice.getvalue())
+                    else:
+                        self.assertEqual(notice.getvalue(), "")
                     # The old layout is the one the tools resolved before #324, and the folder the
                     # player's rule reads for it.
                     self.assertEqual(Path(old[1]), before_324)
@@ -750,7 +761,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         install_root = self.root / "prerequisites"
         partial = install_root / "downloads" / "python-test" / "payload.zip.part"
         leftovers = [partial, install_root / ".staging" / "python-test-abc" / "payload" / "old",
-                     install_root / ".prereq-merge-backup-abc" / "old"]
+                     install_root / ".old-abc" / "old", install_root / ".prereq-merge-backup-abc" / "old"]
         for path in leftovers:
             path.parent.mkdir(parents=True)
             path.write_bytes(b"half")
@@ -758,6 +769,35 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertTrue((install_root / "python" / "python314" / "python.exe").is_file())
         for path in leftovers:
             self.assertFalse(path.exists(), path)
+
+    def test_the_launcher_checks_the_longest_name_of_a_tool_download(self) -> None:
+        """#6050: without Windows' long paths a longer name stops the download half way, so
+        package_builder_path_problem (src/player/package_builder.c) counts it before a build starts."""
+        from nk_core import prereq_fetcher
+
+        with patch.object(prereq_fetcher, "_extract_zip", side_effect=InterruptedError) as unpack, \
+                self.assertRaises(InterruptedError):
+            install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        folders = [Path(folder).relative_to(self.root).as_posix() for folder in unpack.call_args.args[2:4]]
+        self.assertEqual({len(folder) for folder in folders}, {len("prerequisites/.staging/12345678")})
+        # A second download moves each old file away before the new one takes its place.
+        install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        with patch.object(prereq_fetcher.os, "replace", side_effect=os.replace) as moved:
+            install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        waiting = {Path(call.args[1]).relative_to(self.root).as_posix().split("/python314/")[0]
+                   for call in moved.call_args_list if "/python/python314/" in Path(call.args[0]).as_posix()}
+        self.assertEqual(len(waiting), 1, waiting)
+        folders += waiting
+        # GCC 16.2's longest header, and the longest archive of the pinned tools.
+        names = [folder + "/ucrt64/include/c++/16.2.0/ext/pb_ds/detail/cc_hash_table_map_/"
+                 "constructor_destructor_no_store_hash_fn_imps.hpp" for folder in folders]
+        manifest = json.loads((REPO_ROOT / "assets" / "prereq_manifest.json").read_text(encoding="utf-8"))
+        names += [f"prerequisites/downloads/{item['id']}/{item['filename']}" for item in manifest["artifacts"]]
+        check = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8").split(
+            "const char *package_builder_path_problem(", 1)[1].split("\n}\n", 1)[0]
+        counted = re.search(r'"%s/%0(\d+)d"', check)
+        assert counted is not None
+        self.assertEqual(max(map(len, names)), int(counted[1]), max(names, key=len))
 
     def test_cancel_before_install_leaves_no_component_files(self) -> None:
         item = self.item()
@@ -778,7 +818,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
 
         def cancel_during_copy() -> bool:
             # Once the program itself is being unpacked, however often the download asked.
-            return any(self.root.glob("prerequisites/.staging/*/payload/python314/python.exe"))
+            return any(self.root.glob("prerequisites/.staging/*/python314/python.exe"))
 
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
             install_items({"artifacts": [item]}, self.root, allow_http=True,
@@ -2270,7 +2310,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # active only when the user enables Online play or Local play in Settings (both off by default).
 # nk_adhoc_lan_host.c (#4085) is Local play's LAN host: it listens, on the one home-network
 # address the user chose, only while Local play hosts a game (off by default), and never
-# connects out (NETWORK_LISTEN_ALLOWLIST below).
+# connects out. The Local play card alone may ask the subnet for rooms or answer
+# a local request (UDP 27314/27315, NETWORK_LISTEN_ALLOWLIST below).
 NETWORK_EGRESS_ALLOWLIST = frozenset({
     "src/core/nk_adhoc_lan_host.c",
     "src/core/nk_adhoc_relay_client.c",
@@ -2515,7 +2556,7 @@ NETWORK_LISTEN_PATTERN = re.compile(
     r"|\bWSAAccept\b|\bAcceptEx\b|\bINADDR_ANY\b|\bin6addr_any\b|\bSO_BROADCAST\b|\bSOCK_DGRAM\b"
 )
 # What the LAN host must never do: connect out, look a name up, bind every interface, or send
-# datagrams (no broadcast discovery; maintainer decision 4 of 2026-12-09).
+# datagrams outside the card's discovery functions (decision of 2026-12-28).
 LAN_HOST_FORBIDDEN = re.compile(
     r"\bconnect\s*\(|\bgetaddrinfo\b|\bgethostbyname\w*|\bINADDR_ANY\b|\bin6addr_any\b"
     r"|\bSO_BROADCAST\b|\bSOCK_DGRAM\b|\bsendto\s*\(|\bIP_ADD_MEMBERSHIP\b|\bfopen\b|\bnk_fopen\w*"
@@ -2555,6 +2596,18 @@ class TestNetworkListenAllowlist(unittest.TestCase):
 
     def test_lan_host_never_connects_out_or_binds_every_interface(self) -> None:
         text = (REPO_ROOT / "src" / "core" / "nk_adhoc_lan_host.c").read_text(encoding="utf-8")
+        functions = {m[1]: m[0] for m in C_FUNCTION.finditer(text)}
+        for name, calls in (
+            ("nk_lan_discovery_start", ("SOCK_DGRAM", "SO_BROADCAST")),
+            ("discovery_send", ("sendto(",)),
+        ):
+            body = functions[name]
+            for call in calls:
+                self.assertEqual(body.count(call), 1)
+                text = text.replace(body, body.replace(call, ""))
+                body = body.replace(call, "")
+        self.assertIn("SO_DONTROUTE", functions["nk_lan_discovery_start"])
+        self.assertIn("IP_TTL", functions["nk_lan_discovery_start"])
         match = LAN_HOST_FORBIDDEN.search(text)
         self.assertIsNone(match, match.group(0) if match else "")
         for sample in ("connect(fd, addr, len)", "getaddrinfo(host", "htonl(INADDR_ANY)",

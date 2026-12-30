@@ -3009,13 +3009,32 @@ void sr_hle_refresh(void) {
     scheduler_latch_due_events();
 }
 
+/* Keep one host deadline. Recomputing a timed wait in whole microseconds
+ * after each refresh would change the guest's wake time. */
+static void pace_wait_ns(uint64_t ns) {
+    if (!ace_match_pump) {
+        sched_host_delay_ns(ns);
+        return;
+    }
+    uint64_t now = host_now_ns();
+    const uint64_t end = now + ns;
+    while (now < end) {
+        uint64_t next = ace_match_pump ? ace_match_pump(now) : 0;
+        if (!next || next >= end) next = end;
+        now = host_now_ns();
+        if (now < next) sched_host_delay_ns(next - now);
+        if (next == end) break;
+        now = host_now_ns();
+    }
+}
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        sched_host_delay_ns(pace_to_host_ns((target_us - now) * 1000u));
+        pace_wait_ns(pace_to_host_ns((target_us - now) * 1000u));
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -3051,7 +3070,7 @@ static void vblank_pace(void) {
         /* Round up: at 3x, one nanosecond short on the host can leave
          * the source unlatched while the pacer advances a whole frame. */
         const uint64_t left = s_vbl_next_ns - now;
-        sched_host_delay_ns(1u + pace_to_host_ns(left - 1u));
+        pace_wait_ns(1u + pace_to_host_ns(left - 1u));
         sr_perf_guest_idle_wait(wait_started);
         sr_exec_idle(exec_wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
@@ -3140,6 +3159,7 @@ static int s_host_pump_valid;
 static void sched_pump_host_window(void) {
     if (!gui_on()) return;
     uint64_t now = host_now_ns();
+    if (ace_match_pump) ace_match_pump(now);
     if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) {
 #if defined(__ANDROID__) && defined(SR_SDL3VK)
         if (!sdl3vk_touch_pending()) return;
@@ -3450,6 +3470,7 @@ typedef struct {
     uint32_t handler;    /* guest entry */
     uint32_t common;     /* guest word handed to the handler in $a0 */
     uint64_t deadline;   /* guest-time deadline; SCHED_WAIT_FOREVER while its handler runs */
+    uint64_t schedule;   /* remains visible to sceKernelReferAlarmStatus during delivery */
     uint64_t seq;        /* set order, the tie-break between equal deadlines */
 } SchedAlarm;
 
@@ -3463,7 +3484,21 @@ static void sched_alarm_reset(void) {
     s_alarm_seq = 0;
 }
 
-uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common) {
+uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]) {
+    for (unsigned i = 0; uid && i < SCHED_ALARM_MAX; ++i) {
+        const SchedAlarm *a = &s_alarms[i];
+        if (a->uid != uid) continue;
+        words[0] = 20;
+        words[1] = (uint32_t)a->schedule;
+        words[2] = (uint32_t)(a->schedule >> 32);
+        words[3] = a->handler;
+        words[4] = a->common;
+        return 0;
+    }
+    return SCHED_ERROR_UNKNOWN_ALMID;
+}
+
+uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common) {
     int slot = -1;
     for (unsigned i = 0; i < SCHED_ALARM_MAX; i++)
         if (s_alarms[i].uid == 0u) { slot = (int)i; break; }
@@ -3475,7 +3510,8 @@ uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common) {
     a->uid = uid;
     a->handler = handler;
     a->common = common;
-    a->deadline = scheduler_deadline_after(clock_us);
+    /* threads/alarm/set records a near-zero interval for UINT64_MAX - 1. */
+    a->deadline = a->schedule = s_vtime_us + clock_us;
     a->seq = ++s_alarm_seq;
     s_alarm_live++;
     return uid;
@@ -3575,7 +3611,7 @@ static void scheduler_alarm_deliver(int slot) {
         s_alarm_live--;
         return;
     }
-    a->deadline = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;
+    a->deadline = a->schedule = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;
 }
 
 /* The interrupt-service loop's alarm step: deliver the most overdue alarm, if one is due. */
@@ -6935,7 +6971,7 @@ uint32_t sched_display_accumulated_hcount(void) {
  * the existing interrupt-masked scope: hardware scanout continues there, while
  * this predicate holds its prior value until the interrupt source can be serviced.
  * Before any edge has been latched or delivered, there is no interval to observe. */
-int sched_display_is_vblank(void) {
+static int display_blank_after(uint32_t start_us) {
     vtime_refresh();
     if (!s_vbl_count && !s_vbl_edge_valid) return 0;
 
@@ -6948,7 +6984,16 @@ int sched_display_is_vblank(void) {
             anchor = s_vbl_delivery_anchor_us;
     }
     if (s_vtime_us < anchor) return 0;
-    return (s_vtime_us - anchor) < (uint64_t)SCHED_DISPLAY_VBLANK_WINDOW_US;
+    const uint64_t elapsed = s_vtime_us - anchor;
+    return elapsed >= start_us && elapsed < SCHED_DISPLAY_VBLANK_WINDOW_US;
+}
+
+int sched_display_is_vblank(void) { return display_blank_after(0); }
+
+/* pspautotests display/isstate.cpp places sync about 631.5 us into blank.
+ * Its exact end is not measured. Use the end of the measured blank interval. */
+int sched_display_is_vsync(void) {
+    return display_blank_after(632);
 }
 
 void sched_set_current_cb_wait(int cb_wait) {

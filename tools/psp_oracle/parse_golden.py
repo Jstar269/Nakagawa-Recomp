@@ -2336,6 +2336,23 @@ _register_campaign_probe(
     "hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", HLE_MPEG_YCBCR_ROWS,
 )
 
+# Case 263. Each getter records its own return even when it found no access unit.
+def _mpeg_feed_rows(name: str) -> tuple[tuple[str, int], ...]:
+    rows = [("open", 7), ("put", 7)]
+    for index in range(6):
+        if (name in ("more", "empty") and index == 2) or (name == "early" and index == 4):
+            rows.append(("next", 7))
+        rows.append((f"get{index}", 11))
+    rows.extend((("drain", 11), ("close", 4)))
+    return tuple((f"mf-{name}-{step}", words) for step, words in rows)
+
+
+_register_campaign_probe("hle-mpeg-feed", "PSP-MPEG-FEED-001", (
+    ("mf-load", 4), ("mf-init", 0), ("mf-memory", 2),
+    *(row for name in ("dry", "more", "empty", "early", "whole") for row in _mpeg_feed_rows(name)),
+    ("mf-finish", 0), ("mf-unload", 2),
+))
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck
@@ -3077,6 +3094,17 @@ VFPU_PREFIX_WIDTHS = (
     "vhtfm3-t", "vcrsp-t-ds", "vcrsp-t-dt", "vqmul-q-ds", "vqmul-q-dt", "vmmov-p", "vmmov-t", "vmidt-p",
     "vmidt-t", "vmzero-t", "vmzero-q", "vmone-p", "vmone-q", "vmscl-p", "vmscl-t", "vmmul-p", "vmmul-t",
 )
+# vfpu-prefix-rest (303): the cells that docs/HARDWARE_ORACLE.md called extended by rule or refused. The last seven write
+# a matrix over an operand and have a row <form>-m, that matrix as a whole; `values` are the operands of the two rows
+# after it.
+VFPU_PREFIX_REST = (
+    "vcmp-s", "vcmp-p", "vcmp-t", "vcmp-q", "vsub-p", "vmul-t", "vscl-p", "vmov-p", "vneg-s", "vneg-p", "vabs-s",
+    "vabs-p", "vsat1-p", "vmax-s", "vmin-p", "vsge-s", "vsge-p", "vslt-p", "vscmp-s", "vcmovt-s-0", "vcmovt-s-1",
+    "vcmovt-p-6", "vcmovt-t-0", "vcmovf-t-1", "vcmovf-t-6", "vtfm2-p", "vhtfm2-p", "vtfm3-t", "vhtfm3-t",
+    "vscl-t-r1", "vscl-q-r1", "vscl-q-r2", "vscl-q-r3", "vrcp-q-03", "vrcp-q-30", "vdiv-q-s03", "vdiv-q-s30",
+    "vdiv-q-t03", "vqmul-q-s03", "vcrsp-t-t02", "vtfm4-q-dt", "vtfm4-q-ds", "vmscl-q-r2", "vmscl-t-inf", "vmmov-t",
+    "vmmul-q-ds", "vmmul-q-dt", "vmscl-q-e", "vmscl-q-k00", "vmscl-q-k33", "vmmov-q-e", "vmmov-t-e",
+)
 _VFPU_PREFIX_TABLES = (
     ("prefixes-st", 8), ("prefixes-d", 24), ("operands-float", 24), ("operands-compare", 24), ("operands-word", 24))
 VFPU_PREFIX_FORMS_ROWS, VFPU_PREFIX_WIDTHS_ROWS = (
@@ -3085,6 +3113,11 @@ VFPU_PREFIX_FORMS_ROWS, VFPU_PREFIX_WIDTHS_ROWS = (
     for forms in (VFPU_PREFIX_FORMS, VFPU_PREFIX_WIDTHS))
 _register_campaign_probe("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", VFPU_PREFIX_FORMS_ROWS)
 _register_campaign_probe("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", VFPU_PREFIX_WIDTHS_ROWS)
+VFPU_PREFIX_REST_ROWS = (
+    *_VFPU_PREFIX_TABLES, ("values", 32), ("vsbz-s-values", 32), ("vlgb-s-values", 32),
+    *((f"{form}-{row}", 14 if row == "n" else 34) for form in VFPU_PREFIX_REST
+      for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1", *(("m",) if form in VFPU_PREFIX_REST[-7:] else ()))))
+_register_campaign_probe("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", VFPU_PREFIX_REST_ROWS)
 
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
@@ -4637,8 +4670,8 @@ _register_campaign_probe(
 # run_vcodec_words emits on every path (a call that was not made keeps its record's shape, status
 # SKIP): the load record; for codec type 0 the zero-filled context through Open, GetEDRAM, Init
 # and SetMemory (three 32-word chunks of the 96-word context each) and its teardown; per picture
-# width 480 (d480) and 464 (d464) the sceMpegCreate context, three decoded access units with their
-# output structs and band summaries, AU a0's eight band buffers in 120-word chunks, for d480 the
+# input (grey, one, d480, d464) the sceMpegCreate context, three decoded access units with their
+# output structs and band summaries, the first picture's bands for d480 and d464 in 120-word chunks, for d480 the
 # CscInit and CscAvc cells (four pixel modes, the first 8192 bytes of each in 128-word chunks) and
 # the teardown; the type 1 cells, after the decode contexts because type 1's Open is refused on a
 # PSP-3000 (boot 149); the five CheckNeedMem cells; the unload record. Every step record is 34
@@ -4668,10 +4701,11 @@ def _vcodec_decode_rows(tag: str, with_csc: bool) -> tuple[tuple[str, int], ...]
     rows.extend((f"vc-{tag}-{step}", VCODEC_STEP_WORDS) for step in ("open", "edram", "init", "setmem"))
     for au in range(VCODEC_AUS):
         rows.extend((f"vc-{tag}-a{au}-{name}", words) for name, words in VCODEC_AU_ROWS)
-        if au == 0:
-            for band, chunks in enumerate(VCODEC_BAND_CHUNKS):
-                rows.extend((f"vc-{tag}-a0-b{band}-c{chunk:02d}", VCODEC_CHUNK_WORDS)
-                            for chunk in range(chunks))
+    if tag in ("d480", "d464"):
+        rows.append((f"vc-{tag}-source", 1))
+        for band, chunks in enumerate(VCODEC_BAND_CHUNKS):
+            rows.extend((f"vc-{tag}-a0-b{band}-c{chunk:02d}", VCODEC_CHUNK_WORDS)
+                        for chunk in range(chunks))
     if with_csc:
         rows.extend((("vc-csc-init", 2), ("vc-csc-struct", 15)))
         for mode in range(4):
@@ -4686,6 +4720,8 @@ def _vcodec_decode_rows(tag: str, with_csc: bool) -> tuple[tuple[str, int], ...]
 VCODEC_WORDS_ROWS = (
     ("vc-load", 5),
     *_vcodec_type_rows(0),
+    *_vcodec_decode_rows("grey", False),
+    *_vcodec_decode_rows("one", False),
     *_vcodec_decode_rows("d480", True),
     *_vcodec_decode_rows("d464", False),
     *_vcodec_type_rows(1),
@@ -5169,7 +5205,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
     "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
-    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
+    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr", "hle-mpeg-feed",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",
@@ -5192,7 +5228,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
                                    "vfpu-reserved-widths",
-                                   "vfpu-prefix-forms", "vfpu-prefix-widths"})
+                                   "vfpu-prefix-forms", "vfpu-prefix-widths", "vfpu-prefix-rest"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (

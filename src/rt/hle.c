@@ -572,6 +572,12 @@ static uint32_t user_partition_ceiling(void) {
  * [0x082f0000, SR_NESTED_FRAME_END). A partition based below them (an image linked at a
  * low address) ends there, so no allocation is ever placed over a runtime stack. */
 #define USER_PARTITION_RUNTIME_STACKS_BASE 0x082f0000u   /* sched.c SR_VBLANK_STACK_BASE */
+/* uOFW src/kd/sysmem/partition.c, sceKernelTotalMemSize: all of partition 2. */
+uint32_t user_partition_size(void) {
+    user_partition_init();
+    uint32_t ceiling = user_partition_ceiling();
+    return ceiling > USER_PARTITION_BASE ? ceiling - USER_PARTITION_BASE : 0;
+}
 static uint32_t partition_high_floor_above(uint32_t addr);
 uint32_t user_partition_top(void) {
     uint32_t ceiling = user_partition_ceiling();
@@ -3041,6 +3047,13 @@ static uint32_t started_module_export(uint32_t nid) {
     return t && started_image_holds(t) ? t : 0u;
 }
 
+uint32_t hle_cosim_export(uint32_t nid) {
+    if (main_func_export(nid)) return 0;
+    uint32_t target = started_module_export(nid);
+    HleEntry *e = hle_find_import(nid);
+    return target && sr_lookup(target) && e && !e->unsupported_error && e->fn != h_ok ? target : 0;
+}
+
 /* Whether calls of `nid` run a started module's own guest code, so its host handler sees none of them. */
 int hle_import_is_guest_code(uint32_t nid) {
     const uint32_t target = started_module_export(nid);
@@ -3613,7 +3626,25 @@ static void savedata_dialog_work_abandoned(uint32_t result) {
     dialog_unlock();
 }
 
+/* Distinct unmeasured arguments, four of each call: a guest that varies one call's argument all the
+ * time neither floods the log nor hides another call's first value. */
+uint32_t hle_note_error(const char *name, uint32_t value, uint32_t error) {
+    static struct { const char *name; uint32_t value[4]; unsigned count; } seen[8];   /* four calls use it */
+    const unsigned cap = sizeof(seen[0].value) / sizeof(seen[0].value[0]);
+    unsigned n = 0;
+    while (n < sizeof(seen) / sizeof(seen[0]) - 1u && seen[n].name && strcmp(seen[n].name, name)) n++;
+    seen[n].name = name;
+    if (seen[n].count == cap) return error;
+    for (unsigned i = 0; i < seen[n].count; i++)
+        if (seen[n].value[i] == value) return error;
+    seen[n].value[seen[n].count++] = value;
+    fprintf(stderr, "HLE_UNMEASURED: %s=0x%08x result=0x%08x%s\n", name, value, error,
+            seen[n].count == cap ? " (its further values aren't listed)" : "");
+    return error;
+}
+
 void sr_hle_release_thread_resources(uint32_t thread_uid) {
+    sr_cosim_thread_exit(thread_uid);
     sr_mutex_release_thread(thread_uid);
     if (thread_uid) {
         ge_finish_release_owner(thread_uid);
@@ -3746,7 +3777,7 @@ int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn,
 /* A deliberate no-op that always returns 0: the VBLANK interrupt dispatches no callbacks.
  * The scheduler still calls it once per delivered vblank after the sub-interrupt handler, and
  * callbacks run only where a thread waits callback-aware or calls sceKernelCheckCallback
- * (sr_thread_dispatch_callbacks; see h_CreateNotifyCallback in hle_kernel_thread.c).
+ * (sr_thread_dispatch_callbacks).
  * The SR_LATCH_BYPASS force-write of MEM[0x30ab8c]=1 was removed: 0x30ab8c is the engine's
  * "streaming I/O busy" flag (decomp 54073/26731), and pinning it =1 made the poweroff
  * watchdog never drain. */
@@ -4101,7 +4132,7 @@ unsigned sr_hle_test_module_count(void) { return (unsigned)s_nloaded_modules; }
 /* -1 when no live record has the UID; else whether host HLE serves its exports. */
 int sr_hle_test_module_host_served(uint32_t uid) {
     LoadedModule *mod = find_loaded_module(uid);
-    return mod ? mod->host_served : -1;
+    return mod ? mod->exports == MODULE_EXPORTS_HOST : -1;
 }
 int sr_hle_test_started_image_count(void) {
     return atomic_load_explicit(&s_prx_started_count, memory_order_acquire);
@@ -4987,8 +5018,6 @@ static void hle_register_unregistered_import_batch(void) {
     hle_register_unregistered_import_display();
     hle_register_unregistered_import_utility();
     hle_register_unregistered_import_network_1();
-    /* sceRtcGetAccumulativeTime (0x011f03c1) is not declared in the PSPSDK RTC header, so its contract
-     * is not established here and it is refused under its name rather than guessed. */
     hle_register_unregistered_import_rtc();
     hle_register_unregistered_import_network_2();
 }
@@ -5085,6 +5114,7 @@ void sr_hle_init(void) {
         while (atomic_load_explicit(&s_hle_init_state, memory_order_acquire) != 2) { }
         return;
     }
+    sr_import_module_started(hle_cosim_export);
     sched_set_thread_exit_hook(hle_module_thread_exit);
     sched_set_wait_expired_hook(sr_hle_object_waiter_left);
     sched_set_watchdog_describers(hle_describe_wait_object, hle_watchdog_nid_name);
@@ -5447,7 +5477,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     }
     sr_last_nid = nid;
     if (hle_nidlog_on()) hle_nidlog_note(nid);
-    if (link_started_export(s, nid)) {
+    if (!sr_import_host_only(s, nid) && link_started_export(s, nid)) {
         uint32_t ret = s->r[2];
         if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
         if (service.open) hle_service_close(&service, ret);

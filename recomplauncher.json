@@ -39,7 +39,8 @@
         "authentic_draws_at_1x": "true",
         "enhanced/af": "\"16\"",
         "enhanced/text": "\"on\"",
-        "enhanced/notice": "\"on\""
+        "enhanced/notice": "\"on\"",
+        "enhanced/load": "\"auto\""
       },
       "always": { "check_updates_at_start": "false" }
     }

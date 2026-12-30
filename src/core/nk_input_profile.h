@@ -411,6 +411,32 @@ typedef struct {
     bool wait_centre;   /* nothing presses until the source was within the dead zone once */
 } NkSecondStickState;
 
+/* The order is also the button number in saved layouts. Pause stays fixed. */
+typedef enum {
+    NK_TOUCH_ZONE_L,
+    NK_TOUCH_ZONE_R,
+    NK_TOUCH_ZONE_SELECT,
+    NK_TOUCH_ZONE_START,
+    NK_TOUCH_ZONE_TRIANGLE,
+    NK_TOUCH_ZONE_CROSS,
+    NK_TOUCH_ZONE_SQUARE,
+    NK_TOUCH_ZONE_CIRCLE,
+    NK_TOUCH_ZONE_DPAD,
+    NK_TOUCH_ZONE_STICK,
+    NK_TOUCH_ZONE_PAUSE,
+    NK_TOUCH_ZONE_COUNT
+} NkTouchZoneId;
+
+enum { NK_TOUCH_MIN_SIZE = 60, NK_TOUCH_MAX_SIZE = 150 };
+typedef struct {
+    int x, y; /* centre in thousandths of the safe pad area */
+    int size; /* percent of the default size, zero keeps the whole default zone */
+} NkTouchButton;
+
+typedef struct {
+    NkTouchButton button[NK_TOUCH_ZONE_PAUSE];
+} NkTouchLayout;
+
 /**
  * Versioned host input profile.
  */
@@ -430,6 +456,7 @@ typedef struct {
     NkKeyBinding stick_keys[NK_PSP_STICK_DIR_COUNT]; /* host keys that push the analog stick (schema 4) */
     NkAimConfig aim; /* mouse aiming (schema 5) */
     bool touch_pad_off; /* the Android on-screen touch pad is off (schema 7; older files: on) */
+    NkTouchLayout touch[2]; /* sideways, upright. Older readers skip these optional members. */
     NkSecondStick second_stick; /* the second stick's buttons (schema 8; older files: none) */
 } NkInputProfile;
 
@@ -958,6 +985,7 @@ typedef struct {
 
 typedef struct {
     NkTouchFinger fingers[NK_TOUCH_MAX_FINGERS];
+    const NkTouchLayout *layout;
 } NkTouchControls;
 
 void nk_touch_controls_init(NkTouchControls *tc);
@@ -989,21 +1017,6 @@ bool nk_touch_controls_stick_centre(const NkTouchControls *tc, float *cx, float 
  * them for a finger in the window's, so a finger in a strip outside the area
  * presses nothing.
  * -------------------------------------------------------------------------- */
-
-typedef enum {
-    NK_TOUCH_ZONE_L,
-    NK_TOUCH_ZONE_R,
-    NK_TOUCH_ZONE_SELECT,
-    NK_TOUCH_ZONE_START,
-    NK_TOUCH_ZONE_TRIANGLE,
-    NK_TOUCH_ZONE_CROSS,
-    NK_TOUCH_ZONE_SQUARE,
-    NK_TOUCH_ZONE_CIRCLE,
-    NK_TOUCH_ZONE_DPAD,
-    NK_TOUCH_ZONE_STICK,
-    NK_TOUCH_ZONE_PAUSE,
-    NK_TOUCH_ZONE_COUNT
-} NkTouchZoneId;
 
 typedef struct {
     float x, y, w, h;
@@ -1045,6 +1058,7 @@ typedef struct {
  * the stick its centre in the image's pixels, where the stick is drawn then. */
 typedef struct {
     NkTouchArea area;
+    const NkTouchLayout *layout;
     uint32_t pressed;
     uint8_t lx, ly;
     bool stick_down;
@@ -1153,6 +1167,73 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) out[i].slack = let_go * u;
     out[NK_TOUCH_ZONE_PAUSE].slack = 0.0f;   /* a press, never held */
     out[NK_TOUCH_ZONE_STICK].slack = stick_land * u;
+}
+
+/* Apply the same limits in the editor, the painter and the finger path. The largest
+ * button is 0.45 pad heights wide. There is always room to the right of Pause. */
+static inline void nk_touch_apply_layout_(const NkTouchArea *a, const NkTouchLayout *layout,
+                                          NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
+    if (!layout || !a || a->w <= 0 || a->h <= 0) return;
+    const NkTouchZone *pause = &out[NK_TOUCH_ZONE_PAUSE];
+    const float gap = pause->r * 0.2f;
+    for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i) {
+        const NkTouchButton b = layout->button[i];
+        if (!b.size) continue;
+        NkTouchZone *z = &out[i];
+        const float scale = b.size * 0.01f;
+        z->w *= scale;
+        z->h *= scale;
+        z->r *= scale;
+        z->dead_r *= scale;
+        z->slack *= scale;
+        z->x = a->x + a->w * (b.x * 0.001f) - z->w * 0.5f;
+        z->y = a->y + a->h * (b.y * 0.001f) - z->h * 0.5f;
+        if (z->x < a->x) z->x = a->x;
+        if (z->y < a->y) z->y = a->y;
+        if (z->x + z->w > a->x + a->w) z->x = a->x + a->w - z->w;
+        if (z->y + z->h > a->y + a->h) z->y = a->y + a->h - z->h;
+        const float left = pause->x - gap - z->w, right = pause->x + pause->w + gap;
+        if (z->x > left && z->x < right && z->y < pause->y + pause->h + gap &&
+            z->y + z->h > pause->y - gap) {
+            z->x = left >= a->x && z->x - left < right - z->x ? left : right;
+        }
+        z->cx = z->x + z->w * 0.5f;
+        z->cy = z->y + z->h * 0.5f;
+    }
+}
+
+static inline void nk_touch_layout_zones(const NkTouchArea *a, const NkTouchLayout *layout,
+                                         NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
+    nk_touch_zones(a, out);
+    nk_touch_apply_layout_(a, layout, out);
+}
+
+/* Android Back exclusions, four pixel coordinates per zone. The default D-pad
+ * rim is the furthest in of the old edge controls (0.14 pad heights). Measure
+ * from the safe edge, then extend across the gesture strip to the window edge.
+ * View.setSystemGestureExclusionRects waives the 200 dp height limit while
+ * SDL keeps the navigation bar hidden in sticky immersive mode. */
+enum { NK_TOUCH_EDGE_INTS = 4 * NK_TOUCH_ZONE_COUNT };
+static inline int nk_touch_edges(const NkTouchArea *a, float w, float h,
+                                 const NkTouchLayout layouts[2], int edges[NK_TOUCH_EDGE_INTS]) {
+    if (a->w <= 0 || a->h <= 0) return 0;
+    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
+    nk_touch_zones(a, zones);
+    const float left = zones[NK_TOUCH_ZONE_DPAD].x;
+    const float right = a->x + a->w - (left - a->x);
+    nk_touch_apply_layout_(a, &layouts[h > w], zones);
+    int n = 0;
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; ++i) {
+        const NkTouchZone z = zones[i];
+        const float end = z.x + z.w, bottom = z.y + z.h;
+        if (z.x > left && end < right) continue;
+        /* Round the nonnegative bounds out to whole pixels. */
+        edges[n++] = z.x <= left ? 0 : (int)z.x;
+        edges[n++] = (int)z.y;
+        edges[n++] = end >= right ? (int)w : (int)end + (end > (int)end);
+        edges[n++] = (int)bottom + (bottom > (int)bottom);
+    }
+    return n;
 }
 
 /* A finger at (x, y) in the normalised coordinates of a window win_w x win_h (in the area's

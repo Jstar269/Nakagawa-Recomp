@@ -64,6 +64,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -1191,6 +1192,28 @@ def verify_desktop_backends(target_dir: Path) -> list[str]:
     return checked
 
 
+def build_sdl_delay_library(target: Path, imports: Path) -> None:
+    """Keep SDL out of the Windows loader's startup imports (#6168)."""
+    symbols = subprocess.check_output(["nm", "-g", "--defined-only", "-j", imports])
+    names = sorted({s for s in symbols.splitlines() if re.fullmatch(rb"SDL_\w+", s)})
+    if b"SDL_Init" not in names:
+        raise StageError(f"No SDL_Init in {imports}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        work = Path(tmp)
+        (work / "sdl.def").write_bytes(b"EXPORTS\n" + b"\n".join(names) + b"\n")
+        # dlltool derives the descriptor symbol from the whole output argument.
+        subprocess.run(["dlltool", "-d", "sdl.def", "-D", "SDL3.dll",
+                        "--output-delaylib", "sdl.a"], cwd=work, check=True)
+        # The pinned dlltool (binutils 2.47) writes .didat sections, which its ld places itself: the
+        # renames find nothing there. An older one (Debian 13's MinGW) writes .idata, which GNU ld makes
+        # read-only and sorts by object name: keep the names and the writable slots in one link order.
+        subprocess.run(["objcopy", "--rename-section", ".idata$4=.data$nk_sdl_names",
+                        "--rename-section", ".idata$5=.data$nk_sdl_slots",
+                        "sdl.a", "delay.a"], cwd=work, check=True)
+        (work / "delay.a").replace(target)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1251,7 +1274,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="with --verify-runtime-manifest: also fail unless the target's file NAME has the same "
              "bytes as the file SOURCE (repeatable); a file that cannot be read fails too",
     )
+    parser.add_argument("--sdl-delay-lib", type=Path, metavar="IMPORTS",
+                        help="build the Windows delay library at --target from libSDL3.dll.a")
     args = parser.parse_args(argv)
+    if args.sdl_delay_lib:
+        try:
+            build_sdl_delay_library(args.target, args.sdl_delay_lib)
+        except (OSError, StageError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.require_identical and not args.verify_runtime_manifest:
         parser.error("--require-identical is a check of --verify-runtime-manifest; it stages nothing")
 

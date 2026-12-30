@@ -421,7 +421,7 @@ class ExperimentalProfileBuildError(PackageBuildError):
 
 def default_user_data_root() -> Path:
     try:
-        returned: Path = default_data_root()
+        returned: Path = default_data_root(notice=True)
         return returned
     except PrerequisiteFetchError as exc:
         raise PackageBuildError(str(exc)) from exc
@@ -1184,6 +1184,19 @@ class ExperimentalModuleIntakeError(PackageBuildError):
         super().__init__(f"{boundary_code}: {detail}")
 
 
+def _module_stage_reason(exc: BaseException) -> str:
+    """Why the modules couldn't be set up. An OSError's own text names the user's folders."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc)
+
+
+def _module_stage_error(exc: BaseException) -> ExperimentalModuleIntakeError:
+    code = "GUEST_MODULE_STAGE_FAILED"
+    return ExperimentalModuleIntakeError(code, str(exc), lines=(_module_stage_reason(exc),),
+                                         log_lines=(f"{code}: {exc}",))
+
+
 def _disc_module_name_ok(name: str) -> bool:
     """Whether a disc file name may name a file in the per-title folder.
 
@@ -1283,7 +1296,7 @@ def _declare_experimental_disc_modules(
             [candidate for candidate, source, _copy in module_sources if source == "iso"],
         )
     except (OSError, IsoInspectionError, PackageBuildError) as exc:
-        raise ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", str(exc)) from exc
+        raise _module_stage_error(exc) from exc
     # From here every failure removes the staged folder before it stops by name.
     try:
         for candidate, source, folder_copy in module_sources:
@@ -1292,7 +1305,7 @@ def _declare_experimental_disc_modules(
     except BaseException as exc:
         _remove_module_stage(module_dir)
         if isinstance(exc, (OSError, PackageBuildError)):
-            raise ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", str(exc)) from exc
+            raise _module_stage_error(exc) from exc
         raise
     try:
         module_inputs = [
@@ -1328,8 +1341,7 @@ _EXPERIMENTAL_MODULE_SENTENCES = {
         "One of the game's own program files on the disc is still encrypted. Check the "
         "disc again so Nakagawa can decrypt it from your copy, then build again.",
     "GUEST_MODULE_STAGE_FAILED":
-        "The game's own program files couldn't be copied for the build. Check the free "
-        "space in your user data folder, then build again.",
+        "Nakagawa couldn't set up the game's program files. The build log says why.",
 }
 _EXPERIMENTAL_MODULE_UNSUPPORTED_SENTENCE = (
     "One of the game's own program files on the disc isn't in a form this version of "
@@ -1729,7 +1741,7 @@ def _copy_optional_modules(iso_path: Path, manifest: dict, cache_dir: Path,
                if module.get("role") == "guest-prx" and module.get("required", False)]
     if not modules:
         return None
-    output = cache_dir / "modules"
+    output = _require_package_directory(cache_dir, cache_dir / "modules", "Module cache")
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     # This folder persists between builds, and the package ships every file in it: a
     # module an earlier manifest required, or a copy an interrupted build left, would
@@ -2206,8 +2218,9 @@ def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
             f"ANDROID_APK_UNUSABLE: {ANDROID_APK_SDL3_MEMBER} in {apk} is unusable: {refusal}."
         )
     digest = hashlib.sha256(data).hexdigest()
-    cache_root = _require_child(user_root, user_root / "cache" / "android-sdl3", "SDL3 cache")
-    folder = cache_root / digest[:32]
+    folder = _require_package_directory(
+        user_root, user_root / "cache" / "android-sdl3" / digest[:32], "SDL3 cache",
+    )
     library = folder / "libSDL3.so"
     if library.is_file() and not library.is_symlink() and \
             package_cache.sha256_file(library) == digest:
@@ -2647,19 +2660,20 @@ def _stage_runtime_assets(package_dir: Path, *, target: str = "host") -> None:
         # The SDL3_ttf readable-font closure (#421), through the same mechanical
         # step the Makefile's player target uses. The prerequisite installer
         # (#324) does not provide it yet, so a package without it still builds.
-        # There is no bitmap fallback font: without it the title runs with its
-        # in-game UI (Ace text, readout, notices) turned off and says why. A staging
-        # collision is not that case: a damaged staging target refuses the build.
+        # There is no bitmap fallback font. A title built without text support runs with
+        # its in-game UI (Ace text, readout, notices) turned off and says why. One built
+        # with it needs the file: it names it and ends with exit 11 (#6168). A staging
+        # collision is neither: a damaged staging target refuses the build.
         stager = _runtime_dll_stager()
         try:
             stager.stage_runtime_dlls(package_dir, roots=("SDL3_ttf.dll",), notices=False)
         except stager.StagingCollisionError as exc:
             raise PackageBuildError(str(exc)) from exc
         except stager.StageError as exc:
-            print(f"warning: the readable UI font runtime was not staged: {exc}. "
-                  "This package runs without its in-game UI (Ace text, readout and "
-                  "notices). Install the MSYS2 UCRT64 sdl3-ttf package, then build "
-                  "again.", file=sys.stderr)
+            print(f"warning: SDL3_ttf.dll couldn't be added to this package: {exc}. "
+                  "Without it, the game either won't start or runs without Nakagawa's "
+                  "menus and messages. Install the MSYS2 UCRT64 sdl3-ttf package, then "
+                  "build again.", file=sys.stderr)
 
 
 def _installed_package_cache_references(
@@ -2671,20 +2685,20 @@ def _installed_package_cache_references(
     case pruning is skipped instead of risking an entry the installed package
     still needs for repair.
     """
-    if _is_link(cache_dir):
-        return None
-    cache_dir = cache_dir.resolve(strict=False)
+    cache_dir = cache_dir.absolute()
     disc_id = cache_dir.name.upper()
     try:
         user_root = cache_dir.parents[2]
     except IndexError:
+        return None
+    if package_cache.has_link(user_root, cache_dir):
         return None
     # The PC's packages, and the disc's Android export, whose cache entry a PC build
     # would otherwise prune.
     package_dirs: list[Path] = []
     for packages_root in (user_root / "packages",
                           android_export_root(user_root, disc_id) / "packages"):
-        if _is_link(packages_root):
+        if package_cache.has_link(user_root, packages_root):
             return None
         if not packages_root.is_dir():
             continue
@@ -2728,7 +2742,7 @@ def _installed_package_cache_references(
             return None
         entry = package_cache.cache_entry_root(cache_dir, cache_key)
         if entry.is_dir() and not _is_link(entry):
-            protected_entries.add(entry)
+            protected_entries.add(entry.resolve(strict=False))
         try:
             protected_stages.add(package_cache.aot_stage_cache_key(cache_key))
         except package_cache.PackageCacheError:
@@ -3081,7 +3095,7 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
 def _package_tree_file_bytes(root: Path) -> int:
     """Count package file bytes without following links or overflowing uint64."""
     max_bytes = (1 << 64) - 1
-    if root.is_symlink() or not root.is_dir():
+    if _is_link(root) or not root.is_dir():
         raise PackageBuildError("Package output is not a safe directory for disk-space checks.")
     total = 0
     def fail_walk(error: OSError) -> None:
@@ -3092,8 +3106,8 @@ def _package_tree_file_bytes(root: Path) -> int:
     ):
         parent = Path(parent_text)
         for name in directories:
-            if (parent / name).is_symlink():
-                raise PackageBuildError("Package output contains a symlink; disk-space check refused.")
+            if _is_link(parent / name):
+                raise PackageBuildError("Package output contains a link.")
         for name in filenames:
             path = parent / name
             if path.is_symlink() or not path.is_file():
@@ -3186,9 +3200,8 @@ def _copy_package_tree_with_space_diagnostics(
     try:
         staging_dir.mkdir(parents=True)
         directories.append((package_dir, staging_dir))
-        for source in sorted(package_dir.rglob("*")):
-            if source.is_symlink():
-                raise PackageBuildError("Package copy source contains a symlink.")
+        error = PackageBuildError("Package copy source contains a link.")
+        for source in sorted(package_cache.tree_entries(package_dir, link_error=error)):
             relative = source.relative_to(package_dir)
             destination = staging_dir / relative
             if source.is_dir():
@@ -3857,6 +3870,7 @@ def _select_enhancement_package(
             f"Enhancement package executable_sha256 {package['executable_sha256']} "
             f"does not match selected executable SHA-256 {executable_sha256}."
         )
+    _check_hook_revision(package, disc_version)
     return package_path, user_root / "packages" / f"{disc_id}-enhanced-{package['id']}"
 
 
@@ -3898,6 +3912,21 @@ def _planner_package_args(enhancement_package_path: Path | None, code_hook_packa
     if code_hook_package_path is not None:
         args += ["--code-hook-package", str(code_hook_package_path)]
     return args
+
+
+def _refuse_other_revision(package_id: str, needed: str, disc_version: str | None) -> NoReturn:
+    """The refusal's name goes into the log, the plain words to the player."""
+    print(f"Ace package refused (other_revision): {package_id} needs disc version "
+          f"{needed}, got {disc_version or 'unknown'}.", file=sys.stderr)
+    yours = f"Your disc is version {disc_version}." if disc_version else "Your disc doesn't name its version."
+    raise PackageBuildError(f"This Ace package is for version {needed} of the game. {yours}")
+
+
+def _check_hook_revision(package: Mapping[str, Any], disc_version: str | None) -> None:
+    if (package["category"] == "guest_memory_code_hook"
+            and (package.get("sites") or "ace_parts" in package)
+            and package["game_version"] != disc_version):
+        _refuse_other_revision(package["id"], package["game_version"], disc_version)
 
 
 def _select_code_hook_package(
@@ -3969,6 +3998,7 @@ def _select_code_hook_package(
             f"Code-hook package executable_sha256 {package['executable_sha256']} "
             f"does not match selected executable SHA-256 {executable_sha256}."
         )
+    _check_hook_revision(package, disc_version)
     return package_path
 
 
@@ -4016,15 +4046,14 @@ def _check_published_package_disc(package: Mapping[str, Any], sfo_disc_id: str |
         raise PackageBuildError(f"Enhancement package refused ({code}): {message}. "
                                 "Nothing was built; the authentic package is unchanged.")
 
-    if not sfo_disc_id or not disc_version:
+    if not sfo_disc_id:
         raise PackageBuildError("Enhancement package refused: a published package needs the disc's "
                                 "PARAM.SFO DISC_ID and DISC_VERSION, and this disc does not give both.")
     if sfo_disc_id.upper() != package["disc_id"]:
         refuse("other_disc", f"the package is for {package['disc_id']}, this disc is {sfo_disc_id.upper()} "
                              "(another region or another game)")
     if disc_version != package["disc_version"]:
-        refuse("other_revision", f"the package is for {package['disc_id']} version {package['disc_version']}, "
-                                 f"this disc is version {disc_version}")
+        _refuse_other_revision(package["id"], package["disc_version"], disc_version)
     if executable_sha256 != package["executable_sha256"]:
         refuse("modified_executable", f"the disc ID and version match, but the executable's SHA-256 "
                                       f"{executable_sha256} is not {package['executable_sha256']} "
@@ -4905,9 +4934,8 @@ def _package_build_output_paths(root: Path) -> frozenset[str]:
     write (a guest PRX may carry any disc file name, ``STAGE.MAP`` included).
     """
     outputs: set[str] = set()
-    for path in root.rglob("*"):
-        if path.is_symlink():
-            raise PackageBuildError("Package build output contains a symlink; refusing to clean it.")
+    error = PackageBuildError("Package build output contains a link.")
+    for path in package_cache.tree_entries(root, link_error=error):
         if path.is_file():
             outputs.add(path.relative_to(root).as_posix())
     return frozenset(outputs)
@@ -4926,10 +4954,12 @@ def _remove_package_build_outputs(
     """
     removed = 0
     removed_bytes = 0
+    if _is_link(root):
+        raise PackageBuildError("Package build output contains a link.")
     for relative in sorted(build_outputs):
         path = root / relative
-        if path.is_symlink():
-            raise PackageBuildError("Package build output contains a symlink; refusing to clean it.")
+        if package_cache.has_link(root, path):
+            raise PackageBuildError("Package build output contains a link.")
         if not path.is_file():
             continue
         name = path.name
@@ -4950,10 +4980,10 @@ def _remove_package_build_outputs(
             path.unlink()
             removed += 1
     staged_inputs = root / "staged-inputs"
-    if staged_inputs.is_dir() and not staged_inputs.is_symlink():
+    if not _is_link(staged_inputs) and staged_inputs.is_dir():
         # Only folders the cleanup emptied go; anything left was not the build's.
         for folder in sorted(
-            (p for p in staged_inputs.rglob("*") if p.is_dir() and not p.is_symlink()),
+            (p for p in package_cache.tree_entries(staged_inputs) if p.is_dir()),
             key=lambda p: len(p.parts), reverse=True,
         ):
             if not any(folder.iterdir()):
@@ -5087,7 +5117,7 @@ def _require_packaged_modules(package_dir: Path, package_json: dict) -> None:
         if not isinstance(name, str):
             raise PackageBuildError("Generated package lists an invalid guest module.")
         path = package_dir / "modules" / name
-        if path.is_symlink() or not path.is_file():
+        if package_cache.has_link(package_dir, path) or not path.is_file():
             raise PackageBuildError(f"Package guest module is missing: modules/{name}")
         if package_cache.sha256_file(path) != module.get("sha256"):
             raise PackageBuildError(f"Package guest module differs from its input: modules/{name}")
@@ -5137,7 +5167,6 @@ def _package_validate(st):
     backends_mode = "public"
     backend_limits = [
         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-        "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
     ]
     try:
         package_json = package_cache.read_bounded_json(build_dir / "package.json")
@@ -5563,14 +5592,170 @@ def _build_package(args: argparse.Namespace, stage_observer,
         return exc.status if isinstance(exc, PackageBuildError) else 1
 
 
+def _play_seeds(folder: Path, review=None) -> Path | None:
+    """Under the title build lock, keep runs pending until the check finishes."""
+    import miss_seeds
+
+    def unusable(cause: str) -> PackageBuildError:
+        """The log has the cause. The failed build says what to do."""
+        print(cause, file=sys.stderr)
+        return PackageBuildError(
+            "Nakagawa can't use the notes it kept while you played this game. "
+            "Turn off Learn from play on the game's page, then build again.")
+
+    path = folder / "seeds.txt"
+    runs: list[Path] = []
+    for run in folder.glob("miss-*.txt"):
+        if len(runs) >= 8:
+            raise unusable("Too many code path lists.")
+        runs.append(run)
+    for item in [path, *runs]:
+        if item.is_symlink() or (item.exists() and not item.is_file()):
+            raise unusable("The code path list must be a regular file.")
+    if path.exists() and path.stat().st_size > 2097152:
+        raise unusable("The code path list is too large.")
+
+    def read_run(run: Path) -> tuple[miss_seeds.SeedFile | None, str]:
+        """One play's list, or why it doesn't count."""
+        # The runtime writes at most 2,048 addresses, 24 KiB. A longer list isn't its work.
+        if run.stat().st_size > 32768:
+            return None, "it is over 32 KiB"
+        data = run.read_bytes()
+        try:
+            text = data.decode("ascii")
+            found = miss_seeds.parse_seed_text(text)
+        except (ValueError, miss_seeds.SeedFileError):
+            return None, "it isn't a list of code addresses"
+        count = re.search(r"^# miss_targets=(\d+) ", text, re.MULTILINE)
+        if not text.endswith("\n") or (count and count[1] != str(len(found.seeds))):
+            return None, "it is cut short"
+        return found, ""
+
+    try:
+        old = miss_seeds.read_seed_file(path) if path.exists() else miss_seeds.SeedFile()
+    except (OSError, UnicodeError, miss_seeds.SeedFileError) as exc:
+        raise unusable("Could not read the saved code addresses.") from exc
+    found = []
+    held = set()
+    for run in sorted(runs):
+        # A full disk or a killed game leaves a short list. It costs that run, never the build.
+        name = run.name[:64]
+        try:
+            one, why = read_run(run)
+        except OSError:
+            held.add(run)
+            print(f"{name} can't be read now, so it waits for the next check.", file=sys.stderr)
+            continue
+        if one is None:
+            print(f"Left out {name}: {why}.", file=sys.stderr)
+        else:
+            found.append(one)
+    seeds, added, _, overflow = miss_seeds.merge(old, found, "play")
+    if len(seeds) > 65536:
+        raise unusable("The code path list is full.")
+    if review:
+        review(set(seeds), set(added))
+    if runs:
+        if added or overflow != old.overflow:
+            _write_private_file(path, miss_seeds.format_seed_file(seeds, overflow).encode("ascii"))
+        for run in runs:
+            if run not in held:
+                # One that is still there next time adds nothing new.
+                with contextlib.suppress(OSError):
+                    run.unlink()
+    return path if seeds else None
+
+
+def _review_play(root: Path, disc: str) -> None:
+    folder = _require_package_directory(root, bringup_capture_dir(root, disc).parent, "Play cache")
+    _play_seeds(folder, lambda seeds, added: _check_play(root, disc, folder, seeds, added))
+
+
+def _check_play(root: Path, disc: str, folder: Path, seeds: set[int], added: set[int]) -> None:
+    """Compare new observations with the emitter without changing the package."""
+    import analyze
+    import code_capture
+    import codegen
+
+    captures = code_capture.read_captures(title_code_captures(root, disc))
+    installed = root / "packages" / disc / "package.json"
+    built = ""
+    if installed.is_file():
+        options = package_cache.read_bounded_json(installed).get("cache", {}).get("codegen_options", {})
+        built = options.get("codegen_user_args", "")
+    new = {c.source for c in captures if package_cache.capture_key([c]) not in built.split()}
+    if not added and not new:
+        return
+    cache = _require_package_directory(root, root / "cache" / "packages" / disc, "Package cache")
+    manifest = package_cache.read_bounded_json(cache / "manifest.json")
+    profile = manifest.get("codegen_profile", "none")
+    useful = False
+    outcomes = {}
+    ranges = []
+    if seeds:
+        exe = manifest["executable"]
+        elf = analyze.Elf(cache / "selected.elf", base=exe["base"])
+        spans = [(s["start"], s["end"]) for s in exe.get("extra_executable_spans", [])]
+        report: dict = {}
+        _, ranges = analyze.analyze(
+            elf, extra_spans=spans, seeds=seeds,
+            report=report, seed_check=codegen.emitter_seed_check(elf, profile))
+        outcomes = report["miss_seeds"]
+        useful = any(outcomes[a] == analyze.SEED_APPLIED for a in added)
+    targets = {c.source: c.target for c in captures}
+    recorded = {}
+    for i, image in enumerate(code_capture.group_captures(captures)):
+        module = codegen.translate_code_capture(i, image, profile=profile)
+        if isinstance(module, int):
+            raise PackageBuildError("Could not check the recorded code.")
+        status = codegen.capture_outcomes(image, module)
+        for name in image.sources:
+            recorded[name] = status[targets[name]]
+            if name in new and recorded[name] == "applied":
+                useful = True
+    review = {"miss_seeds": {f"0x{a:08x}": status for a, status in outcomes.items()},
+              "executable_ranges": ranges, "code_captures": recorded}
+    _write_private_file(folder / "review.json", json.dumps(review, sort_keys=True).encode("ascii"))
+    if useful:
+        _write_private_file(folder / "rebuild", b"")
+
+
+def cmd_review_play(args: argparse.Namespace) -> int:
+    import title_codegen_plan
+
+    root = _user_data_root(args.user_data_root)
+    disc = args.disc_id.upper()
+    try:
+        if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", disc):
+            raise ValueError("Invalid disc ID.")
+        with _package_build_lock(root, disc) as acquired:
+            if not acquired:
+                raise PackageBuildError(PACKAGE_BUILD_LOCKED_MESSAGE.format(disc_id=disc))
+            if _load_library_entry(root, disc, args.iso_path).get("learn_from_play") is True:
+                _review_play(root, disc)
+    except (OSError, ValueError, KeyError, title_codegen_plan.PackageRouteError) as exc:
+        print(f"Could not check new code paths: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _run_package_stages(st: Any) -> int:
     """The stages of one package build, in order; the first that finishes the build returns."""
     _package_preflight(st)
+    seeds = None
+    folder = None
+    if (st.entry or {}).get("learn_from_play") is True:
+        folder = _require_package_directory(st.user_root, bringup_capture_dir(st.user_root, st.disc_id).parent,
+                                            "Play cache")
+        seeds = _play_seeds(folder)
     with _stopped_work_folders_removed(st.user_root):
         _package_extract(st)
         _package_identity(st)
-        with _code_captures_in_codegen_args(st.code_captures):
-            return _run_package_build_stages(st)
+        with _code_captures_in_codegen_args(st.code_captures, seeds):
+            status = _run_package_build_stages(st)
+        if status == 0 and _package_target(st.args) == "host" and folder is not None:
+            (folder / "rebuild").unlink(missing_ok=True)
+        return status
 
 
 def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
@@ -6330,6 +6515,31 @@ _STAGE_FAILURE_CLASS = {
     "launch": "LAUNCH_FAILED",
 }
 
+_BRINGUP_FAILURE_MESSAGES = {
+    "INVALID_ISO": "Nakagawa couldn't read this PSP disc image.",
+    "LIBRARY_RECORD_INVALID": "Nakagawa couldn't read a library entry. Check the field named above.",
+    "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa couldn't import this game.",
+    "GUEST_MODULE_DISCOVERY_FAILED": "Nakagawa couldn't list the game's program files on the disc.",
+    # The reason stands above it (_module_stage_reason).
+    "GUEST_MODULE_STAGE_FAILED": "Nakagawa couldn't set up the game's program files.",
+    "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED": (
+        "Nakagawa needs to know where to load this game in memory."
+    ),
+    "CODEGEN_FAILED": "Nakagawa couldn't translate the game into C.",
+    "COMPILE_FAILED": "The game's code didn't compile.",
+    "PRODUCTION_RUNTIME_BACKEND_UNAVAILABLE": (
+        "This build needs private files that are missing. Use the public build."
+    ),
+    "BUILD_PACKAGE_FAILED": "Nakagawa couldn't put the game package together.",
+    "UNSUPPORTED_IMPORT": "The game called a PSP function that Nakagawa doesn't support yet.",
+    "UNSUPPORTED_INSTRUCTION": "The game used an instruction Nakagawa can't run.",
+    "LOOSE_CONTENT_ROOTS_UNAVAILABLE": (
+        "Nakagawa couldn't set up the game's data folders. Check the folder paths in the title file."
+    ),
+    "LAUNCH_FAILED": "The game couldn't start, or it stopped with an error.",
+    "HEADLESS_UNAVAILABLE": "There is no video output here. Try starting the game in the player.",
+}
+
 _ANALYZER_BOUNDARY_MESSAGES = {
     # An exception that carries no boundary code is a defect in the analyzer itself, not a
     # property of the game (docs/FAILURE_CODES.md).
@@ -6712,10 +6922,14 @@ def _bringup_stage_summary(report: dict, no_decrypt: bool) -> str:
             " (the runtime's list of built-in system functions could not be read; "
             "the installation may be incomplete)"
         )
-    return (
+    summary = (
         f"{cfw_prefix}Bring-up stopped at {report['reached_stage']}: "
         f"{report['failure_class']}{detail}{suffix}."
     )
+    if detail:
+        return summary
+    message = _BRINGUP_FAILURE_MESSAGES.get(report["failure_class"])
+    return f"{summary} {message}" if message else summary
 
 
 LIBRARY_LOCK_TIMEOUT_SECONDS = 300.0
@@ -8334,7 +8548,8 @@ def _bringup_prepare_import(st):
                     manifest = _write_experimental_module_bindings(
                         profile_path, profile, module_bindings
                     )
-                except (OSError, KeyError, ValueError):
+                except (OSError, KeyError, ValueError) as exc:
+                    print(_module_stage_reason(exc))
                     fail_stage(
                         report, "prepare_import", "GUEST_MODULE_STAGE_FAILED",
                         [308], int((time.perf_counter() - started) * 1000),
@@ -8635,6 +8850,8 @@ def _bringup_launch(st):
     package_dir = user_root / "packages" / metadata.disc_id.upper()
     try:
         package = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+        options = package.get("cache", {}).get("codegen_options", {})
+        report["seeded"] = bool(options.get("miss_seeds") or options.get("code_captures"))
         executable = _package_executable_path(package_dir, package["executable"]["path"])
         if not executable.is_file():
             raise PackageBuildError("The generated package executable is missing.")
@@ -9028,20 +9245,25 @@ def title_code_captures(user_root: Path, disc_id: str) -> list[Path]:
 
 
 @contextlib.contextmanager
-def _code_captures_in_codegen_args(captures: list[Path]):
-    """Translate ``captures`` in the package build: each one is a ``--code-capture`` codegen
-    option in CODEGEN_USER_ARGS, the codegen argument route every package build reads and its
-    cache key names. Each file is named, not the folder, so the key changes with the set of
-    captures (a capture's name carries its target and a hash of its bytes) and a build of a
-    larger set is never served from the cache of a smaller one. A name with a space is quoted
-    for the recipe's shell. A value the caller set is kept, and it is restored afterwards."""
-    if not captures:
+def _code_captures_in_codegen_args(captures: list[Path], seeds: Path | None = None):
+    """Pass private files to codegen. The cache key uses their contents.
+    Quote spaces for Make and restore the caller's options after the build."""
+    if not captures and not seeds:
         yield
         return
     previous = os.environ.get("CODEGEN_USER_ARGS")
     names = [path.as_posix() for path in captures]
     added = " ".join(f'--code-capture="{name}"' if " " in name else f"--code-capture={name}"
                      for name in names)
+    if seeds:
+        import title_codegen_plan
+
+        try:
+            name = _bringup_make_safe_captures([seeds])[0].as_posix()
+        except title_codegen_plan.PackageRouteError as exc:
+            raise PackageBuildError(f"{exc.code}: {exc}") from exc
+        option = f'--miss-seeds="{name}"' if " " in name else f"--miss-seeds={name}"
+        added = f"{added} {option}" if added else option
     os.environ["CODEGEN_USER_ARGS"] = f"{previous} {added}" if previous else added
     try:
         yield
@@ -9367,6 +9589,12 @@ def main() -> int:
     p_launch.add_argument("--user-data-root", type=Path,
                           help="Override player per-user data directory (the imported fonts live under it)")
     p_launch.set_defaults(func=cmd_launch)
+
+    review = subparsers.add_parser("review-play", help="Check new code paths without rebuilding")
+    review.add_argument("disc_id", help="The PSP disc ID of the game you played")
+    review.add_argument("--user-data-root", type=Path, required=True, help="The player data folder")
+    review.add_argument("--iso-path", type=Path, help="The game image in the library")
+    review.set_defaults(func=cmd_review_play)
 
     p_build = subparsers.add_parser(
         "build-package", help="Build the generated runtime package for a library disc ID"

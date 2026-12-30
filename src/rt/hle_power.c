@@ -243,6 +243,17 @@ uint32_t sr_hle_test_power_tick_count(void) { return s_power_tick_count; }
 void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_count = 0u; }
 #endif
 
+/* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * scePower.cpp, scePower maps the old spelling to scePowerUnregisterCallback. */
+static uint32_t h_PowerUnregitserCallback(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: scePowerUnregitserCallback uses scePowerUnregisterCallback\n");
+    }
+    return h_PowerUnregisterCallback(s);
+}
+
 /* Registration of the scePower and sceKernelPower NIDs above (issue #307). Each function holds the
  * sr_hle_register() calls for its group. sr_hle_init() calls each one where a direct registration
  * would stand, so the final NID table matches a direct registration in hle.c. hle.c keeps the call
@@ -280,6 +291,8 @@ void sr_hle_power_register_clock(void) {
 /* TD-24 batch 4: sceKernelPowerLock, sceKernelPowerUnlock and sceKernelPowerTick. One definition
  * reached by both sr_hle_init() branches, so the executable harness pins the production mapping. */
 void sr_hle_power_register_lock(void) {
+    sr_hle_register(0xd6d016efu, "scePowerLock", h_PowerLock);
+    sr_hle_register(0xca3d34c1u, "scePowerUnlock", h_PowerUnlock);
     sr_hle_register(0xeadb1bd7, "sceKernelPowerLock", h_PowerLock);
     sr_hle_register(0x3aee7261, "sceKernelPowerUnlock", h_PowerUnlock);
     sr_hle_register(0x090ccb3f, "sceKernelPowerTick", h_PowerTick);
@@ -294,6 +307,7 @@ void sr_hle_power_register_lock(void) {
 /* scePowerRegisterCallback and scePowerUnregisterCallback. Both sr_hle_init() branches call this. */
 void sr_hle_power_register_callback(void) {
     sr_hle_register(0x04b7766e, "scePowerRegisterCallback", h_PowerRegisterCallback);
+    sr_hle_register(0xdb9d28ddu, "scePowerUnregitserCallback", h_PowerUnregitserCallback);
     sr_hle_register(0xdfa8baf8, "scePowerUnregisterCallback", h_PowerUnregisterCallback);
 }
 

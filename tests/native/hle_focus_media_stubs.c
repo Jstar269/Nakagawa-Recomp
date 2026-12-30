@@ -233,6 +233,13 @@ void flash0_user_data_root(char *dst, size_t capacity) {
 /* hle.c: whether a call may wait here (hle_display.c's vblank waits); no media test waits for one. The Windows linker
  * asks for the name even where the function that calls it is left out of the link. */
 uint32_t hle_wait_refused(void) { focus_fail("hle_wait_refused", "hle.c"); return 0; }
+/* hle.c: the note of an argument nothing was measured for (hle_audio.c's SAS core); no media test starts that core.
+ * The Windows linker asks for this name too. */
+uint32_t hle_note_error(const char *name, uint32_t value, uint32_t error) {
+    (void)name; (void)value; (void)error;
+    focus_fail("hle_note_error", "hle.c");
+    return 0;
+}
 /* hle_ge.c: the list signals that wait for the interrupts (hle_route.c's finish path); no media test runs a list. The
  * Windows linker asks for these two names as well. */
 int ge_signal_masked_pending(void) { focus_fail("ge_signal_masked_pending", "hle_ge.c"); return 0; }

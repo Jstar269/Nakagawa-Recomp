@@ -94,7 +94,7 @@ PREFIX_RECORDED_WORDS: tuple[int, ...] = (
     0xF3A5C080, 0xF3A5E080, 0xF3AA0080, 0xF3AA2080, 0xF3AA8000, 0xF3AA8080, 0xF3AAA000, 0xF3AAA080, 0xF3AAC000,
     0xF3AAC080, 0xF3AAE080, 0xF3B20080, 0xF3B22080, 0xF3B28000, 0xF3B28080, 0xF3B2A000, 0xF3B2A080, 0xF3B2C000,
     0xF3B2C080, 0xF3B2E080, 0xF3B70080, 0xF3B72080, 0xF3B78000, 0xF3B78080, 0xF3B7A000, 0xF3B7A080, 0xF3B7C000,
-    0xF3B7C080, 0xF3B7E080,
+    0xF3B7C080, 0xF3B7E080, 0xD0360400, 0xD0370400,
 )
 
 
@@ -125,7 +125,7 @@ PREFIX_ROUTED_WORDS = (
 )
 
 
-# The directly emitted words of the checks of the prefix rules that no record holds, in vfpu_interp_selftest.c:
+# The directly emitted words of the prefix rule checks, in vfpu_interp_selftest.c:
 # check_lane_past_width_is_zero() at .s, .p and .t, a matrix form from .p on, and
 # check_prefix_constants_a_form_selects() at every width, the scalar of vscl and vmscl in each row.
 _RULE_SIZES = (0, 0x80, 0x8000, 0x8080)
@@ -139,6 +139,18 @@ PREFIX_RULE_WORDS: tuple[int, ...] = tuple(sorted({
     *(0xF2040008 | row << 21 | size for size in _RULE_SIZES[1:] for row in range(4)),
     0xF1048008,
 }))
+
+
+# Canonical words of #326's residual rows. A zero base cannot reach PSP RAM.
+ZERO_BASE = (
+    0xC8000000, 0xC801810F, 0xC805010F, 0xC8050101, 0xC8058181, 0xC80A8010,
+    0xD8000000, 0xD801810F, 0xD8050101, 0xE8000000, 0xE801810F, 0xE805010F,
+    0xE8050101, 0xE8058181, 0xE80A8010, 0xF8000000, 0xF801810F, 0xF8050101,
+)
+REFUSED = (0x486200FF, 0x48E000FF, 0x6101807F, 0x61018180, 0x610700FF, 0x66800000,
+           0x66808090, 0x66810190, 0x67000000, 0xFC000000, 0xFFFFFFFF)
+BARRIERS = (0xFFFF0000, 0xFFFF0320, 0xFFFF040D)
+ROUTED = (0xD04A0000, 0xD04A80FF, 0xD0598090)
 
 
 def census_gap_size(word: int) -> int:
@@ -358,7 +370,7 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
 
 
 # Alias and edge-value sweep (issue #326). Every census row that the AOT emits directly and
-# the interpreter supports is a form. Sample up to SWEEP_TRIES encodings and keep one instance
+# the interpreter supports is a form. Enumerate the register pool and keep one instance
 # per observed physical overlap signature (after the instruction-form sweep idea in the #326 prior-art
 # note: registers are renamed by first appearance, so "vd == vs" and "vd, vs disjoint" are
 # different forms). check_alias_edge_sweep() runs every instance on seeded states that mix
@@ -368,10 +380,8 @@ SWEEP_FIELDS = (("d", 0), ("s", 8), ("t", 16))
 # Sample registers from the same matrix with another column,
 # row offset or the transpose bit, and other matrices for disjoint operands.
 SWEEP_POOL = (0x00, 0x01, 0x02, 0x03, 0x20, 0x21, 0x40, 0x41, 0x60, 0x63, 0x04, 0x24, 0x08, 0x48, 0x1C)
-SWEEP_TRIES = 600
-# Memory forms need a guest address; check_quad_memops covers them. Major 0x3F (the prefix
-# reset effect() emits for vflush and its neighbours) never reaches sr_vfpu_interp, so it has
-# no interpreter lane to compare.
+# Memory needs a guest address. The three barriers have no register operands.
+# check_quad_memops and check_census_boundaries cover these separately.
 SWEEP_EXCLUDED_OPS = frozenset(vfpu_coverage_report.MEMORY_OPS | {0x3F})
 SWEEP_CHUNK = 64
 
@@ -468,6 +478,9 @@ def build_sweep_cases() -> tuple[tuple[str, ...], tuple[tuple[int, int, str], ..
                   and not (name == "t" and rep >> 21 == 0x79C)]
         encoded = alias_signature(rep)
         candidates.append((rep, index, encoded))
+        for word in vfpu_coverage_report.PREFIX_REST:
+            if word in words:
+                candidates.append((word, index, alias_signature(word)))
         if not active:
             continue
         combos: list[tuple[int, ...]] = [()]
@@ -475,7 +488,7 @@ def build_sweep_cases() -> tuple[tuple[str, ...], tuple[tuple[int, int, str], ..
             combos = [c + (v,) for c in combos for v in SWEEP_POOL]
         random.Random(rep).shuffle(combos)
         seen = {encoded}
-        for combo in combos[:SWEEP_TRIES]:
+        for combo in combos:
             word = rep
             for (_, shift), value in zip(active, combo, strict=True):
                 word = _with_field(word, shift, value)
@@ -544,6 +557,15 @@ def _sweep_lines(forms: tuple[str, ...], cases: tuple[tuple[int, int, str], ...]
     out.append("static int sweep_log(FILE *f, const char *fmt, ...) { (void)f; (void)fmt; return 0; }")
     out.append("#define sr_unimplemented sweep_unimplemented")
     out.append("#define fprintf sweep_log")
+    words = ZERO_BASE + REFUSED + BARRIERS + ROUTED
+    out.append("static const uint32_t residual_words[] = {" + ", ".join(f"0x{w:08x}u" for w in words) + "};")
+    out.extend(["static void residual_run(CpuState *s, uint32_t w) {",
+                "    sweep_stopped = 0;", "    switch (w) {"])
+    # The mutant writes to a spare bank. Every read then sees the original operands.
+    snapshots = tuple(w | 0x10 for w in vfpu_coverage_report.ORDER_WORDS)
+    for w in words + vfpu_coverage_report.PREFIX_REST + snapshots:
+        out.append(f"    case 0x{w:08x}u: {codegen.normal_line(SWEEP_ADDR, w)} break;")
+    out.extend(["    default: sweep_stopped = -1; return;", "    }", "    s->r[7] = 1;", "}"])
     # Run every digest cell, including refusals. Missing words must fail even if the
     # interpreter alone matches the digest. A routed cell checks dispatch, not two algorithms.
     out.extend(["static void prefix_form_run(CpuState *s, uint32_t w) {",

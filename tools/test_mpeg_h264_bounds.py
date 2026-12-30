@@ -249,6 +249,14 @@ class TestMpegYcbcrContracts(unittest.TestCase):
         self.assertIn("MEASURED PSP matrix",
                       meta.HANDLER_METADATA["h_MpegAvcCsc"]["limitation"])
 
+    def test_mpeg_au_mode_note_matches_the_runtime(self) -> None:
+        import hle_registry_meta as meta
+
+        note = meta.HANDLER_METADATA["h_MpegChangeGetAuMode"]["limitation"]
+        self.assertIn("accepts DECODE and SKIP", note)
+        self.assertIn("unmeasured", note)
+        self.assertNotIn("fails closed", note)
+
 
 # Enough of the Windows headers for h264_mf.c, with a stand-in decoder that behaves as counted on Windows 11: with an SPS
 # as the stream gives it, a group's pictures come, in display order, when the next group begins or at a drain; with a

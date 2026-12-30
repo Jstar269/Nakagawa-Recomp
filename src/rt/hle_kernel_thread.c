@@ -899,25 +899,10 @@ static uint32_t h_ReferCallbackStatus(CpuState *s) {
     }
     return 0;
 }
-/* h_CreateNotifyCallback: 0x9f9b46b9 — same as sceKernelCreateCallback but the callback uid
- * is registered for NOTIFY semantics: the game calls sceKernelNotifyCallback (0xc11ba8c4) on
- * it, OR the kernel auto-fires it when triggered programmatically. The PSMF modules and the
- * PSP-LDD-aware HL code paths use this variant to install their ring-fill and stream-event
- * callbacks (sceMpeg uses the "Notify" path for its NEAR/full callbacks; the IdStorage +
- * audio thread models assume one uid per NamedCallback binding). We register against the
- * same s_callbacks[] table as h_CreateCallback, so h_NotifyCallback and the callback-aware
- * wait paths (sr_thread_dispatch_callbacks) surface it the same way; the raw vblank IRQ does
- * NOT dispatch callbacks (sr_vblank_dispatch_registered() is a deliberate no-op — see its
- * comment above). */
+/* #2807: neither callback label resolves to its NID. Do not assume a signature. */
 static uint32_t h_CreateNotifyCallback(CpuState *s) {
-    uint32_t error = 0;
-    uint32_t uid = sr_callback_table_register(A0, A1, A2, &error);
-    if (getenv("SR_CBLOG")) {
-        fprintf(stderr,
-                "CBLOG: CreateNotifyCallback name=0x%08x entry=0x%08x common=0x%08x -> 0x%08x\n",
-                A0, A1, A2, uid ? uid : error);
-    }
-    return uid ? uid : error;
+    (void)s;
+    return hle_unmodelled_stop("0x9f9b46b9", "unknown function");
 }
 /* h_DeleteCallback: 0xedba5844 — release a callback uid from the s_callbacks[] table.
  * h_CreateCallback returns these uids (they're real s_callbacks[] slots, not module uid
@@ -926,10 +911,9 @@ static uint32_t h_CreateNotifyCallback(CpuState *s) {
 static uint32_t h_DeleteCallback(CpuState *s) {
     return sr_callback_table_unregister(A0) ? 0u : 0x800201A1u;
 }
-/* h_DeleteNotifyCallback: 0x0ed48fe2 — release a Notify-flavored callback uid
- * (allocated by h_CreateNotifyCallback). Same backing table; identical semantics. */
 static uint32_t h_DeleteNotifyCallback(CpuState *s) {
-    return sr_callback_table_unregister(A0) ? 0u : 0x800201A1u;
+    (void)s;
+    return hle_unmodelled_stop("0x0ed48fe2", "unknown function");
 }
 
 /* ---- CancelSema / CancelEventFlag / ReleaseWaitThread (PSP-B2-01 / PSP-B3-01).
@@ -1247,6 +1231,8 @@ void hle_register_selftest_oracle_kernel_thread(void) {
     sr_hle_register(0xe81caf8f, "sceKernelCreateCallback", h_CreateCallback);
     sr_hle_register(0xedba5844, "sceKernelDeleteCallback", h_DeleteCallback);
     sr_hle_register(0xc11ba8c4, "sceKernelNotifyCallback", h_NotifyCallback);
+    sr_hle_register(0x9f9b46b9, "sceKernelCreateNotifyCallback", h_CreateNotifyCallback);
+    sr_hle_register(0x0ed48fe2, "sceKernelDeleteNotifyCallback", h_DeleteNotifyCallback);
     sr_hle_register(0x349d6d6c, "sceKernelCheckCallback", h_CheckCallback);
     sr_hle_register(0xba4051d6, "sceKernelCancelCallback", h_CancelCallback);
     sr_hle_register(0x2a3d44ff, "sceKernelGetCallbackCount", h_GetCallbackCount);
@@ -1283,8 +1269,6 @@ void hle_register_wait_conformance_kernel_thread(void) {
 #ifndef SR_HLE_THREAD_SELFTEST
 /* From sr_hle_init(). */
 void hle_register_init_kernel_thread_1(void) {
-    sr_hle_register(0x9f9b46b9, "sceKernelCreateNotifyCallback", h_CreateNotifyCallback);
-    sr_hle_register(0x0ed48fe2, "sceKernelDeleteNotifyCallback", h_DeleteNotifyCallback);
     sr_hle_register(0x94aa61ee, "sceKernelGetThreadCurrentPriority", h_GetThreadPriority);
     sr_hle_register(0xfccfad26, "sceKernelCancelWakeupThread", h_CancelWakeupThread);
     sr_hle_register(0xffc36a14, "sceKernelReferThreadRunStatus", h_ReferThreadRunStatus);

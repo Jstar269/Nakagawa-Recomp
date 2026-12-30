@@ -416,11 +416,15 @@ static inline float ge_f24(float x) {
     return ge_bits_float(ge_float_bits(x) & ~255u);
 }
 
+static inline float ge_f24_add(float a, float b) {
+    const float bit = ge_pow2(ge_exponent(fmaxf(fabsf(a), fabsf(b))) - 16);
+    return ge_f24((truncf(a / bit) + truncf(b / bit)) * bit);
+}
+
 static inline float ge_mapped_depth(float z, float w, float scale, float centre) {
     const float ndc = ge_f24(ge_f24(z) * ge_f24(1.0f / ge_f24(w)));
     const float scaled = ge_f24(ndc * scale);
-    const float bit = ge_pow2(ge_exponent(fmaxf(fabsf(scaled), fabsf(centre))) - 16);
-    return ge_f24((truncf(scaled / bit) + truncf(centre / bit)) * bit);
+    return ge_f24_add(scaled, centre);
 }
 
 /* The depth with all that the PSP cuts off, for a renderer that compares it (g_ge_whole_depth). */
@@ -569,10 +573,10 @@ static inline float ge_sprite_snap(float v) { return ge_corner_snap(v, 1.0f); }
  * a whole pixel keeps its own coordinate exactly, so a sprite with integer corners draws as it did
  * when the corners were truncated.
  *
- * Evidence: which pixels are covered is PSP-GE-FAMILY-003's. Where an off-grid corner moves the texel
- * each one samples is not PSP-measured (PSP-GE-SAMPLE-001 has integer rectangles only: a sprite and a
- * triangle pair over the same rectangle gave the same pixels); it treats a sprite as that triangle
- * pair, and the reference it matches is PPSSPP's software renderer (v1.20.4-3761-gda92d72d81) on Hot
+ * PSP-GE-FAMILY-003 measures coverage. For sampling, see textures/size below.
+ * PSP-GE-SAMPLE-001 has integer rectangles only. A sprite and a triangle pair
+ * over the same rectangle gave the same pixels. Treating a sprite as that
+ * pair matches PPSSPP's software renderer (v1.20.4-3761-gda92d72d81) on Hot
  * Shots Tennis's dialog text, reference evidence only.
  *
  * This is the rule of a sprite's rows; its columns are ge_sprite_columns's. ge_sprite_span is what a sprite asks,
@@ -616,8 +620,11 @@ static inline int ge_sprite_on_grid(const GeVtx *p0, const GeVtx *p1) { return p
  * through mode, the covered pixels are measured (PSP-GE-FAMILY-003, #5832). In transform mode with any other w a
  * sprite covers the pixel centres inside its corners too (#5938), so that the two renderers agree; before, one
  * truncated them and the other floored them. That is not measured.
- * Nor is the texel a pixel samples when a corner lies off the pixel grid. Here the coordinate runs from corner to
- * corner; but in transform mode with w 1 it runs from edge to edge of the covered pixels. */
+ * When shrinking a texture, keep the offset from the corner to the first pixel centre.
+ * In pspautotests gpu/textures/size the sprite starts at y = 1/16 and the first
+ * of 256 rows reads texel 7 of 4096. Keep the pixel edges for 1:1 and magnified
+ * transform draws with w 1. A glyph's coordinates come from float maths, so 1:1 takes up to 1/64 of a
+ * texel more than there are pixels: more than such an error is below coordinate 2^17. */
 static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int persp, int columns, float ca, float cb,
                                   int *first, int *end, float *c_first, float *c_end) {
     if (!persp) rwa = rwb = 1.0f;
@@ -626,7 +633,7 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
     b = ge_corner_snap(b, rwb);
     if (columns && grid) ge_sprite_columns(a, b, ca, cb, first, end, c_first, c_end);
     else ge_sprite_axis(a, b, ca, cb, first, end, c_first, c_end);
-    if (persp && grid) {
+    if (persp && grid && fabsf(cb - ca) <= (float)(*end - *first) + 1.0f / 64.0f) {
         *c_first = a <= b ? ca : cb;
         *c_end = a <= b ? cb : ca;
     }
@@ -656,6 +663,23 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
     if (delta == span || delta == -span) return (GeSpriteStep){0};
     const float bias = (delta > 0 && delta % span ? -0.25f : 0.25f) / span;   /* below 0: a tie takes the lower texel */
     return (GeSpriteStep){delta, span, bias};
+}
+
+/* PSP-GE-EXACT-008 (#6088). A through-mode triangle that forms half a 2D picture
+ * can use the same planes as transform mode. ge_tri_grid starts at the left end
+ * of its horizontal edge and ge_uvq cuts each step towards zero. */
+static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
+    if ((g->tex_filter & 0x101u) || ge_tex_mip_active(g) || ge_region_start(g)) return 0;
+    const GeVtx *v[] = { a, b, c };
+    int horizontal = 0, vertical = 0;
+    for (int i = 0; i < 3; i++) {
+        const GeVtx *p = v[i], *q = v[(i + 1) % 3];
+        if (p->rw != 1.0f || p->x != floorf(p->x) || p->y != floorf(p->y) ||
+            p->u != floorf(p->u) || p->v != floorf(p->v)) return 0;
+        if (p->y == q->y && p->v == q->v && p->u != q->u) horizontal = 1;
+        if (p->x == q->x && p->u == q->u && p->v != q->v) vertical = 1;
+    }
+    return horizontal && vertical;
 }
 
 /* ---- Which pixels a line segment draws (#3340) ----

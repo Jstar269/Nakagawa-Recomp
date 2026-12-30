@@ -99,7 +99,7 @@ LEFT_ALONE = {
     # The game a Lite build is, and the folders and files it runs from and writes to.
     "the game and its paths": ("SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CODE_CAPTURE", "SR_DATAROOT",
                                "SR_DISC_DIGEST", "SR_DISC_ID", "SR_FONTDIR", "SR_FSDIR", "SR_GAME_TITLE",
-                               "SR_LOOSE_CONTENT_ROOTS", "SR_MEMSTICK", "SR_MODULE_DIR",
+                               "SR_LOOSE_CONTENT_ROOTS", "SR_MEMSTICK", "SR_MISS_SEEDS", "SR_MODULE_DIR",
                                "SR_SAVES_CLAIMS", "SR_UI_ROOT", "SR_USER_DATA_ROOT"),
     # Routes only a launcher has: the benchmark's logging, headless acceptance, the player's
     # guest-memory channel (a name no player serves is refused by name, gui.c), whether it keeps

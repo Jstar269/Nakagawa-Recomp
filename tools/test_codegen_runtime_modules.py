@@ -323,8 +323,8 @@ class RuntimeModuleTranslation(unittest.TestCase):
                     return self.stub
                 return self.elf.sec(name)
 
-        def elf_factory(path, base=None):
-            elf = real_elf(path, base=base)
+        def elf_factory(path, base=None, **options):
+            elf = real_elf(path, base=base, **options)
             return ExtraLibStubView(elf) if Path(path).resolve() == extra_path else elf
 
         def parse_imports(elf):
@@ -783,6 +783,25 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                     self.assertEqual(leaves, re.search(
                         rf"_t = \(?(\w+ \+ )?0x{end:08x}u\)?; sr_tail_record\(s, _t, NULL, ",
                         body.group(0)) is not None, body.group(0))
+
+    def test_relocated_pointer_to_padding_leaves_at_the_modules_section_end(self):
+        # Leave a gap before the import stub. The ladder's jalr loads this R_MIPS_32 pointer.
+        overlay = bytearray(ladder.build_overlay_prx(ladder.OVERLAYS[0]))
+        end = ladder.OVERLAY_STUB_OFF - 0x10
+        shoff, = struct.unpack_from("<I", overlay, 32)
+        struct.pack_into("<I", overlay, shoff + 40 + 20, end)  # .text size
+        data = ladder.OVERLAY_TEXT_FILE_OFFSET + ladder.OVERLAY_TEXT_SIZE
+        struct.pack_into("<I", overlay, data + ladder.OVERLAY_FNPTR_OFF, end - 8)
+        path = self.root / "padding.prx"
+        path.write_bytes(overlay)
+        out = self.root / "g_recomp.c"
+        status, _out, err = run_codegen([
+            str(self.main), str(out), "--base=0x08940000", f"--extra-elf={path}@runtime"])
+        self.assertEqual(status, 0, err)
+        digest = codegen.fnv1a64(overlay)
+        text = (self.root / f"nk_lib_{digest:016x}.c").read_text(encoding="ascii")
+        body = text.split(f"void l{digest:016x}_{end - 8:08x}(CpuState *s) {{", 1)[1].split("\n}", 1)[0]
+        self.assertIn(f"_t = (sr_l{digest:016x}_base + 0x{end:08x}u); sr_tail_record(s, _t, NULL, ", body)
 
     def test_code_overlay_translates_at_its_load_address_and_carries_its_identity(self):
         data, entry, ctor, memsz = basic_code_overlay()
