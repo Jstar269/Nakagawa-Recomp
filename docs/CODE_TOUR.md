@@ -187,6 +187,18 @@ primitive to the Vulkan backend in `src/rt/gpu_sdl3vk/ge_gpu.c` through the `GeG
 keeps for each PSP framebuffer, so drawing never copies pixels back to guest memory unless
 something on the PSP side reads them.
 
+For a draw without texture coordinates or normals, the GE uses the last ones it read, even
+across lists. It applies the new draw's texture scale and normal direction. In 3D a shape
+wholly past one side of the viewport is dropped. A corner on that plane counts as inside.
+Depth uses 16 significant bits at each step from clip Z to the viewport sum. Only the optional
+32-bit depth buffer (`depth=32`) keeps the rest.
+
+The display lists in `test_ge_shape_inputs_match_psp_recordings` check #5691 against
+[pspautotests](https://github.com/hrydgard/pspautotests/tree/master/tests/gpu). The depth
+recordings cover w of 1 and 3. The reciprocal for other values is an approximation.
+The initial UV and normal before any read, and the order of morphing and reversal for
+carried normals, are unmeasured. Older GE captures start with UV (0, 0) and normal (0, 0, 1).
+
 ## 12. A frame on screen
 
 When the game shows a finished frame it calls `sceDisplaySetFrameBuf` (`h_DisplaySetFrameBuf`

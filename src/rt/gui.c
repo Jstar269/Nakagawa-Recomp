@@ -1086,7 +1086,7 @@ static int s_dialog_ui_unavailable;
  * (gui_dialog_box_begin). */
 static int s_dialog_box;
 static int gui_dialog_box_begin(const char *why);
-#ifndef SR_GUI_PRESENT_SELFTEST
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 static void gui_dialog_box_step(void);
 #endif
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
@@ -2497,14 +2497,6 @@ static bool sr_host_notification(char *out, size_t out_size) {
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
-/* As the pause overlay: the system is asked only on Automatic, which on Android is a Java call (#5951). */
-static bool gui_reduced_motion(void) {
-    const char *motion = getenv("SR_REDUCE_MOTION");
-    return nk_overlay_system_choice(motion, false) ||
-           (nk_overlay_system_choice(motion, true) &&
-            nk_platform_prefers_reduced_motion());
-}
-
 static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
@@ -2527,7 +2519,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
     f.now_s = (double)now / 1e9;
     /* The same accessibility choices as the pause overlay. */
-    f.reduce_motion = gui_reduced_motion();
+    f.reduce_motion = nk_overlay_reduced_motion();
     f.high_contrast = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                nk_platform_high_contrast());
     /* The readout steps aside while the developer HUD shows. A UI made only for the render
@@ -4580,6 +4572,9 @@ static int s_running_menu;   /* the menu is open over a game that goes on (gui_r
  * page turns the counters on when nothing else had: they collect from then on. */
 static void gui_pause_describe_profile(void) {
     NkOverlayProfile *p = &s_pause_profile;
+    /* The guest cannot enter another block during a pause. Keep the populated page
+     * until the next pause, but refresh it over a running game. */
+    if (s_pause_open && p->row_count) return;
     const SrPerfHistory *history = sr_perf_history();
     int was_on = sr_perf_enabled;
     unsigned rows, hot_rows = 0;
@@ -5049,6 +5044,7 @@ void gui_pause_enter(void) {
 #endif
     s_pause_open = 1;
     sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
+    s_pause_profile.row_count = 0;
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     gui_pause_show_reset();
     s_pause_resume = 0;
@@ -5089,7 +5085,7 @@ static int gui_pause_settings_changed(void) {
     static const char *stopped;   /* gegpu_texdump_status returns a fixed string per reason */
     static bool motion, contrast;
     if (!s_pause_host) return 0;
-    const bool reduce = gui_reduced_motion();
+    const bool reduce = nk_overlay_reduced_motion();
     const bool high = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                 nk_platform_high_contrast());
     int changed = motion != reduce || contrast != high;
@@ -5843,6 +5839,11 @@ static int gui_dialog_box_allowed(void) {
                                  dialog_ui_unwatched_env());
 }
 
+typedef struct {
+    const char *title, *text;
+    int yesno, cursor, answer;
+} GuiDialogBox;
+
 #if defined(SR_GUI_PRESENT_SELFTEST)
 /* The selftest's system: what it was asked to show, and the button it answers with. */
 static int s_stub_dialog_box_window;
@@ -5850,14 +5851,20 @@ static int s_stub_dialog_box_answer = GUI_DIALOG_BOX_FAILED;
 static unsigned s_stub_dialog_box_opens;
 static char s_stub_dialog_box_title[256], s_stub_dialog_box_text[1024];
 static int s_stub_dialog_box_yesno, s_stub_dialog_box_cursor;
+static uintptr_t s_stub_thread_low, s_stub_thread_top;
+static int s_stub_dialog_on_thread;
 static int gui_dialog_box_window(void) { return s_stub_dialog_box_window; }
-static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+static void gui_dialog_box_open(void *arg) {
+    GuiDialogBox *call = arg;
+    int marker;
+    s_stub_dialog_on_thread = (uintptr_t)&marker >= s_stub_thread_low && (uintptr_t)&marker < s_stub_thread_top;
     s_stub_dialog_box_opens++;
-    snprintf(s_stub_dialog_box_title, sizeof(s_stub_dialog_box_title), "%s", title);
-    snprintf(s_stub_dialog_box_text, sizeof(s_stub_dialog_box_text), "%s", text);
-    s_stub_dialog_box_yesno = yesno;
-    s_stub_dialog_box_cursor = cursor;
-    return s_stub_dialog_box_answer;
+    gui_dialog_box_step();   /* A nested pump while the box is up must not open another. */
+    snprintf(s_stub_dialog_box_title, sizeof(s_stub_dialog_box_title), "%s", call->title);
+    snprintf(s_stub_dialog_box_text, sizeof(s_stub_dialog_box_text), "%s", call->text);
+    s_stub_dialog_box_yesno = call->yesno;
+    s_stub_dialog_box_cursor = call->cursor;
+    call->answer = s_stub_dialog_box_answer;
 }
 #elif defined(SR_SDL3VK)
 /* A box belongs to the SDL window; the GDI window draws its dialogs itself. A renderer that has
@@ -5866,20 +5873,21 @@ static int gui_dialog_box_window(void) { return s_sdl3 && s_on && !sdl3vk_render
 
 /* Yes beside No, or OK alone. Enter takes the button the game's cursor starts on; Esc and
  * closing the box are No for a question. */
-static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+static void gui_dialog_box_open(void *arg) {
+    GuiDialogBox *call = arg;
     SDL_MessageBoxButtonData buttons[2];
     SDL_MessageBoxData box;
     int count = 0, pressed = -1;
     memset(buttons, 0, sizeof(buttons));
     memset(&box, 0, sizeof(box));
-    if (yesno) {
+    if (call->yesno) {
         buttons[0].buttonID = GUI_DIALOG_BOX_FIRST;
         buttons[0].text = NK_UI_STR(RUNTIME_DIALOG_YES);
-        buttons[0].flags = cursor == 0 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0;
+        buttons[0].flags = call->cursor == 0 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0;
         buttons[1].buttonID = GUI_DIALOG_BOX_SECOND;
         buttons[1].text = NK_UI_STR(RUNTIME_DIALOG_NO);
         buttons[1].flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT |
-                           (cursor == 1 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0);
+                           (call->cursor == 1 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0);
     } else {
         buttons[0].buttonID = GUI_DIALOG_BOX_FIRST;
         buttons[0].text = NK_UI_STR(RUNTIME_DIALOG_OK);
@@ -5888,9 +5896,9 @@ static int gui_dialog_box_open(const char *title, const char *text, int yesno, i
     SDL_Window **windows = SDL_GetWindows(&count);
     box.flags = SDL_MESSAGEBOX_INFORMATION | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT;
     box.window = windows && count > 0 ? windows[0] : NULL;
-    box.title = title;
-    box.message = text;
-    box.numbuttons = yesno ? 2 : 1;
+    box.title = call->title;
+    box.message = call->text;
+    box.numbuttons = call->yesno ? 2 : 1;
     box.buttons = buttons;
     sched_host_pump_enter();
     sched_host_pump_held();
@@ -5899,25 +5907,25 @@ static int gui_dialog_box_open(const char *title, const char *text, int yesno, i
     SDL_free(windows);
     if (!opened) {
         fprintf(stderr, "DIALOG_UI: the system message box could not be opened: %s\n", SDL_GetError());
-        return GUI_DIALOG_BOX_FAILED;
+        return;
     }
-    return pressed == GUI_DIALOG_BOX_FIRST || pressed == GUI_DIALOG_BOX_SECOND ? pressed : GUI_DIALOG_BOX_CLOSED;
+    call->answer = pressed == GUI_DIALOG_BOX_FIRST || pressed == GUI_DIALOG_BOX_SECOND
+                 ? pressed : GUI_DIALOG_BOX_CLOSED;
 }
 #else   /* no SDL window in this build */
 static int gui_dialog_box_window(void) { return 0; }
-static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
-    (void)title;
-    (void)text;
-    (void)yesno;
-    (void)cursor;
-    return GUI_DIALOG_BOX_FAILED;
+static void gui_dialog_box_open(void *arg) {
+    (void)arg;
 }
 #endif
 
 /* The seam: a box for a person, a refusal for every run that nobody watches. */
 static int gui_dialog_box_show(const char *title, const char *text, int yesno, int cursor) {
     if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;
-    return gui_dialog_box_open(title, text, yesno, cursor);
+    /* SDL opens the box through Java on Android. The call returns before the text goes away. */
+    GuiDialogBox call = { title, text, yesno, cursor, GUI_DIALOG_BOX_FAILED };
+    sr_coro_call_on_thread_stack(gui_dialog_box_open, &call);
+    return call.answer;
 }
 
 /* From here on the dialogs are asked in a message box, because of `why`: 1, or 0 where no box
@@ -9666,8 +9674,9 @@ unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned 
 }
 
 /* recomp.c's block counts: none until the test sets some. */
-static unsigned s_stub_hot_blocks;
+static unsigned s_stub_hot_blocks, s_stub_hot_scans;
 unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    s_stub_hot_scans++;
     assert(max == NK_OVERLAY_PROFILE_HOT_BLOCKS && s_stub_hot_blocks <= max);
     for (unsigned i = 0; i < s_stub_hot_blocks; i++)
         out[i] = (SrProfBlock){ 0x2000u + 4u * i, 500u - 100u * i };
@@ -9711,6 +9720,32 @@ static void selftest_pause_profile(void) {
     assert(p->row_count == NK_OVERLAY_PROFILE_ROWS && strcmp(p->rows[10].label, "Picture") == 0);
     assert(strcmp(p->rows[10].value, "20 changed  39 repeated  1 not sampled") == 0);
     assert(strcmp(p->rows[11].label, "Hot block 1") == 0);
+
+    /* The scheduler stops the guest during a pause (#5042). Redrawing that page should
+     * scan the block table once. A new pause and a running menu need fresh counts. */
+    const int sdl3 = s_sdl3;
+    s_sdl3 = 1;
+    s_stub_hot_scans = 0;
+    pause_test_open(16683333ull);
+    gui_pause_describe_profile();
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 1u && p->row_count == NK_OVERLAY_PROFILE_ROWS);
+    assert(strcmp(p->rows[13].value, "0x00002008  30.0% of block entries") == 0);
+    gui_pause_leave();
+    s_stub_hot_blocks = 0;
+    pause_test_open(16683333ull);
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 2u && !strstr(p->note, "Hot blocks"));
+    gui_pause_leave();
+    s_pause_host = NULL;
+    s_pause_host_tried = 0;
+    s_sdl3 = sdl3;
+    s_running_menu = 1;
+    gui_pause_describe_profile();
+    s_stub_hot_blocks = 1;
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 4u && p->row_count == 12u);
+    s_running_menu = 0;
     sr_perf_enabled = was_enabled;
     fprintf(stderr, "gui-present-selftest: developer pages' profile model OK\n");
 }
@@ -9899,7 +9934,7 @@ const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
     return NULL;
 }
 bool nk_platform_high_contrast(void) { return true; }
-bool nk_platform_prefers_reduced_motion(void) { return s_pt.reduce_motion; }
+bool nk_overlay_reduced_motion(void) { return s_pt.reduce_motion; }
 bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
@@ -10531,6 +10566,7 @@ static void selftest_dialog_box(void) {
     s_dialog_ui_unavailable = 0;
     s_stub_dialog_draw_fails = 0u;
     s_stub_dialog_box_opens = 0u;
+    s_stub_dialog_shown_whole = 0u;
     s_stub_dialog_box_answer = GUI_DIALOG_BOX_FIRST;
 
     /* Each kind of run that nobody watches: the host does not turn to the box (the answer is the
@@ -10619,7 +10655,9 @@ static void selftest_dialog_box(void) {
         s_stub_dialog_draw_oks = 0u;
         s_stub_dialog_box_opens = 0u;
         s_stub_dialog_box_answer = answers[a].answer;
+        s_stub_dialog_on_thread = 0;
         gui_dialog_box_step();
+        assert(!sr_coro_thread_stack_calls_switch() || s_stub_dialog_on_thread);
         assert(s_stub_dialog_box_opens == 1u && strcmp(s_stub_dialog_box_text, "Save? \xE3\x82\xBB") == 0 &&
                strcmp(s_stub_dialog_box_title, SR_APP_TITLE) == 0 && s_stub_dialog_box_yesno == 1 &&
                s_stub_dialog_box_cursor == 1);
@@ -10627,7 +10665,7 @@ static void selftest_dialog_box(void) {
     }
     /* Each answer told the session that the person saw the whole text (S1 of the review: a
      * message that scrolled in the window takes Yes; dialog-ui-selftest runs the session's side). */
-    assert(s_stub_dialog_shown_whole >= 3u);
+    assert(s_stub_dialog_shown_whole == 3u);
 
     /* A window that can show no box any more (its renderer stopped) asks nothing: the dialog is
      * given up, as before there was a box. */
@@ -10706,6 +10744,30 @@ static void selftest_dialog_box(void) {
     s_stub_msg_active = s_stub_list_active = 0;
     s_stub_dialog_presenter = s_stub_dialog_ui_ok = 1;
     s_stub_dialog_draw_fails = s_stub_dialog_draw_oks = 0u;
+}
+
+/* The same host contract from a guest stack (#360, sr_coro.h). The stack switch leaves
+ * sr_coro_current() unchanged, so the box checks a local address as in sr_coro_selftest.c. */
+static void selftest_dialog_guest(void *arg) {
+    assert(sr_coro_current() != arg);
+    selftest_dialog_box();
+    sr_coro_switch(arg);
+}
+
+static void selftest_dialog_stacks(void) {
+    SrCoro *main_coro = sr_coro_main();
+    assert(main_coro);
+    if (sr_coro_thread_stack_calls_switch()) {
+        size_t remaining;
+        assert(sr_coro_stack_remaining(&remaining) && sr_coro_stack_top(&s_stub_thread_top));
+        s_stub_thread_low = (uintptr_t)&remaining - remaining;
+    }
+    selftest_dialog_box();
+    SrCoro *guest = sr_coro_create(selftest_dialog_guest, main_coro, SR_GUEST_CORO_STACK_SIZE);
+    assert(guest);
+    sr_coro_switch(guest);
+    assert(sr_coro_current() == main_coro);
+    sr_coro_destroy(guest);
 }
 
 #ifdef SR_SDL3VK
@@ -11930,7 +11992,7 @@ int main(int argc, char **argv) {
     selftest_pause_menu_fallbacks();
     selftest_pause_pictures_follow_the_cutout();
 #endif
-    selftest_dialog_box();
+    selftest_dialog_stacks();
 #ifdef _WIN32
     selftest_gdi_dialog_wiring();
 #endif

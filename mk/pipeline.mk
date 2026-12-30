@@ -208,8 +208,10 @@ $(PORTABLE_CORE_PROFILE_STAMP): $(BUILD_PROFILE_TOOL) FORCE
 $(PORTABLE_CORE_DIR)/title_config.o: src/rt/title_config.c src/rt/title_config.h $(TITLE_CONFIG_HEADER) $(PORTABLE_CORE_PROFILE_STAMP)
 	$(CC) $(PORTABLE_CORE_CFLAGS) -I$(TITLE_CONFIG_DIR) $(DEPFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/nk_jpeg.o $(BUILD_DIR)/hle_mpeg.o: src/rt/nk_jpeg.h
+
 $(HLE_OBJS): $(BUILD_DIR)/%.o: src/rt/%.c $(HLE_HDRS) src/rt/audio_resample.h src/rt/osk_overlay.h src/rt/osk_text_entry.h src/rt/msgdialog_overlay.h src/rt/dialog_ui.h src/rt/flash0_font.h src/rt/asset_index.h src/rt/archive_vfs.h src/rt/pgf_api.h src/rt/atrac3p_bridge.h src/rt/mp3_bridge.h src/rt/gpu_sdl3vk/ge_gpu.h src/rt/scripted_input.h src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 $(BUILD_DIR)/pgf_public.o: src/rt/pgf_public.c src/rt/pgf_api.h src/rt/recomp.h src/rt/ge_shared.h
 
 runtime-objects: shader-verify $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
@@ -513,12 +515,30 @@ $(sort $(PLAYER_ICON_OBJ) $(TITLE_ICON_OBJ)): %/nakagawa_icon.o: %/nakagawa_icon
 	$(WINDRES) --input-format=rc --output-format=coff --include-dir=assets/brand -i $< -o $@
 endif
 
+# Only the Windows player and title links need the startup check. Selftests
+# that use SDL directly keep the normal import library.
+ifeq ($(NK_TARGET_OS),windows)
+NK_SDL_STARTUP := src/core/nk_sdl_startup_win32.c
+NK_SDL_DELAY := $(BUILD_ROOT)/nk_sdl_delay.a
+# The library that the discovery found: an SDL3 folder can keep it in lib/x64 or call it SDL3.lib.
+# Without an SDL3 it is empty, and sdl3-check says what to install.
+$(NK_SDL_DELAY): tools/stage_runtime_dlls.py $(subst $(nk_space),\ ,$(SDL3_IMPORT_LIB)) | sdl3-check
+	"$(PYTHON)" $< --target "$@" --sdl-delay-lib "$(SDL3_IMPORT_LIB)"
+NK_SDL_LINK := -Isrc/ui -Ithird_party/clay $(NK_SDL_STARTUP) $(NK_SDL_DELAY) -ldelayimp
+# A game has its own copies of the DLLs, so its startup text names another repair.
+NK_SDL_GAME_LINK := -DNK_SDL_STARTUP_GAME $(NK_SDL_LINK)
+$(PLAYER_EXE) compile: $(NK_SDL_STARTUP) $(NK_SDL_DELAY)
+else
+NK_SDL_LINK := -lSDL3
+NK_SDL_GAME_LINK := $(NK_SDL_LINK)
+endif
+
 $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
 $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/steam_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/player/news.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(file >$(PLAYER_LINK_RSP),$(subst \,/,$(PLAYER_UI_OBJS) $(PLAYER_LINK_SRCS)))
-	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
+	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) $(NK_SDL_LINK) $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
 # Stage the SDL3/SDL3_ttf runtime DLL closure and its licence notices beside
 # the player (#421) so launches from Explorer or a plain cmd.exe (no MSYS2 on
@@ -539,12 +559,12 @@ linux-portable: player
 
 PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/steam_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/player/news.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS)
 PLAYER_UI_TEST_LINK_FLAGS = $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB)
-PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) -lSDL3 $(PLAYER_EXTRA_LIBS)
+PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) $(NK_SDL_LINK) $(PLAYER_EXTRA_LIBS)
 PLAYER_UI_PSEUDO_EXE := $(BUILD_ROOT)/nakagawa_player_ui_pseudo_test$(EXE_EXT)
 PLAYER_UI_PSEUDO_DIR := $(BUILD_ROOT)/player-ui-pseudo
 PLAYER_UI_PSEUDO_CATALOG := $(PLAYER_UI_PSEUDO_DIR)/nk_ui_pseudo_text.h
 
-$(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): | player-vulkan-check sdl3-check
+$(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): $(NK_SDL_STARTUP) $(NK_SDL_DELAY) | player-vulkan-check sdl3-check
 
 $(PLAYER_UI_TEST_EXE): export NK_LOCAL_BUILD_NOTICES := 1
 $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DEPS)
@@ -557,6 +577,9 @@ $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DE
 # target does (#5295). Elsewhere the system loader finds them without PATH.
 ifeq ($(OS),Windows_NT)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh
+# One call that also makes the player makes it first, order-only (#6229). Each stages the same files into
+# the same folder and reads every program and DLL there, and one that is still being written can't be read.
+$(PLAYER_UI_TEST_EXE): | $(if $(filter player display-smoke-player showcase-smoke $(PLAYER_EXE),$(MAKECMDGOALS)),player)
 endif
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py

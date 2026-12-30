@@ -32,7 +32,7 @@
     X("HOME", "system", "set by the host", "core/nk_platform_posix.c", "POSIX home folder: the base of the default per-user folders when no XDG home is set, and of the desktop and personal folders.") \
     X("NK_ANDROID_APP_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the folder the app unpacked its bundled files to; host startup makes it the working directory.") \
     X("NK_ANDROID_DATA_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the app's private files folder, under which the per-user settings, data, saves, cache and logs are laid out.") \
-    X("NK_ANDROID_DEVICE_FORM", "string", "unset (a phone or tablet)", "core/nk_platform_posix.c", "Android only: tv when the launcher reports a TV, which nk_platform_device_form then names (#5109); any other value is a phone or tablet.") \
+    X("NK_ANDROID_DEVICE_FORM", "string", "unset (a phone or tablet)", "core/nk_platform_posix.c", "The Android launcher sets tv for a TV, handheld for a touch screen with a built-in gamepad and touch for a phone or tablet (#5109).") \
     X("NK_ANDROID_DISC", "string", "unset (the launcher sets it for the builder)", "core/nk_platform_posix.c", "Android only: the inherited descriptor of the disc document the builder reads, then a colon and its library key (#5867).") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
     X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
@@ -70,7 +70,7 @@
     X("SR_AUDIO_BACKEND", "string", "unset (normal audio backend)", "audio_sdl3.c,psmf_media_selftest.c", "Audio backend choice; null, none, 0 or off select the silent null backend.") \
     X("SR_AUDIO_DISABLED", "string", "unset (audio enabled)", "audio_sdl3.c", "When set to exactly 1, host audio output is disabled and the null audio backend is used.") \
     X("SR_BLOCKLOG", "flag-presence", "off", "debug.h,sched.c", "Logs each time the scheduler parks a thread in a delay or object wait; read once per process.") \
-    X("SR_BOOT_EVENT_FILE", "path", "unset (no event file)", "core/nk_shared_helpers.c,driver.c,gui.c,hle.c,hle_kernel_module.c,recomp.c", "File to which boot progress events are appended in addition to stderr.") \
+    X("SR_BOOT_EVENT_FILE", "path", "unset (no event file)", "core/nk_sdl_startup_win32.c,core/nk_shared_helpers.c,driver.c,gui.c,hle.c,hle_kernel_module.c,recomp.c", "File to which boot progress events are appended in addition to stderr.") \
     X("SR_BOOT_PATH", "path", "unset (no boot argument seeded)", "driver.c,hle_kernel_module.c", "Guest boot path (under 4096 bytes) placed in the entry's argument block; a disc0: or umd0: path marks a title booted from the disc.") \
     X("SR_BREAKLOG", "flag-presence", "off", "debug.h", "Legacy switch that turns on the memory debug log class, like SR_OORLOG.") \
     X("SR_BREAK_FATAL", "flag-nonzero", "off: BREAK is logged and execution continues", "recomp.c", "Makes a guest BREAK instruction record a fatal event and abort the process; src/ref/interp.cpp reads it too and stops with a break.") \
@@ -93,6 +93,11 @@
     X("SR_DETERMINISTIC_SLICE_US", "number", "100", "sched.c", "Guest microseconds the deterministic clock charges per scheduler boundary; a value outside 1..100000 or not a number is rejected.") \
     X("SR_DEVELOPER_MODE", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Marks a hand-started run as a developer run in the SDL3 Vulkan presenter.") \
     X("SR_DIALOG_UI", "string", "unset: shown only to a person at a visible window", "gui.c", "Whether the message dialog and the savedata list are shown in the game window and wait for an answer: 0 never, any other value also in a hidden or scripted run.") \
+    X("SR_DIRECT_STATE", "string", "empty (off)", "replay_checkpoint.c", "Developer switch (#2146): 1 makes the save-state variables save and load the running guest itself; needs codegen.py --state-resume (state_direct.h).") \
+    X("SR_DIRECT_STATE_IMAGE", "path", "unset", "replay_checkpoint.c", "Test-only (#2146), Linux: [stop:]<file> writes .data and .bss as a direct state is taken or loaded. Private: it can hold game bytes.") \
+    X("SR_DIRECT_STATE_INSIDE", "number", "unset", "state_direct.c", "Test-only (#2146): a hexadecimal NID; only points at which a thread waits inside that import count for a direct state.") \
+    X("SR_DIRECT_STATE_SKIP", "number", "0", "state_direct.c", "Test-only (#2146): the first n points at which a direct state could be taken after the request are passed over, so a test reaches other places of the program.") \
+    X("SR_DISC_DIGEST", "string", "unset (the run hashes the disc image itself)", "iso_public.c", "Set by the launcher for direct save states: the library's check of the disc image (a stamp of the file, its SHA-1 and CRC-32), 112 hex digits.") \
     X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
     X("SR_DISPLOG", "flag-presence", "off", "guest_interp.c,recomp.c", "Logs each guest dispatch with target, source pc and return address to stderr.") \
     X("SR_DLGLOG", "flag-presence", "off", "debug.h,hle_utility.c,savedata.c", "Prints diagnostic lines to stderr for utility dialogs and savedata dialog calls.") \
@@ -296,6 +301,7 @@
     X("SR_TEST_EXITGAME_ATEXIT", "flag-presence", "off", "hle_thread_selftest.c", "Self-test switch that registers an atexit probe in the exit-game test.") \
     X("SR_TEST_EXITGAME_CHEATS", "path", "unset: the exit-game child loads no cheats", "hle_thread_selftest.c", "Self-test path: the exit-game child starts a cheat that is held and sends stderr to this file, so the test reads the hold counts sceKernelExitGame gives.") \
     X("SR_TEST_EXITGAME_INTERRUPT", "flag-presence", "off", "hle_thread_selftest.c", "Test hook in the HLE thread selftest that clears the current thread when set.") \
+    X("SR_TEST_EXITGAME_STATUS", "flag-presence", "off", "hle_thread_selftest.c", "Test hook in the HLE thread selftest: the exit-game child calls sceKernelExitGameWithStatus.") \
     X("SR_TEST_GUEST_MODULE_LOAD", "string", "unset: the test returns immediately", "hle_thread_selftest.c", "Selects the mode of the guest-module-load binding self-test.") \
     X("SR_TEXDUMP", "flag-presence", "off", "ge.c", "When set, enables texture dumping.") \
     X("SR_TEXDUMP_AFTER", "number", "0", "ge.c", "First GE frame from which textures are dumped when SR_TEXDUMP is set.") \
@@ -348,7 +354,7 @@
     X("SR_WATCH_CONTEXT_LIMIT", "number", "1", "debug.c", "Number of context entries kept for a memory watch; accepts 1 to 1024.") \
     X("SR_WATCH_CONTEXT_PC", "number", "unset", "debug.c", "Guest PC (any C integer base, up to 32 bits) used as the watch context.") \
     X("SR_WATCH_N", "string", "unset", "debug.c", "Memory watch slot N (0..15), formatted 0xSTART,0xEND,label.") \
-    X("SR_WINDOW_HIDDEN", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c,gui.c,osk_text_entry.c,player/player_host.c", "Nonzero: the presenter and GDI windows are made hidden, no native keyboard box opens, and a player message box goes to stderr with its Escape answer instead.") \
+    X("SR_WINDOW_HIDDEN", "flag-nonzero", "off", "core/nk_sdl_startup_win32.c,gpu_sdl3vk/sdl3vk.c,gui.c,osk_text_entry.c,player/player_host.c", "Nonzero: the presenter and GDI windows are made hidden, no native keyboard box opens, and a player message box goes to stderr with its Escape answer instead.") \
     X("SR_WINDOW_REQUIRED", "flag-nonzero", "off: a window launch no presenter could open runs without a window", "gui.c", "Nonzero (the player sets 1): a window launch that no presenter could open stops before the game starts, named window-unavailable (#5083).") \
     X("SR_YIELDLOG", "flag-presence", "off", "sched.c", "Logs the first 200 worker-thread yields to stderr.") \
     X("SteamDeck", "system", "set by Steam on a Steam Deck", "core/nk_platform_posix.c,core/nk_platform_win32.c", "1 on a Steam Deck: nk_platform_device_form then names the device a handheld (#5109).") \

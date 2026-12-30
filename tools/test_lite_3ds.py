@@ -14,6 +14,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
+import makefile_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
@@ -23,6 +24,17 @@ def _code(path: str) -> str:
     """The file's C code without comments and string literals."""
     text = (ROOT / path).read_text(encoding="utf-8")
     return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+
+
+def _linked_sources() -> list[str]:
+    """The project's C files that mk/lite_3ds.mk links, with each list it names read where the Makefile has it."""
+    text = makefile_text.read_makefile() + (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+    lists = dict(re.findall(r"^(\w+)\s*:?=\s*(.*)$", text.replace("\\\n", " "), flags=re.M))
+    core = " ".join(f"src/core/{name}.c" for name in lists["LITE_CORE"].split())
+    files = lists["LITE_SRCS"].replace("$(LITE_CORE)", core)
+    while name := re.search(r"\$\((\w+)\)", files):
+        files = files.replace(name[0], lists[name[1]])
+    return sorted(set(re.findall(r"\bsrc/[\w/]+\.c\b", files)))
 
 
 class LiteLinkTests(unittest.TestCase):
@@ -39,6 +51,12 @@ class LiteLinkTests(unittest.TestCase):
                                  _code("src/platform/n3ds/lite_present.c"), flags=re.M))
         self.assertIn("gui_init", used)
         self.assertEqual(sorted(used - defined), [], "undefined in the New 3DS link")
+
+    def test_the_runtime_asks_for_no_clock_the_device_lacks(self) -> None:
+        """devkitARM's time.h declares timespec_get, and its C library has none."""
+        linked = _linked_sources()
+        self.assertIn("src/rt/nkstate.c", linked)
+        self.assertEqual([path for path in linked if "timespec_get" in _code(path)], [])
 
 
 class LiteDialogContractTests(unittest.TestCase):
@@ -433,13 +451,14 @@ static Handle asked_for;
 static Result svcSetThreadPriority(Handle thread, s32 priority) { asked_for = thread; asked = priority; return 0; }
 static s32 scheduler_priority = 0x30;   /* as the program starts */
 static int s_host_long_sleep;
-static int sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; return 0; }
+static int sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; return 1; }
 static Result svcGetThreadPriority(s32 *out, Handle thread) { (void)thread; *out = scheduler_priority; return 0; }
 """ + timer + "static void scheduler_starts(void) {\n" + read + r"""}
 int main(void) {
     scheduler_starts();
     sched_preempt_timer_above_scheduler();
     assert(asked_for == CUR_THREAD_HANDLE && asked == 0x18);
+    assert(s_host_long_sleep == 1);   /* the raise's answer is kept */
     return 0;
 }
 """

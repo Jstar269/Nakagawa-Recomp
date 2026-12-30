@@ -10,6 +10,7 @@
 #include "hle_internal.h"
 #include "hle_power.h"
 #include "cpu_lle.h"
+#include "state_direct.h" /* direct save states: clocks and callbacks (#2146) */
 
 #define A0 (s->r[4])
 #define A1 (s->r[5])
@@ -242,6 +243,17 @@ uint32_t sr_hle_test_power_tick_count(void) { return s_power_tick_count; }
 void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_count = 0u; }
 #endif
 
+/* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * scePower.cpp, scePower maps the old spelling to scePowerUnregisterCallback. */
+static uint32_t h_PowerUnregitserCallback(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: scePowerUnregitserCallback uses scePowerUnregisterCallback\n");
+    }
+    return h_PowerUnregisterCallback(s);
+}
+
 /* Registration of the scePower and sceKernelPower NIDs above (issue #307). Each function holds the
  * sr_hle_register() calls for its group. sr_hle_init() calls each one where a direct registration
  * would stand, so the final NID table matches a direct registration in hle.c. hle.c keeps the call
@@ -279,6 +291,8 @@ void sr_hle_power_register_clock(void) {
 /* TD-24 batch 4: sceKernelPowerLock, sceKernelPowerUnlock and sceKernelPowerTick. One definition
  * reached by both sr_hle_init() branches, so the executable harness pins the production mapping. */
 void sr_hle_power_register_lock(void) {
+    sr_hle_register(0xd6d016efu, "scePowerLock", h_PowerLock);
+    sr_hle_register(0xca3d34c1u, "scePowerUnlock", h_PowerUnlock);
     sr_hle_register(0xeadb1bd7, "sceKernelPowerLock", h_PowerLock);
     sr_hle_register(0x3aee7261, "sceKernelPowerUnlock", h_PowerUnlock);
     sr_hle_register(0x090ccb3f, "sceKernelPowerTick", h_PowerTick);
@@ -293,6 +307,7 @@ void sr_hle_power_register_lock(void) {
 /* scePowerRegisterCallback and scePowerUnregisterCallback. Both sr_hle_init() branches call this. */
 void sr_hle_power_register_callback(void) {
     sr_hle_register(0x04b7766e, "scePowerRegisterCallback", h_PowerRegisterCallback);
+    sr_hle_register(0xdb9d28ddu, "scePowerUnregitserCallback", h_PowerUnregitserCallback);
     sr_hle_register(0xdfa8baf8, "scePowerUnregisterCallback", h_PowerUnregisterCallback);
 }
 
@@ -307,6 +322,17 @@ void sr_hle_power_register_battery(void) {
     sr_hle_register(0x87440f5e, "scePowerIsPowerOnline", h_PowerIsPowerOnline);
     sr_hle_register(0xb4432bc8, "scePowerGetBatteryChargingStatus", h_PowerGetBatteryChargingStatus);
     sr_hle_register(0x8efb3fa2, "scePowerGetBatteryLifeTime", h_PowerGetBatteryLifeTime);
+}
+
+/* Direct save states (state_direct.h). The battery's two values above are constants of the runtime. */
+void hle_power_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_pll_freq);
+    SR_STATE_FIELD(io, s_cpu_freq);
+    SR_STATE_FIELD(io, s_bus_freq);
+    SR_STATE_FIELD(io, s_cpu_cycle_offset);
+    SR_STATE_FIELD(io, s_power_cb_slots);
+    SR_STATE_FIELD(io, s_power_lock_count);
+    SR_STATE_FIELD(io, s_power_tick_count);
 }
 
 void sr_hle_power_loadexec_reset(void) {

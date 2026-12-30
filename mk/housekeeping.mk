@@ -106,7 +106,11 @@ endef
 # above the ascender. The repertoire is the Latin text rule over Unicode blocks and code pages, as far as
 # each face draws it (docs/cleanroom/PGF_CONVERTER_SPEC.md, --latin-cyrillic-text).
 LIBERATION := tests/fixtures/fonts/liberation
-GEIST := assets/fonts/ui/geist
+# A release package holds the player's fonts once, in bin/assets beside its source/ (#5987).
+# Setup preserves edited files from older releases. Never mix those with the installed set.
+PLAYER_ASSETS := $(if $(and $(filter %/source,$(CURDIR)),$(wildcard ../bin/assets)),../bin/assets,assets)
+UI_FONTS := $(PLAYER_ASSETS)/fonts/ui
+GEIST := $(UI_FONTS)/geist
 PROJECT_LATIN_STRIKE_ARGS := --ppem 20 --snap-overshoot 3 --embolden-x 4 --embolden-advance 4 --nominal-size 648 --resolution 8192 --header-ascender 863 --header-descender -196 --vertical-advance 950
 PROJECT_LATIN_SMALL_STRIKE_ARGS := --ppem 13 --snap-overshoot 3 --embolden-x 2 --embolden-advance 2 --nominal-size 448 --resolution 8192 --header-ascender 576 --header-descender -131 --vertical-advance 917
 # Per face within a size: source folder, source face and PGF style. The regular and bold sans-serif
@@ -134,8 +138,8 @@ PROJECT_LATIN_6_FACE := LiberationSans-BoldItalic
 PROJECT_LATIN_7_FACE := LiberationSerif-BoldItalic
 PROJECT_LATIN_0_FALLBACK := LiberationSans-Regular
 PROJECT_LATIN_4_FALLBACK := LiberationSans-Bold
-PROJECT_LATIN_0_PIN := assets/fonts/ui/manifest.json
-PROJECT_LATIN_4_PIN := assets/fonts/ui/manifest.json
+PROJECT_LATIN_0_PIN := $(UI_FONTS)/manifest.json
+PROJECT_LATIN_4_PIN := $(UI_FONTS)/manifest.json
 PROJECT_LATIN_0_STYLE := Regular
 PROJECT_LATIN_1_STYLE := Regular
 PROJECT_LATIN_2_STYLE := Italic
@@ -213,7 +217,7 @@ $(eval $(call PROJECT_LATIN_FACE_RULE,15,latin-15,nkltn15.pgf,7,$(PROJECT_LATIN_
 # every glyph within one full-width cell, and a game lays out text from the header maxima (#1300).
 PROJECT_JAPANESE_FONT_ARGS := --ppem 18 --nominal-size 648 --resolution 8192 --header-ascender 1013 --header-descender -139 --baseline-ellipsis --vertical-origin 880
 PROJECT_KOREAN_FONT_ARGS := --ppem 20 --fit-em --tracking 1 --nominal-size 648 --resolution 8192 --header-ascender 1000 --header-descender -250 --vertical-advance 1185
-NOTO_SANS_JP := assets/fonts/ui/noto-sans-jp
+NOTO_SANS_JP := $(UI_FONTS)/noto-sans-jp
 project-japanese-font: $(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf
 $(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf: $(NOTO_SANS_JP)/NotoSansJP-Regular.ttf tests/fixtures/fonts/notosansjp/PIN.json $(NOTO_SANS_JP)/OFL.txt tests/fixtures/fonts/mplus1p/MPLUS1p-Regular.ttf tests/fixtures/fonts/mplus1p/PIN.json tests/fixtures/fonts/mplus1p/OFL.txt tools/ttf2pgf.py tools/pgf_writer.py docs/cleanroom/PGF_CONVERTER_SPEC.md mk/housekeeping.mk $(call PROJECT_FONT_REMAKE,nkjpn)
 	@$(call nk_mkdir,$(PROJECT_FONT_GENERATED_DIR_PY))
@@ -243,7 +247,10 @@ compile: shader-verify $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATR
 	$(file >$(LINK_OBJECTS_RSP),$(subst \,/,$(LINK_OBJECTS)))
 	$(CC) $(CFLAGS) $(LDFLAGS) $(LINK_MAP_ARG) $(REPRODUCIBLE_LINK_FLAG) $(TITLE_LINK_FLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(TITLE_OUTPUT) \
 		@$(LINK_OBJECTS_RSP) \
-		$(LIBS)
+		$(patsubst -lSDL3,$(NK_SDL_GAME_LINK),$(LIBS))
+ifeq ($(NK_TARGET_OS)-$(SDL3_TTF_AVAILABLE),windows-yes)
+	"$(PYTHON)" tools/stage_runtime_dlls.py --target "$(BUILD_DIR)" --no-notices --refresh
+endif
 	$(ASSET_COPY_STEP)
 	@"$(PYTHON)" -c "print('Build finished: $(TITLE_OUTPUT)')"
 

@@ -386,6 +386,14 @@ require(File(vfpuTables, "PROVENANCE.json").isFile) {
     "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
 }
 
+// The launcher's fonts, music and disc list, which a release package's source/ leaves to its bin/ (#5987).
+val playerBin = File(repoRoot.parentFile, "bin")
+val playerRoot = if (repoRoot.name == "source" && File(playerBin, "assets").isDirectory) playerBin else repoRoot
+for (path in listOf("assets/music/launcher/ChillLofi.ogg", "assets/music/launcher/PROVENANCE.md",
+                    "assets/redump/redump-psp.zip", "assets/fonts/ui/manifest.json")) {
+    require(File(playerRoot, path).isFile) { "Missing $path in $playerRoot" }
+}
+
 // The project's replacement PSP fonts (#4012), which a game draws its text with when the user has
 // not imported their PSP's own: the 18 PGFs `make project-fonts` generates from the pinned sources
 // (mk/housekeeping.mk), each with its licence text (<name>-OFL.txt) and manifest (<name>.json), as
@@ -446,7 +454,7 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     dependsOn(generateProjectFonts)
     dependsOn(generateProjectNotices)
     into(bundledAssets)
-    from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
+    from(File(playerRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
     from(projectFontDir) {
         include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })
         into("app/font")
@@ -473,8 +481,9 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }
     from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }
     from(File(projectNotices, "THIRD_PARTY_NOTICES")) { into("app/assets/licenses/THIRD_PARTY_NOTICES") }
-    from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
-    from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
+    from(File(playerRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
+    from(File(playerRoot, "assets/music/launcher/PROVENANCE.md")) { into("app/assets/music/launcher") }
+    from(File(playerRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these
     // tables there, including when the PC-built library lives in a package.
     from(vfpuTables) { into("app/assets/vfpu") }
@@ -514,6 +523,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.jstar269.nakagawa"
+        testInstrumentationRunner = "io.github.jstar269.nakagawa.PickerTest"
         // API 30 (Android 11) is the supported minimum (#5129). API 29 already gave ELF TLS for
         // the runtime's _Thread_local state and Vulkan 1.1 on 64-bit devices. A title library still links for API 29
         // (tools/nk_cli.py ANDROID_TITLE_API), which every such device provides. 32-bit ABIs

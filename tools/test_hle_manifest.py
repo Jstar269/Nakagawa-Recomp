@@ -567,7 +567,8 @@ class PowerRegistrationOwnershipTests(unittest.TestCase):
         0x34F9C463, 0xFDB5BFE9, 0x478FE6F5, 0x737486F2, 0xEBD177D6, 0xD3075926,  # clock and low battery
         0xEADB1BD7, 0x3AEE7261, 0x090CCB3F, 0xEFD3C963,                          # sceKernelPower Lock/Unlock/Tick, scePowerTick
         0x04B7766E,                                                              # scePowerRegisterCallback
-        0xDFA8BAF8,                                                              # scePowerUnregisterCallback
+        0xDFA8BAF8, 0xDB9D28DD,                                                  # both spellings of UnregisterCallback
+        0xD6D016EF, 0xCA3D34C1,                                                  # scePowerLock and scePowerUnlock
         0x2085D15D, 0x1E490401, 0x0AFD0D8B, 0x87440F5E,                          # battery and power online
         0xFEE03A2F, 0xBD681969, 0xEA382A27, 0xB1A52C83, 0x9BADB3EB,              # measured clock alias, Int and Float getters (PSP-3000 6.61 oracle 2026-10-15, PSP-HLE-POWER-001)
         0xB4432BC8, 0x8EFB3FA2, 0x843FBF43,                                      # charging status, battery life time, CPU clock setter (PSP-3000 6.61, 2026-10-24)
@@ -2429,6 +2430,8 @@ class LiveManifestTests(unittest.TestCase):
                             "InitStart on",
         "h_ExtendThreadStack": "PPSSPP-derived, not PSP-measured: the first stack pointer of "
                                "sceKernelExtendThreadStack's function, and the first stack coming back after it",
+        "h_StartModule": "its library is registered by the instance uid=0x%x; %s "
+                         "(uOFW-read, not PSP-measured)",
     }
 
     def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:
@@ -2776,13 +2779,11 @@ static uint32_t h_SynthReal(CpuState *s) {
                 "0xa423a21b": ("sceNetAdhocDiscoverRequestSuspend", "0x80010086"),
                 "0xf7d13214": ("sceNetAdhocDiscoverStop", "0x80010086"),
                 "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
-                "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
+                # Both spellings now return the full tick. See the dedicated checks below.
                 # sceNetApctlDelHandler left this list once the offline Apctl handlers were
                 # modelled from PSPAutotests net/inet/offline (#4317).
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
                 "0x0bf608fb": ("sceGeRestoreContext", "0x80020002"),
-                "0xf9275d98": ("sceKernelLoadModuleBufferUsbWlan", "0x80020002"),
-                "0x72189c48": ("sceImposeSetUMDPopup", "0x80010086"),
                 "0x8c943191": ("sceImposeGetBatteryIconStatus", "0x80010086"),
                 "0xd1f59fdb": ("sceAtracStartEntry", "0x80630004"),
                 # sceMp3 entry points whose contracts are not established are refused by name.
@@ -2813,6 +2814,11 @@ static uint32_t h_SynthReal(CpuState *s) {
             [("0xa85880d0", "dedicated", "partial")],
         )
         self.assertEqual(len(fake), 2, "expected 2 fake_success registrations in the live census")
+        rows = {row["nid"]: row for row in manifest["registrations"]}
+        for nid in ("0x011f03c1", "0x029ca3b3"):
+            self.assertEqual(rows[nid]["handler"], "h_RtcGetAccumulativeTime")
+            self.assertEqual(rows[nid]["status"], "partial")
+        self.assertEqual(rows["0x72189c48"]["handler"], "h_ImposeSetUMDPopup")
 
 
 class ControlledRefusalDiagnosticTests(unittest.TestCase):
@@ -2851,8 +2857,10 @@ class MpegDirtyNotificationContractTests(unittest.TestCase):
         mpeg_src = (ROOT / "src" / "rt" / "mpeg.c").read_text(encoding="utf-8")
         self.assertIn("target.guest_buffer = buffer;", mpeg_src,
                       "mpeg_avc_decode must pass the guest buffer address to the H.264 backend")
-        self.assertIn("gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);", mpeg_src,
+        self.assertIn("gotFrame = mpeg_direct_picture(ctx, eos, &target, &info);", mpeg_src,
                       "mpeg_avc_decode must decode through the backend-neutral frame target")
+        self.assertIn("return sr_h264_frame_ex(ctx->h264, eos, target, info);", mpeg_src,
+                      "mpeg_direct_picture must hand that same target to the decoder")
         self.assertIn("if (gotFrame <= 0 && !ctx->h264Frames) {", mpeg_src,
                       "mpeg_avc_decode must scope full-buffer dirty notification strictly to clear_video_buffer")
 
@@ -3559,7 +3567,8 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001",
+                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AT3-006", "PSP-AUDIO-001", "PSP-CACHE-001",
+                "PSP-CPU-COSTS-001",
                 "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
@@ -3571,7 +3580,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
-                "PSP-GE-SAMPLE-001",
+                "PSP-GE-SAMPLE-001", "PSP-GE-SIGNAL-002",
                 "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-ASYNC-POOLS-001", "PSP-HLE-AUDIO-CHAN-001",
@@ -3589,6 +3598,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-HLE-SELFSTOP-001", "PSP-HLE-STDIO-001", "PSP-HLE-SYSPARAM-001",
                 "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002",
                 "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-UNLOAD-ARMED-001", "PSP-HLE-USER-MISC-001",
+                "PSP-HLE-UTILITY-DIALOG-003", "PSP-HLE-UTILITY-DIALOG-004",
                 "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
                 "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002", "PSP-KERNEL-001",
                 "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001",
@@ -3596,7 +3606,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
-                "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008", "PSP-SAS-009", "PSP-SAS-010",
+                "PSP-SAS-004", "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008", "PSP-SAS-009", "PSP-SAS-010",
                 "PSP-SAS-012",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",

@@ -165,6 +165,7 @@ NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
     if (size) *size = (uint64_t)info.st_size;
     return NK_ENTRY_FILE;
 }
+#endif
 
 bool nk_platform_mkdir_p(const char *path) {
     char dir[PATH_MAX];
@@ -189,7 +190,6 @@ int posix_memalign(void **out, size_t alignment, size_t bytes) {
     *out = p;
     return 0;
 }
-#endif
 #endif
 
 int nk_remove_utf8(const char *path) {

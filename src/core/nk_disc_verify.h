@@ -159,6 +159,7 @@ typedef struct {
     char sha1[NK_DISC_SHA1_HEX_CHARS + 1];
     char crc32[NK_DISC_CRC32_HEX_CHARS + 1];
     uint64_t size_bytes;
+    char stamp[65]; /* empty unless the same file version was observed before and after hashing */
 } NkDiscDigest;
 
 /* Hash a whole plain image, reading it once. callbacks (optional) report
@@ -225,7 +226,7 @@ bool nk_disc_dat_path(const char *data_root, char *out, size_t out_size);
    base_dir is the player's folder; it may end in a separator (as
    SDL_GetBasePath's does) or not. */
 bool nk_disc_bundled_dat_path(const char *base_dir, char *out, size_t out_size);
-/* Check a datafile the user chose (a .dat, or Redump's zip) and keep a copy
+/* Check the format and Redump PSP header of a .dat or zip and keep a copy
    of the .dat in their data folder, replacing an earlier import whole
    (written beside it, then renamed). From then on it takes precedence over the
    bundled list. out (optional) receives the parsed list. */

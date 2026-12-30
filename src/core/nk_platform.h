@@ -138,7 +138,7 @@ bool nk_platform_dir_usable(const char *path);
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
  * gone. An entry of any kind, a directory included, is not missing. Win32 gives the same two
  * errors for a path over MAX_PATH that is there, so such a path is asked for in the extended
- * form (#6040): not missing, though the plain file calls can't open it. */
+ * form (#6040). */
 bool nk_platform_path_missing(const char *path);
 /* Inspect the final component without following links or junctions. Callers
  * checking a relative path must inspect its parents first. MISSING is the
@@ -792,6 +792,10 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
  * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
+/* Whether the connection in use may charge for data (#5103). Android answers from its own
+ * metered flag (AppUpdate.connectionMayCharge, through JNI), and true when it can't say, so the
+ * player asks. Elsewhere false: the desktops ask nothing before a download. */
+bool nk_platform_connection_may_charge(void);
 /* Resolve the canonical per-user data directory without creating it. */
 bool nk_platform_resolve_app_data_dir(char *out_path, size_t max_len);
 /* nk_platform_get_path's folder for `type`, without creating it. */
@@ -955,12 +959,19 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
 bool nk_platform_file_clock_past(uint64_t changed);
 
 /* Whether `path` is longer than the file APIs this process uses accept, so a
- * create or open of it fails for its length alone. On Win32 that is MAX_PATH
- * (260 with the terminator; 248 for a new directory) unless the process has
- * long paths enabled; on POSIX, PATH_MAX. A caller may ask after a create or
+ * create or open of it fails for its length alone. Windows uses extended
+ * names even with long paths off. A caller may ask after a create or
  * open failed, to tell a too-long path apart from a damaged input, or before it
  * creates anything, as Bring In does for every path it would write (#3854). */
 bool nk_platform_path_exceeds_limit(const char *path, bool is_directory);
+
+/* External tools lack our path conversion. Make creates folders and the game
+ * loads libraries under its own manifest. */
+bool nk_platform_external_path_too_long(const char *path, bool build);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+void nk_platform_test_classic_limits(bool on);
+#endif
 
 /* Process handle abstraction */
 typedef struct {
@@ -1139,6 +1150,56 @@ bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
 /* App-specific external package inbox on arm64 Android, or NULL when unavailable.
  * The launcher activity sets this environment value before starting the player. */
 const char *nk_platform_android_package_inbox(void);
+
+/* Android only: the backend that defines these is nk_platform_posix.c's Android build, and only
+ * Android code calls them; other hosts declare them and never link them.
+ *
+ * One HTTPS GET through the system's own client (HttpsGet.java), for the opt-in features that
+ * connect (#5102): it follows no redirect, and sends the request line, user_agent and the
+ * client's own headers. True when an answer arrived: head, and answer, which reads the body and
+ * is closed once, on the same thread. False when no answer arrived (no connection, a TLS
+ * failure, a timeout), when go_on ended it, or when the app's HttpsGet was not found.
+ *
+ * go_on is asked on the calling thread about every NK_ANDROID_HTTPS_WAIT_MS while the call, or a
+ * read of the answer, waits for the network. False gives the request up at once, whatever the
+ * network does (#5211). It and its context are used until the answer is closed; NULL never
+ * gives up. */
+#define NK_ANDROID_HTTPS_WAIT_MS 100
+typedef struct NkAndroidHttps NkAndroidHttps;
+typedef bool (*NkAndroidHttpsGoOn)(void *context);
+typedef struct {
+    int status;
+    char location[2048];   /* Location; empty when absent or too long to keep */
+    char media_type[96];   /* Content-Type; empty when absent, "?" when too long to keep */
+    bool has_length;       /* whether the answer has a Content-Length */
+    uint64_t length;
+} NkAndroidHttpsHead;
+bool nk_platform_android_https_get(const char *url, const char *user_agent,
+                                   NkAndroidHttpsGoOn go_on, void *go_on_context,
+                                   NkAndroidHttpsHead *head, NkAndroidHttps **answer);
+/* Up to capacity bytes of the body; 0 bytes read with true at its end. False when the read
+ * failed or go_on ended it, and then no later read is made. */
+bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffer,
+                                    size_t capacity, size_t *bytes_read);
+void nk_platform_android_https_close(NkAndroidHttps *answer);
+
+/* What AppUpdate.install answered (AppUpdate.java): the system installed the update, the player
+ * was sent to the "install unknown apps" setting, the file is not this app or another certificate
+ * signed it, the player declined Android's prompt, Android refused it, or there was no launcher
+ * window to ask from, or the download changed or disappeared. The values are AppUpdate's constants. */
+enum {
+    NK_ANDROID_UPDATE_INSTALLED = 0,
+    NK_ANDROID_UPDATE_NEEDS_PERMISSION = 1,
+    NK_ANDROID_UPDATE_NOT_THIS_APP = 2,
+    NK_ANDROID_UPDATE_CANCELLED = 3,
+    NK_ANDROID_UPDATE_FAILED = 4,
+    NK_ANDROID_UPDATE_NO_WINDOW = 5,
+    NK_ANDROID_UPDATE_CHANGED = 6,
+    NK_ANDROID_UPDATE_MISSING = 7
+};
+/* Android only, as above: hands the APK at apk_path to the system installer and waits for its
+ * answer, one of the values above. On the update's own thread, never the UI's. */
+int nk_platform_android_install_update(const char *apk_path, const char *expected_sha256);
 
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
@@ -1340,7 +1401,7 @@ typedef struct {
     const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
     const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
     const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
-    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
+    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv", "handheld" or "touch" */
 } NkDeviceFacts;
 
 /* True when fact, its trailing whitespace ignored, is exactly word. */
@@ -1356,7 +1417,7 @@ static inline bool nk_device_fact_is(const char *fact, const char *word) {
 
 /* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
    Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
-   Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
+   Android device a TV or handheld when the launcher says so, else a phone or tablet; anything else unknown.
    Trailing whitespace in a fact is ignored, as /sys files end with a newline. Inline, so a
    harness that builds one platform file alone links nothing more. */
 static inline int nk_device_form_from(const NkDeviceFacts *facts) {
@@ -1373,7 +1434,9 @@ static inline int nk_device_form_from(const NkDeviceFacts *facts) {
             }
             return NK_DEVICE_DESKTOP;
         case NK_HOST_ANDROID:
-            return nk_device_fact_is(facts->android_form, "tv") ? NK_DEVICE_TV : NK_DEVICE_PHONE_OR_TABLET;
+            if (nk_device_fact_is(facts->android_form, "tv")) return NK_DEVICE_TV;
+            if (nk_device_fact_is(facts->android_form, "handheld")) return NK_DEVICE_HANDHELD;
+            return NK_DEVICE_PHONE_OR_TABLET;
         default:
             return NK_DEVICE_UNKNOWN;
     }
@@ -1391,6 +1454,10 @@ static inline const char *nk_device_form_name(int form) {
 }
 
 NkDeviceForm nk_platform_device_form(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_device_form answers this NkDeviceForm; -1 ends it. */
+void nk_platform_test_set_device_form(int form);
+#endif
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
@@ -1486,6 +1553,8 @@ size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* Makes `os_error` the last one again, for a caller that reads it after a clean-up of its own. */
+void nk_platform_set_last_os_error(int os_error);
 /* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
    GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
    leaves an older error in place. */
@@ -1505,6 +1574,9 @@ bool nk_platform_os_error_is_held(int os_error);
 bool nk_platform_os_error_is_open_elsewhere(int os_error);
 /* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
 void nk_platform_pause(unsigned int milliseconds);
+/* Whether it says that this account may not use the file or folder, or that it is on something
+   that cannot be written. On Windows a folder opened as a file gives the same code. */
+bool nk_platform_os_error_is_denied(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

@@ -746,6 +746,7 @@ typedef struct {
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
     bool build_unavailable;
+    bool builds_when_added;         /* the game joins the build queue by itself (#4009) */
     /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
     const char *import_line;
 } PlayerUiDiscModel;
@@ -849,6 +850,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE,
     PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES,
+    PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED, /* Build tools and cache: Build games when added (#4009) */
     PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES,
     PLAYER_UI_SETTINGS_KEEP_TOOLS,         /* the removal check, back to build tools and cache */
     PLAYER_UI_SETTINGS_OPEN_FONTS,         /* Settings > PSP fonts */
@@ -920,6 +922,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, /* asks first while unlocks are not sent yet */
     PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,     /* Settings > Online and developer (#2632) */
     PLAYER_UI_SETTINGS_REFRESH_COVER_ART,    /* Settings > Build tools and cache (#2632) */
+    PLAYER_UI_SETTINGS_IMPORT_DISC_LIST,
+    PLAYER_UI_SETTINGS_RESET_DISC_LIST,
     PLAYER_UI_SETTINGS_OPEN_STEAM_ART,       /* Steam artwork's page (#2810) */
     PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,   /* its API key: the editor, masked */
     PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY,   /* the editor's Done: the player takes the key */
@@ -1161,6 +1165,7 @@ typedef struct {
     const char *preset_notice;
     /* Build tools and cache: builds share compiled system libraries (#1306) */
     bool share_system_libraries;
+    bool build_when_added;          /* a game just added joins the build queue (#4009) */
     const char *build_speed;        /* "Background", "Balanced" or "Fastest" */
     const char *build_speed_sentence;   /* what that speed does, one sentence */
     /* Updates (VIEW_UPDATES): what the last step found, in words */
@@ -1198,7 +1203,12 @@ typedef struct {
     const char *steam_art_key_note;  /* where the key is kept, or what went wrong with it */
     const char *shared_cache_size;
     const char *tools_size;
+    bool tools_packed;           /* this copy unpacks its tools again (#4266) */
     const char *cover_art_cache_size;
+    bool disc_list_imported;
+    const char *disc_list_date;
+    size_t disc_list_count;
+    const char *disc_list_note;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
@@ -1225,6 +1235,8 @@ typedef struct {
     bool update_has_zip;
     bool update_can_download;       /* this host's release file, checkable, on a host that offers Download */
     bool update_download_only;      /* no Install on this host: the downloaded file's folder is offered */
+    const char *update_install_wait;   /* why Install can't be chosen yet (player_update_install_blocker), or NULL */
+    bool update_charge_question;    /* Download asked first: the connection may charge for data (#5103) */
     bool update_unverifiable;       /* this build lacks the update-signing keys */
     bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */
@@ -1595,6 +1607,10 @@ typedef struct {
 typedef struct {
     bool in_progress;
     bool asking_cancel;
+    /* The ZIP's own packed tools are unpacked, not downloaded (#4266): one bar, no single items. */
+    bool unpacking;
+    /* Only the problem report page waits for it, so no build starts afterwards. */
+    bool report_only;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
     bool go_offline;            /* the card says so and Download is off (#4959) */
@@ -1917,6 +1933,7 @@ enum {
     PLAYER_UI_ID_UPDATE_INSTALL = 0x4525u,
     PLAYER_UI_ID_UPDATE_FOLDER = 0x4526u,
     PLAYER_UI_ID_UPDATE_PAGE = 0x4527u,
+    PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY = 0x4536u,    /* the charge question's Download (#5103) */
     PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.1 is out" on the library */
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
@@ -2020,6 +2037,7 @@ enum {
     PLAYER_UI_ID_ONLINE_CHECK_START = 0x45C3u,        /* its page: CHECK NOW, or CANCEL */
     PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C4u,       /* Settings > Online: Play with PSP and PPSSPP players */
     PLAYER_UI_ID_SETTINGS_GO_OFFLINE = 0x45E4u,       /* Settings > Online: Go offline (#4959) */
+    PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED = 0x45E5u, /* Build tools and cache: Build games when added */
     PLAYER_UI_ID_SETTINGS_MOVE_SHOW = 0x45F0u,
     PLAYER_UI_ID_SETTINGS_MOVE_NEXT = 0x45F1u,
     PLAYER_UI_ID_SETTINGS_MOVE_USE = 0x45F2u,
@@ -2106,6 +2124,8 @@ enum {
 /* Disc verification's controls and lines, in PLAYER_UI_ID_DISC_VERIFY_BASE's family. */
 #define PLAYER_UI_ID_DISC_VERIFY_CANCEL ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x01u))
 #define PLAYER_UI_ID_DISC_VERIFY_HIDE ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x02u))
+#define PLAYER_UI_ID_DISC_LIST_IMPORT ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x03u))
+#define PLAYER_UI_ID_DISC_LIST_RESET ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x04u))
 #define PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x10u))
 
 #define PLAYER_UI_ID_CONTROLLER_BUTTON(control) \
@@ -2559,7 +2579,7 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
 #define PLAYER_UI_QUEUE_ROW_CAP 4u
 typedef struct {
     const char *title;          /* the game's name */
-    const char *status;         /* "Building 40%", "Next", "Waiting" */
+    const char *status;         /* "Building 40%", "Checking the disc", "Next", "Waiting" */
     size_t title_index;         /* its library index, for the row's actions */
     bool building;              /* the one building: no Up, Down or Remove */
     bool can_move_up;
@@ -2573,6 +2593,7 @@ typedef struct {
     size_t total;               /* games waiting or building */
     bool paused;                /* a build could not start: Resume goes on */
     bool tools_cancelled;       /* the first game's build tools request was cancelled */
+    bool tools_packed;          /* that was the unpacking of this copy's own tools (#4266) */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
     NkHostKind host;            /* as PlayerUiLibraryModel.host */

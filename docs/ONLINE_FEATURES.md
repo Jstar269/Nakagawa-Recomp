@@ -96,9 +96,10 @@ nothing in the launcher or in a game connects, listens or sends, on the internet
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
-version. Check and Download work on Windows and, through the system's libcurl, on Linux; Install works on Windows
-and, through the system's tar, on Linux x86-64 (all three Experimental on Linux until run on a real Linux
-desktop). Elsewhere the player says so and points to the release page. It
+version. Check and Download work on Windows, through the system's libcurl on Linux, and through the system's own
+HTTPS client on Android; Install works on Windows, through the system's tar on Linux x86-64, and through the system
+installer on Android (Experimental on Linux until run on a real Linux desktop, and on Android until run on a
+device). Elsewhere the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
@@ -111,14 +112,13 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
-- **The question** "Tell me when a newer version is out?" (#5840) is asked once. The setup asks it in its UPDATES
+- **The question** "Tell me when a newer version is out?" (#5840) is asked once. Desktop setup asks it in its UPDATES
   step. A player whom the setup has not asked gets it on the library, after the nickname prompt, but never in the run
   that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
   Settings." Yes turns Check at start on and checks right away. No, Back and closing the window leave it off. Nothing
   connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
-  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
-  (Android).
+  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates.
 - **When a game starts with Online play on** (#5839) the player makes the same request, unless any check ran in
   the last hour while Nakagawa was open. Everyone in an online room needs the same version, so a newer one is
   offered before the game starts: **Update** opens Settings > Updates, or the release page where this copy can't
@@ -141,9 +141,8 @@ already are.
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The release file for this system (the
-  Windows ZIP, or the Linux archive) is
-  fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
-  digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
+  Windows ZIP, Linux archive or Android APK) is fetched only after that, and kept only if its SHA-256 matches
+  the signed checksum and GitHub's digest when present. On desktop, Install unpacks it into a new folder. Nothing is
   replaced and nothing runs on its own. Install hashes the file again first; on Windows it holds the ZIP open
   so that nothing can change it until it is unpacked.
 - **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
@@ -164,15 +163,29 @@ already are.
   links, a file written through a link, a tree nested 32 folders deep, a setuid player owned by another
   user, installed as a user namespace's root where the host allows one) with the system's own tar:
   `test_linux_install` in `tests/native/test_update_check.c`.
+- **Android (Experimental, #5102 parts 4 and 5).** The same check and download run over `HttpsURLConnection`
+  (`HttpsGet.java`, reached from `package_builder.c` through JNI): one anonymous request per hop, no redirects
+  followed by Java, the same host rule as Windows. A canceled request ends within about a tenth of a second, also
+  while the network holds it (#5211). The verified asset is the release's
+  `nakagawa-recomp-<version>-android-arm64.apk`. On a connection Android calls metered, or can't tell about,
+  DOWNLOAD first asks "This connection may charge for data. Download the update anyway?" and CANCEL fetches nothing
+  (#5103). INSTALL hands it to the system installer through a
+  `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
+  Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
+  Nakagawa to install apps. Refusing it, or canceling Android's prompt, leaves the app as it is and keeps the checked
+  APK for another **Install**. A file that changed since it was checked, or isn't this app, is refused; a changed one
+  is deleted, and the page offers **Download** again.
+  Android 11 closes an app that gets this permission, so the card says what to do then. Android ends the whole app to
+  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs. The
+  new version removes the APK it was installed from when it starts.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
-  without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
-  [#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743).
+  without both can check for updates but cannot download or install them. Both keys are in the tree since v0.1.0.
 - A build without the keys, a release without a signature, and a signature that does not verify all fail
   closed: no download and a plain card. The card links to the release page, except when the signature is
   wrong or made with an unknown key, the file does not match its SHA-256, or the signed checksum and GitHub's
   own disagree. After one of these four the player offers no release page for that release until a download of
-  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the ZIP, whose name
+  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the file, whose name
   carries the version, so an older signed checksum served for a newer release is refused. The ZIP itself carries no
   build-provenance attestation; the files in it do.
 
@@ -644,9 +657,10 @@ default 10000).
     The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
     run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
     not PSP-measured) and finish with result 0 once the console is in the group; with Online play and Local play
-    both off, or for an access point action, the dialog is refused by name and finishes cancelled. Game Sharing is
-    refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
-    system id (type 2) stops the run, since it would send a program from the game disc to another console
+    both off, or for an access point action, the dialog is refused by name and finishes cancelled.
+    Neither switch turns on Game Sharing. Nakagawa never sends a program from your disc to another PSP.
+    The dialog ends with a communication error (`0x80110703`).
+    A call to `sceNetAdhocctlInit` with the Game Sharing ID (type 2) stops the game
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
     refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
@@ -931,6 +945,17 @@ request. A failure is one sentence that says what to do, with its code small und
 [**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
 **Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
 
+### Two processes on loopback
+
+Run `hle_thread_selftest.exe --adhoc-two-process` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
+Two processes use the test relay, then the Local play host, on `127.0.0.1`. Each sends eight numbered PDP
+packets and echoes the other player's packets. Each logs counts and the time from its first send to the echo
+of its end marker. There is no speed target.
+
+In the loss test the relay drops every fourth numbered packet from each sender, counting requests and echoes together.
+Both players must report gaps. In a separate run the Local play host leaves after four echoes. The other player
+must get `DISCONNECTED` (`0x8041070c`) from `sceNetAdhocPdpRecv`. These are host tests with synthetic data.
+
 ### Offline timing test
 
 Run `hle_thread_selftest.exe --adhoc-timing` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
@@ -1029,8 +1054,9 @@ cover art again before release.
    **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
    the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
    the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give
-   it a libcurl of their own and send nothing. Not built: Android's client, which plugs into the same rule
-   (`package_http_open_following`).
+   it a libcurl of their own and send nothing. **Built** on Android (Experimental, #5102): `HttpsURLConnection`
+   behind JNI (`HttpsGet.java`), plugged into the same rule (`package_http_open_following`), GET only as on Linux.
+   Not built: macOS, where the player has no HTTPS transport.
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
    `tests/native/test_player_ui.py`, on recorded and synthetic answers, never the internet.

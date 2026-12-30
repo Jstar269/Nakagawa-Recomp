@@ -104,7 +104,7 @@ static uint32_t fuzz_pick(uint32_t low, uint32_t high) {
 }
 
 static void write_file_bytes(const char *path, const void *data, size_t size) {
-    FILE *f = fopen(path, "wb");
+    FILE *f = nk_fopen_utf8(path, "wb");
     assert(f != NULL);
     if (size > 0) {
         assert(fwrite(data, 1, size, f) == size);
@@ -1320,7 +1320,7 @@ static void fuzz_sha_finish(NkSha256 *ctx, char out[65]) {
 static void fuzz_sha_file(const char *path, char out[65]) {
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    FILE *file = fopen(path, "rb");
+    FILE *file = nk_fopen_utf8(path, "rb");
     assert(file != NULL);
     uint8_t buffer[4096];
     size_t count;
@@ -1708,11 +1708,6 @@ static void test_fuzz_package_at(const char *root, unsigned iters, bool over_pat
         assert(initial_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE);
         assert(strstr(reason, "Package paths exceed the player path limit.") != NULL);
         assert(info.package_root[0] == '\0');
-        remove(package_path);
-        remove(report_path);
-        remove(completion_path);
-        remove(executable_path);
-        remove(image_path);
         printf("[FUZZ] Package past the player path limit is named as that\n");
         return;
     }
@@ -1846,6 +1841,7 @@ static void test_fuzz_package(unsigned iters) {
         return;
     }
     test_fuzz_package_at(long_root, 0u, true);
+    (void)nk_platform_remove_tree(SR_SELFTEST_BUILD_ROOT "/fuzz_package_long", NULL);
 }
 
 /* -----------------------------------------------------------------------------

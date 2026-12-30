@@ -12,6 +12,7 @@
 #include "nk_platform.h"
 #include "nk_zip.h"
 #include "nk_ui_widgets.h"
+#include "nk_ui_text.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -22,6 +23,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>  /* SetCurrentProcessExplicitAppUserModelID */
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.gaming.input.h>
 #endif
 
 #if defined(__ANDROID__)
@@ -48,6 +52,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
     static const SDL_DialogFileFilter cheat_db_filters[] = {
         { "CWCheat database (*.db, *.ini)", "db;ini" },
         { "All Files (*.*)", "*" }
+    };
+    static const SDL_DialogFileFilter disc_list_filters[] = {
+        { NK_UI_STR(SETTINGS_DISC_FILE), "dat;zip" }
     };
     static const SDL_DialogFileFilter apk_filters[] = {
         { "Android app (*.apk)", "apk" }
@@ -77,6 +84,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, true);
     } else if (what == PLAYER_HOST_PICK_CHEAT_DB) {
         SDL_ShowOpenFileDialog(callback, userdata, window, cheat_db_filters, 2,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_DISC_LIST) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, disc_list_filters, 1,
                                start_folder, false);
     } else if (what == PLAYER_HOST_PICK_APK) {
         SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,
@@ -234,6 +244,101 @@ void player_host_set_window_icon(SDL_Window *window) {
 #endif
 }
 
+#if defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* The virtual XInput pad in player_ui_test.c. Windows takes two polls to list it. */
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    static unsigned polls;
+    if (!cap || ++polls <= 2) return 0;
+    vendors[0] = 0x045e;
+    products[0] = 0x0b00;
+    return 1;
+}
+
+void player_host_close_controllers(void) {}
+#elif defined(_WIN32) || defined(_WIN64)
+/* The first list can be empty. Keep the factory alive between reads, but get a
+   fresh view every time. Only the thread running the event loop uses it. */
+static HMODULE s_combase;
+static void (WINAPI *s_ro_uninitialize)(void);
+static __x_ABI_CWindows_CGaming_CInput_CIRawGameControllerStatics *s_controllers;
+
+void player_host_close_controllers(void) {
+    if (s_controllers) s_controllers->lpVtbl->Release(s_controllers);
+    if (s_ro_uninitialize) s_ro_uninitialize();
+    if (s_combase) FreeLibrary(s_combase);
+    s_controllers = NULL;
+    s_ro_uninitialize = NULL;
+    s_combase = NULL;
+}
+
+/* Load WinRT only when needed so a host without it can still start. */
+static bool player_host_combase_export(const char *name, void *out, size_t size) {
+    FARPROC proc = GetProcAddress(s_combase, name);
+    if (!proc || size != sizeof(proc)) return false;
+    memcpy(out, &proc, size);
+    return true;
+}
+
+static bool player_host_open_controllers(void) {
+    /* IID_IRawGameControllerStatics from windows.gaming.input.h. */
+    static const IID iid = {0xeb8d0792, 0xe95a, 0x4b19,
+                            {0xaf, 0xc7, 0x0a, 0x59, 0xf8, 0xbf, 0x75, 0x9e}};
+    static const WCHAR class_name[] = L"Windows.Gaming.Input.RawGameController";
+    HRESULT (WINAPI *init)(RO_INIT_TYPE);
+    void (WINAPI *uninit)(void);
+    HRESULT (WINAPI *factory)(HSTRING, REFIID, void **);
+    HRESULT (WINAPI *reference)(PCWSTR, UINT32, HSTRING_HEADER *, HSTRING *);
+    HSTRING_HEADER header;
+    HSTRING name = NULL;
+    if (s_combase) return s_controllers != NULL;
+    s_combase = LoadLibraryExW(L"combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!s_combase ||
+        !player_host_combase_export("RoInitialize", &init, sizeof(init)) ||
+        !player_host_combase_export("RoUninitialize", &uninit, sizeof(uninit)) ||
+        !player_host_combase_export("RoGetActivationFactory", &factory, sizeof(factory)) ||
+        !player_host_combase_export("WindowsCreateStringReference", &reference, sizeof(reference)))
+        return false;
+    /* Keep SDL's apartment and balance only our own initialization. */
+    HRESULT result = init(RO_INIT_SINGLETHREADED);
+    if (result == RPC_E_CHANGED_MODE) result = init(RO_INIT_MULTITHREADED);
+    if (FAILED(result)) return false;
+    s_ro_uninitialize = uninit;
+    return SUCCEEDED(reference(class_name, ARRAYSIZE(class_name) - 1, &header, &name)) &&
+           SUCCEEDED(factory(name, &iid, (void **)&s_controllers)) && s_controllers;
+}
+
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    __FIVectorView_1_Windows__CGaming__CInput__CRawGameController *list = NULL;
+    unsigned count = 0;
+    if (!vendors || !products || !cap || !player_host_open_controllers()) return 0;
+    if (FAILED(s_controllers->lpVtbl->get_RawGameControllers(s_controllers, &list)) || !list)
+        return 0;
+    /* A missing entry could be a second Microsoft pad. Never use a partial list. */
+    if (FAILED(list->lpVtbl->get_Size(list, &count)) || count > cap) count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        __x_ABI_CWindows_CGaming_CInput_CIRawGameController *pad = NULL;
+        if (FAILED(list->lpVtbl->GetAt(list, i, &pad)) || !pad) {
+            count = 0;
+            break;
+        }
+        if (FAILED(pad->lpVtbl->get_HardwareVendorId(pad, &vendors[i])) ||
+            FAILED(pad->lpVtbl->get_HardwareProductId(pad, &products[i]))) count = 0;
+        pad->lpVtbl->Release(pad);
+    }
+    list->lpVtbl->Release(list);
+    return count;
+}
+#else
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    (void)vendors;
+    (void)products;
+    (void)cap;
+    return 0;
+}
+
+void player_host_close_controllers(void) {}
+#endif
+
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path) {
     if (!renderer || !path) return false;
     SDL_Surface *pixels = SDL_RenderReadPixels(renderer, NULL);
@@ -315,8 +420,8 @@ static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize
 }
 
 /* The name and size the document's provider gives, NULL and *size unchanged when it gives none.
- * *refused: 0, or why the address cannot be a Java string (EILSEQ or ENOMEM, as
- * nk_platform_android_new_string says), so nothing may pass it on to Java (#5130). */
+ * *refused: 0, a lost read grant (EACCES), or why the address cannot be a Java string
+ * (EILSEQ or ENOMEM). In all three cases SDL must not try the address again. */
 static char *player_host_document_metadata(const char *uri, int64_t *size, int *refused) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     if (!env || (*env)->PushLocalFrame(env, 8) != JNI_OK) {
@@ -334,6 +439,7 @@ static char *player_host_document_metadata(const char *uri, int64_t *size, int *
     jobjectArray metadata = document
         ? (jobjectArray)(*env)->CallObjectMethod(env, activity, query, document) : NULL;
     char *name = NULL;
+    if (document && !metadata && !(*env)->ExceptionCheck(env)) *refused = EACCES;
     if (!(*env)->ExceptionCheck(env) && metadata) {
         name = player_host_metadata_text(env, metadata, 0);
         if (!(*env)->ExceptionCheck(env)) {
@@ -404,8 +510,12 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     name = player_host_document_metadata(uri, &size, &refused);
     if (refused) {   /* SDL_IOFromFile would hand the same text to Java */
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa could not open the picked file (%s).",
-                     refused == ENOMEM ? "not enough memory" : "its address is not valid text");
+            if (refused == EACCES) {
+                snprintf(error, error_size, "Nakagawa could not open the picked file.");
+            } else {
+                snprintf(error, error_size, "Nakagawa could not open the picked file (%s).",
+                         refused == ENOMEM ? "not enough memory" : "its address is not valid text");
+            }
         }
         return false;
     }

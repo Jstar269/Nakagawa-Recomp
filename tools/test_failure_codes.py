@@ -193,6 +193,7 @@ PLAYER_NOT_CODES = {
     "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
+    "RELEASE_BUILD_DISC",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -434,6 +435,12 @@ class DecryptTests(unittest.TestCase):
         self.assertLessEqual(set(exits.values()), codes_in("decrypt"))
         self.assertIsNone(decrypt_tool.status_code(0))
         self.assertEqual(decrypt_tool.status_code(2), "INTERNAL_ERROR")
+
+    def test_the_key_file_message_uses_the_registered_code(self) -> None:
+        """#5059: load_keys prints its own line, so the check of print_diagnostic never saw it."""
+        emitted = set(re.findall(r'"([A-Z_]+) %s\\n"', _c_function("src/core/nk_decrypt_main.c", "load_keys")))
+        self.assertIn("KEY_FILE_INVALID", emitted)
+        self.assertLessEqual(emitted, codes_in("decrypt"))
 
 
 class DiscTests(unittest.TestCase):
@@ -1099,13 +1106,13 @@ def _cards_without_a_step(text: str, ui_text: dict[str, str]) -> dict[tuple[str,
 _CARD_STEP_ELSEWHERE = {
     ("player_app_launch_finish", "block.code"):
         "nk_launch_describe_spawn_block says what to check, whom to ask and where to report",
-    ("player_app_start_package_build_view", "block.code"):
+    ("player_app_run_package_build", "block.code"):
         "nk_launch_describe_spawn_block, as above",
     ("player_python_blocked", "block.code"):
         "nk_launch_describe_spawn_block, as above",
-    ("player_app_start_package_build_view", "BUILD_TOOLCHAIN_MISSING"):
+    ("player_app_run_package_build", "BUILD_TOOLCHAIN_MISSING"):
         "package_builder_toolchain_missing names what to install",
-    ("player_app_start_package_build_view", "DATA_DIR_UNAVAILABLE"):
+    ("player_build_places", "DATA_DIR_UNAVAILABLE"):
         "player_data_dir_unavailable_text says what to set or how to start Nakagawa",
     ("player_app_open_prerequisite_about", "DATA_DIR_UNAVAILABLE"):
         "player_data_dir_unavailable_text, as above",
@@ -1536,12 +1543,13 @@ STOPS_WITHOUT_EVENT = {
         "HLE_BOUNDARY_STOP", "adhocctl-handler-fault", "matching-handler-fault",
     },
     "a developer's switch or script was refused, or ended the run as it was asked to": {
-        "DRIVER_EXPECT_U32", "GE_CAPTURE",
+        "DIRECTSTATE_LOAD_REFUSED", "DIRECTSTATE_REFUSED", "DRIVER_EXPECT_U32", "GE_CAPTURE",
         "INTERP_FLOOR_STOP",   # SR_STOP_AT_FLOOR
         "LOADSTATE_REFUSED", "LOADSTATE_STOPPED",
         "PORT_CHECK_UNAVAILABLE", "PORT_WROTE_GUEST_MEMORY",   # make NK_PORT_CHECK=1, a port author's build
         "REPLAY_REFUSED", "ROUTE_FAIL", "SAVESTATE_REFUSED", "SR_COSIM_FATAL", "SR_DEBUG_COMMANDS",
-        "SR_DETERMINISTIC_CLOCK", "SR_DETERMINISTIC_SLICE_US", "SR_FBDUMP", "SR_NOVBPACE", "SR_PAUSE_SCRIPT",
+        "SR_DETERMINISTIC_CLOCK", "SR_DETERMINISTIC_SLICE_US", "SR_DIRECT_STATE", "SR_DIRECT_STATE_IMAGE",
+        "SR_FBDUMP", "SR_NOVBPACE", "SR_PAUSE_SCRIPT",
         "SR_REPLAY_CHECKPOINTS", "SR_REPLAY_CHECKPOINT_EVERY", "SR_SAMPLE_SPEC", "SR_SAVESTATE_AT",
         "STALE_CODE_DETECT",
     },

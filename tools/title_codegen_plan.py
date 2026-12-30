@@ -177,6 +177,35 @@ def available_physical_memory() -> int | None:
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["vm_stat"], capture_output=True, text=True, check=False, timeout=5
+            )
+            if proc.returncode == 0 and proc.stdout:
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                m_page = re.search(r"page size of (\d+) bytes", proc.stdout)
+                if m_page:
+                    page_size = int(m_page.group(1))
+                reclaimable_keys = (
+                    "Pages free:",
+                    "Pages inactive:",
+                    "Pages speculative:",
+                    "Pages purgeable:",
+                )
+                pages = 0
+                found_any = False
+                for line in proc.stdout.splitlines():
+                    for key in reclaimable_keys:
+                        if line.startswith(key):
+                            val = line[len(key):].strip().rstrip(".")
+                            if val.isdigit():
+                                pages += int(val)
+                                found_any = True
+                if found_any and page_size > 0:
+                    return pages * page_size
+        except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+            pass
     try:
         return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, OSError, ValueError):
@@ -1694,6 +1723,30 @@ def _version_identity(executable: str, label: str) -> tuple[str, str]:
     return Path(executable.replace("\\", "/")).name, first_line
 
 
+def find_make(make_command: str | None = None, path: str | None = None) -> str:
+    """The Make program a build runs: `make_command`, or this system's own GNU Make on `path`.
+
+    macOS ships GNU Make 3.81 as `make` and Homebrew installs a current one as `gmake`, so a
+    Mac takes `gmake` first and refuses a Make the Makefile would stop on.
+    """
+    default = "mingw32-make" if os.name == "nt" else "make"
+    names = [make_command or default]
+    if make_command is None and sys.platform == "darwin":
+        names.insert(0, "gmake")
+    executable = next((found for name in names if (found := shutil.which(name, path=path))), None)
+    hint = "; install Homebrew GNU Make with: brew install make (provides gmake)" if len(names) > 1 else ""
+    if executable is None:
+        raise PackageRouteError(
+            "PACKAGE_TOOLCHAIN_MISSING", f"{names[-1]} is not available on PATH{hint}")
+    if len(names) > 1:
+        version = re.match(r"GNU Make (\d+)\.\d+", _version_identity(executable, "Make")[1])
+        if version and int(version.group(1)) < 4:
+            raise PackageRouteError(
+                "PACKAGE_TOOLCHAIN_MISSING",
+                f"GNU Make 4.0 or newer is required (found {version.group()} at {executable}){hint}")
+    return executable
+
+
 def _selected_guest_modules(
     manifest: dict[str, Any], selected_optional: set[str]
 ) -> list[dict[str, Any]]:
@@ -2104,14 +2157,15 @@ def _required_local_assets(
                 "name": "SDL3.dll",
                 "required": True,
                 "bundled": (output_dir / "SDL3.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
+                # Only a title built with text support needs it (src/core/nk_sdl_startup_win32.c, #6168).
                 "kind": "host-runtime-library",
                 "name": "SDL3_ttf.dll",
                 "required": False,
                 "bundled": (output_dir / "SDL3_ttf.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
                 "kind": "host-runtime-library",
@@ -3012,15 +3066,14 @@ def build_package(
                 "output-dir contains build-report.json without its matching package.json",
             )
 
-        make_name = make_command or ("mingw32-make" if os.name == "nt" else "make")
         make_root = _plain_name(ROOT)
-        make_executable = shutil.which(make_name)
-        if make_executable is None:
-            raise PackageRouteError(
-                "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH"
-            )
-        make_executable = _plain_program(make_executable)
-        cc_name = os.environ.get("CC", "gcc" if target == "host" else "")
+        make_executable = _plain_program(find_make(make_command))
+        default_cc = (
+            ("gcc" if shutil.which("gcc") else "clang")
+            if target == "host" and sys.platform == "darwin"
+            else ("gcc" if target == "host" else "")
+        )
+        cc_name = os.environ.get("CC", default_cc)
         if not cc_name:
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING",
@@ -3040,6 +3093,12 @@ def build_package(
                 raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", str(exc)) from exc
         make_display_name, make_identity = _version_identity(make_executable, "Make")
         cc_display_name, cc_identity = _version_identity(cc_executable, "C compiler")
+        if target == "host" and _linux_host():
+            import nk_doctor_checks
+
+            for code, banner in (("TOOL_MAKE", make_identity), ("TOOL_GCC", cc_identity)):
+                if gap := nk_doctor_checks.linux_tool_version_gap(code, banner):
+                    raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", gap)
         try:
             cache_key, cache_options, tool_digests = _cache_key_for_build(
                 input_hashes=input_hashes,
@@ -3335,7 +3394,6 @@ def build_package(
         backends_mode = "public"
         backend_limits = [
             "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)",
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
         ]
         from package_notices import runtime_source_commit
         # The runtime source commit as the install record (or the checkout) records
@@ -3456,7 +3514,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--module-dir", type=Path)
     parser.add_argument("--psp-header", type=Path)
     parser.add_argument("--title-input-identity-file", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--make-command", help="Make executable (default: mingw32-make on Windows, make elsewhere)")
+    parser.add_argument("--make-command", help="Make executable (default: mingw32-make on Windows, "
+                        "gmake then make on macOS, make elsewhere)")
     parser.add_argument(
         "--target", choices=PACKAGE_TARGETS, default=None,
         help="system the package runs on: host, or android for the shared library "

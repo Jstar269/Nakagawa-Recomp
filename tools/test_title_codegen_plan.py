@@ -503,6 +503,53 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertEqual(title_codegen_plan._largest_generated_unit(build, "g"), 50)
             self.assertEqual(title_codegen_plan._largest_generated_unit(build / "none", "g"), 0)
 
+    def test_a_mac_reads_its_free_memory_from_vm_stat(self) -> None:
+        """macOS has no /proc/meminfo and no SC_AVPHYS_PAGES (#3390)."""
+        report = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  "Pages free:                               100.\n"
+                  "Pages active:                            9000.\n"
+                  "Pages inactive:                            20.\n"
+                  "Pages speculative:                          3.\n"
+                  "Pages wired down:                        5000.\n"
+                  "Pages purgeable:                            4.\n")
+        answers = ((subprocess.CompletedProcess(["vm_stat"], 0, report, ""), 127 * 16384),
+                   (subprocess.CompletedProcess(["vm_stat"], 1, "", "no"), None))
+        for answer, expected in answers:
+            with self.subTest(returncode=answer.returncode), \
+                    mock.patch.object(title_codegen_plan.sys, "platform", "darwin"), \
+                    mock.patch("builtins.open", side_effect=FileNotFoundError), \
+                    mock.patch.object(title_codegen_plan.os, "sysconf", create=True,
+                                      side_effect=lambda name: {"SC_PAGE_SIZE": 4096}.get(name) or int(name)), \
+                    mock.patch.object(title_codegen_plan.subprocess, "run", return_value=answer):
+                self.assertEqual(title_codegen_plan.available_physical_memory(), expected)
+
+    def test_a_mac_builds_with_homebrew_make(self) -> None:
+        """macOS ships GNU Make 3.81 as `make`; Homebrew's current one is `gmake` (#3390)."""
+        versions = {"/brew/gmake": "GNU Make 4.4.1", "/usr/make": "GNU Make 3.81"}
+
+        def find(tools: dict[str, str], command: str | None = None) -> str:
+            with mock.patch.object(title_codegen_plan.sys, "platform", "darwin"), \
+                    mock.patch.object(title_codegen_plan.shutil, "which",
+                                      side_effect=lambda name, path=None: tools.get(name)), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      side_effect=lambda tool, _label: (tool, versions[tool])):
+                result = title_codegen_plan.find_make(command)
+            assert isinstance(result, str)
+            return result
+
+        # The name find_make falls back to on the computer that runs this test.
+        own = "mingw32-make" if os.name == "nt" else "make"
+        self.assertEqual(find({"gmake": "/brew/gmake", own: "/usr/make"}), "/brew/gmake")
+        self.assertEqual(find({"make": "/usr/make"}, "make"), "/usr/make")
+        for tools, found in (({own: "/usr/make"}, "found GNU Make 3.81 at /usr/make"),
+                             ({}, "is not available on PATH")):
+            with self.subTest(tools=tools), \
+                    self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
+                find(tools)
+            self.assertEqual(refused.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
+            self.assertIn(found, str(refused.exception))
+            self.assertIn("brew install make", str(refused.exception))
+
     def test_host_package_build_jobs_reads_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"NK_PACKAGE_JOBS": "3"}):
             self.assertEqual(title_codegen_plan._host_package_build_jobs()[0], 3)
@@ -1235,7 +1282,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                                       side_effect=generate),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
                                       return_value=({"key": "synthetic"}, {}, {})),                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")),                     mock.patch.object(title_codegen_plan.shutil, "which",
-                                      side_effect=lambda name: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
+                                      side_effect=lambda name, **_kwargs: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
                                       return_value=16 * gib),                     mock.patch.object(title_codegen_plan.os, "process_cpu_count",
                                       return_value=24),                     mock.patch.object(title_codegen_plan, "_run_compile_phase",
                                       side_effect=record_compile),                     contextlib.redirect_stdout(captured):
@@ -1308,7 +1355,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")), \
                     mock.patch.object(title_codegen_plan.shutil, "which",
-                                      side_effect=lambda name: f"/fake/{name}"), \
+                                      side_effect=lambda name, **_kwargs: f"/fake/{name}"), \
                     mock.patch.object(title_codegen_plan, "_run_compile_phase",
                                       side_effect=fake_compile), \
                     mock.patch.object(package_cache, "cache_metadata",
@@ -2388,6 +2435,33 @@ class WorkFolderTests(unittest.TestCase):
         self.assertFalse(title_codegen_plan._make_unsafe(seen[0].as_posix()))
         self.assertFalse(seen[0].parent.exists())
         self.assertEqual(self.notes(data), [])
+
+    def test_linux_package_refuses_old_tools_before_codegen(self) -> None:
+        # docs/SETUP.md. Reaching the cache lookup means both tools passed preflight.
+        reached_cache = title_codegen_plan.PackageRouteError("CACHE_PROBE", "reached cache")
+        manifest = ROOT / "assets" / "titles" / "synthetic.json"
+        elf = self.root / "game.elf"
+        elf.write_bytes(b"fixture")
+        for linux, target, make, gcc, need in (
+                (True, "host", "3.82", "11.2.0", "GNU Make 4.0"),
+                (True, "host", "4.3", "4.8.5", "GCC 4.9"),
+                (True, "host", "3.99", "4.9.0", "GNU Make 4.0"),
+                (True, "host", "4.0", "4.9.0", None),
+                (False, "host", "3.82", "4.8.5", None),
+                (True, "android", "3.82", "4.8.5", None)):
+            with self.subTest(linux=linux, target=target, make=make, gcc=gcc), mock.patch.dict(os.environ, CC="gcc"), \
+                    mock.patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
+                    mock.patch.object(package_cache, "android_sdl3_library_sha256", return_value="a" * 64), \
+                    mock.patch.object(title_codegen_plan, "_make_input_images", return_value=([], {}, [], [])), \
+                    mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      side_effect=[("make", f"GNU Make {make}"), ("gcc", f"gcc (GNU) {gcc}")]), \
+                    mock.patch.object(title_codegen_plan, "_cache_key_for_build", side_effect=reached_cache):
+                with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, need or "reached cache") as error:
+                    title_codegen_plan.build_package(
+                        title_manifest.load_manifest(manifest), manifest_path=manifest, game_elf=elf,
+                        output_dir=self.root / "package", game_name="synthetic", target=target)
+                self.assertEqual(error.exception.code, "PACKAGE_TOOLCHAIN_MISSING" if need else "CACHE_PROBE")
 
     def test_the_linux_library_check_gets_a_build_folder_make_can_read(self) -> None:
         import nk_doctor_checks

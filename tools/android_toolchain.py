@@ -4,9 +4,10 @@
 
 The APK ships clang, lld and a sysroot for aarch64-linux-android29, all built by the project;
 nothing comes from the Android NDK (android/toolchain/PROVENANCE.md). One LLVM release tarball,
-checked against its pinned SHA-256, is built three times:
+checked against its pinned SHA-256, supplies the source:
 
-1. host: clang, lld and the LLVM binary tools for the build machine, by its C++ compiler;
+1. host: clang, lld and the LLVM binary tools for the build machine. With --host-prebuilt,
+   LLVM supplies those programs and the build machine compiles only the TableGen tools;
 2. sysroot: tools/android_sysroot.py, with the host clang compiling the crt objects and stubs;
 3. runtimes: compiler-rt builtins, libunwind, libc++abi and libc++, static, by the host clang;
 4. device: clang and lld for Android, by the host clang, linked against those runtimes. The
@@ -44,7 +45,7 @@ run continues from the finished stages that the change does not reach.
     -----------  ---------------------------------------------------------  -----------------------
     llvm-source  LLVM's version and SHA-256                                 -
     host         configure command, targets; C and C++ compiler, cmake,     llvm-source
-                 ninja
+                 ninja, optional host archive and attestation pins, tools
     sysroot      bionic's commit, every pin in sysroot-inputs.json, the     host
                  API level, android_sysroot.py, android_stubgen.py; git
     runtimes     configure command, library folder; cmake, ninja            llvm-source host sysroot
@@ -76,6 +77,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -92,6 +94,17 @@ LLVM_TARBALL = f"llvm-project-{LLVM_VERSION}.src.tar.xz"
 LLVM_URL = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/{LLVM_TARBALL}"
 LLVM_SHA256 = "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433"
 CLANG_MAJOR = LLVM_VERSION.split(".")[0]
+
+# Official x64 archives, their SHA-256 and the SHA-256 of the matching .jsonl attestation.
+# llvmorg-23.1.8 has Windows ARM64 only. Never substitute another target or release.
+HOST_PREBUILTS = {
+    "Linux": ("LLVM-23.1.8-Linux-X64.tar.xz",
+              "086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e",
+              "ef3e55f5b900357a85d9bc39f62096d9079079573d32b7ae25dbfebbff7dae09"),
+}
+HOST_PROGRAMS = ("clang", "clang++", "ld.lld", "lld", "llvm-ar", "llvm-ranlib", "llvm-readobj",
+                 "llvm-objcopy", "llvm-nm", "llvm-strip", "llvm-readelf")
+HOST_TABLEGEN = ("llvm-min-tblgen", "llvm-tblgen", "clang-tblgen")
 
 MAKE_VERSION = "4.4.1"
 MAKE_TARBALL = f"make-{MAKE_VERSION}.tar.gz"
@@ -219,6 +232,15 @@ class ToolchainError(RuntimeError):
     """An input is not the pinned one, or a stage failed; the message says which."""
 
 
+def host_pin() -> tuple[str, str, str]:
+    system, machine = platform.system(), platform.machine()
+    pin = HOST_PREBUILTS.get(system)
+    if machine.lower() not in ("amd64", "x86_64") or not pin or f"-{LLVM_VERSION}-" not in pin[0]:
+        raise ToolchainError(f"--host-prebuilt: no {system} {machine} pin for LLVM {LLVM_VERSION}. "
+                             "Leave out --host-prebuilt to build from source.")
+    return pin
+
+
 @dataclass(frozen=True)
 class Config:
     llvm_tarball: Path
@@ -233,6 +255,7 @@ class Config:
     make_tarball: Path
     sh: str
     python_tarball: Path
+    host_prebuilt: Path | None = None
 
     @property
     def src(self) -> Path:
@@ -249,7 +272,13 @@ class Config:
 
     @property
     def host_bin(self) -> Path:
+        if self.host_prebuilt:
+            return self.build / "host" / "release" / host_pin()[0].removesuffix(".tar.xz") / "bin"
         return self.build / "host" / "bin"
+
+    @property
+    def host_targets(self) -> tuple[str, ...]:
+        return HOST_TABLEGEN if self.host_prebuilt else HOST_TOOLS
 
     @property
     def sysroot(self) -> Path:
@@ -267,8 +296,12 @@ class Config:
         if stage == "llvm-source":
             return {"llvm": [LLVM_VERSION, LLVM_SHA256]}
         if stage == "host":
-            return {"configure": host_configure(self), "targets": list(HOST_TOOLS),
-                    "programs": _programs(self.host_cc, self.host_cxx, self.cmake, self.ninja)}
+            inputs: dict[str, object] = {
+                "configure": host_configure(self), "targets": list(self.host_targets),
+                "programs": _programs(self.host_cc, self.host_cxx, self.cmake, self.ninja)}
+            if self.host_prebuilt:
+                inputs["prebuilt"] = [host_pin(), HOST_PROGRAMS]
+            return inputs
         if stage == "sysroot":
             scripts = (android_sysroot.__file__, android_sysroot.android_stubgen.__file__)
             return {"bionic": android_sysroot.BIONIC_COMMIT, "pins": android_sysroot.load_pins(),
@@ -455,7 +488,7 @@ def device_configure(cfg: Config) -> list[str]:
         *cross_common(cfg), *LLVM_COMMON,
         f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags} -stdlib=libc++",
         f"-DCMAKE_EXE_LINKER_FLAGS={DEVICE_LINK}", f"-DCMAKE_SHARED_LINKER_FLAGS={DEVICE_LINK}",
-        f"-DLLVM_HOST_TRIPLE={TRIPLE}", f"-DLLVM_NATIVE_TOOL_DIR={cfg.host_bin}",
+        f"-DLLVM_HOST_TRIPLE={TRIPLE}", f"-DLLVM_NATIVE_TOOL_DIR={cfg.build / 'host' / 'bin'}",
         "-DLLVM_ENABLE_LIBCXX=ON",
     ]
 
@@ -473,15 +506,74 @@ def check_no_ndk_runtime(data: bytes, binary: str) -> None:
         raise ToolchainError(f"{binary}: no std::__1 type names, so not linked with the project's libc++")
 
 
+def verify_host_prebuilt(archive: Path) -> None:
+    name, digest, attestation = host_pin()
+    url = LLVM_URL.removesuffix(LLVM_TARBALL) + name
+    bundle = Path(f"{archive}.jsonl")
+    verify_tarball(archive, digest, url)
+    verify_tarball(bundle, attestation, url + ".jsonl")
+    signer = ("https://github.com/llvm/llvm-project/.github/workflows/"
+              f"release-binaries.yml@refs/tags/llvmorg-{LLVM_VERSION}")
+    try:
+        result = subprocess.run(["gh", "attestation", "verify", str(archive), "--bundle", str(bundle),
+                                 "--repo", "llvm/llvm-project", "--cert-identity", signer],
+                                capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise ToolchainError(f"{archive}: cannot check LLVM attestation with gh: {error}") from error
+    if result.returncode:
+        raise ToolchainError(f"{archive}: LLVM attestation failed: {result.stderr.strip()}")
+
+
+def unpack_host_prebuilt(archive: Path, target: Path) -> None:
+    """Keep the release separate from CMake's outputs. A retry starts with an empty tree."""
+    root = host_pin()[0].removesuffix(".tar.xz")
+    programs = {f"{root}/bin/{name}{EXE}" for name in (*HOST_PROGRAMS, f"clang-{CLANG_MAJOR}")}
+    headers = f"{root}/lib/clang/{CLANG_MAJOR}/include/"
+
+    def select(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+        name = member.name
+        if (not (name == root or name.startswith(root + "/")) or ".." in name.split("/")
+                or "\\" in name or ":" in name):
+            raise ToolchainError(f"{archive}: unsafe path {name}")
+        if name in programs or name.startswith(headers):
+            return tarfile.data_filter(member, dest)
+        return None
+
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir()
+    try:
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter=select)
+    except tarfile.TarError as error:
+        raise ToolchainError(f"{archive}: unsafe or damaged archive: {error}") from error
+    for name in HOST_PROGRAMS:
+        program = target / root / "bin" / f"{name}{EXE}"
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise ToolchainError(f"{archive}: missing executable {program.name}")
+    if not (target / headers / "stddef.h").is_file():
+        raise ToolchainError(f"{archive}: missing clang headers under {headers}")
+    for name, banner in (("clang", "clang version"), ("ld.lld", "LLD")):
+        program = target / root / "bin" / f"{name}{EXE}"
+        result = subprocess.run([str(program), "--version"], capture_output=True, text=True, check=False)
+        expected = [*banner.split(), LLVM_VERSION]
+        if result.returncode or result.stdout.split()[:len(expected)] != expected:
+            raise ToolchainError(f"{program}: expected {banner} {LLVM_VERSION}, got {result.stdout.strip()!r}")
+
+
 def stage_host(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "host"
     identity = identities["host"]
+    if cfg.host_prebuilt:
+        verify_host_prebuilt(cfg.host_prebuilt)
     if _done(folder, identity):
         return
     check_inputs(cfg, "host", identity)
     _start(folder, identity)
+    if cfg.host_prebuilt:
+        unpack_host_prebuilt(cfg.host_prebuilt, folder / "release")
     _run(host_configure(cfg), cfg.work / "logs" / "host-configure.log", "host configure")
-    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *HOST_TOOLS],
+    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *cfg.host_targets],
          cfg.work / "logs" / "host-build.log", "host build")
     _finish(cfg, "host", folder, identity)
 
@@ -531,7 +623,7 @@ def stage_runtimes(cfg: Config, identities: dict[str, str]) -> None:
     _start(install, identity)
     if cfg.resource.exists():
         shutil.rmtree(cfg.resource)
-    shutil.copytree(cfg.build / "host" / "lib" / "clang" / CLANG_MAJOR / "include",
+    shutil.copytree(cfg.host_bin.parent / "lib" / "clang" / CLANG_MAJOR / "include",
                     cfg.resource / "include")
     _run(runtimes_configure(cfg), cfg.work / "logs" / "rt-configure.log", "runtimes configure")
     _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", "install"],
@@ -873,6 +965,8 @@ def stage_output(cfg: Config, out: Path) -> dict[str, str]:
                 "make": MAKE_VERSION, "make_sha256": MAKE_SHA256,
                 "python": PYTHON_VERSION, "python_sha256": PYTHON_SHA256,
                 "bionic": android_sysroot.BIONIC_COMMIT, "api": API, "files": manifest}
+    if cfg.host_prebuilt:
+        document["host_prebuilt"] = host_pin()
     (out / MANIFEST).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n")
     return manifest
 
@@ -892,6 +986,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ninja", default="ninja")
     parser.add_argument("--host-cc", default="gcc")
     parser.add_argument("--host-cxx", default="g++")
+    parser.add_argument("--host-prebuilt", type=Path,
+                        help="use LLVM's pinned host archive with its .jsonl attestation beside it (requires gh)")
     parser.add_argument("--make-tarball", required=True, type=Path,
                         help=f"{MAKE_TARBALL} from {MAKE_URL}")
     parser.add_argument("--python-tarball", required=True, type=Path,
@@ -903,7 +999,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be at least 1")
     cfg = Config(args.llvm_tarball.resolve(), args.bionic.resolve(), args.extra.resolve(),
                  args.work.resolve(), args.cmake, args.ninja, args.jobs, args.host_cc, args.host_cxx,
-                 args.make_tarball.resolve(), args.sh, args.python_tarball.resolve())
+                 args.make_tarball.resolve(), args.sh, args.python_tarball.resolve(),
+                 args.host_prebuilt.resolve() if args.host_prebuilt else None)
     try:
         identities = cfg.identities()
         extract_source(cfg, identities)

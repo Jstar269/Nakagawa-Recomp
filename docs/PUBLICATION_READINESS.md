@@ -1106,7 +1106,10 @@ A branch that adds a public path can be committed and pushed before the maintain
 request can open first. This is the maintainer's decision of 2026-12-01. The commit and push hooks run
 `tools/policy_sync.py`, `tools/publish_audit.py` and `tools/provenance_record_gap.py --check` with
 `--admission-pending-base origin/main`. A path is new when
-`merge-base(HEAD, origin/main)` does not carry it. For a new path, the findings that only say it is not admitted
+`merge-base(HEAD, origin/main)` does not carry it.
+During a merge of one commit from `origin/main`, even an older one, the hooks use that commit as the base and
+accept its binary waivers only for the same bytes.
+For a new path, the findings that only say it is not admitted
 yet print as an `ADMISSION_PENDING` warning that names the path, and the hook passes. pre-commit shows a passing
 hook's output only when the hook sets `verbose: true`, so all three set it: the warning, and each hook's OK line,
 print on every `git commit`, `git push` and `python -m pre_commit run`. Those findings are:
@@ -1115,7 +1118,7 @@ print on every `git commit`, `git push` and `python -m pre_commit run`. Those fi
 * `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet;
 * a production path without a disposition in `docs/INDEPENDENCE_CAMPAIGN.md`, while no ledger entry speaks for it. A
   path that the ledger calls upstream-derived needs one before the push, new or not. So does a renamed or copied
-  one, also when only capitals changed: the hook compares the branch with `merge-base(HEAD, origin/main)` as
+  one, also when only capitals changed: the hook compares the branch with the base as
   `git diff --find-renames --find-copies-harder` does, fails for such a path and names both. Git calls two files
   alike when at least half of their content is the same; a file changed more than that prints as a new one.
 
@@ -1123,7 +1126,7 @@ Everything else still fails the hook:
 
 * any other finding of the path, such as a forbidden name, extension or format magic, a key, or a private local
   path; the path's admission findings then fail with it. A release-manifest pin in the branch's own tree does not
-  clear format magic before admission: the hooks hold every binary waiver to `merge-base(HEAD, origin/main)`, as
+  clear format magic before admission: the hooks hold every binary waiver to the base, as
   the trusted attestation does, so a replacement of bytes the base approves fails as `APPROVED_BINARY_CHANGED`,
   and a binary the base does not hold passes only as a clean PNG under `docs/media/` or `docs/images/` (a valid
   signature and CRCs; only the chunks a screenshot needs, each at most once, at the exact size the PNG
@@ -1147,6 +1150,21 @@ check, runs the same hooks (`pre-commit run --all-files`), so it still fails a p
 path until the admission. The hosted **Trusted provenance attestation** audits with `--committed-tree`, and a
 release audit with `--candidate-root`; both refuse the option, so the attestation stays red too and an unadmitted
 path cannot land. `make readiness` and `contrib-check` run both tools without it.
+
+A contributor's own hook refuses such a binary even after its admission, because the ledger is only on the maintainer's
+computer. The maintainer admits the file and pushes it, like this:
+
+1. Admit the file, so that its record is in the detailed ledger and its admission in `policy-deltas-v4/` beside it
+   binds the file's bytes. The branch carries the file's `approved_binary` entry in `assets/release_manifest.json`.
+2. Set `NK_TRUSTED_LEDGER` to the path of that ledger, outside this repository, then commit and push as usual.
+
+The hook then accepts the file only at the admitted path with the admitted SHA-256, and prints it as
+`BINARY_ADMITTED`. A `.ttf` or `.otf` font is accepted in the same way, but its branch must also carry the refreshed
+profile and public ledger that list it, because a font never counts as awaiting admission. Every other name in the
+high-risk list above is still refused until `main` has the file, and so is a font whose path has another part that
+the list names, such as a `font/` folder or the word `token`. A ledger that is missing, unreadable or malformed, or
+that has no `policy-deltas-v4/` folder beside it, stops the hook with an error. Only `tools/publish_audit.py` with
+`--admission-pending-base` uses the ledger this way, and a hosted run ignores it.
 
 ### V4 policy deltas
 

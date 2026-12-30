@@ -1093,13 +1093,10 @@ class BodyWalkDifferentialTest(unittest.TestCase):
             evidence = analyze._non_code_evidence(elf, ranges, {})
             verdicts = walk.reserved(sorted(known), evidence)
             for start in sorted(known):
-                try:
-                    unsplit = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
-                                                 False, None)[0]
-                    split = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
-                                               True, None)[0]
-                except AssertionError:
-                    continue   # conflicting continuations: the generator refuses the image
+                unsplit = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
+                                             False, None)[0]
+                split = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
+                                           True, None)[0]
                 bodies += 1
                 where = f"start 0x{start:08x}, words {[f'{w:08x}' for w in words]}"
                 # Every form of the generated body lies in the reach that protects it.
@@ -1360,9 +1357,12 @@ class PublicFixtureTest(unittest.TestCase):
     # MEM_R32(<stub+4>));` before its call. Only the PRX outputs carry import stubs (display_smoke
     # and production_smoke three each, snapshot one); nothing else in any output differs, and
     # unless SR_INSTRUCTION_TRACE or PERF_AOT_INSTRUCTIONS is set both hooks compile to nothing.
+    # #2172's cells for a resume behind a tail transfer (`rs_frame` and those after it) and their
+    # entry calls move the other cells. They come with no change to this output: on the old and on
+    # the expanded inputs main's codegen and this one write identical files.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "9cb3b2b3305280b4e373f08ca981867c8c4f586756f2961d271c06e8cac3bedc",
-        ("cosim", "exec"): "23056c460be58ae0e83429f372f0182b8a5075ce653a1b64594f66955eaeaa45",
+        ("cosim", "prx"): "2d5e94ce7a1bca78536c957b384c09b454ffde2e89f69245fb8542713f943af5",
+        ("cosim", "exec"): "c11d17e54beacde1632c666006aa453a891b1590732e222de87bc1997ebf1a1c",
         ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",

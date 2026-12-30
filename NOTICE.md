@@ -230,7 +230,10 @@ We aim to respond promptly and will remove material where appropriate.
   `android-17.0.0_r2` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
   GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files
   and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.372 (Apache-2.0 OR
-  MIT). Every input is checked by commit or SHA-256. The sysroot archive ships each of
+  MIT). The host compiler builds from the same LLVM source by default. On Linux x64,
+  `--host-prebuilt` can use LLVM's official 23.1.8 host tools and headers under the
+  same licence. The build checks LLVM's signed attestation. The host tools stay on the
+  build machine. Every input is checked by commit or SHA-256. The sysroot archive ships each of
   those licence texts under `NOTICES/`, including the GPL-2.0-only and
   Linux-syscall-note texts. No Android NDK file is shipped. The toolchain assets ship
   each LLVM project's `LICENSE.TXT` and the notices of the third-party code inside the
@@ -510,6 +513,13 @@ the N1 mark, a short MIPS listing written for the card, and text set in Chakra P
 (SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt, assets/fonts/ui/geist/OFL.txt and
 assets/fonts/ui/geist-mono/OFL.txt). It shows no game imagery and no game code. It is distributed under GPL-3.0-or-later and
 listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
+
+## Android TV banner
+
+The PNG file android/app/src/main/res/drawable-xhdpi/tv_banner.png is the project-authored picture that stands
+for the app on Android TV's home screen: the N1 mark and the words NAKAGAWA RECOMP, set in Chakra Petch Bold
+(SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt). It shows no game imagery and no game code. It is
+distributed under GPL-3.0-or-later and listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
 
 ## Project-authored Nakagawa brand artwork
 

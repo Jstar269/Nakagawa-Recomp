@@ -428,6 +428,41 @@ int main(void) {{
             "Can't play online|This version of the game has its own changes. Online, everyone plays the original "
             "game.", "1"])
 
+    def test_a_build_with_a_port_takes_no_direct_save_state(self) -> None:
+        """A port keeps state of its own, which no save state holds (#2146), so a run that asks for one ends by name.
+        The runtime's own lines, up to where it sets the mode up; without a port they go on, and a run without the
+        scheduler, which has no moment for a state, ends in either."""
+        source = (ROOT / "src" / "rt" / "state_direct.c").read_text(encoding="utf-8")
+        checks = source.split("\nvoid sr_direct_state_install(int scheduled) {\n", 1)[1].split("    sr_hle_init();", 1)[0]
+        program = self.write("state.c", f"""
+#include <stdio.h>
+#include <stdlib.h>
+static int s_config;
+static int sr_direct_state_config(int *config) {{ (void)config; return 1; }}
+static unsigned sr_resume_body_count(void) {{ return 1u; }}
+static int sr_stale_enabled(void) {{ return 0; }}
+static void install(int scheduled) {{
+{checks}
+    puts("goes on");
+}}
+int main(int argc, char **argv) {{ (void)argv; install(argc == 1); return 0; }}
+""")
+        ended = {}
+        for name, defines in (("plain", []), ("port", [f"-DNK_PORT_API={package_version()}"])):
+            executable = self.root / f"state-{name}.exe"
+            built = subprocess.run([str(CC), "-std=gnu11", "-w", *defines, str(program), "-o", str(executable)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            done = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60)
+            ended[name] = (done.returncode, done.stdout.strip(), done.stderr.strip())
+            done = subprocess.run([str(executable), "no scheduler"], capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, done.stdout, done.stderr.strip()),
+                             (1, "", "DIRECTSTATE_REFUSED reason=no-scheduler frame=start detail=start the game "
+                                     "with --sched or --gui"))
+        self.assertEqual(ended["plain"], (0, "goes on", ""))
+        self.assertEqual(ended["port"], (1, "", "DIRECTSTATE_REFUSED reason=missing-exporter frame=start detail=this "
+                                                "game has a port's own code, and its state has no exporter"))
+
 
 class PortPackageTests(unittest.TestCase):
     def test_a_package_refuses_a_ports_sources(self) -> None:

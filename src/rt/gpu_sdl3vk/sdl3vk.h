@@ -164,6 +164,25 @@ int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, 
 int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
                               int surface_lost);
 
+/* Whether a surface has the window's size (pure; the arguments of sdl3vk_swap_extent): the extent
+ * the swapchain would be made with is the window's size in pixels, clamped to the same limits. A
+ * swapchain that must be made with the surface's own 90 or 270 degree turn may have the window's
+ * width and height swapped. */
+int sdl3vk_surface_has_window_size(int supported, int current, unsigned cur_w, unsigned cur_h,
+                                   unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                                   unsigned max_w, unsigned max_h);
+
+/* What a look at the surface after the rebuild for a window size change asks for (pure), where the
+ * surface can take its new size later than the window (Android, #6222): a set of the two bits.
+ * `changed` is whether it now asks for another extent than the swapchain has, has_window_size
+ * whether that is the window's size, since_event_ns the time since that rebuild. The looks go on
+ * until the swapchain is right or SDL3VK_RESIZE_LOOK_NS has passed. The first look after that
+ * still counts, so a game that shows few pictures gets one too, and it is the last. */
+#define SDL3VK_RESIZE_REBUILD    1
+#define SDL3VK_RESIZE_LOOK_AGAIN 2
+#define SDL3VK_RESIZE_LOOK_NS    2000000000ull
+int sdl3vk_resize_look(int changed, int has_window_size, uint64_t since_event_ns);
+
 /* The stderr line the presenter prints when it creates the first swapchain and when a
  * recreation changes the mode (sdl3vk_present_mode_log_due); pure and Vulkan-free like the
  * picker. It names the present mode in use, why it was chosen (the SR_VSYNC setting and
@@ -609,6 +628,14 @@ uint64_t sdl3vk_frame_semaphore_generation(void);
  * requested but is not installed. sdl3vk_validation_error_count() returns the number of
  * ERROR-severity messages seen since init, which the capture selftest asserts is zero. */
 int  sdl3vk_validation_error_count(void);
+/* A caller that fails its run on an error may name the messages it knows and has a reason for
+ * (the coherence selftest, #6076). `known` is asked about each ERROR message as it arrives, on the
+ * thread whose Vulkan call the layer reports, and returns non-zero for one it knows. Such a
+ * message is counted by sdl3vk_validation_known_count() and not by
+ * sdl3vk_validation_error_count(), and only the first is printed, as `[VulkanValidation] KNOWN`.
+ * NULL, the default, names none, so every message counts as an error. */
+void sdl3vk_validation_set_known(int (*known)(const char *id_name, const char *message));
+int  sdl3vk_validation_known_count(void);
 
 /* Deterministic present-capture regression (issue #57): arms captures, drives the
  * production present path with synthetic pixels (CPU framebuffer and GPU render-target

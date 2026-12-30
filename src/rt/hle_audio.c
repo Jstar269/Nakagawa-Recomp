@@ -11,6 +11,7 @@
  * (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the channels and the mixer (#2146) */
 #include "sas_envelope.h"
 #include "sas_resample.h"   /* Ace Mode's sas=sinc (#2054) */
 
@@ -608,7 +609,46 @@ static void audio_note_buf(uint32_t ch, uint32_t buf) {
     hle_note_buf(g_audio_bufs[ch], &g_audio_nbufs[ch], 4, buf);
 }
 
+/* pspautotests audio/sceaudio/routing. Only the mode setter returns the old value. */
+static uint32_t s_routing_mode, s_routing_volume;
+static uint32_t h_AudioRoutingGetMode(CpuState *s) { (void)s; return s_routing_mode; }
+static uint32_t h_AudioRoutingGetVolumeMode(CpuState *s) { (void)s; return s_routing_volume; }
+static uint32_t h_AudioRoutingSetMode(CpuState *s) {
+    if (A0 > 3) return 0x802c01feu;
+    const uint32_t previous = s_routing_mode;
+    s_routing_mode = A0;
+    return previous;
+}
+static uint32_t h_AudioRoutingSetVolumeMode(CpuState *s) {
+    if (A0 > 1) return 0x802c01feu;
+    s_routing_volume = A0;
+    return 0;
+}
+
+/* pspautotests audio/sceaudio/input. Check the count before the rate.
+ * The runtime has no microphone source. Never report samples we did not take. */
+static int s_input_ready;
+static uint32_t h_AudioInputInit(CpuState *s) {
+    if (A0 || A1 || A2 || s_input_ready)
+        return hle_unmodelled_stop("sceAudioInputInit", "only the first call with three zeros is recorded");
+    s_input_ready = 1;
+    return 0;
+}
+static uint32_t audio_input(const char *name, uint32_t samples, uint32_t rate) {
+    uint32_t error;
+    if (!s_input_ready) error = 0x80000001u;
+    else if ((int32_t)samples <= 0 || (samples & 63u)) error = 0x80260006u;
+    else if (rate != 11025 && rate != 22050 && rate != 44100) error = 0x8026000au;
+    else return hle_unmodelled_stop(name, "no microphone input is available");
+    fprintf(stderr, "HLE: %s(%u samples, %u Hz) returned 0x%08x\n", name, samples, rate, error);
+    return error;
+}
+static uint32_t h_AudioInput(CpuState *s) { return audio_input("sceAudioInput", A0, A1); }
+static uint32_t h_AudioInputBlocking(CpuState *s) { return audio_input("sceAudioInputBlocking", A0, A1); }
+
 void hle_audio_guest_reset(void) {
+    s_input_ready = 0;
+    s_routing_mode = s_routing_volume = 0;
     memset(s_audio_ch, 0, sizeof(s_audio_ch));
     memset(s_audio_fmt, 0, sizeof(s_audio_fmt));
     memset(s_audio_len, 0, sizeof(s_audio_len));
@@ -684,24 +724,28 @@ static uint64_t s_audio_wait_late_us;
 /* How late the fixture ended the wait it was just given. */
 void sr_hle_test_audio_wait_was_late(uint64_t us) { s_audio_wait_late_us = us; }
 #endif
-static int audio_wait(uint32_t ch, uint32_t us) {
+/* Whether a wait on `ch` still belongs to the current thread. A Vaudio release can give the slot away before an
+ * output wakes. The release itself waits to drain the channel without taking the output's waiter slot. */
+static int audio_wait_is_mine(uint32_t ch) {
+    const uint32_t self = sched_current_uid();
+    const int releasing = ch == AUDIO_OUTPUT2_CHANNEL && s_audio_src_owned == AUDIO_VAUDIO_RELEASING &&
+                          s_vaudio_releaser == self;
+    return releasing || (audio_waiting(ch) && s_audio_waiter[ch].thread == self);
+}
+/* `park` and its words: how a direct save state goes on after the wait. SR_PARK_NONE is a wait it has to let end. */
+static int audio_wait(uint32_t ch, uint32_t us, SrParkWait park, uint64_t word0, uint64_t word1) {
     const uint64_t due = now_usec() + us;
 #ifdef SR_HLE_THREAD_SELFTEST
     s_audio_wait_total_us += us;
     if (s_audio_wait_hook) s_audio_wait_hook(us);
 #endif
-    sched_delay_current(us);
+    sched_delay_parked(us, park, word0, word1);
     uint64_t now = now_usec();
 #ifdef SR_HLE_THREAD_SELFTEST
     if (s_audio_wait_late_us) now = due + s_audio_wait_late_us;
     s_audio_wait_late_us = 0u;
 #endif
-    /* A Vaudio release can give the slot away before an output wakes. The release
-     * itself waits to drain the channel without taking the output's waiter slot. */
-    const uint32_t self = sched_current_uid();
-    const int releasing = ch == AUDIO_OUTPUT2_CHANNEL && s_audio_src_owned == AUDIO_VAUDIO_RELEASING &&
-                          s_vaudio_releaser == self;
-    if (!releasing && (!audio_waiting(ch) || s_audio_waiter[ch].thread != self)) return 0;
+    if (!audio_wait_is_mine(ch)) return 0;
     if (now > due && !sched_clock_deterministic() && !sched_fast_forward_on()) audio_note_late_wake(ch, now - due);
     return 1;
 }
@@ -729,10 +773,14 @@ static int audio_wait_moved_nothing(uint32_t ch, uint64_t before_us, int before,
  * back down to one period (`period` mixer frames). With no host queue (-1) or no period it
  * paces open-loop, waiting out the `pushed` mixer frames it handed over (1 ms when none).
  * audio_block_until_one_period() below records the caller as the channel's waiting thread. */
-static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pushed) {
+/* In a parked wait's first word, over the channel and the period: the wait is the only one. */
+#define SOUND_PARK_ONCE (1ull << 63)
+static uint32_t audio_waited(uint32_t ch, uint32_t answer);
+static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pushed, uint32_t answer) {
+    const uint64_t place = ch | (uint64_t)period << 8;   /* a direct save state goes on from these two */
     int q = hle_audio_queued((int)ch);
     if (q < 0 || period == 0) {
-        audio_wait(ch, pushed ? audio_frames_to_us(ch, pushed) : 1000u);
+        audio_wait(ch, pushed ? audio_frames_to_us(ch, pushed) : 1000u, SR_PARK_SOUND, place | SOUND_PARK_ONCE, answer);
         return;
     }
     /* hle_audio_queued() is signed only so the backend can report -1. Once that
@@ -757,20 +805,33 @@ static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pus
     while (q >= 0 && (uint32_t)q > period) {
         const uint64_t before_us = now_usec();
         const int before = q;
-        if (!audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - period))) return;
+        if (!audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - period), SR_PARK_SOUND, place, answer)) return;
         q = hle_audio_queued((int)ch);
         if (audio_wait_moved_nothing(ch, before_us, before, q)) break;   /* the block is queued: the caller gets its count */
     }
     audio_note_lead((int)ch, q);
 }
 
-static void audio_block_until_one_period(uint32_t ch, uint32_t period, uint32_t pushed) {
-    const uint32_t self = sched_current_uid();
-    s_audio_waiter[ch].thread = self;
+/* Ends the call: returns `answer`, which stays with the thread while it waits. */
+static uint32_t audio_block_until_one_period(uint32_t ch, uint32_t period, uint32_t pushed, uint32_t answer) {
+    s_audio_waiter[ch].thread = sched_current_uid();
     s_audio_waiter[ch].active = 1;
-    audio_wait_for_one_period(ch, period, pushed);
+    audio_wait_for_one_period(ch, period, pushed, answer);
+    return audio_waited(ch, answer);
+}
+static uint32_t audio_waited(uint32_t ch, uint32_t answer) {
+    const uint32_t self = sched_current_uid();
     /* A Vaudio release in between gave the slot away: the record may be a new owner's by now. */
     if (s_audio_waiter[ch].thread == self) s_audio_waiter[ch].active = 0;
+    return answer;
+}
+uint32_t hle_sound_wait_restored(void) {
+    uint64_t words[SR_PARK_WORDS];
+    (void)sched_finish_parked_block(0, words);
+    const uint32_t ch = (uint32_t)(words[0] & 0xFFu) % 9u, answer = (uint32_t)words[1];
+    if (!(words[0] & SOUND_PARK_ONCE) && audio_wait_is_mine(ch))
+        audio_wait_for_one_period(ch, (uint32_t)(words[0] >> 8), 0u, answer);
+    return audio_waited(ch, answer);
 }
 
 static const int32_t *sas_wide_for_output(uint32_t buf, uint32_t n, const int16_t *lr);
@@ -801,9 +862,10 @@ static int16_t s_output_lr[AUDIO_OUTPUT_BLOCK * 2u];
 /* `ch` is a regular channel the caller checked (audio_regular_output_refusal) or the
  * Output2/SRC slot 8; anything else is refused here too, before any state is read. A blocking
  * output waits out the queue below; a non-blocking one (sceAudioOutputPanned) never waits and is
- * refused as busy while the guest still sees frames queued on the channel. */
+ * refused as busy while the guest still sees frames queued on the channel. A blocking one answers
+ * its length, or 0 where `answer` is 0. */
 static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int voll, int volr,
-                                  int blocking) {
+                                  int blocking, uint32_t answer) {
     (void)s;
     if (ch > AUDIO_OUTPUT2_CHANNEL) return SCE_AUDIO_ERROR_INVALID_CH;
     if (audio_waiting(ch)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
@@ -858,11 +920,10 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
         if (out_started) sr_perf_audio_output(out_started, n);
     }
     if (!blocking) return n;
-    audio_block_until_one_period(ch, n, n);
-    return n;
+    return audio_block_until_one_period(ch, n, n, answer ? n : 0u);
 }
 static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, int volr) {
-    return audio_output_mode(s, ch, buf, voll, volr, 1);
+    return audio_output_mode(s, ch, buf, voll, volr, 1, 1u);
 }
 
 /* A regular output names a reserved channel 0 to 7, or nothing is played and nothing waits. The
@@ -920,7 +981,7 @@ static uint32_t h_AudioOutputPanned(CpuState *s) {
     if (audio_regular_volume_bad(A1) || audio_regular_volume_bad(A2)) return SCE_AUDIO_ERROR_INVALID_VOL;
     const uint32_t refused = audio_regular_output_refusal("sceAudioOutputPanned", A0);
     if (refused) return refused;
-    return audio_output_mode(s, A0, A3, (int)A1, (int)A2, 0);
+    return audio_output_mode(s, A0, A3, (int)A1, (int)A2, 0, 1u);
 }
 /* sceAudioOutput(ch, vol, buf): the same with one volume for both sides (PSPSDK
  * src/audio/pspaudio.h). PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, recorded on a
@@ -930,7 +991,7 @@ static uint32_t h_AudioOutput(CpuState *s) {
     if (audio_regular_volume_bad(A1)) return SCE_AUDIO_ERROR_INVALID_VOL;
     const uint32_t refused = audio_regular_output_refusal("sceAudioOutput", A0);
     if (refused) return refused;
-    return audio_output_mode(s, A0, A2, (int)A1, (int)A1, 0);
+    return audio_output_mode(s, A0, A2, (int)A1, (int)A1, 0, 1u);
 }
 /* sceAudioChangeChannelConfig(ch, format). 0x80260008 on a channel that is not reserved is what
  * PSPAutotests tests/audio/blocking/errors.expected records (49ed32cd, recorded on a PSP;
@@ -1024,6 +1085,13 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
  * mapping. The Output2 family is registered by hle_register_output2_audio_handlers(),
  * which both the harness and the production branch of sr_hle_init call. */
 void hle_register_regular_audio_handlers(void) {
+    sr_hle_register(0x7de61688u, "sceAudioInputInit", h_AudioInputInit);
+    sr_hle_register(0x6d4bec68u, "sceAudioInput", h_AudioInput);
+    sr_hle_register(0x086e5895u, "sceAudioInputBlocking", h_AudioInputBlocking);
+    sr_hle_register(0x39240e7du, "sceAudioRoutingGetMode", h_AudioRoutingGetMode);
+    sr_hle_register(0x28235c56u, "sceAudioRoutingGetVolumeMode", h_AudioRoutingGetVolumeMode);
+    sr_hle_register(0x36fd8aa9u, "sceAudioRoutingSetMode", h_AudioRoutingSetMode);
+    sr_hle_register(0xbb548475u, "sceAudioRoutingSetVolumeMode", h_AudioRoutingSetVolumeMode);
     sched_auto_load_audio_hooks(sr_audio_load_silent, audio_auto_load_transition);
     sr_hle_register(0x5ec81c55, "sceAudioChReserve", h_AudioChReserve);
     sr_hle_register(0x6fc46853, "sceAudioChRelease", h_AudioChRelease);
@@ -1106,8 +1174,7 @@ static uint32_t h_AudioOutput2ChangeLength(CpuState *s) {
 static uint32_t h_AudioOutput2Blocking(CpuState *s) {
     if (!audio_output2_reserved()) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (A0 > SCE_AUDIO_OUTPUT2_VOLUME_MAX) return SCE_AUDIO_ERROR_INVALID_VOL;
-    const uint32_t r = audio_output(s, AUDIO_OUTPUT2_CHANNEL, A1, (int)A0, (int)A0);
-    return A1 || r >= 0x80000000u ? r : 0u;
+    return audio_output_mode(s, AUDIO_OUTPUT2_CHANNEL, A1, (int)A0, (int)A0, 1, A1 != 0u);
 }
 /* PSPAutotests audio/output2/{rest,changelength}.expected (59f23c04): a partly played
  * block counts at the current length. Inferred for two blocks: while an output waits,
@@ -1195,7 +1262,7 @@ static uint32_t audio_src_drain(void) {
     while (q > 0) {
         const uint64_t before_us = now_usec();
         const int before = q;
-        audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q));
+        audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q), SR_PARK_NONE, 0u, 0u);
         q = hle_audio_queued(ch);
         if (audio_wait_moved_nothing(ch, before_us, before, q)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     }
@@ -1294,9 +1361,8 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
                 sr_perf_audio_output(out_started, (uint32_t)converted_frames);
         }
     }
-    audio_block_until_one_period(AUDIO_OUTPUT2_CHANNEL, period,
-                                 converted_frames ? (uint32_t)converted_frames : period);
-    return n;
+    return audio_block_until_one_period(AUDIO_OUTPUT2_CHANNEL, period,
+                                        converted_frames ? (uint32_t)converted_frames : period, n);
 }
 
 static uint32_t h_AudioSRCChReserve(CpuState *s) {
@@ -2368,6 +2434,98 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
     s_sas_core.end_flags = sas_live_end_flags();
     if (perf_started) sr_perf_audio_mix(perf_started);
 }
+
+/* Direct save states (state_direct.h). A state is only taken under the deterministic clock, where the
+ * queue the guest sees is the model above; the host mixer's own queue starts empty after a load. */
+int hle_sound_state_possible(char *why, size_t cap) {
+    if (s_audio_src_freq == 0u || s_audio_src_freq == 44100u) return 1;
+    snprintf(why, cap, "sound at %u Hz is converted, and the converter has no exporter", s_audio_src_freq);
+    return 0;
+}
+
+static void sas_voice_state_check(SrStateIo *io, const char *which, const SasVoice *v, int i) {
+    /* It names its track by a host address and keeps a part of a frame in the track's own buffers. */
+    if (v->atrac.id || v->type == SAS_VOICE_ATRAC3)
+        sr_state_fail(io, "%s %d plays an ATRAC track, which has no exporter", which, i);
+    /* A voice stands at most one past its block's last sample (sas_voice_move). */
+    if ((uint32_t)v->type > SAS_VOICE_ATRAC3 || (v->bufn != 0 && v->bufn != 28) || v->bufi < 0 || v->bufi > v->bufn)
+        sr_state_fail(io, "%s %d: type %d, sample %d of %d", which, i, (int)v->type, v->bufi, v->bufn);
+    /* The factors of the mix, which is worked out in int. */
+    const int volumes[] = {v->voll, v->volr, v->effect_l, v->effect_r};
+    for (size_t k = 0; k < sizeof volumes / sizeof volumes[0]; k++)
+        if (volumes[k] < -SAS_VOLUME_MAX || volumes[k] > SAS_VOLUME_MAX)
+            sr_state_fail(io, "%s %d: volume %d", which, i, volumes[k]);
+    if (v->env_level < 0 || v->env_level > SAS_ENVELOPE_MAX || v->pitch < 0 || v->pitch > SAS_PITCH_MAX ||
+        v->frac >= 0x1000u || v->hist1 != (int16_t)v->hist1 || v->hist2 != (int16_t)v->hist2 ||
+        v->prev != (int16_t)v->prev)
+        sr_state_fail(io, "%s %d: height %d, pitch %d, step %u or its samples before", which, i, v->env_level,
+                      v->pitch, v->frac);
+    if (v->delay < 0 || v->delay > SAS_KEY_ON_DELAY || (v->pcm_stays & ~1) || v->noise < 0 ||
+        v->noise > SAS_NOISE_FREQ_MAX || v->noise_wait < 0 || v->noise_wait > 0x4000)
+        sr_state_fail(io, "%s %d: starts in %d, holds %d, noise clock %d, next tick in %d", which, i, v->delay,
+                      v->pcm_stays, v->noise, (int)v->noise_wait);
+}
+void hle_sound_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_input_ready);
+    SR_STATE_FIELD(io, s_routing_mode);
+    SR_STATE_FIELD(io, s_routing_volume);
+    SR_STATE_FIELD(io, s_audio_ch);
+    SR_STATE_FIELD(io, s_audio_fmt);
+    SR_STATE_FIELD(io, s_audio_len);
+    SR_STATE_FIELD(io, s_pushed_period);
+    SR_STATE_FIELD(io, s_output2_previous_period);
+    SR_STATE_FIELD(io, s_audio_volL);
+    SR_STATE_FIELD(io, s_audio_volR);
+    SR_STATE_FIELD(io, s_audio_src_owned);
+    SR_STATE_FIELD(io, s_vaudio_releaser);
+    SR_STATE_FIELD(io, s_audio_src_freq);
+    SR_STATE_FIELD(io, s_audio_waiter);
+    SR_STATE_FIELD(io, s_vq_frames);
+    SR_STATE_FIELD(io, s_vq_last_us);
+    SR_STATE_FIELD(io, s_vq_carry);
+    SR_STATE_FIELD(io, s_audio_delay_carry);
+    SR_STATE_FIELD(io, s_sasv);
+    SR_STATE_FIELD(io, s_sas_old);
+    SR_STATE_FIELD(io, s_sas_core);
+    SR_STATE_FIELD(io, s_sas_max_voices);
+    SR_STATE_FIELD(io, s_sas_reverb);
+    if (io->failed) return;
+    const SasCoreState *core = &s_sas_core;
+    int good = s_sas_max_voices >= 1 && s_sas_max_voices <= SAS_VOICES &&
+               (!core->initialized || sas_grain_valid(core->grain)) &&
+               core->effect_type >= -1 && core->effect_type <= 8 &&
+               core->effect_delay >= 0 && core->effect_delay <= 127 &&
+               core->effect_feedback >= 0 && core->effect_feedback <= 127 &&
+               core->effect_l >= 0 && core->effect_l <= SAS_VOLUME_MAX &&
+               core->effect_r >= 0 && core->effect_r <= SAS_VOLUME_MAX &&
+               (s_audio_src_freq == 0u || s_audio_src_freq == 44100u);
+    if (!good) sr_state_fail(io, "a sound channel or the mixer holds a value none has");
+    for (int i = 0; i < SAS_VOICES; i++) {
+        sas_voice_state_check(io, "mixer voice", &s_sasv[i], i);
+        sas_voice_state_check(io, "fading mixer voice", &s_sas_old[i], i);
+    }
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* How many of two changed states a load refuses by name: a voice on an ATRAC track without one, then one that
+ * fades out so. The mixer has to be one that a state takes. */
+int sr_hle_test_sas_lost_tracks_refused(void) {
+    SasVoice *const voices[] = {&s_sasv[3], &s_sas_old[3]};
+    int refused = 0;
+    for (size_t i = 0; i < sizeof voices / sizeof voices[0]; i++) {
+        const SasVoice before = *voices[i];
+        SrStateIo saved = {0};
+        voices[i]->type = SAS_VOICE_ATRAC3;
+        voices[i]->on = 1;
+        hle_sound_state_walk(&saved);
+        SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+        hle_sound_state_walk(&loaded);
+        refused += loaded.failed && strstr(loaded.why, "plays an ATRAC track") != NULL;
+        free(saved.out);
+        *voices[i] = before;
+    }
+    return refused;
+}
+#endif
 
 /* An init on a core that is already initialized is a fresh init (measured on PSP-3000, firmware 6.61,
  * PSP-SAS-001, #1595): it returns 0, the new grain and output mode take effect, and every voice reads as

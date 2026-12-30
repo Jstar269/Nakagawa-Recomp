@@ -38,8 +38,10 @@
 #include "cheats.h"
 #include "nk_port.h"           /* a port's own code (#3400) */
 #include "ge_shared.h"
+#include "gpu_sdl3vk/ge_gpu.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#include "state_direct.h"
 #ifdef SR_LITE_TITLE_DISC_ID
 #include "iso.h"
 #endif
@@ -137,6 +139,28 @@ static void sr_driver_boot_event(const char *format, ...) {
     va_start(args, format);
     nk_shared_boot_event_vwrite(stderr, timestamp_ns, format, args);
     va_end(args);
+}
+
+static void driver_log_cells(const char *step, const char *const *cells, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (i % 5 == 0) fprintf(stderr, "AUTHENTIC: %s:", step);
+        fprintf(stderr, " %s", cells[i]);
+        if (i % 5 == 4 || i + 1 == count) fputc('\n', stderr);
+    }
+}
+
+/* Once per run, after registration has identified any timing package and before the first draw. */
+static void driver_log_authentic_limits(void) {
+    if (g_ace_on || g_timing_package_on) return;
+    const char *timing = getenv("SR_GE_TIMING");
+    fprintf(stderr, "AUTHENTIC: Vulkan colours can differ by 1 or %u steps per channel.\n", GR_VK_DIVERGENT_MAX_DELTA);
+    driver_log_cells("Blending and texture colours", k_gr_vk_divergent, sizeof k_gr_vk_divergent / sizeof *k_gr_vk_divergent);
+    driver_log_cells("Highlights", k_gf_vk_near, sizeof k_gf_vk_near / sizeof *k_gf_vk_near);
+    driver_log_cells("DXT alpha", k_dxt_vk_near, sizeof k_dxt_vk_near / sizeof *k_dxt_vk_near);
+    fprintf(stderr, "AUTHENTIC: The CPU follows host time.\n");
+    fprintf(stderr, "AUTHENTIC: %s\n", timing && strcmp(timing, "1") == 0
+            ? "The GE uses the PSP timing model." : "The GE follows host time unless SR_GE_TIMING=1.");
+    fprintf(stderr, "AUTHENTIC: Memory Stick reads are immediate. Disc read times are estimates.\n");
 }
 
 /* The software renderer could not allocate the Full 32-bit colour twin the launch asked for:
@@ -1098,6 +1122,8 @@ have_image:;
         s.pc = entry;
     }
 
+    driver_log_authentic_limits();
+
     /* Cold extracted-data census: prepare BEFORE the GUI, the scheduler, or any
      * direct guest invocation exists. This is the last safe point -- title and
      * runtime configuration are final here (image loaded, sr_register_all done,
@@ -1195,6 +1221,11 @@ have_image:;
          * program keeps the open device. A run without the scheduler (below) opens the device
          * at its first audio call. */
         (void)sr_audio_init();
+#ifdef SR_SDL3VK
+        /* SR_DIRECT_STATE=1 (state_direct.h): the scheduler saves or loads the running guest. The
+         * headless gate and this file's own harnesses build without the subsystems it holds. */
+        sr_direct_state_install(1);
+#endif
 #ifdef NK_PORT_API
         /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
          * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
@@ -1280,6 +1311,9 @@ have_image:;
         nk_port_refuse_direct_run();
         driver_run_teardown();
         return driver_run_end(2, "a port's own code needs a run with the scheduler");
+#endif
+#ifdef SR_SDL3VK
+        sr_direct_state_install(0);   /* asked for: the game would start at its beginning and say nothing */
 #endif
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {

@@ -209,6 +209,11 @@ int main(void) {
     FILE *f = fopen(from, "wb");
     if (!f || fclose(f) != 0 || nk_rename_utf8(from, to) != 0 || nk_remove_utf8(to) != 0)
         return 5;
+    /* The debug commands' log asks for its folder. Failing before: the program did not link. */
+    if (!nk_platform_mkdir_p("sdmc:/3ds/nakagawa-lite/one/two") ||
+        !nk_platform_mkdir_p("sdmc:/3ds/nakagawa-lite/one/two") ||
+        nk_platform_mkdir_p("sdmc:/3ds/nakagawa-lite/../three") || nk_platform_mkdir_p("logs"))
+        return 6;
     return 0;
 }
 ''', encoding="utf-8")
@@ -220,6 +225,8 @@ int main(void) {
             subprocess.run([str(exe)], cwd=root, check=True)
             self.assertEqual((root / "sdmc:/outside").read_bytes(), b"keep")
             self.assertEqual((root / "romfs:/sample").read_bytes(), b"rom")
+            self.assertTrue((root / "sdmc:/3ds/nakagawa-lite/one/two").is_dir())
+            self.assertFalse((root / "logs").exists())
 
     def test_strict_iso_build_still_reaches_a_real_backend(self):
         """A feature-profile mistake must not silently demote containment.

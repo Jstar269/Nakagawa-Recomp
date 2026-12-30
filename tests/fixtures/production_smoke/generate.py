@@ -35,6 +35,7 @@ Modes
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -972,6 +973,8 @@ def run(
     build_dir: Path,
     mode: str = "aot",
     staged_executable: Path | None = None,
+    *,
+    run_child: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> int:
     plan = MODES.get(mode)
     if plan is None:
@@ -1006,7 +1009,7 @@ def run(
             environment.pop(key, None)
         else:
             environment[key] = value
-    completed = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True)
+    completed = (run_child or subprocess.run)(command, cwd=ROOT, env=environment, capture_output=True, text=True)
     log_suffix = "" if mode == "aot" else f".{mode}"
     log_stem = _artifact_stem(mode)
     write_if_changed(build_dir / f"{log_stem}{log_suffix}.stdout.log", completed.stdout.encode("utf-8"))

@@ -65,6 +65,7 @@ bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *
    "system" for Automatic. An unset or unknown choice also follows the system
    preference, which the host reads again for every frame it draws. */
 bool nk_overlay_system_choice(const char *choice, bool system);
+bool nk_overlay_reduced_motion(void);
 
 /* Whether the player chose the pad's east button to confirm in Nakagawa's menus
    (SR_CONFIRM_BUTTON=east, #2576); its south one then goes back. Anything else is south. */

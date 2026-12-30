@@ -2119,8 +2119,8 @@ its own host coroutine, and a thread waiting in an import or at a loop back-edge
 native frames that its `CpuState` does not describe. So save states start as a verified
 deterministic replay (stage 1, below): a state is the run's own input from boot, and loading it
 replays the run under `SR_DETERMINISTIC_CLOCK=1` and checks the guest state before going live.
-Direct states and fast rewind need the runtime to resume a thread at a guest PC with no host
-frames, which is tracked in #2172; the stages are in
+Direct states resume a thread at a guest PC with no host frames; the first ones exist behind a
+developer switch (below), and the rest, with fast rewind, is tracked in #2172; the stages are in
 [the design on #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146#issuecomment-7285067811).
 
 ##### Saving and loading (stage 1, opt-in)
@@ -2189,6 +2189,54 @@ What stage 1 does not do, by design or not yet:
   checkpoint before its save frame.
 - One slot per disc, no in-game load key, no launcher switch and no rewind. The key is in the
   SDL3/Vulkan window only.
+
+##### Direct states (developer switch)
+
+`SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
+nothing. It is a developer switch for programs that stay inside what a direct state holds today, which is
+threads, semaphores, event flags, mutexes, mailboxes, timers, VBLANK handlers, calendar, power, message
+pipes, callbacks, memory and its pools, loaded modules, fonts, dialogs, files of the disc, ATRAC music,
+sound at 44100 Hz, the display, the GE's software renderer and the pad. The player does not offer it, and a program that decodes MP3 or a
+movie is refused by name; so is a state while a Memory Stick file is open. The program must be translated
+with resume points:
+
+```bash
+make CC=gcc display-smoke-direct-state    # the project's own guest: save, load, compare, every refusal
+NK_TEST_TIER=full make CC=gcc display-smoke-direct-state-run    # the same at some ninety save points
+```
+
+For a program of your own, add `CODEGEN_USER_ARGS=--state-resume` to its `make all` command, then:
+
+```powershell
+$env:SR_DETERMINISTIC_CLOCK = "1"
+$env:SR_DIRECT_STATE = "1"
+$env:SR_SAVESTATE_DIR = "<your private states folder>"   # F2 writes <disc ID>-direct.nkstate there
+# later, a new run of the same executable:
+$env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
+```
+
+| Line on stderr | Meaning |
+| --- | --- |
+| `DIRECTSTATE_SAVED frame=<f> asked=<f> bytes=<n> threads=<n> path=<file>` | saved, at the first point after the request where every thread could be described |
+| `DIRECTSTATE_REFUSED reason=missing-exporter ... detail=<import>` | the program has called that import, and no segment holds the state behind it; the same for the Vulkan GE renderer, Ace Mode, a timing package and a route that is being recorded (`SR_ROUTE_LEARN`). The run goes on; nothing is written |
+| `DIRECTSTATE_NOT_HELD import=<name> nid=<nid> first_frame=<f>` | after a refusal, one line for each import the program has called until then that no segment holds. One attempt late in a match names everything a game still needs |
+| `DIRECTSTATE_WAITING frame=<f> asked=<f> detail=<why>` | no state can be taken at this moment, and the request stands: some thread is where its host frames cannot be described, a module is starting or stopping, a dialog waits for an answer in the window, or a display list is in flight. After 60 VBLANKs, then every 600, and when a state is asked for again |
+| `DIRECTSTATE_REFUSED reason=not-quiet ... detail=<why>` | the run ended while the request still waited; the detail is what stood in the way last |
+| `DIRECTSTATE_REFUSED reason=ended ...` | every guest thread had ended when the state was to be taken |
+| `DIRECTSTATE_REFUSED reason=not-held ... detail=<segment>: <why>` | a subsystem was in a state its segment cannot hold, at four tries within 84 VBLANKs; the segment and the value are named |
+| `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |
+| `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-scheduler` (the run has neither `--sched` nor `--gui`), `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |
+| `DIRECTSTATE_LOADED frame=<f> bytes=<n> threads=<n>` | every segment was checked, loaded and saved back to the same bytes, and the guest goes on from that frame |
+| `DIRECTSTATE_LOAD_REFUSED reason=<name> detail=<why>` | exit 1 before the guest runs: another executable, runtime build, `CpuState` ABI or disc, another setting that decides guest results (the clock's, `SR_GE_TIMING`, or a GE bisecting switch such as `SR_NO2DZ`), a changed byte, or a value no run saves |
+
+Two limits a program meets easily. One call of `sceDisplayWaitVblankStartCB`, `sceDisplayWaitVblankCB`,
+`sceDisplayWaitVblankStartMulti` or `sceDisplayWaitVblankStartMultiCB` refuses every state of that run: no segment holds
+a thread inside them yet. And a request waits while a thread is in `sceCtrlReadBufferPositive`, in `sceIoWaitAsync` or in a DMA
+copy, so a program that copies by DMA without a pause keeps it waiting.
+
+A direct state holds guest memory, only its pages that are not all zero, so it is private like any
+state. It does not hold the Memory Stick. `docs/ARCHITECTURE.md`, "What a direct state has to hold",
+lists every piece of state, where it is and what happens to it.
 
 `tests/native/nkstate_selftest.c` (`mingw32-make nkstate-selftest`) saves its synthetic decoder at
 frame 12, plays on to frame 24, loads the state in a fresh process and plays on again: both end in
@@ -2400,7 +2448,7 @@ capture.
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
 | `SR_CBLOG=1` | Log callback create/register/notify/dispatch to stderr |
-| `SR_PGD_KEYS=PATH` | Not read by any build: the disc PGD reader (`src/rt/pgd.c`, always on) takes the per-file key from the game at run time, never from a file. Only the private backend that was retired on 2026-10-25 read this variable. Console-bound PGD is unsupported ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
+| `SR_PGD_KEYS=PATH` | Not read by any build: the disc PGD reader (`src/rt/pgd.c`, always on) takes the per-file key from the game at run time, never from a file. Only the private backend that was retired on 2026-10-25 read this variable. Console-bound PGD files also need [your PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id). |
 
 There is no `SR_HLE_CONTINUE` switch. In a scheduled game run, an unimplemented NID is fatal;
 returning zero would turn an unknown operation into phantom success. Register the NID with real
@@ -3262,6 +3310,38 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   every block entry since the start. Entries are not time: a short block in a loop leads a long one that runs once.
   With `SR_CONTENT_CADENCE=1` a `Picture` row gives the last second's content counts
   ([`PERF_CONTENT`](#picture-changes-sr_content_cadence)).
+  The page reuses populated rows during a pause. Over a running game it reads them again
+  on each update. See [CPU time per redraw](NATIVE_UI_REGRESSION_MATRIX.md#developer-pages).
+
+## Game imports without handlers
+
+A game that calls a system function we don't have stops with its name, or with its number if no name is known.
+This command lists every call that PPSSPP has and we don't, with its number and source file (#5680):
+
+```bash
+python tools/hle_manifest.py --ppsspp-gaps /path/to/ppsspp
+```
+
+- Compare numbers. Two tables can use one name for different calls.
+- The command leaves out PPSSPP's empty handlers, and a call that stops here by name counts as present. Look in
+  the [coverage table](HLE_COVERAGE.md) and the PSPSDK headers too: `sceRtcParseRFC3339` was missing from both lists.
+- About a third of the list belongs to the kernel, to drivers, to the system menu or to custom firmware. Games don't
+  import those. For the rest, a name alone doesn't show that a game needs the call.
+- Check first which module owns the function. If the game ships the library, its own code runs
+  ([LLE first](../AGENTS.md#6-correctness-and-evidence)).
+
+What a game may still miss, and why:
+
+| Group | What it needs |
+| --- | --- |
+| Thread events, redirected standard output, remote control callbacks, power requests | An event or a device state that the runtime doesn't have |
+| When the clock was last set or reset | A history. A made-up date would mislead the game |
+| Deleting registry entries | Rules for writes to the PSP's settings |
+| Microphone, camera, GPS, infrared and other USB devices | A device. A call must not claim that one is running |
+| Screenshot and sign-in windows | A window of our own. Only the size checks of `utility/dialog/sizes.expected` answer |
+| A list's saved registers (`sceGeGetStack`) | The PSP's full register frame |
+| Protected content and console values | A value that only the user's own console has |
+| Network services | A supported service and the user's opt-in (#4323) |
 
 ## Quick recipes
 
@@ -3318,7 +3398,7 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 - **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the Vulkan
   SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
   `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run
-  `gpu-coherence-selftest`. Each message is a `[VulkanValidation]` line on stderr, so count those lines: a
+  `gpu-coherence-selftest`. Each error or warning is a `[VulkanValidation] ERROR` or `WARNING` line on stderr, so count those lines: a
   synchronization hazard's line names a `SYNC-HAZARD-` check on layer 1.3.275 (Ubuntu 24.04's package) and says
   `hazard detected` on the Vulkan SDK's newer layer. A leg whose run the layer reported an error in fails with `FAIL
   the Vulkan validation layer reported N error(s)`, and a clean leg prints `PASS validation`. The whole target takes
@@ -3328,10 +3408,21 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   (`VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, unless the shell set it). The Vulkan SDK's newer
   layer checks what a draw reads through its descriptors, such as a sampled render target, only with that heuristic;
   layer 1.3.275 checks those reads by default and has no such setting. A whole-target run keeps the setting the
-  shell gives: with the heuristic on, the newer layer also reports `WRITE_AFTER_WRITE` between draws on the
-  interlock destination-read path, whose fragment shaders write the target's storage image in the order the fragment
-  shader interlock gives them, which the layer does not model; the snapshot path (`--dst-read snapshot`) has no such
-  writes. The plain target already runs selected legs with `--validation`; on a machine without the layer each
+  shell gives. With the heuristic on, the newer layer also reports `WRITE_AFTER_WRITE` between two draws of one
+  render pass on the interlock destination-read path, for the storage image at set 2, binding 0: the target, which
+  each fragment loads and stores inside a `pixel_interlock_ordered` critical section. Vulkan runs those sections in
+  rasterization order for the fragments of one pixel within a subpass
+  ([Fragment Shader Interlock](https://docs.vulkan.org/spec/latest/chapters/fragops.html#fragops-shader-interlock)),
+  and the layer does not model that
+  ([its issue 4387](https://github.com/KhronosGroup/Vulkan-ValidationLayers/issues/4387)). The selftest knows this
+  one message (#6076): it prints the first as `[VulkanValidation] KNOWN`, counts them apart from the errors, and gives
+  the count in the `PASS validation` line. The message is known only for the second and later draws of an interlock
+  render pass. The same text for a pass's first draw, which only a barrier orders after the pass before, is an error,
+  and so is every other message. The layer stops reporting a message after ten of its kind, which would hide a real
+  one behind the known ones, so the selftest lifts that limit (`VK_KHRONOS_VALIDATION_ENABLE_MESSAGE_LIMIT=false`,
+  unless the shell set it). Layer 1.3.275 reports no write after a write through descriptors at all, and the
+  snapshot path (`--dst-read snapshot`) has no such writes. The plain target already runs selected legs with
+  `--validation`; on a machine without the layer each
   prints a `SKIP` line. The layer checks the calls the run makes on the device it runs on: a clean run is evidence
   for those paths, not for every driver.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run

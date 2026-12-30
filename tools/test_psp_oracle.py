@@ -1740,6 +1740,12 @@ int main(void) {
         raster = self.corpus["probe_runs"][0]
         self.assertEqual(raster["test_id"], "PSP-GE-RASTER-001")
         self.assertEqual([(cell["cell"], cell["window_fnv1a64"]) for cell in raster["cells"]], pinned)
+        # The render-to-texture cells the same way.
+        table = selftest[selftest.index("} s_grt_psp[GRT_CELL_COUNT] = {"):]
+        pinned = re.findall(r'\{"([a-z0-9-]+)", (0x[0-9a-f]{16})ull\}', table[:table.index("\n};")])
+        rtt = self.corpus["probe_runs"][2]
+        self.assertEqual(rtt["test_id"], "PSP-GE-RTT-001")
+        self.assertEqual([(cell["cell"], cell["window_fnv1a64"]) for cell in rtt["cells"]], pinned)
 
     def test_probe_runs_pass_the_public_checks_and_need_the_record_to_be_measured(self) -> None:
         report = ge_corpus_report(self.corpus, self._schema(), None)
@@ -4071,11 +4077,12 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299}
-                         | {260, 261, 262}
+                         | {260, 261, 262, 263}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
+                         | {227}
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
                          | {235}
                          | {250, 251}
@@ -4108,6 +4115,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
         self.assertEqual(routes.get("vcodec-words"), "160")
+        self.assertEqual(routes.get("sas-atrac3"), "227")
         self.assertEqual(routes.get("sas-key"), "218")
         self.assertEqual(routes.get("sas-next"), "219")
         self.assertEqual(routes.get("sas-off"), "220")
@@ -4570,15 +4578,28 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE)", section)
         self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)", section)
         self.assertIn('vcw_record(emulated, "vcodec-words-done", 1, 0, done, 1u);', section)
-        # The registered stream: strict, 976 records before the done record.
+        self.assertTrue("hle-mpeg-feed" in CAMPAIGN_PROBE_CASES, "case 263 has no stream contract")
+        feed, words = CAMPAIGN_PROBE_CASES["hle-mpeg-feed"]
+        self.assertEqual(feed.test_id, "PSP-MPEG-FEED-001")
+        self.assertEqual(_campaign_completeness_contract("hle-mpeg-feed"), "strict-golden-sequence")
+        self.assertEqual(len(set(feed.semantic_cases)), 58)
+        self.assertEqual(words["mf-more-next"], 7)
+        self.assertEqual(words["mf-early-drain"], 11)
+        self.assertEqual(words["hle-mpeg-feed-done"], 1)
+        pin = self.makefile.split("\nifeq ($(CASE),hle-mpeg-feed)\n")[1].split("endif")[0]
+        row = next(r for r in json.loads((self.root / "tools/psp_oracle/manifest.json").read_text(
+            encoding="utf-8"))["tests"] if r["id"] == feed.test_id)
+        self.assertEqual({int(nid, 16) for nid in pin.split("sceMpeg=")[1].splitlines()[0].split(",")},
+                         {self._vcodec_nid(api) for api in row["apis"]})
+        # The registered stream includes two simpler inputs before the full pictures.
         spec, counts = CAMPAIGN_PROBE_CASES["vcodec-words"]
         self.assertEqual(spec.test_id, "PSP-VCODEC-001")
         self.assertEqual(spec.terminal_case, "vcodec-words-done")
         self.assertEqual(_campaign_completeness_contract("vcodec-words"), "strict-golden-sequence")
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "vcodec-words").name,
                          "vcodec_words_log.txt")
-        self.assertEqual(len(spec.semantic_cases), 976)
-        self.assertEqual(len(set(spec.semantic_cases)), 976)
+        self.assertEqual(len(spec.semantic_cases), 1030)
+        self.assertEqual(len(set(spec.semantic_cases)), 1030)
         self.assertEqual(spec.semantic_cases[0], "vc-load")
         self.assertEqual(spec.semantic_cases[-1], "vc-unload")
         # The step records are 34 words, the band chunks 120, the converted rows 128; the three
@@ -4589,6 +4610,13 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("#define VCW_C_BAND_BYTES 16320u", section)
         self.assertEqual(counts["vc-t0-open-c2"], 34)
         self.assertEqual(counts["vc-t1-delete"], 34)
+        self.assertEqual([name for name in spec.semantic_cases if name.endswith("-input")],
+                         ["vc-grey-input", "vc-one-input", "vc-d480-input", "vc-d464-input"])
+        self.assertEqual(counts["vc-d480-source"], 1)
+        self.assertLess(spec.semantic_cases.index("vc-d480-a2-bands"), spec.semantic_cases.index("vc-d480-source"))
+        self.assertNotIn("vcw_do();", run)
+        self.assertIn("if (all && first == VCW_AUS && blocks == 3)", section)
+        self.assertIn("vcw_band_dump(emulated, tag, have);", section)
         self.assertEqual(counts["vc-d480-a0-yuv"], 48)
         self.assertEqual(counts["vc-d480-a0-b3-c67"], 120)
         self.assertNotIn("vc-d480-a0-b3-c68", counts)
@@ -4609,7 +4637,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("out[14] = reported_h;", csc)
         self.assertLess(csc.index("geometry_ok"), csc.index("VCW_OP_CSCAVC"))
         # Boot 149: type 1's Open is refused while its Init and SetMemory succeed. Its cells run after
-        # both decode contexts, and every teardown deletes a context once Open, Init or SetMemory
+        # the decode contexts, and every teardown deletes a context once Open, Init or SetMemory
         # succeeded, so no initialised context outlives its cell.
         cases = list(spec.semantic_cases)
         self.assertLess(cases.index("vc-t0-delete"), cases.index("vc-d480-input"))
@@ -4619,6 +4647,126 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("const int wanted[3] = {stop_ok, edram_ok, delete_ok};", teardown)
         self.assertEqual(section.count("ok[0] || ok[2] || ok[3]);"), 2)
         self.assertNotIn("ok[1], ok[0]);", section)
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_vcodec_streams_are_the_bytes_case_262_decoded(self) -> None:
+        # ITU-T H.264 sections 7, 9 and Annex B. Case 262, boot 416 in HARDWARE_ORACLE.md
+        # decoded the reference pictures through sceMpeg. This checks the actual case 160 bytes.
+        units = self._vcodec_units()
+        self.assertEqual(len(units), 12)
+        self.assertEqual(len(units[6]), 0x6A6)
+        for unit in units:
+            self.assertEqual((unit.count(b"\0\0\0\1\x27\x4d\x40\x15"), unit.count(b"\0\0\0\1\x28")), (1, 1))
+
+    def _vcodec_units(self) -> list[bytes]:
+        """Three access units each of the grey, one-slice, 480 and 464 pixel streams."""
+        fixture = self.root / "tests" / "fixtures" / "psp_oracle"
+        probe = (fixture / "probe.c").read_text(encoding="utf-8")
+        movie = (fixture / "probe_hle_measure.c").read_text(encoding="utf-8")
+        source = movie[movie.index("/* PP_MOVIE_BEGIN"):movie.index("/* PP_MOVIE_END")]
+        source += probe[probe.index("#define VCW_AU_CAP"):probe.index("#define VCW_CALL_TIMEOUT")]
+        source += probe[probe.index("static unsigned char s_vcw_rbsp"):probe.index("static unsigned char s_vcw_es")]
+        source += probe[probe.index("/* ---- the synthetic stream:"):probe.index("static uint32_t vcw_fnv")]
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "avc")
+            source += """
+int main(void) {
+    unsigned char au[VCW_AU_CAP];
+    mv_build_movie();
+    unsigned char reference[VCW_AU_CAP];
+    for (unsigned mode = 0; mode < 4; mode++) {
+        for (int k = 0; k < 3; k++) {
+            unsigned n = vcw_build_au(au, sizeof(au), k, mode == 3 ? 29 : 30, VCW_H_MBS, mode < 2 ? mode : 3);
+            if (!n || n > 2048 || vcw_build_au(reference, n - 1, k, mode == 3 ? 29 : 30, 17, mode < 2 ? mode : 3))
+                return 1;
+            if (mode == 2 && (n != mv_access_unit(reference, k) || memcmp(au, reference, n))) return 2;
+            for (unsigned i = 0; i < n; i++) printf("%02x", au[i]);
+            puts("");
+        }
+    }
+    return 0;
+}
+"""
+            subprocess.run(["cc", "-std=c11", "-include", "stdint.h", "-include", "stdio.h", "-include", "string.h",
+                            "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
+            result = subprocess.run([str(program)], stdout=subprocess.PIPE, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, {1: "access unit size or short buffer",
+                                                    2: "different bytes from case 262"}.get(result.returncode))
+        return [bytes.fromhex(line) for line in result.stdout.decode("ascii").split()]
+
+    # The four streams that FFmpeg 9.1 decoded to the pictures below. With these a computer without FFmpeg, such
+    # as GitHub's, can tell that a stream is still the one that was decoded.
+    VCODEC_STREAMS: ClassVar[tuple[str, ...]] = (
+        "dfd28eec636b2ece2c341b94e955ed9ee9c8759af28c26446d3fdc908f0cc3f3",
+        "3d39822385d981a34c78e4b7cfd3e173f70715b11c1d65eb4fd5f1fabbf3c408",
+        "8ede58730370e9bb613bcb1dc68161d9a14123d3c84811e275cefedeea16acca",
+        "b8d883fabc43fc67d102497ccdac58b002fefb4c01da7164e35f67255df0e733",
+    )
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_vcodec_streams_decode(self) -> None:
+        units = self._vcodec_units()
+        for mode, width in enumerate((480, 480, 480, 464)):
+            stream = b"".join(units[mode * 3:mode * 3 + 3])
+            self.assertEqual(hashlib.sha256(stream).hexdigest(), self.VCODEC_STREAMS[mode],
+                             "a new stream: run this test where FFmpeg is installed, then put its checksum here")
+            if shutil.which("ffmpeg") is None:
+                continue
+            frames = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-err_detect", "explode", "-f", "h264",
+                                     "-i", "-", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
+                                    input=stream, stdout=subprocess.PIPE, timeout=15, check=True).stdout
+            size = width * 272 * 3 // 2
+            self.assertEqual(len(frames), 3 * size)
+            self.assertEqual(frames[::size], bytes([40, 41, 42]) if mode else bytes([128] * 3))
+            if mode >= 2:
+                self.assertEqual(frames[96 * width + 96::size], bytes([40, 41, 42]))
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_vcodec_bands_are_read_only_where_a_picture_is(self) -> None:
+        """A 464-pixel picture has no last 16 pixels in four of its eight bands, and a refused decode has no bands."""
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        source = probe[probe.index("static int vcw_readable("):probe.index("/* The first picture, saved before another decode")]
+        start, end = (source.index(name) for name in ("static const volatile unsigned char *vcw_band_ptr(",
+                                                      "static uint32_t vcw_band_bytes("))
+        source = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define VCW_MAX_OUT 48
+#define VCW_Y_BAND_BYTES 32640u
+#define VCW_C_BAND_BYTES 16320u
+static unsigned char s_band[VCW_Y_BAND_BYTES];
+static uint32_t s_vcw_ctx[1], s_vcw_b2[1], s_vcw_b3[1], s_vcw_sei[1], s_vcw_yuv[8];
+static uint32_t vcw_fnv(const volatile unsigned char *p, uint32_t n) { (void)p; return n; }
+static void vcw_step_record(int e, const char *id, int ran, int rc, uint32_t us, const uint32_t *out) {
+    (void)e; (void)id; (void)ran; (void)rc; (void)us; (void)out;
+}
+static void vcw_record(int e, const char *id, int ran, int rc, const uint32_t *out, unsigned n) {
+    (void)e; (void)ran; (void)rc; (void)n;
+    if (strstr(id, "-bands")) for (unsigned b = 0; b < 8; b++) printf("%u ", out[9 + 3 * b]);
+}
+static int s_reads;
+static const volatile unsigned char *vcw_band_ptr(uint32_t addr) { (void)addr; s_reads++; return s_band; }
+""" + source[:start] + source[end:] + """
+int main(void) {
+    static const int runs[4][3] = {{30, 1, 0}, {29, 1, 0}, {30, 1, -1}, {30, 0, 0}};
+    for (unsigned b = 0; b < 8; b++) s_vcw_yuv[b] = 0x44000000u + b * 0x8000u;
+    for (unsigned i = 0; i < 4; i++) {
+        s_reads = 0;
+        vcw_au_records(0, "x", (uint32_t)runs[i][0], 0, runs[i][1], runs[i][2], 0);
+        printf("reads %d\\n", s_reads);
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "bands")
+            subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
+            rows = subprocess.check_output([str(program)], timeout=10).decode("ascii").splitlines()
+        self.assertEqual(rows, [
+            "32640 32640 32640 32640 16320 16320 16320 16320 reads 8",
+            "32640 30464 32640 30464 16320 16320 15232 15232 reads 8",
+            "0 0 0 0 0 0 0 0 reads 0", "0 0 0 0 0 0 0 0 reads 0"])
 
     def test_vcodec_csc_geometry_fail_record_keeps_raw_dimensions_without_a_return_value(self) -> None:
         meta = META.format(source="psp", model="synthetic", firmware="test",
@@ -5380,6 +5528,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-11-04 acceptance-eligible io-umd-eof (#1380) and hle-utility-none
                 # (#1386) runs of 999f3ce3.
                 "PSP-IO-EOF-002", "PSP-HLE-UTILITY-NONE-001",
+                # #1386: the attended netconf and game sharing dialogs of 2026-12-01 (boots 278 and 280).
+                "PSP-HLE-UTILITY-DIALOG-003", "PSP-HLE-UTILITY-DIALOG-004",
                 # The 2026-10-28 acceptance-eligible ge-sample run of 86e55611 (#282).
                 "PSP-GE-SAMPLE-001",
                 # The 2026-10-29 acceptance-eligible dma-timing runs of 0e40e7d3, 281a21a4 and
@@ -5478,6 +5628,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-MODULE-SELF-001",
                 # The 2026-12-28 (UTC) hle-async-pools run of 5b7d53ad7214 (#5868, #2397, boot 453, XMB context).
                 "PSP-HLE-ASYNC-POOLS-001",
+                # The 2026-12-28 (UTC) ge-signal-handlers run of d094600e990b (#2397, boot 461, XMB context) and
+                # at3-refusals run of 509c237a3873 (#5930, #5634, #5685, boot 462, XMB context).
+                "PSP-GE-SIGNAL-002", "PSP-AT3-006",
                 # The 2026-12-28 (UTC) ge-exact-prims run of 06475bfa4f91 (#5776, #6088, #6057, #3249, boot 452, XMB context).
                 "PSP-GE-EXACT-008",
                 # The 2026-12-26 (UTC) ge-tex-cache (#5676, boot 392, game context) run of acad7c488.
@@ -5492,6 +5645,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-NAMES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-23 (UTC) sas-atrac3 run of b68586701 (#322, boot 366, game context).
+                "PSP-SAS-004",
                 # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context) and the ge-family-edges
                 # run of c23ecf0e9 (boot 365) and ge-corner-grid run of a666efccc (boot 368).
                 "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
@@ -5546,6 +5701,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: thread-costs (ba5ee0973, boot 400, game context): complete, but the case
                 # had no registered contract yet.
                 "PSP-THREAD-COSTS-001",
+                # 2026-12-28: the public report on #6092 gives 44 records without a runner verdict.
+                "PSP-IO-TIMES-001",
                 # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
                 # the made-up pictures, so 881 of its 977 records are SKIP.
                 "PSP-VCODEC-001",
@@ -8126,6 +8283,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #302: case 151's cells with a fixed list of rows.
         ("hle-mpeg-ycbcr", 262, "hle_mpeg_ycbcr", None,
          "HLE_CASE_MPEG_YCBCR", "PSP-MPEG-YCBCR-001"),
+        ("hle-mpeg-feed", 263, "hle_mpeg_feed", None,
+         "HLE_CASE_MPEG_FEED", "PSP-MPEG-FEED-001"),
         # #6094: rows written through hle_arg_row; HleArgProbeTests checks them.
         ("hle-net-args", 230, "hle_net_args", "hle_utility_imports.S",
          "HLE_CASE_NET_ARGS", "PSP-HLE-NET-ARGS-001"),
@@ -11908,7 +12067,7 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
         self.assertIn("const uint64_t scheduled = a->deadline;", body)
         self.assertLess(body.index("const uint64_t scheduled = a->deadline;"),
                         body.index("a->deadline = SCHED_WAIT_FOREVER;"))
-        self.assertIn("a->deadline = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;",
+        self.assertIn("a->deadline = a->schedule = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;",
                       body)
         self.assertNotIn("s_vtime_us + period", body)
         self.assertNotIn("delivered_at", body)
@@ -16134,13 +16293,14 @@ class GeRasterProbeTests(unittest.TestCase):
                      "else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;",
                      "else pass = on_gpu && matches;"):
             self.assertIn(term, bodies["coherence_run_psp_raster"])
-        self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", inc)
+        header = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
+        self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", header)
         # The pinned class names real cells, once each; no cell may be drawn by the software fallback.
         self.assertNotIn("k_gr_vk_software", inc)
         cells = set(re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M))
         self.assertEqual(len(cells), 189)
-        start = inc.index("static const char *const k_gr_vk_divergent[] = {")
-        divergent = re.findall(r'"([a-z0-9-]+)"', inc[start:inc.index("};", start)])
+        start = header.index("static const char *const k_gr_vk_divergent[] = {")
+        divergent = re.findall(r'"([a-z0-9-]+)"', header[start:header.index("};", start)])
         self.assertEqual(len(divergent), len(set(divergent)))
         self.assertLessEqual(set(divergent), cells)
         # docs/HARDWARE_ORACLE.md names exactly the pinned cells and their counts.
@@ -19462,7 +19622,7 @@ class HleMovieProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         shared = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || ")
         mpeg = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE\n", shared)
-        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n", mpeg)
+        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR", mpeg)
         player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n\n", ycbcr)
         cls.ycbcr = _c_code(cls.probe[ycbcr:cls.probe.index("#endif /* HLE_CASE_MPEG_YCBCR */", ycbcr)])
         cls.shared = _c_code(cls.probe[shared:mpeg])
@@ -19520,6 +19680,206 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertNotRegex(run.split('"yc-m3-decode-1"')[1], r"yc_(?:stop|convert|decode)\(")
         self.assertNotIn("sceIo", self.ycbcr)
 
+    #: What case 263 needs of a PSP. The library holds packs, gives one picture per pack and can refuse a put of
+    #: nothing, every put or its ring, or not come back from a call. Nothing may call it after that.
+    FEED_LIBRARY = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define HLE_CASE_MPEG_FEED 263
+#define PSP_ORACLE_CASE 263
+#define __asm__(...)
+typedef int SceUID;
+typedef unsigned SceSize, SceUInt;
+enum { PSP_AV_MODULE_AVCODEC, PSP_AV_MODULE_MPEGBASE };
+static const char *s_mode, *s_step = "";
+static int s_hung, s_held, s_pictures;
+static int (*s_entry)(SceSize, void *);
+static int (*s_feed)(void *, int, void *);
+static const uint32_t s_linked[2] = {2u << 26, 0};
+static int mode(const char *name) { return !strcmp(s_mode, name); }
+static void hle_step(const char *id) { s_step = id; }
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *out, uint32_t count) {
+    printf("%s %s %x", id, status, rc);
+    while (count--) printf(" %x", *out++);
+    puts("");
+}
+static SceUID sceKernelCreateThread(const char *name, int (*entry)(SceSize, void *), int priority, int stack,
+                                    int attributes, void *option) {
+    (void)name; (void)priority; (void)stack; (void)attributes; (void)option;
+    s_entry = entry;
+    return 1;
+}
+static int sceKernelStartThread(SceUID id, SceSize size, void *args) {
+    (void)id;
+    s_hung = s_hung || !strcmp(s_step, s_mode);
+    return s_hung ? 0 : s_entry(size, args);
+}
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *timeout) { (void)id; (void)timeout; return 0; }
+static int sceKernelDeleteThread(SceUID id) { (void)id; return 0; }
+static int sceKernelTerminateDeleteThread(SceUID id) { (void)id; puts("terminated"); return 0; }
+static void sceKernelDcacheWritebackInvalidateAll(void) { puts("flush"); }
+static uint32_t library(void) { if (s_hung) exit(9); return 0; }
+static int sceUtilityLoadAvModule(int id) { (void)id; return (int)library(); }
+static int sceUtilityUnloadAvModule(int id) { (void)id; return (int)library(); }
+uint32_t nkMpegInit(void) { return library(); }
+uint32_t nkMpegFinish(void) { return library(); }
+uint32_t nkMpegRingbufferQueryMemSize(int packets) { (void)packets; return library() + 64; }
+uint32_t nkMpegQueryMemSize(int mode) { (void)mode; return library() + 64; }
+uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg) {
+    (void)ring; (void)packets; (void)data; (void)size; (void)arg;
+    s_feed = (int (*)(void *, int, void *))callback;
+    s_held = 0;
+    return mode("no ring") ? 0x80610001u : library();
+}
+uint32_t nkMpegRingbufferDestruct(void *ring) { (void)ring; return library(); }
+uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int width, int mode, int top) {
+    (void)mpeg; (void)data; (void)size; (void)ring; (void)width; (void)mode; (void)top;
+    return library();
+}
+uint32_t nkMpegDelete(void **mpeg) { (void)mpeg; return library(); }
+uint32_t nkMpegRingbufferAvailableSize(void *ring) { (void)ring; return library() + 32u - (uint32_t)s_held; }
+uint32_t nkMpegRingbufferPut(void *ring, int packets, int available) {
+    static uint8_t data[32 * 2048];
+    (void)ring;
+    (void)library();
+    printf("put %d %d\n", packets, available);
+    if (mode("no put") || (!packets && mode("refuse"))) return 0x80610001u;
+    if (!packets) return 0;
+    const int got = s_feed(data, packets, NULL);
+    s_held += got;
+    return (uint32_t)got;
+}
+uint32_t nkMpegQueryStreamOffset(void **mpeg, void *header, int *offset) {
+    (void)mpeg; (void)header;
+    *offset = 2048;
+    return library();
+}
+uint32_t nkMpegQueryStreamSize(void *header, int *size) { (void)header; *size = 4 * 2048; return library(); }
+void *nkMpegRegistStream(void **mpeg, int type, int number) { (void)type; (void)number; (void)library(); return mpeg; }
+uint32_t nkMpegUnRegistStream(void **mpeg, void *stream) { (void)mpeg; (void)stream; return library(); }
+void *nkMpegMallocAvcEsBuf(void **mpeg) { (void)library(); return mpeg; }
+uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer) { (void)mpeg; (void)buffer; return library(); }
+uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au) { (void)mpeg; (void)buffer; (void)au; return library(); }
+uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode) { (void)mpeg; (void)mode; return library(); }
+uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute) {
+    (void)mpeg; (void)stream; (void)au; (void)attribute; (void)library();
+    if (!s_held) return 0x80618001u;
+    s_held--;
+    return 0;
+}
+static uint32_t picture(void **buffer, int *count) {
+    uint32_t *to = *buffer, sum = 2166136261u;
+    s_pictures++;
+    for (uint32_t i = 0; i < 512u * 272u; i++) {
+        to[i] = 0xff000000u | (i * 7919u + (uint32_t)s_pictures);
+        for (uint32_t bit = 0; bit < 32u; bit += 8u) sum = (sum ^ (to[i] >> bit & 255u)) * 16777619u;
+    }
+    printf("picture %x\n", sum);
+    *count = 1;
+    return library();
+}
+uint32_t nkMpegAvcDecode(void **mpeg, uint32_t *au, int width, void **buffer, int *pictures) {
+    (void)mpeg; (void)au; (void)width;
+    return picture(buffer, pictures);
+}
+uint32_t nkMpegAvcDecodeStop(void **mpeg, int width, void **buffer, int *status) {
+    (void)mpeg; (void)width;
+    return picture(buffer, status);
+}
+"""
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_feed_rows_against_a_library_that_answers_refuses_or_hangs(self) -> None:
+        """The section of case 263 as it stands, run on this computer.
+
+        Failing before: after a call that hung, puts that were never made were TIMEOUT too, and a refused put of
+        nothing left out the getters that the empty and early inputs are for."""
+        section = self.probe[self.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || "):
+                             self.probe.index("#endif /* direct decode cases */")] + "#endif\n"
+        section = re.sub(r"#include <psputility_\w+\.h>\n", "", section)
+        self.assertEqual(section.count("(const void *)nkMpegInit"), 4)
+        source = self.FEED_LIBRARY + section.replace("(const void *)nkMpegInit", "(const void *)s_linked") + """
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    printf("run %d\\n", hle_run());
+    if (!*s_mode) for (uint32_t i = 0; i < s_mv_movie_bytes; i++) printf("%02x", s_mv_movie[i]);
+    return 0;
+}
+"""
+        cases = CAMPAIGN_PROBE_CASES["hle-mpeg-feed"][0].semantic_cases
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "feed")
+            subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
+
+            def run(mode: str) -> tuple[list[str], dict[str, tuple[str, str, list[str]]]]:
+                done = subprocess.run([str(program), mode], stdout=subprocess.PIPE, timeout=60, check=False)
+                self.assertEqual(done.returncode, 0, "the library was called after a call that hung")
+                lines = done.stdout.decode("ascii").splitlines()
+                rows = [line.split() for line in lines if line.startswith("mf-")]
+                self.assertEqual(tuple(row[0] for row in rows), cases)
+                return lines, {row[0]: (row[1], row[2], row[3:]) for row in rows}
+
+            lines, rows = run("")
+            movie = bytes.fromhex(lines[-1])
+            self.assertEqual(len(movie), 5 * 2048)
+            self._check_group([movie[i * 2048:(i + 1) * 2048] for i in range(1, 5)], 90000, 4)
+            self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
+            self.assertIn("run 1", lines)
+            # Asked, room, calls, requests, supplied, packs so far, room after.
+            self.assertEqual({name: row[1:] for name, row in rows.items() if name.endswith(("-put", "-next"))}, {
+                "mf-dry-put": ("2", "4 20 1 4 2 2 1e".split()), "mf-more-put": ("2", "4 20 1 4 2 2 1e".split()),
+                "mf-more-next": ("2", "2 20 1 2 2 4 1e".split()), "mf-empty-put": ("2", "2 20 1 2 2 2 1e".split()),
+                "mf-empty-next": ("0", "0 20 0 0 0 2 20".split()), "mf-early-put": ("3", "3 20 1 3 3 3 1d".split()),
+                "mf-early-next": ("0", "0 20 0 0 0 3 20".split()), "mf-whole-put": ("4", "5 20 1 5 4 4 1c".split())})
+            self.assertEqual([line for line in lines if line.startswith("put ")],
+                             [f"put {asked} 32" for asked in (4, 4, 2, 2, 0, 3, 0, 5)])
+            # Each picture with its first pixel and the checksum of all of it, and the caches written back and
+            # dropped on both sides of the call.
+            drawn = [row[2][8:10] for row in rows.values() if len(row[2]) == 11 and row[2][8] != "0"]
+            sums = [line.split()[1] for line in lines if line.startswith("picture ")]
+            self.assertEqual(drawn, [[f"ff0000{number:02x}", total] for number, total in enumerate(sums, 1)])
+            marks = [line.split()[0] for line in lines if line.startswith(("flush", "picture"))]
+            self.assertEqual(marks, ["flush"] * 2 + ["flush", "picture", "flush"] * 20)
+
+            _, rows = run("refuse")
+            self.assertEqual([name for name, row in rows.items() if row[:2] == ("PASS", "80610001")],
+                             ["mf-empty-next", "mf-early-next"])
+            self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
+
+            # A refused first put leaves out its getters, never the decoder's last picture.
+            _, rows = run("no put")
+            self.assertEqual({name: row[0] for name, row in rows.items()},
+                             {name: "SKIP" if re.search(r"-(?:next|get\d)$", name) else "PASS" for name in cases})
+
+            lines, rows = run("mf-more-get1")
+            hung = cases.index("mf-more-get1")
+            self.assertEqual([rows[name][0] for name in cases],
+                             ["PASS"] * hung + ["TIMEOUT"] + ["SKIP"] * (len(cases) - hung - 1))
+            self.assertEqual(lines.count("terminated"), 1)
+            self.assertIn("run 0", lines)
+
+            lines, rows = run("no ring")
+            self.assertEqual({name for name, row in rows.items() if row[0] == "PASS"},
+                             {"mf-load", "mf-init", "mf-memory", "mf-finish", "mf-unload",
+                              *(name for name in cases if name.endswith("-open"))})
+            self.assertFalse([line for line in lines if line.startswith("put ")])
+        feed = section[section.index("static int feed_put("):]
+        self.assertNotRegex(feed, r"sceIo|sceKernelDelay|ms0:|flash[0-9]:")
+        self.assertNotIn("nkMpeg", feed.replace("nkMpegInit,", ""))
+
+    def test_the_feed_stream_refuses_a_call_that_hung(self) -> None:
+        meta = META.format(source="psp", model="synthetic", firmware="test", binary="0" * 64, commit="0" * 40)
+        record = ("NAKAGAWA_PSP_TEST schema=1 test_id=PSP-MPEG-FEED-001 case_id=mf-load status={} result=0x00000000 "
+                  "out0=0x00000000 out1=0x00000000 out2=0x00000000 out3=0x00000001\n")
+        parsed = parse_campaign_probe_output(meta + record.format("PASS"), "hle-mpeg-feed", require_complete=False)
+        self.assertEqual(parsed.results["mf-load"].status, "PASS")
+        with self.assertRaisesRegex(ProtocolError, "status 'TIMEOUT'"):
+            parse_campaign_probe_output(meta + record.format("TIMEOUT"), "hle-mpeg-feed", require_complete=False)
+        for case in ("hle-mpeg-feed", "vcodec-words"):
+            self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 120)
+
     def test_no_game_module_is_named(self) -> None:
         self.assertEqual(re.findall(r"[a-z]+0:[^\"]*", self.player),
                          ["host0:/nk_probe_movie.pmf", "disc0:", "disc0:", "host0:/nk_probe_no_movie.pmf"])
@@ -19550,7 +19910,7 @@ class HleMovieProbeTests(unittest.TestCase):
             with self.subTest(group=group):
                 self._check_group(packs[first:end], 90000 + group * 15 * 3003)
 
-    def _check_group(self, packs: list[bytes], pts: int) -> None:
+    def _check_group(self, packs: list[bytes], pts: int, count: int = 15) -> None:
         """sceMpegGetAvcAu takes each picture's size from the group's table (private stream 2): without it a
         PSP found no whole picture in the movie (case 262, boot 404)."""
         stream, owner, table = b"", [], b""
@@ -19574,10 +19934,10 @@ class HleMovieProbeTests(unittest.TestCase):
         starts = [match.start() for match in re.finditer(b"\x00\x00\x00\x01\x09", stream)]
         ends = [*starts[1:], len(stream)]
         sizes = [end - start for start, end in zip(starts, ends, strict=True)]
-        self.assertEqual((starts[0], len(sizes)), (0, 15))
+        self.assertEqual((starts[0], len(sizes)), (0, count))
         expected = b"\x01\xe0" + b"".join(owner[end - 1].to_bytes(2, "big") for end in ends[:4]) + bytes(4)
-        expected += (2 + 4 * 15).to_bytes(2, "big") + (15).to_bytes(2, "big")
-        expected += b"".join((size | (0x800000 if n < 14 else 0)).to_bytes(4, "big") for n, size in enumerate(sizes))
+        expected += (2 + 4 * count).to_bytes(2, "big") + count.to_bytes(2, "big")
+        expected += b"".join((size | (0x800000 if n + 1 < count else 0)).to_bytes(4, "big") for n, size in enumerate(sizes))
         self.assertEqual(table, expected)
 
     @staticmethod
@@ -21614,7 +21974,9 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
     def test_the_attended_drive_waits_for_the_person_and_cancels_nothing_early(self) -> None:
         code = self._code("HLE_CASE_UTILITY_ATTENDED_NETCONF")
         self.assertIn("#define HLE_UD_ATTEND_POLLS 5400u", code)
-        self.assertIn("#define HLE_UD_ATTEND_RUN_PROBE 30u", code)
+        # No ShutdownStart while RUNNING: on boot 276 that call never returned and the console
+        # powered itself off.
+        self.assertIn("#define HLE_UD_ATTEND_RUN_PROBE 0u", code)
         drive = self._body(code, "static void hle_ud_attend_drive(HleUdRun *r)")
         # Bounded: one poll per vblank, at most the attended window.
         self.assertIn("for (uint32_t i = 0; i < HLE_UD_ATTEND_POLLS; i++) {", drive)
@@ -21622,12 +21984,17 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         # No cancel bound ends a RUNNING or INIT dialog inside the window.
         for gone in ("HLE_UD_CANCEL_POLLS *", "HLE_UD_INIT_CANCEL_POLLS", "HLE_UD_RUN_SHUTDOWNS"):
             self.assertNotIn(gone, drive)
-        # Update(1) on every RUNNING poll but the one probe poll; every ShutdownStart goes through
-        # the marked helper, once in each status.
-        self.assertIn("running == HLE_UD_ATTEND_RUN_PROBE && !r->accepted", drive)
+        # Update(1) on every RUNNING poll; every ShutdownStart goes through the marked helper, once
+        # in each status.
+        self.assertIn("if (HLE_UD_ATTEND_RUN_PROBE != 0u && running == HLE_UD_ATTEND_RUN_PROBE && "
+                      "!r->accepted) {", drive)
         self.assertEqual(drive.count("r->t->update(1)"), 1)
         self.assertNotIn("r->t->shutdown()", drive)
         self.assertEqual(drive.count("hle_ud_attend_shutdown(r, "), 5)
+        # Nor when the window ends with nobody there: that dialog may still be RUNNING.
+        end = " ".join(drive[drive.rindex("(void)sceDisplayWaitVblankStart();"):].split())
+        self.assertIn("if (r->last != HLE_UD_STATUS_RUNNING) { hle_ud_attend_shutdown(r, r->last); }", end)
+        self.assertEqual(end.count("hle_ud_attend_shutdown(r, "), 1)
         helper = self._body(code, "static void hle_ud_attend_shutdown(HleUdRun *r, int status)")
         self.assertLess(helper.index('hle_ud_step(r->t, "shutdown");'),
                         helper.index("const int rc = r->t->shutdown();"))
@@ -21702,10 +22069,24 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         rows = {t["id"]: t for t in manifest["tests"]}
         hardware = (self.root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
         readme = (self.root / "tests" / "fixtures" / "psp_oracle" / "README.md").read_text(encoding="utf-8")
+        # The 2026-12-01 runs: the boot, the commit, the endings, and that an owner pressed the button.
+        anchor = "docs/HARDWARE_ORACLE.md#psp-hle-utility-dialog-003-and-004-captures-2026-12-01"
+        measured = {
+            "netconf": ("Boot 278,", "FINISHED 185, SHUTDOWN 186, NONE 188", "(+0x1c) read 1"),
+            "sharing": ("Boot 280,", "FINISHED 150, SHUTDOWN 151, NONE 153",
+                        "(+0x1c) and the sharing result word (+0x4c) both read 0x80110703"),
+        }
+        start = hardware.index("### PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01")
+        captures = " ".join(hardware[start:hardware.index("\n### ", start + 1)].split())
+        for term in ("`netconf-*`", "`sharing-*`", "`52732dfa8`", "both envelopes are acceptance-eligible",
+                     "| 0, 44, 185, 186, 188 | 0, 44, 150, 151, 153 |", "| 1 | `0x80110703` |",
+                     "never returned"):
+            self.assertIn(term, captures)
         for campaign, case_id, _macro, test_id, kind, _calls in self.CASES:
             with self.subTest(campaign=campaign):
                 row = rows[test_id]
-                self.assertEqual(row["hardware_evidence"], "NOT_RUN")
+                ran = kind in measured
+                self.assertEqual(row["hardware_evidence"], "MEASURED" if ran else "NOT_RUN")
                 self.assertEqual(row["diagnostic_case_ids"], [campaign])
                 self.assertEqual(row["case_ids"], [f"{kind}-*"])
                 self.assertEqual(row["prx"], f"{campaign.replace('-', '_')}.prx")
@@ -21722,16 +22103,26 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
                 self.assertTrue(row["reset"].startswith("game context: standalone PSPLink"))
                 self.assertIn(f"one {campaign} launch per boot", row["reset"])
                 self.assertIn("a person at the console for the whole launch", row["reset"])
-                self.assertIn(f"case {case_id}", row["evidence_note"])
-                self.assertIn("NOT_RUN until measured", row["invariant"])
+                self.assertIn("never returned on boot 276", row["risk"])
+                note = row["measurement_note" if ran else "evidence_note"]
+                self.assertIn(f"case {case_id}", note)
+                if ran:
+                    self.assertEqual(row["evidence_ref"], anchor)
+                    self.assertEqual(row["evidence_cases"], row["case_ids"])
+                    self.assertNotIn("evidence_note", row)
+                    for term in ("2026-12-01 UTC", "52732dfa8", "acceptance-eligible",
+                                 "The owner pressed Circle", *measured[kind]):
+                        self.assertIn(term, note)
+                self.assertEqual("NOT_RUN until measured" in row["invariant"], not ran)
                 doc = next(line for line in hardware.splitlines()
                            if line.startswith(f"| `{campaign}` |"))
-                self.assertIn(f"| `{test_id}` | `NOT_RUN` |", doc)
+                state = "`MEASURED` (2026-12-01 UTC, PSP-3000, " if ran else "`NOT_RUN` |"
+                self.assertIn(f"| `{test_id}` | {state}", doc)
                 self.assertIn("one launch per boot", doc)
                 text = next(line for line in readme.splitlines()
                             if line.startswith(f"| `{campaign}` |"))
                 self.assertIn(f"Built case {case_id} from `probe_hle_measure.c`", text)
-                self.assertIn("**NOT_RUN**", text)
+                self.assertIn("**MEASURED** on 2026-12-01 UTC" if ran else "**NOT_RUN**", text)
 
 
 class HleUtilityDialogsProbeTests(unittest.TestCase):
@@ -22564,12 +22955,11 @@ class GeFamilyEdgeProbeTests(unittest.TestCase):
         self.assertEqual(cut(native, *first), cut(vulkan, *first))
         for table in ("s_gf_psp[GF_CELL_COUNT] = {", "s_g2_psp[G2_CELL_COUNT] = {", "s_g3_psp[G3_CELL_COUNT] = {"):
             self.assertEqual(cut(native, table, "\n};"), cut(vulkan, table, "\n};"))
-        # The Vulkan case expects ge.c to differ from the PSP in exactly the cells the native test names.
-        # It names none of the corner cells.
+        # ge.c draws every cell as the PSP does, so neither test names one it draws differently.
+        self.assertIn("    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, NULL, 0u);", native)
         self.assertIn("    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);", native)
-        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {")
-                 for name in re.findall(r'"([a-z0-9-]+)"', cut(native, table, "\n};"))]
-        self.assertEqual(re.findall(r'"([a-z0-9-]+)"', cut(vulkan, "k_gf_vk_ge[] = {", "\n};")), known)
+        self.assertIn('    expect(count == 0u, "every PSP-GE-FAMILY-001 cell matches the PSP");', native)
+        self.assertNotIn("k_gf_vk_ge", vulkan)
         for call in ("    test_ge_family_edge_cells_match_psp();\n", "    test_ge_corner_grid_cells_match_psp();\n"):
             self.assertIn(call, native)
         self.assertIn("    if (!coherence_run_psp_family()) ok = 0;\n", vulkan)
@@ -22899,6 +23289,22 @@ class GeRttProbeTests(unittest.TestCase):
                          "ge_rtt_log.txt")
         self.assertEqual(_campaign_completeness_contract("ge-rtt"), "strict-golden-sequence")
         self.assertNotIn("ge-rtt", CAMPAIGN_QUEUE_CASES)
+
+    def test_the_native_test_runs_the_same_cells_vertices_and_list(self) -> None:
+        """test_ge_rtt_cells_match_psp draws what the PSP drew: the operations, the vertices and the
+        list builder are the probe's text, byte for byte."""
+        native = (Path(__file__).resolve().parents[1] / "tests" / "native" / "hle_thread_selftest.c"
+                  ).read_text(encoding="utf-8")
+        start = self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RTT\n\n")
+        probe = self.probe[start:self.probe.index("#endif /* GE_CASE_RTT */", start)]
+        for first, last in (("enum { GRT_END", "static uint32_t s_grt_vtx["),
+                            ("static uint32_t grt_fbits", "static uint32_t grt_phys"),
+                            ("static void grt_vertices_render", "/* One cell: prepare T and B")):
+            block = probe[probe.index(first):probe.index(last)].rstrip()
+            self.assertGreater(len(block), 90)
+            self.assertEqual(native.count(block), 1, first)
+        for define in re.findall(r"^#define GRT_(?!WAIT_POLL|W\().*", probe, re.MULTILINE):
+            self.assertIn(define + "\n", native)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
@@ -25820,14 +26226,15 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
+            ("sas-atrac3", "PSP-SAS-004", "MEASURED"),
             ("sas-key", "PSP-SAS-005", "MEASURED"),
             ("sas-next", "PSP-SAS-006", "MEASURED"),
             ("sas-off", "PSP-SAS-007", "MEASURED"),
             ("sas-rest", "PSP-SAS-008", "MEASURED"),
             ("at3-calls", "PSP-AT3-004", "MEASURED"),
             ("at3-starts", "PSP-AT3-005", "CAPTURED"),
-            ("at3-refusals", "PSP-AT3-006", "NOT_RUN"),
-            ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "NOT_RUN"),
+            ("at3-refusals", "PSP-AT3-006", "MEASURED"),
+            ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),
@@ -25836,8 +26243,8 @@ class Record20261015Tests(unittest.TestCase):
             ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
-            ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),
-            ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "NOT_RUN"),
+            ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "MEASURED"),
+            ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "MEASURED"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-net-args", "PSP-HLE-NET-ARGS-001", "NOT_RUN"),
@@ -25857,7 +26264,7 @@ class Record20261015Tests(unittest.TestCase):
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
             ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
             ("cpu-loops", "PSP-CPU-COSTS-003", "NOT_RUN"),
-            ("io-times", "PSP-IO-TIMES-001", "NOT_RUN"),
+            ("io-times", "PSP-IO-TIMES-001", "CAPTURED"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
@@ -25869,6 +26276,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
             ("hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "MEASURED"),
+            ("hle-mpeg-feed", "PSP-MPEG-FEED-001", "NOT_RUN"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
@@ -25903,6 +26311,11 @@ class Record20261015Tests(unittest.TestCase):
                 self.assertEqual(readme[case][1], test_id)
                 self.assertIn(status, readme[case][2])
                 self.assertEqual(self.rows[test_id]["hardware_evidence"], status)
+
+    def test_io_times_is_one_reported_run(self) -> None:
+        row = next(row for row in self._table_rows(self.doc) if row[0] == "io-times")
+        for term in ("issuecomment-8153696834", "44 records", "one PSP-3000 and one card", "no runner verdict"):
+            self.assertIn(term, " ".join(row))
 
     def test_the_io_seek_edges_run_is_measured_on_ark_5_2_0(self) -> None:
         row = self.rows["PSP-HLE-IO-SEEK-002"]
@@ -26495,6 +26908,297 @@ def _at3_synth_unit_model(tag: int, size: int) -> bytes:
     return int(bits, 2).to_bytes(size, "big")
 
 
+class SasAtrac3ProbeTests(unittest.TestCase):
+    """#322: CASE=sas-atrac3 (227, PSP-SAS-004). The registered stream is the source tables', the tracks
+    are the synthetic ones their cells describe, and no cell hands SAS data that cannot decode."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3\n#include")
+        cls.section = cls.probe[start:cls.probe.index("\n#endif\n", start)]
+
+    def test_the_probe_and_the_makefile_give_the_case_one_number(self) -> None:
+        # The Makefile's CASE_ID picks the section to compile: with two numbers it builds another case.
+        self.assertIn("\n#define PSP_ORACLE_CASE_SAS_ATRAC3 227\n", self.probe)
+        makefile = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/Makefile").read_text(
+            encoding="utf-8")
+        self.assertIn("else ifeq ($(CASE),sas-atrac3)\nCASE_ID = 227\n", makefile)
+
+    def test_stream_is_the_source_tables(self) -> None:
+        names = re.search(r"k_sa3_refusals\[SA3_R_COUNT\] = \{(.*?)\};", self.section, re.DOTALL)
+        self.assertIsNotNone(names)
+        self.assertEqual(tuple(re.findall(r'"([a-z]+)"', cast("re.Match[str]", names).group(1))),
+                         parse_golden.SAS_ATRAC3_REFUSALS)
+        runs = re.findall(r'^    \{"([a-z0-9-]+)", .*?, (\d+)u, (\d+)u\},$', self.section, re.MULTILINE)
+        self.assertEqual(tuple((name, int(grains), int(pcm)) for name, grains, pcm in runs),
+                         parse_golden.SAS_ATRAC3_RUNS)
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-atrac3"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-004", "sas-at3-done"))
+        self.assertEqual(_campaign_completeness_contract("sas-atrac3"), "strict-golden-sequence")
+        self.assertEqual(spec.semantic_cases[:4], ("sas-at3-load", "sas-at3-ctx-set-a", "sas-at3-ctx-set-b",
+                                                   "sas-at3-ctx-bind-a"))
+        self.assertEqual((counts["sas-at3-load"], counts["sas-at3-plain-p3f"], counts["sas-at3-late-g15"]),
+                         (5, 32, 32))
+        for _name, grains, pcm in parse_golden.SAS_ATRAC3_RUNS:
+            self.assertEqual(grains % 4, 0)
+            self.assertLessEqual(grains, 88)
+            self.assertLessEqual(pcm, 16)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_atrac3_log.txt"', self.probe)
+
+    def test_every_loop_is_bounded_and_nothing_is_read_from_the_host(self) -> None:
+        for banned in ("sceIoOpen", "sceIoRead", "while (", "for (;;)", "do {", "goto ", "sceKernelDelayThread",
+                       "SetVoiceATRAC3(core, 0, 0)", "SetVoiceATRAC3(core, 0, NULL)"):
+            self.assertNotIn(banned, self.section)
+        # An ID whose context says 0x10 is not released: every release goes through the reset of the byte.
+        self.assertEqual(self.section.count("sceAtracReleaseAtracID(a"), 1)
+        self.assertIn("a->ctx[SA3_STATE] = 1u;\n    return sceAtracReleaseAtracID(a->id);", self.section)
+        done = self.section.index('"sas-at3-done"')
+        order = [self.section.index(f"sceUtilityUnloadAvModule(PSP_AV_MODULE_{name})", done)
+                 for name in ("ATRAC3PLUS", "SASCORE", "AVCODEC")]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(order[-1], self.section.index('"park"', done))
+
+    @unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+    def test_the_tracks_are_mono_at3_with_one_unit_per_frame(self) -> None:
+        code = At3SynthSweepTests._shared(self.probe) + self.section[
+            :self.section.index("/* The calls of sceAtrac3plus this case makes")]
+        code = "\n".join(line for line in code.splitlines() if not line.startswith(("#if", "#include")))
+        with tempfile.TemporaryDirectory(prefix="sa3_track_host_") as tmp:
+            source = Path(tmp) / "sa3_host.c"
+            source.write_text(
+                "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\ntypedef int SceSasCore;\n" + code + r"""
+int main(void)
+{
+    static const uint32_t cells[3][4] = {{1, 8, 4096, 955}, {1, 20, 16384, 0}, {2, 8, 4096, 0}};
+    for (uint32_t i = 0; i < 3; i++) {
+        const uint32_t n = sa3_build(cells[i][0], cells[i][1], cells[i][2], cells[i][3]);
+        for (uint32_t k = 0; k < n; k++) printf("%02x", s_sa3_track[k]);
+        printf("\n");
+    }
+    return (int)sa3_build(2, 20, 0, 0);
+}
+""", encoding="utf-8")
+            exe = str(Path(tmp) / "sa3_host.exe")
+            built = subprocess.run(
+                [cast(str, _HOST_CC), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
+                 "-o", exe, str(source)], capture_output=True, text=True, check=False)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0)  # a track larger than its buffer is refused
+        tracks = [bytes.fromhex(line) for line in run.stdout.splitlines()]
+        for track, (channels, frames, samples, delay) in zip(
+                tracks, ((1, 8, 4096, 955), (1, 20, 16384, 0), (2, 8, 4096, 0)), strict=True):
+            align = 152 * channels
+            self.assertEqual(len(track), 76 + frames * align)
+            fields = struct.unpack_from("<4sI8sIHHIIHHHHIHHHH4sIII4sI", track, 0)
+            self.assertEqual(fields[:13], (b"RIFF", len(track) - 8, b"WAVEfmt ", 32, 0x0270, channels, 44100,
+                                           44100 * align // 1024, align, 0, 14, 1, 2048 * channels))
+            self.assertEqual(fields[17:], (b"fact", 8, samples, delay, b"data", frames * align))
+            for unit in range(frames * channels):
+                self.assertEqual(track[76 + 152 * unit] >> 2, 0x28)
+
+    def test_the_makefile_and_main_run_the_case_with_the_named_imports(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        makefile = (root / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-atrac3\)\n(.*?)^endif$", makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-atrac3 LIBS block")
+        self.assertIn("LIBS += -lpspsascore -lpsputility", block.group(1))
+        gate = re.search(r"(?m)^USER_MODE_IMPORT_GATE_ARGS \+= --exact-library sceAtrac3plus=(\S+)$", block.group(1))
+        if gate is None:
+            self.fail("the sas-atrac3 block has no import gate for sceAtrac3plus")
+        # Each import is the NID the runtime names, and the gate lists exactly these.
+        known = {name: int(nid, 16) for nid, name in re.findall(
+            r'\{0x([0-9a-f]{8})u, "(\w+)"\}', (root / "src/rt/nid_names.h").read_text(encoding="utf-8"))}
+        stubs = re.findall(r"(?m)^    SA3_STUB\(0x([0-9A-F]{8}), (\w+)\)$", self.section)
+        self.assertEqual(len(stubs), 7)
+        for nid, name in stubs:
+            self.assertEqual(int(nid, 16), known[name], name)
+        self.assertEqual([f"0x{nid}" for nid, _name in stubs], gate.group(1).split(","))
+        self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3\n    run_sas_atrac3(emulated);",
+                      self.probe[self.probe.index("int main("):])
+
+    @unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+    def test_a_host_run_emits_the_registered_stream(self) -> None:
+        """The case itself, built for the host over stand-in PSP calls. The stand-ins model no PSP
+        behaviour: they count, so that each record shows which call its words came from."""
+        stubs = self.section.index("#define SA3_STUB(")
+        section = self.section[:stubs] + self.section[self.section.index(
+            "extern unsigned char *_sceAtracGetContextAddress", stubs):]
+        code = At3SynthSweepTests._shared(self.probe) + section
+        code = "\n".join(line for line in code.splitlines() if not line.startswith(("#if", "#include")))
+        with tempfile.TemporaryDirectory(prefix="sa3_run_host_") as tmp:
+            source = Path(tmp) / "sa3_run.c"
+            source.write_text(_SA3_HOST_CALLS + code + r"""
+int main(void)
+{
+    run_sas_atrac3(0);
+    return s_open == 0 && s_modules == 0 ? s_bad : 9;
+}
+""", encoding="utf-8")
+            exe = str(Path(tmp) / "sa3_run.exe")
+            built = subprocess.run([cast(str, _HOST_CC), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                                    "-o", exe, str(source)], capture_output=True, text=True, check=False)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, "a call no cell may make, or an ID or module left behind")
+        # Every record in the registered order, with its registered word count, up to the done record.
+        meta = META.format(source="nakagawa", model="none", firmware="none", binary="0" * 64, commit="0" * 40)
+        sequence = parse_golden.parse_campaign_probe_output(meta + run.stdout, "sas-atrac3")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-atrac3"]
+        self.assertEqual(len(spec.semantic_cases), 379)
+        self.assertEqual({record.status for record in sequence.results.values()}, {"PASS"})
+        words = {name: [int(dict(record.values)[f"out{i}"], 0) for i in range(counts.get(name, 1))]
+                 for name, record in sequence.results.items()}
+        self.assertEqual(words["sas-at3-done"], [379])
+        # Context word 0 counts the core calls, word 1 the binds, word 2 the unbinds.
+        self.assertEqual({when: words[f"sas-at3-ctx-{when}-a"][:3]
+                          for when in ("set", "bind", "core1", "core8", "unset")},
+                         {"set": [0, 0, 0], "bind": [0, 1, 0], "core1": [1, 1, 0], "core8": [8, 1, 0],
+                          "unset": [8, 1, 1]})
+        # The stand-ins number the samples from 1, so the sample records must hold every one in order.
+        for name, grains in (("dec", 16), ("plain", 16), ("delay", 4)):
+            left = [half for r in range(4 * grains) for word in words[f"sas-at3-{name}-p{r:02x}"]
+                    for half in (word & 0xFFFF, word >> 16)]
+            self.assertEqual(left, list(range(1, 256 * grains + 1)), name)
+
+
+#: The calls run_sas_atrac3 makes, for its host run.
+_SA3_HOST_CALLS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint16_t u16;
+typedef struct { int unused; } SceSasCore;
+enum { PSP_ATRAC_AT3 = 0x1001, PSP_SAS_OUTPUTMODE_STEREO = 0, PSP_SAS_SAMPLE_RATE = 44100,
+       PSP_SAS_ADSR_EVERYTHING = 15, PSP_AV_MODULE_AVCODEC = 0, PSP_AV_MODULE_SASCORE = 1,
+       PSP_AV_MODULE_ATRAC3PLUS = 2 };
+static _Alignas(64) unsigned char s_ctx[2][0x100];
+static unsigned char *s_bound;
+static int s_open, s_modules, s_bad, s_sample, s_decoded;
+static void s_count(unsigned char *ctx, int word)
+{
+    uint32_t v;
+    memcpy(&v, ctx + 4 * word, 4);
+    v++;
+    memcpy(ctx + 4 * word, &v, 4);
+}
+static int sceUtilityLoadAvModule(int m) { s_modules |= 1 << m; return 0; }
+static int sceUtilityUnloadAvModule(int m) { s_modules &= ~(1 << m); return 0; }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+static int sceAtracGetAtracID(int codec)
+{
+    if (codec != PSP_ATRAC_AT3) s_bad = 1;
+    if (s_open < 0 || s_open > 1) return -1;
+    memset(s_ctx[s_open], 0, sizeof(s_ctx[0]));
+    s_decoded = 0;
+    return s_open++;
+}
+static int sceAtracSetData(int id, void *data, uint32_t bytes)
+{
+    if (memcmp(data, "RIFF", 4) != 0 || bytes < 76u) s_bad = 2;
+    s_ctx[id][0x80 + 0x15] = 2;
+    return 0;
+}
+static int sceAtracReleaseAtracID(int id)
+{
+    if (s_ctx[id][0x80 + 0x15] == 0x10) s_bad = 3;   /* sasstream: a PSP refuses it */
+    s_open--;
+    return 0;
+}
+static int sceAtracDecodeData(int id, u16 *pcm, int *samples, int *end, int *remain)
+{
+    if (s_ctx[id][0x80 + 0x15] == 0x10) return -1;
+    for (int i = 0; i < 1024; i++) pcm[2 * i] = pcm[2 * i + 1] = (u16)++s_decoded;
+    *samples = 1024;
+    *end = s_decoded == 4096;
+    *remain = -1;
+    return 0;
+}
+static int sceAtracGetRemainFrame(int id, int *remain) { (void)id; (void)remain; return -1; }
+static int sceAtracGetNextSample(int id, int *next) { (void)id; (void)next; return -1; }
+static unsigned char *_sceAtracGetContextAddress(int id) { return s_ctx[id]; }
+static int __sceSasInit(SceSasCore *c, int grain, int voices, int mode, int rate)
+{
+    (void)c;
+    if (grain != 256 || voices != 32 || mode != 0 || rate != 44100) s_bad = 4;
+    s_bound = 0;
+    s_sample = 0;
+    return 0;
+}
+static int __sceSasGetGrain(SceSasCore *c) { (void)c; return 256; }
+static uint32_t __sceSasGetEndFlag(SceSasCore *c) { (void)c; return 0; }
+static int __sceSasGetEnvelopeHeight(SceSasCore *c, int v) { (void)c; (void)v; return 0; }
+static int __sceSasGetPauseFlag(SceSasCore *c) { (void)c; return 0; }
+static int __sceSasSetPause(SceSasCore *c, uint32_t bits, int on) { (void)c; (void)bits; (void)on; return 0; }
+static int __sceSasSetKeyOn(SceSasCore *c, int v) { (void)c; (void)v; return 0; }
+static int __sceSasSetKeyOff(SceSasCore *c, int v) { (void)c; (void)v; return 0; }
+static int __sceSasSetPitch(SceSasCore *c, int v, int p) { (void)c; (void)v; (void)p; return 0; }
+static int __sceSasSetNoise(SceSasCore *c, int v, int f) { (void)c; (void)v; (void)f; return 0; }
+static int __sceSasSetVolume(SceSasCore *c, int v, int l, int r, int sl, int sr)
+{
+    (void)c; (void)v; (void)l; (void)r; (void)sl; (void)sr;
+    return 0;
+}
+static int __sceSasSetADSR(SceSasCore *c, int v, uint32_t mask, int a, int d, int s, int r)
+{
+    (void)c; (void)v; (void)mask; (void)a; (void)d; (void)s; (void)r;
+    return 0;
+}
+static int __sceSasSetVoice(SceSasCore *c, int v, void *vag, int size, int loop)
+{
+    (void)c; (void)v; (void)vag; (void)size; (void)loop;
+    return 0;
+}
+static int __sceSasSetVoicePCM(SceSasCore *c, int v, void *pcm, int n, int loop)
+{
+    (void)c; (void)v; (void)pcm; (void)n; (void)loop;
+    return 0;
+}
+static int __sceSasSetVoiceATRAC3(SceSasCore *c, int v, void *ctx)
+{
+    (void)c; (void)v;
+    if (!ctx || ((uintptr_t)ctx & 63u)) s_bad = 5;
+    s_bound = ctx;
+    s_count(ctx, 1);
+    return 0;
+}
+static int __sceSasConcatenateATRAC3(SceSasCore *c, int v, void *data, int size)
+{
+    (void)c; (void)v; (void)size;
+    if (!data) s_bad = 6;
+    return 0;
+}
+static int __sceSasUnsetATRAC3(SceSasCore *c, int v)
+{
+    (void)c; (void)v;
+    if (s_bound) s_count(s_bound, 2);
+    return 0;
+}
+static int __sceSasCore(SceSasCore *c, void *out)
+{
+    short *s = out;
+    (void)c;
+    for (int f = 0; f < 256; f++) s[2 * f] = s[2 * f + 1] = (short)++s_sample;
+    if (s_bound) s_count(s_bound, 0);
+    return 0;
+}
+static void probe_step(int emulated, const char *id, const char *step)
+{
+    (void)emulated; (void)id; (void)step;
+}
+static void probe_teardown(int emulated) { (void)emulated; }
+static void probe_emit_durable(int emulated, const char *line, size_t length)
+{
+    (void)emulated;
+    (void)fwrite(line, 1, length, stdout);
+}
+"""
 class At3StartsProbeTests(unittest.TestCase):
     """CASE=at3-starts (295, PSP-AT3-005) in probe.c: where a track starts for each shape of its fact chunk."""
 
@@ -26605,7 +27309,7 @@ class At3SynthTrackBuilderHostTests(unittest.TestCase):
         probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
             encoding="utf-8")
         start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP\n#include")
-        code = probe[start:probe.index("static void at3y_line(", start)]
+        code = At3SynthSweepTests._shared(probe) + probe[start:probe.index("static void at3y_line(", start)]
         return "\n".join(line for line in code.splitlines() if not line.startswith(("#if", "#include")))
 
     @classmethod

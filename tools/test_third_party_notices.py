@@ -418,12 +418,13 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
                 self.assertFalse(package_notices.is_host_library(name))
 
     def test_system_dll_patterns_cover_the_measured_player_imports(self) -> None:
-        """Every DLL the measured player imports is either a system library or recorded."""
+        """Every DLL the measured player imports is either a system library or recorded. The last one is what
+        vulkan-1.dll loads: the release ZIP holds that file, and no package can be made while a name is unknown."""
         recorded = package_notices.known_runtime_dlls()
         for dll_name in (
             "KERNEL32.dll", "SHELL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll",
             "SDL3.dll", "vulkan-1.dll", "libwinpthread-1.dll", "libgcc_s_seh-1.dll",
-            "libstdc++-6.dll",
+            "libstdc++-6.dll", "CFGMGR32.dll",
         ):
             with self.subTest(dll=dll_name):
                 self.assertTrue(
@@ -606,7 +607,7 @@ def _vendored_directories() -> list[Path]:
 #: (``val vfpuTables = File(repoRoot, "assets/vfpu")``), so every asset path it builds from the checkout counts.
 _ASSET_COPIES = {
     "CMakeLists.txt": re.compile(r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/(assets(?:/[^"]+)?)"\s+"\$<TARGET_FILE_DIR:'),
-    "android/app/build.gradle.kts": re.compile(r'\brepoRoot(?:, "|\.resolve\("|\}?/)(assets(?:/[^"]+)?)"'),
+    "android/app/build.gradle.kts": re.compile(r'\b(?:repoRoot|playerRoot)(?:, "|\.resolve\("|\}?/)(assets(?:/[^"]+)?)"'),
 }
 _CMAKE_SET = re.compile(r'\bset\((\w+)\s+"([^"]*)"\)')
 #: Copied files the project wrote itself.

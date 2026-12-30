@@ -153,6 +153,153 @@ class PinTests(unittest.TestCase):
         self.assertTrue(toolchain.LLVM_URL.endswith(toolchain.LLVM_TARBALL))
 
 
+class HostPrebuiltTests(unittest.TestCase):
+    """Synthetic LLVM release layout and verifier. See llvmorg-23.1.8 and #4934, December 18."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="nk-host-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.archive = self.root / "LLVM-23.1.8-Linux-X64.tar.xz"
+        self.bundle = Path(f"{self.archive}.jsonl")
+        self.bundle.write_bytes(b"signed")
+        self.cfg = dataclasses.replace(_config(self.root), host_prebuilt=self.archive)
+        self.folder = self.cfg.build / "host"
+        self.enterContext(mock.patch("platform.system", return_value="Linux"))
+        self.enterContext(mock.patch("platform.machine", return_value="x86_64"))
+        self.enterContext(mock.patch.object(toolchain, "EXE", ""))
+        self.build_command = self.enterContext(mock.patch.object(toolchain, "_run"))
+        self.verify = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.command))
+
+    def command(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        program = Path(command[0]).name.removesuffix(".exe")
+        banner = {"clang": "clang version 23.1.8", "ld.lld": "LLD 23.1.8"}.get(program, "")
+        return subprocess.CompletedProcess(command, 0, banner, "")
+
+    def release(self, *, missing: str = "", extra: str = "", link: str = "") -> None:
+        programs = ("clang-23", "clang++", "ld.lld", "lld", "llvm-ar", "llvm-ranlib", "llvm-readobj",
+                    "llvm-objcopy", "llvm-nm", "llvm-strip", "llvm-readelf")
+        with tarfile.open(self.archive, "w:xz") as tar:
+            root = self.archive.name.removesuffix(".tar.xz")
+            files = [f"bin/{p}{toolchain.EXE}" for p in programs]
+            if not link:
+                files.append(f"bin/clang{toolchain.EXE}")
+            for name in [*files, "lib/clang/23/include/stddef.h", extra]:
+                if name and name != missing:
+                    member = tarfile.TarInfo(f"{root}/{name}")
+                    member.size = 1
+                    member.mode = 0o755
+                    tar.addfile(member, io.BytesIO(b"x"))
+            if link:
+                member = tarfile.TarInfo(f"{root}/bin/clang")
+                member.type, member.linkname = tarfile.SYMTYPE, link
+                tar.addfile(member)
+        self.pin = (self.archive.name, toolchain.sha256_file(self.archive), toolchain.sha256_file(self.bundle))
+        self.enterContext(mock.patch.dict(toolchain.HOST_PREBUILTS, {toolchain.platform.system(): self.pin}))
+
+    def build(self) -> None:
+        toolchain.stage_host(self.cfg, self.cfg.identities())
+
+    def test_only_tablegen_is_built_and_switching_routes_clears_the_host(self) -> None:
+        self.release(link="clang-23" if os.name != "nt" else "")
+        self.build()
+        self.assertEqual(self.build_command.call_args.args[0][4:], ["llvm-min-tblgen", "llvm-tblgen", "clang-tblgen"])
+        check = self.verify.call_args_list[0].args[0]
+        self.assertEqual(check[:4], ["gh", "attestation", "verify", str(self.archive)])
+        self.assertIn(str(self.bundle), check)
+        self.assertIn("llvm/llvm-project", check)
+        self.assertIn("https://github.com/llvm/llvm-project/.github/workflows/release-binaries.yml"
+                      "@refs/tags/llvmorg-23.1.8", check)
+        self.assertEqual((self.cfg.host_bin / "clang").read_bytes(), b"x")
+        self.assertTrue(os.access(self.cfg.host_bin / "clang", os.X_OK))
+        self.assertTrue((self.cfg.host_bin.parent / "lib/clang/23/include/stddef.h").is_file())
+        self.assertIn(f"-DLLVM_NATIVE_TOOL_DIR={self.folder / 'bin'}", toolchain.device_configure(self.cfg))
+        self.build()
+        self.assertEqual(self.build_command.call_count, 2)
+        source = _config(self.root)
+        with mock.patch.dict(toolchain.HOST_PREBUILTS, clear=True):
+            toolchain.stage_host(source, source.identities())
+        self.assertFalse((self.cfg.host_bin / "clang").exists())
+        self.assertEqual(self.build_command.call_args.args[0][4:], list(toolchain.HOST_TOOLS))
+
+    def test_host_pins_and_inventory_reach_every_consumer(self) -> None:
+        self.release()
+        original = self.cfg.identities()
+        for change in (mock.patch.dict(toolchain.HOST_PREBUILTS, Linux=(self.pin[0], "a", self.pin[2])),
+                       mock.patch.dict(toolchain.HOST_PREBUILTS, Linux=(*self.pin[:2], "b")),
+                       mock.patch.object(toolchain, "HOST_PROGRAMS", ("clang",)),
+                       mock.patch.object(toolchain, "HOST_TABLEGEN", ("llvm-tblgen",))):
+            with change:
+                changed = self.cfg.identities()
+                self.assertEqual({k for k in changed if original[k] != changed[k]}, FROM_HOST)
+
+    def test_wrong_compiler_version_stops_before_cmake(self) -> None:
+        self.release()
+        self.verify.side_effect = [subprocess.CompletedProcess([], 0, "", ""),
+                                   subprocess.CompletedProcess([], 0, "clang version 23.1.7", "")]
+        with self.assertRaisesRegex(toolchain.ToolchainError, "expected clang version 23.1.8"):
+            self.build()
+        self.build_command.assert_not_called()
+
+    def test_damaged_download_can_be_replaced_and_retried(self) -> None:
+        self.release()
+        good = self.archive.read_bytes()
+        for bad in (good[:40], good[:-1] + bytes([good[-1] ^ 1])):
+            self.archive.write_bytes(bad)
+            with self.assertRaisesRegex(toolchain.ToolchainError, "sha256"):
+                self.build()
+            self.verify.assert_not_called()
+            self.assertFalse((self.folder / ".done").exists())
+        self.archive.write_bytes(good)
+        self.build()
+        self.assertTrue(toolchain._done(self.folder, self.cfg.identities()["host"]))
+
+    def test_verification_is_required_before_extraction(self) -> None:
+        self.release()
+        for failure in (FileNotFoundError("gh"), subprocess.CompletedProcess([], 1, "", "bad signature")):
+            self.verify.side_effect = [failure]
+            with self.assertRaisesRegex(toolchain.ToolchainError, "attestation"):
+                self.build()
+            self.assertFalse(self.cfg.host_bin.exists())
+        self.bundle.write_bytes(b"wrong")
+        with self.assertRaisesRegex(toolchain.ToolchainError, "jsonl.*sha256"):
+            self.build()
+        self.bundle.unlink()
+        with self.assertRaisesRegex(toolchain.ToolchainError, "jsonl.*missing"):
+            self.build()
+
+    def test_incomplete_or_unsafe_archive_cannot_finish(self) -> None:
+        for args, reason in [({"missing": "bin/llvm-ar"}, "llvm-ar"),
+                             ({"missing": "lib/clang/23/include/stddef.h"}, "headers"),
+                             ({"extra": "lib/clang/23/include/../../../../../../outside"}, "unsafe"),
+                             ({"link": "../../../../outside"}, "unsafe")]:
+            with self.subTest(args):
+                self.release(**args)
+                with self.assertRaisesRegex(toolchain.ToolchainError, reason):
+                    self.build()
+                self.assertFalse((self.folder / ".done").exists())
+                self.assertFalse(list(self.root.rglob("outside")))
+
+    def test_no_windows_x64_pin_or_other_architecture(self) -> None:
+        with mock.patch("platform.system", return_value="Windows"), mock.patch("platform.machine", return_value="AMD64"):
+            with self.assertRaisesRegex(toolchain.ToolchainError, "Windows.*23.1.8"):
+                self.build()
+        with mock.patch("platform.machine", return_value="arm64"):
+            with self.assertRaisesRegex(toolchain.ToolchainError, "arm64"):
+                self.build()
+
+    def test_windows_layout_with_a_synthetic_pin(self) -> None:
+        with mock.patch("platform.system", return_value="Windows"), mock.patch("platform.machine", return_value="AMD64"), \
+                mock.patch.object(toolchain, "EXE", ".exe"):
+            self.archive = self.root / "clang+llvm-23.1.8-x86_64-pc-windows-msvc.tar.xz"
+            self.bundle = Path(f"{self.archive}.jsonl")
+            self.bundle.write_bytes(b"signed")
+            self.cfg = dataclasses.replace(self.cfg, host_prebuilt=self.archive)
+            self.release()
+            self.build()
+            self.assertTrue(Path(self.cfg.tool("ld.lld")).is_file())
+
+
 class ConfigureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = _config(Path("/w"))
@@ -1431,6 +1578,20 @@ class StampTests(unittest.TestCase):
             self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identities()["runtimes"]))
             self.assertTrue((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
 
+    @mock.patch("platform.system", lambda: "Linux")   # the only system with a release of the host tools
+    @mock.patch("platform.machine", lambda: "x86_64")
+    def test_the_runtimes_take_the_headers_of_the_compiler_in_use(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = dataclasses.replace(_config(Path(tmp)), host_prebuilt=Path(tmp) / "llvm.tar.xz")
+            headers = Path("lib") / "clang" / toolchain.CLANG_MAJOR / "include"
+            for folder, text in ((cfg.host_bin.parent, "release"), (cfg.build / "host", "built here")):
+                (folder / headers).mkdir(parents=True)
+                (folder / headers / "stddef.h").write_text(text)
+            with mock.patch.object(toolchain, "_run", side_effect=toolchain.ToolchainError("stop")), \
+                    self.assertRaises(toolchain.ToolchainError):
+                toolchain.stage_runtimes(cfg, cfg.identities())
+            self.assertEqual((cfg.resource / "include" / "stddef.h").read_text(), "release")
+
 
 NOTHING: frozenset[str] = frozenset()
 FROM_PYTHON = frozenset({"python"})
@@ -1444,6 +1605,7 @@ FROM_LLVM = FROM_HOST | {"llvm-source"}
 #: Every upper-case name in tools/android_toolchain.py, with the stages a change to it alone
 #: builds again. A new one fails the test until it has a row here.
 CONSTANT_STAGES = {
+    "HOST_PREBUILTS": NOTHING, "HOST_PROGRAMS": NOTHING, "HOST_TABLEGEN": NOTHING,  # prebuilt only
     "LLVM_VERSION": FROM_LLVM, "LLVM_SHA256": FROM_LLVM, "LLVM_COMMON": FROM_HOST, "HOST_TOOLS": FROM_HOST,
     "RUNTIMES": FROM_RUNTIMES, "SYSROOT_LIB": FROM_RUNTIMES,
     "DEVICE_LINK": FROM_DEVICE, "DEVICE_TARGETS": FROM_DEVICE,
@@ -1468,6 +1630,7 @@ CONSTANT_STAGES = {
 }
 #: The same for every field of Config.
 FIELD_STAGES = {
+    "host_prebuilt": FROM_HOST,
     "work": FROM_HOST, "cmake": FROM_HOST, "ninja": FROM_HOST, "host_cc": FROM_HOST, "host_cxx": FROM_HOST,
     "sh": FROM_MAKE,
     # Checked against a pin that a stage names, so where they are changes nothing.
@@ -1533,6 +1696,8 @@ class StageInputTests(unittest.TestCase):
                     mock.patch.object(toolchain, name, self.changed(getattr(toolchain, name))):
                 self.assertEqual(self.rebuilt(), set(stages))
 
+    @mock.patch("platform.system", lambda: "Linux")
+    @mock.patch("platform.machine", lambda: "x86_64")
     def test_each_config_field_rebuilds_its_stages(self) -> None:
         names = {field.name for field in dataclasses.fields(toolchain.Config)}
         self.assertEqual(names, set(FIELD_STAGES), "give each field a row in FIELD_STAGES")
@@ -1804,6 +1969,19 @@ class StageOutputTests(unittest.TestCase):
                 mock.patch.object(package_notices, "source_reference", lambda *args: reference):
             staged: dict[str, str] = toolchain.stage_output(cfg, out)
         return staged
+
+    def test_manifest_names_the_release_only_when_used(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp, \
+                mock.patch("platform.system", return_value="Linux"), mock.patch("platform.machine", return_value="x86_64"):
+            cfg = _config(Path(tmp) / "work")
+            self._build(cfg)
+            out = Path(tmp) / "out"
+            self._stage(dataclasses.replace(cfg, host_prebuilt=Path(tmp) / "host.tar.xz"), out)
+            manifest = out / toolchain.MANIFEST
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["host_prebuilt"],
+                             list(toolchain.host_pin()))
+            self._stage(cfg, out)
+            self.assertNotIn("host_prebuilt", json.loads(manifest.read_text(encoding="utf-8")))
 
     def test_files_an_earlier_run_left_are_neither_shipped_nor_listed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:

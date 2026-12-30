@@ -252,6 +252,18 @@ rebuild with SDL3_ttf installed.
   start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
   (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
 
+### Test an update on a Linux desktop (Experimental)
+
+1. Start an older x86-64 release with both update keys from a writable folder. Note the version, library,
+   saves and a setting. Leave **Check at start** off.
+2. In **Settings > Updates**, choose **Check for updates**. Expect GitHub's latest full release and no
+   archive yet. Choose **Download**, then **Cancel**. Check that no partial file remains in `data/downloads`.
+3. Choose **Check again**, then **Download**. Expect a signed checksum match and the Experimental label.
+   No new program folder should exist yet.
+4. Choose **Install**. Look for a new folder beside the old one. Close the old player and start
+   `bin/nakagawa_player` in the new folder. Verify the new version, library, saves and setting.
+   For a portable copy, follow the [copy steps](SETUP.md#portable-mode-portabletxt) before starting it.
+
 ### Online play and ad hoc multiplayer on Linux
 
 **Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
@@ -303,6 +315,24 @@ not to open the bundled player. For startup failures, check the
 Do not treat the source build steps above as download instructions.
 Steam Deck is unverified. Before switching an existing profile, read
 [where your data lives](SETUP.md#switching-to-the-new-data-folder) and back up its saves.
+
+### Building for glibc 2.35 (#5866)
+
+The release package is built on Ubuntu 24.04 and needs glibc 2.39. A build that also starts on Ubuntu 22.04
+(glibc 2.35) and Debian 12 (2.36) has to be made on Ubuntu 22.04, x86-64, from an empty build folder:
+
+1. Its GCC 11, G++ 11 and GNU Make 4.3 are new enough. Install the [desktop packages](#prerequisites) before
+   configuring SDL. Its Python isn't: install CPython 3.14 or 3.15 beside it, for example with
+   [uv](https://docs.astral.sh/uv/) (`uv python install 3.14`), and make a virtual environment of it.
+2. Build both pinned SDL libraries there, with the vendored FreeType and HarfBuzz, then the player and the
+   showcase games.
+3. Check the staged folder: `python tools/linux_portable.py --check-bin dist/bin`.
+
+The check prints the newest version of each family that every ELF file needs, and fails above `GLIBC_2.35`,
+`GLIBCXX_3.4.30`, `CXXABI_1.3.13` or `GCC_12.0.0`, the versions that both systems have. It reads the version
+references of `objdump -p`, so it also sees what only the loader needs; `objdump -T FILE` names the single symbols
+marked `*UND*`. glibc, its loader, libstdc++ and libgcc stay the system's own. A build made on Debian 12 can still
+need more than Ubuntu 22.04 has.
 
 ### Run paths and moving an install (#306)
 

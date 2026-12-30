@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import policy_sync  # noqa: E402
+from nk_core.git_isolation import run_git  # noqa: E402
 
 POLICY = {
     "name": "synthetic",
@@ -29,6 +30,31 @@ POLICY = {
     "exclude_paths": [],
     "include_paths": ["docs/a.md", "tools/b.py"],
 }
+
+
+def merge_from_main(test: unittest.TestCase, repo: Path, *, topic: dict[str, bytes] | None = None) -> None:
+    """Commit the additions on main, then resolve a conflict on an old branch without committing."""
+    def git(*args: str) -> None:
+        run_git(args, cwd=repo, check=True, capture_output=True)
+
+    conflict = repo / "docs/a.md"
+    conflict.parent.mkdir(exist_ok=True)
+    conflict.write_bytes(b"main\n")
+    git("add", "-A")
+    git("commit", "-qm", "admit on main")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("checkout", "-qb", "topic", "HEAD^")
+    conflict.parent.mkdir(exist_ok=True)
+    conflict.write_bytes(b"topic\n")
+    for path, data in (topic or {}).items():
+        (repo / path).write_bytes(data)
+    git("add", "-A")
+    git("commit", "-qm", "topic")
+    merge = run_git(["merge", "origin/main"], cwd=repo, capture_output=True)
+    test.assertEqual(merge.returncode, 1, merge.stderr)
+    test.assertIn(b"<<<<<<<", conflict.read_bytes())
+    conflict.write_bytes(b"resolved\n")
+    git("add", "docs/a.md")
 
 
 class PolicySyncTests(unittest.TestCase):
@@ -161,6 +187,27 @@ class PolicySyncTests(unittest.TestCase):
             self.assertEqual(rc, 1, text)
             self.assertIn("unclassified: docs/old.md", text)
             self.assertNotIn("ADMISSION_PENDING", text)
+
+    def test_merge_cannot_drop_the_policy_entry_of_an_incoming_file(self):
+        repo = self.policy.parent / "repo"
+        repo.mkdir()
+        run_git(["init", "-q"], cwd=repo, check=True)
+        run_git(["commit", "--allow-empty", "-qm", "base"], cwd=repo, check=True)
+        (repo / "incoming.md").write_bytes(b"from main\n")
+        policy = repo / "policy.json"
+        included = [*POLICY["include_paths"], "policy.json"]
+        policy.write_text(json.dumps(dict(POLICY, include_paths=[*included, "incoming.md"])), encoding="utf-8")
+        merge_from_main(self, repo)
+        args = ["--policy", str(policy), "--admission-pending-base", "origin/main"]
+        out = io.StringIO()
+        with patch.object(policy_sync, "ROOT", repo), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(policy_sync.main(args), 0)
+            policy.write_text(json.dumps(dict(POLICY, include_paths=included)), encoding="utf-8")
+            run_git(["add", "policy.json"], cwd=repo, check=True)
+            rc = policy_sync.main(args)
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("unclassified: incoming.md", out.getvalue())
+        self.assertNotIn("ADMISSION_PENDING", out.getvalue())
 
     def test_a_hosted_runner_ignores_the_admission_pending_base(self):
         """The hosted hygiene job runs the same hook entry, ``--admission-pending-base origin/main`` included.

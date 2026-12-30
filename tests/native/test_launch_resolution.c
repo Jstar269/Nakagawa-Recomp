@@ -61,7 +61,7 @@
 #include <process.h>
 #include <fcntl.h>
 #include <io.h>
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <psapi.h>
 #include <wchar.h>
 #define test_rmdir _rmdir
@@ -216,7 +216,7 @@ static void assert_file_text(const char *path, const char *expected) {
 
 /* The whole file as text (NUL-terminated), or NULL when it cannot be read. */
 static char *read_text_file(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = nk_fopen_utf8(path, "rb");
     char *text;
     long size;
     if (!f) return NULL;
@@ -2648,7 +2648,12 @@ static void test_null_root_probes_user_data_dir(const char *base, char sep,
     make_game(&game, iso_path);
     snprintf(game.disc_id, sizeof(game.disc_id), "TEST00005");
     snprintf(game.title_id, sizeof(game.title_id), "%s", title_id);
+    memset(game.disc_stamp, 'b', 64);
+    memset(game.content_sha1, 'c', 40);
+    memset(game.content_crc32, 'd', 8);
     assert(nk_launch_prepare_session(&session, &game, NULL) == NK_OK);
+    assert(strlen(session.disc_digest) == 112 && session.disc_digest[0] == 'b' &&
+           session.disc_digest[64] == 'c' && session.disc_digest[104] == 'd');
     assert(strstr(session.executable_path, "null_root_user_data") != NULL);
 
     /* Without the runtime both say no. */
@@ -6425,8 +6430,8 @@ static void test_memstick_first_move_names_a_too_long_path(const char *base) {
 static void memstick_write_aged_file(const char *path, const char *bytes, uint32_t seconds) {
     write_file_utf8(path, bytes);
 #if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide[NK_MAX_PATH];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH) > 0);
+    WCHAR wide[NK_MAX_PATH + 8];
+    assert(nk_win32_path(path, wide, sizeof(wide) / sizeof(wide[0])));
     HANDLE file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     assert(file != INVALID_HANDLE_VALUE);
@@ -10939,6 +10944,37 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(unlink(paths.record) == 0);
 #endif
     assert(nk_platform_remove_empty_dir(paths.stick));
+    /* Nor is a folder that has lost both, once the first move put a stick in place (#5943). A
+       journal that never got that far says nothing of one. */
+    {
+        char journal[NK_MAX_PATH], file[NK_MAX_PATH];
+        memstick_fixture_path(journal, paths.migration, "psp-savedata");
+        assert(nk_platform_mkdir_p(journal));
+        memstick_fixture_path(file, journal, "plan.json");
+        write_file_utf8(file, "{}");
+        assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+               NK_MEMSTICK_LAYOUT_ABSENT);
+        memstick_fixture_path(file, journal, "promotion.json");
+        write_file_utf8(file, "{}");
+        assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+               NK_MEMSTICK_LAYOUT_RECORD_MISSING);
+        assert(strstr(err, "SAVES_LAYOUT_RECORD_MISSING") != NULL && strstr(err, file) != NULL);
+        assert(nk_platform_remove_tree(paths.migration, NULL));
+    }
+    /* A record that says "ready" needs its stick; the record itself may still be replaced. */
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "0.1.0"));
+    assert(nk_memstick_layout_write(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(nk_memstick_layout_write(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+           NK_MEMSTICK_LAYOUT_STICK_MISSING);
+    assert(strstr(err, "SAVES_LAYOUT_STICK_MISSING") != NULL && strstr(err, paths.stick) != NULL);
+    assert(layout.sources == NULL && layout.schema_version == 0);
+    assert(nk_platform_mkdir_p(paths.stick));
+    assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_READY);
+    nk_memstick_layout_free(&layout);
+    assert(nk_platform_remove_empty_dir(paths.stick) && nk_remove_utf8(paths.record) == 0);
 
     /* A record round-trips byte for byte, through a temporary sibling that does not stay. */
     memstick_layout_sample(&layout);
@@ -10961,7 +10997,9 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(strcmp(pending->reason, "MIGRATION_SOURCE_UNREADABLE") == 0 && !pending->record[0]);
     assert(!nk_memstick_layout_find_source(&layout, "xabc12345"));
 
-    /* A source replaced in place keeps its position; the state moves to ready. */
+    /* A source replaced in place keeps its position; the state moves to ready, as the first move
+       has it once the stick is in place. */
+    assert(nk_platform_mkdir_p(paths.stick));
     assert(nk_memstick_layout_put_source(&layout, "XABC12345", NK_MEMSTICK_SOURCE_MOVED,
                                          ".nakagawa-migration/XABC12345.json", NULL, err,
                                          sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);

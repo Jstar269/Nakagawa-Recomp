@@ -31,6 +31,7 @@ typedef enum {
     PLAYER_HOST_PICK_SAVE,      /* Add a save (#1883): one save's folder, a folder picker */
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
     PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
+    PLAYER_HOST_PICK_DISC_LIST, /* one Redump PSP .dat or .zip */
     PLAYER_HOST_PICK_APK,       /* Build for Android (#3956): the Nakagawa APK; one file */
     PLAYER_HOST_PICK_ANDROID_FILE, /* an Android game's exported file (#4212); one file */
     PLAYER_HOST_PICK_TEXPACK_ZIP, /* a title's texture pack as a .zip (#4081); one file */
@@ -101,6 +102,11 @@ void player_host_set_window_icon(SDL_Window *window);
  * game it starts and a pinned shortcut share one taskbar group, and SDL's app metadata (the
  * Wayland app ID and X11 class elsewhere). A refusal only costs the grouping; it is logged. */
 void player_host_set_app_identity(void);
+
+/* Windows.Gaming.Input's complete list of hardware IDs, or zero if unavailable,
+ * incomplete or too large. Read and close it on the event loop's thread (#4312). */
+size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap);
+void player_host_close_controllers(void);
 
 /* Write the renderer's current target to a BMP file at path: the --screenshot
  * capture and the UI regression harness's last frame. False when the pixels

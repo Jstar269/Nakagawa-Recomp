@@ -239,6 +239,11 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *stack) { (void)
 void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
     if (stack) memset(stack, 0, sizeof(*stack));
 }
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end) {
+    (void)stack; (void)start; (void)end;
+    return 0;
+}
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
     if (scope) memset(scope, 0, sizeof(*scope));
 }

@@ -264,6 +264,7 @@ static SDL_AtomicInt s_ui_test_start_frames;
 static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
 static SDL_AtomicInt s_ui_test_removal_released;
+static SDL_AtomicInt s_ui_test_build_disc_released;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -383,7 +384,7 @@ enum {
     UI_TEST_VPAD_UP,
     UI_TEST_VPAD_AXIS
 };
-static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite"};
+static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite", "xinput"};
 static SDL_JoystickID s_ui_test_vpad_id[UI_TEST_VPAD_SLOTS + 1];
 static SDL_Joystick *s_ui_test_vpad_joy[UI_TEST_VPAD_SLOTS + 1];
 static bool s_ui_test_vpads_used;
@@ -474,6 +475,7 @@ static bool player_ui_test_vpad_attach(int slot, int kind) {
         {"Nakagawa test remote", 0x0000, 0x0000, false},
         /* SDL's family name for an Elite Series 2 on Bluetooth LE (#4481). */
         {"Xbox Elite Wireless Controller", 0x045e, 0x0b22, true},
+        {"Xbox One Controller", 0x045e, 0x02ff, true},
     };
     SDL_VirtualJoystickDesc desc;
     if (s_ui_test_vpad_id[slot] != 0 || kind < 0 || kind >= (int)(sizeof(pads) / sizeof(pads[0])))
@@ -616,9 +618,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
         return 1;
     }
-    /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
-       caught up (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is
-       for a step that must come while such work runs, or before something that time ends. */
+    if (strcmp(token, "RELEASE_BUILD_DISC") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC;
+        return 1;
+    }
+    /* WAIT_MS=<ms>: at least that long, and until the launcher's own work has caught up
+       (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is for a step
+       that must come while such work runs, or before something that time ends. */
     const bool only_time = strncmp(token, "WAIT_ONLY_MS=", 13) == 0;
     if (only_time || strncmp(token, "WAIT_MS=", 8) == 0) {
         uint64_t duration = 0;
@@ -640,7 +647,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     }
     /* WAIT_LAID_OUT=<timeout ms>: until a frame drawn after this step leaves the
        next UI's focus graph laid out, so a move or Tab that follows runs in its
-       own frame instead of waiting one with the input after it. */
+       own frame instead of waiting one with the input after it. Work on the saves
+       ends first: a script that ends during it cancels it. */
     if (strncmp(token, "WAIT_LAID_OUT=", 14) == 0) {
         uint64_t timeout = 0;
         if (!player_ui_test_parse_positive_u64(token + 14, &timeout) ||
@@ -1720,7 +1728,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
-           "news=%d news_count=%zu no_start_note=%d started_ms=%llu\n",
+           "news=%d news_count=%zu no_start_note=%d started_ms=%llu build_disc_check=%d\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1831,7 +1839,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
            app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
            app->news_feed.count,
-           no_start_note ? 1 : 0, (unsigned long long)(started_ns / 1000000u));
+           no_start_note ? 1 : 0, (unsigned long long)(started_ns / 1000000u),
+           app->build_session.checking_disc ? 1 : 0);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions unless
@@ -2536,8 +2545,15 @@ void player_ui_test_apply_motion(const PlayerUiTest *t, PlayerApp *app) {
     }
 }
 
+bool player_ui_test_connection_may_charge(void) {
+    return getenv("NK_UI_TEST_CONNECTION_MAY_CHARGE") != NULL;
+}
+
 void player_ui_test_apply_update_settings(PlayerApp *app) {
     if (getenv("NK_UI_TEST_CHECK_AT_START") != NULL) app->settings.check_updates_at_start = true;
+    /* A scripted run that adds a game looks at its page: no build starts by itself, unless the
+       test is about that (#4009). */
+    if (getenv("NK_UI_TEST_BUILD_WHEN_ADDED") == NULL) app->settings.build_when_added = false;
 }
 
 void player_ui_test_set_next_ui(const PlayerUiNk *next_ui) {
@@ -2723,11 +2739,14 @@ static uint64_t player_ui_test_late_limit_ms(void) {
 
 /* What a WAIT_MS whose time is over still waits for: PLAYER_UI_TEST_LATE_* bits, or 0. On a busy
    computer the time alone does not mean that the launcher has caught up: a build check, a size or a
-   player count can still be on its way. */
+   player count can still be on its way. A copy of saves or a removal can still run too, and a script
+   that ends then closes the launcher, which stops it. */
 enum {
     PLAYER_UI_TEST_LATE_BUILD_CHECK = 1u,
     PLAYER_UI_TEST_LATE_PLAYER_COUNT = 2u,
-    PLAYER_UI_TEST_LATE_SIZE = 4u
+    PLAYER_UI_TEST_LATE_SIZE = 4u,
+    PLAYER_UI_TEST_LATE_SAVES = 8u,
+    PLAYER_UI_TEST_LATE_REMOVAL = 16u
 };
 static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
     unsigned late = 0;
@@ -2735,6 +2754,8 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
     if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
     if (app->active_view == VIEW_BUILD_CACHE &&
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
+    if (player_ui_nk_saves_job_runs(g_ui_test_next_ui)) late |= PLAYER_UI_TEST_LATE_SAVES;
+    if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
     return late;
 }
 
@@ -2887,6 +2908,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
             !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
             !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&
+            !player_ui_nk_saves_job_runs(g_ui_test_next_ui) &&
             player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
             printf("[PLAYER_UI_TEST] wait_laid_out result=PASS frame=%d\n", t->frame);
             t->waiting_for_layout = false;
@@ -3038,10 +3060,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
         } else if (late && ui_test_now >= t->wait_deadline + player_ui_test_late_limit_ms()) {
-            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s frame=%d\n",
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s%s%s frame=%d\n",
                     late & PLAYER_UI_TEST_LATE_BUILD_CHECK ? "build_check," : "",
                     late & PLAYER_UI_TEST_LATE_PLAYER_COUNT ? "player_count," : "",
-                    late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "", t->frame);
+                    late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "",
+                    late & PLAYER_UI_TEST_LATE_SAVES ? "saves," : "",
+                    late & PLAYER_UI_TEST_LATE_REMOVAL ? "removal," : "", t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -3370,6 +3394,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
             SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC) {
+            SDL_SetAtomicInt(&s_ui_test_build_disc_released, 1);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
@@ -4252,6 +4279,20 @@ void player_ui_test_hold_disc_check(void) {
         return;
     }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
+}
+
+void player_ui_test_hold_build_disc_check(void) {
+    const char *hold = getenv("NK_UI_TEST_BUILD_DISC_HOLD");
+    if (!hold || !hold[0]) return;
+    printf("[PLAYER_UI_TEST] build_disc_check held main_thread=%d\n",
+           SDL_GetCurrentThreadID() == s_ui_test_main_thread ? 1 : 0);
+    fflush(stdout);
+    /* The bound only keeps a script without the release from hanging. */
+    const uint64_t expired = SDL_GetTicks() + 60000u;
+    while (!SDL_GetAtomicInt(&s_ui_test_build_disc_released) && SDL_GetTicks() < expired)
+        SDL_Delay(1u);
+    printf("[PLAYER_UI_TEST] build_disc_check released\n");
+    fflush(stdout);
 }
 
 /* A package can hand off after the removal before this one was let go: that release is not this one's. */

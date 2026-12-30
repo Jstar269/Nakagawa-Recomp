@@ -345,6 +345,8 @@ CASE_ID = 261
 # fixed list of rows and one decode in mode 3 (probe_hle_measure.c, PSP-MPEG-YCBCR-001).
 else ifeq ($(CASE),hle-mpeg-ycbcr)
 CASE_ID = 262
+else ifeq ($(CASE),hle-mpeg-feed)
+CASE_ID = 263
 # 230-232: #6094's user calls (probe_hle_measure.c): sceNet's address text and the ad hoc control
 # library's Init, handlers and Term with no connection; small user calls; and the dialogs' refusals.
 # 233: the HOME menu's language and button, set and put back.
@@ -639,6 +641,9 @@ CASE_ID = 226
 # 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
 else ifeq ($(CASE),sas-end)
 CASE_ID = 235
+# 227: #322's ATRAC3 voices in SAS over synthetic frames (probe.c, run_sas_atrac3).
+else ifeq ($(CASE),sas-atrac3)
+CASE_ID = 227
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -949,6 +954,9 @@ TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-ycbcr)
 TARGET = $(BUILD_DIR)/hle_mpeg_ycbcr
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-feed)
+TARGET = $(BUILD_DIR)/hle_mpeg_feed
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-psmf-player)
 TARGET = $(BUILD_DIR)/hle_psmf_player
@@ -1401,6 +1409,12 @@ ifeq ($(CASE),at3-refusals)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x0FAE370E,0x36FAABFB,0x3F6E26B5,0x5D268707,0x61EB33F5,0x644E5607,0x6A8C3CD5,0x780F88D1,0x7A20E7AF,0x7DB31251,0x83BF7AFD,0x83E85EA0,0x868120B5,0x9AE849A7,0xA2BBA8BE,0xE23E3A35,0xE88F759B,0xECA32A99,0xFAA4F89B
 endif
+# #322: the SAS ATRAC3 probe links the same stubs and carries its own sceAtrac3plus import block
+# (probe.c: PSPSDK's libpspatrac3.a has no _sceAtracGetContextAddress stub).
+ifeq ($(CASE),sas-atrac3)
+LIBS += -lpspsascore -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x780F88D1,0x0E2A73AB,0x6A8C3CD5,0x9AE849A7,0x36FAABFB,0x61EB33F5,0x231FC6B7
+endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.
 ifeq ($(CASE),fake-success)
 LIBS += -lpsputility
@@ -1597,6 +1611,11 @@ endif
 ifeq ($(CASE),hle-mpeg-ycbcr)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+endif
+ifeq ($(CASE),hle-mpeg-feed)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
 endif
 ifeq ($(CASE),hle-psmf-player)

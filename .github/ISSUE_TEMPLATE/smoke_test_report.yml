@@ -25,7 +25,10 @@ body:
     id: commit
     attributes:
       label: Version
-      description: The release you tested (for example v0.1.0), or the commit SHA of a source build (`git rev-parse HEAD`).
+      description: |
+        Give the release, such as v0.1.0.
+        If you built Nakagawa yourself, give the commit SHA (`git rev-parse HEAD`) and test `main` without changes of your own.
+        If someone asked you to test a pull request, test its newest commit and give its number too.
       placeholder: e.g. v0.1.0 or abc1234
     validations:
       required: true

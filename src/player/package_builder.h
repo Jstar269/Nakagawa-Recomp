@@ -302,6 +302,9 @@ typedef struct {
     uint64_t start_time_ms;
     uint32_t elapsed_ms;
     bool is_building;
+    /* The disc is checked before the builder starts (package_builder_begin_disc_check):
+       is_building is true and there is no child yet. */
+    bool checking_disc;
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
@@ -357,6 +360,13 @@ void package_builder_init_session(
     const char *title_name
 );
 
+/* The build's first part, before package_builder_start (#6154): the caller checks the disc on a
+ * worker. The session counts as building, so no other build starts and Cancel ends it.
+ * package_builder_end_disc_check leaves it ready for package_builder_start; it does nothing once
+ * the check was cancelled. */
+void package_builder_begin_disc_check(PackageBuildSession *session);
+void package_builder_end_disc_check(PackageBuildSession *session);
+
 /* Fraction of the compile parts finished, or -1 when no part count is known
  * (the build card then shows an indeterminate bar). */
 float package_builder_compile_fraction(const PackageBuildSession *session);
@@ -402,8 +412,8 @@ PackageBuildLineMark package_builder_get_output_mark(
  * On Android the only candidate is the APK's libnk_python.so in its native library folder. */
 bool package_builder_find_python(char *out_path, size_t out_size);
 /* Whether the player in install_root is a Windows release install (#3749): the release
- * layout, bin/ with source/tools/nk_cli.py beside it, as the ZIP and the installer place
- * it. False on hosts with no build-tools download (Linux and Android use the system's or
+ * layout, bin/ with source/tools/nk_cli.py beside it, as the installer places it, or a ZIP
+ * that still holds it packed (#4266). False on hosts with no build-tools download (Linux and Android use the system's or
  * the app's own tools by design) and for a source checkout. */
 bool package_builder_release_install(const char *install_root);
 /* Why a search returned no Python (#5898). */
@@ -455,6 +465,11 @@ int package_builder_cli_candidate_paths(
 /* Locate tools/nk_cli.py: NK_INSTALL_ROOT, beside/above the executable, then the
  * v0.0.1 release layout (<exe>/../source/tools). */
 bool package_builder_find_cli(const char *install_root, char *out_path, size_t out_size);
+
+/* package_builder_find_cli, or for a ZIP that holds its tools packed (#4266) the place its CLI has
+ * once unpacked: no file is there, but the source folder around it holds what the player reads itself,
+ * the pinned manifest and the shipped enhancement packages. Never to run. */
+bool package_builder_find_shipped_cli(const char *install_root, char *out_path, size_t out_size);
 
 /* Pure: guidance text for the CLI_NOT_FOUND card, naming every location the
  * search covers and the NK_INSTALL_ROOT fix. Fits in PlayerLastError.message. */
@@ -539,7 +554,8 @@ bool package_builder_bundled_prerequisites_root(const char *install_root,
  * schema 1 bundle record holding exactly the pinned artifacts with their pinned
  * version, size and SHA-256, and every bundle-inventory.txt entry exists with its
  * recorded size, the entry count and byte total matching the record. File
- * contents are not hashed (packaging verifies them); no network is used. */
+ * contents are not hashed (packaging verifies them); no network is used. In the prereqs/ of
+ * a packed ZIP (#4266) the record alone counts: its files are checked as they are unpacked. */
 PackageBundleStatus package_builder_check_bundled_prerequisites(
     const char *bundle_root, const PackagePrerequisiteList *pinned,
     char *error, size_t error_size);
@@ -552,6 +568,64 @@ PackageBundleStatus package_builder_check_bundled_prerequisites(
 PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_root,
                                                           const char *cli_path,
                                                           PackageBundledTools *out);
+
+/* The packed tools of the Windows ZIP (#4266). So that the download is ready to use in
+ * seconds, the ZIP holds most of source/ and prereqs/ in source.zip and
+ * prereqs/build-tools.zip. prereqs/unpack-list.txt names every file of the two whole
+ * folders with its size and SHA-256 (tools/publish_audit.py, artifact_unpack_list). They
+ * are unpacked once, when a build or a report first needs them, to source/ and prereqs/ in
+ * <data_root>/tools/<name>, where <name> starts the SHA-256 of the list: another release has
+ * a folder of its own. The installer, the Linux archive and a source checkout hold no list
+ * and use the folders beside the player as before. */
+typedef enum {
+    PACKAGE_UNPACK_NONE = 0,  /* nothing is packed here: install_root is the root to use */
+    PACKAGE_UNPACK_NEEDED,    /* not unpacked yet, or a file of the unpacked folders is gone */
+    PACKAGE_UNPACK_READY,     /* unpacked, every file there with its size */
+    PACKAGE_UNPACK_INVALID    /* the list is damaged; error says so */
+} PackageUnpackState;
+
+/* Whether install_root is the bin/ of a ZIP whose tools are packed. */
+bool package_builder_tools_packed(const char *install_root);
+/* The root the finders above take for this install: install_root itself for NONE, and the
+ * unpacked source folder for READY, beside which they find prereqs/ and tools/nk_cli.py as they
+ * do beside bin/. out_root is empty otherwise, and error names the damage for INVALID and, for
+ * NEEDED, a file that has gone since the tools were unpacked. Reads the list and asks for each
+ * file's size. */
+PackageUnpackState package_builder_tools_root(const char *install_root, const char *data_root,
+                                              char *out_root, size_t out_size,
+                                              char *error, size_t error_size);
+/* The same root for a problem report, which needs no compiler: true with the unpacked source folder
+ * when everything else is there, so that a tool a virus scanner took doesn't stop the report about
+ * it. False, and out_root empty, when a packed ZIP's Python and nk_cli.py are not there: then no
+ * Python may be looked for at all (#3749). */
+bool package_builder_report_root(const char *install_root, const char *data_root, char *out_root,
+                                 size_t out_size);
+/* The build identity the packed source tree has (nk_title_manifest_source_build_identity:
+ * runtime sources, analyzer, code generator, planner), from the list. */
+bool package_builder_packed_build_identity(const char *install_root, char out[4][65]);
+
+/* Called between files with the bytes unpacked so far, and while another window unpacks.
+ * False stops the work. */
+typedef bool (*PackageUnpackProgress)(void *context, uint64_t done_bytes, uint64_t total_bytes);
+
+typedef enum {
+    PACKAGE_UNPACK_DONE = 0,
+    PACKAGE_UNPACK_STOPPED,   /* progress returned false */
+    PACKAGE_UNPACK_FAILED     /* error_code and error_message say why */
+} PackageUnpackResult;
+
+/* Unpacks the tools of a packed install, on the calling thread. The folder gets its name only
+ * once every file in it matches the list and is on the disk, so a stop, a full disk or a power
+ * cut leaves nothing a build would use, and the next call starts anew. One window unpacks at a
+ * time; the others wait and then find the folder ready. The folders of other releases go last, or
+ * first when the drive has no room beside them, and stay while a build runs. Error codes:
+ * DISK_FULL (also before anything is written, when the drive has too little room), PATH_TOO_LONG,
+ * DISK_WRITE_FAILED, and PREREQUISITE_BUNDLE_INVALID when the ZIP's own files differ from the
+ * list. */
+PackageUnpackResult package_builder_unpack_tools(const char *install_root, const char *data_root,
+                                                 PackageUnpackProgress progress, void *context,
+                                                 char *error_code, size_t error_code_size,
+                                                 char *error_message, size_t error_message_size);
 
 typedef struct {
     const char *final_url;
@@ -652,10 +726,10 @@ typedef struct {
 
 /* The native HTTPS transport, redirects followed only within the allowed hosts: WinHTTP on
  * Windows, the system's libcurl on Linux (loaded at the first request, never at start; where
- * it is missing every request is refused with PACKAGE_HTTP_REFUSED_NO_CLIENT), NULL where
- * there is none (Android's is the player host's, built on package_http_open_following). Its
- * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
- * then carries it in http_status. */
+ * it is missing every request is refused with PACKAGE_HTTP_REFUSED_NO_CLIENT), the system's own
+ * client on Android (HttpsGet.java, built on package_http_open_following), NULL where there is
+ * none. Its context is NULL or a PackageHttpOptions. A status other than 200 fails, and the
+ * response then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
 /* Whether that transport can send a request on this device: there is one and, on Linux, the
  * system's libcurl loads (package_http_curl_system). The first call loads it, so ask when the
@@ -664,8 +738,8 @@ bool package_builder_can_download(void);
 
 /* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and
- * non-200 HTTP responses are returned for the caller to parse. The libcurl transport sends
- * GET only: any other method fails there with nothing sent. */
+ * non-200 HTTP responses are returned for the caller to parse. The libcurl and Android
+ * transports send GET only: any other method fails there with nothing sent. */
 bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,
@@ -912,7 +986,8 @@ void package_builder_request_prerequisite_cancel(
  * one left half done. Blocks for the grace and the terminate wait at most. */
 #define PACKAGE_PREREQUISITE_STOP_GRACE_MS 2000
 void package_builder_stop_prerequisite_fetch(PackageBuildSession *session);
-/* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
+/* Deletes the per-user download folder, <data_root>/prerequisites, and the tools a packed ZIP
+ * unpacked into <data_root>/tools (#4266). Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
  * some files could not be removed. On success error_message is empty unless only
  * a link was removed: it then tells the player where the tools remain or, for a link
@@ -930,6 +1005,10 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
    clears it. */
 void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
                                               void *ctx);
+/* Test only: what package_builder_unpack_tools asks for the free space, and what puts a file it
+   wrote on the disk (from several threads). */
+extern bool (*package_builder_unpack_free_space)(const char *path, uint64_t *available);
+extern bool (*package_builder_unpack_flush)(FILE *file);
 /* Set before starting workers. A nonzero port sends native requests to 127.0.0.1 without TLS.
    Zero restores the normal destination. */
 void package_builder_test_http_loopback(unsigned short port);
@@ -1001,6 +1080,9 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
  * its separator would pass 32767 characters. */
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
                                         char *out, size_t out_size);
+
+/* NULL if the build tools can use the package folder. */
+const char *package_builder_path_problem(const char *root, const char *disc_id);
 
 /* Start the package build as a child process with nk_platform_spawn_tool (on
  * Android only a tool in the app's native library folder can start). A verified

@@ -46,10 +46,13 @@ static uint32_t h_WlanGetEtherAddr(CpuState *s) {
  * the overlay's console object sets "wlan_switch": 0. Both answer 1 on the PSP-3000 6.61 oracle
  * with its switch on (PSP-KERNEL-SEM-001 wlan-state, 2026-10-31); what DevIsPowerOn answers with
  * the switch off is UNMEASURED, so it follows the switch. */
-static uint32_t h_WlanOn(CpuState *s) {
-    (void)s;
+static uint32_t wlan_switch_on(void) {
     sreg_ensure_loaded();
     return s_console.wlan_switch_set ? s_console.wlan_switch : 1u;
+}
+static uint32_t h_WlanOn(CpuState *s) {
+    (void)s;
+    return wlan_switch_on();
 }
 
 /* sceNetEtherNtostr(const unsigned char *mac, char *name): format the six-byte
@@ -414,6 +417,8 @@ enum {
     NET_APCTL_NOTE_FULL, NET_APCTL_NOTE_FULL_UNMAPPED,
     NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_DEL_OUTSIDE, NET_APCTL_NOTE_AGAIN,
     NET_APCTL_NOTE_TERM_HANDLERS, NET_APCTL_NOTE_INFO, NET_APCTL_NOTE_CONNECT, NET_APCTL_NOTE_NO_INIT,
+    /* measured answers of sceNet and sceNetAdhocctl, logged the same way */
+    NET_NOTE_ETHER_TEXT, NET_NOTE_ADHOCCTL_TYPE_1, NET_NOTE_ADHOCCTL_TYPE_M1, NET_NOTE_ADHOCCTL_FREE_ID,
     NET_APCTL_NOTE_COUNT
 };
 static int s_netapctl_noted[NET_APCTL_NOTE_COUNT];
@@ -611,35 +616,48 @@ static uint32_t net_thread_call(CpuState *s, const char *name, int abort_wait) {
 static uint32_t h_NetThreadAbort(CpuState *s) { return net_thread_call(s, "sceNetThreadAbort", 1); }
 static uint32_t h_NetFreeThreadinfo(CpuState *s) { return net_thread_call(s, "sceNetFreeThreadinfo", 0); }
 
-/* sceNetEtherStrton(const char *name, unsigned char *mac). PSPAutotests tests/net/primary/ether.expected
- * and tests/net/inet/offline.expected (49ed32cd, recorded on a PSP): six pairs of hex digits, one other
- * character between two pairs whatever it is, the rest ignored; the last byte is returned, and a NULL name
- * returns 0 and writes nothing. For any other text the PSP writes bytes that follow from what lies behind
- * the string, so it stops the run by name, as an unwritable output does. */
-static int net_hex_digit(uint32_t c) {
-    if (c >= '0' && c <= '9') return (int)(c - '0');
+/* sceNetEtherStrton(const char *name, unsigned char *mac): a PSP refuses no text. For each of the six
+ * bytes (i = 0 to 5) it reads the characters at 3i and 3i + 1, whatever they are, behind the end of the
+ * text too. A digit counts 0 to 9, a letter its place after 'a' or 'A' plus 10 ('g' is 16), anything else
+ * 9999999. The value is first * 16 + second; its low byte is stored, and the last of the six values is
+ * returned whole. The rule gives all ten texts of PSP-HLE-NET-ARGS-001 (#6232, recorded on a PSP-3000,
+ * system software 6.61) and PSPAutotests tests/net/primary/ether.expected and tests/net/inet/offline.expected
+ * (49ed32cd, recorded on a PSP), where a NULL name returns 0 and writes nothing. The rule reads 17
+ * characters. When they are not all in guest memory, or the output is unwritable, the run stops by name. */
+#define NET_ETHER_TEXT_BYTES 17u
+#define NET_ETHER_NO_DIGIT   9999999u
+static uint32_t net_ether_digit(uint32_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
     c |= 0x20u;
-    return c >= 'a' && c <= 'f' ? (int)(c - 'a') + 10 : -1;
+    return c >= 'a' && c <= 'z' ? c - 'a' + 10u : NET_ETHER_NO_DIGIT;
 }
 static uint32_t h_NetEtherStrton(CpuState *s) {
     static const char name[] = "sceNetEtherStrton";
     uint8_t mac[6];
+    uint32_t value = 0u;
+    int odd = 0;
     if (!A0) return 0u;
     if (!A1 || !sr_guest_span_writable(A1, 6u))
         return hle_unmodelled_stop(name, "with an unwritable output 0x%08x is not measured", A1);
+    if (!sr_guest_span_readable(A0, NET_ETHER_TEXT_BYTES))
+        return hle_unmodelled_stop(name, "with a text at 0x%08x that runs out of guest memory is not measured", A0);
     for (uint32_t i = 0; i < 6u; i++) {
-        int digit[2] = { -1, -1 };
-        for (uint32_t j = 0; j < 2u && sr_guest_span_readable(A0 + 3u * i + j, 1u); j++) {
-            digit[j] = net_hex_digit(MEM_R8(A0 + 3u * i + j));
-            if (digit[j] < 0) break;
-        }
-        const int joined = i == 5u || (sr_guest_span_readable(A0 + 3u * i + 2u, 1u) && MEM_R8(A0 + 3u * i + 2u) != 0u);
-        if (digit[0] < 0 || digit[1] < 0 || !joined)
-            return hle_unmodelled_stop(name, "with text that is not six pairs of hex digits is not modelled");
-        mac[i] = (uint8_t)(digit[0] * 16 + digit[1]);
+        const uint32_t first = net_ether_digit(MEM_R8(A0 + 3u * i)), second = net_ether_digit(MEM_R8(A0 + 3u * i + 1u));
+        value = first * 16u + second;   /* at most 169999983 */
+        mac[i] = (uint8_t)value;
+        odd |= first > 15u || second > 15u;
     }
+    if (odd)
+        net_apctl_note(NET_NOTE_ETHER_TEXT, "sceNetEtherStrton: the text is not six pairs of hex digits; the bytes "
+                                            "and the answer are the ones a PSP makes of it");
     for (uint32_t i = 0; i < 6u; i++) MEM_W8(A1 + i, mac[i]);
-    return mac[5];
+    return value;
+}
+
+/* The value of one hex digit, or -1. */
+static int net_hex_digit(uint32_t c) {
+    const uint32_t digit = net_ether_digit(c);
+    return digit < 16u ? (int)digit : -1;
 }
 
 /* The address text calls of sceNetInet, which need no network: InetAddr(text), InetAton(text, addr),
@@ -734,6 +752,11 @@ static uint32_t h_NetInetInetNtop(CpuState *s) {
  * WLAN switch on, cited as <test>.expected:<line> (the .c beside it gives the arguments). A case
  * no recording covers is a named stop (hle_unmodelled_stop) marked UNMEASURED, not a guess.
  *
+ * With the console profile's WLAN switch off (#4084; PSP-HLE-ADHOCCTL-SWITCH-001, WLAN off, and boot
+ * 315, docs/HARDWARE_ORACLE.md) every call returns the same, but nothing connects: Create, Connect and
+ * Scan each get event 0 with WLAN_SWITCH_OFF at once, and the state stays 0 (adhocctl_start). Whether a
+ * Disconnect then has an event is UNMEASURED; it keeps the one it has with the switch on.
+ *
  * The thread. sceNetAdhocctlInit(stack, priority, id) starts the library's thread with that stack
  * and priority: a stack under 0xC00 is the library's own 0x80410b13 (adhocctl.expected:10-13),
  * and priority 0 or 0x80 is the kernel's ILLEGAL_PRIORITY 0x80020193 (adhocctl.expected:14-15),
@@ -751,6 +774,7 @@ static uint32_t h_NetInetInetNtop(CpuState *s) {
  * (:43). A scan shows state 2 once the thread has run (scanstate.expected:5, "state 2 from 1-2
  * ms"), not straight after the call (adhocctl.expected:73, ctlinit.expected:12). */
 #define ADHOCCTL_ERROR_ALREADY_CONNECTED  0x80410b02u
+#define ADHOCCTL_ERROR_WLAN_SWITCH_OFF    0x80410b03u   /* event 0's error, boot 315 (#4084) */
 #define ADHOCCTL_ERROR_INVALID_ARG        0x80410b04u
 #define ADHOCCTL_ERROR_INVALID_HANDLER_ID 0x80410b06u
 #define ADHOCCTL_ERROR_ALREADY_INITIALIZED 0x80410b07u
@@ -1145,7 +1169,9 @@ static struct {
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
     unsigned reasons_shown;  /* one bit per NkRoomMismatch shown to the player this session */
-    unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
+    unsigned error_events;   /* error events still to deliver, each with error_code */
+    uint32_t error_code;     /* ALREADY_CONNECTED in a group, WLAN_SWITCH_OFF with the switch off: a
+                                run has one switch position, and with it off no group */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
 
@@ -1199,7 +1225,7 @@ static int adhocctl_pending(const char *name, int request, uint32_t *out) {
     return 1;
 }
 
-/* A query while any request is in flight, or with ALREADY_CONNECTED events not yet delivered, is
+/* A query while any request is in flight, or with error events not yet delivered, is
  * UNMEASURED: every recorded query ran after the last event. */
 static int adhocctl_query_settled(const char *name) {
     if (s_adhocctl.online_active) return 1;
@@ -1769,9 +1795,10 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
         if (s_adhocctl.error_events) {
             /* adhocctl.expected:58-61: Create, Connect and Scan in a group each return 0 and each
              * gets event 0 with ALREADY_CONNECTED, within the 100 ms the test waits (UNMEASURED
-             * more closely: delivered as soon as the thread runs). */
+             * more closely: delivered as soon as the thread runs). With the WLAN switch off they get
+             * event 0 with WLAN_SWITCH_OFF at once (boot 315). */
             s_adhocctl.error_events--;
-            adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, ADHOCCTL_ERROR_ALREADY_CONNECTED);
+            adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, s_adhocctl.error_code);
             continue;
         }
         if (s_adhocctl.request == ADHOCCTL_REQ_SCAN && !s_adhocctl.scan_shown) {
@@ -2026,23 +2053,33 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
         s_adhocctl.reinit_refused = 1;
         return ADHOCCTL_ERROR_ALREADY_INITIALIZED;
     }
-    /* The argument checks, each recorded alone, in an UNMEASURED order. */
+    /* The argument checks: the stack first, then the type, then the priority, which is checked where
+     * the library's thread is created (PSP-HLE-NET-ARGS-001, #6232). Where a NULL id comes is UNMEASURED. */
     if (stack < ADHOCCTL_STACK_MIN) return ADHOCCTL_ERROR_STACK_TOO_SMALL;  /* adhocctl.expected:10-13 */
     if (!id) return ADHOCCTL_ERROR_INVALID_ARG;                            /* adhocctl.expected:16 */
     if (!sr_guest_span_readable(id, 13u))
         return hle_unmodelled_stop("sceNetAdhocctlInit", "with an unreadable id 0x%08x (UNMEASURED)", id);
     const uint32_t type = MEM_R32(id);
     if (type == 3u) return ADHOCCTL_ERROR_INVALID_ARG;                     /* adhocctl.expected:17 */
-    /* Game Sharing's id (ADHOCCTL_ID_TYPE_GAME_SHARING). What a PSP answers is UNMEASURED, and
+    if (type == 0xffffffffu) {                                             /* PSP-HLE-NET-ARGS-001 */
+        net_apctl_note(NET_NOTE_ADHOCCTL_TYPE_M1, "sceNetAdhocctlInit: id type -1 returns 0x80410b04");
+        return ADHOCCTL_ERROR_INVALID_ARG;
+    }
+    /* Game Sharing's id (ADHOCCTL_ID_TYPE_GAME_SHARING). A PSP answers 0 (PSP-HLE-NET-ARGS-001), but
      * Game Sharing sends a program from the game disc to another console, which Nakagawa never
      * does (AGENTS.md section 5), so the run stops by that name. */
     if (type == ADHOCCTL_ID_TYPE_GAME_SHARING)
-        return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type 2 (UNMEASURED), the system "
+        return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type 2, the system "
                                    "id games pass for Game Sharing, which sends a program from the "
                                    "game disc to another console; Nakagawa never shares one");
-    if (type != 0u)
-        return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type %u (UNMEASURED: 0 is accepted "
-                                   "and 3 refused)", type);
+    if (type > 1u)
+        return hle_unmodelled_stop("sceNetAdhocctlInit", "with id type %u (UNMEASURED: 0 and 1 are "
+                                   "accepted, 3 and -1 refused)", type);
+    /* Type 1: a PSP answers 0 (PSP-HLE-NET-ARGS-001). Whether a later call differs from type 0 is
+     * UNMEASURED; here none does. */
+    if (type == 1u)
+        net_apctl_note(NET_NOTE_ADHOCCTL_TYPE_1, "sceNetAdhocctlInit: id type 1 is accepted, as on a PSP, and "
+                                                 "works like type 0");
     const int online = adhoc_online_mode();
     uint8_t id_bytes[13];
     for (uint32_t i = 0; i < 13u; i++) id_bytes[i] = MEM_R8(id + i);
@@ -2122,13 +2159,16 @@ static uint32_t h_NetAdhocctlAddHandler(CpuState *s) {
 }
 
 /* sceNetAdhocctlDelHandler(int id): 0 for a registered id (adhocctl.expected:37), 0x80410b06 for
- * 100 and -1 (:38-39). An id in 0..3 that holds no handler is UNMEASURED. */
+ * 100 and -1 (:38-39) and for an id in 0..3 that holds no handler (PSP-HLE-NET-ARGS-001, #6232). */
 static uint32_t h_NetAdhocctlDelHandler(CpuState *s) {
     if (!s_adhocctl.inited) return SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED;
     const int32_t id = (int32_t)A0;
     if (id < 0 || id >= ADHOCCTL_HANDLERS) return ADHOCCTL_ERROR_INVALID_HANDLER_ID;
-    if (!s_adhocctl.handlers[id].used)
-        return hle_unmodelled_stop("sceNetAdhocctlDelHandler", "for free id %d (UNMEASURED)", (int)id);
+    if (!s_adhocctl.handlers[id].used) {
+        net_apctl_note(NET_NOTE_ADHOCCTL_FREE_ID, "sceNetAdhocctlDelHandler: an id that holds no handler returns "
+                                                  "0x80410b06");
+        return ADHOCCTL_ERROR_INVALID_HANDLER_ID;
+    }
     memset(&s_adhocctl.handlers[id], 0, sizeof(s_adhocctl.handlers[id]));
     return 0u;
 }
@@ -2205,8 +2245,10 @@ static int adhocctl_thread_lost(const char *name, uint32_t *out) {
 }
 
 /* Create, Connect and Scan: in a group each answers 0 and later gets event 0 ALREADY_CONNECTED,
- * staying in the group (adhocctl.expected:58-62); otherwise the request starts and its event
- * follows. The order of the init, busy, name and state checks is UNMEASURED. */
+ * staying in the group (adhocctl.expected:58-62); with the WLAN switch off and Online play and Local
+ * play both off each answers 0 and gets event 0 WLAN_SWITCH_OFF, staying out of one; otherwise the
+ * request starts and its event follows. The order of the init, busy, name and state checks is
+ * UNMEASURED. */
 static uint32_t adhocctl_start(const char *name, int request, uint32_t group_addr, int named) {
     if (!s_adhocctl.inited) return SCE_NET_ADHOCCTL_ERROR_NOT_INITIALIZED;
     uint32_t lost;
@@ -2222,10 +2264,12 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     }
     uint32_t busy;
     if (adhocctl_pending(name, request, &busy)) return busy;
-    if (s_adhocctl.state == 1) {
+    const int switch_off = !s_adhocctl.online_active && !wlan_switch_on();
+    if (s_adhocctl.state == 1 || switch_off) {
         if (s_adhocctl.error_events >= ADHOCCTL_ERROR_EVENTS_MAX)
-            return hle_unmodelled_stop(name, "with %u ALREADY_CONNECTED events undelivered",
+            return hle_unmodelled_stop(name, "with %u error events undelivered",
                                        s_adhocctl.error_events);
+        s_adhocctl.error_code = switch_off ? ADHOCCTL_ERROR_WLAN_SWITCH_OFF : ADHOCCTL_ERROR_ALREADY_CONNECTED;
         s_adhocctl.error_events++;
         sched_service_kick(s_adhocctl.thread_uid);
         return 0u;

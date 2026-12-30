@@ -159,8 +159,18 @@
         ]
       },
       "expected": {
-        "status": "UNMEASURED",
+        "status": "PASS",
         "issue": null,
+        "evidence": {
+          "commit": "ec112982f72d7d534b3a00f31ba6ff144956119c",
+          "environment": "GitHub-hosted ubuntu-24.04, software Vulkan (lavapipe), Xvfb",
+          "gate": "Run the homebrew corpus smoke on the controller and sound samples",
+          "checks": [
+            "first_frame",
+            "scripted_input"
+          ],
+          "run": "https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52426503635/job/162175516472"
+        },
         "note": "sceCtrl reads shown on the debug screen; the scripted pad press must change the picture."
       }
     },
@@ -190,8 +200,18 @@
         "audio_output"
       ],
       "expected": {
-        "status": "UNMEASURED",
+        "status": "PASS",
         "issue": null,
+        "evidence": {
+          "commit": "ec112982f72d7d534b3a00f31ba6ff144956119c",
+          "environment": "GitHub-hosted ubuntu-24.04, software Vulkan (lavapipe), Xvfb",
+          "gate": "Run the homebrew corpus smoke on the controller and sound samples",
+          "checks": [
+            "first_frame",
+            "audio_output"
+          ],
+          "run": "https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52426503635/job/162175516472"
+        },
         "note": "pspaudiolib mixer; audio output must be non-silent."
       }
     },

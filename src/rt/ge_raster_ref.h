@@ -3,7 +3,7 @@
 //
 // ge_raster_ref.h — project-authored reference model of GE triangle setup and
 // rasterization rules (issue #696): 12.4 subpixel snapping, top-left coverage,
-// screen-linear affine attribute planes anchored at the leftmost vertex, the
+// screen-linear affine attribute planes anchored on the long edge, the
 // 256-segment piecewise-linear setup reciprocal framework, and the integer
 // colour-factor product.
 //
@@ -23,7 +23,7 @@
 //       with the interior to its right);
 //   R3  depth, colour, fog and texture coordinates are interpolated by
 //       screen-linear affine planes, not perspective-correct Z/W evaluation;
-//   R4  each plane is anchored at the leftmost vertex;
+//   R4  each plane is anchored on the long edge;
 //   R5  the triangle-area division uses a 256-segment piecewise-linear
 //       reciprocal, "with starting values rounded down to multiples of 16";
 //   R6  colour factors multiply as ((2*x + 1) * (2*s + 1)) >> 10;
@@ -33,11 +33,10 @@
 //   A1  how a host coordinate snaps to 12.4 (truncate, floor or nearest) and
 //       the representable range (modelled as unsigned 0 .. 0xFFFF);
 //   A2  where in a pixel coverage is sampled (corner or centre);
-//   A3  which vertex anchors a plane when two share the leftmost x;
-//   A4  the "documented long-edge exception" to leftmost anchoring is not in
-//       the sanitized specification and is NOT implemented: the anchored setup
-//       entry point takes the anchor index from the caller so the exception can
-//       be supplied once it is specified;
+//   A3  which end starts a vertical long edge;
+//   A4  which end of the long edge anchors a plane: case 289 (ge_shared.h
+//       GePlane) starts opposite the middle vertex in x. Only one of its
+//       triangles has the middle vertex on the left.
 //   A5  what "starting values rounded down to multiples of 16" applies to: the
 //       reciprocal table's segment start values, the reciprocal's input, or the
 //       plane's start value at the anchor — all three readings are selectable;
@@ -220,7 +219,7 @@ int sr_ge_plane_anchor_leftmost(const SrGeRasterParams* params, const SrGeVertex
 uint32_t sr_ge_plane_setup_anchored(const SrGeRasterParams* params, const SrGeSetupRecipTable* table,
                                     const SrGeVertex tri[3], const int32_t attr[3], int anchor, SrGePlane* out);
 
-/* sr_ge_plane_setup_anchored() at the leftmost vertex. */
+/* As sr_ge_plane_setup_anchored(), choosing the start by A4. */
 uint32_t sr_ge_plane_setup(const SrGeRasterParams* params, const SrGeSetupRecipTable* table, const SrGeVertex tri[3],
                            const int32_t attr[3], SrGePlane* out);
 

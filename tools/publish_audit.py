@@ -11,8 +11,9 @@ import argparse
 import ast
 from collections import Counter
 import csv
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field as dataclass_field, replace
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import IO, Callable, Iterable, Literal, overload
+from typing import IO, Callable, Iterable, Literal, Mapping, NoReturn, Sequence, overload
 import unicodedata
 import zipfile
 import zlib
@@ -1142,6 +1143,11 @@ class TrustedWaiverBase:
     # Why the local hooks found no merge base (#5111), or empty when they did. With no base the
     # hooks cannot tell an approved binary from a re-pinned replacement, so no waiver holds.
     unavailable: str = ""
+    # Git blob IDs for the same paths as blob_sha256, to check the index in a worktree audit.
+    blob_ids: dict[str, str] = dataclass_field(default_factory=dict)
+    # ``(path, SHA-256)`` of every binary the maintainer's trusted ledger admits (#6157), read by the
+    # local hooks only. It speaks for a path new to the base and for nothing else.
+    admitted: frozenset[tuple[str, str]] = frozenset()
 
     def holds(self, rel: str) -> bool:
         """Whether the base already has ``rel``: it carries the file, waives it or declares it."""
@@ -1396,6 +1402,82 @@ def pending_binary_refusal(rel: str, data: bytes | None) -> str | None:
     return None
 
 
+# Where the maintainer's detailed ledger is, for the local hooks (#6157). It is the variable that
+# ``make provenance-refresh`` and ``make readiness`` already read.
+TRUSTED_LEDGER_ENV = "NK_TRUSTED_LEDGER"
+# The font endings under ``assets/fonts/ui``: the only high-risk endings an admission clears locally.
+ADMITTED_FONT_SUFFIXES = (".ttf", ".otf")
+
+
+def load_admitted_binaries(ledger: Path, repo_root: Path) -> frozenset[tuple[str, str]]:
+    """``(path, SHA-256)`` of every binary that the maintainer's trusted ledger admits.
+
+    A ledger record names paths and no bytes. The bytes of an admitted binary are in the V4 policy
+    delta beside the ledger (``policy-deltas-v4/``), the document the hosted attestation asks for. An
+    entry counts when it binds bytes and its claim is still the one the ledger makes for that path.
+    Anything missing, unreadable or malformed raises ``RuntimeError``: a named ledger that cannot be
+    used must not count as no ledger. The error names a file or folder without its private location.
+    """
+    import provenance_ledger  # noqa: PLC0415  (only the maintainer's local hooks need these two)
+    import provenance_attest_verify as verifier  # noqa: PLC0415
+
+    admitted: set[tuple[str, str]] = set()
+    subject = "the ledger"
+    try:
+        # A ledger inside the audited tree would let the branch admit its own files.
+        ledger = verifier._external_input(ledger, repo=repo_root, label="trusted ledger")
+        records, _patterns, _ids = verifier.load_trusted_records(ledger.read_bytes())
+        # iterdir, because glob hides a folder that cannot be read.
+        folder = ledger.parent / PurePosixPath(provenance_ledger.POLICY_DELTA_V4_DIR).name
+        if verifier._path_is_within(folder, repo_root):
+            raise RuntimeError(f"{folder.name} leads into the repository under verification")
+        for path in sorted(item for item in folder.iterdir() if item.suffix == ".json"):
+            subject = f"the admission {path.name}"
+            document = provenance_ledger._read_policy_delta_v4_document(path.read_bytes())
+            selector = {**document, "include_added": [item["path"] for item in document["include_added"]]}
+            key = hashlib.sha256(provenance_ledger.policy_delta_v3_bytes(selector)).hexdigest()
+            if path.stem != key:
+                raise RuntimeError(f"{subject} is not stored under the name of its content")
+            for item in document["include_added"]:
+                if item["binding"] != "bytes":
+                    continue
+                try:
+                    claim = provenance_ledger.admission_claim(item["path"], records.get(item["path"]))
+                except provenance_ledger.RefreshError:
+                    continue  # the ledger no longer speaks for the path
+                if claim == item["claim"]:
+                    admitted.add((item["path"], item["sha256"]))
+    except (verifier.VerifyError, provenance_ledger.RefreshError, ValueError) as error:
+        raise RuntimeError(f"{subject}: {error}") from error
+    except OSError as error:
+        name = Path(error.filename).name if error.filename else subject
+        raise RuntimeError(f"{name} cannot be read: {error.strerror or type(error).__name__}") from error
+    return frozenset(admitted)
+
+
+def _ledger_admits(entry: GitEntry, sha256: str, content_source: str, base: TrustedWaiverBase) -> bool:
+    """Whether the trusted ledger admits exactly these bytes at this path new to ``base`` (#6157).
+
+    Only for a regular file read from the index: a worktree audit reads bytes that may not be the ones
+    a commit or a push carries. A high-risk name is never accepted here, except a font that is one only
+    by its ending: the rest of its path is held to the same list.
+    """
+    from policy_sync import is_high_risk  # noqa: PLC0415  (only a named ledger needs it)
+
+    name = entry.path
+    for suffix in ADMITTED_FONT_SUFFIXES:
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    return (
+        (entry.path, sha256) in base.admitted
+        and not base.unavailable
+        and content_source == CONTENT_INDEX
+        and entry.mode in ("100644", "100755")
+        and not is_high_risk(name)
+    )
+
+
 def _waives_extension_rule(reason: str, disp: str) -> bool:
     """Whether an ``approved_binary`` waiver, when it holds, covers this PATH finding.
 
@@ -1436,9 +1518,26 @@ def is_keystore_content(rel: str, text: str | None) -> bool:
     return PurePosixPath(rel).suffix.lower() not in KEYSTORE_MARKER_TEXT_EXEMPT
 
 
+def _guest_header_kind(prefix: bytes) -> str | None:
+    if prefix.startswith(b"\0PSF"):
+        return "PSP PSF"
+    if prefix.startswith(b"\0PBP"):
+        return "PSP PBP"
+    if prefix.startswith((b"~PSP", b"~SCE")):
+        return "encrypted PSP module"
+    if prefix.startswith(b"\x7fELF") and len(prefix) >= 20 and prefix[5] in (1, 2):
+        byte_order: Literal["little", "big"] = "little" if prefix[5] == 1 else "big"
+        if int.from_bytes(prefix[18:20], byte_order) == 8:  # EM_MIPS
+            return "MIPS ELF"
+    return None
+
+
 def _magic_kind(data: bytes | None, path: str = "") -> str | None:
     if not data:
         return None
+    guest = _guest_header_kind(data)
+    if guest:
+        return guest
     if data.startswith(b"\x7fELF"):
         return "ELF executable"
     if data.startswith(b"MZ"):
@@ -1447,10 +1546,6 @@ def _magic_kind(data: bytes | None, path: str = "") -> str | None:
         return "ZIP archive"
     if data.startswith(b"SQLite format 3\0"):
         return "SQLite database"
-    if data.startswith(b"\0PBP"):
-        return "PSP PBP"
-    if data.startswith((b"~PSP", b"~SCE")):
-        return "encrypted PSP module"
     if data.startswith(b"\x03\x02\x23\x07") or data.startswith(b"\x07\x23\x02\x03"):
         return "SPIR-V shader bytecode"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1486,6 +1581,12 @@ class ArtifactAuditError(ValueError):
 
 ARTIFACT_REFERENCE_FORMAT = "nakagawa-release-artifact-reference"
 ARTIFACT_SUMS = "SHA256SUMS.txt"
+#: The Windows ZIP holds its source tree and its build tools packed, so it is ready to use in seconds (#4266): two
+#: ZIPs inside it, each with the folder its files unpack into. The player unpacks both once, when a build first needs
+#: them, and checks every file against the list (package_builder_unpack_tools in src/player/package_builder.c).
+ARTIFACT_PACKS = {"source.zip": "source/", "prereqs/build-tools.zip": "prereqs/"}
+ARTIFACT_UNPACK_LIST = "prereqs/unpack-list.txt"
+ARTIFACT_UNPACK_LIST_FORMAT = "nakagawa-unpack-list 1"
 _ARTIFACT_SIGNING_RECORD = "signing-record.json"
 _ARTIFACT_SIGNED_EXES = ("bin/nakagawa_player.exe", "bin/production_smoke.exe")
 _ARTIFACT_RUNTIME_MANIFEST = "bin/runtime-manifest.json"
@@ -1544,15 +1645,10 @@ def _artifact_role(path: str) -> str:
 
 
 def _artifact_guest_kind(prefix: bytes) -> str | None:
-    if prefix.startswith(b"\0PSF"):
-        return "PSP PSF"
-    if prefix.startswith(b"\x7fELF") and len(prefix) >= 20 and prefix[5] in (1, 2):
-        byte_order: Literal["little", "big"] = "little" if prefix[5] == 1 else "big"
-        if int.from_bytes(prefix[18:20], byte_order) == 8:  # EM_MIPS
-            return "MIPS ELF"
-    if prefix.startswith((b"\0PBP", b"~PSP", b"~SCE")) or prefix[0x8001:0x8006] == b"CD001":
+    # A disc marker must not hide another format at the start of a showcase image.
+    if prefix[0x8001:0x8006] == b"CD001":
         return _magic_kind(prefix)
-    return None
+    return _guest_header_kind(prefix)
 
 
 def _artifact_is_pe(prefix: bytes) -> bool:
@@ -1812,10 +1908,37 @@ def _artifact_reference(commit: object, files: dict[str, ArtifactPin], directori
         raise ArtifactAuditError("ARTIFACT_REFERENCE_INVALID: expected frozen source identity and toolchain pin")
     # The writer produces this file from the same sorted member names. Derive its
     # expected bytes from the independent pins, never from the candidate's list.
-    sums = "".join(f"{files[name].sha256}  {name}\n" for name in sorted(files, key=lambda name: name.encode("utf-8")))
-    data = sums.encode("utf-8")
-    files[ARTIFACT_SUMS] = ArtifactPin("distribution", len(data), hashlib.sha256(data).hexdigest())
+    files[ARTIFACT_SUMS] = artifact_pin(ARTIFACT_SUMS, artifact_sums(files))
     return ArtifactReference(commit, files, frozenset(directories), signing_originals)
+
+
+def artifact_pin(path: str, data: bytes) -> ArtifactPin:
+    return ArtifactPin(_artifact_role(path), len(data), hashlib.sha256(data).hexdigest())
+
+
+def _artifact_ordinal(files: Mapping[str, ArtifactPin]) -> list[tuple[str, ArtifactPin]]:
+    return sorted(files.items(), key=lambda item: item[0].encode("utf-8"))
+
+
+def artifact_sums(files: Mapping[str, ArtifactPin]) -> bytes:
+    """``SHA256SUMS.txt`` over ``files``, in ordinal path order."""
+    return "".join(f"{pin.sha256}  {name}\n" for name, pin in _artifact_ordinal(files)).encode("utf-8")
+
+
+def artifact_unpack_list(files: Mapping[str, ArtifactPin], build_identity: Sequence[str]) -> bytes:
+    """The unpack list of a packed ZIP: a head line with the source tree's build identity, then every file of the
+    whole ``source/`` and ``prereqs/`` as ``<sha256> <size> <path>``, in ordinal path order.
+
+    ``files`` pins the whole layout. The few files its ``bin/assets`` holds for ``source/assets`` too
+    (``stage_install.py --assets-once``) are listed at their place in ``source/``, so the unpacked tree is complete.
+    """
+    listed = {name: pin for name, pin in files.items() if name.startswith(tuple(ARTIFACT_PACKS.values()))}
+    for name, pin in files.items():
+        if name.startswith("bin/assets/"):
+            listed.setdefault("source/" + name.removeprefix("bin/"), pin)
+    lines = [f"{ARTIFACT_UNPACK_LIST_FORMAT} {' '.join(build_identity)}\n"]
+    lines += [f"{pin.sha256} {pin.size} {name}\n" for name, pin in _artifact_ordinal(listed)]
+    return "".join(lines).encode("utf-8")
 
 
 def _artifact_check_approved(path: str, actual: ArtifactPin, approved: Path | None) -> None:
@@ -2003,6 +2126,128 @@ def _audit_artifact_members(members: Iterable[ArtifactMember], reference: Artifa
                 raise ArtifactAuditError("ARTIFACT_TOOLCHAIN_COMMIT: source identity differs from reference")
 
 
+def _artifact_build_identity(members: Iterable[ArtifactMember]) -> tuple[str, ...]:
+    """The build identity of the source tree in ``members``, computed from a copy of its files."""
+    from nk_core import package_cache  # noqa: PLC0415 - only a packed ZIP needs it
+
+    with tempfile.TemporaryDirectory(prefix="nakagawa-audit-source-") as folder:
+        for member in members:
+            if member.open_bytes is not None and member.path.startswith("source/"):
+                copy = Path(folder, member.path)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                with member.open_bytes() as stream, copy.open("xb") as output:
+                    shutil.copyfileobj(stream, output)
+        identity: tuple[str, ...] = package_cache.source_build_identity(Path(folder, "source"))
+        return identity
+
+
+#: The attributes in a directory record of the release ZIP and of the archives in it (stage_install._zip_info).
+_ARTIFACT_ZIP_FILE = (stat.S_IFREG | 0o644) << 16
+_ARTIFACT_ZIP_FOLDER = (stat.S_IFDIR | 0o755) << 16 | 0x10
+
+
+def _artifact_check_zip_bytes(name: str, data: bytes, archive: zipfile.ZipFile) -> None:
+    """Refuse a ZIP that holds anything but its entries: no byte of it may go unread (#4266).
+
+    ``data`` must be, without a gap, each entry's local header, name and packed bytes, then each entry's directory
+    record and name, then the end record, all in the one form the release packer writes. So it has no extra field, no
+    comment, nothing before, between or after these and one date for every entry, each packed stream ends where its
+    entry does, and an entry's two headers agree (the launcher unpacks no archive where they don't).
+    """
+    def refuse(problem: str) -> NoReturn:
+        raise ArtifactAuditError(f"ARTIFACT_ZIP_BYTES: {name} {problem}")
+
+    if archive.comment:
+        refuse("has an archive comment")
+    position = 0
+    records: list[tuple[str, bytes]] = []
+    for info in archive.infolist():
+        entry = info.orig_filename
+        length = len(entry.encode("utf-8" if info.flag_bits & 0x800 else "cp437"))
+        if info.comment:
+            refuse(f"gives {entry} a comment")
+        if info.header_offset != position:
+            refuse(f"holds other bytes before {entry}")
+        header = data[position:position + 30]
+        # The local header ends with the lengths of its name and of its extra field.
+        if info.extra or header[26:] != struct.pack("<HH", length, 0):
+            refuse(f"gives {entry} an extra field")
+        # Version 2.0, no flag but the one for a name that isn't ASCII, and the date of the first entry.
+        flag = 0 if entry.isascii() else 0x800
+        if header[:8] != struct.pack("<4s2H", b"PK\3\4", 20, flag) or header[10:14] != data[10:14]:
+            refuse(f"gives {entry} a header the packer does not write")
+        start = position + 30 + length
+        records.append((entry, struct.pack("<4s2B", b"PK\1\2", 20, 3) + header[4:] + struct.pack(
+            "<3H2L", 0, 0, 0, _ARTIFACT_ZIP_FOLDER if info.is_dir() else _ARTIFACT_ZIP_FILE, position) +
+            data[position + 30:start]))
+        position = start + info.compress_size
+        packed = data[start:position]
+        if info.compress_type == zipfile.ZIP_STORED:
+            whole = info.compress_size == info.file_size
+        else:
+            inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+            unpacked = len(inflate.decompress(packed, info.file_size + 1))
+            whole = unpacked == info.file_size and inflate.eof and not inflate.unused_data
+        if not whole:
+            refuse(f"holds other bytes in the packed data of {entry}")
+    end = position + sum(len(record) for _, record in records)
+    if len(data) != end + 22:
+        refuse("holds other bytes after its entries")
+    at = position
+    for entry, record in records:
+        if data[at:at + len(record)] != record:
+            refuse(f"gives {entry} a directory record that does not fit it")
+        at += len(record)
+    if data[end:] != struct.pack("<4s4H2LH", b"PK\5\6", 0, 0, len(records), len(records), end - position, position, 0):
+        refuse("has an end record that does not fit it")
+
+
+def _audit_packed_members(members: Iterable[ArtifactMember], reference: ArtifactReference) -> None:
+    """Audit a package that holds its source tree and build tools packed (#4266).
+
+    Every file inside the two archives passes the checks it would pass at the place it unpacks to, so the package
+    holds each file of the reference exactly once. The reference pins the whole layout; the unpack list and the
+    package's own ``SHA256SUMS.txt`` must be exactly what those pins and the two archives give.
+    """
+    own: dict[str, bytes] = {}
+    outside: list[ArtifactMember] = []
+    inside: list[ArtifactMember] = []
+    for member in members:
+        if (member.path in (*ARTIFACT_PACKS, ARTIFACT_UNPACK_LIST, ARTIFACT_SUMS) and member.path not in own and
+                member.open_bytes is not None):
+            with member.open_bytes() as stream:
+                own[member.path] = stream.read()
+        else:
+            outside.append(member)
+    for name in (*ARTIFACT_PACKS, ARTIFACT_UNPACK_LIST, ARTIFACT_SUMS):
+        if name not in own:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MISSING: {name}")
+    files = {name: pin for name, pin in reference.files.items() if name != ARTIFACT_SUMS}
+    for name, folder in ARTIFACT_PACKS.items():
+        archive = zipfile.ZipFile(io.BytesIO(own[name]))
+        _artifact_check_zip_bytes(name, own[name], archive)
+        for member in _artifact_zip_members(archive):
+            if member.open_bytes is None or not member.path.startswith(folder):
+                raise ArtifactAuditError(f"ARTIFACT_PACK_MEMBER: {name} holds {member.path}, not a file of {folder}")
+            inside.append(member)
+    members = [*outside, *inside]
+    _audit_artifact_members(members, replace(reference, files=files))
+    if own[ARTIFACT_UNPACK_LIST] != artifact_unpack_list(files, _artifact_build_identity(members)):
+        raise ArtifactAuditError(f"ARTIFACT_MEMBER_DIGEST: {ARTIFACT_UNPACK_LIST}")
+    pins = {member.path: files[member.path] for member in outside if member.open_bytes is not None}
+    pins.update((name, artifact_pin(name, data)) for name, data in own.items() if name != ARTIFACT_SUMS)
+    if own[ARTIFACT_SUMS] != artifact_sums(pins):
+        raise ArtifactAuditError(f"ARTIFACT_MEMBER_DIGEST: {ARTIFACT_SUMS}")
+
+
+def _audit_artifact_layout(members: Iterable[ArtifactMember], reference: ArtifactReference) -> None:
+    listed = list(members)
+    if any(member.path in (*ARTIFACT_PACKS, ARTIFACT_UNPACK_LIST) for member in listed):
+        _audit_packed_members(listed, reference)
+    else:
+        _audit_artifact_members(listed, reference)
+
+
 def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | None = None) -> None:
     """Audit the closed portable ZIP, Linux ``.tar.gz`` or regular-file directory against approved member pins.
 
@@ -2016,7 +2261,7 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
         if path.is_junction() or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             raise ArtifactAuditError("ARTIFACT_INPUT_TYPE: expected a ZIP, a .tar.gz or a directory")
         if stat.S_ISDIR(mode):
-            _audit_artifact_members(_artifact_directory_members(path), reference)
+            _audit_artifact_layout(_artifact_directory_members(path), reference)
         elif path.name.endswith(_ARTIFACT_TAR_SUFFIX) or _artifact_is_gzip(path):
             root = _artifact_tar_root(path) if tar_root is None else tar_root
             _artifact_gzip_check(path)
@@ -2024,7 +2269,8 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
                 _audit_artifact_members(_artifact_tar_members(tar, root), reference)
         else:
             with zipfile.ZipFile(path) as archive:
-                _audit_artifact_members(_artifact_zip_members(archive), reference)
+                _audit_artifact_layout(_artifact_zip_members(archive), reference)
+                _artifact_check_zip_bytes("the ZIP", path.read_bytes(), archive)
     except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError,
             UnicodeDecodeError) as exc:
         raise ArtifactAuditError(f"ARTIFACT_UNREADABLE: {exc}") from exc
@@ -2852,17 +3098,17 @@ ADMISSION_PENDING_NOTE = (
 
 
 def admission_base_commit(ref: str, repo_root: Path) -> str:
-    """The merge base of ``HEAD`` and ``ref``; ``RuntimeError`` when there is none."""
-    if not ref.strip() or ref.startswith("-"):
-        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
-    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
-    if not base:
-        raise RuntimeError(f"HEAD and {ref} share no history")
+    """The local hooks' admission base. Raise if it cannot be read."""
+    from policy_sync import admission_base  # noqa: PLC0415
+
+    base: str | None = admission_base(repo_root, ref, env=isolated_git_env(root=repo_root))
+    if base is None:
+        raise RuntimeError(f"cannot read the admission base for {ref!r}")
     return base
 
 
 def admission_base_paths(ref: str, repo_root: Path) -> frozenset[str]:
-    """Every path of the merge base of ``HEAD`` and ``ref``: the paths the branch did not add.
+    """Every path of the admission base.
 
     Raises ``RuntimeError`` when the base cannot be read (no such ref, no common history, no commit yet); the
     caller then treats no path as pending.
@@ -3794,7 +4040,13 @@ def audit_entries_with_semantics(
     provenance_self_consistency: bool = False,
     extra_private_roots: list[str] | None = None,
     trusted_waiver_base: TrustedWaiverBase | None = None,
+    ledger_accepted: list[Finding] | None = None,
 ) -> tuple[list[Finding], list[FileSemantics]]:
+    """The findings and the semantics of every entry.
+
+    ``ledger_accepted`` receives a note for each binary that passes only because the trusted ledger
+    admits its bytes.
+    """
 
     content_source = _resolve_content_source(content_source, is_candidate_root)
     findings: list[Finding] = []
@@ -4040,8 +4292,22 @@ def audit_entries_with_semantics(
                 "fetch origin/main and run the hook again"
                 if trusted_waiver_base.unavailable else pending_binary_refusal(rel, raw_bytes)
             )
+            if pending_refusal is not None and _ledger_admits(entry, sha256, content_source, trusted_waiver_base):
+                pending_refusal = None
+                if ledger_accepted is not None:
+                    ledger_accepted.append(Finding(
+                        "BINARY_ADMITTED", rel, f"the trusted ledger admits exactly these bytes (sha256 {sha256})"))
             if pending_refusal is not None:
                 waiver_refusal = ("BINARY_NOT_ADMITTED", pending_refusal)
+        # A matching working file cannot vouch for different bytes staged for the commit.
+        if (
+            content_source == CONTENT_WORKTREE and waiver_refusal is None
+            and trusted_waiver_base is not None and trusted_waiver_base.before_admission
+            and rel in trusted_waiver_base.blob_ids
+            and entry.sha != trusted_waiver_base.blob_ids[rel]
+        ):
+            entry_findings.append(Finding("APPROVED_BINARY_CHANGED", rel,
+                                          "the staged bytes differ from the approved binary"))
         waiver_holds = waiver_claimed and waiver_refusal is None
         waiver_refused_a_finding = False
 
@@ -4624,6 +4890,7 @@ def _load_trusted_waiver_base(ref: str, source_repo: Path) -> TrustedWaiverBase:
         paths=frozenset(blob_ids),
         waivers=waivers,
         blob_sha256={path: hashlib.sha256(data).hexdigest() for path, data in read(carried).items()},
+        blob_ids={path: blob_ids[path][1] for path in carried},
         declared=frozenset(declared),
     )
 
@@ -4798,11 +5065,13 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         metavar="REF",
         default=None,
         help=(
-            "Local hooks only: for a path absent from merge-base(HEAD, REF) whose only findings say the "
+            "Local hooks only: for a path absent from the admission base whose only findings say the "
             "maintainer has not admitted it yet (" + ", ".join(sorted(ADMISSION_PENDING_CODES)) + "), report "
             "them as an ADMISSION_PENDING warning instead of failing. A high-risk name, and every other "
             "finding, stays fatal. Ignored on a hosted runner (GITHUB_ACTIONS=true). Refused with "
-            "--committed-tree and --candidate-root, the trusted and release audits"
+            "--committed-tree and --candidate-root, the trusted and release audits. With "
+            f"{TRUSTED_LEDGER_ENV} naming the maintainer's detailed ledger, a new binary also passes when an "
+            "admission beside that ledger binds exactly its path and bytes"
         ),
     )
     parser.add_argument(
@@ -4916,6 +5185,15 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
                 trusted_waiver_base = TrustedWaiverBase(
                     paths=frozenset(), waivers={}, blob_sha256={}, declared=frozenset(),
                     before_admission=True, unavailable=" ".join(str(error).split()) or "no base")
+            ledger_name = os.environ.get(TRUSTED_LEDGER_ENV, "").strip()
+            if ledger_name:
+                try:
+                    trusted_waiver_base = replace(
+                        trusted_waiver_base, admitted=load_admitted_binaries(Path(ledger_name), audit_repo_root))
+                except RuntimeError as error:
+                    print(f"publication audit failed: cannot use the trusted ledger that {TRUSTED_LEDGER_ENV} "
+                          f"names: {error}", file=sys.stderr)
+                    return 2
     manifest_path = args.manifest or (audit_root / "assets" / "release_manifest.json")
     is_exhaustive = args.candidate_tree or bool(args.manifest_out) or bool(args.csv_out) or args.public_scope
     is_cand_root = bool(args.candidate_root)
@@ -4944,6 +5222,7 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         print(f"publication audit failed: {error}", file=sys.stderr)
         return 2
 
+    ledger_accepted: list[Finding] = []
     findings, semantics = audit_entries_with_semantics(
         entries,
         manifest_path=manifest_path,
@@ -4969,7 +5248,10 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         tree_repo_root=audit_repo_root,
         extra_private_roots=args.private_root,
         trusted_waiver_base=trusted_waiver_base,
+        ledger_accepted=ledger_accepted,
     )
+    for finding in ledger_accepted:
+        print(f"{finding.code}: {finding.path}: {finding.detail}", file=sys.stderr)
     pending: list[Finding] = []
     if args.admission_pending_base is not None:
         from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)

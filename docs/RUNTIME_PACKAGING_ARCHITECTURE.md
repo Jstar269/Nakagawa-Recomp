@@ -105,8 +105,8 @@ first and each OS is a thin wrapper around them):
 
 Roadmap items decided with the table:
 
-* **C toolchain on Linux:** use the distribution's gcc, make and SDL3/Vulkan development packages,
-  with guided install commands in the player. The project ships and downloads nothing for them.
+* **C toolchain on Linux:** the [archive](SETUP.md#linux-x64-archive-experimental) supplies SDL3.
+  The host supplies gcc, Make and the Vulkan development files.
   Where the system's own files are read-only (SteamOS, Fedora Silverblue), the player names an Ubuntu 24.04 container
   that the user makes with distrobox ([steps](SETUP.md#build-games-on-a-read-only-system), Experimental, #4057).
 * **Python on Linux:** the builder and `pyproject.toml` accept CPython 3.14 and 3.15
@@ -123,6 +123,25 @@ Roadmap items decided with the table:
   explain the SmartScreen prompt. The signing procedure is prepared
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-the-windows-binaries-authenticode)) and waits for the
   maintainer's certificate, which stays a maintainer decision.
+
+### Packaging lessons from Yakumo
+
+* **Linux** ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). Yakumo's
+  [Flatpak manifest][flatpak] packs the same ready-built files as its tarball. It requests GPU, controller,
+  display and sound access. Its file picker needs read access to home and removable drives when the desktop
+  picker is missing in Game Mode. Its [AppStream entry][appstream] lists the controls and tells players to
+  bring their own game. Nakagawa builds each game locally, so a Flatpak would still need a way to run the compiler.
+* **macOS** ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)). Yakumo's [Info.plist][plist]
+  sets the minimum OS and build version, opts into Game Mode and explains why the app reads files in user
+  folders and on removable drives. Keep games, builds and saves outside the planned Nakagawa app bundle.
+* **Windows**. Yakumo's [portable ZIP guide][portable] explains where the marker puts saves and how to copy
+  existing data without losing the original. Nakagawa's [portable mode](SETUP.md#portable-mode-portabletxt)
+  needs a writable folder too.
+
+[flatpak]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/linux/io.github.teamgdb.Yakumo.yml
+[appstream]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/linux/io.github.teamgdb.Yakumo.metainfo.xml
+[plist]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/macos/Info.plist.in
+[portable]: https://github.com/TeamGDB/Yakumo/blob/0a506b81af44f4c70a3a197e81795891f5567968/profiles/mhp3rd/packaging/windows/README-portable.txt.in
 
 ## 5. Local AOT package contract (v3)
 
@@ -353,15 +372,22 @@ DLLs with one mechanical step, `tools/stage_runtime_dlls.py`: `SDL3.dll` and
 `SDL3_ttf.dll` (each overridable via `SDL3_DLL` / `SDL3_TTF_DLL`, otherwise
 resolved from `C:/msys64/ucrt64/bin`), plus the SDL3_ttf dependency closure
 resolved by walking PE import tables recursively and stopping at Windows system
-DLLs. The step runs from the Makefile's `player` target (beside
-`build/nakagawa_player.exe`) and from `tools/nk_cli.py build-package` (into each
-built package). It never stages a partial closure: when an import is
-unresolved, it names it. The player target then fails. A package build still
-succeeds with its required SDL3, libiconv and Vulkan runtimes, and prints the
-unresolved import as a warning. The prerequisite installer pins SDL3_ttf and its
-closure (`assets/prereq_manifest.json`), so this happens only on a host without
-them; that player's launcher cannot start, and it says why and exits with code 4. Licence texts for
-every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
+DLLs. The `player` target stages them beside `build/nakagawa_player.exe`. A Windows
+title built with text support stages them before the asset copy writes the notices.
+A build without the text headers can still run without the overlay. The prerequisite
+installer pins SDL3_ttf and its dependencies (`assets/prereq_manifest.json`).
+
+The MinGW player and game use a delay library for SDL3 so Windows can start them
+without it. Before the first SDL call, `src/core/nk_sdl_startup_win32.c` loads
+SDL3 and, for builds with text support, SDL3_ttf from beside the executable.
+It checks the functions each program uses. A load failure names the file in a
+system box and on standard error. Hidden runs print only the line, and so does a
+game that the launcher started (`SR_BOOT_EVENT_FILE` is set): the launcher
+recognizes exit 10 (SDL3) and 11 (SDL3_ttf) before the first game boot event and
+names the file on its own card. A start with `--launch-title`, such as a Steam
+shortcut's, has no launcher window: there the launcher opens the message box.
+
+Licence texts for every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
 `assets/third_party_components.json`. A build on your own computer copies the
 libraries of its own MSYS2, so it also takes the licence text that came with
 them when that differs from the recorded one, or when a library has no record
@@ -644,7 +670,12 @@ What the player does (it suggests a rebuild and never forces one):
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
   queue beside BUILD GAME on its page, and Remove from queue while it
-  waits. The library line's Queue opens the queue: the game building first,
+  waits. A game just added joins the queue by itself, once its setup has ended and its package
+  check has found no package (Settings > Build tools and cache > **Build games when added**, on by
+  default, #4009; `build_when_added` in `settings.json`). It is not queued when its own files stop the
+  build, which its page explains. The build tools download still asks first, and a
+  queue that paused because it was refused, or that the user paused, stays paused.
+  The library line's Queue opens the queue: the game building first,
   then the ones that wait, each with Up, Down and Remove, and one Pause button
   that becomes Resume while the queue is paused. Pause lets the build that
   runs finish (a build cannot be suspended halfway; Cancel build stops one),
@@ -753,8 +784,16 @@ The game program writes its events to stderr only when the launcher relays its
 output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that
 was ended without a stop (a crash, a killed process) leaves its run file behind;
 the next start removes such files from the cache folder, never one a launcher
-that still runs holds open, and never through a link. Android has no relay yet:
-its game writes the run log itself (#3750 tracks it).
+that still runs holds open, and never through a link.
+
+Android has no relay: its game writes the run log itself, and gives the blocks
+between the first 1 MiB and the last 16 MiB back to the file system while it
+runs. Those parts read as zeros and the file's length and offsets stay as they
+were. Blocks with a `BOOT_EVENT`, `SEMANTIC_BOUNDARY` or `SR_MARK` line stay
+too, up to 4 MiB of them, so the file takes about 21 MiB at most. The kept log
+is the last 16 MiB, as before. Where the file system refuses, the file ends with an
+`OUTPUT_STOPPED` line and the rest is only in the system log
+([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 
 ### Generated-code stage reuse (bring-up)
 
@@ -971,7 +1010,7 @@ below against the option table and the variables in `docs/SETUP.md`.
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
 | Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_HDR`, `SR_LOW_LATENCY`, `SR_MEMSTICK`, `SR_MODS`, `SR_MODS_DIR`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
-| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_BUILD`, `SR_ADHOC_CROSS_PLAY`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_ROOM_TAG`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_LANGUAGE`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_OFFLINE_FILE`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, Go offline, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
+| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_BUILD`, `SR_ADHOC_CROSS_PLAY`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_ROOM_TAG`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_DIGEST`, `SR_DISC_ID`, `SR_GAME_LANGUAGE`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_OFFLINE_FILE`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, Go offline, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
 | Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_THREAD`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE thread, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
@@ -1125,11 +1164,45 @@ layout. Nothing in it is written at run time, so it can sit in a read-only folde
 | `bin/THIRD_PARTY_NOTICES/`, `SOURCE.txt`, `RELINK.md` | Licence texts for every bundled binary, the exact source commit, LGPL relinking. |
 | `source/` | The public-safe source export BUILD GAME runs from (`tools/nk_cli.py`, the Makefile, `assets/prereq_manifest.json`). |
 | `prereqs/` | The pinned build prerequisites (#1285), checked by the player against `installed.json` and `bundle-inventory.txt` before BUILD GAME uses them. |
+| `source.zip`, `prereqs/build-tools.zip`, `prereqs/unpack-list.txt` | In the Windows ZIP only (#4266): most of `source/` and `prereqs/`, packed, and the size and SHA-256 of every file of both whole folders. What the player reads itself, the licence texts and the documentation, with every file it links, stay outside the archives. |
 | `docs/`, `README.md`, `LICENSE`, `NOTICE.md`, `CREDITS.md`, `START HERE.txt` | User documentation. |
 | `SBOM.*`, `toolchain.json`, `SHA256SUMS.txt` | SPDX 2.3, SPDX 3 and CycloneDX SBOMs, which carry the SHA-256 `bin/runtime-manifest.json` records for each executable and DLL in `bin/` (`verify_sbom.py --package-dir` checks it), the attested toolchain record, and the SHA-256 of every other file. |
 
 The image never holds a game, decrypted module, generated title code, save, key or firmware
 font: the release script's forbidden-file and private-path scans refuse them.
+
+### Offline source rebuild
+
+The portable ZIP carries Nakagawa's buildable tree in `source/`. The separate
+`prerequisite-sources.zip` carries the upstream sources for `prereqs/`. Keep the
+approved commit and [artifact pin JSON](PREVIEW_RELEASE.md#recreate-the-package)
+outside the ZIPs. Save the packer's `--record` and the JSON printed by the
+fetcher's `--source-archive` step.
+
+Run the check on Linux with CPython 3.14 or 3.15 and the packer's zlib version.
+It needs libseccomp.so.2, a POSIX shell, GNU Make, GCC, binutils, libc headers,
+pkg-config, uname and mkdir. The synthetic test also needs Git to export HEAD.
+
+~~~bash
+NK_TEST_TIER=full python -m unittest tools.test_stage_install.OfflineRebuildTests
+
+python -I -S tools/verify_offline_rebuild.py portable.zip --revision "$commit" \
+  --artifact-reference pins.json --record record.json \
+  --source-archive prerequisite-sources.zip --source-record sources.json \
+  --original-bytes "$local_inputs"
+~~~
+
+Use the ZIP's recorded file name. The verifier blocks sockets before unpacking.
+It checks the archive against the pins, then checks the notices, runtime manifest,
+prerequisite inventory and both receipts. Both ZIPs get the
+[original byte scan](PREVIEW_RELEASE.md#recreate-the-package) with its usual limits.
+Keep the inputs local. The tests use only synthetic bytes.
+
+In an empty temporary folder the verifier runs the
+[`cpu-lle-selftest` recipe](LINUX_DEVELOPMENT.md#makefile) from the extracted tree.
+It checks the build stamp against the commit and requires the generated guest C,
+the native program and its success line. This checks a headless guest build and
+launch. It does not rebuild the player or the upstream tools.
 
 ### Runtime identity manifest
 
@@ -1206,6 +1279,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\cache\build-shared\` | the project fonts and SDL3 lookup package builds share, and the tools that decrypt and expand a disc for the Python commands (#5697) | `nk_cli` |
 | `<user data>\fonts\v2\` | fonts imported from the user's own PSP, with `manifest.json` | user |
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
+| `<user data>\tools\<name>\` | `source\` and `prereqs\` of a Windows ZIP, unpacked and checked by the first build (#4266); `<name>.part` while that runs, `<name>.old` while an older release's folder is deleted | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |
 | `Nakagawa\saves\Memory Stick\` | the shared Memory Stick (#2744), the root (`SR_MEMSTICK`) of every package launch that is not given an `SR_MEMSTICK`. Beside it are the layout record `nakagawa-saves.json`, `Kept copies\`, the move's and the lock's own files, and the per-game `<DISC_ID>\` folders of v0.0.1 to v0.0.4, left as they are for an older player (a launch other than a package launch still uses its `<DISC_ID>\` folder when it has no root of its own) | runtime, player |
 | `Nakagawa\logs\` | `game-<DISC_ID>-last.txt`, the last game session's output, at most 16 MiB ([its bound](#a-games-output-and-its-bound)); the player's build logs (`build_<DISC_ID>.log`, `build_<DISC_ID>_progress.jsonl`) and `prerequisite-fetch.log` | player |

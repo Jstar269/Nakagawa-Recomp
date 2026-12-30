@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import configparser
 import contextlib
@@ -33,9 +34,13 @@ if str(TOOLS) not in sys.path:
 
 import package_notices  # noqa: E402
 import stage_install  # noqa: E402
+from nk_core import package_cache  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
+import verify_offline_rebuild as rebuild  # noqa: E402
+from ci_test_shards import nightly_tier  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
-from test_package_notices import synthetic_elf  # noqa: E402
+from nk_core.prereq_fetcher import BUNDLE_REQUIRED_FILES, stage_bundle, stage_sources  # noqa: E402
+from test_package_notices import synthetic_elf, synthetic_pe  # noqa: E402
 
 
 def _windows_path(path: Path) -> str:
@@ -86,9 +91,8 @@ def _add_player_assets(repo: Path) -> None:
     """The committed assets the player needs beside itself, which the Linux install stages from ``repo``."""
     for relative in (Path("assets") / "fonts" / "ui", Path("assets") / "redump"):
         shutil.copytree(stage_install.ROOT / relative, repo / relative, copy_function=_link_or_copy)
-    track = repo / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK
-    track.parent.mkdir(parents=True)
-    _link_or_copy(str(stage_install.ROOT / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK), str(track))
+    music = stage_runtime_dlls.LAUNCHER_MUSIC_TRACK.parent
+    shutil.copytree(stage_install.ROOT / music, repo / music, copy_function=_link_or_copy)
 
 
 def _fake_stager(target: Path) -> list[str]:
@@ -2800,6 +2804,379 @@ def _reference_pins(fixture: Path, pins: Path) -> Path:
     return pins
 
 
+@unittest.skipUnless(sys.platform == "linux", "NOT_RUN: the offline rebuild needs Linux seccomp")
+class OfflineRebuildTests(unittest.TestCase):
+    """#6170. The guest and its PSP records (PSP-A1-01 and others) are in tests/native/cpu_lle_selftest.c."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.stage = self.root / "stage"
+        self.source = self.stage / "source"
+        self.original = self.root / "original"
+        self.original.write_bytes(random.Random(6170).randbytes(256))
+
+    def _stage(self, *, full=False, recipe="cpu-lle-selftest:\n", omit=None, change=None,
+               prerequisite=None, notice_source=None, epoch=_EPOCH):
+        if full:
+            commit = stage_install.export_source(stage_install.ROOT, self.source)
+        else:
+            commit = _STAGE_COMMIT
+            (self.source / "docs").mkdir(parents=True)
+            (self.source / "assets").mkdir()
+            shutil.copyfile(stage_install.ROOT / "docs/LINUX_DEVELOPMENT.md", self.source / "docs/LINUX_DEVELOPMENT.md")
+            (self.source / "Makefile").write_text(recipe, encoding="utf-8")
+            # A packed ZIP names the build of its tree (#4266).
+            for name in ("tools/codegen.py", "tools/title_codegen_plan.py", *package_cache.ANALYZER_SOURCES):
+                (self.source / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.source / name).write_text("# synthetic\n", encoding="utf-8")
+
+        # Fill the download cache with synthetic inputs. None of these tools can run.
+        cache = self.root / "cache"
+
+        def pin(path):
+            return {"id": path.parent.name, "version": "1", "filename": path.name,
+                    "url": f"https://example.invalid/{path.name}", "allowed_hosts": ["example.invalid"],
+                    "size_bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        cached = cache / "sources/example/example.c"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(prerequisite or b"/* synthetic prerequisite */\n")
+        artifacts = []
+        path = cache / "python/python.zip"
+        path.parent.mkdir()
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("python.exe", b"synthetic tool\n")
+        # Every build tool that a bundle must hold (#4266), as one package.
+        package = cache / "msys64/msys64.tar.gz"
+        package.parent.mkdir()
+        with tarfile.open(package, "w:gz") as archive:
+            tools = {name.removeprefix("msys64/").replace("*", "1.0"):
+                     (synthetic_pe() if name.endswith((".exe", ".dll")) else b"") + b"synthetic tool\n"
+                     for name in BUNDLE_REQUIRED_FILES if name.startswith("msys64/")}
+            for name, data in {".PKGINFO": b"pkgname = msys64\npkgver = 1\n", **tools}.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        for packed, kind in ((path, "zip"), (package, "tar.gz")):
+            artifacts.append({**pin(packed), "install_subdir": packed.parent.name, "archive_format": kind,
+                              "license": "GPL-3.0-or-later", "source": "example"})
+        manifest = self.source / "assets/prereq_manifest.json"
+        manifest.write_text(json.dumps({"sources": [pin(cached)], "artifacts": artifacts}), encoding="utf-8")
+        stage_bundle(manifest, self.stage / "prereqs", cache)
+        sources = stage_sources(manifest, self.root / "sources.zip", cache)
+        (self.root / "sources.json").write_text(json.dumps(sources), encoding="utf-8")
+        (self.stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": commit}}), encoding="utf-8")
+        binary = self.stage / "bin"
+        (binary / "THIRD_PARTY_NOTICES").mkdir(parents=True)
+        index = {"source": notice_source or {"commit": commit}, "components": []}
+        (binary / "THIRD_PARTY_NOTICES/index.json").write_text(json.dumps(index), encoding="utf-8")
+        (binary / "nakagawa_player").write_bytes(synthetic_elf())
+        stage_runtime_dlls.write_runtime_manifest(binary)
+        (binary / "SOURCE.txt").write_text(package_notices.render_source_notice(index["source"]), encoding="utf-8")
+        (binary / "RELINK.md").write_text(package_notices.render_relink_guide(), encoding="utf-8")
+        for name in ("LICENSE", "NOTICE.md"):
+            shutil.copyfile(stage_install.ROOT / name, self.stage / name)
+        if omit:
+            (self.stage / omit).unlink()
+        if change:
+            name, data = change
+            (self.stage / name).write_bytes(data)
+        self._pack(commit, epoch)
+        return commit
+
+    def _pack(self, commit, epoch, verify_runtime=None):
+        pins = _reference_pins(self.stage, self.root / "pins.json")
+        summary = stage_install.write_portable_zip(self.stage, self.root / "portable.zip", source_date_epoch=epoch,
+                                                   expected_commit=commit, artifact_reference=pins,
+                                                   verify_runtime=verify_runtime)
+        (self.root / "record.json").write_bytes(stage_install.portable_zip_record(summary))
+
+    def _verify(self):
+        args = argparse.Namespace(
+            revision=_STAGE_COMMIT, package=self.root / "portable.zip", artifact_reference=self.root / "pins.json",
+            record=self.root / "record.json", source_archive=self.root / "sources.zip",
+            source_record=self.root / "sources.json", original_bytes=[self.original])
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(rebuild, "_build") as build, \
+                mock.patch.object(stage_install, "scan_original_bytes", wraps=stage_install.scan_original_bytes) as scan:
+            work = Path(folder)
+            rebuild._verify(args, work)
+            self.assertCountEqual([call.args[0] for call in scan.call_args_list],
+                                  [work / "sources.zip", work / "portable.zip"])
+            build.assert_called_once_with(work / "layout/source", work, _STAGE_COMMIT)
+
+    def test_both_source_receipts_reach_the_build(self):
+        # ZIP stores an odd second rounded down. The record keeps the original epoch.
+        self._stage(epoch=_EPOCH + 1)
+        path = self.root / "sources.json"
+        receipt = json.loads(path.read_bytes())
+        receipt.pop("event", None)
+        for saved in (receipt, {"event": "sources-staged", **receipt}):
+            with self.subTest(event=saved.get("event")):
+                path.write_text(json.dumps(saved), encoding="utf-8")
+                self._verify()
+
+    def test_runtime_manifest_must_match_even_a_pinned_player(self):
+        # Bypass only the writer's check so the verifier gets a stale manifest.
+        commit = self._stage()
+        (self.stage / "bin/nakagawa_player").write_bytes(synthetic_elf() + b"changed")
+        (self.root / "portable.zip").unlink()
+        self._pack(commit, _EPOCH, _no_runtime_check)
+        with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, "RUNTIME_FILE_CHANGED: nakagawa_player"):
+            self._verify()
+
+    def test_matching_source_notice_with_local_changes(self):
+        self._stage(notice_source={"commit": _STAGE_COMMIT, "local_changes": True})
+        with self.assertRaisesRegex(RuntimeError, "REBUILD_SOURCE_MISMATCH: check bin/SOURCE.txt"):
+            self._verify()
+
+    def test_matching_source_notice_with_another_commit(self):
+        self._stage(notice_source={"commit": "a" * 40})
+        with self.assertRaisesRegex(RuntimeError, "REBUILD_SOURCE_MISMATCH: check bin/SOURCE.txt"):
+            self._verify()
+
+    def test_one_wrong_zip_date_with_the_right_digest(self):
+        zip_info = stage_install._zip_info
+
+        def dated(name, date_time, **kwargs):
+            if name == "source/Makefile":
+                date_time = stage_install._zip_date_time(_EPOCH + 2)
+            return zip_info(name, date_time, **kwargs)
+
+        # The packer's own audit refuses it, inside a packed archive too (#4266).
+        with mock.patch.object(stage_install, "_zip_info", dated), \
+                self.assertRaisesRegex(stage_install.InstallError, "ARTIFACT_ZIP_BYTES"):
+            self._stage()
+
+    def test_a_zip_date_other_than_the_records(self):
+        self._stage()
+        path = self.root / "record.json"
+        record = json.loads(path.read_bytes())
+        record["source_date_epoch"] += 2
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "REBUILD_RECORD_MISMATCH: wrong ZIP date"):
+            self._verify()
+
+    def test_bad_zip_epoch(self):
+        self._stage()
+        path = self.root / "record.json"
+        record = json.loads(path.read_bytes())
+        for bad in ([], {}, {**record, "source_date_epoch": True}):
+            with self.subTest(bad), self.assertRaisesRegex(RuntimeError, "REBUILD_RECORD_MISMATCH: missing ZIP date"):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                self._verify()
+
+    def test_empty_required_file_is_not_enough(self):
+        commit = self._stage()
+        for name in ("LICENSE", "NOTICE.md", "bin/SOURCE.txt", "bin/RELINK.md", "bin/THIRD_PARTY_NOTICES/index.json",
+                     "bin/runtime-manifest.json", "source/Makefile", "source/docs/LINUX_DEVELOPMENT.md",
+                     "source/assets/prereq_manifest.json"):
+            with self.subTest(name=name):
+                path = self.stage / name
+                saved = path.read_bytes()
+                path.write_bytes(b"")
+                (self.root / "portable.zip").unlink()
+                self._pack(commit, _EPOCH, _no_runtime_check)
+                path.write_bytes(saved)
+                with self.assertRaisesRegex(RuntimeError, "REBUILD_MISSING: " + re.escape(name)):
+                    self._verify()
+
+    def _check(self, commit, problem=None):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(TOOLS / "verify_offline_rebuild.py"), "portable.zip",
+             "--revision", commit, "--artifact-reference", "pins.json", "--record", "record.json",
+             "--source-archive", "sources.zip", "--source-record", "sources.json", "--original-bytes", "original"],
+            cwd=self.root, env={**os.environ, "MAKEFLAGS": "-n", "CC": "missing", "PYTHONPATH": str(TOOLS)},
+            capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if problem:
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn(problem, output)
+        else:
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("cpu-lle selftest: OK", output)
+            self.assertIn(commit, output)
+
+    @nightly_tier
+    def test_rebuild_and_launch_from_the_committed_export(self):
+        self._check(self._stage(full=True))
+
+    def test_wrong_pin_and_changed_receipts(self):
+        commit = self._stage()
+        self._check("a" * 40, "REBUILD_SOURCE_MISMATCH")
+        for name, key, problem in (("record.json", "sha256sums_sha256", "REBUILD_RECORD_MISMATCH"),
+                                   ("sources.json", "manifest_sha256", "REBUILD_SOURCES_MISMATCH")):
+            with self.subTest(name=name):
+                path = self.root / name
+                saved = path.read_bytes()
+                path.write_text(json.dumps({**json.loads(saved), key: "0" * 64}), encoding="utf-8")
+                self._check(commit, problem)
+                path.write_bytes(saved)
+
+    def test_missing_notice_even_when_omitted_from_the_pins(self):
+        self._check(self._stage(omit="NOTICE.md"), "REBUILD_MISSING: NOTICE.md")
+
+    def test_missing_prerequisite_notice(self):
+        commit = self._stage()
+        with zipfile.ZipFile(self.root / "sources.zip", "w") as archive:
+            archive.writestr("sources/example.c", b"/* synthetic prerequisite */\n")
+        self._check(commit, "SOURCES.txt is missing")
+
+    def test_wrong_source_bytes_with_the_right_notice(self):
+        commit = self._stage()
+        path = self.root / "sources.zip"
+        with zipfile.ZipFile(path) as archive:
+            notice = archive.read("sources/SOURCES.txt")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("sources/SOURCES.txt", notice)
+            archive.writestr("sources/example.c", b"wrong source")
+        self._check(commit, "does not match its pinned size and SHA-256")
+
+    def test_wrong_bundle_receipt(self):
+        self._check(self._stage(change=("prereqs/installed.json", b"{}")), "BUNDLE_INVALID")
+
+    def test_synthetic_retail_bytes_inside_a_pinned_file(self):
+        self._check(self._stage(change=("source/notes.dat", self.original.read_bytes()[7:100])), "ORIGINAL_BYTES_FOUND")
+
+    def test_synthetic_firmware_inside_a_pinned_prerequisite(self):
+        self._check(self._stage(prerequisite=self.original.read_bytes()[9:105]), "ORIGINAL_BYTES_FOUND")
+
+    def test_guest_header_under_a_source_name(self):
+        commit = self._stage()
+        path = self.root / "portable.zip"
+        with zipfile.ZipFile(path) as archive:
+            files = [(info, archive.read(info)) for info in archive.infolist()]
+        with zipfile.ZipFile(path, "w") as archive:
+            for info, data in files:
+                if info.filename == "source/assets/prereq_manifest.json":  # one that the ZIP doesn't hold packed
+                    data = b"~PSP" + data[4:]
+                archive.writestr(info, data)
+        self._check(commit, "ARTIFACT_GUEST_CONTENT: source/assets/prereq_manifest.json")
+
+    def test_archived_build_output_is_refused(self):
+        (self.source / "build").mkdir(parents=True)
+        self._check(self._stage(), "REBUILD_NOT_CLEAN")
+
+    def test_wrong_commit_in_source_notice(self):
+        self._check(self._stage(change=("bin/SOURCE.txt", b"  Commit:     other\n")), "REBUILD_SOURCE_MISMATCH")
+
+    def test_missing_manifest(self):
+        self._check(self._stage(omit="source/assets/prereq_manifest.json"), "REBUILD_MISSING: source/assets")
+
+    def test_wrong_build_instructions(self):
+        self._check(self._stage(change=("source/docs/LINUX_DEVELOPMENT.md", b"make player\n")), "REBUILD_INSTRUCTIONS")
+
+    def test_build_needs_the_documented_command_and_tools(self):
+        guide = self.source / "docs/LINUX_DEVELOPMENT.md"
+        guide.parent.mkdir(parents=True)
+        command = "make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check"
+        for line, reason in (("make cpu-lle-selftest", "REBUILD_INSTRUCTIONS"),
+                             (command + " cpu-lle-selftest-extra", "REBUILD_INSTRUCTIONS"),
+                             (command + " cpu-lle-selftest", "REBUILD_TOOL_MISSING: make")):
+            guide.write_text(line, encoding="ascii")
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(shutil, "which", return_value=None), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError("make ran without tools")), \
+                    self.assertRaisesRegex(RuntimeError, reason):
+                rebuild._build(self.source, Path(folder), _STAGE_COMMIT)
+
+    def test_build_needs_every_result_from_make(self):
+        command = "make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check"
+        target = "cpu-lle-selftest"
+        success = "cpu-lle selftest: OK"
+        guest, program = "cpu_lle_aot_flow_fixture.c", "cpu_lle_selftest.exe"
+        profile = f"{_STAGE_COMMIT}-none"
+
+        def make(argv, *, cwd, env, **kwargs):
+            self.assertEqual(argv, [*command.split(), target])
+            self.assertEqual(cwd, source)
+            self.assertEqual({p.name for p in (work / "tools").iterdir()},
+                             {"make", "gcc", "as", "ld", "uname", "mkdir", "pkg-config", "python"})
+            self.assertEqual(env, {"PATH": str(work / "tools"), "HOME": str(work), "TMPDIR": str(work),
+                                   "SR_SOURCE_COMMIT": _STAGE_COMMIT, "LC_ALL": "C"})
+            python = work / "tools/python"
+            self.assertEqual(python.stat().st_mode & 0o777, 0o700)
+            self.assertIn(' -S -B "$@"', python.read_text(encoding="utf-8"))
+            build = cwd / "build/slt-check"
+            build.mkdir(parents=True)
+            for name in (guest, program):
+                if name != missing:
+                    (build / name).touch()
+            stamp = build / f".flight-identity-{profile}"
+            stamp.write_text(f"# build profile {identity}\n", encoding="ascii")
+            return subprocess.CompletedProcess(argv, status, output + "\n", "")
+
+        for missing, status, output, identity, error in (
+                ("", 0, success, profile, None),
+                ("", 1, success, profile, "REBUILD_FAILED"),
+                ("", 0, success + "?", profile, "REBUILD_FAILED"),
+                (guest, 0, success, profile, "REBUILD_FAILED"),
+                (program, 0, success, profile, "REBUILD_FAILED"),
+                ("", 0, success, "other-none", "REBUILD_IDENTITY")):
+            with self.subTest(missing=missing, status=status, output=output, identity=identity), \
+                    tempfile.TemporaryDirectory() as folder:
+                work = Path(folder)
+                source = work / "source"
+                (source / "docs").mkdir(parents=True)
+                (source / "docs/LINUX_DEVELOPMENT.md").write_text(f"{command} \\\n  {target}\n", encoding="ascii")
+                with mock.patch.object(shutil, "which", return_value=sys.executable), \
+                        mock.patch.object(subprocess, "run", make), contextlib.redirect_stdout(io.StringIO()) as log:
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            rebuild._build(source, work, _STAGE_COMMIT)
+                    else:
+                        rebuild._build(source, work, _STAGE_COMMIT)
+                        self.assertEqual(log.getvalue(), success + "\n")
+
+    def test_make_success_without_launch_is_not_a_pass(self):
+        self._check(self._stage(), "REBUILD_FAILED")
+
+    def test_offline_filter_is_required_before_verification(self):
+        # Keep even the simulated filter in a child. No socket or real filter is needed.
+        probe = "from test_stage_install import OfflineRebuildTests; OfflineRebuildTests()._check_filter()"
+        result = subprocess.run([sys.executable, "-E", "-S", "-B", "-c", probe], cwd=TOOLS,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _check_filter(self):
+        argv = ["rebuild", "package", "--revision", _STAGE_COMMIT, "--artifact-reference", "pins",
+                "--record", "record", "--source-archive", "sources", "--source-record", "receipt",
+                "--original-bytes", "original"]
+        numbers = {b"socket": 1, b"connect": 2, b"io_uring_setup": 3}
+        for failure in ("platform", "library", "init", "resolve", "rule", "load", None):
+            lib = mock.Mock()
+            lib.seccomp_init.return_value = 0 if failure == "init" else 1
+            lib.seccomp_syscall_resolve_name.side_effect = (lambda name: -1) if failure == "resolve" else numbers.get
+            lib.seccomp_rule_add.return_value = int(failure == "rule")
+            lib.seccomp_load.return_value = int(failure == "load")
+            error = OSError if failure == "library" else None
+            platform = "other" if failure == "platform" else "linux"
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", platform), \
+                    mock.patch.object(rebuild.ctypes, "CDLL", return_value=lib, side_effect=error), \
+                    mock.patch.object(rebuild, "_verify") as verify, contextlib.redirect_stderr(io.StringIO()) as log:
+                lib.attach_mock(verify, "verify")
+                status = rebuild.main()
+                if lib.seccomp_init.called and failure != "init":
+                    lib.seccomp_release.assert_called_once()
+                if failure:
+                    verify.assert_not_called()
+                    self.assertEqual(status, 1, failure)
+                    self.assertIn("REBUILD_OFFLINE_UNAVAILABLE", log.getvalue())
+                else:
+                    self.assertEqual(status, 0, log.getvalue())
+                    verify.assert_called_once()
+                    calls = [call[0] for call in lib.mock_calls]
+                    lib.seccomp_init.assert_called_once_with(0x7FFF0000)  # SCMP_ACT_ALLOW
+                    self.assertLess(calls.index("seccomp_load"), calls.index("verify"))
+                    self.assertCountEqual([call.args[1:] for call in lib.seccomp_rule_add.call_args_list],
+                                          [(0x00050000 | rebuild.errno.EPERM, n, 0) for n in numbers.values()])
+
+    def test_network_attempt_in_a_make_child_fails(self):
+        recipe = 'cpu-lle-selftest:\n\tpython -c "import socket; socket.create_connection((\'127.0.0.1\', 1))"\n'
+        self._check(self._stage(recipe=recipe), "PermissionError: [Errno 1] Operation not permitted")
+
+
 class OriginalBytesTests(unittest.TestCase):
     """A finished package that holds a run of a game's own bytes is refused by file name (#3907).
 
@@ -2973,6 +3350,23 @@ class OriginalBytesTests(unittest.TestCase):
         for zeros in range(8):
             crc = [zlib.crc32(bytes([value]) + bytes(zeros), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
             self.assertIn(struct.pack("<256I", *crc), tables.values())
+
+    def test_the_public_tables_are_the_reviewed_ones(self):
+        """Each table lets its bytes through the release scan, so a changed or a new one shows here: compare
+        it with the public source its label names, byte for byte, before its digest is added."""
+        reviewed = (  # the first 16 digits of each table's SHA-256, in the order of _public_tables
+            "54163634aebd5768", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35", "da23a731f5cb6c49",
+            "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54", "959a3233ba53857d",
+            "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa", "7543b37fa53fde2c",
+            "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b", "3389c80ad68d015d",
+            "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f", "906a3584938396dd",
+            "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "555a5cf4dd430d6c", "ec3438eea867cafc",
+            "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+        )
+        found = {label: hashlib.sha256(table).hexdigest()[:16]
+                 for label, table in stage_install._public_tables().items()}
+        self.assertEqual({label: digest for label, digest in found.items() if digest not in reviewed}, {})
+        self.assertEqual(tuple(found.values()), reviewed)
 
     def test_the_deflate_tables_read_and_write_what_zlib_does(self):
         """zlib's own stream of fixed codes, decoded with inflate's tables and written again with deflate's, gives
@@ -3368,7 +3762,9 @@ class OriginalBytesTests(unittest.TestCase):
                 ("no note", None, module, True), ("both files", (source, copy), module, False),
                 ("another encrypted file", (another, copy), module, True),
                 ("another copy", (source, another), module, True),
-                ("a changed copy", (source, copy), module + bytes(4), True)):
+                ("a changed copy", (source, copy), module + bytes(4), True),
+                # Too short to hold a run of 64 bytes, so the scan would leave it out.
+                ("a copy of 5 bytes", (source, hashlib.sha256(b"\x7fELF\0").hexdigest()), b"\x7fELF\0", True)):
             with self.subTest(label):
                 folder = Path(tempfile.mkdtemp(dir=self.root))
                 (folder / "a.prx").write_bytes(encrypted)
@@ -3606,6 +4002,156 @@ class OriginalBytesTests(unittest.TestCase):
                           ("--scan-package", str(self.root), "--dry-run", *original)):
             with self.subTest(arguments[0]), self.assertRaises(SystemExit):
                 self._main(*arguments)
+
+
+class PackedZipTests(unittest.TestCase):
+    """The ZIP of a stage that carries the build tools holds them and the source tree packed (#4266)."""
+
+    PAGES = {
+        "README.md": "[setup](source/docs/SETUP.md) [site](https://example.org) [up](../elsewhere.md)\n",
+        "docs/SETUP.md": "[tool](../source/tools/nk_cli.py)\n",
+        "source/docs/SETUP.md": "[credits](../CREDITS.md#top) [gone](../missing.md)\n",
+        "source/CREDITS.md": "[clay](third_party/clay/)\n",
+        "source/tools/README.md": "[not linked](private.py)\n",
+        "prereqs/notices/a/README.html": '<a href="../../python/python.exe">its own link</a>\n',
+    }
+    OUTSIDE = {"README.md", "docs/SETUP.md", "source/docs/SETUP.md", "source/CREDITS.md", "prereqs/notices/a/README.html",
+               "source/tools/nk_cli.py", "source/third_party/clay/clay.h", "source/third_party/clay/LICENSE",
+               "source/assets/enhancements/games/A.json", "source/assets/prereq_manifest.json", "prereqs/installed.json",
+               "source/assets/music/LICENSE", "source/assets/upstream/pspdev.NOTICE.md", "source/tests/fonts/OFL.txt",
+               "source/third_party/licenses/harfbuzz/ms-use-COPYING.txt", "source/third_party/licenses/uOFW.txt",
+               "toolchain.json", "bin/nakagawa_player.exe", "bin/assets/music/m.ogg", "bin/runtime-manifest.json"}
+    INSIDE = {"source.zip": {"source/Makefile", "source/src/rt/a.c", "source/third_party/clay/tests/t.c",
+                             "source/tools/README.md", "source/tools/private.py", "source/tools/package_notices.py",
+                             "source/tools/codegen.py", "source/tools/title_codegen_plan.py",
+                             *(f"source/{name}" for name in package_cache.ANALYZER_SOURCES)},
+              "prereqs/build-tools.zip": {"prereqs/bundle-inventory.txt", "prereqs/python/python.exe",
+                                          "prereqs/msys64/ucrt64/bin/gcc.exe",
+                                          "prereqs/msys64/ucrt64/share/licenses/gcc/COPYING"}}
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.stage = self._stage("a")
+
+    def _stage(self, name: str, *, mtime: float = 1_700_000_000) -> Path:
+        stage = self.root / name / "stage"
+        for path in sorted(self.OUTSIDE.union(*self.INSIDE.values()), reverse=name != "a"):
+            target = stage / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = _STAGE_FILES["toolchain.json"] if path == "toolchain.json" else f"synthetic {path}\n".encode()
+            target.write_bytes(self.PAGES[path].encode() if path in self.PAGES else data)
+            os.utime(target, (mtime, mtime))
+        return stage
+
+    def _write(self, stage: Path, name: str = "out.zip", **kwargs) -> dict:
+        summary: dict = stage_install.write_portable_zip(
+            stage, self.root / name, source_date_epoch=_EPOCH, verify_runtime=_no_runtime_check,
+            artifact_reference=_reference_pins(stage, self.root / f"{name}.json"), **kwargs)
+        return summary
+
+    def test_each_file_is_in_the_zip_once_and_what_a_reader_opens_is_outside(self):
+        self._write(self.stage)
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            self.assertEqual(set(archive.namelist()),
+                             {*self.OUTSIDE, *self.INSIDE, "prereqs/unpack-list.txt", "SHA256SUMS.txt"})
+            for info in archive.infolist():
+                self.assertEqual(info.date_time, (2026, 10, 1, 0, 0, 0), info.filename)
+                # The two archives are compressed already: stored, so nothing is unpacked twice to read them.
+                self.assertEqual(info.compress_type,
+                                 zipfile.ZIP_STORED if info.filename in self.INSIDE else zipfile.ZIP_DEFLATED, info.filename)
+            for pack, names in self.INSIDE.items():
+                with archive.open(pack) as stream, zipfile.ZipFile(stream) as inner:
+                    self.assertEqual(inner.namelist(), sorted(names))
+                    for info in inner.infolist():
+                        self.assertEqual((info.date_time, info.compress_type, info.external_attr >> 16, info.extra),
+                                         ((2026, 10, 1, 0, 0, 0), zipfile.ZIP_DEFLATED, 0o100644, b""), info.filename)
+                        self.assertEqual(inner.read(info), (self.stage / info.filename).read_bytes())
+
+    def test_no_link_of_a_page_outside_leads_nowhere(self):
+        self._write(self.stage)
+        unpacked = self.root / "unpacked"
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            archive.extractall(unpacked)
+        checked = 0
+        for page in unpacked.rglob("*.md"):
+            for target in stage_install.lint_docs.linked_files(page):
+                if (self.stage / target.relative_to(unpacked.parent if target.parent == self.root else unpacked)).exists():
+                    self.assertTrue(target.exists(), f"{page.name} links {target}")
+                    checked += 1
+        self.assertEqual(checked, 4)
+        self.assertTrue((unpacked / "source/third_party/clay/clay.h").is_file())
+
+    def test_the_list_names_every_file_of_the_two_whole_folders(self):
+        self._write(self.stage)
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            head, *rows = archive.read("prereqs/unpack-list.txt").decode("utf-8").splitlines()
+        self.assertEqual(head, "nakagawa-unpack-list 1 " + " ".join(
+            stage_install.source_build_identity(self.stage / "source")))
+        listed = {row.split(" ", 2)[2]: tuple(row.split(" ", 2)[:2]) for row in rows}
+        self.assertEqual(list(listed), sorted(listed, key=lambda name: name.encode("utf-8")))
+        whole = {name: name for name in self.OUTSIDE.union(*self.INSIDE.values()) if name.startswith(("source/", "prereqs/"))}
+        whole["source/assets/music/m.ogg"] = "bin/assets/music/m.ogg"  # --assets-once keeps it in bin/ alone
+        self.assertEqual(listed, {name: (hashlib.sha256((self.stage / path).read_bytes()).hexdigest(),
+                                         str((self.stage / path).stat().st_size)) for name, path in whole.items()})
+
+    def test_the_stage_stays_whole_and_the_checksums_cover_what_the_zip_holds(self):
+        before = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        summary = self._write(self.stage)
+        after = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        # The installer is built from the stage and checks it against this list.
+        self.assertEqual(after, before | {"SHA256SUMS.txt"})
+        staged = (self.stage / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        self.assertEqual({line.split("  ", 1)[1] for line in staged.splitlines()}, before)
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            sums = archive.read("SHA256SUMS.txt")
+            self.assertEqual({line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in sums.decode().splitlines()},
+                             {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()
+                              if name != "SHA256SUMS.txt"})
+            self.assertEqual(summary["files"], len(archive.namelist()))
+            self.assertEqual(summary["unpacked_bytes"], sum(info.file_size for info in archive.infolist()))
+        self.assertEqual(summary["sha256sums_sha256"], hashlib.sha256(sums).hexdigest())
+
+    def test_two_builds_are_byte_identical(self):
+        self._write(self.stage, "one.zip")
+        self._write(self._stage("b", mtime=1_800_000_000), "two.zip")
+        self.assertEqual((self.root / "one.zip").read_bytes(), (self.root / "two.zip").read_bytes())
+
+    def test_game_bytes_inside_an_archive_are_found_by_their_file_name(self):
+        disc = self.root / "disc.iso"
+        disc.write_bytes(random.Random(4266).randbytes(9000))
+        self._write(self.stage, original_bytes=[disc])
+        leaking = self.stage / "source/src/rt/a.c"
+        leaking.write_bytes(b"int a;" + disc.read_bytes()[1000:1064] + b"int b;")
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_FOUND.*\n(.*\n)?  'source/src/rt/a.c' at offset 6"):
+            self._write(self.stage, "leak.zip", original_bytes=[disc])
+        self.assertFalse((self.root / "leak.zip").exists())
+        # The same through --scan-package on a folder the ZIP was unpacked to.
+        self._write(self.stage, "leak.zip")
+        with zipfile.ZipFile(self.root / "leak.zip") as archive:
+            archive.extractall(self.root / "unpacked")
+        with self.assertRaisesRegex(stage_install.InstallError, "'source/src/rt/a.c' at offset 6"):
+            stage_install.scan_original_bytes(self.root / "unpacked", stage_install.original_input_files([disc]))
+        # The archive of the build tools is opened too.
+        (self.stage / "prereqs/python/python.exe").write_bytes(b"MZ" + disc.read_bytes()[2000:2064])
+        with self.assertRaisesRegex(stage_install.InstallError, "'prereqs/python/python.exe' at offset 2"):
+            self._write(self.stage, "tools.zip", original_bytes=[disc])
+        self.assertFalse((self.root / "tools.zip").exists())
+
+    def test_the_linux_archive_and_a_stage_without_the_tools_stay_as_they_were(self):
+        names = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        out = self.root / _TAR_NAME
+        stage_install.write_portable_tar(self.stage, out, source_date_epoch=_EPOCH, verify_runtime=_no_runtime_check,
+                                         executable=lambda _path: False,
+                                         artifact_reference=_reference_pins(self.stage, self.root / "tar.json"))
+        with tarfile.open(out) as tar:
+            root = _TAR_NAME.removesuffix(".tar.gz") + "/"
+            self.assertEqual({info.name.removeprefix(root) for info in tar if info.isfile()}, names | {"SHA256SUMS.txt"})
+        (self.stage / "prereqs/bundle-inventory.txt").unlink()
+        self._write(self.stage, "plain.zip")
+        with zipfile.ZipFile(self.root / "plain.zip") as archive:
+            self.assertEqual(set(archive.namelist()), names - {"prereqs/bundle-inventory.txt"} | {"SHA256SUMS.txt"})
 
 
 class PortableTarTests(unittest.TestCase):
@@ -4373,6 +4919,22 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("python tools/stage_install.py --stage-release-docs $Layout $Version\n"
                       "    if ($LASTEXITCODE -ne 0) { throw", layout)
         self.assertNotIn("RELEASE_NOTES_v", layout)
+        # The audit needs the whole export, and the SBOMs describe the finished layout (#5987).
+        steps = ["--provenance-ledger $TrustedLedger", "--provenance-self-consistency", "--assets-once $Layout",
+                 "--stage-release-docs $Layout", "tools/generate_sbom.py --package-dir $Bin", "tools/verify_sbom.py"]
+        places = [layout.index(step, layout.index("Remove-Item -LiteralPath $ExportGit")) for step in steps]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual([layout.count(step) for step in steps[2:]], [1, 1, 1, 1])
+
+    def test_linux_start_page(self):
+        player = self.layout / "bin/nakagawa_player"
+        player.parent.mkdir(exist_ok=True)
+        player.touch()
+        self.assertEqual(self.stage(), (0, ""))
+        page = (self.layout / "START HERE.txt").read_text(encoding="utf-8")
+        self.assertIn("docs/RELEASE_NOTES_v2.3.4.md", page)
+        self.assertIn("nakagawa_player.", page)
+        self.assertNotRegex(page, r"ZIP|\.exe")
 
     def test_notes_pointer_and_offline_links_follow_the_version(self):
         original = self.notes.read_bytes()
@@ -4388,6 +4950,48 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("[![badge](https://example.org)](source/docs/HELP.md)", readme)
         self.assertIn('href="source/docs/HELP.md"', readme)
         self.assertEqual(self.notes.read_bytes(), original)
+
+    def test_media_no_page_shows_stays_out_of_the_package(self):
+        # #5987: the website's own clip and pictures. A page that only names a file does not keep it.
+        media = self.source / "docs/media"
+        (media / "old").mkdir(parents=True)
+        shown = ("a b.png", "badge.png", "clip-page.mp4", "from-root.png", "html.png", "lines.png", "poster.png",
+                 "ref.png", "shown.png", "site.png", "wide-2x.png", "wide.png")
+        for name in (*shown, "named.png", "old/title.png", "rally.mp4"):
+            (media / name).write_bytes(b"synthetic " + name.encode())
+        (self.source / "docs/HELP.md").write_text(
+            '# Help\n![shown](media/shown.png "title") [clip](media/clip-page.mp4#t=5)\n'
+            '<img src="media/html.png">\n![space](<media/a%20b.png>)\n'
+            '<source srcset="media/wide.png 1x, media/wide-2x.png 2x">\n<video poster="media/poster.png">\n'
+            "[![badge](media/badge.png)](HELP.md)\n[ref]: media/ref.png\n", encoding="utf-8")
+        (self.source / "NOTICE.md").write_text(
+            "The file docs/media/named.png and `docs/media/rally.mp4` are on the website:\n"
+            "[rally](https://example.org/media/rally.mp4)\n", encoding="utf-8")
+        (self.source / "docs/index.html").write_text(
+            '<img src="media/site.png" alt="">\n<img\n  alt="" src="media/lines.png">\n', encoding="utf-8")
+        readme = self.layout / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "![root](docs/media/from-root.png)\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.stage(), (0, ""))
+        # From self.layout: contrib_check reads what a listing covers, and another class here has a self.source too.
+        kept = sorted(path.relative_to(media).as_posix() for path in (self.layout / "source/docs/media").rglob("*")
+                      if path.is_file())
+        self.assertEqual(kept, sorted(shown))
+        self.assertEqual(out.getvalue().splitlines(), [
+            f"stage_install: left out source/docs/media/{name}; no page in the package shows it"
+            for name in ("named.png", "old/title.png", "rally.mp4")])
+
+    def test_no_page_of_the_repository_shows_a_file_the_packages_leave_out(self):
+        # A form the link reader does not know (a style's url(), a new attribute) would lose a page its picture.
+        repository = TOOLS.parent
+        pages = [path for pattern in ("*.md", "docs/**/*.md", "docs/**/*.html") for path in repository.glob(pattern)]
+        shown = {path for page in pages for path in stage_install.lint_docs.linked_files(page)}
+        media = {path for path in (repository / "docs/media").rglob("*") if path.is_file()}
+        self.assertTrue(media & shown)
+        for path in sorted(media - shown):
+            place = re.compile(r"""["'(<]\s*(?:\.\./)*(?:docs/)?media/""" + re.escape(path.name))
+            self.assertEqual([page.name for page in pages if place.search(page.read_text(encoding="utf-8"))], [], path)
 
     def test_every_page_the_players_text_names_is_in_the_package_docs(self):
         # A card such as "docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG, has the steps" sends the
@@ -4442,6 +5046,28 @@ class ReleaseDocsTests(unittest.TestCase):
             with self.assertRaisesRegex(stage_install.InstallError, "escapes the tree"):
                 stage_install.stage_release_docs(layout, "2.3.4")
 
+    def test_the_packaged_readme_shows_its_large_pictures_from_the_source(self):
+        """#5987: the ZIP held them a second time beside the README."""
+        readme = TOOLS.parent / "README.md"
+        pictures = set(re.findall(r'<img src="(docs/(?:images|media)/[^"]+)"', readme.read_text(encoding="utf-8")))
+        self.assertTrue(pictures)
+        recipe = (TOOLS.parent / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        copied, = re.findall(r"LiteralPath README\.md -Pattern '([^']+)'", recipe)
+        large = {name for name in pictures if not re.fullmatch(copied, name)}
+        self.assertTrue(any(name.startswith("docs/media/") for name in large))
+        shutil.copytree(TOOLS.parent / "docs", self.source / "docs", dirs_exist_ok=True)
+        shutil.copyfile(readme, self.layout / "README.md")
+        for name in pictures - large:
+            (self.layout / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(TOOLS.parent / name, self.layout / name)
+        text = stage_install.lint_docs.relocate_doc_links(
+            (self.layout / "README.md").read_text(encoding="utf-8"), "source", keep_local=self.layout)
+        shown = set(re.findall(r'<img src="([^"]+)"', text))
+        self.assertEqual({name for name in shown if "://" not in name},
+                         {f"source/{name}" for name in large} | (pictures - large))
+        for name in shown:
+            self.assertTrue("://" in name or (self.layout / name).is_file(), name)
+
     def test_missing_link_in_each_part_of_the_package_stops_staging(self):
         for page in (self.notes, self.layout / "README.md", self.source / "docs/HELP.md"):
             with self.subTest(page=page):
@@ -4452,6 +5078,150 @@ class ReleaseDocsTests(unittest.TestCase):
                 self.assertIn("GONE.md", error)
                 self.assertIn(page.name, error)
                 page.write_bytes(original)
+
+
+class AssetsOnceTests(unittest.TestCase):
+    """A package holds the player's fonts, music and disc list once, in bin/assets (#5987). That a game build
+    finds them there is tools/test_asset_index_c.py's to test (PackagedFontSourceTests)."""
+
+    layout: Path
+    before: dict[str, str]
+    after: dict[str, str]
+    printed: str
+
+    @staticmethod
+    def _digests(folder: Path) -> dict[str, str]:
+        return {path.relative_to(folder).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in folder.rglob("*") if path.is_file()}
+
+    @staticmethod
+    def _stage_assets(target: Path, repo_root: Path) -> list[str]:
+        staged: list[str] = stage_runtime_dlls.stage_runtime_dlls(target, roots=[], search_dirs=[], env={}, notices=False,
+                                                                  include_ui_fonts=True, repo_root=repo_root)
+        return staged
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.layout = Path(temp.name) / "a package"
+        stage_install.export_source(stage_install.ROOT, cls.layout / "source")
+        cls._stage_assets(cls.layout / "bin", cls.layout / "source")
+        cls.before = cls._digests(cls.layout / "source")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = stage_install.main(["--assets-once", str(cls.layout)])
+        assert code == 0
+        cls.printed = output.getvalue()
+        cls.after = cls._digests(cls.layout / "source")
+
+    def test_only_second_copies_leave_source_and_every_licence_stays(self):
+        gone = {name: digest for name, digest in self.before.items() if name not in self.after}
+        self.assertEqual({**gone, **self.after}, self.before)
+        shipped = self._digests(self.layout / "bin")
+        self.assertEqual(gone, {name: digest for name, digest in shipped.items()
+                                if name.endswith((".ogg", ".ttf", ".zip"))})
+        self.assertEqual({Path(name).suffix for name in gone}, {".ogg", ".ttf", ".zip"})
+        self.assertIn(f"{len(gone)} second copies", self.printed)
+        for text in ("fonts/ui/geist/OFL.txt", "fonts/ui/manifest.json", "music/launcher/PROVENANCE.md",
+                     "redump/PROVENANCE.md"):
+            self.assertIn(f"assets/{text}", self.after)
+
+    def test_a_player_built_from_the_package_gets_them_all(self):
+        player = self.layout.parent / "player"
+        self._stage_assets(player, self.layout / "source")
+        self.assertEqual(self._digests(player), self._digests(self.layout / "bin"))
+
+    def test_upgraded_source_uses_only_the_players_assets(self):
+        source = self.layout / "source"
+        music = source / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK
+        music.write_bytes(b"edited")
+        self.addCleanup(music.unlink)
+        player = self.layout.parent / "upgrade"
+        self._stage_assets(player, source)
+        self.assertEqual(self._digests(player), self._digests(self.layout / "bin"))
+        # export_source reads HEAD. Exercise the pending changes too, before the first commit.
+        for name in ("test_ui_font_assets.py", "test_disc_verify.py", "nk_core/disc_verify.py",
+                     "test_ttf2pgf.py", "stage_runtime_dlls.py"):
+            shutil.copyfile(TOOLS / name, source / "tools" / name)
+        check = subprocess.run([sys.executable, "-m", "unittest", "tools.test_ui_font_assets",
+                                "tools.test_disc_verify.BundledListTests", "tools.test_ttf2pgf.FontListPinTests",
+                                "tools.test_ttf2pgf.LatinSourceCreditTests"], cwd=source, capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake is unavailable")
+    def test_cmake_stages_the_players_assets_after_an_upgrade(self):
+        # Run the actual POST_BUILD commands on a tiny executable without the player's SDL dependencies.
+        source = self.layout.parent / "cmake/source"
+        shutil.copytree(self.layout / "bin", source.parent / "bin")
+        (source.parent / "bin/assets/music/launcher/extra.ogg").touch()
+        track = source / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK
+        track.parent.mkdir(parents=True)
+        track.write_bytes(b"edited")
+        script = (stage_install.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        start = script.index("    set(NK_PLAYER_ASSETS ")
+        commands = script[start:script.index("    if(WIN32)", start)]
+        (source / "main.c").write_text("int main(void) { return 0; }", encoding="ascii")
+        (source / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(stage C)\nadd_executable(nakagawa_player main.c)\n"
+            + commands, encoding="utf-8")
+        for args in (["-S", ".", "-B", "out"], ["--build", "out"]):
+            result = subprocess.run(["cmake", *args], cwd=source, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        staged = next((source / "out").rglob("assets"))
+        self.assertEqual(self._digests(staged), self._digests(self.layout / "bin/assets"))
+
+    def test_an_install_holds_them_once_too(self):
+        root = self.layout.parent / "install"
+        repo = _fixture_repo(root)
+        _add_player_assets(repo)
+        for command in (["add", "-A"], ["commit", "-q", "-m", "assets"]):
+            subprocess.run(["git", "-C", str(repo), *command], check=True, env=_fixture_git_env(), capture_output=True)
+        player = root / "nakagawa_player.exe"
+        player.write_bytes(b"player")
+        for _update in range(2):
+            stage_install.stage_install(root / "dest", player, repo=repo, stage_dlls=_nested_stager)
+            self.assertEqual(stage_install.assets_held_twice(root / "dest"), [])
+            self.assertTrue((root / "dest" / "bin" / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK).is_file())
+            self.assertFalse((root / "dest" / "source" / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK).exists())
+            self.assertTrue((root / "dest" / "source" / "assets" / "redump" / "PROVENANCE.md").is_file())
+
+    def test_a_package_that_holds_an_asset_twice_is_refused_and_another_file_is_kept(self):
+        root = self.layout.parent / "twice"
+        stage = _make_stage(root, reverse=False, mtime=1_700_000_000)
+        for folder in ("bin", "source"):
+            for name in ("same.ttf", "other.ttf"):
+                path = stage / folder / "assets" / "fonts" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"same" if name == "same.ttf" else folder.encode())
+        def pack() -> None:
+            stage_install.write_portable_zip(stage, root / "out.zip", source_date_epoch=_EPOCH,
+                                             verify_runtime=_no_runtime_check,
+                                             artifact_reference=_reference_pins(stage, root / "pins.json"))
+        with self.assertRaisesRegex(stage_install.InstallError,
+                                    "PORTABLE_ASSET_TWICE: bin/ holds source/assets/fonts/other.ttf too"):
+            pack()
+        self.assertEqual(stage_install.keep_assets_once(stage), 1)
+        self.assertFalse((stage / "source" / "assets" / "fonts" / "same.ttf").exists())
+        self.assertTrue((stage / "source" / "assets" / "fonts" / "other.ttf").is_file())
+        with self.assertRaisesRegex(stage_install.InstallError, "PORTABLE_ASSET_TWICE"):
+            pack()
+        (stage / "source" / "assets" / "fonts" / "other.ttf").unlink()
+        pack()
+
+    def test_the_recipe_audits_the_whole_source_before_it_takes_them_out(self):
+        recipe = (TOOLS.parent / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        layout = recipe.split("function New-WindowsReleaseLayout", 1)[1].split("\n}\n", 1)[0]
+        audit = "python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-"
+        steps = [f"{audit}ledger $TrustedLedger\n    if ($LASTEXITCODE -ne 0) {{ throw",
+                 f"{audit}self-consistency\n    if ($LASTEXITCODE -ne 0) {{ throw",
+                 "python tools/stage_install.py --assets-once $Layout\n    if ($LASTEXITCODE -ne 0) { throw",
+                 "python tools/stage_install.py --stage-release-docs $Layout $Version\n"]
+        places = [layout.find(step) for step in steps]
+        self.assertNotIn(-1, places)
+        self.assertEqual(places, sorted(places))
+        linux = recipe.split("### Linux archive", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("python3 tools/stage_install.py --assets-once <layout>", linux)
 
 
 class ReleaseAssetContractTests(unittest.TestCase):

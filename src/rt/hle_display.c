@@ -11,6 +11,7 @@
  * 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the scanout (#2146) */
 #include "ge_scene.h"
 #include "replay_checkpoint.h" /* SR_REPLAY_CHECKPOINTS (#2147) */
 #include "cheats.h"            /* the user's cheats at each VBLANK (#2639) */
@@ -57,6 +58,7 @@ int sr_route_test_sample(uint8_t *out);
 
 /* sceDisplay: remember the framebuffer; vblank waits block until the next delivered vblank. */
 static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t stride);
+static void dump_edram(const char *path);
 
 /* The PSP keeps the current scanout state separate from the next-frame
  * request.  The host presentation path is an additional, rate-limited layer;
@@ -371,8 +373,8 @@ static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
  * on for as long as the guest keeps that pace. So the retry of such a flip lets one VBLANK pass:
  * it runs only once a whole period brought no new picture.
  *
- * Only a run paced to real time retries. Without that pacing the display is never too busy
- * (gui_frame_may_skip_busy_display), and a run on the deterministic clock presents as it did. */
+ * Paced runs and save-state runs retry. A direct load presents the restored buffer to a new
+ * window (hle_display_state_present), so the old window's refusal stays with that window. */
 static struct {
     int pending;           /* the active buffer's present was refused */
     int let_pass;          /* VBLANKs to let pass before the first retry */
@@ -1031,10 +1033,7 @@ static void display_after_present(uint32_t armed_vcount) {
             if (snap_ok)
                 dump_fb_fmt("fb_present.ppm", s_display_active.addr, s_display_active.fmt,
                             (uint32_t)s_display_active.stride);
-            /* Also snapshot the whole 2MB eDRAM so any rendered region can be found regardless of which
-             * buffer/stride/format the game settled on. */
-            FILE *raw = fopen("edram.bin", "wb");
-            if (raw) { for (uint32_t a = 0x04000000; a < 0x04200000; a += 4) { uint32_t w = MEM_R32(a); fwrite(&w, 4, 1, raw); } fclose(raw); }
+            dump_edram("edram.bin");
             sr_trace_close();
             fprintf(stderr, "presented frame %u: buf=0x%08x fmt=%u stride=%u ge_pixels=%lu tex_samples=%lu tex_nonzero=%lu\n",
                     armed_vcount, s_display_active.addr, s_display_active.fmt,
@@ -1180,6 +1179,22 @@ static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     if (A2) MEM_W32(A2, (uint32_t)fb->fmt);
     return 0;
 }
+
+/* The whole 2 MB eDRAM, as it is (SR_FBDUMP): any rendered region can be found in it, regardless of
+ * which buffer, stride or format the game settled on. Read as halfwords, because a 32-bit load of
+ * 0x04084000 is answered with the GE status word (fb_decode_px). */
+static void dump_edram(const char *path) {
+    FILE *raw = fopen(path, "wb");
+    if (!raw) return;
+    for (uint32_t a = 0x04000000u; a < 0x04200000u; a += 2u) {
+        const uint16_t half = MEM_R16(a);
+        fwrite(&half, sizeof half, 1, raw);
+    }
+    fclose(raw);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_dump_edram(const char *path) { dump_edram(path); }
+#endif
 
 /* Dump a PSP framebuffer to a binary PPM. fmt: 0=5650, 1=5551, 2=4444, 3=8888. */
 static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t stride) {
@@ -1400,6 +1415,11 @@ uint32_t sr_get_ge_status(void) {
     uint32_t vblank   = sched_display_is_vblank() ? 0x20u : 0x0u;
     return 0x18u | vblank;
 }
+static uint32_t h_DisplayIsVsync(CpuState *s) {
+    (void)s;
+    return sched_display_is_vsync();
+}
+
 static uint32_t h_DisplayIsVblank(CpuState *s) {
     (void)s;
     return (sr_get_ge_status() & 0x20) ? 1 : 0;
@@ -1427,6 +1447,37 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
     s->f[0] = 60000.0f / 1001.0f;
     return 0;
 }
+/* Direct save states (state_direct.h). The watchdog's place is held too, so a restored run reports
+ * a stretch without a new frame where the saved one would. The picture probe, the captures and
+ * the shown-scanout baseline are the host's. */
+static uint32_t s_hcount_offset, s_resume_mode;
+
+void hle_display_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_hcount_offset);
+    SR_STATE_FIELD(io, s_resume_mode);
+    SR_STATE_FIELD(io, s_display_active);
+    SR_STATE_FIELD(io, s_display_latched);
+    SR_STATE_FIELD(io, s_display_latched_pending);
+    SR_STATE_FIELD(io, s_display_configured);
+    SR_STATE_FIELD(io, s_framebuf);
+    SR_STATE_FIELD(io, s_vcount);
+    SR_STATE_FIELD(io, s_vcount_fwd);
+    SR_STATE_FIELD(io, s_last_flip_vcount);
+    SR_STATE_FIELD(io, s_watchdog_bucket);
+    SR_STATE_FIELD(io, s_setfb);
+}
+
+/* sceKernelLoadExec starts the PSP's system anew. A program that set neither reads resume mode 0
+ * (pspautotests display/pointers) and a line count without the last program's offset. */
+void hle_display_loadexec_reset(void) {
+    s_hcount_offset = s_resume_mode = 0u;
+}
+
+void hle_display_state_present(void) {
+    if (s_display_configured && s_display_active.addr)
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(0));
+}
+
 void ge_set_frame(uint32_t frame);
 
 /* A system dialog is drawn with a picture, and a title may show no new one while it waits for the
@@ -1676,9 +1727,52 @@ static uint32_t h_DisplayGetCurrentHcount(CpuState *s) {
     (void)s;
     return sched_display_current_hcount();
 }
+/* pspautotests display/hcount. Only the accumulated count moves. */
 static uint32_t h_DisplayGetAccumulatedHcount(CpuState *s) {
     (void)s;
-    return sched_display_accumulated_hcount();
+    return (sched_display_accumulated_hcount() + s_hcount_offset) & 0x7fffffffu;
+}
+static uint32_t h_DisplayAdjustAccumulatedHcount(CpuState *s) {
+    if (A0 > 0x7fffffffu) return 0x800001feu;
+    s_hcount_offset = A0 - sched_display_accumulated_hcount();
+    return 0;
+}
+
+/* display/pointers records both outputs and the error, but not the brightness.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, brightnessLevel and sceDisplayGetBrightness. */
+static uint32_t h_DisplayGetBrightness(CpuState *s) {
+    static int noted;
+    if ((A0 | A1) & 0x80000000u) return 0x80000023u;
+    if (!A0 || !A1 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceDisplayGetBrightness", "cannot write both values");
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplayGetBrightness uses level 84\n");
+    }
+    MEM_W32(A0, 84);
+    MEM_W32(A1, 0);
+    return 0;
+}
+
+/* pspautotests display/pointers records the initial mode and kernel address error.
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * sceDisplay.cpp, sceDisplaySetResumeMode and sceDisplayGetResumeMode. */
+static uint32_t h_DisplaySetResumeMode(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceDisplaySetResumeMode stores the mode for sceDisplayGetResumeMode\n");
+    }
+    s_resume_mode = A0;
+    return 0;
+}
+static uint32_t h_DisplayGetResumeMode(CpuState *s) {
+    if (A0 & 0x80000000u) return 0x80000023u;
+    if (!A0 || !sr_guest_span_writable(A0, 4u))
+        return hle_unmodelled_stop("sceDisplayGetResumeMode", "cannot write the mode");
+    MEM_W32(A0, s_resume_mode);
+    return 0;
 }
 
 /* sceDisplaySetMode(mode, width, height). PSPAutotests tests/display/setmode.expected (recorded on a
@@ -1777,6 +1871,11 @@ void hle_register_display_handlers(void) {
     sr_hle_register(0x0e20f177, "sceDisplaySetMode", h_DisplaySetMode);
     sr_hle_register(0x9c6eaad7, "sceDisplayGetVcount", h_DisplayGetVcount);
     sr_hle_register(0x773dd3a3, "sceDisplayGetCurrentHcount", h_DisplayGetCurrentHcount);
+    sr_hle_register(0xa83ef139u, "sceDisplayAdjustAccumulatedHcount", h_DisplayAdjustAccumulatedHcount);
+    sr_hle_register(0x21038913u, "sceDisplayIsVsync", h_DisplayIsVsync);
+    sr_hle_register(0x31c4baa8u, "sceDisplayGetBrightness", h_DisplayGetBrightness);
+    sr_hle_register(0xbf79f646u, "sceDisplayGetResumeMode", h_DisplayGetResumeMode);
+    sr_hle_register(0xa544c486u, "sceDisplaySetResumeMode", h_DisplaySetResumeMode);
     sr_hle_register(0x210eab3a, "sceDisplayGetAccumulatedHcount", h_DisplayGetAccumulatedHcount);
     sr_hle_register(0x4d4e10ec, "sceDisplayIsVblank", h_DisplayIsVblank);
     sr_hle_register(0xb4f378fa, "sceDisplayIsForeground", h_DisplayIsForeground);

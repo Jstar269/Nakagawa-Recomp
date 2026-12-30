@@ -11,7 +11,8 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
+- only opt-in Online play and the update check need INTERNET (AGENTS.md section 5), and only
+  the player's INSTALL button uses REQUEST_INSTALL_PACKAGES;
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
 
@@ -178,7 +179,7 @@ APK_STAGING_TASK = (
     '    dependsOn(generateProjectFonts)',
     '    dependsOn(generateProjectNotices)',
     '    into(bundledAssets)',
-    '    from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }',
+    '    from(File(playerRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }',
     '    from(projectFontDir) {',
     '        include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })',
     '        into("app/font")',
@@ -197,8 +198,9 @@ APK_STAGING_TASK = (
     '    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }',
     '    from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }',
     '    from(File(projectNotices, "THIRD_PARTY_NOTICES")) { into("app/assets/licenses/THIRD_PARTY_NOTICES") }',
-    '    from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
-    '    from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }',
+    '    from(File(playerRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
+    '    from(File(playerRoot, "assets/music/launcher/PROVENANCE.md")) { into("app/assets/music/launcher") }',
+    '    from(File(playerRoot, "assets/redump")) { into("app/assets/redump") }',
     '    from(vfpuTables) { into("app/assets/vfpu") }',
     '    for (title in titles) {',
     '        from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }',
@@ -1137,7 +1139,8 @@ static jobject CallObjectMethod(JNIEnv *e, jobject o, jmethodID m, ...) {
     static Object name = { .count = 5, .units = { 'a', '.', 'i', 's', 'o' } };
     static Object size = { .count = 2, .units = { '4', '2' } };
     static Object both = { .count = 2, .items = { &name, &size } };
-    (void)e; (void)o; (void)m; clean(); return &both;
+    (void)e; (void)o; (void)m; clean();
+    return s_fail_at == -1 ? NULL : &both;   /* null means the read grant was taken back */
 }
 static void GetByteArrayRegion(JNIEnv *e, jbyteArray a, jsize first, jsize count, jbyte *out) {
     (void)e; clean(); for (jsize i = 0; i < count; i++) out[i] = (jbyte)a->units[first + i];
@@ -1329,19 +1332,29 @@ class AndroidAppContractTests(unittest.TestCase):
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
     # manager, the text input shows the system keyboard, and window
     # and subsystem teardown and the pointer grab call the activity. SDL_SetWindowFullscreen
-    # would too, but the presenter refuses a fullscreen change on Android before SDL
-    # (sdl3vk_fullscreen), and the window is made full screen by the activity.
-    JAVA_REACHING_SDL_CALLS = (
+    # runs at startup. The presenter refuses later changes on Android before SDL.
+    JAVA_REACHING_CALLS = (
         "SDL_PollEvent", "SDL_PumpEvents", "SDL_WaitEvent", "SDL_WaitEventTimeout",
         "SDL_StartTextInput", "SDL_StopTextInput", "SDL_SetWindowRelativeMouseMode",
         "SDL_DestroyWindow", "SDL_QuitSubSystem", "SDL_Quit", "SDL_Init", "SDL_InitSubSystem",
         "SDL_CreateWindow", "SDL_CreateWindowWithProperties", "SDL_RumbleGamepad",
         "SDL_OpenGamepad", "SDL_CloseGamepad",
+        "SDL_SetWindowFullscreen", "SDL_SetWindowResizable",
         "SDL_SetWindowTitle", "SDL_ShowCursor", "SDL_HideCursor", "SDL_SetCursor",
         "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
         "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
         "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
-        "ANativeWindow_fromSurface",
+        "nk_platform_prefers_reduced_motion",
+        "SDL_GetWindows", "SDL_GetAndroidJNIEnv", "SDL_GetAndroidActivity", "ANativeWindow_fromSurface",
+        "SDL_SetTextInputArea", "SDL_ScreenKeyboardShown", "SDL_HasClipboardText",
+        "SDL_OpenAudioDevice", "SDL_CloseAudioDevice", "SDL_OpenAudioDeviceStream",
+        "SDL_GetAndroidInternalStoragePath", "SDL_GetAndroidExternalStoragePath",
+        "SDL_GetAndroidCachePath", "SDL_GetUserFolder", "SDL_LoadFile", "SDL_IOFromFile", "SDL_GetPathInfo",
+        "SDL_GetClipboardData", "SDL_SetClipboardData", "SDL_HasClipboardData", "SDL_ClearClipboardData",
+        "SDL_OpenJoystick", "SDL_CloseJoystick", "SDL_RumbleJoystick", "SDL_UpdateJoysticks",
+        "SDL_UpdateGamepads", "SDL_OpenHaptic", "SDL_CloseHaptic", "SDL_PlayHapticRumble",
+        "SDL_GetSensors", "SDL_OpenSensor", "SDL_CloseSensor", "SDL_UpdateSensors",
+        "SDL_SetGamepadSensorEnabled", "SDL_GetGamepadSensorData", "SDL_GetSensorData",
     )
 
     def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
@@ -1349,28 +1362,60 @@ class AndroidAppContractTests(unittest.TestCase):
         stack it registered for the thread, for a stack overflow. SDL leaves that
         StackOverflowError pending, and the thread's next JNI call aborts the process under
         CheckJNI: a phone died at every system keyboard and save notice, and at the end of a run.
-        So each such call in the presenter sits in a function that only
-        sr_coro_call_on_thread_stack runs, or in sdl3vk_init's window setup, which runs before the
-        scheduler starts a guest thread."""
-        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
-        source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
-        source = re.sub(r"//[^\n]*", "", source)
-        lines = source.splitlines()
-        on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
-        before_the_guest = {"sdl3vk_init", "sdl3vk_create_window"}
-        definition = re.compile(r"^[A-Za-z_][\w \*]*?\b(\w+)\([^;{}]*\)\s*\{\s*$")
-        calls = re.compile(r"\b(" + "|".join(self.JAVA_REACHING_SDL_CALLS) + r")\s*\(")
-        found = 0
-        for number, line in enumerate(lines):
-            for call in calls.findall(line):
+        Check the runtime and its shared UI, including calls split across lines, and that a function
+        written for the thread stack is called by name only from another one."""
+        from test_platform_seam import tree_sources
+
+        presenter = "src/rt/gpu_sdl3vk/sdl3vk.c"
+        # The poll reads the cutout and checks the keyboard. Setting text input places it.
+        # The driver opens audio before the guest. The title shim moves all exit handlers
+        # to the thread stack, including the matching close (also used on a failed open).
+        helpers = {
+            presenter: {"sdl3vk_init", "sdl3vk_create_window", "sdl3vk_set_fullscreen", "sdl3vk_android_cutout",
+                        "screen_keyboard_shown", "set_text_input_area"},
+            "src/rt/audio_sdl3.c": {"sr_audio_init", "sr_audio_release_device",
+                                    "test_cleanup_closes_active_device"},
+        }
+        definition = re.compile(r"^[A-Za-z_][\w *]*?\b(\w+)\([^;{}]*\)\s*\{", re.M)
+        calls = re.compile(r"(\b(?:" + "|".join(self.JAVA_REACHING_CALLS) +
+                           r")|\(\*\w+\)->\w+)\s*\((?!void\))")
+        seen = set()
+        for name, source in tree_sources(scopes=("src/rt", "src/ui")).items():
+            if not name.endswith(".c"):
+                continue
+            if not any(word in source for word in ("SDL_", "JNI", "nk_platform_prefers_reduced_motion")):
+                continue
+            source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.S)
+            source = re.sub(r"//[^\n]*", "", source)
+            # A build without coroutines calls the same function in the #else branch.
+            source = re.sub(r"(sr_coro_call_on_thread_stack\([^;]*;\n)#else\n[^#]*#endif", r"\1#endif", source)
+            on_thread_stack = set(re.findall(r"sr_coro_call_on_thread_stack\(\s*(\w+)\s*,", source))
+            owners = list(definition.finditer(source))
+            found, direct = 0, set()
+            for call in calls.finditer(source):
                 found += 1
-                owner = next((m.group(1) for m in (definition.match(text) for text in
-                              reversed(lines[:number])) if m), None)
-                with self.subTest(call=call, line=number + 1, function=owner):
-                    self.assertIn(owner, on_thread_stack | before_the_guest)
-        self.assertGreaterEqual(found, 6)
-        self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
-                         "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+                owner = next((m[1] for m in reversed(owners) if m.start() < call.start()), None)
+                direct.add(owner)
+                with self.subTest(file=name, call=call[1], line=source.count("\n", 0, call.start()) + 1,
+                                  function=owner):
+                    self.assertIn(owner, on_thread_stack | helpers.get(name, set()))
+            # A definition or a prototype starts in the first column, a call does not.
+            for call in re.finditer(r"\b(\w+)\(", source):
+                if call[1] in direct & on_thread_stack and source[source.rfind("\n", 0, call.start()) + 1].isspace():
+                    owner = next((m[1] for m in reversed(owners) if m.start() < call.start()), None)
+                    with self.subTest(file=name, direct_call=call[1],
+                                      line=source.count("\n", 0, call.start()) + 1, function=owner):
+                        self.assertIn(owner, on_thread_stack)
+            if found:
+                seen.add(name)
+            if name == presenter:
+                self.assertRegex(source, r"if \(sdl3vk_fullscreen\(\) < 0\) return 0;\s*"
+                                 r"if \(!SDL_SetWindowFullscreen\(")
+                self.assertGreaterEqual(found, 6)
+                self.assertTrue({"poll_input_on_this_stack", "set_text_input_on_this_stack",
+                                 "wait_events_on_this_stack", "shutdown_on_this_stack"} <= on_thread_stack)
+        self.assertTrue({presenter, "src/rt/gui.c", "src/rt/audio_sdl3.c", "src/rt/overlay/overlay_host.c",
+                         "src/ui/nk_ui_ttf.c"} <= seen)
 
     def test_runtime_vfpu_tables_are_staged_at_the_app_working_directory(self) -> None:
         """The default APK (no -Pnk.demos) must carry assets/vfpu: the launcher sets
@@ -1498,7 +1543,9 @@ class AndroidAppContractTests(unittest.TestCase):
         body = stage.group(1)
         # The checkout must exist before Gradle reads the licence files out of it.
         self.assertIn("dependsOn(fetchNativeDeps)", body)
-        self.assertIn('from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
+        self.assertIn('val playerBin = File(repoRoot.parentFile, "bin")', gradle)
+        self.assertIn('repoRoot.name == "source" && File(playerBin, "assets").isDirectory) playerBin else repoRoot', gradle)
+        self.assertIn('from(File(playerRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }', body)
         for source, name in (("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
                              ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
                              ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
@@ -1954,7 +2001,7 @@ class AndroidAppContractTests(unittest.TestCase):
                                           "screenLayout", "screenSize", "smallestScreenSize", "touchscreen",
                                           "colorMode"},
                                          set((handled or "").split("|")))
-        self.assertEqual(found, 2, "the launcher's activity and the title's")
+        self.assertEqual(found, 4, "the launcher's activity and the title's three entries")
 
     def test_the_presenter_follows_a_rotated_surface(self) -> None:
         """Rotating a title showed its picture on its side and stretched: the swapchain was made
@@ -1969,6 +2016,10 @@ class AndroidAppContractTests(unittest.TestCase):
                            r"s_swapchain_resize_pending = 1;\n\s*break;\n#if defined\(__ANDROID__\)\n"
                            r"\s*case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
         self.assertIsNotNone(events, "the presenter does not follow SDL's window size events")
+        # Android's surface can take its new size after the window (#6222). The capture selftest runs
+        # that rule on a PC by setting the switch, which only Android has on by itself.
+        self.assertIn("#if defined(__ANDROID__)\nstatic int s_surface_size_late = 1;\n#else\n"
+                      "static int s_surface_size_late = 0;\n#endif\n", source)
         # The call each present makes, in present_common itself (the overlay query has its own,
         # which must not stand in for it). The decisions are the pure functions the host selftest
         # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
@@ -2045,7 +2096,10 @@ class AndroidAppContractTests(unittest.TestCase):
             permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")
                            and node.get(ANDROID_NS + "name") not in _PERMISSIONS_5103]
             internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
-            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            # The update installer (#5102 part 5) hands a verified APK to the system installer,
+            # which shows its own prompt; no other install permission is declared.
+            install = ("uses-permission", {ANDROID_NS + "name": "android.permission.REQUEST_INSTALL_PACKAGES"})
+            self.assertEqual(permissions, [internet, install] if manifest == main else [], manifest)
             app = root.find("application")
             if manifest == main:
                 self.assertIsNotNone(app)
@@ -2055,13 +2109,31 @@ class AndroidAppContractTests(unittest.TestCase):
                 self.assertNotIn(ANDROID_NS + "networkSecurityConfig", app.attrib, manifest)
 
     def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
-        """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
-        Leanback launcher entry without one is an error. The entry was dropped until TV support
-        (#3897) adds the banner with it."""
+        """#3843 item 11, #3897: Android TV's home screen shows an app by its banner, 320 x 180 pixels in
+        drawable-xhdpi with the name in the picture. The same single entry stays a phone's."""
+        main = ANDROID / "app" / "src" / "main"
+        entries = []
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
-            text = manifest.read_text(encoding="utf-8")
-            if "android.intent.category.LEANBACK_LAUNCHER" in text:
-                self.assertTrue("android:banner=" in text, f"{manifest} has a TV launcher entry without a banner")
+            for launched in ET.parse(manifest).getroot().iterfind("application/activity/intent-filter/.."):
+                for found in launched.iterfind("intent-filter"):
+                    names = {node.get(ANDROID_NS + "name") for node in found}
+                    if any(str(name).endswith("LAUNCHER") for name in names):
+                        entries.append((manifest, launched.get(ANDROID_NS + "name"), names))
+        self.assertEqual(entries, [(main / "AndroidManifest.xml", ".LauncherActivity",
+                                    {"android.intent.action.MAIN", "android.intent.category.LAUNCHER",
+                                     "android.intent.category.LEANBACK_LAUNCHER"})])
+        root = ET.parse(main / "AndroidManifest.xml").getroot()
+        application = root.find("application")
+        assert application is not None
+        self.assertEqual(application.get(ANDROID_NS + "banner"), "@drawable/tv_banner")
+        data = (main / "res" / "drawable-xhdpi" / "tv_banner.png").read_bytes()
+        self.assertEqual((data[:8], data[12:16]), (b"\x89PNG\r\n\x1a\n", b"IHDR"))
+        # 8 bits a channel, colour type 2: a TV asks for a picture without transparency.
+        self.assertEqual(struct.unpack(">IIBB", data[16:26]), (320, 180, 8, 2))
+        # A TV has no touch screen and a phone no TV home screen: neither may be required.
+        optional = {node.get(ANDROID_NS + "name"): node.get(ANDROID_NS + "required") for node in root.iterfind("uses-feature")}
+        self.assertEqual(optional.get("android.hardware.touchscreen"), "false")
+        self.assertEqual(optional.get("android.software.leanback"), "false")
 
     def test_the_activities_have_no_title_bar(self) -> None:
         """The activities show only SDL's surface: the default theme's ActionBar put a separate
@@ -2514,6 +2586,13 @@ int main(int argc, char **argv) {
         self.assertLess(launcher.index(f'NakagawaHost.setenv("{name}", NakagawaHost.vulkanAnswer(this));'),
                         launcher.index("super.onCreate(savedInstanceState);"))
         self.assertIn(f'getenv("{name}")', (ROOT / "src/player/main.c").read_text(encoding="utf-8"))
+        # #5109: both processes pass the mode and TV home screen to the rule run in HandheldProbe.
+        self.assertRegex(_java_method(host, "    static void prepare(Context context)"),
+                         r'setenv\("NK_ANDROID_DEVICE_FORM", deviceForm\(\s*modes == null \? Configuration\.'
+                         r"UI_MODE_TYPE_UNDEFINED : modes\.getCurrentModeType\(\),\s*context\.getPackageManager\(\)"
+                         r"\.hasSystemFeature\(PackageManager\.FEATURE_LEANBACK\),\s*deviceLandscape\(context\) != "
+                         r"ActivityInfo\.SCREEN_ORIENTATION_UNSPECIFIED,\s*context\.getPackageManager\(\)"
+                         r"\.hasSystemFeature\(PackageManager\.FEATURE_TOUCHSCREEN\)\)\);")
         save_tree = launcher[launcher.index("    static final class SaveTree {"):
                              launcher.index("    static final class SaveCopy {")]
         checks = set(re.findall(r'Refused\("([a-z-]+)"', save_tree))
@@ -2617,7 +2696,8 @@ int main(int argc, char **argv) {
         # A declined copy is read whole before it goes: closing waits for that only so long (#5531).
         discard = main.split("static void content_import_discard_shutdown(PlayerApp *app) {", 1)[1]
         self.assertIn("player_wait_done(&s_import_discard->done)", discard.split("\n}", 1)[0])
-        self.assertIn("SDL_DetachThread(s_import_discard->thread);", discard.split("\n}", 1)[0])
+        self.assertIn("!player_worker_let_go(s_import_discard->thread, &s_import_discard->done)",
+                      discard.split("\n}", 1)[0])
         # A copy holds the imports lock a removal needs, so no removal starts during one (#5531).
         start = main.split("static void content_import_start(PlayerApp *app,", 1)[1].split("\n}", 1)[0]
         self.assertIn("app->disc_copy_running = !font;", start)
@@ -2879,16 +2959,17 @@ int main(int argc, char **argv) {
         self.assertIsNotNone(min_sdk, "minSdk")
         assert min_sdk is not None
         self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
-        # A game draws on a guest's stack, where that Java call may not run (#5951): the launcher
-        # sends on or off, and the game asks the system only when it was sent neither.
-        for name in ("gui.c", "overlay/overlay_host.c"):
-            game = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
-            with self.subTest(source=name):
-                self.assertEqual(len(re.findall(
-                    r"(?<!bool )nk_platform_prefers_reduced_motion\(\)", game)), 1)
-                self.assertRegex(game, r"nk_overlay_system_choice\(motion, false\) \|\|\s*"
-                                 r"\(nk_overlay_system_choice\(motion, true\) &&\s*"
-                                 r"nk_platform_prefers_reduced_motion\(\)\)")
+        # Both overlays take the launcher's on/off choice before asking Java on Automatic.
+        gui = (ROOT / "src/rt/gui.c").read_text(encoding="utf-8")
+        overlay = (ROOT / "src/rt/overlay/overlay_host.c").read_text(encoding="utf-8")
+        self.assertEqual(gui.count("= nk_overlay_reduced_motion();"), 2)
+        self.assertIn("prefs.reduce_motion = nk_overlay_reduced_motion();", overlay)
+        self.assertNotIn("nk_platform_prefers_reduced_motion()", gui)
+        self.assertEqual(overlay.count("nk_platform_prefers_reduced_motion()"), 1)
+        self.assertRegex(overlay, r'if \(nk_overlay_system_choice\(motion, false\)\) return true;\s*'
+                         r'if \(!nk_overlay_system_choice\(motion, true\)\) return false;\s*'
+                         r'bool reduce;\s*#ifdef SR_SDL3VK\s*'
+                         r'sr_coro_call_on_thread_stack\(read_system_motion, &reduce\);')
         # The launcher decides that from the host it runs on; test_player_state tests each host.
         player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         self.assertIn("void player_app_read_system_preferences(PlayerApp *app) {\n"
@@ -2989,7 +3070,9 @@ int main(int argc, char **argv) {
         manifest = ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
         processes = {node.get(ANDROID_NS + "name"): node.get(ANDROID_NS + "process")
                      for node in manifest.iter("activity")}
-        self.assertEqual(processes, {".LauncherActivity": None, ".TitleActivity": ":title"})
+        self.assertEqual(processes, {".LauncherActivity": None, ".TitleActivity": ":title",
+                                     ".TitleActivity$Landscape": ":title",
+                                     ".TitleActivity$ReverseLandscape": ":title"})
         posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
         android = posix[posix.index("static bool android_read_int("):]
         android = android[:android.index("\nvoid nk_platform_close_process(")]
@@ -3256,6 +3339,9 @@ int main(int argc, char **argv) {
             self.assertEqual(run(2, "content://a/b"), [
                 "NK_JAVA_TEXT_REFUSED the document address: no memory for the Java string", "name=",
                 "Nakagawa could not open the picked file (not enough memory).", "imported=0"])
+            # #4972: do not pass a revoked grant on to SDL's openFileDescriptor.
+            self.assertEqual(run(-1, "content://a/b"), [
+                "name=", "Nakagawa could not open the picked file.", "imported=0"])
             # A picked game file's name is asked for first, with the same address (#4871).
             self.assertEqual(run(0, "content://a/b", "name"), ["document(a.iso, 42)", "named=1"])
             self.assertEqual(run(0, b"content://a/\xff", "name"), [
@@ -4774,16 +4860,19 @@ class FakeEmulator:
 
     def __init__(self, *, boots: bool = True, abis: str = "x86_64,arm64-v8a", installed: bool = False,
                  tar_loses: str = "", tar_fails: bool = False, launcher: str = "", title: str = "", deaf_presses: int = 0,
+                 test_left: bool = False,
                  covered: bool = False, adb_hangs: bool = False, picture_fails: int = 0, early_tabs: int = 0) -> None:
         self.boots, self.abis, self.installed, self.tar_loses = boots, abis, installed, tar_loses
         self.launcher, self.title, self.deaf_presses, self.covered = launcher, title, deaf_presses, covered
-        self.adb_hangs, self.tar_fails = adb_hangs, tar_fails
+        self.adb_hangs, self.tar_fails, self.test_left = adb_hangs, tar_fails, test_left
         self.picture_fails, self.early_tabs = picture_fails, early_tabs
         self.late: tuple[float, dict[str, bytes]] = (0.0, {})  # what exec-in was fed, and when it is written
         self.now = 0.0
         self.private: dict[str, bytes] = {}
         self.pushed: list[str] = []
         self.keys: list[str] = []
+        self.cases: list[str] = []
+        self.test_installed = self.export_staged = False
         self.log: list[tuple[str, str, str]] = []  # (buffer, tag, text)
         self.page = "library"
         self.focus = "cancel"
@@ -4921,6 +5010,8 @@ class FakeEmulator:
             return 0, "".join(f"12-24 03:20:00.000  4242  4260 I {tag}: {text}\n" for buffer, tag, text in self.log
                               if buffer in buffers and (tags is None or tag in tags))
         if args[0] == "install":
+            if "-t" in args:
+                self.test_installed = True
             if self.adb_hangs:
                 raise subprocess.TimeoutExpired(args, kwargs["timeout"])
             return 0, "Success\n"
@@ -4939,6 +5030,14 @@ class FakeEmulator:
             return 0, b"\x89PNG" if "-p" in args else self.picture(drawn=self.launcher != "flat")
         assert args[0] == "shell" and len(args) == 2, args
         words = args[1].split()
+        if words[:2] == ["run-as", runner.APP_ID + ".test"]:
+            assert self.test_installed
+            if words[2] == "mkdir":
+                return 0, ""
+            assert words[2] == "tar"
+            assert self.unpacked(kwargs["input"]) == {"game.nkandroid": b"one export"}
+            self.export_staged = True
+            return 0, ""
         if words[:3] == ["run-as", runner.APP_ID, "tar"]:
             if self.tar_fails:
                 return 1, "tar: write error: No space left on device"
@@ -4948,13 +5047,31 @@ class FakeEmulator:
             return 0, {"sys.boot_completed": "1" if self.boots else "", "ro.product.cpu.abilist": self.abis}.get(
                 words[1], "17") + "\n"
         if words[0] == "pm":
-            listed = ["package:android"] + ([f"package:{runner.APP_ID}"] if self.installed else [])
+            listed = (["package:android"] + [f"package:{runner.APP_ID}"] * self.installed
+                      + [f"package:{runner.APP_ID}.test"] * self.test_left)
             return 0, "\n".join(name for name in listed if words[-1] in name) + "\n"
         if words[:3] == ["run-as", runner.APP_ID, "sha256sum"]:
             if self.now >= self.late[0]:
                 self.private.update(self.late[1])
             data = self.private.get(words[3].removeprefix("files/"))
             return (1, "") if data is None else (0, f"{hashlib.sha256(data).hexdigest()}  {words[3]}\n")
+        if words[:2] == ["am", "instrument"]:
+            assert self.export_staged and not self.pushed
+            assert words[2:5] == ["-w", "-e", "scenario"]
+            assert words[-1] == f"{runner.APP_ID}.test/{runner.APP_ID}.PickerTest"
+            case = words[5]
+            self.cases.append(case)
+            if self.launcher == "instrument timeout":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if self.launcher == "instrument crash":
+                return 0, "INSTRUMENTATION_FAILED: process crashed"
+            if self.launcher == "no verdict":
+                return 0, "INSTRUMENTATION_CODE: -1"
+            if self.launcher == "ended early":   # a verdict, but another code than Activity.RESULT_OK
+                return 0, f"INSTRUMENTATION_RESULT: passed={case}\nINSTRUMENTATION_CODE: 0\n"
+            if case == "add" and self.launcher != "no unpack":
+                self.pushed = ["packages", "title-input-identities"]
+            return 0, f"INSTRUMENTATION_RESULT: passed={case}\nINSTRUMENTATION_CODE: -1\n"
         if words[:2] == ["am", "force-stop"]:
             self.launcher_runs = self.launcher == "stays"
             return 0, ""
@@ -5074,12 +5191,13 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             (export / folder / FakeEmulator.DISC / name).write_text("{}", encoding="utf-8")
         (export / "packages" / FakeEmulator.DISC / "title-manifest.json").write_text(
             json.dumps({"filesystem": {"data_root": FakeEmulator.DATA_ROOT}}), encoding="utf-8")
+        (export / f"{FakeEmulator.DISC}.nkandroid").write_bytes(b"one export")
         (self.tmp / "pc.iso").write_bytes(b"a disc image")
         payload = self.tmp / "payload"
         runner.write_smoke_payload(payload, user, export, self.tmp / "pc.iso", FakeEmulator.DISC)
         return payload
 
-    def _smoke(self, device: FakeEmulator, payload: Path) -> tuple[int, str, str]:
+    def _smoke(self, device: FakeEmulator, payload: Path, *, picker: bool = False) -> tuple[int, str, str]:
         """app-smoke's exit status and output against the fake emulator, on its clock."""
         apk = self.tmp / "app-debug.apk"
         apk.write_bytes(b"an apk")
@@ -5089,7 +5207,12 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                 mock.patch.object(runner, "time", types.SimpleNamespace(
                     monotonic=lambda: device.now, sleep=device.pause)), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            status = runner.main(["app-smoke", "--apk", str(apk), "--payload", str(payload),
+            command = ["app-smoke"]
+            if picker:
+                test = self.tmp / "app-debug-androidTest.apk"
+                test.write_bytes(b"test APK")
+                command = ["picker-smoke", "--test-apk", str(test)]
+            status = runner.main([*command, "--apk", str(apk), "--payload", str(payload),
                                   "--artifacts", str(self.tmp / "artifacts")])
         return status, out.getvalue(), err.getvalue()
 
@@ -5099,7 +5222,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                          ["Nakagawa/config/settings.json", "Nakagawa/experimental/ULUS99998/profile.json",
                           "Nakagawa/game.iso", "Nakagawa/library.json",
                           "Nakagawa/tests/fixtures/display_smoke/README.txt",
-                          "package-import/packages/ULUS99998/package.json",
+                          "ULUS99998.nkandroid", "package-import/packages/ULUS99998/package.json",
                           "package-import/packages/ULUS99998/title-manifest.json",
                           "package-import/title-input-identities/ULUS99998/title-input-identity.json", "smoke.json"])
         library = json.loads((payload / "Nakagawa" / "library.json").read_text(encoding="utf-8"))
@@ -5162,6 +5285,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             ({"boots": False}, "no started Android within 600 s"),
             ({"abis": "x86_64"}, "this device runs x86_64, not the APK's arm64-v8a"),
             ({"installed": True}, "is already installed"),
+            ({"test_left": True}, "is already installed"),
             ({"tar_loses": "Nakagawa/game.iso"}, "Nakagawa/game.iso did not reach the app's folder whole"),
             ({"tar_fails": True}, "failed (1): tar: write error: No space left on device"),
             ({"launcher": "silent"}, "no line of the launcher within 180 s"),
@@ -5206,15 +5330,36 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                 if options.get("launcher") in ("setup", "nickname", "no game", "half a copy"):
                     self.assertEqual(device.keys, [], "no key before the library, the game and its build are there")
 
-    def test_the_smokes_waits_fit_the_limit_of_its_step(self) -> None:
-        """Its step in ci.yml ends it at a limit, and would take the reason and the pictures with it."""
-        waits = (runner.BOOT_SECONDS + runner.INSTALL_SECONDS + 2 * runner.START_SECONDS + 6 * runner.PRESS_SECONDS
-                 + 3 * runner.PAGE_SECONDS + runner.IMPORT_SECONDS + runner.FRAME_SECONDS + runner.END_SECONDS)
+    def test_picker_smoke_requires_every_answer_and_a_playable_import(self) -> None:
+        payload = self._payload()
+        device = FakeEmulator()
+        status, out, err = self._smoke(device, payload, picker=True)
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertEqual(device.cases, ["cancel", "unreadable", "revoked", "add"])
+        self.assertIn("the game drew its first frame", out)
+        self.assertEqual(device.starts, 1)
+        self.assertTrue((self.tmp / "artifacts" / "revoked.txt").is_file())
+        for failure, reason in (("instrument crash", "process crashed"), ("instrument timeout", "gave no answer"),
+                                ("no verdict", "picker cancel failed"), ("ended early", "picker cancel failed"),
+                                ("no unpack", "empty")):
+            with self.subTest(failure):
+                status, _, err = self._smoke(FakeEmulator(launcher=failure), payload, picker=True)
+                self.assertEqual(status, 2)
+                self.assertIn(reason, err)
+
+    def test_the_smokes_waits_fit_the_limits_of_their_steps(self) -> None:
+        """A step of ci.yml ends its smoke at a limit, and would take the reason and the pictures with it."""
+        both = (runner.BOOT_SECONDS + runner.INSTALL_SECONDS + runner.START_SECONDS + 4 * runner.PRESS_SECONDS
+                + 3 * runner.PAGE_SECONDS + runner.IMPORT_SECONDS + runner.FRAME_SECONDS + runner.END_SECONDS)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        step = workflow.split("- name: Import and play the test game in the app\n", 1)[1]
-        limit = re.match(r"\s+timeout-minutes: (\d+)\n", step)
-        assert limit is not None
-        self.assertLessEqual(waits, (int(limit[1]) - 1) * 60)
+        for name, more in (
+                ("Import and play the test game in the app", runner.START_SECONDS + 2 * runner.PRESS_SECONDS),
+                ("Add the build through Android's file picker",
+                 runner.INSTALL_SECONDS + 4 * (runner.START_SECONDS + runner.IMPORT_SECONDS))):
+            with self.subTest(step=name):
+                limit = re.match(r"\s+timeout-minutes: (\d+)\n", workflow.split(f"- name: {name}\n", 1)[1])
+                assert limit is not None
+                self.assertLessEqual(both + more, (int(limit[1]) - 1) * 60)
 
     def test_a_flat_or_malformed_screen_is_no_picture(self) -> None:
         self.assertTrue(runner.flat_picture(FakeEmulator.picture(drawn=False)))
@@ -6239,7 +6384,8 @@ class AndroidPackageExportTests(unittest.TestCase):
             ["cc", "-std=c11", "-D_GNU_SOURCE", f"-I{core}", f"-I{ROOT / 'src' / 'player'}",
              *shlex.split(build_profile.app_identity_make_flags(identity)),
              str(self.root / "harness.c"), str(ROOT / "src" / "player" / "package_builder.c"),
-             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c")),
+             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c", "nk_zip.c",
+                                             "nk_psp_inflate.c")),
              "-ldl", "-lm", "-pthread", "-o", str(program)], check=True)
         environment = dict(os.environ, NK_APP_NAME="Inherited", NK_APP_ID="Inherited.Id")
         for apk, expected in (("", "name=Example Port id=Example.Port"),
@@ -6783,6 +6929,1242 @@ public final class TitleLibraryProbe {
 """
 
 
+_HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
+
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+
+public final class HttpsGetProbe {
+    static final List<String> log = Collections.synchronizedList(new ArrayList<>());
+    static final CountDownLatch asked = new CountDownLatch(1);
+
+    /** Waits for the request's own thread to end, as close() does not. */
+    static void ended() throws InterruptedException {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.getName().equals("nakagawa-https")) thread.join(10000);
+        }
+    }
+
+    /** A connection that answers from the test's script and records what it was asked. */
+    static final class Fake extends HttpURLConnection {
+        final int status;
+        final String location;
+        final long length;
+        final byte[] body;
+        final boolean failConnect;
+        final boolean failRead;
+        /** Set: the answer comes only when the connection is told to stop, and before that call is back. */
+        CountDownLatch stopped;
+        Fake(URL url, int status, String location, long length, byte[] body,
+             boolean failConnect, boolean failRead) {
+            super(url);
+            this.status = status; this.location = location; this.length = length;
+            this.body = body; this.failConnect = failConnect; this.failRead = failRead;
+        }
+        @Override public void connect() {}
+        @Override public void disconnect() {
+            log.add("disconnect");
+            if (stopped == null || stopped.getCount() == 0) return;
+            stopped.countDown();
+            try { ended(); } catch (InterruptedException e) { throw new AssertionError(e); }
+        }
+        @Override public boolean usingProxy() { return false; }
+        @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
+        @Override public int getResponseCode() throws IOException {
+            log.add("getResponseCode");
+            log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
+                    + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
+                    + " method=" + getRequestMethod());
+            if (stopped != null) {
+                asked.countDown();
+                try { stopped.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+                throw new SocketException("Socket closed");
+            }
+            if (failConnect) throw new IOException("no route");
+            return status;
+        }
+        @Override public String getHeaderField(String name) { return name.equals("Location") ? location : null; }
+        @Override public String getContentType() { return null; }
+        @Override public long getContentLengthLong() { return length; }
+        private InputStream stream() {
+            return new ByteArrayInputStream(body) {
+                @Override public synchronized int read(byte[] b, int off, int len) {
+                    if (failRead) throw new UncheckedIOException(new IOException("reset"));
+                    return super.read(b, off, len);
+                }
+            };
+        }
+        @Override public InputStream getInputStream() { log.add("body"); return stream(); }
+        @Override public InputStream getErrorStream() { log.add("error-body"); return stream(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // args: url status location length body failConnect failRead readSize closeEarly
+        int[] opened = {0};
+        boolean interrupt = args[7].equals("-1");   // the waiting thread is interrupted meanwhile
+        boolean cancel = interrupt || args[7].equals("0");   // given up while the server is silent
+        boolean closeEarly = args[8].equals("1");
+        CompletableFuture<HttpsGet> request = new CompletableFuture<>();
+        HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
+            opened[0]++;
+            if (closeEarly) request.join().close();
+            Fake fake = new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
+                                 Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
+                                 args[5].equals("1"), args[6].equals("1"));
+            if (cancel) fake.stopped = new CountDownLatch(1);
+            return fake;
+        });
+        request.complete(get);
+        if (cancel) {
+            asked.await();
+            if (interrupt) {
+                Thread.currentThread().interrupt();
+                boolean answered = get.answered(10000);
+                System.out.println("answered=" + answered + " status=" + get.status
+                                   + " interrupted=" + Thread.interrupted());
+                Thread.currentThread().interrupt();
+                int count = get.read(new byte[8], 8, 10000);
+                System.out.println("read=" + count + " interrupted=" + Thread.interrupted());
+            }
+            get.close();
+            ended();
+            for (Thread thread : Thread.getAllStackTraces().keySet()) {
+                if (thread.getName().equals("nakagawa-https-stop")) thread.join(10000);
+            }
+            for (String line : log) System.out.println(line);
+            return;
+        }
+        boolean answered = get != null && get.answered(10000) && get.status != HttpsGet.NO_ANSWER;
+        System.out.println("opened=" + opened[0]);
+        if (!answered) {
+            System.out.println("answer=none");
+        } else {
+            System.out.println("status=" + get.status + " location=" + get.location + " length=" + get.contentLength);
+            byte[] buffer = new byte[8];
+            StringBuilder text = new StringBuilder();
+            int size = Integer.parseInt(args[7]);
+            for (int n; (n = get.read(buffer, size, 10000)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
+            System.out.println("read=" + text + " last=" + get.read(buffer, size, 10000));
+        }
+        if (get != null && !closeEarly) get.close();
+        ended();
+        for (String line : log) System.out.println(line);
+    }
+}
+"""
+
+
+class AndroidNativeHttpsTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_worker_token_serves_news_and_cheat_db(self) -> None:
+        """Exercise the Android native request with the same token both player jobs require."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-native-https-") as tmp:
+            work = Path(tmp)
+            harness = work / "probe.c"
+            harness.write_text(r'''
+#include "package_builder.c"
+#include "cheat_db.h"
+#include "news.h"
+#include "nk_platform.h"
+#include "nk_shared_helpers.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+struct NkAndroidHttps { bool read; };
+static NkAndroidHttps answer;
+static int opened, closed;
+static const char payload[] = "synthetic response";
+
+bool nk_platform_android_https_get(const char *url, const char *agent, NkAndroidHttpsGoOn go_on,
+                                   void *go_on_context, NkAndroidHttpsHead *head,
+                                   NkAndroidHttps **out) {
+    assert(go_on && go_on(go_on_context) && "the wait must be able to see a cancel");
+    assert((strcmp(url, NK_NEWS_URL) == 0 && strcmp(agent, NK_NEWS_USER_AGENT) == 0) ||
+           (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0 && strcmp(agent, NK_CHEAT_DB_USER_AGENT) == 0));
+    ++opened;
+    answer.read = false;
+    memset(head, 0, sizeof(*head));
+    head->status = 200;
+    snprintf(head->media_type, sizeof(head->media_type), "text/plain; charset=utf-8");
+    head->has_length = true;
+    head->length = sizeof(payload) - 1;
+    *out = &answer;
+    return true;
+}
+
+bool nk_platform_android_https_read(NkAndroidHttps *hop, unsigned char *buf, size_t capacity,
+                                    size_t *size) {
+    assert(hop == &answer && capacity >= sizeof(payload));
+    *size = hop->read ? 0 : sizeof(payload) - 1;
+    memcpy(buf, payload, *size);
+    hop->read = true;
+    return true;
+}
+
+void nk_platform_android_https_close(NkAndroidHttps *hop) {
+    assert(hop == &answer);
+    ++closed;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    bool news = strcmp(argv[1], "news") == 0;
+    const char *url = news ? NK_NEWS_URL : NK_CHEAT_DB_SOURCES_URL;
+    const char *host = news ? NK_NEWS_HOST : NK_CHEAT_DB_HOST;
+    PackageHttpOptions options = {news ? NK_NEWS_USER_AGENT : NK_CHEAT_DB_USER_AGENT,
+                                  package_http_cancel_create()};
+    assert(options.cancel && "Android native worker requires a cancellation token");
+    PackageHttpResponse response;
+    assert(package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                     &response));
+    assert(opened == 1 && response.http_status == 200 && strcmp(response.final_url, url) == 0);
+    assert(package_http_type_matches(&response, "text/plain"));
+    assert(!package_http_type_matches(&response, "application/json"));
+    unsigned char bytes[sizeof(payload)];
+    size_t size;
+    assert(response.read(response.context, bytes, sizeof(bytes), &size));
+    assert(size == sizeof(payload) - 1 && memcmp(bytes, payload, size) == 0);
+    assert(response.read(response.context, bytes, sizeof(bytes), &size) && size == 0);
+    package_http_cancel(options.cancel);
+    assert(!response.read(response.context, bytes, sizeof(bytes), &size) && size == 0);
+    response.close(response.context);
+    assert(!package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                      &response));
+    assert(opened == 1 && closed == 1);
+    assert(response.refused && strstr(response.refused, "canceled"));
+    /* Only the feature's own host is asked, and no key leaves on this client. */
+    package_http_cancel_destroy(options.cancel);
+    options.cancel = NULL;
+    /* Go offline refuses it by its own name, also when the switch went on after the first look. */
+    nk_offline_force_for_test(true);
+    assert(!package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                      &response));
+    assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    PackageHttpHop hop;
+    assert(!android_get_once(NULL, url, options.user_agent, &hop) && opened == 1);
+    assert(hop.refused && strcmp(hop.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    nk_offline_force_for_test(false);
+    assert(!package_builder_native_transport_request(&options, url, "other.example", "GET", NULL,
+                                                      NULL, 0, &response));
+    assert(!package_builder_native_transport_get_following(&options, url, "other.example", &response));
+    assert(!package_builder_native_transport_get_with_key(&options, url, host, "key", &response));
+    assert(opened == 1 && closed == 1);
+    return 0;
+}
+''', encoding="utf-8")
+            player = ROOT / "src" / "player"
+            program = work / "probe"
+            subprocess.run(["cc", "-std=gnu11", "-Werror=incompatible-pointer-types", "-D__ANDROID__",
+                            "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "src" / "core"),
+                            "-I", str(player), str(ROOT / "src" / "core" / "nk_shared_helpers.c"), str(harness),
+                            "-Wl,--gc-sections", "-o", str(program)], check=True, timeout=60)
+            for feature in ("news", "cheat-db"):
+                with self.subTest(feature=feature):
+                    ran = subprocess.run([str(program), feature], cwd=work, check=False,
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
+_HTTPS_CANCEL_JAVA = r"""package io.github.jstar269.nakagawa;
+
+import java.io.*;
+import java.net.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/** The player's native request over HttpsGet, with a server that stops answering. */
+public final class HttpsCancelProbe {
+    static final CountDownLatch blocked = new CountDownLatch(1);
+    static final CountDownLatch never = new CountDownLatch(1);
+    static final CountDownLatch disconnected = new CountDownLatch(1);
+
+    /** Holds its caller as a stalled network does. disconnect() does not end it, and waits for
+        the network itself: the player must get away whatever the system's client makes of that
+        call. */
+    static int stall() {
+        blocked.countDown();
+        boolean interrupted = false;
+        while (true) {
+            try { never.await(); return -1; } catch (InterruptedException e) { interrupted = true; }
+        }
+    }
+
+    static final class Stalled extends HttpURLConnection {
+        final String where;
+        Stalled(URL url, String where) { super(url); this.where = where; }
+        @Override public void connect() {}
+        @Override public void disconnect() { disconnected.countDown(); stall(); }
+        @Override public boolean usingProxy() { return false; }
+        @Override public int getResponseCode() { return where.equals("answer") ? stall() : 200; }
+        @Override public String getHeaderField(String name) { return null; }
+        @Override public String getContentType() { return "text/plain"; }
+        @Override public long getContentLengthLong() { return 64; }
+        @Override public InputStream getInputStream() {
+            return new InputStream() {
+                int given;
+                @Override public int read() { throw new AssertionError(); }
+                @Override public int read(byte[] b, int off, int len) {
+                    if (given == 0) { b[off] = 'x'; given = 1; return 1; }
+                    return where.equals("read") ? stall() : -1;
+                }
+            };
+        }
+    }
+
+    static native void begin(String url, String host);
+    static native void stop(boolean offline);
+    static native String end();
+
+    public static void main(String[] args) throws Exception {
+        // args: library, where it stalls (answer, read, nowhere), how it ends (cancel, offline)
+        URL.setURLStreamHandlerFactory(protocol -> !protocol.equals("https") ? null : new URLStreamHandler() {
+            @Override protected URLConnection openConnection(URL url) { return new Stalled(url, args[1]); }
+        });
+        System.load(args[0]);
+        begin("https://news.example/feed", "news.example");
+        if (!args[1].equals("nowhere")) {
+            blocked.await();
+            stop(args[2].equals("offline"));
+        }
+        String said = end();
+        // The request has ended by now; its connection is told so from a thread of its own.
+        boolean told = !args[1].equals("nowhere") && disconnected.await(10, TimeUnit.SECONDS);
+        System.out.println(said + " disconnected=" + told);
+        System.out.flush();
+    }
+}
+"""
+
+_HTTPS_CANCEL_C = r"""
+#include "nk_shared_helpers.h"
+#include "package_builder.h"
+#include <jni.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+static char s_url[128], s_host[64], s_said[256];
+static PackageHttpOptions s_options = {"NakagawaRecomp/Test", NULL};
+static pthread_t s_thread;
+static struct timespec s_stopped, s_left;
+
+/* The player's worker: a native thread Java does not know. */
+static void *work(void *unused) {
+    PackageHttpResponse response;
+    unsigned char byte[16];
+    size_t size = 0, total = 0;
+    (void)unused;
+    bool opened = package_builder_native_transport_request(&s_options, s_url, s_host, "GET", NULL,
+                                                           NULL, 0, &response);
+    bool read = opened;
+    while (read && (read = response.read(response.context, byte, sizeof(byte), &size)) && size) total += size;
+    /* After a read that failed no other one starts. */
+    bool again = opened && !read && response.read(response.context, byte, sizeof(byte), &size);
+    if (opened) response.close(response.context);
+    clock_gettime(CLOCK_MONOTONIC, &s_left);
+    snprintf(s_said, sizeof(s_said), "opened=%d total=%zu whole=%d again=%d refused=%s failure=%s", opened,
+             total, read, again, opened || !response.refused ? "-" : response.refused,
+             opened || !response.failure ? "-" : response.failure);
+    return NULL;
+}
+
+JNIEXPORT void JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_begin(
+    JNIEnv *env, jclass cls, jstring url, jstring host) {
+    (void)cls;
+    (*env)->GetStringUTFRegion(env, url, 0, (*env)->GetStringLength(env, url), s_url);
+    (*env)->GetStringUTFRegion(env, host, 0, (*env)->GetStringLength(env, host), s_host);
+    s_options.cancel = package_http_cancel_create();
+    pthread_create(&s_thread, NULL, work, NULL);
+}
+
+JNIEXPORT void JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_stop(
+    JNIEnv *env, jclass cls, jboolean offline) {
+    (void)env;
+    (void)cls;
+    clock_gettime(CLOCK_MONOTONIC, &s_stopped);
+    if (offline) nk_offline_force_for_test(true);
+    else package_http_cancel(s_options.cancel);
+}
+
+JNIEXPORT jstring JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_end(JNIEnv *env, jclass cls) {
+    char line[320];
+    (void)cls;
+    pthread_join(s_thread, NULL);
+    long ms = s_stopped.tv_sec == 0 ? 0 : (s_left.tv_sec - s_stopped.tv_sec) * 1000 +
+                                          (s_left.tv_nsec - s_stopped.tv_nsec) / 1000000;
+    snprintf(line, sizeof(line), "%s ms=%ld", s_said, ms);
+    return (*env)->NewStringUTF(env, line);
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidHttpsCancelTests(unittest.TestCase):
+    """Cancel, and Go offline, while the network holds a request (#5211): the player's native
+    transport, its JNI side and HttpsGet as shipped, in one host JVM. Only the connection is a
+    stand-in: it never comes back from the call it stalls in, nor from disconnect()."""
+
+    work: Path
+    command: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        headers = Path(javac).resolve().parents[1] / "include"
+        if not (headers / "jni.h").is_file():
+            raise unittest.SkipTest("the JDK's jni.h is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-https-cancel-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.work = Path(scratch.name)
+        (cls.work / "android").mkdir()
+        (cls.work / "android" / "log.h").write_text(
+            "#pragma once\n#include <stdio.h>\n"
+            "enum { ANDROID_LOG_INFO = 4, ANDROID_LOG_WARN, ANDROID_LOG_ERROR };\n"
+            "#define __android_log_print(level, tag, ...) (fprintf(stderr, __VA_ARGS__), fputc('\\n', stderr))\n"
+            '#define __android_log_write(level, tag, text) fprintf(stderr, "%s\\n", text)\n', encoding="utf-8")
+        (cls.work / "probe.c").write_text(_HTTPS_CANCEL_C, encoding="utf-8")
+        probe = cls.work / "HttpsCancelProbe.java"
+        probe.write_text(_HTTPS_CANCEL_JAVA, encoding="utf-8")
+        library, classes = cls.work / "libprobe.so", cls.work / "classes"
+        core, player = ROOT / "src" / "core", ROOT / "src" / "player"
+        # Hidden and collected: what the request does not reach (the launcher, processes) is dropped.
+        # The NDK's AttachCurrentThread takes a JNIEnv **, the JDK's a void **.
+        subprocess.run(["cc", "-std=gnu11", "-D_GNU_SOURCE", "-D__ANDROID__", "-w", "-Wno-incompatible-pointer-types",
+                        "-fPIC", "-shared", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections",
+                        f"-I{cls.work}", f"-I{headers}", f"-I{headers / 'linux'}", f"-I{core}",
+                        f"-I{core / 'generated'}", f"-I{player}", f"-I{ROOT / 'src' / 'rt'}",
+                        str(cls.work / "probe.c"), str(core / "nk_platform_posix.c"),
+                        str(core / "nk_shared_helpers.c"), str(player / "package_builder.c"),
+                        "-Wl,--gc-sections", "-Wl,-z,defs", "-pthread", "-ldl", "-lm", "-o", str(library)],
+                       check=True, timeout=300)
+        subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8",
+                        str(ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java"), str(probe)],
+                       check=True, capture_output=True, text=True, timeout=300)
+        cls.command = [cast_str(java), "-Xcheck:jni", "-cp", str(classes),
+                       "io.github.jstar269.nakagawa.HttpsCancelProbe", str(library)]
+
+    def _ends(self, stalls: str, how: str) -> dict[str, str]:
+        ran = subprocess.run([*self.command, stalls, how], check=False, capture_output=True, text=True, timeout=20)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertNotIn("WARNING in native method", ran.stdout)
+        self.assertNotIn("FATAL ERROR in native method", ran.stdout + ran.stderr)
+        line = next(line for line in ran.stdout.splitlines() if line.startswith("opened="))
+        return dict(re.findall(r"(\w+)=(.*?)(?= \w+=|$)", line))
+
+    def test_a_request_that_nothing_stops_is_read_whole(self) -> None:
+        said = self._ends("nowhere", "cancel")
+        self.assertEqual((said["opened"], said["total"], said["whole"]), ("1", "1", "1"))
+
+    def test_a_stall_before_the_answer_ends_at_once(self) -> None:
+        for how in ("cancel", "offline"):
+            with self.subTest(how=how):
+                said = self._ends("answer", how)
+                self.assertEqual((said["opened"], said["refused"], said["failure"]),
+                                 ("0", "-", "the request was cancelled"))
+                self.assertLess(int(said["ms"]), 2000)
+                self.assertEqual(said["disconnected"], "true")
+
+    def test_a_stall_inside_a_read_ends_at_once(self) -> None:
+        for how in ("cancel", "offline"):
+            with self.subTest(how=how):
+                said = self._ends("read", how)
+                self.assertEqual((said["opened"], said["total"], said["whole"], said["again"]),
+                                 ("1", "1", "0", "0"))
+                self.assertLess(int(said["ms"]), 2000)
+                self.assertEqual(said["disconnected"], "true")
+
+
+_UPDATE_FILE_C = r"""
+#include "update_check.h"
+#include "nk_platform.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void put(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+int main(void) {
+    static const char apk[] = "nakagawa-recomp-1.2.0-android-arm64.apk";
+    static const char newer[] = "nakagawa-recomp-1.3.0-android-arm64.apk";
+    NkUpdateArchiveIdentity identity = {
+        /* SHA-256 of "abc" */
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3};
+    put(apk, "abc");
+    put(newer, "abc");
+    /* The page opened again finds the file it checked, and no other one. */
+    assert(nk_update_download_unchanged(apk, &identity));
+    put(apk, "abd");
+    assert(!nk_update_download_unchanged(apk, &identity));
+    put(apk, "abcd");
+    assert(!nk_update_download_unchanged(apk, &identity));
+    assert(!nk_update_download_unchanged("gone.apk", &identity));
+    assert(!nk_update_download_unchanged(apk, NULL));
+    /* The new version removes the APK it came from, and keeps one that is still to be installed. */
+    assert(nk_update_remove_installed_apks(".", "1.2.0") == 1);
+    assert(!nk_platform_file_exists(apk) && nk_platform_file_exists(newer));
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidUpdateFileTests(unittest.TestCase):
+    def test_a_download_survives_a_new_check_and_goes_after_its_install(self) -> None:
+        """#5102: the updater as Android compiles it knows its own download again, so opening
+        Settings > Updates a second time keeps Install, and the version that was installed from
+        an APK removes it."""
+        with tempfile.TemporaryDirectory(prefix="nk-update-file-") as tmp:
+            work = Path(tmp)
+            (work / "probe.c").write_text(_UPDATE_FILE_C, encoding="utf-8")
+            core = ROOT / "src" / "core"
+            flags = ["-std=gnu11", "-D_GNU_SOURCE", "-ffunction-sections", "-fdata-sections",
+                     *(f"-I{ROOT / 'src' / part}" for part in ("core", "player", "ui", "rt")),
+                     f"-I{core / 'generated'}"]
+            subprocess.run(["cc", *flags, "-D__ANDROID__", "-Wall", "-Wextra", "-Werror", "-c",
+                            str(ROOT / "src" / "player" / "update_check.c"), "-o", str(work / "update.o")],
+                           check=True, timeout=120)
+            subprocess.run(["cc", *flags, "-w", str(work / "probe.c"), str(work / "update.o"),
+                            str(core / "nk_platform_posix.c"), str(core / "nk_shared_helpers.c"),
+                            "-Wl,--gc-sections", "-pthread", "-ldl", "-lm", "-o", str(work / "probe")],
+                           check=True, timeout=120)
+            files = work / "files"
+            files.mkdir()
+            ran = subprocess.run([str(work / "probe")], cwd=files, check=False, capture_output=True,
+                                 text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
+_RUN_LOG_C = r"""
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <errno.h>
+static int g_refuse;
+/* Only the call that gives blocks back can be refused; every other one goes through. */
+#define syscall(number, ...) \
+    ((number) == SYS_fallocate && g_refuse ? (errno = EOPNOTSUPP, -1L) : (syscall)(number, __VA_ARGS__))
+#include "nk_platform_posix.c"
+#undef syscall
+
+/* Whether the run's folder is on a file system that gives blocks back at all, asked with a file
+   of its own: a run log that stopped for any other reason is a failure. */
+static int gives_blocks_back(void) {
+    char path[4096], block[8192] = {1};
+    snprintf(path, sizeof(path), "%s/punch", getenv("NK_ANDROID_APP_DIR"));
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int given = fd >= 0 && write(fd, block, sizeof(block)) == (ssize_t)sizeof(block) &&
+                syscall(SYS_fallocate, fd, NK_FALLOC_FL_PUNCH_HOLE | NK_FALLOC_FL_KEEP_SIZE, (off_t)0,
+                        (off_t)4096) == 0;
+    int why = errno;
+    if (fd >= 0) close(fd);
+    unlink(path);
+    return given || why != EOPNOTSUPP;
+}
+
+/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump.
+   77: this file system gives no blocks back. */
+int main(int argc, char **argv) {
+    (void)argc;
+    g_refuse = atoi(argv[1]);
+    if (!g_refuse && !gives_blocks_back()) return 77;
+    const long lines = atol(argv[2]), every = atol(argv[3]);
+    if (!nk_platform_host_startup("nakagawa-title")) return 2;
+    for (long i = 0; i < lines; ++i) {
+        if (i % every == 0) printf("BOOT_EVENT phase=probe n=%ld\n", i);
+        else if (i % every == every / 2) printf("[hle] %0600d SEMANTIC_BOUNDARY: n=%ld\n", 0, i);
+        else if (i % every == every / 3) printf("SR_MARK: problem=other n=%ld\n", i);
+        else printf("line %09ld .....................................................\n", i);
+    }
+    printf("the last line");
+    nk_platform_host_shutdown();
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidRunLogBoundTests(unittest.TestCase):
+    """A title's run log takes a bounded part of the disk (#3750): the output pump as shipped,
+    in a host process, with a file system that gives blocks back and one that refuses to."""
+
+    probe: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        headers = Path(javac).resolve().parents[1] / "include" if javac else Path()
+        if not (headers / "jni.h").is_file():
+            raise unittest.SkipTest("the JDK's jni.h is required")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-run-log-")
+        cls.addClassCleanup(scratch.cleanup)
+        work = Path(scratch.name)
+        (work / "android").mkdir()
+        # The system log is a file here: the pump holds the process's own streams.
+        (work / "android" / "log.h").write_text(
+            "#pragma once\n#include <stdio.h>\n#include <stdlib.h>\n"
+            "enum { ANDROID_LOG_INFO = 4, ANDROID_LOG_WARN, ANDROID_LOG_ERROR };\n"
+            '#define __android_log_print(level, tag, ...) do { FILE *f_ = fopen(getenv("PROBE_SYSTEM_LOG"), "a"); '
+            "if (f_) { fprintf(f_, __VA_ARGS__); fputc('\\n', f_); fclose(f_); } } while (0)\n"
+            "#define __android_log_write(level, tag, text) ((void)(text))\n", encoding="utf-8")
+        (work / "probe.c").write_text(_RUN_LOG_C, encoding="utf-8")
+        core = ROOT / "src" / "core"
+        cls.probe = work / "probe"
+        subprocess.run(["cc", "-std=gnu11", "-D_GNU_SOURCE", "-D__ANDROID__", "-O1", "-w",
+                        "-Wno-incompatible-pointer-types", "-ffunction-sections", "-fdata-sections",
+                        f"-I{work}", f"-I{headers}", f"-I{headers / 'linux'}", f"-I{core}",
+                        f"-I{core / 'generated'}", f"-I{ROOT / 'src' / 'rt'}", str(work / "probe.c"),
+                        str(core / "nk_shared_helpers.c"), "-Wl,--gc-sections", "-pthread", "-ldl", "-lm",
+                        "-o", str(cls.probe)], check=True, timeout=300)
+
+    def _run(self, *arguments: int) -> tuple[bytes, int, str]:
+        """The run log's bytes, what it takes on the disk, and the system log's warnings."""
+        with tempfile.TemporaryDirectory(prefix="nk-run-log-", dir=self.probe.parent) as folder:
+            log, system = Path(folder) / "player-boot-1-1.events", Path(folder) / "system.log"
+            environment = {**os.environ, "NK_ANDROID_LOG_FILE": str(log), "NK_ANDROID_APP_DIR": folder,
+                           "PROBE_SYSTEM_LOG": str(system)}
+            ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
+                                 capture_output=True, timeout=120)
+            if ran.returncode == 77:
+                self.skipTest("this file system gives no blocks back")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            said = system.read_text(encoding="utf-8") if system.exists() else ""
+            return log.read_bytes(), log.stat().st_blocks * 512, said
+
+    @staticmethod
+    def _whole(lines: int, every: int) -> bytes:
+        def line(i: int) -> str:
+            if i % every == 0:
+                return f"BOOT_EVENT phase=probe n={i}\n"
+            if i % every == every // 2:
+                return f"[hle] {0:0600d} SEMANTIC_BOUNDARY: n={i}\n"
+            if i % every == every // 3:
+                return f"SR_MARK: problem=other n={i}\n"
+            return f"line {i:09d} " + "." * 53 + "\n"
+        return "".join(map(line, range(lines))).encode() + b"the last line\n"
+
+    @staticmethod
+    def _taken(data: bytes) -> list[bytes]:
+        """The event and mark lines the launcher's reader takes: a line with a zero byte is none."""
+        return [line for line in data.split(b"\n")
+                if b"\0" not in line and (b"BOOT_EVENT" in line or b"SEMANTIC_BOUNDARY: " in line
+                                          or line.startswith(b"SR_MARK: "))]
+
+    def test_a_short_run_is_kept_byte_for_byte(self) -> None:
+        data, _, said = self._run(0, 200000, 5000)
+        self.assertEqual(data, self._whole(200000, 5000))
+        self.assertEqual(said, "")
+
+    def test_a_long_run_gives_its_middle_back_but_no_event(self) -> None:
+        whole = self._whole(1000000, 4001)
+        data, on_disk, said = self._run(0, 1000000, 4001)
+        self.assertEqual(said, "")
+        # Offsets stay what they were: the launcher reads this file by offset while it grows.
+        self.assertEqual(len(data), len(whole))
+        kept = 16 << 20
+        self.assertEqual(data[-kept:], whole[-kept:])
+        self.assertEqual(data[:1 << 20], whole[:1 << 20])
+        self.assertEqual(self._taken(data), self._taken(whole))
+        self.assertGreater(len(whole), 60 << 20)
+        self.assertLess(on_disk, 20 << 20)
+        # Nothing is changed, only given back.
+        for at in range(0, len(data), 4096):
+            block = data[at:at + 4096]
+            self.assertTrue(block == whole[at:at + 4096] or not block.strip(b"\0"), at)
+
+    def test_a_flood_of_events_is_bounded_too(self) -> None:
+        data, on_disk, said = self._run(0, 1000000, 20)
+        self.assertEqual(len(data), len(self._whole(1000000, 20)))
+        self.assertLess(on_disk, 23 << 20)
+        self.assertEqual(said.count("NK_RUN_LOG_EVENTS_DROPPED"), 1)
+
+    def test_a_file_system_that_refuses_stops_the_file(self) -> None:
+        data, _, said = self._run(1, 1000000, 4001)
+        whole = self._whole(1000000, 4001)
+        self.assertLess(len(data), 18 << 20)
+        self.assertEqual(said.count("NK_RUN_LOG_STOPPED"), 1)
+        head, _, last = data.rstrip(b"\n").rpartition(b"\n")
+        self.assertTrue(whole.startswith(head))
+        self.assertTrue(last.startswith(b"[nakagawa] OUTPUT_STOPPED: "), last)
+
+    def test_the_tail_is_what_the_launcher_keeps(self) -> None:
+        posix = (ROOT / "src/core/nk_platform_posix.c").read_text(encoding="utf-8")
+        launch = (ROOT / "src/core/nk_launch.h").read_text(encoding="utf-8")
+        tail = re.search(r"#define NK_ANDROID_RUN_LOG_TAIL_BYTES \(\(int64_t\)(\d+) << 20\)", posix)
+        kept = re.search(r"#define NK_LAUNCH_RUN_LOG_MAX_BYTES \((\d+)u \* 1024u \* 1024u\)", launch)
+        assert tail is not None and kept is not None
+        self.assertEqual(tail.group(1), kept.group(1))
+
+
+class AndroidHttpsGetTests(unittest.TestCase):
+    """HttpsGet, the Android player's one-request HTTPS client (#5102), run with the host JDK
+    against a scripted connection: nothing touches the network."""
+
+    java: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-https-get-")
+        cls.addClassCleanup(scratch.cleanup)
+        work = Path(scratch.name)
+        package = work / "src" / "io" / "github" / "jstar269" / "nakagawa"
+        package.mkdir(parents=True)
+        (package / "HttpsGetProbe.java").write_text(_HTTPS_GET_PROBE, encoding="utf-8")
+        source = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java"
+        classes = work / "classes"
+        subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8", str(source),
+                        str(package / "HttpsGetProbe.java")],
+                       check=True, capture_output=True, text=True, timeout=300)
+        cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.HttpsGetProbe"]
+
+    def _get(self, url: str, status: int = 200, location: str = "", length: int = -1,
+             body: str = "", fail_connect: bool = False, fail_read: bool = False,
+             read_size: int = 8, close_early: bool = False) -> list[str]:
+        run = subprocess.run([*self.java, url, str(status), location, str(length), body,
+                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size),
+                              "1" if close_early else "0"],
+                             check=True, capture_output=True, text=True, timeout=120)
+        return run.stdout.splitlines()
+
+    def test_a_get_sends_only_the_agent_and_follows_no_redirect(self) -> None:
+        out = self._get("https://api.github.com/repos/x/y/releases", length=11, body="hello world")
+        self.assertEqual(out[0], "opened=1")
+        self.assertEqual(out[1], "status=200 location=null length=11")
+        self.assertEqual(out[2], "read=hello wo|rld| last=0")
+        self.assertIn("header User-Agent=NakagawaRecomp/Test", out)
+        self.assertIn("header Accept-Encoding=identity", out)
+        self.assertIn("follow=false cache=false connect=15000 read=30000 method=GET", out)
+        self.assertEqual([line for line in out if line.startswith("header ")],
+                         ["header User-Agent=NakagawaRecomp/Test", "header Accept-Encoding=identity"])
+        self.assertEqual(out[-1], "disconnect")
+
+    def test_closed_before_send(self) -> None:
+        out = self._get("https://api.github.com/r", close_early=True)
+        self.assertIn("opened=1", out)
+        self.assertNotIn("getResponseCode", out)
+        self.assertIn("answer=none", out)
+        self.assertIn("disconnect", out)
+
+    def test_a_redirect_comes_back_with_its_location(self) -> None:
+        out = self._get("https://github.com/x/y/releases/download/v1/a.apk", status=302,
+                        location="https://objects.githubusercontent.com/a")
+        self.assertEqual(out[1], "status=302 location=https://objects.githubusercontent.com/a length=-1")
+
+    def test_a_read_takes_no_more_than_the_caller_asks_for(self) -> None:
+        out = self._get("https://api.github.com/r", body="abcdef", read_size=1)
+        self.assertEqual(out[2], "read=a|b|c|d|e|f| last=0")
+        self.assertEqual(self._get("https://api.github.com/r", body="abc", read_size=9)[2],
+                         "read= last=-1")   # more than the buffer holds is refused
+
+    def test_an_error_status_reads_the_error_body(self) -> None:
+        out = self._get("https://api.github.com/r", status=404, body="missing")
+        self.assertEqual(out[1], "status=404 location=null length=-1")
+        self.assertIn("error-body", out)
+        self.assertNotIn("body", out)
+
+    def test_no_answer_and_a_failed_read(self) -> None:
+        self.assertEqual(self._get("https://api.github.com/r", fail_connect=True)[:2],
+                         ["opened=1", "answer=none"])
+        self.assertIn("disconnect", self._get("https://api.github.com/r", fail_connect=True))
+        self.assertEqual(self._get("https://api.github.com/r", body="x", fail_read=True)[2],
+                         "read= last=-1")
+
+    def test_a_cancelled_request_is_disconnected_once(self) -> None:
+        """The connection is told to stop while the network thread waits in it. That thread is then
+        free before disconnect() is back. Failing before: it disconnected the same connection too."""
+        out = self._get("https://api.github.com/r", read_size=0)
+        self.assertEqual(out.count("disconnect"), 1, out)
+
+    def test_an_interrupted_wait_keeps_the_threads_mark(self) -> None:
+        """A wait that an interrupt ends still counts as no answer or a failed read, and the thread
+        stays marked as interrupted (#5211). Failing before: both waits took the mark away."""
+        out = self._get("https://api.github.com/r", read_size=-1)
+        self.assertEqual(out[:2], ["answered=true status=-1 interrupted=true", "read=-1 interrupted=true"])
+
+    def test_only_https_is_asked_for(self) -> None:
+        for url in ("http://api.github.com/r", "ftp://api.github.com/r", "not a url"):
+            with self.subTest(url=url):
+                self.assertEqual(self._get(url)[:2], ["opened=0", "answer=none"])
+
+    def test_the_native_side_calls_what_https_get_declares(self) -> None:
+        """nk_platform_posix.c looks HttpsGet's members up by name and signature in JNI_OnLoad."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java").read_text(
+            encoding="utf-8")
+        self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/HttpsGet")', posix)
+        self.assertIn('"open", "(Ljava/lang/String;Ljava/lang/String;)Lio/github/jstar269/nakagawa/HttpsGet;"', posix)
+        self.assertIn("static HttpsGet open(String url, String userAgent) {", source)
+        self.assertIn('"answered", "(I)Z"', posix)
+        self.assertIn("boolean answered(int waitMs) {", source)
+        self.assertIn('"read", "([BII)I"', posix)
+        self.assertIn("int read(byte[] buffer, int length, int waitMs) {", source)
+        for name, value in (("WAITING", -2), ("NO_ANSWER", -1)):
+            self.assertRegex(posix, rf"#define NK_ANDROID_HTTPS_{name} \({value}\)")
+            self.assertIn(f"static final int {name} = {value};", source)
+        self.assertIn('"close", "()V"', posix)
+        self.assertIn("void close() {", source)
+        self.assertIn('"status", "I"', posix)
+        self.assertIn("    int status = NO_ANSWER;", source)
+        self.assertIn('"location", "Ljava/lang/String;"', posix)
+        self.assertIn("    String location;", source)
+        self.assertIn('"contentType", "Ljava/lang/String;"', posix)
+        self.assertIn("    String contentType;", source)
+        self.assertIn('"contentLength", "J"', posix)
+        self.assertIn("    long contentLength = -1;", source)
+        builder = (ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        android = builder[builder.index("#elif defined(__ANDROID__)"):]
+        android = android[:android.index("#else")]
+        self.assertIn("static const PackageHttpOpen k_native_open = android_open;", android)
+        self.assertIn("return http_open_hops(android_get_once,", android)
+        # The news and cheat database ask through the request form: GET only, no body.
+        self.assertIn("static const PackageNativeRequest k_native_request = android_request;", android)
+        self.assertIn('strcmp(method, "GET") != 0 || body || body_size != 0u', android)
+
+    def test_the_installer_checks_the_signer_and_leaves_the_choice_to_the_player(self) -> None:
+        """AppUpdate (#5102 part 5) refuses an APK not signed like this app before it opens a
+        session, asks for install permission instead of assuming it, and always lets Android's own
+        prompt ask the player."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java").read_text(
+            encoding="utf-8")
+        install = source[source.index("static int install("):source.index("private static Intent confirmation(")]
+        self.assertLess(install.index("sameApp(packages, self, path)"), install.index("stageAndInstall(launcher"))
+        self.assertLess(install.index("canRequestPackageInstalls()"), install.index("stageAndInstall(launcher"))
+        self.assertIn("STATUS_PENDING_USER_ACTION", source)
+        self.assertIn("setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)", source)
+        self.assertNotIn("INSTALL_PACKAGES\"", source)
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/AppUpdate")', posix)
+        self.assertIn('"install", "(Ljava/lang/String;Ljava/lang/String;)I"', posix)
+        self.assertIn("static int install(String path, String expectedSha256) {", source)
+
+
+
+# Minimal platform doubles for the production AppUpdate worker. The installer owns the staging
+# stream and sends its scripted callbacks through the PendingIntent supplied at commit.
+_APP_UPDATE_STUBS = {
+    "android/app/PendingIntent": """
+        import android.content.*;
+        public class PendingIntent {
+            public static final int FLAG_UPDATE_CURRENT = 1, FLAG_MUTABLE = 2, FLAG_CANCEL_CURRENT = 4;
+            private final IntentSender sender;
+            private PendingIntent(Context c, Intent i) { sender = new IntentSender(c, i); }
+            public static PendingIntent getBroadcast(Context c, int id, Intent i, int flags) {
+                return new PendingIntent(c, i);
+            }
+            public IntentSender getIntentSender() { return sender; }
+            public void cancel() {}
+        }""",
+    "android/content/Context": """
+        public class Context {
+            public static final int RECEIVER_NOT_EXPORTED = 4;
+            private BroadcastReceiver receiver;
+            public void registerReceiver(BroadcastReceiver r, IntentFilter f) { receiver = r; }
+            public void registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { receiver = r; }
+            public void unregisterReceiver(BroadcastReceiver r) {}
+            public static int refusedPages, openedPages;
+            /** Set: the first page is refused only once this is let go. */
+            public static java.util.concurrent.CountDownLatch slowPage;
+            public static String connection = "free";
+            public <T> T getSystemService(Class<T> type) {
+                return connection.equals("none") ? null : type.cast(new android.net.ConnectivityManager());
+            }
+            public void startActivity(Intent i) {
+                try { if (slowPage != null) slowPage.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+                if (refusedPages > 0) { refusedPages--; throw new ActivityNotFoundException(); }
+                openedPages++;
+            }
+            public void deliver(Intent i) {
+                try {
+                    BroadcastReceiver r = i.component == null ? receiver :
+                        (BroadcastReceiver) i.component.getConstructor().newInstance();
+                    r.onReceive(this, i);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            }
+        }""",
+    "android/content/BroadcastReceiver": """
+        public abstract class BroadcastReceiver {
+            public abstract void onReceive(Context c, Intent i);
+        }""",
+    "android/content/IntentFilter": "public class IntentFilter { public IntentFilter(String s) {} }",
+    "android/content/ActivityNotFoundException":
+        "public class ActivityNotFoundException extends RuntimeException {}",
+    "android/content/Intent": """
+        import android.net.Uri;
+        import java.util.HashMap;
+        public class Intent {
+            public static final String EXTRA_INTENT = "intent";
+            public static final int FLAG_ACTIVITY_NEW_TASK = 1;
+            private String action;
+            Class<?> component;
+            private final HashMap<String, Object> extras = new HashMap<>();
+            public Intent(String action) { this.action = action; }
+            public Intent(String action, Uri uri) { this(action); }
+            public Intent(Context c, Class<?> component) { this.component = component; }
+            public Intent setAction(String action) { this.action = action; return this; }
+            public String getAction() { return action; }
+            public Intent setPackage(String p) { return this; }
+            public Intent addFlags(int flags) { return this; }
+            public Intent putExtra(String key, int v) { extras.put(key, v); return this; }
+            public void putParcelable(String key, Object v) { extras.put(key, v); }
+            public int getIntExtra(String key, int fallback) {
+                return extras.containsKey(key) ? (int) extras.get(key) : fallback;
+            }
+            public String getStringExtra(String key) { return (String) extras.get(key); }
+            public <T> T getParcelableExtra(String key, Class<T> type) { return type.cast(extras.get(key)); }
+            @SuppressWarnings("unchecked")
+            public <T> T getParcelableExtra(String key) { return (T) extras.get(key); }
+        }""",
+    "android/content/IntentSender": """
+        public class IntentSender {
+            public final Context context;
+            public final Intent target;
+            public IntentSender(Context c, Intent i) { context = c; target = i; }
+            public boolean isExplicit() { return target.component != null; }
+        }""",
+    "android/net/ConnectivityManager": """
+        import android.content.Context;
+        public class ConnectivityManager {
+            public boolean isActiveNetworkMetered() {
+                if (Context.connection.equals("refused")) throw new SecurityException();
+                return Context.connection.equals("metered");
+            }
+        }""",
+    "android/net/Uri": "public class Uri { public static Uri parse(String s) { return new Uri(); } }",
+    "android/os/Build": """
+        public class Build {
+            public static class VERSION { public static int SDK_INT; }
+            public static class VERSION_CODES { public static final int S = 31, TIRAMISU = 33; }
+        }""",
+    "android/provider/Settings": """
+        public class Settings {
+            public static final String ACTION_MANAGE_UNKNOWN_APP_SOURCES = "unknown_sources";
+        }""",
+    "android/util/Log": """
+        public class Log {
+            public static void i(String tag, String text) { io.github.jstar269.nakagawa.LauncherActivity.logged(); }
+            public static void e(String tag, String text, Throwable error) {}
+        }""",
+    "android/content/pm/Signature": """
+        public class Signature {
+            private final String cert;
+            public Signature(String cert) { this.cert = cert; }
+            @Override public boolean equals(Object o) {
+                return o instanceof Signature && ((Signature) o).cert.equals(cert);
+            }
+            @Override public int hashCode() { return cert.hashCode(); }
+        }""",
+    "android/content/pm/PackageInfo": """
+        public class PackageInfo {
+            public String packageName = "nakagawa";
+            public SigningInfo signingInfo = new SigningInfo("release");
+            public static class SigningInfo {
+                private final Signature[] signers;
+                public SigningInfo(String... certs) {
+                    signers = java.util.Arrays.stream(certs).map(Signature::new).toArray(Signature[]::new);
+                }
+                public Signature[] getApkContentsSigners() { return signers; }
+            }
+        }""",
+    "android/content/pm/PackageManager": """
+        public class PackageManager {
+            public static final int GET_SIGNING_CERTIFICATES = 1;
+            public static class NameNotFoundException extends Exception {}
+            /** What the downloaded file is: this app's own release, or the difference under test. */
+            public static String file = "";
+            public PackageInfo getPackageArchiveInfo(String path, int flags) {
+                PackageInfo info = new PackageInfo();
+                if (file.equals("unreadable")) return null;
+                if (file.equals("other-app")) info.packageName = "other";
+                if (file.equals("other-key")) info.signingInfo = new PackageInfo.SigningInfo("debug");
+                if (file.equals("extra-key")) info.signingInfo = new PackageInfo.SigningInfo("release", "debug");
+                if (file.equals("unsigned")) info.signingInfo = new PackageInfo.SigningInfo();
+                if (file.equals("no-signing-info")) info.signingInfo = null;
+                return info;
+            }
+            public PackageInfo getPackageInfo(String name, int flags) throws NameNotFoundException {
+                return new PackageInfo();
+            }
+            public static boolean allowInstalls = true;
+            public boolean canRequestPackageInstalls() { return allowInstalls; }
+            public PackageInstaller getPackageInstaller() { return new PackageInstaller(); }
+        }""",
+    "android/content/pm/PackageInstaller": """
+        import android.content.*;
+        import java.io.*;
+        public class PackageInstaller {
+            public static final String EXTRA_STATUS = "status", EXTRA_STATUS_MESSAGE = "message",
+                EXTRA_SESSION_ID = "session";
+            public static final int STATUS_PENDING_USER_ACTION = -1, STATUS_SUCCESS = 0,
+                STATUS_FAILURE = 1, STATUS_FAILURE_BLOCKED = 2, STATUS_FAILURE_ABORTED = 3;
+            /** The one answer Android gives after its prompt, or MIN_VALUE for the usual one. */
+            public static int answer = Integer.MIN_VALUE;
+            public static boolean asks;
+            public static boolean stale, silent, explicit, abandoned;
+            public static int commits;
+            public int createSession(SessionParams params) throws IOException { return 21; }
+            public Session openSession(int id) throws IOException { return new Session(); }
+            public void abandonSession(int id) { abandoned = true; }
+            public static class SessionParams {
+                public static final int MODE_FULL_INSTALL = 1, USER_ACTION_REQUIRED = 1;
+                public SessionParams(int mode) {}
+                public void setAppPackageName(String name) {}
+                public void setRequireUserAction(int action) {}
+            }
+            public static class Session implements AutoCloseable {
+                public OutputStream openWrite(String name, long offset, long size) throws IOException {
+                    return new ByteArrayOutputStream();
+                }
+                public void fsync(OutputStream out) throws IOException {}
+                public void commit(IntentSender sender) {
+                    commits++;
+                    explicit = sender.isExplicit();
+                    if (silent) return;   // Android never answers
+                    if (asks) {
+                        sender.target.putParcelable(Intent.EXTRA_INTENT, new Intent("confirm"));
+                        deliver(sender, 21, STATUS_PENDING_USER_ACTION);
+                    }
+                    if (answer != Integer.MIN_VALUE) { deliver(sender, 21, answer); return; }
+                    if (stale) deliver(sender, 20, STATUS_SUCCESS);
+                    deliver(sender, 21, stale ? STATUS_FAILURE_ABORTED : STATUS_SUCCESS);
+                }
+                private void deliver(IntentSender sender, int id, int status) {
+                    sender.context.deliver(sender.target.putExtra(EXTRA_SESSION_ID, id)
+                        .putExtra(EXTRA_STATUS, status));
+                }
+                public void close() {}
+            }
+        }""",
+    "io/github/jstar269/nakagawa/LauncherActivity": """
+        import android.content.*;
+        import android.content.pm.PackageManager;
+        public class LauncherActivity extends Context {
+            private static final LauncherActivity window = new LauncherActivity();
+            public static LauncherActivity current() { return connection.equals("closed") ? null : window; }
+            public boolean isFinishing() { return ui.equals("finishing"); }
+            public PackageManager getPackageManager() { return new PackageManager(); }
+            public String getPackageName() { return "nakagawa"; }
+            /** The UI thread takes what it is given at once, later ("busy": the probe runs it then;
+                "ends": Install's log line runs it, right after the wait), after the window closed, or
+                with a first page that Android refuses only after Install's wait ("slow"). */
+            public static String ui = "";
+            public static Runnable waiting;
+            public static void logged() {
+                if (!ui.equals("ends") || waiting == null) return;
+                Runnable r = waiting;
+                waiting = null;
+                r.run();
+            }
+            public void runOnUiThread(Runnable r) {
+                if (ui.equals("busy") || ui.equals("ends")) { waiting = r; return; }
+                if (ui.equals("closed")) connection = "closed";
+                if (!ui.equals("slow")) { r.run(); return; }
+                new Thread(r).start();
+                new Thread(() -> {
+                    try { Thread.sleep(600); } catch (InterruptedException e) { throw new AssertionError(e); }
+                    slowPage.countDown();
+                }).start();
+            }
+        }""",
+    "io/github/jstar269/nakagawa/NakagawaHost": """
+        class NakagawaHost { static final String TAG = "Nakagawa"; }""",
+    "io/github/jstar269/nakagawa/AppUpdateProbe": """
+        import android.content.Context;
+        import android.content.pm.PackageInstaller;
+        import android.content.pm.PackageManager;
+        import android.os.Build;
+        import java.lang.reflect.Method;
+        public class AppUpdateProbe {
+            public static void main(String[] args) throws Exception {
+                Build.VERSION.SDK_INT = Integer.parseInt(args[0]);
+                String mode = args[3];
+                if (mode.startsWith("connection=")) {
+                    Context.connection = mode.substring("connection=".length());
+                    System.out.println("may_charge=" + AppUpdate.connectionMayCharge());
+                    return;
+                }
+                PackageInstaller.stale = mode.equals("stale");
+                PackageInstaller.silent = mode.equals("silent");
+                PackageManager.allowInstalls = !mode.startsWith("permission");
+                if (mode.startsWith("file-")) PackageManager.file = mode.substring(5);
+                if (mode.startsWith("answer-")) {
+                    PackageInstaller.asks = true;
+                    PackageInstaller.answer = Integer.parseInt(mode.substring(7));
+                }
+                Context.refusedPages = mode.equals("permission-one-page") || mode.equals("permission-slow") ? 1
+                    : mode.equals("permission-no-page") ? 2 : 0;
+                AppUpdate.answerTimeoutMillis = 200;
+                AppUpdate.pageTimeoutMillis = 200;
+                if (mode.startsWith("permission-")) LauncherActivity.ui = mode.substring("permission-".length());
+                if (LauncherActivity.ui.equals("slow")) Context.slowPage = new java.util.concurrent.CountDownLatch(1);
+                Method install = AppUpdate.class.getDeclaredMethods()[0];
+                for (Method method : AppUpdate.class.getDeclaredMethods()) {
+                    if (method.getName().equals("install")) install = method;
+                }
+                Object result = install.getParameterCount() == 1 ? install.invoke(null, args[1])
+                    : install.invoke(null, args[1], args[2]);
+                if (LauncherActivity.waiting != null) LauncherActivity.waiting.run();
+                String line = String.format("result=%d commits=%d explicit=%s abandoned=%s", result,
+                    PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
+                if (mode.startsWith("permission") || mode.startsWith("answer-")) line += " pages=" + Context.openedPages;
+                if (mode.equals("silent")) {
+                    // A second Install in the same process starts a new attempt.
+                    PackageInstaller.silent = false;
+                    PackageInstaller.abandoned = false;
+                    line += " then=" + install.invoke(null, args[1], args[2]);
+                }
+                System.out.println(line);
+            }
+        }""",
+}
+
+
+class AndroidAppUpdateTests(unittest.TestCase):
+    """Run the real installer worker with scripted bytes and platform callbacks on a host JVM."""
+
+    work: Path
+    java: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        javac = shutil.which("javac") or shutil.which(
+            "javac", path=str(Path(os.environ.get("JAVA_HOME", "")) / "bin"))
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent))
+        scratch = tempfile.TemporaryDirectory(prefix="nk-app-update-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.work = Path(scratch.name)
+        classes = cls.work / "classes"
+        sources = [ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java"]
+        for name, body in _APP_UPDATE_STUBS.items():
+            path = cls.work / (name + ".java")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"package {name.rsplit('/', 1)[0].replace('/', '.')};\n{body}",
+                            encoding="utf-8")
+            sources.append(path)
+        compiled = subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8", *map(str, sources)],
+                                  capture_output=True, text=True, timeout=90)
+        if compiled.returncode:
+            raise AssertionError(compiled.stderr)
+        cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.AppUpdateProbe"]
+
+    def _install(self, sdk: int, request: str, replace: bool = False) -> str:
+        apk = self.work / "update.apk"
+        apk.write_bytes(b"authenticated APK" * 8192)
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        if replace:
+            apk.write_bytes(b"substituted APK!!" * 8192)
+        if request == "missing":
+            apk.unlink()
+        return subprocess.run([*self.java, str(sdk), str(apk), digest, request],
+                              check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+
+    def test_status_is_private_and_belongs_to_the_active_session(self) -> None:
+        for sdk in (29, 32, 33, 36):
+            with self.subTest(sdk=sdk):
+                self.assertEqual(self._install(sdk, "stale"),
+                                 "result=3 commits=1 explicit=true abandoned=false")
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml")
+        receivers = manifest.findall("./application/receiver")
+        fields = "{http://schemas.android.com/apk/res/android}"
+        private_receiver = [r for r in receivers if r.get(fields + "name") == ".AppUpdate$StatusReceiver"]
+        self.assertEqual(len(private_receiver), 1)
+        self.assertEqual(private_receiver[0].get(fields + "exported"), "false")
+        self.assertIsNone(private_receiver[0].find("intent-filter"))
+
+    def test_download_asks_unless_android_says_the_connection_is_free(self) -> None:
+        """#5103: only Android's own "not metered" skips the question before an update download. A
+        metered connection asks, and so does one Android can't tell about: no launcher window, no
+        connectivity service, or a refused call."""
+        for connection, asks in (("free", "false"), ("metered", "true"), ("none", "true"),
+                                 ("refused", "true"), ("closed", "true")):
+            with self.subTest(connection=connection):
+                self.assertEqual(self._install(29, f"connection={connection}"), f"may_charge={asks}")
+
+    def test_no_answer_from_android_ends_the_attempt(self) -> None:
+        """#5381 review: Android may never answer (the player leaves its prompt without choosing).
+        Install gives up, abandons the session so a late confirmation installs nothing, and a
+        second Install in the same process starts afresh."""
+        self.assertEqual(self._install(29, "silent"),
+                         "result=4 commits=1 explicit=true abandoned=true then=0")
+
+    def test_a_missing_permission_page_does_not_stop_the_app(self) -> None:
+        """#5381 review: Android does not promise the "Install unknown apps" page exists. The
+        app's own page is asked for first, then the list of all apps; with neither, Install
+        reports a refusal instead of stopping the app."""
+        self.assertEqual(self._install(29, "permission"),
+                         "result=1 commits=0 explicit=false abandoned=false pages=1")
+        self.assertEqual(self._install(29, "permission-one-page"),
+                         "result=1 commits=0 explicit=false abandoned=false pages=1")
+        self.assertEqual(self._install(29, "permission-no-page"),
+                         "result=4 commits=0 explicit=false abandoned=false pages=0")
+
+    def test_a_permission_page_never_opens_late(self) -> None:
+        """Install gave up on a UI thread that was too busy to open the page: none opens after that,
+        not even at the moment the wait ends. The player is doing something else by then. Nor does
+        one open for a launcher window that has closed or is closing."""
+        for ui in ("busy", "ends", "closed", "finishing"):
+            with self.subTest(ui=ui):
+                self.assertEqual(self._install(29, f"permission-{ui}"),
+                                 "result=4 commits=0 explicit=false abandoned=false pages=0")
+
+    def test_install_waits_for_a_permission_page_that_is_opening(self) -> None:
+        """Android took longer than the wait to refuse the first page. The second one opens, and
+        Install says so, instead of a refusal with a page on the screen."""
+        self.assertEqual(self._install(29, "permission-slow"),
+                         "result=1 commits=0 explicit=false abandoned=false pages=1")
+
+    def test_a_file_that_is_not_this_app_never_reaches_android(self) -> None:
+        """Another app, another certificate, one more signer, or no signature to compare: Install
+        says the file is not this app, and opens no session for it."""
+        for other in ("other-app", "other-key", "extra-key", "unsigned", "no-signing-info", "unreadable"):
+            with self.subTest(file=other):
+                self.assertEqual(self._install(30, f"file-{other}"),
+                                 "result=2 commits=0 explicit=false abandoned=false")
+
+    def test_android_asks_and_its_answer_is_the_result(self) -> None:
+        """Android's prompt opens once, and only its success is an install: declined (3) keeps the
+        download for another try, and any other answer is a refusal."""
+        for status, result, abandoned in ((0, 0, "false"), (3, 3, "false"), (1, 4, "true"), (2, 4, "true")):
+            for sdk in (30, 36):
+                with self.subTest(status=status, sdk=sdk):
+                    self.assertEqual(self._install(sdk, f"answer-{status}"),
+                                     f"result={result} commits=1 explicit=true abandoned={abandoned} pages=1")
+
+    def test_changed_download_is_abandoned_before_commit(self) -> None:
+        apk = self.work / "update.apk"
+        self.assertEqual(self._install(29, "normal", replace=True),
+                         "result=6 commits=0 explicit=false abandoned=true")
+        self.assertFalse(apk.exists())
+        self.assertEqual(self._install(29, "file-unreadable", replace=True),
+                         "result=6 commits=0 explicit=false abandoned=false")
+        self.assertFalse(apk.exists())
+        for request, result in (("answer-3", 3), ("permission", 1)):
+            self.assertIn(f"result={result} ", self._install(29, request))
+            self.assertEqual(apk.read_bytes(), b"authenticated APK" * 8192)
+        self.assertIn("result=0 commits=1", self._install(29, "normal"))
+
+    def test_missing_download_starts_no_session(self) -> None:
+        self.assertEqual(self._install(29, "missing"),
+                         "result=7 commits=0 explicit=false abandoned=false")
+
+
 class AndroidTitleLibraryTests(unittest.TestCase):
     """TitleActivity loads a library the APK ships, or one built in the app's files folder, and
     nothing else (TitleLibrary.java, #360). The rule is plain Java, run here with the host JDK."""
@@ -7317,6 +8699,20 @@ class AndroidBundledDemoTests(unittest.TestCase):
     gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
     cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
     docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+
+    def test_the_reviewer_exports_an_importable_showcase_disc(self) -> None:
+        # player_game_takes_android_package excludes the bundled showcase IDs.
+        from nk_core.synthetic_disc_ids import SYNTHETIC_TEST_DISC_IDS
+
+        guide = self.docs.partition("## Try the free showcase demo")[2].partition("\n## ")[0]
+        match = re.search(r"build-package (TEST\d{5}) --target android --android-apk", guide)
+        self.assertIsNotNone(match)
+        assert match is not None
+        disc = match.group(1)
+        self.assertIn(disc, SYNTHETIC_TEST_DISC_IDS)
+        self.assertNotIn(disc, self._demo_discs().values())
+        self.assertIn(f'"{disc}.iso", "{disc}"', guide)
+        self.assertIn(f"{disc}.nkandroid", guide)
 
     def test_native_build_maps_host_paths_before_creating_targets(self) -> None:
         """ELF stripping leaves source locations in diagnostic strings."""
@@ -7863,6 +9259,7 @@ _TITLE_STICK_JNI = r"""
 #define JNIEXPORT
 #define JNICALL
 #define JNI_OK 0
+#define JNI_EDETACHED (-2)
 #define JNI_VERSION_1_6 0x00010006
 typedef int32_t jint;
 typedef void *jclass;
@@ -9025,6 +10422,18 @@ class AndroidPageAlignmentCheckTests(unittest.TestCase):
             self.assertEqual(len(result.failures), 1, result.errors)
             self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no zipalign", result.failures[0][1])
 
+    def test_release_check_rejects_the_picker_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in (("classes2.dex", b"PickerTest"), ("classes.dex", b"ExportProvider"),
+                               ("AndroidManifest.xml", "nakagawa.test.exports".encode("utf-16le")),
+                               ("lib/arm64-v8a/libmain.so", b"ANDROID_FOCUS"), ("assets/game.nkandroid", b"export")):
+                with self.subTest(name):
+                    apk = _fake_apk(Path(tmp) / "app.apk", {name: data})
+                    result, _ = _run_alignment_case(AndroidApkPageAlignmentTests,
+                                                    "test_no_picker_fixture_in_the_apk",
+                                                    {ANDROID_ALIGNMENT_APK: str(apk)})
+                    self.assertEqual(len(result.failures), 1)
+
     def test_the_release_guide_requires_the_apk_check(self) -> None:
         """The guide's release command runs the APK class in required mode, so a missing APK or tool,
         or an APK with no arm64 library, fails it instead of passing with skips."""
@@ -9099,6 +10508,20 @@ class AndroidApkPageAlignmentTests(unittest.TestCase):
     def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
         _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
+
+    def test_no_picker_fixture_in_the_apk(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        with zipfile.ZipFile(apk) as archive:
+            for entry in archive.infolist():
+                name = entry.filename
+                self.assertFalse(name.endswith(".nkandroid"), name)
+                if name == "AndroidManifest.xml" or name.endswith(".dex"):
+                    data = archive.read(entry)
+                    for marker in ("PickerTest", "ExportProvider", "nakagawa.test.exports"):
+                        for encoding in ("ascii", "utf-16le"):
+                            self.assertFalse(marker.encode(encoding) in data, f"{marker} in {name}")
+                if name.endswith("/libmain.so"):
+                    self.assertFalse(b"ANDROID_FOCUS" in archive.read(entry), name)
 
     def test_the_apk_passes_zipalign_with_16_kb_pages(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
@@ -9186,8 +10609,8 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
             entries = [(rule.tag, rule.get("domain"), rule.get("path")) for rule in sections[0]]
             self.assertCountEqual(entries, [("exclude", domain, ".") for domain in domains], section)
         # The store text promises exactly this.
-        self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
-                      (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
+        self.assertIn("The app never uploads your games, packages or saves. Android's own backup and device "
+                      "transfer leave them out too", (self.STORE / "full_description.txt").read_text(encoding="utf-8"))
 
     def test_game_mode_allows_no_system_intervention(self) -> None:
         application = self._manifest().find("application")
@@ -9265,8 +10688,12 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertIsNone(denial.search(text))
                 if path.name in ("full_description.txt", "100999.txt"):
-                    self.assertIn("Offline by default", text)
                     self.assertRegex(text, r"Online play and Local play\b.*\boff until you turn them on")
+                if path.name == "100999.txt":
+                    self.assertIn("Offline by default", text)
+                if path.name == "full_description.txt":
+                    self.assertIn("Update checks, news and cover art also use the network. Each is off until you turn "
+                                  "it on. The app downloads an update or the cheat database only when you ask.", text)
 
     def test_the_store_images_have_the_stores_sizes(self) -> None:
         for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
@@ -9674,6 +11101,7 @@ _PERMISSIONS_5103 = frozenset({
     "android.permission.WAKE_LOCK",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.ACCESS_LOCAL_NETWORK",
+    "android.permission.ACCESS_NETWORK_STATE",
 })
 
 _PERMISSION_PROBE = """
@@ -9891,7 +11319,7 @@ _HANDHELD_LANDSCAPE_PROBE = """
     }
 
     /** The device the stand-ins below describe. */
-    static boolean sPad, sStick, sTelephony;
+    static boolean sTelephony;
     static int sWidthDp;
     static int[] sHomes = {};
 
@@ -9899,7 +11327,10 @@ _HANDHELD_LANDSCAPE_PROBE = """
         static Resources getSystem() { return new Resources(); }
         Configuration getConfiguration() { return new Configuration(); }
     }
-    static final class Configuration { int smallestScreenWidthDp = sWidthDp; }
+    static final class Configuration {
+        static final int UI_MODE_TYPE_TELEVISION = 4;
+        int smallestScreenWidthDp = sWidthDp;
+    }
     static final class Log { static void i(String tag, String text) { } }
     static final String TAG = "";
     static final class Intent {
@@ -9939,18 +11370,43 @@ _HANDHELD_LANDSCAPE_PROBE = """
             return found;
         }
     }
-    /** One device with buttons and no stick, one with a stick and no buttons, and the pad. */
-    static final class InputDevice {
-        static final int SOURCE_GAMEPAD = 1, SOURCE_JOYSTICK = 2;
-        final boolean pad, stick;
-        InputDevice(boolean pad, boolean stick) { this.pad = pad; this.stick = stick; }
-        static int[] getDeviceIds() { return new int[] {7, 8}; }
-        static InputDevice getDevice(int id) { return id == 7 ? null : new InputDevice(sPad, sStick); }
-        boolean supportsSource(int source) { return source == SOURCE_GAMEPAD ? pad : stick; }
+    // Android InputDevice and Handle controller actions. AOSP EventHub uses device.internal
+    // or, by default, marks USB and Bluetooth pads external even at startup.
+    static final class KeyEvent {
+        static final int KEYCODE_BUTTON_A = 96, KEYCODE_BUTTON_B = 97, KEYCODE_BUTTON_X = 99,
+                KEYCODE_BUTTON_Y = 100;
     }
-    static final class Activity {
-        final java.util.List<Integer> asked = new java.util.ArrayList<>();
+    static final class InputDevice {
+        static final int SOURCE_GAMEPAD = 0x401, SOURCE_JOYSTICK = 0x1000010, SOURCE_DPAD = 0x201;
+        static InputDevice[] devices;
+        final int sources, key;
+        final boolean external, virtual;
+        InputDevice(int sources, int key, boolean external, boolean virtual) {
+            this.sources = sources;
+            this.key = key;
+            this.external = external;
+            this.virtual = virtual;
+        }
+        static void setPad(boolean pad, boolean stick) {
+            int sources = (pad ? SOURCE_GAMEPAD : 0) | (stick ? SOURCE_JOYSTICK : 0);
+            devices = new InputDevice[] {null, new InputDevice(sources, KeyEvent.KEYCODE_BUTTON_A, false, false)};
+        }
+        static int[] getDeviceIds() { return java.util.stream.IntStream.range(0, devices.length).toArray(); }
+        static InputDevice getDevice(int id) { return devices[id]; }
+        boolean supportsSource(int source) { return (sources & source) == source; }
+        boolean isExternal() { return external; }
+        boolean isVirtual() { return virtual; }
+        boolean[] hasKeys(int... keys) {
+            boolean[] found = new boolean[keys.length];
+            for (int i = 0; i < keys.length; ++i) found[i] = keys[i] == key;
+            return found;
+        }
+    }
+    static class Context {
         PackageManager getPackageManager() { return new PackageManager(); }
+    }
+    static final class Activity extends Context {
+        final java.util.List<Integer> asked = new java.util.ArrayList<>();
         void setRequestedOrientation(int orientation) { asked.add(orientation); }
     }
 
@@ -9960,8 +11416,7 @@ _HANDHELD_LANDSCAPE_PROBE = """
      */
     static void ask(String device, int want, boolean pad, boolean stick, boolean telephony, int widthDp,
                     int... homes) {
-        sPad = pad;
-        sStick = stick;
+        InputDevice.setPad(pad, stick);
         sTelephony = telephony;
         sWidthDp = widthDp;
         sHomes = homes;
@@ -9973,8 +11428,7 @@ _HANDHELD_LANDSCAPE_PROBE = """
             throw new AssertionError(device + ": held " + held + ", asked for " + activity.asked);
         }
         // A pad connected or removed later never changes the answer.
-        sPad = !pad;
-        sStick = !stick;
+        InputDevice.setPad(!pad, !stick);
         if (holdHandheldLandscape(new Activity()) != held) throw new AssertionError(device + ": a later pad");
     }
 
@@ -9983,7 +11437,34 @@ _HANDHELD_LANDSCAPE_PROBE = """
         if (got != want) throw new AssertionError(device + ": " + got + ", want " + want);
     }
 
+    static void form(String want, int mode, boolean leanback, InputDevice... devices) {
+        InputDevice.devices = devices;
+        String got = deviceForm(mode, leanback, false, true);
+        if (!want.equals(got)) throw new AssertionError("got " + got + ", want " + want);
+    }
+
     public static void main(String[] args) {
+        int pad = InputDevice.SOURCE_GAMEPAD, stick = InputDevice.SOURCE_JOYSTICK, dpad = InputDevice.SOURCE_DPAD;
+        int a = KeyEvent.KEYCODE_BUTTON_A;
+        InputDevice builtIn = new InputDevice(pad | stick, a, false, false);
+        InputDevice attached = new InputDevice(pad | stick, a, true, false);
+        form("touch", 1, false);
+        form("touch", 1, false, attached);
+        form("touch", 1, false, new InputDevice(pad | dpad, a, true, false));
+        form("touch", 1, false, new InputDevice(pad | stick, a, false, true));
+        form("touch", 1, false, new InputDevice(pad | dpad, 0, false, false));
+        form("touch", 1, false, new InputDevice(pad, a, false, false), new InputDevice(stick, a, false, false));
+        form("touch", 1, false, new InputDevice(dpad, a, false, false));
+        form("tv", 4, false, builtIn);
+        form("tv", 1, true, builtIn);
+        form("handheld", 1, false, null, attached, builtIn);
+        if (!deviceForm(1, false, false, false).equals("touch")) throw new AssertionError("no touch screen");
+        // A Retroid Pocket Duo's own pad reads as external: the landscape it is held in tells.
+        InputDevice.devices = new InputDevice[] {attached};
+        if (!deviceForm(1, false, true, true).equals("handheld")) throw new AssertionError("held one way up");
+        if (!deviceForm(4, false, true, true).equals("tv")) throw new AssertionError("a TV with a landscape home");
+        form("handheld", 1, false, new InputDevice(pad | dpad, KeyEvent.KEYCODE_BUTTON_Y, false, false));
+
         final int turns = -1, landscape = 0, portrait = 1, nosensor = 5, sensorLandscape = 6,
                 reverse = 8, fullUser = 13, userLandscape = 11;
         // Measured on a Retroid Pocket Duo: its home screen, and the maker's second one.
@@ -10042,7 +11523,9 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
                  "    private static final int LARGE_SCREEN_DP = 600;\n"
                  "    private static Integer sHandheldLandscape;\n"
                  + "".join(_java_method(host, name) for name in (
-                     "    static int handheldLandscape(", "    static synchronized boolean holdHandheldLandscape(",
+                     "    static int handheldLandscape(", "    static synchronized int deviceLandscape(",
+                     "    static String deviceForm(",
+                     "    static boolean holdHandheldLandscape(",
                      "    private static int[] systemHomes(", "    private static boolean hasGamepad()"))
                  + _HANDHELD_LANDSCAPE_PROBE)
         self.assertIn("    private static final int LARGE_SCREEN_DP = 600;", host)
@@ -10066,9 +11549,50 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
         self.assertIn("if (!NakagawaHost.holdHandheldLandscape(this)) "
                       "super.setOrientationBis(w, h, resizable, hint);", launcher)
 
+    def test_a_game_starts_in_the_direction_its_device_is_held_in(self) -> None:
+        """#6103: Android turns the screen to the manifest entry's orientation before the game's
+        process exists, so a handheld needs an entry that names its one landscape: with the
+        sensor's, the picture could start upside down. The launcher picks the entry, compiled and
+        run with the host JDK, and the manifest says the matching orientation for each."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        title = (self.JAVA / "TitleActivity.java").read_text(encoding="utf-8")
+        probe = ("class ActivityInfo { static final int SCREEN_ORIENTATION_LANDSCAPE = 0,"
+                 " SCREEN_ORIENTATION_REVERSE_LANDSCAPE = 8; }\nclass TitleActivity {\n"
+                 + _java_method(title, "    public static final class Landscape extends TitleActivity ")
+                 + _java_method(title, "    public static final class ReverseLandscape extends TitleActivity ")
+                 + _java_method(title, "    static Class<? extends TitleActivity> entry(")
+                 + "    public static void main(String[] args) {\n        for (String value : args) {\n"
+                 "            System.out.println(entry(Integer.parseInt(value)).getName());\n        }\n    }\n}\n")
+        with tempfile.TemporaryDirectory(prefix="title-entry-") as directory:
+            source = Path(directory) / "TitleActivity.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            entries = subprocess.run([java, "-cp", directory, "TitleActivity", "0", "8", "-1"], check=True,
+                                     capture_output=True, text=True, timeout=60).stdout.split()
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml").getroot()
+        declared = {str(activity.get(ANDROID_NS + "name")): dict(activity.attrib)
+                    for activity in manifest.iter("activity")}
+        self.assertEqual([declared["." + name][ANDROID_NS + "screenOrientation"] for name in entries],
+                         ["landscape", "reverseLandscape", "fullUser"])
+        # Otherwise each entry is the same activity: its process, one instance, private, and the
+        # changes it handles without a restart.
+        differs = (ANDROID_NS + "name", ANDROID_NS + "screenOrientation")
+        same = [{key: value for key, value in declared["." + name].items() if key not in differs}
+                for name in entries]
+        self.assertEqual(same[0], same[2])
+        self.assertEqual(same[1], same[2])
+        launcher = (self.JAVA / "LauncherActivity.java").read_text(encoding="utf-8")
+        start = _java_method(launcher, "    public static boolean startTitle(")
+        self.assertIn("TitleActivity.entry(NakagawaHost.deviceLandscape(launcher))", start)
+
     def test_the_decision_is_made_once_from_the_systems_home_screens(self) -> None:
         host = (self.JAVA / "NakagawaHost.java").read_text(encoding="utf-8")
-        hold = _java_method(host, "    static synchronized boolean holdHandheldLandscape(")
+        hold = _java_method(host, "    static synchronized int deviceLandscape(")
         self.assertEqual(host.count("sHandheldLandscape = "), 1)
         self.assertLess(hold.index("if (sHandheldLandscape == null) {"), hold.index("sHandheldLandscape = "))
         homes = _java_method(host, "    private static int[] systemHomes(")

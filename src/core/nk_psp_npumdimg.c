@@ -41,7 +41,7 @@
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #endif
 
 #include <stdio.h>
@@ -618,7 +618,7 @@ int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
 #if defined(_WIN32) || defined(_WIN64)
 static int npumdimg_wide(const char *path, wchar_t *out, int cap)
 {
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, cap) > 0;
+    return nk_win32_path(path, out, cap);
 }
 #endif
 

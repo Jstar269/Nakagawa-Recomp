@@ -797,6 +797,29 @@ def verify_runtime_binding(
     return errors
 
 
+def verify_packaged_components(package_dir: Path, manifest_path: Path, spdx_path: Path) -> list[str]:
+    """Compare SPDX 2.3 with optional files and site media in the finished layout."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        packages = json.loads(spdx_path.read_text(encoding="utf-8")).get("packages") or []
+        listed = {package.get("SPDXID") for package in packages}
+        absent = generate_sbom.components_left_out(manifest, package_dir)
+    except Exception as exc:
+        return [f"Failed to compare the package's components with the SPDX 2.3 SBOM {spdx_path}: {exc}"]
+    errors = []
+    for component in manifest.get("components", []):
+        path = str(component.get("source_path", ""))
+        if not path or not (path.startswith("docs/media/") or component.get("relationship") == "OPTIONAL_DEPENDENCY_OF"):
+            continue
+        named, held = f"SPDXRef-comp-{component['id']}" in listed, component["id"] not in absent
+        code = "SBOM_MEDIA" if path.startswith("docs/media/") else "SBOM_COMPONENT"
+        if named and not held:
+            errors.append(f"{code}_NOT_SHIPPED: SPDX 2.3 SBOM lists {path}, which the package leaves out")
+        elif held and not named:
+            errors.append(f"{code}_UNLISTED: the package holds {path}, which the SPDX 2.3 SBOM does not list")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=ROOT / "assets" / "release_manifest.json")
@@ -829,7 +852,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--package-dir", type=Path, default=None,
         help=("The package's bin/ folder: check it against its runtime-manifest.json, then require "
-              "every SBOM given to carry exactly the SHA-256 the manifest records for each executable and DLL"),
+              "every SBOM given to carry exactly the SHA-256 the manifest records for each executable and DLL, "
+              "and the SPDX 2.3 one to list exactly the pictures and clips the package holds"),
     )
     args = parser.parse_args(argv)
     errors = verify_release_locks(
@@ -860,6 +884,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.package_dir is not None:
         errors.extend(verify_runtime_binding(args.package_dir, {
             "SPDX 2.3": args.spdx, "SPDX 3": args.spdx3, "CycloneDX": args.cyclonedx}))
+        if args.spdx:
+            errors.extend(verify_packaged_components(args.package_dir, args.manifest, args.spdx))
     if errors:
         seen = set()
         for err in errors:

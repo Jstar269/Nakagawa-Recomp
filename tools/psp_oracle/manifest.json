@@ -506,8 +506,10 @@
     {
       "id": "PSP-GE-SIGNAL-002",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 296: the cells of PSP-GE-SIGNAL-001 that ended, list calls inside a GE signal handler, and the driver's path for a program compiled for SDK 2.00. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["gsg-setup", "gsg-*-cb", "gsg-*-run", "gsg-*-end", "gsg-*-act", "gsg-teardown", "ge-signal-handlers-done"],
+      "measurement_note": "Measured by one 2026-12-28 (UTC) PSP-3000 launch (boot 461, XMB context) of commit d094600e990b, case ge-signal-handlers: 154 records and the done record, all PASS, acceptance-eligible. One console. Which SIGNAL waits for its handler, which runs on and which pauses the list; what a handler gets, for a program compiled for SDK 2.00 too; what the list calls answer inside a signal handler. docs/HARDWARE_ORACLE.md has the values.",
       "group": "ge",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -10646,6 +10648,24 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-004",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-at3-*"],
+      "measurement_note": "Measured by one 2026-12-23 (UTC) PSP-3000 launch (system software 6.61, pspver recorded as 6.6.1 in the game context; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boot 366, game context entered by one nkctl game-context soft reset, one launch after the transport-write preflight) of commit b68586701, case sas-atrac3: 379 records and the done record, all PASS, acceptance-eligible with 0 blockers.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetVoiceATRAC3", "__sceSasConcatenateATRAC3", "__sceSasUnsetATRAC3", "_sceAtracGetContextAddress", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-atrac3"],
+      "case_ids": ["sas-at3-*"],
+      "invariant": "Project-written ATRAC3 frames are bound to one SAS voice; return values, context words and output samples are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [322],
+      "risk": "low; synthetic audio data and probe-owned buffers only; every frame decodes and no null or unaligned pointer is passed",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-SAS-005",
       "status": "implemented",
       "hardware_evidence": "MEASURED",
@@ -10757,8 +10777,10 @@
     {
       "id": "PSP-AT3-006",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 297: ATRAC3 tracks with a wrong size, a cut header or a frame without sound units, and the second buffer, on tracks built in RAM. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["at3-refusals-*"],
+      "measurement_note": "Measured by one 2026-12-28 (UTC) PSP-3000 launch (boot 462, XMB context) of commit 509c237a3873, case at3-refusals: 385 records and the done record, all PASS, acceptance-eligible. One console. A first piece that ends inside the header is refused with 0x80630011, the data chunk and not the RIFF size sets the length, a frame without sound units fails with 0x80630002, and sceAtracSetLoopNum after the end answers 0x80630021. docs/HARDWARE_ORACLE.md has the values.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -10909,11 +10931,11 @@
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "CAPTURED",
-      "evidence_note": "Built as the fixed-shape case 160 Media Engine boundary stream over synthetic AVC access units. Captured by one PSP-3000 launch on 2026-12-26 of commit a45e344a5fce, case vcodec-words, on boot 414 in the game context: 977 records, 96 PASS and 881 SKIP. The decoder refused the made-up pictures (0x80628001), so the run is not acceptance-eligible. docs/HARDWARE_ORACLE.md has the answers and words of the set-up calls.",
+      "evidence_note": "Case 160 now builds small Main profile pictures. The revised stream has not run on a PSP. Earlier all-PCM stream: Captured by one PSP-3000 launch on 2026-12-26 of commit a45e344a5fce, case vcodec-words, on boot 414 in the game context: 977 records, 96 PASS and 881 SKIP. The decoder refused the made-up pictures (0x80628001), so the run is not acceptance-eligible. docs/HARDWARE_ORACLE.md has the answers and words of the set-up calls.",
       "group": "media",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
-      "apis": ["sceVideocodecOpen", "sceVideocodecGetEDRAM", "sceVideocodecInit", "sceVideocodecSetMemory", "sceVideocodecDecode", "sceMpegBaseCscInit", "sceMpegBaseCscAvc", "sceMpegbase_0530BE4E", "sceAudiocodecCheckNeedMem"],
+      "apis": ["sceVideocodecOpen", "sceVideocodecGetEDRAM", "sceVideocodecInit", "sceVideocodecSetMemory", "sceVideocodecDecode", "sceVideocodecStop", "sceVideocodecReleaseEDRAM", "sceVideocodecDelete", "sceMpegBaseCscInit", "sceMpegBaseCscAvc", "sceMpegbase_0530BE4E", "sceAudiocodecCheckNeedMem"],
       "diagnostic_case_ids": ["vcodec-words"],
       "case_ids": ["vc-*", "vcodec-words-done"],
       "invariant": "Synthetic AVC input and zero-filled contexts produce a fixed-shape record stream; raw Media Engine values are observations and remain unmeasured.",
@@ -10970,7 +10992,7 @@
       "case_ids": ["savedata-timing-*", "gamedata-*", "netconf-*", "sharing-*"],
       "invariant": "Each dialog timing and wrong-state call has a fixed-shape record and bounded status polling; no network join or setting change is performed.",
       "issues": [1386],
-      "risk": "POWER RISK; a netconf or gamedata install dialog still RUNNING at the poll cap left PSPLink silent and needed a power cycle (boots 204 and 206); run only with the owner present. Cleanup is restricted to the probe-owned directory",
+      "risk": "POWER RISK; a netconf or gamedata install dialog still RUNNING at the poll cap left PSPLink silent and needed a power cycle (boots 204 and 206); run only with the owner present. This case can call ShutdownStart while netconf is RUNNING. On boot 276 (early case 189) that call never returned and the PSP powered itself off. Cleanup is restricted to the probe-owned directory",
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
@@ -10986,39 +11008,47 @@
       "case_ids": ["sharing-*", "netconf-*"],
       "invariant": "Each game sharing and netconf timing and wrong-state call has a fixed-shape record, written to host0 as soon as its cell ends, and bounded status polling; the probe makes no connect, join, create or scan call, answers no dialog, changes no setting and runs no savedata or gamedata install dialog. After a stuck dialog every later dialog cell is SKIP 5, and each group's net teardown still runs on every path that ran its setup, as in case 161, with each call's return recorded (NOT_RUN until measured).",
       "issues": [1386],
-      "risk": "POWER RISK; case 161's netconf dialog stayed RUNNING to the poll cap on boot 204 and PSPLink then went silent until the owner power-cycled the console, after a teardown that completed and the done record (its gamedata install dialog did the same on boot 206 with no net module loaded); case 166 runs that netconf cell last and expects it to stick the same way, so the console is expected to need a power cycle after this case either way. RADIO: the game sharing dialog is expected to start the PSP's ad hoc radio (2.4 GHz) on its own, and may offer 256 project pattern bytes named NKORACL to a nearby PSP in receive mode until it is shut down or the console is power-cycled; the netconf dialog may scan for access points. No connect call is made and no dialog is answered, so nothing is sent to an access point or any server. Run only with the owner present, in the game context, with the WLAN switch on",
+      "risk": "POWER RISK; case 161's netconf dialog stayed RUNNING to the poll cap on boot 204 and PSPLink then went silent until the owner power-cycled the console, after a teardown that completed and the done record (its gamedata install dialog did the same on boot 206 with no net module loaded); case 166 runs that netconf cell last and expects it to stick the same way, so the console is expected to need a power cycle after this case either way. This case can call ShutdownStart while netconf is RUNNING. On boot 276 (early case 189) that call never returned and the PSP powered itself off. RADIO: the game sharing dialog is expected to start the PSP's ad hoc radio (2.4 GHz) on its own, and may offer 256 project pattern bytes named NKORACL to a nearby PSP in receive mode until it is shut down or the console is power-cycled; the netconf dialog may scan for access points. No connect call is made and no dialog is answered, so nothing is sent to an access point or any server. Run only with the owner present, in the game context, with the WLAN switch on",
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset, as case 161 was captured; the WLAN switch on (the probe does not read it, so the owner records its position; with it off the net setup and dialog cells record only what the PSP returns then); one hle-utility-netconf-sharing launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch, and nothing is retried on that boot; a PSPLink soft reset or Nakagawa Link reset before the next launch only after a run that ended with no stuck dialog, followed by the game-context entry again"
     },
     {
       "id": "PSP-HLE-UTILITY-DIALOG-003",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 189, ATTENDED: the netconf dialog (action 0, connect to an access point) alone, with no game sharing dialog before it, dismissed by hand by a person at the console, so the run can reach FINISHED and ShutdownStart is made in that state. Never run on a console; no hardware run is cited. Unattended, the same block and calls stayed RUNNING to the poll cap on boot 204 (PSP-HLE-UTILITY-DIALOG-001).",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#psp-hle-utility-dialog-003-and-004-captures-2026-12-01",
+      "evidence_cases": [
+        "netconf-*"
+      ],
+      "measurement_note": "Boot 278, 2026-12-01 UTC, PSP-3000, system software 6.61 (operator-declared), PSPLink v3.2.1 (firmware word 0x06060110), ARK-5 5.2.0 with cIPL (operator-declared), the WLAN switch on, game context, commit 52732dfa8 (branch oracle/psp-night-20261130), whose dialog section of probe_hle_measure.c differs from this tree's only in that it draws a frame under the dialog: case 189, 4 records and the done record, all PASS, acceptance-eligible. The owner pressed Circle (Back) in the dialog. INIT at vblank 0, RUNNING 44, FINISHED 185, SHUTDOWN 186, NONE 188; the common result word (+0x1c) read 1; ShutdownStart returned 0 at FINISHED and 0x80110001 at SHUTDOWN and at NONE. One console, one run, action 0 (an access point).",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_utility_attended_netconf.prx",
       "apis": ["sceUtilityNetconfInitStart", "sceUtilityNetconfGetStatus", "sceUtilityNetconfUpdate", "sceUtilityNetconfShutdownStart"],
       "diagnostic_case_ids": ["hle-utility-attended-netconf"],
       "case_ids": ["netconf-*"],
-      "invariant": "One netconf dialog from InitStart back to NONE, polled every vblank within a 90-second attended window, with every status change and its vblank, Update(1) while RUNNING, the first ShutdownStart in each status reached with its return and the status before and after, and the common result word; the net setup and teardown are case 161's records. The probe presses nothing and makes no connect, join, create or scan call (NOT_RUN until measured).",
+      "invariant": "One netconf dialog from InitStart back to NONE, polled every vblank within a 90-second attended window, with every status change and its vblank, Update(1) while RUNNING, the first ShutdownStart in each status reached with its return and the status before and after, and the common result word; the net setup and teardown are case 161's records. The probe presses nothing and makes no connect, join, create or scan call.",
       "issues": [1386],
-      "risk": "ATTENDED, POWER RISK: needs a person at the console to dismiss the netconf dialog with its Back or Cancel button (Circle or Cross, whichever the dialog shows) within about a minute of it appearing, and to touch nothing else; a dialog still up when the 90-second window ends stays up, and that boot then needs a power cycle (boot 204). RADIO: the WLAN switch on; the netconf dialog may scan for access points while it is up. No connect call is made and nothing is selected, so nothing is sent to an access point or any server",
+      "risk": "ATTENDED, POWER RISK: needs a person at the console to dismiss the netconf dialog with its Back or Cancel button (Circle or Cross, whichever the dialog shows) within about a minute of it appearing, and to touch nothing else; a dialog still up when the 90-second window ends stays up, and that boot then needs a power cycle (boot 204). RADIO: the WLAN switch on; the netconf dialog may scan for access points while it is up. No connect call is made and nothing is selected, so nothing is sent to an access point or any server. ShutdownStart while netconf was RUNNING never returned on boot 276 and the console powered itself off. This attended case skips ShutdownStart while RUNNING",
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; the WLAN switch on; a person at the console for the whole launch; one hle-utility-attended-netconf launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
     },
     {
       "id": "PSP-HLE-UTILITY-DIALOG-004",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 190, ATTENDED: the game sharing dialog alone, dismissed by hand by a person at the console, so the run can reach FINISHED and ShutdownStart is made in that state. Never run on a console; no hardware run is cited. Unattended, case 166's game sharing dialog stayed RUNNING to the poll cap on boot 211 (PSP-HLE-UTILITY-DIALOG-002, not acceptance-eligible).",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#psp-hle-utility-dialog-003-and-004-captures-2026-12-01",
+      "evidence_cases": [
+        "sharing-*"
+      ],
+      "measurement_note": "Boot 280, 2026-12-01 UTC, PSP-3000, system software 6.61 (operator-declared), PSPLink v3.2.1 (firmware word 0x06060110), ARK-5 5.2.0 with cIPL (operator-declared), the WLAN switch on, game context, commit 52732dfa8 (branch oracle/psp-night-20261130), whose dialog section of probe_hle_measure.c differs from this tree's only in that it draws a frame under the dialog: case 190, 4 records and the done record, all PASS, acceptance-eligible. The owner pressed Circle as the dialog appeared, and the dialog showed a communication error. INIT at vblank 0, RUNNING 44, FINISHED 150, SHUTDOWN 151, NONE 153; the common result word (+0x1c) and the sharing result word (+0x4c) both read 0x80110703; ShutdownStart returned 0 at FINISHED and 0x80110001 at SHUTDOWN and at NONE. One console, one run, no receiver.",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_utility_attended_sharing.prx",
       "apis": ["sceUtilityGameSharingInitStart", "sceUtilityGameSharingGetStatus", "sceUtilityGameSharingUpdate", "sceUtilityGameSharingShutdownStart"],
       "diagnostic_case_ids": ["hle-utility-attended-sharing"],
       "case_ids": ["sharing-*"],
-      "invariant": "One game sharing dialog from InitStart back to NONE, polled every vblank within a 90-second attended window, with every status change and its vblank, Update(1) while RUNNING, the first ShutdownStart in each status reached with its return and the status before and after, and the common and sharing result words; the ad hoc setup and teardown are case 161's records. The probe presses nothing and makes no ad hoc connect, create or join call (NOT_RUN until measured).",
+      "invariant": "One game sharing dialog from InitStart back to NONE, polled every vblank within a 90-second attended window, with every status change and its vblank, Update(1) while RUNNING, the first ShutdownStart in each status reached with its return and the status before and after, and the common and sharing result words; the ad hoc setup and teardown are case 161's records. The probe presses nothing and makes no ad hoc connect, create or join call.",
       "issues": [1386],
-      "risk": "ATTENDED, POWER RISK: needs a person at the console to dismiss the game sharing dialog with its Back or Cancel button (Circle or Cross, whichever the dialog shows) within about a minute of it appearing, and to touch nothing else; a dialog still up when the 90-second window ends stays up, and that boot then needs a power cycle (boot 211). RADIO: the WLAN switch on; the game sharing dialog starts the PSP's ad hoc radio (2.4 GHz) on its own and may offer 256 project pattern bytes named NKORACL to a nearby PSP in receive mode until it is dismissed. Nothing is sent to an access point or any server",
+      "risk": "ATTENDED, POWER RISK: needs a person at the console to dismiss the game sharing dialog with its Back or Cancel button (Circle or Cross, whichever the dialog shows) within about a minute of it appearing, and to touch nothing else; a dialog still up when the 90-second window ends stays up, and that boot then needs a power cycle (boot 211). RADIO: the WLAN switch on; the game sharing dialog starts the PSP's ad hoc radio (2.4 GHz) on its own and may offer 256 project pattern bytes named NKORACL to a nearby PSP in receive mode until it is dismissed. Nothing is sent to an access point or any server. ShutdownStart while netconf was RUNNING never returned on boot 276 and the console powered itself off. This attended case skips ShutdownStart while RUNNING",
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; the WLAN switch on; a person at the console for the whole launch; one hle-utility-attended-sharing launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
     },
     {
@@ -11034,7 +11064,7 @@
       "case_ids": ["gamedata-*"],
       "invariant": "One gamedata install dialog from InitStart back to NONE, polled every vblank within a 90-second attended window, with every status change and its vblank, Update(1) while RUNNING, the first ShutdownStart in each status reached with its return and the status before and after, and the common result word and progress; it runs only with no disc and no directory of its name, and the cleanup removes only that directory. The probe presses nothing (NOT_RUN until measured).",
       "issues": [1386],
-      "risk": "ATTENDED, POWER RISK: needs a person at the console to dismiss the gamedata install dialog with its Back or Cancel button (Circle or Cross, whichever the dialog shows) within about a minute of it appearing, and to touch nothing else; a dialog still up when the 90-second window ends stays up, and that boot then needs a power cycle (boot 206). No radio use; no UMD in the drive. Cleanup is restricted to the probe-owned directory",
+      "risk": "ATTENDED, POWER RISK: needs a person at the console to dismiss the gamedata install dialog with its Back or Cancel button (Circle or Cross, whichever the dialog shows) within about a minute of it appearing, and to touch nothing else; a dialog still up when the 90-second window ends stays up, and that boot then needs a power cycle (boot 206). No radio use; no UMD in the drive. Cleanup is restricted to the probe-owned directory. ShutdownStart while netconf was RUNNING never returned on boot 276 and the console powered itself off. This attended case skips ShutdownStart while RUNNING",
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; no UMD in the drive; a person at the console for the whole launch; one hle-utility-attended-gamedata launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
     },
     {
@@ -12039,8 +12069,8 @@
     {
       "id": "PSP-IO-TIMES-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 299. How long the Memory Stick and the flash take to answer reads, writes and the other file calls, and what other threads can do meanwhile. No run is recorded.",
+      "hardware_evidence": "CAPTURED",
+      "evidence_note": "Case 299. The 2026-12-28 report on #6092 gives 44 records from the menu on one PSP-3000 with one card. It gives no runner verdict or disc times. See docs/HARDWARE_ORACLE.md.",
       "group": "io",
       "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
       "prx": "io_times.prx",
@@ -12212,6 +12242,22 @@
       "invariant": "Time all five groups, with transfers last at 222/111 MHz and restore the clocks.",
       "issues": [6092],
       "risk": "Game context only. Skip drawing during scanout.",
+      "reset": "one launch per boot"
+    },
+    {
+      "id": "PSP-MPEG-FEED-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Case 263 has no PSP result. Case 262 on boot 416 measured the movie format only.",
+      "group": "media",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_mpeg_feed.prx",
+      "apis": ["sceMpegInit", "sceMpegFinish", "sceMpegQueryMemSize", "sceMpegRingbufferQueryMemSize", "sceMpegRingbufferConstruct", "sceMpegRingbufferDestruct", "sceMpegCreate", "sceMpegDelete", "sceMpegRingbufferPut", "sceMpegRingbufferAvailableSize", "sceMpegQueryStreamOffset", "sceMpegQueryStreamSize", "sceMpegRegistStream", "sceMpegUnRegistStream", "sceMpegMallocAvcEsBuf", "sceMpegFreeAvcEsBuf", "sceMpegInitAu", "sceMpegGetAvcAu", "sceMpegAvcDecodeMode", "sceMpegAvcDecode", "sceMpegAvcDecodeStop"],
+      "diagnostic_case_ids": ["hle-mpeg-feed"],
+      "case_ids": ["mf-*", "hle-mpeg-feed-done"],
+      "invariant": "Record short and empty puts, refills, dry getters and the last picture before and after drain.",
+      "issues": [286],
+      "risk": "A library call can hang. Later calls are skipped after a timeout.",
       "reset": "one launch per boot"
     },
     {

@@ -11,6 +11,7 @@ import json
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,9 +133,11 @@ class SemanticOutputTests(unittest.TestCase):
                 compiler_compare._compiler_wrapper(["--_compiler-wrapper", "--compiler", "cc", "--", *arguments])
         self.assertEqual([call.args[0][1:].count("-fuse-ld=lld") for call in popen.call_args_list], [1, 1, 0])
 
-    def test_the_shell_s_complaint_about_the_quoted_wrapper_is_left_out(self) -> None:
-        text = "cosim: OK\n/bin/sh: 1: python -I compiler_compare.py --_compiler-wrapper --compiler /x/gcc --: not found\n"
-        self.assertEqual(compiler_compare._normalise_semantic_output(text, Path("unused")), "cosim: OK\n")
+    def test_a_result_without_a_final_newline_counts_even_before_a_diagnostic(self) -> None:
+        diagnostic = "/bin/sh: 1: python -I compiler_compare.py --_compiler-wrapper --compiler /x/gcc --: not found"
+        first, second = (compiler_compare._semantic_digest([("cosim", result + diagnostic)], Path("unused"))
+                         for result in ("acc=0x00000001", "acc=0xdeadbeef"))
+        self.assertNotEqual(first, second)
 
     def _wrap(self, work: Path, code: str) -> subprocess.CompletedProcess[str]:
         # A stand-in compiler: the wrapper's `--compiler` is Python, and its first argument the code.
@@ -330,7 +333,7 @@ class FakeToolchain:
 
     def workloads(self, compiler_path: str, make: str, python: str, settings: dict[str, str],
                   perf_dir: Path, build_prefix: Path, *,
-                  env: dict[str, str]) -> dict[str, Any]:
+                  env: dict[str, str], repeats: int = 3) -> dict[str, Any]:
         del make, python, env
         self.events.append("runtime-workloads")
         self.workload_calls.append({
@@ -348,6 +351,8 @@ class FakeToolchain:
                 "name": "audio", "targets": ["audio-selftest"],
                 "status": self.workload_status, "duration_s": 1.25,
                 "summary": "build/perf/audio/perf.json", "output": "fake workload output",
+                "samples": [{"result_sha256": "a" * 64, "cpu_s": None, "wall_s": 0.01,
+                             "aot_instruction_count": None, "interpreter_instructions": 0}] * repeats,
             }],
         }
 
@@ -901,6 +906,21 @@ class CompilerCompareTests(unittest.TestCase):
 
     def test_matching_stable_hashes_across_toolchains_pass_the_run(self) -> None:
         self.assertEqual(self.run_main("gcc,clang"), 0)
+
+    def test_workload_result_or_instruction_count_difference_fails_the_run(self) -> None:
+        for field, value in (("result_sha256", "b" * 64), ("aot_instruction_count", 0),
+                             ("interpreter_instructions", 1)):
+            def workloads(*args, field=field, value=value, **kwargs):
+                result = self.fake.workloads(*args, **kwargs)
+                if "clang" in args[0]:
+                    for sample in result["workloads"][0]["samples"]:
+                        sample[field] = value
+                return result
+
+            with self.subTest(field=field), mock.patch.object(compiler_compare, "_workload_measurements", workloads):
+                self.assertEqual(self.run_main("gcc,clang"), 1)
+                report = json.loads((self.output / "compiler_compare.json").read_text())
+                self.assertEqual(report["semantic_hash_comparison"]["status"], "DIFFERENT")
 
     def test_report_validator_ties_the_measured_status_to_hash_stability(self) -> None:
         report = self.compare()
@@ -1529,7 +1549,7 @@ class CompilerCompareTests(unittest.TestCase):
 
 
 class RuntimeWorkloadRunnerTests(unittest.TestCase):
-    def _run_with_matrix(self, matrix: dict[str, Any] | None, captured: list[dict[str, Any]]):
+    def _run_with_matrix(self, matrix: dict[str, Any] | None, captured: list[dict[str, Any]], status: int = 0):
         def fake_run(command: list[str], *, env: dict[str, str], **_kwargs):
             output_dir = Path(command[command.index("--output") + 1])
             captured.append({
@@ -1541,19 +1561,36 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
             if matrix is not None:
                 output_dir.mkdir(parents=True, exist_ok=True)
                 (output_dir / "benchmark.json").write_text(json.dumps(matrix), encoding="utf-8")
-            return compiler_compare.Outcome(0, "fake runner output\n", 0.1)
+            return compiler_compare.Outcome(status, "fake runner output\n", 0.1)
 
         return fake_run
 
     @staticmethod
     def _matrix() -> dict[str, Any]:
+        import run_perf_benchmarks as bench
         return {
             "schema": compiler_compare.PERF_SCHEMA,
             "runs": [{
-                "name": "audio", "targets": ["audio-selftest"], "status": "PASS",
+                "name": name, "targets": list(targets), "status": "PASS",
                 "duration_s": 1.25, "summary": "build/perf/audio/perf.json", "output": "PASS",
-            }],
+                "samples": [{"result_sha256": "a" * 64, "cpu_s": 0.01, "wall_s": 0.02,
+                             "aot_instruction_count": None, "interpreter_instructions": None}] * 3,
+            } for name, targets in bench.WORKLOADS],
         }
+
+    def test_a_matrix_with_a_sample_or_a_workload_missing_fails(self) -> None:
+        short, fewer = self._matrix(), self._matrix()
+        short["runs"][0]["samples"] = short["runs"][0]["samples"][:2]
+        del fewer["runs"][-1]
+        for matrix, detail in ((short, "incomplete runtime samples"), (fewer, "incomplete workload matrix")):
+            with self.subTest(detail), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.object(compiler_compare, "_run", self._run_with_matrix(matrix, [])):
+                result = compiler_compare._workload_measurements(
+                    "gcc", "make", sys.executable,
+                    {"CFLAGS": "-O2", "LDFLAGS": "-lm", "RECOMP_CC_IS_CLANG_OVERRIDE": "", "LINKER_SELECTION": ""},
+                    Path(temp) / "perf", Path(temp) / "build", env={})
+                self.assertEqual(result["status"], compiler_compare.GATE_FAIL)
+                self.assertIn(detail, result["detail"])
 
     def test_runtime_matrix_inherits_compiler_flags_and_keeps_workload_times(self) -> None:
         captured: list[dict[str, Any]] = []
@@ -1572,6 +1609,8 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
                 )
         self.assertEqual(result["status"], compiler_compare.GATE_PASS)
         self.assertEqual(result["workloads"][0]["duration_s"], 1.25)
+        self.assertEqual(len(result["workloads"][0]["samples"]), 3)
+        self.assertIn("--runtime-repeats", captured[0]["command"])
         self.assertEqual(captured[0]["cc"], "C:/msys64/ucrt64/bin/clang.exe")
         self.assertIn("-fuse-ld=lld", captured[0]["ldflags"])
         self.assertIn("-fno-fast-math", captured[0]["cflags"])
@@ -1581,6 +1620,7 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
                      if value == "--make-arg"]
         self.assertIn("CC=C:/msys64/ucrt64/bin/clang.exe", make_args)
         self.assertIn("LDFLAGS=-lm -fuse-ld=lld", make_args)
+        self.assertIn("PERF_AOT_INSTRUCTIONS=1", make_args)
 
     def test_missing_runtime_matrix_report_fails_with_its_reason(self) -> None:
         captured: list[dict[str, Any]] = []
@@ -1599,6 +1639,150 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
         self.assertEqual(result["status"], compiler_compare.GATE_FAIL)
         self.assertIn("benchmark report absent", result["detail"])
         self.assertEqual(result["workloads"], [])
+
+    def test_an_incomplete_benchmark_run_is_no_measurement(self) -> None:
+        """A run that ended with an error, one without a workload, and one with too few samples."""
+        without = self._matrix()
+        del without["runs"][1]
+        short = self._matrix()
+        short["runs"][0]["samples"] = short["runs"][0]["samples"][:2]
+        for matrix, status, reason in (
+                (self._matrix(), 1, "incomplete workload matrix or runner exit 1"),
+                (without, 0, "incomplete workload matrix or runner exit 0"),
+                (short, 0, f"{short['runs'][0]['name']}: incomplete runtime samples")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.object(compiler_compare, "_run", self._run_with_matrix(matrix, [], status)):
+                result = compiler_compare._workload_measurements(
+                    "gcc", "make", sys.executable, {"CFLAGS": "-O0", "LDFLAGS": "-lm"},
+                    Path(temp) / "perf", Path(temp) / "perf-build", env={"PATH": "fake"})
+                self.assertEqual((result["status"], result["detail"]), (compiler_compare.GATE_FAIL, reason))
+
+
+class WorkloadRuntimeTests(unittest.TestCase):
+    def test_both_audio_links_honor_lld(self) -> None:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: needs Make")
+        with tempfile.TemporaryDirectory() as scratch:
+            for target in ("audio-selftest", "audio-resampler-bench"):
+                command = [make, "-n", "-f", "mk/selftests.mk", f"BUILD_ROOT={Path(scratch).as_posix()}", "CC=gcc",
+                           "LDFLAGS=-fuse-ld=lld", target]
+                recipe = subprocess.check_output(command, cwd=compiler_compare.ROOT, text=True)
+                self.assertIn("-fuse-ld=lld", recipe.split(), target)
+
+    def test_host_address_and_pass_times_change_but_guest_results_must_match(self) -> None:
+        import run_perf_benchmarks as bench
+
+        def output(name, text):
+            child = mock.Mock(return_value=subprocess.CompletedProcess([], 0, text, ""))
+            return bench._workload_output(name, bench.ROOT, child)
+
+        for name, first, second in (("cosim", "SR_HOST=0x0x12345678", "SR_HOST=0x0x98765432"),
+                                    ("psmf-media", "[h264 @ 0x519000000a80]", "[h264 @ 0x519000000f80]"),
+                                    ("audio", "starved_ms=49.1", "starved_ms=51.8"),
+                                    ("audio", "starved_ns=42 expected=42", "starved_ns=54 expected=54"),
+                                    ("audio-resampler", "passes_ns=12,34", "passes_ns=23,45")):
+            expected = output(name, "hash=12 " + first)
+            self.assertEqual(expected, output(name, "hash=12 " + second))
+            self.assertNotEqual(expected, output(name, "hash=13 " + first))
+
+    def test_bad_repeat_invalidates_the_matrix(self) -> None:
+        import run_perf_benchmarks as bench
+        from test_perf_summary_diff import summary
+
+        for fault in ("exit", "no summary", "count", "answer"):
+            calls = 0
+
+            def child(command, *, env, fault=fault, **kwargs):
+                nonlocal calls
+                calls += 1
+                problem = fault if calls == 2 else ""
+                data = summary()
+                if problem == "count":
+                    data["guest"]["interpreter_instructions"] += 1
+                if problem != "no summary":
+                    Path(env["SR_PERF_JSON"]).write_text(json.dumps(data))
+                done = subprocess.CompletedProcess(command, int(problem == "exit"),
+                                                   "wrong" if problem == "answer" else "ok", "")
+                return done, 0.01, None
+
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.object(bench, "WORKLOADS", (("audio", ("audio-selftest",)),)), \
+                    mock.patch.object(bench, "_run_one", return_value={"name": "audio", "status": "PASS", "output": ""}), \
+                    mock.patch.object(bench, "_timed_child", child), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(bench.main(["--make", sys.executable, "--output", temp, "--runtime-repeats", "3"]), 1)
+                row = json.loads((Path(temp) / "benchmark.json").read_text())["runs"][0]
+                self.assertEqual(row["status"], "FAIL")
+                self.assertIn("timing failed", row["output"])
+
+    def test_ladder_still_checks_the_guest_word_and_owns_its_environment(self) -> None:
+        import run_perf_benchmarks as bench
+        # tests/fixtures/platform_ladder/generate.py defines the ladder's acceptance markers.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, SR_PERF="1"):
+            root = Path(temp)
+            empty = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(bench, "_timed_child", return_value=(empty, 0.1, None)) as child:
+                with self.assertRaisesRegex(RuntimeError, "runtime evidence omits"):
+                    bench._runtime_sample("platform-ladder-fs", root, root)
+                self.assertNotIn("SR_PERF", child.call_args.kwargs["env"])
+
+    def test_child_cpu_includes_the_finished_process(self) -> None:
+        import run_perf_benchmarks as bench
+        # On Windows this reads GetProcessTimes while the child's handle is still open.
+        done, wall, cpu = bench._timed_child(
+            [sys.executable, "-c", "print(sum(range(10000000)))"], cwd=bench.ROOT, env=os.environ.copy())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "49999995000000")
+        self.assertGreater(wall, 0)
+        self.assertIsNotNone(cpu)
+        assert cpu is not None
+        self.assertGreater(cpu, 0)
+
+    def test_one_slow_build_then_only_the_binary(self) -> None:
+        import run_perf_benchmarks as bench
+        from test_perf_summary_diff import summary
+
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: needs Make")
+        if not shutil.which("gcc"):
+            self.skipTest("TOOLCHAIN_MISSING: needs GCC")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            build = root / "audio"
+            build.mkdir()
+            # The #282 schema in src/rt/perf.c distinguishes a missing census from zero.
+            (root / "child.c").write_text(r"""
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    FILE *f = fopen(getenv("SR_PERF_JSON"), "w");
+    if (!f) return 1;
+    fputs(INPUT, f);
+    return fclose(f);
+}
+""".replace("INPUT", json.dumps(json.dumps(summary()))), encoding="utf-8")
+            recipe = root / "Makefile"
+            # Make runs these lines in sh, or in cmd where Windows has no sh.
+            recipe.write_text(
+                'audio-selftest:\n'
+                '\t@echo gcc >> "$(BUILD_DIR)/calls"\n'
+                '\t@"$(PYTHON)" -c "sum(range(30000000))"\n'
+                '\tgcc "$(BUILD_DIR)/../child.c" -o "$(BUILD_DIR)/audio_selftest"\n'
+                '\tcd "$(BUILD_DIR)" && "./audio_selftest"\n', encoding="utf-8")
+            with mock.patch.object(bench, "WORKLOADS", (("audio", ("audio-selftest",)),)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = bench.main(["--make", make, "--make-arg=-f" + recipe.as_posix(),
+                                     "--output", temp, "--build-prefix", temp, "--runtime-repeats", "3"])
+            self.assertEqual(status, 0)
+            self.assertEqual((build / "calls").read_text().split(), ["gcc"])
+            row = json.loads((root / "benchmark.json").read_text())["runs"][0]
+            self.assertEqual(len(row["samples"]), 3)
+            for sample in row["samples"]:
+                self.assertLess(sample["wall_s"], row["duration_s"] / 2)
+                self.assertIsNotNone(sample["cpu_s"])
+                self.assertIsNone(sample["aot_instruction_count"])
+                self.assertEqual(sample["interpreter_instructions"], 3)
 
 
 class TimingOnlyWorkloadTests(unittest.TestCase):

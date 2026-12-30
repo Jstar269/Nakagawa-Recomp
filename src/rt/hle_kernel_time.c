@@ -26,6 +26,32 @@ static uint32_t h_SetAlarm(CpuState *s) {
     if (A1 == 0u) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
     return sched_alarm_set(A0, A1, A2);
 }
+/* pspautotests threads/alarm/set and refer. The 64-bit clock is a delay from now, as in
+ * sceKernelSetAlarm; the status then gives the time on the system clock at which the alarm
+ * is due. A short status buffer gets each word whose first byte fits. */
+static uint32_t h_SetSysClockAlarm(CpuState *s) {
+    if (!A1 || (A1 & 0x80000000u)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (!A0 || (A0 & 0x80000000u) || !sr_guest_span_readable(A0, 8u))
+        return hle_unmodelled_stop("sceKernelSetSysClockAlarm", "cannot read the clock");
+    uint64_t delay = MEM_R32(A0) | ((uint64_t)MEM_R32(A0 + 4) << 32);
+    return sched_alarm_set(delay, A1, A2);
+}
+
+static uint32_t h_ReferAlarmStatus(CpuState *s) {
+    uint32_t words[5];
+    uint32_t error = sched_alarm_info(A0, words);
+    if (error) return error;
+    if (!A1 || (A1 & 0x80000000u) || !sr_guest_span_readable(A1, 4u))
+        return hle_unmodelled_stop("sceKernelReferAlarmStatus", "cannot read the size");
+    const uint32_t size = MEM_R32(A1);
+    const uint32_t count = size >= 20 ? 5 : (size + 3) / 4;
+    if (!count) return 0;
+    if (!sr_guest_span_writable(A1, count * 4))
+        return hle_unmodelled_stop("sceKernelReferAlarmStatus", "cannot write the status");
+    for (uint32_t i = 0; i < count; ++i) MEM_W32(A1 + i * 4, words[i]);
+    return 0;
+}
+
 static uint32_t h_CancelAlarm(CpuState *s) {
     (void)s;
     return sched_alarm_cancel(A0);
@@ -447,6 +473,8 @@ static uint32_t h_LibcGettimeofday(CpuState *s) {
 
 /* From hle_register_kernel_import_sweep_handlers(). */
 void hle_register_kernel_import_sweep_kernel_time_1(void) {
+    sr_hle_register(0xb2c25152u, "sceKernelSetSysClockAlarm", h_SetSysClockAlarm);
+    sr_hle_register(0xdaa3f564u, "sceKernelReferAlarmStatus", h_ReferAlarmStatus);
     sr_hle_register(0x6652b8ca, "sceKernelSetAlarm", h_SetAlarm);
     sr_hle_register(0xba6b92e2, "sceKernelSysClock2USec", h_SysClock2USec);
     sr_hle_register(0x110dec9au, "sceKernelUSec2SysClock", h_USec2SysClock);

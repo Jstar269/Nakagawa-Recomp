@@ -580,11 +580,12 @@ class RareShapeTests(unittest.TestCase):
     """Rare shapes of code, each translated and in the interpreter (#5961)."""
 
     def _run(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
-             text_words: int | None = None) -> tuple[int, str, dict[str, int]]:
+             text_words: int | None = None, data: tuple[int, int] | None = None
+             ) -> tuple[int, str, dict[str, int]]:
         """A run's exit status, its output and what it printed of the registers."""
         with scratch_dir.TemporaryDirectory(prefix="rare_shape_") as tmp:
             exe, output = boundary._build_depth_probe(
-                words, Path(tmp), codegen_args=codegen_args, text_words=text_words)
+                words, Path(tmp), codegen_args=codegen_args, text_words=text_words, data=data)
             if exe is None:
                 self.fail(f"BUILD_FAILED\n{output}")
             return boundary._run_depth_probe(exe, a0)
@@ -718,16 +719,92 @@ class RareShapeTests(unittest.TestCase):
                     self.assertNotEqual(rc, 0, output)
                     self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
 
+    def _assert_stops_at(self, stop: int, words: tuple[int, ...], text_words: int,
+                         data: tuple[int, int] | None, *modes: tuple[str, ...]) -> None:
+        """F translated (also with each of ``modes``) and in the interpreter ends the run with the
+        same named stop at the same address."""
+        for codegen_args in ((), (_F,), *modes):
+            with self.subTest(codegen_args=codegen_args):
+                rc, output, _fields = self._run(words, 0, codegen_args, text_words, data)
+                self.assertNotEqual(rc, 0, output)
+                self.assertIn(f"result=fetch-boundary fault_pc=0x{stop:08x} ", output)
+                self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
+
+    def test_code_that_runs_off_into_data_or_the_end_stops_by_name(self) -> None:
+        # Translated, F used to return to its caller there, v0 = 0x20, or run on into its later
+        # block behind the data, v0 = 0x7F. The data would give v0 = 0x33 if it ran.
+        data = (boundary._addiu(_V0, 0, 0x33),) * 4
+        for way in _WAYS_OFF:
+            with self.subTest(way):
+                words, text_words, x = _runs_off_the_named_code(way, data)
+                self._assert_stops_at(x, words, text_words,
+                                      ((x - boundary._PROBE_BASE) // 4, len(data)))
+        for name, after in (("the end", ()), ("padding, the end", (_NOP, _NOP))):
+            with self.subTest(name):
+                words, text_words, x = _runs_off_the_named_code("word", after)
+                self._assert_stops_at(x, words, text_words, None)
+        with self.subTest("padding, data"):
+            words, text_words, x = _runs_off_the_named_code("word", (_NOP, _NOP, *data))
+            self._assert_stops_at(x, words, text_words, (text_words + 2, len(data)),
+                                  ("--stack-census",), ("--region-split-threshold=0",),
+                                  ("--state-resume",))
+
+    def test_padding_that_ends_the_code_stops_by_name_where_something_runs_it(self) -> None:
+        # Such padding is a function of its own where a pointer in the data, a call or a jump
+        # names it. It used to return to F's caller, or to F, whatever ran it.
+        pad, load = 0x1028, [boundary._addiu(_V0, 0, 0x20), _NOP]
+        line, jump = load * 3, [boundary._j(pad), _NOP, *load, boundary._jr(_RA), _NOP]
+        call = [boundary._addu(_T9, _RA, 0), boundary._jal(pad), _NOP,
+                boundary._addu(_RA, _T9, 0), boundary._jr(_RA), _NOP]
+        for name, body, pointer in (("line", line, pad), ("jump", jump, pad), ("jump", jump, 0),
+                                    ("call", call, 0)):
+            with self.subTest(name, pointer=pointer):
+                words = boundary._probe_program([*body, _NOP, _NOP, pointer])    # pad at 0x1028
+                text_words = len(words) - 1
+                self._assert_stops_at(pad + 8, words, text_words, (text_words, 1))
+
+    def test_computed_transfers_to_final_nops_stop_at_the_same_word(self) -> None:
+        # #6200. The reference is the fetch boundary in src/rt/guest_interp.c. Omit the
+        # destination too so the interpreter runs the nops even if F hands off to dispatch.
+        # Place .rodata above the null page (SR_PSP_UNMAPPED_END).
+        pad, table = 0x1030, 0x10000
+        base = boundary._i(0x0F, 0, _T0, table >> 16)
+        load = boundary._lw(_T8, 0, _T0)
+        jump = [base, load, boundary._jr(_T8), _NOP]
+        call = [boundary._addu(_T9, _RA, 0), base, load, boundary._jalr(_T8), _NOP,
+                boundary._addu(_RA, _T9, 0), boundary._jr(_RA), _NOP]
+        for name, body, pointers in (
+                ("jr", [*jump, _NOP, _NOP, boundary._jr(_RA), _NOP], (pad,)),
+                ("jalr", call, (pad,)),
+                ("table", [_NOP, _NOP, base, boundary._addiu(_T1, 0, 4),
+                           boundary._addu(_T0, _T0, _T1), load,
+                           boundary._jr(_T8), _NOP], (0x1000, pad + 4))):
+            with self.subTest(transfer=name):
+                text = boundary._probe_program([*body, _NOP, _NOP])
+                data = (table - boundary._PROBE_BASE) // 4
+                words = text + (_NOP,) * (data - len(text)) + pointers
+                self._assert_stops_at(pad + 8, words, len(text), (data, len(pointers)),
+                                      (_F, f"--omit-aot=0x{pointers[-1]:08x}"))
+        # No pointer names the second nop here. Dispatch still misses and interprets it.
+        words = boundary._probe_program([boundary._ori(_T8, 0, 0x1020), boundary._jr(_T8),
+                                         _NOP, _NOP, _NOP])
+        rc, output, _fields = self._run(words, 0)
+        self.assertNotEqual(rc, 0, output)
+        self.assertIn("DISPATCH_MISS_NEW[1]: target=0x00001020", output)
+        self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
+
     def test_a_guest_module_that_runs_off_its_named_sections_stops_as_a_jump_there_does(self) -> None:
         # A build owns only the named code of a guest module, so a `j` out of it stops by name.
         base = 0x2000
         load, leave = boundary._addiu(_V0, 0, 0x20), (boundary._addiu(_V0, _V0, 0x3A), boundary._jr(_RA), _NOP)
         caller = boundary._probe_program([boundary._ori(_T9, 0, base), boundary._jr(_T9), _NOP])
-        for way, named in (("j", (load, boundary._j(base + 0xC), _NOP)), ("word", (load, _NOP)),
-                           ("branch", (load, boundary._i(0x05, 4, 0, -2), _NOP))):
+        for way, named, behind in (
+                ("j", (load, boundary._j(base + 0xC), _NOP), leave), ("word", (load, _NOP), leave),
+                ("branch", (load, boundary._i(0x05, 4, 0, -2), _NOP), leave),
+                ("word, the end", (load, _NOP), ())):
             with self.subTest(way), scratch_dir.TemporaryDirectory(prefix="rare_shape_module_") as tmp:
                 module = Path(tmp) / "module.elf"
-                boundary._write_minimal_elf(module, (*named, *leave), base=base, exported_entries=(base,),
+                boundary._write_minimal_elf(module, (*named, *behind), base=base, exported_entries=(base,),
                                             text_words=len(named))
                 rc, output, _fields = self._run(caller, 0, (f"--extra-elf={module}@0x{base:x}",))
                 self.assertNotEqual(rc, 0, output)

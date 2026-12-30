@@ -511,6 +511,9 @@ uint64_t nk_title_manifest_source_media_hash_count(void);
  * validation starts; NULL (the default) never cancels. */
 typedef bool (*NkTitleManifestCancelFn)(void *user);
 void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void *user);
+/* The same for what the calling thread reads, beside that check: a worker's own Cancel. A
+ * worker sets it before it reads and sets NULL again after. */
+void nk_title_manifest_set_thread_cancel_check(NkTitleManifestCancelFn cancelled, void *user);
 
 /* Build a metadata identity for package status caches. It covers package.json,
  * build-report.json, the declared executable, every artifact in the completion
@@ -580,10 +583,16 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
 
 /* Whether one package of a game (as above) was built from the disc image at iso_path: *matches
  * is true when the image holds the executable and modules the package records. False when there
- * is no package or it records no source media. Read the image afresh before rebuilding. */
+ * is no package or it records no source media. Reads the whole executable and modules afresh, so
+ * never on the thread that draws; a cancelled read is no match. */
 bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
                                                const char *enhancement_package_id,
                                                const char *iso_path, bool *matches);
+
+/* Whether that package records the disc it was built from, so that an image can be checked
+ * against it. Reads package.json, no image. */
+bool nk_title_manifest_aot_package_records_disc(const char *user_data_root, const char *disc_id,
+                                                const char *enhancement_package_id);
 
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
                                      const NkPackageBuildIdentity *b);
@@ -616,6 +625,8 @@ void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
 /* Fail the writes of Import's staging copy with this errno (0 turns it off). */
 extern int nk_title_manifest_test_import_write_error;
+/* Runs before each read of a disc image member that is hashed, on the thread that reads. */
+extern void (*nk_title_manifest_test_media_read)(void);
 /* Advance only the display memo's clock, leaving the file identity intact. */
 extern unsigned nk_title_manifest_test_media_age_seconds;
 /* Runs where the inbox comparison has its result and is about to read every input's

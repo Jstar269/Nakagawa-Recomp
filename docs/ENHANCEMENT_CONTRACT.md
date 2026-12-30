@@ -235,6 +235,37 @@ PSP titles commonly lock physics and animation loops to 30 Hz or 60 Hz VBLANK ti
 - **Guest memory:** A timing transform writes guest memory only where it replaces, at the same place, a value the stock logic itself stores there, with that value's 60 Hz image (section 9.2, "Guest memory written by a timing transform"). Any other write belongs to section 2.3.
 - **RNG Policy for 60 Hz Rescaling:** Frame-rate rescale packages must declare an explicit `rng_policy` (`rescale_probability` or `subtick_30hz`) with its rationale. Under `rescale_probability`, stateless per-update probability thresholds use `probability_per_update_x0.5` ($p_{60} = 0.5\,p_{30}$) so expected events per second remain invariant at 60 Hz, while stateful multi-roll PRNG sequences or coupled physics/particle steps use `gate_30hz` to step on alternate 60 Hz ticks (30 Hz cadence) without altering PRNG state evolution.
 
+#### Future study only — a cycle-exact host loop
+
+The [decision posted on 8 December 2026 UTC](https://github.com/Jstar269/Nakagawa-Recomp/issues/3917#issuecomment-7506289565)
+stands. Build nothing until a game needs it. This adds no package kind, hook or switch.
+A future proposal would need all of the following.
+
+1. Profile one game and revision. Identify the hot loop by a verified symbolic site and the
+   exact instructions, including delay slots. List its entries, exits, possible stops and
+   resume PCs, input bounds and cycle count on each path. Only an explicit Ace opt-in
+   could select a project-authored host routine for that site.
+2. Before the first write or cycle charge, check the site, entry state, entire input, all
+   read and write spans and the time to the next possible stop. Check sizes and address
+   arithmetic for overflow before forming host pointers. Prove access order for aliases,
+   overlap and ring wrap. Rule out unexpected faults, side effects and concurrent changes.
+   If any check is uncertain, run the ordinary translated instructions from the untouched
+   entry state. Never retry a partly written loop.
+3. Prove when control can leave the loop. A pending interrupt, callback or scheduler deadline
+   inside it must see exactly the work done up to that instruction. If that cannot be guaranteed
+   in advance, use translated code from entry. Charging the total at the end would hide a stop.
+4. Run the title's translated loop and the host routine from identical snapshots. Generate random
+   inputs with recorded seeds. Include zero and maximum lengths, malformed and truncated
+   input, overlap in both directions, ring and address wrap, and deadlines before, inside
+   and just after the loop. Check which path ran.
+   At every stop, resume and exit compare PC, all registers (including HI/LO, floating-point
+   and vector state), ordered accesses, every written byte, all untouched memory, exact guest
+   cycles and the order and timing of interrupts, callbacks and wakes. Check refusals too.
+5. Repeat the same workload on the same host. Report elapsed time with and without the routine,
+   including all checks. Require a repeatable gain and no difference in guest results. Compare
+   Authentic generated C and output byte for byte with the unchanged build on the same inputs.
+   Its package key and instruction trace must also stay unchanged.
+
 ---
 
 ## 3. Metadata, Flight Recorder, and Evidence Tracking
@@ -1885,7 +1916,10 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   and `SR_SMART_2D`, which did before the keys existed, are retired, and a run started with either set to anything
   (`off` included) stops at once with one line that names the key, as `SR_GLYPHS` does (section 10.13). Section
   11.3.3 is their entry: admitted, off by default.
-- **What is scaled.** A texture the texture cache decodes, with one level (no mipmaps), after its palette lookup.
+- **What is scaled.** The cache scales decoded textures after palette lookup, including the game's mip chains.
+  It stacks the levels with separate borders, runs xBRZ once and uploads each level at its place in the chain.
+  The game still chooses the level and blend. Each side halves down to one texel. Levels that do not fit
+  this layout use the original sheet (#6074). A write to any level invalidates the whole copy.
   The factor drops for a texture whose scaled side would pass 2048 texels, and a texture that would pass 2048 at 2x
   is not scaled. The image is padded by two texels, repeated or clamped by the texture's wrap mode, so a repeating
   texture tiles without a seam.
@@ -1900,11 +1934,11 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   queues the decoded texels and stores finished copies at a later lookup. The jobs, waiting, running or finished, are
   at most 64 and hold at most 128 MiB of host memory together, whatever the worker count: a job is counted with its
   source, its result and the padded buffers its scale makes while it runs (`nk_tex_scale_job_bytes`; about 34 MiB for
-  the largest copy, 16 MiB), and one job is always accepted, so that copy can be made. Storing a copy is an upload
+  a single 2048 × 2048 result, about 58 MiB for its eight-level chain). Storing a copy is an upload
   on the renderer thread, so at most 8 MiB of copies are stored per present, the first copy of a present always;
   the rest wait in the job table for the next present. Until its copy is stored, or with the job table full, a
   texture is drawn unscaled. Nothing is hidden or skipped.
-- **Budget.** The copies hold at most `SR_TEX_SCALE_BUDGET_MB` of GPU memory. A copy that would not fit first frees
+- **Budget.** All levels count towards the upload limit and `SR_TEX_SCALE_BUDGET_MB`. A copy that would not fit first frees
   copies that no draw has bound for 60 presents (one to two seconds), the longest idle first, until a quarter of the
   budget is spare besides the new copy. Freeing waits for nothing: a freed copy's GPU memory goes once the GPU has
   finished the work already submitted that may sample it (#2623). A texture that has left the texture cache keeps
@@ -1961,6 +1995,9 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   at render scales 1, 4 and 2, the budget's reclamation included: its Ace line carries `texscale` and `smart2d=on`,
   and its first cell checks that the renderer's factor and filter are the line's and that the report names them; its
   replace-only run, whose line carries neither key, sets the retired variables and checks both features stay off.
+  `gpu-mips-selftest` and the `mip-scale` coherence case compare level choice and the full VRAM hash
+  before and after scaling solid colours at 1x and 4x, including a rewrite of level 2 alone.
+  `tex-scale-selftest` compares each level with a separate scale for all four wrap settings.
   `gpu-texscale-mutant` builds a cache that binds a
   copy without its content check (state, serial and hash) and passes only when the rewrite cell fails for that
   reason.
@@ -2622,9 +2659,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   start with one line that names `glyphs=on` and exits 1, as an invalid `SR_NOVBPACE` does, so a script that set it
   is told rather than silently losing the part.
 - **Which draws.** A sprite primitive that maps one texel to one pixel (the smart 2D test of section 10.10, either
-  direction) over a rectangle of whole texels, each side 4 to 64 texels, inside a cached texture that has one level,
-  is not a render target and lies in main RAM, in 4444, 8888 or an indexed 4-bit or 8-bit format. Text drawn as
-  triangles, magnified or minified, from a page in VRAM, with a mip chain, or in 5650, 5551 or a block-compressed
+  direction) over a rectangle of whole texels, each side 4 to 64 texels, inside a cached texture in main RAM
+  that is not a render target, in 4444, 8888 or an indexed 4-bit or 8-bit format. The texture has one level or
+  a mip chain whose constant mode selects level 0 alone. Text drawn as triangles, magnified or minified, from
+  a page in VRAM, with other mip levels in use, or in 5650, 5551 or a block-compressed
   format keeps the game's own picture, byte for byte. The refusals are named: `vram`, `format`, `mip`, `scale`,
   `size`, `empty`, `colour`, `hard_edge`, `downsample` and `memory`, and two that guard callers other than the GE
   path, which has no such formats: `reversed` (a 4-bit buffer with its nibbles swapped, as sceFont keeps one) and
@@ -2739,10 +2777,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   bars of one colour (shallow, steep, four texels and two) and a box shadow draw without a ribbed row or column; the descriptor pool holds a set
   for every image an entry can have; a rewritten page draws its new tile and never the old, also when the rewrite
   misses the bytes the cache's content hash samples, and an unchanged cell keeps its tile; the 48-per-present count; guest memory and
-  the CLUT unchanged; the setting idle at 1x; and the key off byte for byte: one scene drawn in an authentic run, in an
-  Ace run whose line has no `glyphs` key and in one with `glyphs=off` rebuilds and decodes nothing and has one picture
-  hash (the device image and the frame the guest keeps), and with `glyphs=on` it draws rebuilt glyphs and another
-  hash. `ace-selftest` checks the key: its values, that `glyphs=off` formats as the line without it, its place after
+  the CLUT unchanged; the setting idle at 1x; and the key off byte for byte: one scene drawn in an Ace run whose line has
+  no `glyphs` key and in one with `glyphs=off` rebuilds and decodes nothing and has one picture hash (the device image and
+  the frame the guest keeps), and with `glyphs=on` it draws rebuilt glyphs and another hash. An authentic run rebuilds
+  nothing either; its hash is the same at 1x and another above it, because Enhanced filters finer there (section 11.1). `ace-selftest` checks the key: its values, that `glyphs=off` formats as the line without it, its place after
   `ssaa` and `peak` and before `cull`, the stamp's line, the feature words, and the report when the renderer confirms it, names
   it unavailable or never starts; and it starts Ace Mode as a run does with `SR_GLYPHS=on` and checks that the
   process stops with exit 1 and the line that names `glyphs=on`. `gpu-glyph-mutant` removes the content check of a bound tile, keys the tiles on the
@@ -2750,11 +2788,12 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   colour guards, and builds a renderer that ignores the key, each of which must fail its own cell.
   `display-smoke-glyphs` (part of `display-smoke-run`; NOT_RUN without a Vulkan device) runs the whole runtime: a
   guest that draws text for 24 frames through the import calls a game makes, on the turbo clock (`SR_NOVBPACE=1`) and
-  on the deterministic one, at render scale 4. Authentic, a line with no `glyphs` key and `glyphs=off` must be one
-  run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order with their
-  arguments and results, the guest clock, the renderer's readback count and both framebuffers. `glyphs=on` must bind
-  a rebuilt glyph for all 576 sprites, build four tiles (two, and two more when the page's glyphs change places
-  halfway) and change the framebuffers and nothing else on that list.
+  on the deterministic one, at render scales 1 and 4. At 1x Authentic, a line with no `glyphs` key and `glyphs=off`
+  must be one run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order
+  with their arguments and results, the guest clock, the renderer's readback count and both framebuffers. At 4x the
+  last two must be one run, and Authentic may differ from them in VRAM and nothing else on that list, by Enhanced's
+  finer filter. `glyphs=on` at 4x must bind a rebuilt glyph for all 576 sprites, build four tiles (two, and two more
+  when the page's glyphs change places halfway) and change VRAM and nothing else on that list.
 
 ### 10.14. Finer Bezier and Spline Patches
 
@@ -3119,13 +3158,17 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
 - **What the guest reads.** Depth crosses to and from guest memory at 16 bits. An upload of guest depth stores step /
   65535, the value a draw at that step stores (`depth_unorm`), so a draw at that step passes EQUAL against it. A
   readback rounds each value to the nearest step (`depth_texel`), as the 16-bit attachment's conversion does. The
-  step stored at a pixel is the same with the key on and off: a test whose answer the key changes compares two
-  values of one step, and the value it keeps lies in that step either way, while a draw the lean passes writes no
+  step a 2D draw stores at a pixel is the same with the key on and off: a test whose answer the key changes compares
+  two values of one step, and the value it keeps lies in that step either way, while a draw the lean passes writes no
   depth. So a depth readback, depth read as a texture through guest memory, and the software renderer when a draw
   falls back to it see the same 16-bit depth, except for a value near half way between two steps: Vulkan leaves the
   precision of a 16-bit attachment's conversion to the driver, so such a value may land in the other step with the
   key off (lavapipe stores 17/32 of a step as the lower step), while `depth_texel` rounds it to the nearest. The
-  colour is what changes.
+  colour is what changes. A 3D draw's step can change too. With the key off a vertex's depth keeps 16 significant bits
+  at each step of the transform, as on the PSP (#5691). The key compares the part that cuts off, so with it on a
+  vertex keeps its whole depth (`g_ge_whole_depth`), in `ge.c`, the motion tap and `psp_tnl.vert` alike. With the
+  usual depth scale of half the range the two lay at most 2 steps apart in 20 million random camera depths. A larger
+  scale widens that.
 - **The software renderer** (`src/rt/ge.c`) keeps its 16-bit depth. It is the PSP's model and the renderer of the
   fallback paths, so a frame it draws z-fights as on the PSP; this feature is a property of the Vulkan renderer's host
   buffer.
@@ -3691,7 +3734,7 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   that meets one leaves out what its squares cover. Where a horizontal line meets a vertical one, both are the PSP's
   pixels, and its own rule can draw the corner's twice. A shorter step inside a curve is part of the curve's strip.
 - **Lines that keep the PSP's pixels.** By state, a line drawn for something other than its picture: a clear-mode line
-  and an antialiased one (both `ge.c`'s), one that writes no colour or only some channels (a depth-only line), a blend
+  and an antialiased one, one that writes no colour or only some channels (a depth-only line), a blend
   that keeps the destination, a stencil or colour test, a texture in VRAM (a copy of drawn pixels), and a texture with
   one linear and one nearest filter. By the line: one that draws at most one pixel and has nothing that goes on from it
   (a plotted pixel), one with an end more than 4096 pixels off, and one whose depth leaves 16 bits.
@@ -3754,6 +3797,16 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   linear sprite or triangle the value moves by up to 0.375 of the step between neighbouring texels, and a minified
   nearest sprite can return a different texel. The exception is the left and top edge pixels of a clamped primitive
   (next bullet): there the top-left device sample lies in the clamped band, so the readback returns the PSP's value.
+- Above 1x, a through-mode sprite can reach out to its snapped corner to close a gap with a triangle.
+  The triangle must face away from the sprite and its edge must span the full side. This also works for a
+  rectangle drawn as two triangles. Only consecutive triangles before or after the sprite in the same Vulkan
+  batch qualify. Triangle vertices never move. The sprite keeps every 1x pixel. In the added strip, even a
+  top-left sample in the next pixel can now show the sprite instead of the background.
+  Gaps across batches, partial matches, rebuilt glyphs and projected draws stay open. A strip too narrow
+  to put a sprite at its far end in a different pixel also stays as drawn. An existing overlap can stay.
+  At 2x a triangle ending at 10.5 and a sprite starting there both need sample 10.25 if the triangle
+  keeps its edge and the sprite keeps its first readback sample. The software renderer draws at 1x.
+  `sprite-scaled` counts hits in both orders at 1x, 2x, 3x and 4x and scales the ring vertices for 2.5x.
 - At the edges of an axis-aligned through-mode primitive (a sprite, or a strip or quad drawn as screen-aligned
   rectangles, flipped or not), no device pixel samples outside the texture range the primitive's 1x pixel centres
   cover. Those centres follow the rasteriser's top-left rule. A device pixel in the outer part of an edge pixel shows
@@ -3773,11 +3826,26 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   - A sprite that samples a render target at device resolution (a screen copy) is clamped the same way, so the copy's
     one-pixel border shows the guest-pixel sample instead of the upscaled detail.
 
+Enhanced filters finer than a PSP above 1x, with no key of its own. A PSP, and Authentic at every render scale, blends two
+texels in sixteenths of the distance between them; so does Enhanced at 1x. In Enhanced above 1x the card blends at the
+pixel's own place, so a small texture shown very large is a smooth gradient and not 16 steps (`exact-modes` in
+`gpu-coherence-selftest`; the renderer asks `psp_exact` in `ge_gpu.c`, and the host twin asks for its own scale). This is an
+exception to the rule above: it moves the picture off the 1x picture's steps, by less than a sixteenth of the difference of
+the two texels each way. The guest can read it: a readback returns the top-left device sample, which holds the
+finer blend. Its off switches are 1x and Authentic. The color test compares the PSP's texel in either mode.
+Textures whose mip levels share a sheet keep the PSP's sixteenths even above 1x and with Texture filtering on.
+
+Enhanced does not cut a smooth vertex colour above 1x, with no key of its own. A PSP, and Authentic at every render scale, cuts it to
+whole steps of 255; so does Enhanced at 1x. Above 1x Enhanced keeps the fraction, because a texture function that doubles the
+colour would show every other step alone (`colour-modes` in `gpu-coherence-selftest`; `psp_exact` in `ge_gpu.c`). This is an
+exception to the rule above: a channel can end up to two steps above the cut one, and a readback returns it. Its off
+switches are 1x and Authentic.
+
 Render targets keep the render scale when a later draw reads them as textures, when the read is one the renderer can
 bind directly: the same pixel format as the target, not swizzled, mipmapping not active, the target's own buffer width
 (or a buffer width of 0; for a target in main RAM only when the texture is as wide as that buffer) and a pixel-aligned
 address. Then the draw samples the target's image at the render scale, on the PSP's sample lattice in guest texels:
-linear filtering, in sixteenths of a guest texel, blends the device texels there, so an effect drawn into a smaller buffer and sampled back with linear filtering (a bloom or glow pass) keeps
+linear filtering, in sixteenths of a guest texel (finer in Enhanced, as above), blends the device texels there, so an effect drawn into a smaller buffer and sampled back with linear filtering (a bloom or glow pass) keeps
 its detail (`rtt-scale` in `gpu-coherence-selftest`). Nearest filtering takes each guest texel's centre, as the PSP
 does, so it shows one device texel per guest texel. The texture's own width and height bound the read: each texel index
 is clamped or wrapped at them, as the GE does, not at the target image's edge, so a texture inside a larger target never
@@ -4511,9 +4579,9 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   Texture readbacks and render-to-texture results are unchanged: a render target is never a page, and a page in VRAM
   is never read. The feature adds no renderer readback. With the key off or missing, and in an authentic run, every
   glyph branch sits behind one switch that stays 0, and `gpu-glyph-selftest` shows the picture of a scene is the same
-  byte for byte authentic, with no key and with `glyphs=off`, and differs with `glyphs=on`. `display-smoke-glyphs`
-  shows the same of a whole run on the turbo and the deterministic clock, registers, memory, calls, guest clock and
-  readback count included (section 10.13).
+  byte for byte with no key and with `glyphs=off`, at 1x authentic too, and differs with `glyphs=on`.
+  `display-smoke-glyphs` shows the same of a whole run on the turbo and the deterministic clock, registers, memory,
+  calls, guest clock and readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
   most 48 per present (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
   first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged,
@@ -5041,10 +5109,11 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
   ways section 10.20 lists for each depth test: z-fighting surfaces show the nearer one, a draw that writes no depth
   with LEQUAL or GEQUAL can pass about a quarter step behind, and further on a steep surface, an EQUAL pass on a
   different surface can fail, and a coplanar surface that writes depth can speckle.
-- **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes do not:
-  the step stored at every pixel is the one the 16-bit buffer stores (section 10.20).
-- **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way. A depth
-  readback, and depth read through guest memory, is unchanged.
+- **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes of 2D
+  draws do not: the step stored at every pixel is the one the 16-bit buffer stores. Those of 3D draws can be some
+  steps apart (section 10.20).
+- **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way, and so do a
+  depth readback and depth read through guest memory where a 3D draw wrote it.
 - **Timing:** unchanged. The GE timing model (`SR_GE_TIMING=1`) charges depth-tested spans whatever the host
   buffer's format. The larger buffer and its readbacks are host GPU time and memory (section 10.20).
 - **I/O speed:** unchanged.

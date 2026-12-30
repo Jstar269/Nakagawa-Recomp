@@ -1855,7 +1855,7 @@ typedef struct SrModuleCode {
 typedef enum SrModuleBindResult {
     SR_MODULE_BIND_OK = 0,
     SR_MODULE_BIND_UNSUPPORTED,           /* code->unsupported_reason is set */
-    SR_MODULE_BIND_ALREADY_BOUND,         /* one live instance per translation */
+    SR_MODULE_BIND_ALREADY_BOUND,         /* bound, and it cannot have another image now */
     SR_MODULE_BIND_BAD_BASE,              /* fixed image off its link address, or range overflow */
     SR_MODULE_BIND_OVERLAP,               /* another bound image owns part of the range */
     SR_MODULE_BIND_IMAGE_UNREADABLE,      /* the image range is not guest memory */
@@ -2013,11 +2013,62 @@ void sr_module_code_sha256(const void *bytes, size_t size, char out[65]);
  * present, not whose file it is. */
 uint64_t sr_module_code_fnv1a64(const void *bytes, size_t size);
 const char *sr_module_bind_result_name(SrModuleBindResult result);
-/* Bind `code` with its image already laid out in guest memory at `base`. */
+/* Bind `code` with its image already laid out in guest memory at `base`. A relocatable module
+ * the game loads again while it is loaded binds once for each image. */
 SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
                                        SrModuleBindDetail *detail);
+/* Whether `code` can have another image now: it is not bound, or it is relocatable and
+ * SR_MODULE_SHARED_MAX leaves room for one more module loaded twice. */
+int  sr_module_code_admits_image(const SrModuleCode *code);
+/* Unbind the image bound at `base`; the module's other images stay bound. */
+void sr_module_code_unbind_at(const SrModuleCode *code, uint32_t base);
+/* The same for a module with one image: a code overlay, which never has two. */
 void sr_module_code_unbind(const SrModuleCode *code);
+/* Whether the module has an image, and the base of the one bound in the lowest slot. */
 int  sr_module_code_is_bound(const SrModuleCode *code, uint32_t *base_out);
+
+/* ---- Several images of one translation (#3974) -----------------------------
+ * A PSP loads a module that is loaded already a second time, as a new module with an image of
+ * its own. The bodies of a translation name every address of their image through one variable,
+ * *code->base, so it can name one image at a time. With one image it never changes. From the
+ * second one on it belongs to the running guest thread, as its return records do:
+ *  - whatever enters a body from outside its module names the image that holds the body's
+ *    address, and gives the caller's back when the body returns: the dispatcher's native call,
+ *    a tail drain and an import linked to a module's export. A direct call between two bodies
+ *    stays in one module, so in one image;
+ *  - sr_aot_return_boundary_stack_swap, which the scheduler calls around every switch of guest
+ *    threads, swaps the variable's value too.
+ * A run that never loads a module twice pays a test of sr_module_shared_count for each entry and
+ * thread switch, and a test of the saved pointer for each return. */
+#define SR_MODULE_SHARED_MAX 16u
+/* Modules that have had two images at once in this run. A module stays counted after it is back
+ * to one image or none, because a thread may still hold the base of an image that is gone. */
+extern uint32_t sr_module_shared_count;
+/* The first of them, or NULL. */
+const SrModuleCode *sr_module_shared_first(void);
+/* The base variables of those modules, for a guest thread that is switched out. `count` is how
+ * many there were then: a thread switched out before a module's second load ran with its first
+ * image's base. */
+typedef struct SrModuleBases {
+    uint32_t count;
+    uint32_t base[SR_MODULE_SHARED_MAX];
+} SrModuleBases;
+void sr_module_bases_swap(SrModuleBases *other);
+/* What sr_module_leave gives back; NULL when the entry changed nothing. */
+typedef struct SrModuleEntry {
+    uint32_t *base;
+    uint32_t outer;
+} SrModuleEntry;
+SrModuleEntry sr_module_enter_shared(uint32_t target);
+/* Inlined at -O0 too, the runtime's default: every dispatch passes through both. */
+static inline __attribute__((always_inline)) SrModuleEntry sr_module_enter(uint32_t target) {
+    SrModuleEntry entry = {NULL, 0u};
+    if (__builtin_expect(sr_module_shared_count != 0u, 0)) entry = sr_module_enter_shared(target);
+    return entry;
+}
+static inline __attribute__((always_inline)) void sr_module_leave(SrModuleEntry entry) {
+    if (__builtin_expect(entry.base != NULL, 0)) *entry.base = entry.outer;
+}
 /* Dispatch: the native body for pc when a bound image owns pc. *in_bound_image is set
  * whenever pc lies in a bound image, so the caller treats that image as the only
  * authority for its range even when no body exists there. */
@@ -2043,6 +2094,17 @@ void sr_module_code_non_code_register(const SrModuleNonCode *record);
 /* 1 when `pc` lies in a non-code range of a bound module, with the module's name and the link
  * address; 0 otherwise. A transfer that stops there names it (dispatch_run_interp). */
 int  sr_module_code_non_code(uint32_t pc, const char **name_out, uint32_t *link_out);
+/* The functions of a module that a --state-resume build can enter in their middle (#2172), by
+ * link address, in order. The generated sr_register_all() registers one record per module that
+ * has any, after the module itself; it lasts until sr_module_code_reset(). */
+typedef struct SrModuleResume {
+    const SrModuleCode *code;
+    const uint32_t *offsets;
+    uint32_t count;
+} SrModuleResume;
+void sr_module_code_resume_register(const SrModuleResume *record);
+/* 1 when `body` is such a function of a bound module. */
+int  sr_module_code_resumable(uint32_t body);
 /* 1 when a bound image covers pc and that image is the translation of code captures (#1933):
  * tools/code_capture.py names each such image code_capture_<load>_<fnv1a64>. */
 int  sr_module_code_capture_covers(uint32_t pc);
@@ -2099,6 +2161,14 @@ void     dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
  * call's own return boundary, as a direct call has. Returns 1 when the caller must
  * return without running its continuation (sr_aot_return_boundary_end). */
 int      dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc);
+/* The same from a state-resumable body (codegen.py --state-resume, #2172): the call's record also
+ * names the calling body and its entry $sp, and the dispatcher adds the callee once it enters a
+ * translated one, so a thread waiting under the call can be described. */
+int      dispatch_call_checked_at(CpuState *s, uint32_t target, uint32_t resume_pc,
+                                  uint32_t caller_body, uint32_t caller_sp);
+/* Such a call of a restored thread: the callee goes on from its resume point, then the rest of the
+ * dispatch and the end check. */
+int      dispatch_call_resumed(CpuState *s, uint32_t resume_pc);
 /* The interpreter's linked call (guest_interp.c): 1 when the COSIM guest lane refused an
  * import under it, or the call ended in a fatal flow, and the interpreter must return with
  * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
@@ -2164,6 +2234,13 @@ typedef struct SrAotReturnBoundary {
     uint32_t park_pc;          /*   the PC it continues at, */
     uint32_t park_sp;          /*   its entry $sp, */
     uint32_t park_kind;        /*   and which resume point that PC names (SR_RESUME_POINT_*) */
+    uint32_t tail_sp;          /* SR_BOUNDARY_TAIL: the callee's entry $sp (the call's is call_sp), */
+    uint32_t tail_chain;       /*   and the chain so far, as in SrResumeFrame */
+    uint32_t tail_restore_sp;
+    uint32_t tail_release_sp;
+    uint32_t tail_step;        /* SR_BOUNDARY_COMPUTED: the step's own chain, as in SrResumeFrame */
+    uint32_t tail_step_restore_sp;
+    uint32_t tail_step_release_sp;
 } SrAotReturnBoundary;
 
 #define SR_BOUNDARY_CALLEE 0x1u /* the dispatcher or a generated call site named the callee */
@@ -2177,6 +2254,16 @@ typedef struct SrAotReturnBoundary {
  * and handed the call's frame on (dispatch_call_continue), nor when the call was dispatched
  * again for flow its code raised: the frames below then hold what the call still owes. */
 #define SR_BOUNDARY_HOST_ENTRY 0x8u
+/* The callee is not the body the call entered but one its tail chain reached, which the call's own
+ * drain is running (sr_tail_drain_run). The four tail fields are what that drain holds. */
+#define SR_BOUNDARY_TAIL 0x10u
+/* That drain is dispatching a computed target. The callee is named once the dispatcher enters a
+ * translated body; an interpreted one, or a dispatch for flow the body raised, takes the mark back. */
+#define SR_BOUNDARY_COMPUTED 0x20u
+/* The callee is a body the interpreter runs, and not SR_BOUNDARY_CALLEE: a thread switched out in it (at an
+ * import, or at a loop's edge) has the interpreter's own frame on the host stack, which nothing describes.
+ * Only a refusal's text reads this. */
+#define SR_BOUNDARY_INTERPRETED 0x40u
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2188,8 +2275,10 @@ typedef struct {
     size_t capacity;
     size_t floor;
     SrAotReturnBoundary *top;
-    size_t drains_live;        /* tail drains running a body on this fiber (sr_tail_drain_run) */
+    size_t drains_live;        /* tail drains running a body no record describes (sr_tail_drain_run) */
+    uint32_t drain_body;       /* the innermost such body, in a build with resume points */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
+    SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.
@@ -2235,6 +2324,10 @@ uint64_t sr_aot_return_unwind_count(void);
 void sr_aot_return_boundaries_reset(void);
 void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other);
 void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack);
+/* 1 when a live call of a fiber returns into [start, end). `stack` holds the calls of one that is
+ * switched out; NULL names the running fiber. */
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end);
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope);
 int sr_aot_return_boundary_scope_end(CpuState *s,
                                      const SrAotReturnBoundaryScope *scope,
@@ -2249,6 +2342,13 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target);
  * entry $sp is at or below `sp`: an interpreted `jr $ra` there returns past the call the
  * interpreter runs for, to that call's caller (#2016). */
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp);
+
+/* 1 when a callback or interrupt handler runs and `sp` is in a frame of the code it interrupted.
+ * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
+ * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
+ * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
+ * interpreter keeps none for a function the host enters or for a call it makes inline. */
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
 
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as
  * SR_AOT_RETURN_CAPTURE does for a native one, so that call's end check resolves it as it
@@ -2275,13 +2375,31 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
 #define SR_RESUME_POINT_ENTRY 1u /* parked at the body's entry yield: it runs from its first word */
 #define SR_RESUME_POINT_YIELD 2u /* parked at a loop edge's yield: it continues at the edge's target */
 #define SR_RESUME_POINT_CALL  3u /* inside a direct call: it continues when the frame above returns */
+/* Inside an import whose wait is data (sched_state_describe): the frame is the import's stub, whose
+ * whole body is the import, and pc is the import's NID. No generated code is entered for it: the
+ * runtime finishes the import (sr_resume_import) and the call below continues. */
+#define SR_RESUME_POINT_IMPORT 4u
 
 typedef struct SrResumeFrame {
     uint32_t body; /* entry address of the generated body this frame runs in */
-    uint32_t pc;   /* the resume point: the parked PC, or the return PC of the frame's live call */
+    uint32_t pc;   /* the resume point: the parked PC, the return PC of the frame's live call, or
+                    * the NID of the import the frame waits in */
     uint32_t kind; /* SR_RESUME_POINT_*; one PC can be two kinds of point with two continuations */
     uint32_t sp;   /* the body's entry $sp: the $sp of the call that entered it */
+    /* Not 0: the body was not entered by the call itself but by a tail transfer of the body before it,
+     * and the call's drain runs it. Then these hold too, else they are 0. */
+    uint32_t tail;       /* SR_RESUME_TAIL, with SR_TAIL_OWES and SR_TAIL_RELEASES of the chain so far */
+    uint32_t call_sp;    /* the $sp of the call */
+    uint32_t restore_sp; /* what the chain owes: its first restore, and the bound of its release */
+    uint32_t release_sp;
+    /* With SR_RESUME_TAIL_COMPUTED: 0 in the body the computed jump reached, else the same three of the
+     * direct transfers behind it, which that step's own dispatch drains (sr_tail_drain_segment). */
+    uint32_t step;
+    uint32_t step_restore_sp;
+    uint32_t step_release_sp;
 } SrResumeFrame;
+#define SR_RESUME_TAIL 4u
+#define SR_RESUME_TAIL_COMPUTED 8u /* the drain is in one dispatch of a computed target (dispatch_tail_step) */
 
 #define SR_RESUME_MAX_FRAMES 4096u
 
@@ -2314,8 +2432,8 @@ const char *sr_resume_status_name(SrResumeStatus status);
 
 /* The frames of the switched-out thread whose return-boundary stack is `stack` and whose call
  * records name the CpuState `s`, outermost first. Refuses unless the outermost call is a host
- * entry's own dispatch of a body, every other live call was begun by a direct call site of a
- * state-resumable body, each body is the one its call entered, no tail drain, callback or
+ * entry's own dispatch of a body, every other live call was begun by a call site of a
+ * state-resumable body, direct or dispatched to a translated body, each body is the one its call entered, no tail drain, callback or
  * captured return is live, and the innermost body named a resume point before the switch.
  * `detail` (may be NULL) names the frame that refused.
  *
@@ -2327,9 +2445,21 @@ SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const C
                                   SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
                                   char *detail, size_t detail_cap);
 
+/* The same for a thread switched out inside the import `nid`, whose stub the innermost call
+ * entered: every frame but the last is a call point, and the last is the stub's import point. The
+ * stub is checked: its first guest word is `jr $ra`, so finishing the import finishes its body.
+ * Whether the import's wait can be continued from data is the caller's question. */
+SrResumeStatus sr_resume_describe_import(const SrAotReturnBoundaryStack *stack, const CpuState *s,
+                                         uint32_t nid, SrResumeFrame *frames, uint32_t capacity,
+                                         uint32_t *count, char *detail, size_t detail_cap);
+
+/* Finishes the import `nid` a restored thread was waiting in, as its handler and sr_syscall would
+ * have after the wait. NULL (the default) refuses every import point. */
+extern void (*sr_resume_import)(CpuState *s, uint32_t nid);
+
 /* Whether this build can resume `frames`: every body registered, current and state-resumable,
- * every point one the body has, a call point in every frame but the innermost and a parked
- * point there, and each call point's callee the body of the frame above. Asks each body about
+ * every point one the body has, a call point in every frame but the innermost and a parked or an
+ * import point there, and each call point's callee the body of the frame above. Asks each body about
  * its point: the body's first statement takes the question to its switch, so no guest
  * instruction, yield point or host-stack check runs, no guest state changes, and it may be
  * called from any host context. */
@@ -2343,6 +2473,9 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
 SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frames, uint32_t count,
                                          char *detail, size_t detail_cap);
 
+/* The stop event of a RESUME_FAULT, for a caller that ends the run on such a refusal. */
+void dispatch_record_resume_fault(void);
+
 /* The generated side. A state-resumable body tests sr_resume_request at its entry and, when
  * set, takes its frame and jumps to the point's label. */
 typedef struct SrResumeEntry {
@@ -2354,11 +2487,18 @@ typedef struct SrResumeEntry {
 #define SR_RESUME_KEY(kind, pc) (((uint64_t)(kind) << 32) | (uint64_t)(uint32_t)(pc))
 extern const SrResumeFrame *sr_resume_request;
 extern size_t sr_tail_drains_live;
+extern uint32_t sr_tail_drain_body;
+/* 1 once a state-resumable body is registered: only such a build keeps what describing a thread needs
+ * beyond the ordinary call records, so any other pays one untaken branch. */
+extern int sr_resume_build;
 void sr_resume_register_body(uint32_t body, RecompFn fn);
+size_t sr_resume_body_count(void);   /* 0: the program was not translated with --state-resume */
 SrResumeEntry sr_resume_take(CpuState *s, uint32_t body);
 void sr_resume_inner(CpuState *s);
 void sr_resume_probe_hit(uint32_t kind, uint32_t callee);
 void sr_resume_no_point(CpuState *s, uint32_t body, const SrResumeEntry *entry);
+/* What a dispatched call's point reports as its callee: any body. The target was a register's. */
+#define SR_RESUME_ANY_CALLEE 1u
 /* `callee` is the body a call point's call entered, 0 at a parked point. */
 #define SR_RESUME_AT(entry, point_kind, callee) do { \
     if (__builtin_expect((entry).probe != 0u, 0)) { \
@@ -2476,6 +2616,13 @@ extern SrTailTransfer sr_tail_transfer;    /* defined in guest_interp.c */
 void sr_tail_fatal(const char *what, uint32_t target);
 /* Run every pending transfer to completion, then apply the chain's SP restore. */
 void sr_tail_drain(CpuState *s);
+/* The same for a restored thread, from the middle of one body (sr_resume_inner): `enter` goes on in it,
+ * and `chain`, `restore_sp` and `release_sp` are what the chain owed when it was entered. */
+void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                           void (*enter)(CpuState *s));
+/* The same for the direct transfers behind a computed one, inside that step's dispatch. */
+void sr_tail_segment_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                             void (*enter)(CpuState *s));
 /* Inside a computed step's dispatch: run the pending direct transfers, stopping at exception
  * flow or at the next computed transfer, which is left for the enclosing drain. */
 void sr_tail_drain_segment(CpuState *s);
@@ -2668,6 +2815,7 @@ extern uint32_t g_ge_stall_addr;
  * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
+uint32_t ge_signal_stack_depth(void);
 extern uint32_t g_ge_signal_handler;
 typedef struct {
     uint32_t pending;   /* PAUSE or SYNC word waiting for FINISH */
@@ -3634,6 +3782,7 @@ void     sched_vtime_refresh(void);
 uint32_t sched_display_current_hcount(void);
 uint32_t sched_display_accumulated_hcount(void);
 int      sched_display_is_vblank(void);
+int      sched_display_is_vsync(void);
 /* Advance guest-visible VCOUNT by the number of elapsed display periods the
  * scheduler source just latched.  This is display-period accounting, deliberately
  * separate from deliver_vblank()/sr_vblank_tick(), which runs once per serviced
@@ -3674,7 +3823,8 @@ uint32_t sched_terminate_thread(uint32_t uid);      /* sceKernelTerminateThread 
 uint32_t sched_suspend_thread(uint32_t uid);        /* sceKernelSuspendThread */
 uint32_t sched_resume_thread(uint32_t uid);         /* sceKernelResumeThread */
 uint32_t sched_rotate_thread_ready_queue(int priority); /* sceKernelRotateThreadReadyQueue; 0 = caller's priority */
-uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
+uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]);
+uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
 uint32_t sched_alarm_cancel(uint32_t uid);          /* sceKernelCancelAlarm; 0 or UNKNOWN_ALMID */
 uint32_t sched_delete_thread(uint32_t uid);          /* sceKernelDeleteThread object removal */
 int      sched_thread_cancel_wakeup(uint32_t uid);  /* sceKernelCancelWakeupThread; uid 0=current */

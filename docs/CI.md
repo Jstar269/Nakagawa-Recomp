@@ -151,7 +151,7 @@ The jobs:
   this job's artifacts. Its checkout is the default single commit: the full history
   `public_export` fetches is for the export's history audit. Its limit is the former job's 15
   minutes.
-  The Python and Windows jobs wait for it, because they download its artifacts; native no longer
+  The Python, Windows and Linux arm64 jobs wait for its artifacts. The `native_tools` job no longer
   waits for the fixture builds (about 25 seconds for the profile-zero fixture, plus a few seconds
   for the two homebrew programs, 3 seconds locally in WSL).
 - **Python.** Six shards over the full suite, and five over the Makefile-coupled subset
@@ -214,9 +214,9 @@ The jobs:
   from a copy below a name with a space and accented letters. The player's environment is made from nothing,
   with only Windows' own folders on `PATH` and its data under a temporary folder. Every other Windows start
   in CI has MSYS2 on `PATH`, where a DLL missing from the package goes unnoticed; here it ends the player
-  with 0xC0000135, which the tool prints with its meaning. As a control the copy then loses `SDL3.dll` and
-  must end with exactly that code, and the step fails unless the tool's output names that control. These starts open no launcher, so they do not load `SDL3_ttf.dll`, which
-  the package's runtime manifest covers. `--start-only <folder>` runs the starts alone on an unzipped release.
+  with 0xC0000135, which the tool prints with its meaning. As a control the copy then loses `SDL3.dll`. The
+  player loads that file itself, so it must name it and end with exit code 10 (#6168), and the step fails unless
+  the tool's output names that control. `--start-only <folder>` runs the starts alone on an unzipped release.
   Each install runs with Setup's `/LOG=`, and a failed one reports Setup's PrepareToInstall message
   (or the log's last lines) beside its exit code. The job requires
   `allow_substantive == true`, so quick runs skip this heavy gate.
@@ -232,9 +232,10 @@ The jobs:
   `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
-  that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
-  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
-  `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
+  that `prereqs/` side by side, checked first by `release_layout_problems` and then packed as the ZIP
+  packs them (#4266), and the player's BUILD
+  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which unpacks a packed ZIP's
+  tools and takes a valid `prereqs/` as the player does) with only the bundle's UCRT64 bin and Python
   and the Windows system folders on `PATH`. Every DLL in the package that the bundle's UCRT64 bin
   also carries, `SDL3.dll` and `libiconv-2.dll` always among them, must be the bundle's bytes
   (`bundle_dll_mismatches`), and libiconv's notice must carry the bundle record's version.
@@ -269,8 +270,10 @@ limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `ro
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
 yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
+Windows `routes` has 85 since #6195: it passed in 42.8 and 44.2 minutes with #6159, close to its 50.
 A limit still ends a hung job;
-`tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
+`tools/test_public_ci_wiring.py` pins the Windows groups' numbers. Since #5734 the Windows
+`smoke-ladder-fuzz` group holds 120, its 75 and 45 for the package tests its `smoke` part runs nightly and on a manual run.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
 fails, for example, the Windows smoke part does not learn about its ladder part in the same run
@@ -316,6 +319,13 @@ own, so a change to it runs windows_runtime's `selftests` group on its own head;
 neither `run_native` nor `run_installer`. `ci_paths.py` imports that selection
 (`_windows_only_test_modules`) instead of keeping a list; when it cannot be computed, every
 `tools/test_*.py` module routes `run_windows`.
+
+A test module that `android_build` runs, and the `tools/<subject>.py` it tests, route `run_native`, the flag that
+starts that job: the self-hosted pool has no JDK, so on a landing batch no other job runs those tests
+([#5498](https://github.com/Jstar269/nakagawa-recomp/issues/5498)). `ci_paths.py` reads the modules from
+`allowed_skips` ([Tests that may skip](#tests-that-may-skip)), so a module listed for the job is routed without
+an edit. `_native_gate_sources` reads the modules of every `runs_in` there too, because a step can take its tests from
+that list and name none; when the list cannot be read, every `tools/test_*.py` module routes `run_native`.
 
 #### Trusted CodeQL on pull requests
 
@@ -600,9 +610,9 @@ the page's status text in step with `README.md`, `docs/COMPATIBILITY.md` and the
 ### Hygiene beside the substantive gates
 
 The native job, the GCC 16 canary, the Android launcher build and the C coverage job wait
-only for `classify` (`needs: [classify]`). The Python and Windows jobs also wait for
-`guest_fixtures` (`needs: [classify, guest_fixtures]`) and require its success, because they
-download the profile-zero and homebrew fixtures it builds. None of them waits for `hygiene`
+only for `classify` (`needs: [classify]`). The Python, Windows and Linux arm64 jobs also wait for
+`guest_fixtures` (`needs: [classify, guest_fixtures]`) and require its success. All three
+download the profile-zero fixture. Windows also downloads the homebrew fixtures. None waits for `hygiene`
 or the public-export audit, which run beside them. `CI required` still requires the hygiene
 result (`HYGIENE_RESULT`), the public-export result (`PUBLIC_EXPORT_RESULT`) and, whenever
 its condition holds, the fixture job's (`GUEST_FIXTURES_RESULT`), so no failure is hidden.
@@ -664,6 +674,11 @@ gate runs in exactly one part with the command it had in the serial job:
   and `hle_thread_selftest` they built `SELFTEST_REPEAT` times (default 20), stops at the
   first failure and prints the iteration and binary that failed (#1846). Pull requests, pushes,
   merge groups and manual runs skip it, so their time is unchanged.
+  Also nightly only, three steps compile as a player's package does, translated code at `-O1` and the
+  runtime at `-O2`, where every other step here uses `-O0`
+  ([#5732](https://github.com/Jstar269/nakagawa-recomp/issues/5732)): the cosimulation
+  (`cosim-selftest-opt`, 15 seconds on a four-core Linux container), the scalar instruction form sweep
+  (`form-sweep-selftest`, 20 seconds) and the scheduler and HLE thread selftests (about 2.5 minutes).
 - `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the utility dialog renderer selftest
@@ -718,7 +733,9 @@ so a run that could not start and a sample recorded as `KNOWN_FAIL` both fail it
 every log. It uses no network and took 3.5 minutes on four local cores.
 It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
 the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
-checks the frames the guest presented (#4975). A skip fails the step.
+checks the frames the guest presented (#4975). With it runs
+`test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself`: the same player on a packed copy, as in the
+Windows ZIP, unpacks the build tools before the report page and before a build (#4266). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). All four build their own player and guest under a scratch build root,
 so none reads what a `player` step built.
@@ -728,6 +745,30 @@ aggregates the parts, so `CI required` fails when any part fails.
 `tools/test_public_ci_wiring.py` (`NativeToolsPartitionTests`) fails if a serial gate is
 dropped, runs in more than one part, or changes its command, and pins the steps of the `gpu`
 and `routes` parts by name.
+
+Some Python tests skip on the shards for want of SDL3, PSPDEV or a cross compiler, which every part
+installs. Each step below runs the ones [the list of allowed skips](#tests-that-may-skip) gives it, and a skip
+fails it (#5731). Seconds are from a four-core Linux container; no hosted run has measured them yet:
+
+- `translation`: the strict C compile that contrib-check runs on changed sources, on every unchanged one
+  (16 seconds). It follows the cosimulation step, which writes a header one of the sources includes.
+- `player`: the showcase demos the step before built, copied to another folder, validated and resolved
+  there (2 seconds).
+- `routes`: the player's and a title's link lines, the MIPS microtest encoding check, the symbol table
+  of an image a MIPS cross compiler built, the 32-bit float flags and the pinned PSPSDK samples
+  (6 seconds).
+- `routes`, nightly only: five platform ladder cases that skipped even in the nightly shards, a package
+  built from a stage's generated C, the Linux archive built and unpacked, and a disc staged by the
+  built player (about 9 minutes). Two whole builds main has added since run with them: a game built
+  twice in a data folder with a space, and one built beside a program folder that is read-only. Each
+  took about six minutes on a busy twelve-thread Linux PC.
+
+`routes` also runs `make CC=gcc audio-selftest`, the tests of every game's sound output
+(`src/rt/audio_sdl3.c`: volume, pause and resume, dropped and missing sound, no device, the recording) on SDL's
+dummy device, and `windows_runtime`'s `selftests` part runs the same target on Windows
+([#5730](https://github.com/Jstar269/nakagawa-recomp/issues/5730)). Each step fails unless the selftest prints its
+last line, `ALL AUDIO HOST TESTS PASSED`. It takes 13 seconds on a four-core Linux container and about 10 on a
+Windows PC. `c_coverage` measures it too.
 
 Until #3166 the job ran three parts. Over the 20 newest successful first-attempt full runs
 (2026-11-25 20:44 to 2026-11-26 18:05 UTC), `translation` was the longest `native_tools` part (median
@@ -787,8 +828,9 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. A 40-pixel line that runs exactly between two pixels must be drawn,
-1000 strips with their corners on halves of a pixel must have no gap, and the pixel of a line shorter
+segments both leave is drawn twice. It also holds the 80 lines and strips of PSP-GE-EXACT-008 (#6057). A
+40-pixel line that runs exactly between two pixels must be drawn, 1000 strips with their corners on halves
+of a pixel must draw the pixels whose diamonds their segments leave, worked out a second way, and the pixel of a line shorter
 than a tenth of a pixel must lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds
 the Vulkan renderer to the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
@@ -950,6 +992,15 @@ artifact `nakagawa-android-arm64-debug`, for installing on a device
 jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
+
+The job then runs `tools/test_android_build.py`, `tools/test_android_toolchain.py` and three tests that
+compile with the NDK's Clang ([#5498](https://github.com/Jstar269/nakagawa-recomp/issues/5498)). The two
+modules compile the app's own Java with a JDK and check its decisions, such as which variables and files a title
+start takes. The self-hosted pool has no JDK, so on a landing batch the Python shards skip them, and two pull
+requests that did not fit together landed green. A test that skips here for want of a JDK, `zipalign` or the
+compiler fails the step ([Tests that may skip](#tests-that-may-skip)). It took 24 seconds on a four-core Linux
+container; no hosted run has measured it yet. `contrib-check` and the quick run select the two modules for a
+change under `android/`.
 
 The same job then compiles a real generated-C title for `aarch64-linux-android` (#3444, stage 1).
 It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
@@ -1144,6 +1195,10 @@ device that refuses the twin it prints a SKIP line and checks nothing, so it nev
 That SKIP line fails the hosted step, as a dst-read mutant's does, and so does a log without the leg's own
 `PASS submit-batch twin=on twin_ops=<n> scale=4` line, which the selftest prints only after the twin recorded ops:
 lavapipe provides the twin ([#3993](https://github.com/Jstar269/nakagawa-recomp/issues/3993)).
+Two more legs run the dst-read cells under the layer on the interlock path, plain and with the native twin (#6076).
+The Vulkan SDK's layer reports `WRITE_AFTER_WRITE` there between two draws of one render pass, which the fragment
+shader interlock orders; the selftest knows that one message, and any other fails the leg
+([how](DEBUGGING.md#quick-recipes)). Layer 1.3.275, which hosted CI installs, does not report it.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -1242,7 +1297,7 @@ line, depth along the line, the major-axis choice, the footprint's filter pick, 
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
-its texel point, and a clear-mode line drawn on the GPU with a sprite's clear state).
+its texel point, and clear-mode lines sent back to `ge.c`).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1351,15 +1406,26 @@ revision, so a newer one leaves a warning in the run summary that names both, an
 
 **When.** It runs on the nightly schedule and on a manual run, which the classifier gives the full matrix
 whatever changed, never on a pull request, a merge group or a push, and `ci_required` doesn't read it. It has
-no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 45 minutes, and the
-play step's own 35, so the logs of a run that hangs are kept. Its
+no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 105 minutes, the
+play step's own 35 and the picker step's 60, so the logs of a run that hangs are kept. Its
 [first run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/51866814523), on 2026-12-26, failed in the play step: the
 game's page offered no build. Until then, Android had started within half a minute, and the packages took about
 9 GB of 86 free. It has no green run yet, so the times of its later steps, and whether it is steady enough to be
 more than informational, are unmeasured. The install step prints the free space before and after.
 
-**What it doesn't cover.** Android's file picker, touch, sound, a controller, saves, the pause menu, a real
-device and a real game.
+**Document picker.** After a clean game exit the next step removes the app from the throwaway emulator
+and runs `python tools/android_test_runner.py picker-smoke --apk APP --test-apk TEST --payload GAME --artifacts DIR`.
+The [local commands](ANDROID_DEVELOPMENT.md#run-in-the-emulator) build both debug APKs and the payload.
+Only the test APK provides the export. Android's `UiAutomation` selects it in DocumentsUI. Cancel,
+an unreadable file and a grant revoked before Add must leave the library unchanged. After Add the
+launcher must import the unpacked build on a fresh start, draw a game frame and see exit code 0.
+The same artifact holds the picker logs and screens under `picker/`. No green run has been recorded.
+
+[The December 28 run](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52322792329) reached
+Add but never started the game. The payload now includes the data folder the test title requires.
+
+**What it doesn't cover.** Touch controls, sound, a controller, saves, the pause menu, a real device
+and a real game.
 
 ### GCC 16 canary
 
@@ -1373,6 +1439,9 @@ Until 28 December 2026 both canaries ran on full pull request runs that routed t
 merge, and each held one of the account's 20 runners: 15.1 and 16.4 minutes, medians of the 20 newest
 successful full runs. The nightly run checks the default branch, so it can catch a regression only after
 the change lands. To check a change earlier, follow the [manual run guidance](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit).
+On both kinds of run the display smoke saves and loads the direct save states at every point of its list instead of
+three. That took 8 minutes on the arm64 runner and more than 11 on this one on 29 December 2026, so each canary has
+75 minutes.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
   `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
@@ -1442,7 +1511,8 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
+and the headless display smoke (`display-smoke-run`). It also builds and runs both profile-zero
+packages. All these checks run on a hosted `ubuntu-26.04-arm` runner,
 on the nightly schedule and on a manual run, as the [GCC 16 canary](#gcc-16-canary) does. It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
 FPCR rounding and flush path of `src/rt/fp_convert.h` and the asm coroutine switch of
@@ -1460,10 +1530,14 @@ CI.
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's
   user-mode emulation also reports `aarch64`.
-- **Not covered yet.** The profile-zero production route (`profile-zero-e2e`) and the Python
-  route tests do not run here: they need the pinned Python tool closure, which this container
-  does not install. The Android title libraries are AArch64 too, but they link Bionic, not
-  glibc; `android_build` checks them as a device loads them.
+- **Package and launch.** The job downloads `profile-zero-fixture` after `guest_fixtures` checks
+  its digests. It installs the wheels pinned in `tools/requirements-lock.txt` in a virtual
+  environment with hash checks. The `profile-zero-e2e` route checks the guest bytes again and
+  builds both packages. With `NK_PROFILE_ZERO_EXPECT_MACHINE` set to `aarch64`, it checks each
+  executable's ELF machine before launch. It runs each title twice and checks the result,
+  save and first frame on the deterministic clock. `NK_PROFILE_ZERO_REQUIRED=1` makes a skip
+  fail the route. This covers Linux with glibc. `android_build` checks the Android libraries
+  linked against Bionic.
 - **Not required.** `ci_required` does not need the job; a failure shows red on this job and on
   the nightly run without blocking a merge, and the job has no `continue-on-error`.
   `tools/test_public_ci_wiring.py` (`LinuxArm64CanaryWiringTests`) pins this. Making it
@@ -1499,8 +1573,8 @@ what `windows_runtime` tests. Its packages come as that job's do: current MSYS2 
 `setup-msys2`'s own cache. It has no compiler cache.
 
 Not required: `ci_required` neither needs nor reads it. It runs on the nightly schedule and on a manual
-run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. No hosted
-run has measured the job yet.
+run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. The first
+nightly run, on 28 December 2026, was green and took 17 minutes.
 
 It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
 part) and shows nothing about a real graphics card's driver.
@@ -1527,6 +1601,13 @@ manual run of `ci.yml` only. Start that run on `main` or on a branch with a comm
 
 On 28 December 2026 the compilation database contained 201 project sources and the planted file.
 No hosted run has measured the job yet.
+
+For the first baseline, run `gh workflow run ci.yml --ref main` once. Record the run URL, commit SHA, job time and
+counts by check. Verify that both tools ran and found their planted defects before counting real findings. Save both
+reports from `static-analysis-attempt-<n>` before they expire. Sort the findings into bugs to fix and false alarms.
+For each proposed waiver, record the check, file, source context and reason. Test that a change to that context
+invalidates the waiver. Get the maintainer's approval for the workflow change before adding waivers or nightly runs.
+Keep analysis informational until the baseline has been reviewed.
 
 ## Local readiness before opening a pull request
 
@@ -1894,6 +1975,11 @@ one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
 A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
 compiler, says `NOT_RUN:` instead. Hosted CI runs it only where a step installs the tool, such as
 `native_tools`' `translation` part.
+Any other skip fails the shard too unless it is allowed ([Tests that may skip](#tests-that-may-skip)).
+
+The display smoke's save-state gate (`display-smoke-direct-state-run`) has the same two tiers. It saves at three points and loads twelve changed files
+in every run; a nightly or manual run, which it knows by `GITHUB_EVENT_NAME`, and `NK_TEST_TIER=full` save at about
+ninety. A merge-queue group runs the short form.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -1911,6 +1997,56 @@ python -m unittest discover -s tools -p "test_*.py"
 Remove-Item Env:NK_TEST_TIER
 ```
 
+### Tests that may skip
+
+A test that starts to skip still ends in `OK`, so for a long time nothing said so
+([#5731](https://github.com/Jstar269/nakagawa-recomp/issues/5731)): of about 13,600 tests in one landing
+batch 234 skipped, and some of those ran in no job at all. The Python steps of `python_tools`,
+`quick_python`, the Android JDK step and the Windows flash0 font step now run through
+`python -m ci_test_shards --run <job> <tests>`. It is `python -m unittest -v`, followed by a check of
+every skip unittest recorded. A skip that nothing below allows fails the step with
+`SKIP_NOT_ALLOWED: <test> skipped in <job>: <message>`:
+
+- **A Windows-only test on another system.** `--windows-only` finds it by its skip condition, and
+  `windows_runtime` runs it ([What hosted CI does not run](#what-hosted-ci-does-not-run)). A new one needs no entry.
+- **A `NIGHTLY_TIER:` skip outside the full tier.** The nightly runs it. At the full tier the same skip fails.
+- **An entry in `allowed_skips`** in [`tools/ci_test_weights.json`](../tools/ci_test_weights.json).
+
+An entry has:
+
+| Key | Meaning |
+| --- | --- |
+| `tests` | unittest names: a module, a class or a method |
+| `reason` | text the skip's message must hold, so the same test skipping for another reason fails |
+| `runs_in` | the step that does run the tests, as `job: step name` (`pages.yml/build: step name` in another workflow) |
+| `why` | why the tests stay out; an entry has `runs_in`, `why` or both |
+| `job` | optional: the one job the entry is for |
+| `runner` | optional: `github-hosted` or `self-hosted`, for a tool only one of the two images has |
+
+When a step fails on a skip, give the job what the test needs, or run the test in a job that has it
+and name that step in `runs_in`. Use `why` only when no hosted job can run it, or when a step runs
+the test inside another one, as `test_miss_seeds.PspsdkRoutineTests` runs the routine pairs of
+`test_codegen_pairs`; `why` then names that step. An entry with only a `why` that names no step runs in no
+hosted job, for example the cheats case of the windowed `display-smoke-player-cheats` gate, the library survey's
+run on a homebrew program (`NK_LIBRARY_SURVEY_REQUIRED=1`) and the arm64 rounding case of
+`test_build_system_parity`. A step can read its
+tests from the list by its own name (`python tools/ci_test_shards.py --runs-in '<job>: <step>'`), so
+the two cannot drift; such a step passes only on unittest's bare `OK`. A step that runs whole modules uses
+`--run <job> --step '<job>: <step>'` instead: the entries that name the step allow nothing there, and the others
+still count. The list stands in the weights
+file because the [test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) lets only that file name a test
+module, and it is CI-protected, as the workflow is. `AllowedSkipTests`
+(`tools/test_ci_test_shards.py`) checks the rules and that every listed test exists;
+`AllowedSkipWiringTests` (`tools/test_public_ci_wiring.py`) checks that every `runs_in` names a step
+that runs its tests.
+
+`runs_in` names a step, not a promise that the step runs for every change: it runs only when its job is routed, and
+some steps run only nightly. A change to `test_android_build` or to another module `android_build` runs
+starts that job ([Tests-only changes](#tests-only-changes)). A change to only `test_showcase`,
+`test_contrib_check`, `test_format_portability_check`, `test_analysis_ir`, `test_profile_zero_e2e` or
+`test_flash0_font` starts no job that runs its listed tests, so the nightly is the first to run them, unless the
+pull request or its landing batch also changes something that routes the job.
+
 ### What hosted CI does not run
 
 Hosted CI runs the Python suite on Linux (`python_tools`) when `tools/ci_paths.py` routes
@@ -1927,7 +2063,8 @@ class whose condition holds only on Windows (`os.name == "nt"`, `sys.platform ==
 `platform.system() == "Windows"`, and their negations), or a top-level `if` in the test, its
 class's `setUp` or `setUpClass`, or the module that skips under such a condition. A new one
 joins the step without an edit; a skip that depends on a tool being present (`mingw32-make`,
-`pwsh`) is not a platform condition and is not selected. `tools/test_installer.py` is left out
+`pwsh`) is not a platform condition and is not selected: `allowed_skips` lists those tests with the
+step that runs them ([Tests that may skip](#tests-that-may-skip)). `tools/test_installer.py` is left out
 because `windows_installer` runs it whole with the pinned compiler. The step passes only on
 unittest's bare `OK`, so a test that skips there too fails it. Two of the tests need 8.3 short
 names, so the step makes the tests' temporary folders (`TMPDIR`) on the Windows system volume
@@ -1939,6 +2076,17 @@ the per-volume setting with `Error -2147024846: The request is not supported.`
 those modules, and every other module, runs only in the Linux shards; the full local suite builds the native
 fixtures and takes over an hour on Windows. Make-based tests need a POSIX `sh` on `PATH`
 (MSYS2 `usr/bin` or Git for Windows `bin`).
+
+The tests that build a package on Windows skip on Linux because `mingw32-make` is missing, so
+`--windows-only` does not name them either. Until
+[#5734](https://github.com/Jstar269/nakagawa-recomp/issues/5734) 20 of them ran in no job: a game built from and into
+folders with spaces, two builds with the same bytes, ten builds in a row, the stops when a build tool is
+missing. `windows_runtime`'s `smoke` part now runs them nightly and on a manual run ("Run the Windows tests that
+build a package", on the classifier's `run_release_prereqs`), with nine others that a Linux host skips the
+same way: Windows PowerShell's download checks, five junction cases and one that needs a Win32 fiber. The
+step passes only on a bare `OK`. No hosted run has measured it: the route's own module took 25 to 32 minutes
+on a Windows PC with its homebrew tests, so the `smoke-ladder-fuzz` group's limit is 120 minutes, its
+former 75 plus 45. Every other run skips the step.
 
 `make dmac-mutants` is also left to local runs: it builds `hle-thread-selftest` against each mutated copy
 of `src/rt/hle_cache_dma.c`, one selftest build per mutant (`NK_DMAC_MUTANTS_ONLY=<part of a name>` runs one).
@@ -3358,7 +3506,7 @@ developer runs locally, without private inputs:
   validates the guest ProgramImage, generates a public AOT package, launches it
   through the headless production runtime, and checks all seven named
   guest-service cases for each manifest. It runs in the `routes` part, in the
-  `routes` group (50 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
+  `routes` group (85 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
   builds and runtime launches. The guest bytes are built from the fixture's own
   `main.c` and `Makefile` by the profile-zero steps of the `guest_fixtures` job (pinned PSPDEV, checked
   against the committed `tests/fixtures/profile_zero/prebuilt/SHA256SUMS`) and downloaded
@@ -3368,7 +3516,8 @@ developer runs locally, without private inputs:
   The make target runs the route case at the full test tier, and the step sets
   `NK_PROFILE_ZERO_REQUIRED=1`, so a missing Vulkan SDK or SDL3 fails it rather than
   skipping it. The `routes` part of `native_tools` runs the same gate on Linux, where
-  PSPDEV is installed and the guest is rebuilt from source. On both hosts the gate also
+  PSPDEV is installed and the guest is rebuilt from source. The [Linux arm64 canary](#linux-arm64-canary)
+  uses the same artifact as Windows. On all three runners the gate also
   runs each package on the deterministic guest clock and compares digests of its
   result file, save and first rasterized frame with the values pinned in
   `tools/test_profile_zero_e2e.py` (`CROSS_HOST_DIGESTS`), so Windows and Linux must

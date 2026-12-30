@@ -57,7 +57,10 @@
 #define sd_stricmp(a, b) strcasecmp((a), (b))
 #endif
 
-#ifndef PATH_MAX
+#ifdef _WIN32
+#undef PATH_MAX
+#define PATH_MAX SR_CD_HOST_PATH_MAX
+#elif !defined(PATH_MAX)
 #define PATH_MAX 4096
 #endif
 
@@ -266,6 +269,12 @@ static int ms_canonical_root(wchar_t *out, size_t cap) {
 }
 #endif
 
+static int savedata_root(char *out, size_t cap) {
+    if (sr_ms0_resolve(ms_root(), "PSP/SAVEDATA", out, cap, '/')) return 1;
+    fprintf(stderr, "savedata: cannot use the Memory Stick save folder (limit %zu bytes)\n", cap - 1u);
+    return 0;
+}
+
 static int dir_exists(const char *dir);
 static int mkdirs(const char *path) {
     if (!dir_exists(path)) sr_savestate_user_write("savedata-mkdir");
@@ -276,7 +285,7 @@ static int mkdirs(const char *path) {
      * redirect a single CreateDirectory below it. The helper receives only the
      * owned tail below the root, so the operator-configured ancestors are
      * never created or rewritten here. */
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)))
         return 0;
     /* The prefix is checked first: it also proves the path is at least as long as the root,
@@ -381,7 +390,7 @@ static int host_read_file(const char *dir, const char *name, uint8_t *data, uint
 #ifdef _WIN32
     char path[PATH_MAX];
     if (!path_join(path, sizeof(path), dir, name)) return 0;
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)))
         return 0;
     HANDLE h;
@@ -441,7 +450,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     if (!path_sanitize(name)) return 0;
 #ifdef _WIN32
     char path[PATH_MAX];
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!path_join(path, sizeof(path), dir, name) ||
         !ms_canonical_root(canonical_root, sizeof(canonical_root) / sizeof(wchar_t)))
         return 0;
@@ -547,7 +556,7 @@ static int host_read_whole(const char *dir, const char *name, uint8_t *data, uin
     if (!path_sanitize(name)) return HOST_READ_FAILED;
 #ifdef _WIN32
     char path[PATH_MAX];
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!path_join(path, sizeof(path), dir, name) ||
         !ms_canonical_root(canonical_root, sizeof(canonical_root) / sizeof(wchar_t)))
         return HOST_READ_NO_ACCESS;
@@ -666,58 +675,41 @@ static int sd_dir_fault_due(int fault_after, int *reads) {
 #endif
 
 #ifdef _WIN32
-static wchar_t *sd_wide_path(const char *path) {
-    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (need <= 0) return NULL;
-    wchar_t *wpath = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
-    if (!wpath) return NULL;
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, need);
-    for (wchar_t *p = wpath; *p; p++) if (*p == L'/') *p = L'\\';
-    return wpath;
-}
-
 typedef struct SdHostDir {
-    _WDIR *d;
+    SrVfsListing listing;
     int error;                      /* errno of a read that failed, 0 */
     int fault_after, reads;         /* the test seam above */
     char name[MAX_PATH * 3 + 1];
 } SdHostDir;
 
 static int sd_host_dir_open(SdHostDir *h, const char *path) {
-    wchar_t *wpath = sd_wide_path(path);
     h->error = 0;
     h->fault_after = sd_dir_fault_arm(path);
     h->reads = 0;
-    h->d = wpath ? _wopendir(wpath) : NULL;
-    free(wpath);
-    return h->d != NULL;
+    return sr_vfs_listing_open(&h->listing, path);
 }
 
-/* The next entry's name in UTF-8; a name that is not valid UTF-16 names no file a UTF-8 path
- * can reach and is passed over. NULL at the end, or with h->error set when the read fails:
- * MinGW's _wreaddir clears errno and leaves it 0 at the end of the directory
- * (ERROR_NO_MORE_FILES), and leaves the CRT's errno for any other failure. */
 static const char *sd_host_dir_next(SdHostDir *h) {
     for (;;) {
-        errno = 0;
-        struct _wdirent *de = sd_dir_fault_due(h->fault_after, &h->reads) ? NULL : _wreaddir(h->d);
-        if (!de) {
-            h->error = errno;
+        if (sd_dir_fault_due(h->fault_after, &h->reads)) {
+            h->error = EIO;
             return NULL;
         }
-        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, de->d_name, -1, h->name,
+        const wchar_t *name = sr_vfs_listing_next(&h->listing, &h->error);
+        if (!name) return NULL;
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, h->name,
                                 (int)sizeof(h->name), NULL, NULL) > 0)
             return h->name;
     }
 }
 
 static void sd_host_dir_close(SdHostDir *h) {
-    _wclosedir(h->d);
+    sr_vfs_listing_close(&h->listing);
 }
 
 /* 1 when `path` exists (followed as stat follows it), with its type and modification time. */
 static int sd_host_stat(const char *path, int *is_dir, int64_t *mtime) {
-    wchar_t *wpath = sd_wide_path(path);
+    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(path, NULL);
     struct _stat64 st;
     int ok = wpath && _wstat64(wpath, &st) == 0;
     free(wpath);
@@ -1005,8 +997,8 @@ typedef struct SavedataDir {
     char dir[PATH_MAX];
     int open;
 #ifdef _WIN32
-    wchar_t canonical_root[MAX_PATH * 2];
-    wchar_t final_dir[MAX_PATH * 2];     /* the directory's own verified final path */
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
+    wchar_t final_dir[SR_VFS_WIDE_CAP];     /* the directory's own verified final path */
 #elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     sr_cd_root root;
     char rel[SR_CD_REL_MAX];
@@ -1028,12 +1020,8 @@ static int sd_win_open(const SavedataDir *d, const char *name, DWORD access, DWO
     if (name ? !path_join(path, sizeof(path), d->dir, name)
              : snprintf(path, sizeof(path), "%s", d->dir) >= (int)sizeof(path))
         return 0;
-    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (need <= 0) return 0;
-    wchar_t *wpath = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(path, NULL);
     if (!wpath) return 0;
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, need);
-    for (wchar_t *p = wpath; *p; p++) if (*p == L'/') *p = L'\\';
     /* A create or truncate acts before the handle exists: check where it lands first, never
      * follow a link at the leaf, and never write through a hard link (vfs_path.h has the rule). */
     DWORD open_err;
@@ -1119,7 +1107,7 @@ static int sd_content(SavedataDir *d, const char *name, SdContent *c) {
         h = sd_fnv1a64(h, buf, n);
         total += n;
     }
-    wchar_t final_path[MAX_PATH * 2];
+    wchar_t final_path[SR_VFS_WIDE_CAP];
     size_t slash = 0;
     snprintf(c->disk_name, sizeof(c->disk_name), "%s", name);
     if (ok && sd_win_final(fh, final_path, sizeof(final_path) / sizeof(wchar_t), &slash)) {
@@ -1247,7 +1235,7 @@ static int sd_rename(SavedataDir *d, const char *from, const char *to, int repla
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &h, NULL))
         return 0;
     BY_HANDLE_FILE_INFORMATION info;
-    wchar_t final_path[MAX_PATH * 2];
+    wchar_t final_path[SR_VFS_WIDE_CAP];
     size_t slash = 0;
     if (GetFileInformationByHandle(h, &info) &&
         !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
@@ -2014,14 +2002,14 @@ static int savedata_lock(int create) {
     return SD_LOCK_HELD;
 #else
     char root[PATH_MAX];
-    snprintf(root, sizeof(root), "%s/PSP/SAVEDATA", ms_root());
+    if (!savedata_root(root, sizeof(root))) return SD_LOCK_BUSY;
     if (!dir_exists(root)) {
         if (!create) return SD_LOCK_NONE;
         if (!mkdirs(root)) return SD_LOCK_BUSY;
     }
 #ifdef _WIN32
     char path[PATH_MAX];
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!path_join(path, sizeof(path), root, SAVEDATA_LOCK_NAME) ||
         !ms_canonical_root(canonical_root, sizeof(canonical_root) / sizeof(wchar_t)))
         return SD_LOCK_BUSY;
@@ -2756,7 +2744,7 @@ static int dir_exists(const char *dir) {
 #ifdef _WIN32
     /* A directory that resolves outside the memory-stick root (a junction, a
      * device alias) does not exist as far as savedata is concerned. */
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)))
         return 0;
     if (!sr_vfs_dir_is_contained(dir, canonical_root)) return 0;
@@ -3091,9 +3079,9 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
     uint32_t maxCount = MEM_R32(idList + 0);
     uint32_t entries = MEM_R32(idList + 8);
     char root[PATH_MAX], path[PATH_MAX];
-    snprintf(root, sizeof(root), "%s/PSP/SAVEDATA", ms_root());
+    if (!savedata_root(root, sizeof(root))) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
 #ifdef _WIN32
-    wchar_t canonical_root[MAX_PATH * 2];
+    wchar_t canonical_root[SR_VFS_WIDE_CAP];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)) ||
         !sd_host_is_dir(ms_root())) {
         fprintf(stderr, "savedata: LIST refused: could not resolve the Memory Stick folder\n");
@@ -3678,7 +3666,7 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
     size_t name_count = 0;
     int names_read = 0;
     char ent[24], root[PATH_MAX], path[PATH_MAX];
-    snprintf(root, sizeof(root), "%s/PSP/SAVEDATA", ms_root());
+    if (!savedata_root(root, sizeof(root))) return savedata_access_error(mode);
     for (; entries < SAVEDATA_MAX_FILE_ENTRIES; entries++) {
         uint32_t at = list + (uint32_t)entries * SAVEDATA_LIST_ENTRY;
         if (!sr_guest_span_readable(at, SAVEDATA_LIST_ENTRY)) {
@@ -3977,7 +3965,7 @@ static size_t save_list_all(const char *game, SaveListRow *rows) {
     char root[PATH_MAX];
     char **names = NULL;
     size_t total = 0, count = 0, gl = strlen(game);
-    if (!gl || !sr_ms0_resolve(ms_root(), "PSP/SAVEDATA", root, sizeof(root), '/')) return 0;
+    if (!gl || !savedata_root(root, sizeof(root))) return 0;
     if (!dir_exists(root) || !savedata_sorted_names(root, &names, &total)) return 0;
     for (size_t i = 0; i < total && count < SAVEDATA_MAX_FILE_ENTRIES; i++) {
         const char *name = names[i];

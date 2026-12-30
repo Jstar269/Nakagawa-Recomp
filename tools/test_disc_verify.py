@@ -71,6 +71,11 @@ def datafile(serials: bool = True) -> str:
     )
 
 
+def psp_list(serials: bool = True) -> str:
+    """datafile() with the header an import asks for: Redump's own name for the PSP."""
+    return datafile(serials).replace("Synthetic &amp; Test", disc_verify.PSP_DAT_NAME)
+
+
 class DatafileTests(unittest.TestCase):
     def test_reader_takes_hashes_sizes_and_serials(self) -> None:
         dat = disc_verify.parse_dat_text(datafile())
@@ -251,7 +256,7 @@ class HashAndImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "chosen.dat"
-            checked = datafile().encode("utf-8")
+            checked = psp_list().encode("utf-8")
             source.write_bytes(checked)
             real_parse = disc_verify.parse_dat_bytes
 
@@ -269,7 +274,7 @@ class HashAndImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "chosen.dat"
-            source.write_text(datafile(), encoding="utf-8")
+            source.write_text(psp_list(), encoding="utf-8")
             data = root / "data"
             self.assertIsNone(disc_verify.load_imported_dat(data))
             self.assertEqual(len(disc_verify.import_dat(source, data)), 2)
@@ -279,8 +284,16 @@ class HashAndImportTests(unittest.TestCase):
             bad.write_text("hello", encoding="utf-8")
             with self.assertRaises(disc_verify.DiscVerifyError):
                 disc_verify.import_dat(bad, data)
+            # A whole list for another console has the same form (#1731).
+            bad.write_text(datafile().replace("Synthetic &amp; Test", "Sony - PlayStation 2"),
+                           encoding="utf-8")
+            with self.assertRaises(disc_verify.DiscVerifyError) as raised:
+                disc_verify.import_dat(bad, data)
+            self.assertEqual(raised.exception.boundary_code, "DISC_DAT_NOT_DATAFILE")
+            self.assertEqual(str(raised.exception),
+                             "This list isn't for the PSP. Choose the Redump list for PSP.")
             self.assertEqual(imported.read_bytes(), source.read_bytes())
-            source.write_text(datafile(serials=False), encoding="utf-8")
+            source.write_text(psp_list(serials=False), encoding="utf-8")
             disc_verify.import_dat(source, data)
             self.assertEqual(disc_verify.load_imported_dat(data).serials, frozenset())
             self.assertEqual(sorted(path.name for path in imported.parent.iterdir()),
@@ -291,7 +304,7 @@ class HashAndImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "chosen.dat"
-            source.write_text(datafile(serials=False), encoding="utf-8")
+            source.write_text(psp_list(serials=False), encoding="utf-8")
             data = root / "data"
             disc_verify.import_dat(source, data)
             imported = data / "verification" / "redump.dat"
@@ -329,7 +342,7 @@ class BringupLibraryTests(unittest.TestCase):
         self.nk_cli = nk_cli
         self._tmp = tempfile.TemporaryDirectory(prefix="disc-verify-library-")
         self.root = Path(self._tmp.name)
-        (self.root / "chosen.dat").write_text(datafile(serials=False), encoding="utf-8")
+        (self.root / "chosen.dat").write_text(psp_list(serials=False), encoding="utf-8")
         disc_verify.import_dat(self.root / "chosen.dat", self.root)
 
     def tearDown(self) -> None:
@@ -483,7 +496,7 @@ class ZipAndEntityTests(unittest.TestCase):
             self.assertFalse(disc_verify.imported_dat_path(Path(folder) / "data").exists())
 
     def test_the_zip_as_served_is_read_and_imported_as_its_dat(self) -> None:
-        text = datafile().encode("utf-8")
+        text = psp_list().encode("utf-8")
         for method in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -503,7 +516,7 @@ class ZipAndEntityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "redump.zip"
-            source.write_bytes(zip_of({"list.dat": datafile().encode("utf-8")}))
+            source.write_bytes(zip_of({"list.dat": psp_list().encode("utf-8")}))
             shown = io.StringIO()
             with contextlib.redirect_stdout(shown):
                 self.assertEqual(nk_cli.cmd_redump_import(argparse.Namespace(
@@ -774,7 +787,10 @@ class BundledListTests(unittest.TestCase):
 
     def test_the_bundled_list_matches_its_pin(self) -> None:
         path = disc_verify.bundled_dat_path()
-        self.assertEqual(path, disc_verify.PROJECT_ROOT / "assets" / "redump" / "redump-psp.zip")
+        root = disc_verify.PROJECT_ROOT
+        if root.name == "source" and (root.parent / "bin/assets").is_dir():
+            root = root.parent / "bin"
+        self.assertEqual(path, root / "assets/redump/redump-psp.zip")
         data = path.read_bytes()
         self.assertEqual((len(data), hashlib.sha256(data).hexdigest()),
                          (BUNDLED_SIZE, BUNDLED_SHA256))
@@ -789,6 +805,21 @@ class BundledListTests(unittest.TestCase):
         self.assertIn(f"`{BUNDLED_SHA256}`", row)
         self.assertIn(pin["fetched_utc"], row)
         self.assertIn("`https://redump.info/datfile/PSP`", row)
+
+    def test_a_release_package_holds_the_list_once_beside_its_player(self) -> None:
+        # Without this the check would say "no list" for a tool run from a package's source/ (#5987).
+        with tempfile.TemporaryDirectory() as temporary:
+            source, player = Path(temporary) / "source", Path(temporary) / "bin"
+            (source / "assets" / "redump").mkdir(parents=True)
+            self.assertEqual(disc_verify.bundled_dat_path(source), source / disc_verify.BUNDLED_DAT_RELATIVE_PATH)
+            packaged = player / disc_verify.BUNDLED_DAT_RELATIVE_PATH
+            packaged.parent.mkdir(parents=True)
+            packaged.write_bytes(b"list")
+            self.assertEqual(disc_verify.bundled_dat_path(source), packaged)
+            (source / disc_verify.BUNDLED_DAT_RELATIVE_PATH).write_bytes(b"edited")
+            self.assertEqual(disc_verify.bundled_dat_path(source), packaged)
+            checkout = source.rename(source.with_name("checkout"))
+            self.assertEqual(disc_verify.bundled_dat_path(checkout), checkout / disc_verify.BUNDLED_DAT_RELATIVE_PATH)
 
     def test_the_bundled_list_loads_with_its_counts_and_a_known_entry_verifies(self) -> None:
         dat = disc_verify.load_dat(disc_verify.bundled_dat_path())
@@ -814,7 +845,7 @@ class BundledListTests(unittest.TestCase):
             self.assertEqual(dat.describe(), "the Redump list bundled with Nakagawa "
                                              f"(dated {BUNDLED_DATE}, {BUNDLED_DISCS} discs)")
             source = Path(folder) / "chosen.dat"
-            source.write_text(datafile(), encoding="utf-8")
+            source.write_text(psp_list(), encoding="utf-8")
             disc_verify.import_dat(source, data)
             dat = disc_verify.load_verification_dat(data)
             assert dat is not None
@@ -827,7 +858,7 @@ class BundledListTests(unittest.TestCase):
                 f"bundled with Nakagawa (dated {BUNDLED_DATE}): import a newer list, or delete "
                 "verification/redump.dat from your data folder to use the bundled one"))
             # A newer import gets no such note.
-            source.write_text(datafile().replace("2026-10-31", "2027-01-02 03-04-05"),
+            source.write_text(psp_list().replace("2026-10-31", "2027-01-02 03-04-05"),
                               encoding="utf-8")
             disc_verify.import_dat(source, data)
             dat = disc_verify.load_verification_dat(data)
@@ -849,7 +880,7 @@ class BundledListTests(unittest.TestCase):
             root = Path(folder)
             data_root = root / "data"
             imported = root / "imported.dat"
-            imported.write_text(datafile(), encoding="utf-8")
+            imported.write_text(psp_list(), encoding="utf-8")
             disc_verify.import_dat(imported, data_root)
 
             bundled = root / "synthetic-bundled.zip"
@@ -1062,7 +1093,8 @@ def build_pieces(pieces: Iterable[Piece]) -> bytes:
         elif kind == "seq":
             target += _seq(piece[1], piece[2])
         elif kind == "file":
-            target += (disc_verify.PROJECT_ROOT / piece[1]).read_bytes()
+            assert Path(piece[1]) == disc_verify.BUNDLED_DAT_RELATIVE_PATH
+            target += disc_verify.bundled_dat_path().read_bytes()
         elif kind == "reg":
             target = registers[piece[1]] = bytearray()
         elif kind == "out":

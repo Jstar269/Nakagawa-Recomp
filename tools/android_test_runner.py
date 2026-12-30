@@ -10,7 +10,7 @@ device"). Every test executable CTest starts is then pushed to the device and ru
 exit status is the test's result, so ``ctest`` reports the device's PASS, FAIL and SKIP (exit 77)
 and nothing the host did on its behalf.
 
-Three subcommands: ``sync`` and ``run`` serve CTest, and ``app-smoke`` runs the app itself:
+The first two commands serve CTest. The other two run the app itself.
 
 ``sync``
     Copies the repository's tracked files (the same set ``git ls-files`` lists, read from the
@@ -31,6 +31,10 @@ Three subcommands: ``sync`` and ``run`` serve CTest, and ``app-smoke`` runs the 
     the launcher, imports and plays the game with keys, and requires the game's first frame and a
     clean end. Each step waits for a state with a bound. A crash of either process fails it
     (docs/CI.md, "Android emulator smoke").
+
+``picker-smoke``
+    Installs the app and its test APK on a fresh emulator. The test picks the single-file export
+    in Android's document picker. The launcher must play the build it unpacked.
 
 Every CTest test runs with ``TMPDIR`` set to ``<device dir>/tmp``, so the temporary folders the
 tests make (``native_test_create_root``) are inside the device directory as well; one that a failed
@@ -297,6 +301,8 @@ def write_smoke_payload(out: Path, user_root: Path, export: Path, iso: Path, dis
         (player / data_root / "README.txt").write_text("The test game's data folder.\n", encoding="utf-8")
     for folder in ("packages", "title-input-identities"):
         shutil.copytree(export / folder / disc_id, out / INBOX_FOLDER / folder / disc_id)
+    archive = export / f"{disc_id}.nkandroid"
+    shutil.copyfile(archive, out / archive.name)
     (out / SMOKE_RECORD).write_text(json.dumps({"disc_id": disc_id}), encoding="utf-8")
 
 
@@ -422,7 +428,8 @@ class AppSmoke:
             f"image {self.shell('getprop ro.build.fingerprint').strip()}, runs {abis}")
         if "arm64-v8a" not in abis.split(","):
             raise RunnerError(f"this device runs {abis}, not the APK's arm64-v8a")
-        if f"package:{APP_ID}" in self.shell(f"pm list packages {APP_ID}").split():
+        if {f"package:{APP_ID}", f"package:{APP_ID}.test"}.intersection(
+                self.shell(f"pm list packages {APP_ID}").split()):
             raise RunnerError(f"{APP_ID} is already installed: the smoke runs only where it can lose nothing")
         self.call("install", str(apk), timeout=INSTALL_SECONDS)
 
@@ -548,10 +555,48 @@ class AppSmoke:
         self.check_alive()
         say("PASS: the game ended by itself with code 0 and the launcher runs on")
 
-    def run(self, apk: Path, payload: Path) -> None:
+    def pick_build(self, test: Path, archive: Path) -> None:
+        """Only the test provider gets the file. Each instrumentation run starts a fresh launcher
+        process with the same library. am can exit zero after a failed test."""
+        package = APP_ID + ".test"
+        self.call("install", "-t", str(test), timeout=INSTALL_SECONDS)
+        self.shell(f"run-as {package} mkdir -p files")
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            tar.add(archive, arcname="game.nkandroid")
+        self.call("shell", f"run-as {package} tar -xf - -C files", data=buffer.getvalue())
+        for case in ("cancel", "unreadable", "revoked", "add"):
+            self.call("logcat", "-b", "main", "-c")
+            say(f"picker: {case}")
+            result = self.call("shell", f"am instrument -w -e scenario {case} {package}/{APP_ID}.PickerTest",
+                               timeout=START_SECONDS + IMPORT_SECONDS).decode("utf-8", "replace")
+            (self.artifacts / f"{case}.txt").write_text(result, encoding="utf-8")
+            self.step(case)
+            self.app_log()
+            self.keep_log(f"logcat-{case}")
+            lines = result.splitlines()
+            if (f"INSTRUMENTATION_RESULT: passed={case}" not in lines or
+                    lines[-1] != "INSTRUMENTATION_CODE: -1"):
+                raise RunnerError(f"picker {case} failed: {result.strip()}")
+
+    def run(self, apk: Path, payload: Path, test: Path | None = None) -> None:
         disc_id = json.loads((payload / SMOKE_RECORD).read_text(encoding="utf-8"))["disc_id"]
+        archive = payload / f"{disc_id}.nkandroid"
+        if test and (not test.is_file() or not archive.is_file()):
+            raise RunnerError("picker-smoke needs the test APK and the .nkandroid export")
         self.install(apk)
         self.add_game(payload)
+        if test:
+            self.pick_build(test, archive)
+        else:
+            self.copy_build(payload, disc_id)
+        self.start_launcher()
+        if (build := self.check_library(disc_id)) != "ready":
+            raise RunnerError(f"the app cannot use the build that was copied to it: {build}")
+        self.import_and_play(disc_id)
+        self.see_the_game()
+
+    def copy_build(self, payload: Path, disc_id: str) -> None:
         self.start_launcher()
         self.check_library(disc_id)
         self.step("first-start")
@@ -560,11 +605,6 @@ class AppSmoke:
         self.add_build(payload)
         self.keep_folders("folders-copied")
         self.keep_log("logcat-first")   # the next start clears it
-        self.start_launcher()
-        if (build := self.check_library(disc_id)) != "ready":
-            raise RunnerError(f"the app cannot use the build that was copied to it: {build}")
-        self.import_and_play(disc_id)
-        self.see_the_game()
 
     def keep_evidence(self) -> list[str]:
         """Writes the whole system log, the app's folders and the screen beside each other, as far as
@@ -629,7 +669,7 @@ def cmd_app_smoke(args: argparse.Namespace) -> int:
     artifacts.mkdir(parents=True, exist_ok=True)
     smoke = AppSmoke(adb_command(), artifacts)
     try:
-        smoke.run(apk, payload)
+        smoke.run(apk, payload, args.test_apk)
     except RunnerError as exc:
         smoke_failed(smoke, exc)
     smoke.keep_evidence()
@@ -647,10 +687,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run.add_argument("--source-root", required=True)
     run.add_argument("--binary-root", required=True)
     run.add_argument("command", nargs=argparse.REMAINDER)
-    smoke = sub.add_parser("app-smoke", help="install the app on an emulator, import a game and play it")
-    smoke.add_argument("--apk", required=True)
-    smoke.add_argument("--payload", required=True, help="the folder write_smoke_payload wrote")
-    smoke.add_argument("--artifacts", required=True, help="where the log and the screens are kept")
+    app = sub.add_parser("app-smoke", help="import a game from the inbox and play it")
+    app.set_defaults(test_apk=None)
+    picker = sub.add_parser("picker-smoke", help="pick the export in DocumentsUI and play it")
+    picker.add_argument("--test-apk", type=Path, required=True)
+    for smoke in (app, picker):
+        smoke.add_argument("--apk", required=True)
+        smoke.add_argument("--payload", required=True, help="the folder write_smoke_payload wrote")
+        smoke.add_argument("--artifacts", required=True, help="where the log and the screens are kept")
     args = parser.parse_args(argv)
     if args.cmd == "run" and args.command[:1] == ["--"]:
         args.command = args.command[1:]
@@ -660,7 +704,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        return {"sync": cmd_sync, "run": cmd_run, "app-smoke": cmd_app_smoke}[args.cmd](args)
+        return {"sync": cmd_sync, "run": cmd_run, "app-smoke": cmd_app_smoke,
+                "picker-smoke": cmd_app_smoke}[args.cmd](args)
     except RunnerError as exc:
         print(f"android-test-runner: {exc}", file=sys.stderr)
         return 2

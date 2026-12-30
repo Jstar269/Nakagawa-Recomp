@@ -272,6 +272,54 @@ typedef enum {
 NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const char *folder,
                                                    const char *memstick_root);
 
+/* What a program wrote or changed in its own PSP/GAME folder on a Memory Stick: where its saves are
+ * (#5625). Every other file there holds the bytes its import has for it, and can be put back from the
+ * import. A save that was in the folder when the program was added is one of those, and nothing tells
+ * it from the rest but that saves are small. So `own` has the small ones, the smallest first: none
+ * bigger than FILE_MAX_BYTES, and no more than the other two hold together. */
+#define NK_PBP_HOMEBREW_OWN_FILE_MAX_BYTES (2ull * 1024ull * 1024ull)
+#define NK_PBP_HOMEBREW_OWN_MAX_BYTES (8ull * 1024ull * 1024ull)
+#define NK_PBP_HOMEBREW_OWN_MAX_FILES 2048u
+typedef struct {
+    char **paths;     /* files, and whole folders that the import doesn't have: "/"-separated, relative
+                         to the folder, sorted within each folder */
+    size_t count;
+    char **own;       /* files with the import's bytes, never the EBOOT.PBP, sorted */
+    size_t own_count;
+    char version[65]; /* which state of the program the import is: a digest over the names and contents
+                         of its files, but for those that a system leaves in a folder (Thumbs.db) */
+} NkPbpHomebrewWritten;
+
+/* Reads every file there that has the size of the one the import has. go_on (NULL for none) is asked
+ * before each; false stops. False, with nothing to free, also when this can't be told: there is no
+ * import, manifest or folder; the folder has an EBOOT.PBP that isn't the import's, or a file that the
+ * import of another version put there and the next launch replaces; one of the import's folders there
+ * has a link, an entry that can't be read or more entries than two imports may have; or memory ran
+ * out. */
+bool nk_pbp_homebrew_written(const char *iso_path, const char *folder, const char *memstick_root,
+                             bool (*go_on)(void *context), void *context,
+                             NkPbpHomebrewWritten *out);
+void nk_pbp_homebrew_written_free(NkPbpHomebrewWritten *written);
+
+/* Of the files the import has, those that hold other bytes on the Memory Stick now, as out->paths. One
+ * that isn't there, and one that the next launch replaces, is none of them, and nor is the EBOOT.PBP.
+ * go_on as above. False, with nothing to free, when this can't be told or a folder is in a file's
+ * place. */
+bool nk_pbp_homebrew_changed(const char *iso_path, const char *folder, const char *memstick_root,
+                             bool (*go_on)(void *context), void *context,
+                             NkPbpHomebrewWritten *out);
+
+/* Copies the import's file rel to `to`, whose folder exists, while the import is still that `version`
+ * and has the bytes it was made with. problem names what is wrong otherwise. */
+bool nk_pbp_homebrew_copy_own(const char *iso_path, const char *folder, const char *version,
+                              const char *rel, const char *to, char *problem, size_t problem_size);
+
+/* Whether files that the program of this `version` wrote fit it as it is now: the import beside
+ * iso_path is that version, and the folder on the Memory Stick has its EBOOT.PBP, or none, and then
+ * the next launch puts the program's own files there. Reads only. */
+bool nk_pbp_homebrew_is_version(const char *iso_path, const char *folder, const char *memstick_root,
+                                const char *version);
+
 /* Name what has the PSP/GAME folder a program wants, for a refusal: "PSP/GAME/<folder>" as the
  * stick spells it, and " (<title>)" when its EBOOT.PBP gives a title. No host path. */
 void nk_pbp_homebrew_stick_occupant(const char *folder, const char *memstick_root, char *out,

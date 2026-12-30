@@ -16,10 +16,12 @@ need explicit private-title opt-in and the real decrypted EBOOT.
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import analyze
+import codegen
 import entry_frame_balance
 
 ELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -316,27 +318,30 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
 
     LEAF = (0x24420001, 0x03E00008, 0)  # addiu $v0, $v0, 1; jr $ra; nop
 
-    def _analyzed(self, named, after, section=None, report=None):
-        words = {0x1000 + 4 * i: word for i, word in enumerate((*named, *after))}
+    def _analyzed(self, named, after, section=None, report=None, padding=()):
+        words = {0x1000 + 4 * i: word for i, word in enumerate((*named, *padding, *after))}
         elf = FakeElf(words)
         elf.sections[0]["size"] = 4 * len(named)
         if section is not None:
-            elf.sections.append({"nm": section, "typ": 1, "flags": 2, "addr": 0x1000 + 4 * len(named),
-                                 "off": 4 * len(named), "size": 4 * len(after)})
+            start = 4 * len((*named, *padding))
+            elf.sections.append({"nm": section, "typ": 1, "flags": 2, "addr": 0x1000 + start,
+                                 "off": start, "size": 4 * len(after)})
         return analyze.analyze(elf, report=report)
 
     def test_every_straight_line_makes_the_next_word_an_entry(self):
         load = 0x24020001  # addiu $v0, $zero, 1
         for name, named in (("word", (load,)), ("call", (_jal(0x1000), 0)),
                             ("call in the last word", (_jal(0x1000),)),
-                            ("jalr", (0x0080F809, 0)), ("bne", (0x1480FFFF, 0)),
+                            ("jalr", (0x0080F809, 0)), ("jalr in the last word", (0x0080F809,)),
+                            ("bne", (0x1480FFFF, 0)),
                             ("bnel", (0x5480FFFF, 0)), ("bal", (0x0411FFFF, 0))):
             with self.subTest(name):
                 # The slot of a transfer in the last word stands after the section.
-                slot = (0,) if name == "call in the last word" else ()
+                slot = (0,) if name.endswith("in the last word") else ()
                 entry = 0x1000 + 4 * len((*named, *slot))
                 starts, ranges = self._analyzed(named, (*slot, *self.LEAF, load, load))
                 self.assertIn(entry, starts)
+                self.assertNotIn(entry - 4, starts - {0x1000})  # a slot belongs to its transfer
                 self.assertEqual(ranges, [(0x1000, entry + 12)])  # only what it reaches
 
     def test_a_line_that_a_transfer_ends_makes_none(self):
@@ -374,6 +379,109 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
                 self.assertEqual(starts, {0x1000, 0x1010, 0x1018})
         starts, _ranges = self._analyzed((0x03E00008, 0, 0, 0x24020001), self.LEAF)
         self.assertEqual(starts, {0x1000, 0x1008, 0x100C, 0x1010})
+
+    def test_which_words_are_the_padding_that_ends_a_span(self):
+        elf = FakeElf({0x1000 + 4 * i: word for i, word in enumerate(
+            (0x24020001, 0, 0, 0x24020001, 0, BREAK, 0xFFFFFFFF))})
+        for ranges, padding in (([(0x1000, 0x101C)], {0x1010, 0x1014, 0x1018}),
+                                ([(0x1000, 0x100C), (0x1010, 0x1018)], {0x1004, 0x1008, 0x1010, 0x1014}),
+                                ([(0x1004, 0x1008)], {0x1004}), ([(0x1000, 0x1010)], set())):
+            with self.subTest(ranges=ranges):
+                self.assertEqual({a for a in range(0xFFC, 0x1024, 4)
+                                  if analyze.ends_in_padding(elf, a, ranges)}, padding)
+        # Asked for each word of a long tail, it reads the tail once, not once per word.
+        tail = FakeElf({0x1000 + 4 * i: 0 for i in range(500)})
+        with mock.patch.object(tail, "read_at_vaddr", wraps=tail.read_at_vaddr) as read:
+            self.assertTrue(all(analyze.ends_in_padding(tail, a, [(0x1000, 0x17D0)])
+                                for a in range(0x1000, 0x17D0, 4)))
+        self.assertLessEqual(read.call_count, 501)
+
+    def test_the_ends_of_the_code_that_something_runs_off_are_reported(self):
+        # A pointer can run the padding even when no direct transfer names it (#6200).
+        load, ret, branch = 0x24020001, 0x03E00008, 0x14800004            # bne $a0, $zero, 0x1014
+        for name, named, padding, entries, ends in (
+                ("nothing", (ret, 0, 0, 0), (), (), set()),
+                ("nothing after withdrawal", (ret, 0, 5, ret, 0, 0, 0), (), (), set()),
+                # lui t8, 0; ori t8, t8, 0x1010; jr t8; nop
+                ("address in code", (0x3C180000, 0x37181010, 0x03000008, 0, 0, 0), (), (), {0x1018}),
+                ("pointer", (ret, 0, 0, 0), (), (0x1008,), {0x1010}),
+                ("two pointers", (ret, 0, 0, 0), (), (0x1008, 0x100C), {0x1010}),
+                ("pointer behind the section", (ret, 0), (0, 0), (0x1008,), {0x1010}),
+                ("line", (load, load, 0, 0), (), (0x1008,), {0x1010}),
+                ("line into its second word", (load, load, 0, 0), (), (0x100C,), {0x1010}),
+                ("line, behind the section", (load, load), (0, 0), (0x1008,), {0x1008, 0x1010}),
+                ("line, no padding", (load, load), (), (), {0x1008}),
+                ("call that returns", (_jal(0x1000), 0, 0), (), (0x1008,), {0x100C}),
+                ("call to it", (_jal(0x1010), 0, ret, 0, 0, 0), (), (), {0x1018}),
+                ("call to it, behind the section", (_jal(0x1010), 0, ret, 0), (0, 0), (0x1010,), {0x1018}),
+                ("jump to it", (0x08000404, 0, ret, 0, 0, 0), (), (), {0x1018}),
+                ("the image starts in it", (0, 0), (), (), {0x1008}),
+                ("branch between two entries", (branch, 0, ret, 0, 0, 0, 0), (), (0x1010, 0x1018),
+                 {0x101C})):
+            with self.subTest(name):
+                report = {}
+                starts, _ranges = self._analyzed(named, entries, ".rodata" if entries else None,
+                                                 report, padding)
+                self.assertLessEqual({0x1000, *entries}, starts)
+                self.assertEqual(report["run_off"], ends)
+        # With code behind the section: the build of a guest module owns .text alone, so its end counts too.
+        report = {}
+        self._analyzed((_jal(0x1010), 0, ret, 0, 0, 0), self.LEAF, report=report)
+        self.assertEqual(report["run_off"], {0x1018})
+
+    def test_only_an_address_with_a_body_can_make_padding_run_off(self):
+        # docs/ARCHITECTURE.md, #6200. The return leaves a body of two nops at 0x1010.
+        # Loading the second word's address must not give the first word a TAIL.
+        for address, ends in ((0x1014, set()), (0x1010, {0x1018})):
+            with self.subTest(address=address):
+                words = (0x3C180000, 0x37180000 | address, 0x03E00008, 0, 0, 0)  # la t8, address; jr ra; nop
+                elf = FakeElf({0x1000 + 4 * i: word for i, word in enumerate(words)})
+                report = {}
+                starts, ranges = analyze.analyze(elf, report=report)
+                self.assertEqual(starts, {0x1000, 0x1010})
+                space = codegen.AddressSpace(run_off=report["run_off"])
+                with mock.patch.object(codegen, "ADDRESS_SPACE", space):
+                    body = "\n".join(codegen.emit_function(elf, 0x1010, ranges, starts))
+                self.assertEqual(report["run_off"], ends, body)
+                self.assertEqual("sr_tail_record(" in body, bool(ends), body)
+
+    def test_pointer_outside_the_captured_entries_adds_no_end(self):
+        words = (0x03E00008, 0, 0, 0, 0x100C)
+        elf = FakeElf({0x1000 + 4 * i: word for i, word in enumerate(words)})
+        elf.sections[0]["size"] = 16
+        elf.sections.append({"nm": ".rodata", "typ": 1, "flags": 2, "addr": 0x1010, "off": 16, "size": 4})
+        report = {}
+        starts, _ = analyze.analyze(elf, entries=(0x1000, 0x1008), report=report)
+        self.assertEqual(starts, {0x1000, 0x1008})
+        self.assertEqual(report["run_off"], set())
+
+    def test_pointers_mark_each_section_separately(self):
+        ret = 0x03E00008
+        for pointers, ends in (((0, 0), set()), ((0x1008, 0), {0x1010}), ((0, 0x1024), {0x1028}),
+                               ((0x1008, 0x1024), {0x1010, 0x1028})):
+            with self.subTest(pointers):
+                words = (ret, 0, 0, 0, *pointers, ret, 0, 0, 0)
+                elf = FakeElf({0x1000 + 4 * i: w for i, w in enumerate(words)})
+                elf.sections[0]["size"] = 16
+                elf.sections.append({"nm": ".rodata", "typ": 1, "flags": 2, "addr": 0x1010,
+                                     "off": 16, "size": 8})
+                elf.sections.append({"nm": ".sceStub.text", "typ": 1, "flags": 6, "addr": 0x1018,
+                                     "off": 24, "size": 16})
+                discovery = analyze._Discovery(elf, None, False, True)
+                analyze._seed_import_stubs(discovery)
+                self.assertEqual(discovery.hc, {0x1018, 0x1020})
+                report = {}
+                analyze.analyze(elf, report=report)
+                self.assertLessEqual(discovery.hc, report["hc"])
+                self.assertEqual(report["run_off"], ends)
+
+    def test_a_discovery_that_is_undone_forgets_the_ends_it_ran_off(self):
+        d = analyze._Discovery(FakeElf({0x1000: 0x24020001, 0x1004: 0}), None, False, True)
+        before = analyze._discovery_state(d)
+        d.trace(0x1000, d.ranges)
+        self.assertEqual(d.run_off, {0x1008})
+        analyze._restore_discovery(d, before)
+        self.assertEqual(d.run_off, set())
 
 
 class TestPaddingAfterAReturn(unittest.TestCase):
