@@ -1007,7 +1007,7 @@ automatic downgrade. The withdrawal notice supplies the rollback instructions un
 ## Nightly dev builds
 
 Every night at 06:20 UTC, [`nightly.yml`](../.github/workflows/nightly.yml) builds the newest `main` for Windows and
-Linux and puts both packages on one pre-release, `nightly`
+Linux and, once signed, Android. It puts the packages on one pre-release, `nightly`
 ([#5104](https://github.com/Jstar269/Nakagawa-Recomp/issues/5104)). It skips a night without a new commit, unless
 a manual run sets `force`. Nobody has tested such a build, and it is no release candidate: nothing in the procedure
 above is replaced by it.
@@ -1028,7 +1028,7 @@ SBOMs, the installer, the `.minisig` signatures, the trusted provenance attestat
 [scan for original game bytes](#scan-for-original-game-bytes), whose inputs are private. A nightly has GitHub's
 build attestation instead: `gh attestation verify <file> --repo Jstar269/Nakagawa-Recomp`.
 
-**What it must pass.** Each finished package goes to a fresh machine. There its checksums and the two scans of
+**What it must pass.** Each finished desktop package goes to a fresh machine. There its checksums and the two scans of
 [Recreate the package](#recreate-the-package) run, for forbidden files and for private paths. Then the packaged player
 draws a page without a window and builds a source-owned title with `--prepare`. On Windows the only build tools it can
 find are the package's own, which it unpacks itself. It must leave nothing in the user's own folders. If anything fails, nothing is
@@ -1043,9 +1043,12 @@ the `nightly` tag, `git fetch --tags` refuses to move it; that is expected.
 **Source code of the bundled build tools.** While the latest release pins the same prerequisites, the page links that
 release's `-prerequisite-sources.zip`. Otherwise the nightly carries an archive of its own.
 
-**Android is missing** ([#6302](https://github.com/Jstar269/Nakagawa-Recomp/issues/6302)). It needs a signing
-key that only the maintainer can make, never the release key, and an application ID of its own, so that it
-installs beside a release. The same issue holds the choice of a channel in the player's settings.
+**Android** ([#6302](https://github.com/Jstar269/Nakagawa-Recomp/issues/6302)).
+With the [nightly key](RELEASE_SIGNING.md#the-key-for-nightly-android-apps) set up, the same page carries
+`nakagawa-recomp-nightly-<YYYYMMDD>-<first 7 of the commit>-android-arm64.apk` and its `.sha256`.
+The APK passes the release's 16 KB checks. The signer checks its ID, labels, version, signature and alignment.
+The [nightly app](ANDROID_DEVELOPMENT.md#the-nightly-apk) updates the previous nightly in place.
+The channel choice in Settings is still open.
 
 ## Attribution boundary
 
