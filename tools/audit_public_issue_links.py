@@ -44,6 +44,9 @@ import sys
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+import hle_sources  # noqa: E402
 
 CURRENT_FACING_DOCS = {
     "README.md",
@@ -656,12 +659,11 @@ def stop_issue_findings(root: pathlib.Path, issues_map: dict[int, dict]) -> list
     """Stop and build links must still be open, even if the code predates closure."""
     findings = []
     relay = r"nk_shared_relayed_stop\(.*, (\d+)u\)|issue=(\d+)"
-    for rel, pattern in {
+    patterns = {
+        **dict.fromkeys(hle_sources.RUNTIME_HLE_SOURCES, relay),
         "src/player/player_state.c": r', (?:true|false), (\d+)u}|issues\[\] = \{ ([\d, ]+)',
-        "src/rt/hle.c": r"issue=(\d+)",
         "src/rt/recomp.c": r"dispatch_record_semantic_stop_issue\(.*, (\d+)u\)",
         "src/rt/sched.c": relay,
-        "src/rt/hle_kernel_module.c": relay,
         "tools/nk_cli.py": (r"allowed = \{([\d, ]+)}|(?:issues|fail_stage\(|return )[^;\n]*?\[([\d, ]{3,})]"
                             r"|raise ExperimentalProfileBuildError\(\s*[^,]+,\s*(\d+),"),
         "tools/codegen.py": r'(?:"null code pointer at base|"code pointer |"not modelled,|no null-page guard).*?#(\d+)',
@@ -671,7 +673,8 @@ def stop_issue_findings(root: pathlib.Path, issues_map: dict[int, dict]) -> list
         "tools/compat_table.py": r"CAUSE_ISSUES.*?= \{([^}]*)}|DEFAULT_CAUSE_ISSUE = (\d+)",
         "assets/failure_codes.json": r'"issue": (\d+)',
         "assets/bringup_report.schema.json": r'"enum": \[([\d, ]+)]',
-    }.items():
+    }
+    for rel, pattern in patterns.items():
         path = root / rel
         if not path.is_file():
             continue

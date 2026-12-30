@@ -34,6 +34,7 @@ from tools.audit_public_issue_links import (
 
 class TestAuditPublicIssueLinks(unittest.TestCase):
     def test_stop_links_only_name_open_issues(self) -> None:
+        from tools import hle_sources
         from tools.audit_public_issue_links import stop_issue_findings
 
         root = pathlib.Path(__file__).resolve().parents[1]
@@ -45,8 +46,9 @@ class TestAuditPublicIssueLinks(unittest.TestCase):
         self.assertEqual([row for row in findings if not row[4]], [])
         issues[4323]["state"] = "closed"
         failed = {row[0] for row in stop_issue_findings(root, issues) if not row[4]}
-        self.assertTrue({"src/player/player_state.c", "src/rt/hle.c", "tools/nk_cli.py",
+        self.assertTrue({"src/player/player_state.c", "tools/nk_cli.py",
                          "assets/bringup_report.schema.json"} <= failed)
+        self.assertTrue(failed & set(hle_sources.RUNTIME_HLE_SOURCES))
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
