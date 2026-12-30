@@ -2706,7 +2706,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         if (ev) fclose(ev);
         events[got] = '\0';
         expect(count_occurrences(events, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                                         "boundary=libfont-startup-unavailable issue=299\n") == 4,
+                                         "boundary=libfont-startup-unavailable\n") == 4,
                "each libfont stop writes the player's semantic-boundary event line");
     }
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
@@ -6621,7 +6621,7 @@ static void test_fixed_library_modules(int own) {
         const char *log = rt_capture_end();
         char skipped[192];
         snprintf(skipped, sizeof(skipped), "PRX_MODULE_HOST_SKIPPED_STOP: sceKernelStopModule uid=0x%x "
-                 "start entry was host-skipped; stop entry not called (#280)", lib);
+                 "start entry was host-skipped; stop entry not called\n", lib);
         expect((strstr(log, skipped) != NULL) == !cases[i].runs &&
                    !strstr(log, "TRACE_STOPMODULE:"), "fixed library: stop reports a skipped start");
         expect(rt_lifecycle(sr_hle_test_unload_module, lib, 0, 0, 0) == lib &&
@@ -15433,6 +15433,16 @@ static void test_sysreg_virtual_registry(void) {
     expect(!sysreg_sysparam_int_check(0u, SYSREG_VAL2) && !sysreg_sysparam_int_check(64u, SYSREG_VAL2) &&
                MEM_R32(SYSREG_VAL2) == 0xdeadbeefu,
            "unknown int ids 0 and 64 fail and leave the output word untouched (measured 0x80110103)");
+    MEM_W32(SYSREG_VAL2 + 4u, 0xdeadbeefu);
+    /* PSPSDK psputility_sysparam.h defines the failure code. Bad outputs are a runtime check. */
+    rt_capture_begin();
+    expect(sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, SR_GUEST_RAM_END, 0u, 0u, 0u) == 0x80110103u &&
+               sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, SYSREG_VAL2 + 2u, 0u, 0u, 0u) == 0x80110103u &&
+               MEM_R32(SYSREG_VAL2) == 0xdeadbeefu && MEM_R32(SYSREG_VAL2 + 4u) == 0xdeadbeefu &&
+               sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, 0u, 0u, 0u, 0u) == 0u,
+           "an int setting refuses an output that isn't four aligned bytes of guest RAM");
+    expect(count_occurrences(rt_capture_end(), "sceUtilityGetSystemParamInt: invalid output pointer (0x80110103)") == 1,
+           "GetSystemParamInt names its output error once");
     MEM_W32(SYSREG_TYPE, 0u);
     MEM_W32(SYSREG_SIZE, 0u);
     title_hle_write_cstr(SYSREG_NAME2, "button_assign");
@@ -16711,11 +16721,11 @@ static void test_net_apctl_lifecycle_without_network(void) {
                                                     "disconnected Inet stack with WLAN on (UNMEASURED); "
                                                     "the run stops here (#4323)"),
            "Apctl: a network import's named stop cites the offline infrastructure issue, not #308");
-    expect(hle_import_stop_issue("sceNetAdhocInit") == 1139u && hle_import_stop_issue("sceNetInetSocket") == 4323u &&
+    expect(hle_import_stop_issue("sceNetAdhocInit") == 0u && hle_import_stop_issue("sceNetInetSocket") == 4323u &&
                hle_import_stop_issue("sceHttpInit") == 4323u && hle_import_stop_issue("sceSslInit") == 4323u &&
-               hle_import_stop_issue("sceUtilityNetconfInitStart") == 308u &&
-               hle_import_stop_issue("sceKernelAllocMemoryBlock") == 308u && hle_import_stop_issue(NULL) == 308u,
-           "Apctl: import stops cite ad hoc #1139, other network #4323 and everything else #308");
+               hle_import_stop_issue("sceUtilityNetconfInitStart") == 0u &&
+               hle_import_stop_issue("sceKernelAllocMemoryBlock") == 0u && hle_import_stop_issue(NULL) == 0u,
+           "Apctl: only infrastructure stops cite #4323");
 
     expect(resolver_test_start_inet_stack(), "Apctl: the offline utility, Net and Inet startup");
     const uint32_t pool = sr_hle_test_net_pool_uid();
@@ -40247,6 +40257,8 @@ static void test_display_clock_reads_are_observational(void) {
         NID_DISPLAY_CURRENT_HCOUNT = 0x773dd3a3u,
         NID_DISPLAY_ACCUMULATED_HCOUNT = 0x210eab3au,
         NID_DISPLAY_IS_VBLANK = 0x4d4e10ecu,
+        NID_GET_FRAME_BUF = 0xeeda2e54u,
+        NID_GET_MODE = 0xdea197d4u,
     };
     reset_fixture();
     sr_hle_init();
@@ -40306,16 +40318,57 @@ static void test_display_clock_reads_are_observational(void) {
      * hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceDisplay.cpp, brightnessLevel. */
     MEM_W32(out, 99);
     MEM_W32(out + 4, 98);
+    rt_capture_begin();
     expect(td24b_dispatch4(0x31c4baa8u, out, (out + 4) | 0x80000000u, 0, 0) == 0x80000023u &&
            td24b_dispatch4(0x31c4baa8u, out | 0x80000000u, out + 4, 0, 0) == 0x80000023u &&
            MEM_R32(out) == 99 && MEM_R32(out + 4) == 98, "brightness checks both pointers first");
     expect(td24b_dispatch4(0x31c4baa8u, out, out + 4, 0, 0) == 0 &&
            MEM_R32(out) == 84 && MEM_R32(out + 4) == 0, "brightness writes both words");
+    /* The same recording for sceDisplayGetFrameBuf and sceDisplayGetMode. Each refusal leaves every
+     * output alone; a pointer through the uncached mirror is a good one. */
+    static const struct {
+        uint32_t nid, bits[3], answer;
+        int null, written;
+        const char *what;
+    } pointers[] = {
+        { NID_GET_FRAME_BUF, { 0, 0, 0 }, 0, -1, 7, "GetFrameBuf writes its three outputs" },
+        { NID_GET_FRAME_BUF, { 0x40000000u, 0x40000000u, 0x40000000u }, 0, -1, 7, "GetFrameBuf, uncached" },
+        { NID_GET_FRAME_BUF, { 0, 0, 0 }, 0x80000103u, 0, 0, "GetFrameBuf without an address pointer" },
+        { NID_GET_FRAME_BUF, { 0, 0, 0 }, 0, 1, 1, "GetFrameBuf without stride and format" },
+        { NID_GET_FRAME_BUF, { 0x80000000u, 0, 0 }, 0x80000023u, -1, 0, "GetFrameBuf, kernel address pointer" },
+        { NID_GET_FRAME_BUF, { 0, 0x80000000u, 0 }, 0x80000023u, -1, 0, "GetFrameBuf, kernel stride pointer" },
+        { NID_GET_FRAME_BUF, { 0, 0, 0x80000000u }, 0x80000023u, -1, 0, "GetFrameBuf, kernel format pointer" },
+        { NID_GET_MODE, { 0, 0, 0 }, 0, -1, 7, "GetMode writes its three outputs" },
+        { NID_GET_MODE, { 0x40000000u, 0x40000000u, 0x40000000u }, 0, -1, 7, "GetMode, uncached" },
+        { NID_GET_MODE, { 0x80000000u, 0, 0 }, 0x80000023u, -1, 0, "GetMode, kernel mode pointer" },
+        { NID_GET_MODE, { 0, 0x80000000u, 0 }, 0x80000023u, -1, 0, "GetMode, kernel width pointer" },
+        { NID_GET_MODE, { 0, 0, 0x80000000u }, 0x80000023u, -1, 0, "GetMode, kernel height pointer" },
+    };
+    for (size_t i = 0; i < sizeof pointers / sizeof pointers[0]; i++) {
+        uint32_t at[3];
+        int written = 0;
+        for (int k = 0; k < 3; k++) {
+            MEM_W32(out + 4u * (uint32_t)k, 0xa5a5a5a5u);
+            at[k] = (out + 4u * (uint32_t)k) | pointers[i].bits[k];
+        }
+        if (pointers[i].null == 0) at[0] = 0;
+        if (pointers[i].null == 1) at[1] = at[2] = 0;
+        const uint32_t answer = td24b_dispatch4(pointers[i].nid, at[0], at[1], at[2], 0);
+        for (int k = 0; k < 3; k++)
+            if (MEM_R32(out + 4u * (uint32_t)k) != 0xa5a5a5a5u) written |= 1 << k;
+        expect(answer == pointers[i].answer && written == pointers[i].written, pointers[i].what);
+    }
     MEM_W32(out, 99);
     expect(td24b_dispatch4(0xbf79f646u, out, 0, 0, 0) == 0 && MEM_R32(out) == 0, "resume mode starts at 0");
     MEM_W32(out, 99);
     expect(td24b_dispatch4(0xbf79f646u, out | 0x80000000u, 0, 0, 0) == 0x80000023u &&
            MEM_R32(out) == 99, "a kernel pointer leaves the mode alone");
+    const char *notes = rt_capture_end();
+    expect(count_occurrences(notes, "sceDisplayGetFrameBuf: kernel output pointer (0x80000023)") == 1 &&
+           count_occurrences(notes, "sceDisplayGetMode: kernel output pointer (0x80000023)") == 1 &&
+           count_occurrences(notes, "sceDisplayGetBrightness: kernel output pointer (0x80000023)") == 1 &&
+           count_occurrences(notes, "sceDisplayGetResumeMode: kernel output pointer (0x80000023)") == 1,
+           "each display getter names its kernel pointer error once");
     /* hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceDisplaySetResumeMode. */
     expect(td24b_dispatch4(0xa544c486u, 1, 0, 0, 0) == 0 &&
            td24b_dispatch4(0xbf79f646u, out, 0, 0, 0) == 0 && MEM_R32(out) == 1, "resume mode round trip");
@@ -59983,6 +60036,204 @@ static void test_ge_region_start_rule_matches_psp(void) {
     expect(matches == cells, "the REGION1 rule gives the PSP's buffer in every rs-* cell");
 }
 
+/* PSP-GE-REGION-001 (#5717), case 304 of tests/fixtures/psp_oracle/probe_ge_sample.c: drawing regions that do not start
+ * at 0. A cell draws 64x48 pixels from (x & ~31, y & ~15) on, numbered from 1 by their colour and, in RG_Z and
+ * RG_CLEAR, by their depth. The digests cover where the PSP-3000 left each number: its place in the buffer. */
+enum {
+    RG_SPRITE, RG_TRI, RG_DOT,      /* one textured sprite, two triangles, 3072 points */
+    RG_ADD,                         /* the sprite added to a pattern that tells where the blend read */
+    RG_Z, RG_CLEAR,                 /* 3072 sprites that write depth under ALWAYS, and in clear mode */
+    RG_TEST                         /* the sprite at depth 0x4000 under GEQUAL over 0 and 0x8000 */
+};
+#define RG_COLS 64u
+#define RG_N (RG_COLS * 48u)
+#define RG_FB 0x00100000u
+#define RG_ZB 0x00080000u
+#define RG_SPLIT 0x000c0000u        /* colours from here to the end of VRAM, depths below */
+#define RG_VTX 0x08920000u
+static const struct rg_cell {
+    uint8_t kind, psm;
+    uint16_t width, depth_width, x, y;
+    uint64_t colour, depth;
+} rg_cells[58] = {
+    {RG_SPRITE, 3, 512, 0, 0, 0, 0x721e691bfbf658a5ull, 0u}, {RG_SPRITE, 0, 512, 0, 0, 0, 0x721e691bfbf658a5ull, 0u},
+    {RG_SPRITE, 3, 128, 0, 0, 4, 0x4fc6f96c38124925ull, 0u}, {RG_SPRITE, 3, 128, 0, 8, 0, 0x3b33ea005023ae25ull, 0u},
+    {RG_SPRITE, 3, 128, 0, 17, 3, 0x73d32f1b86e9c05bull, 0u},
+    {RG_SPRITE, 3, 128, 0, 18, 0, 0x3e12be32c2a7f035ull, 0u},
+    {RG_SPRITE, 3, 128, 0, 19, 9, 0xdac0433ac52355f0ull, 0u}, {RG_SPRITE, 3, 256, 0, 0, 4, 0xacf767e8198a27e5ull, 0u},
+    {RG_SPRITE, 3, 256, 0, 8, 0, 0x0992d181c61b5765ull, 0u}, {RG_SPRITE, 3, 256, 0, 17, 3, 0xab4151707cf5f10full, 0u},
+    {RG_SPRITE, 3, 256, 0, 18, 0, 0xeddd8ee267c6a1e5ull, 0u},
+    {RG_SPRITE, 3, 256, 0, 19, 9, 0x693b5e8ef6817173ull, 0u}, {RG_SPRITE, 3, 512, 0, 0, 4, 0x907b3bd9cff62ea5ull, 0u},
+    {RG_SPRITE, 3, 512, 0, 8, 0, 0x4bd509424e98ce25ull, 0u}, {RG_SPRITE, 3, 512, 0, 17, 3, 0xce478b5979be9fb3ull, 0u},
+    {RG_SPRITE, 3, 512, 0, 18, 0, 0x299e600bb1f698a5ull, 0u},
+    {RG_SPRITE, 3, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u}, {RG_SPRITE, 3, 64, 0, 18, 3, 0x4c58b05b048bd91cull, 0u},
+    {RG_SPRITE, 3, 64, 0, 19, 9, 0x4845f7af317bc818ull, 0u},
+    {RG_SPRITE, 3, 128, 0, 66, 16, 0x87d14ffbf3886055ull, 0u},
+    {RG_SPRITE, 3, 512, 0, 70, 20, 0x307794246473021dull, 0u},
+    {RG_SPRITE, 3, 512, 0, 131, 33, 0x89dca6f6e62c9a7aull, 0u},
+    {RG_SPRITE, 3, 512, 0, 1, 17, 0xc99d6053d3cd3585ull, 0u},
+    {RG_SPRITE, 3, 192, 0, 19, 9, 0x9b66c50d63fce7aaull, 0u},
+    {RG_SPRITE, 3, 480, 0, 18, 3, 0xe0cda1cb01816120ull, 0u}, {RG_SPRITE, 0, 64, 0, 8, 4, 0x4d99ccbbc2abf525ull, 0u},
+    {RG_SPRITE, 0, 64, 0, 18, 0, 0x08cafa4cbfa7ce6dull, 0u}, {RG_SPRITE, 0, 64, 0, 19, 9, 0x4845f7af317bc818ull, 0u},
+    {RG_SPRITE, 0, 128, 0, 8, 4, 0x12acae929ee202f5ull, 0u}, {RG_SPRITE, 0, 128, 0, 18, 0, 0x3e12be32c2a7f035ull, 0u},
+    {RG_SPRITE, 0, 128, 0, 19, 9, 0xdac0433ac52355f0ull, 0u}, {RG_SPRITE, 0, 256, 0, 8, 4, 0xae76bff48776eb25ull, 0u},
+    {RG_SPRITE, 0, 256, 0, 18, 0, 0xeddd8ee267c6a1e5ull, 0u},
+    {RG_SPRITE, 0, 256, 0, 19, 9, 0x693b5e8ef6817173ull, 0u}, {RG_SPRITE, 0, 512, 0, 8, 4, 0xe7bbd59c474f3d85ull, 0u},
+    {RG_SPRITE, 0, 512, 0, 18, 0, 0x299e600bb1f698a5ull, 0u},
+    {RG_SPRITE, 0, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u},
+    {RG_SPRITE, 0, 480, 0, 17, 5, 0x9048e9af9e36fb82ull, 0u}, {RG_SPRITE, 1, 64, 0, 18, 3, 0x4c58b05b048bd91cull, 0u},
+    {RG_SPRITE, 1, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u}, {RG_SPRITE, 2, 64, 0, 18, 3, 0x4c58b05b048bd91cull, 0u},
+    {RG_SPRITE, 2, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u}, {RG_TRI, 3, 64, 0, 18, 3, 0x4c58b05b048bd91cull, 0u},
+    {RG_TRI, 3, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u}, {RG_DOT, 3, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u},
+    {RG_ADD, 3, 64, 0, 18, 3, 0x4c58b05b048bd91cull, 0u}, {RG_ADD, 3, 512, 0, 19, 9, 0x2008e35bcb94224aull, 0u},
+    {RG_Z, 3, 512, 512, 0, 0, 0x721e691bfbf658a5ull, 0x721e691bfbf658a5ull},
+    {RG_Z, 0, 512, 512, 0, 0, 0x721e691bfbf658a5ull, 0x721e691bfbf658a5ull},
+    {RG_Z, 3, 512, 512, 19, 9, 0x2008e35bcb94224aull, 0x2008e35bcb94224aull},
+    {RG_Z, 0, 512, 512, 19, 9, 0x2008e35bcb94224aull, 0x2008e35bcb94224aull},
+    {RG_Z, 3, 256, 512, 18, 3, 0x0ac72d689d56da38ull, 0xe91b6ffdcc7bc1b0ull},
+    {RG_Z, 0, 256, 256, 8, 4, 0xae76bff48776eb25ull, 0xae76bff48776eb25ull},
+    {RG_Z, 3, 64, 64, 18, 3, 0x4c58b05b048bd91cull, 0x4c58b05b048bd91cull},
+    {RG_CLEAR, 3, 64, 64, 18, 3, 0x4c58b05b048bd91cull, 0x4c58b05b048bd91cull},
+    {RG_CLEAR, 3, 512, 512, 19, 9, 0x2008e35bcb94224aull, 0x2008e35bcb94224aull},
+    {RG_TEST, 3, 64, 64, 18, 3, 0xf2aa40bc66f73e6aull, 0u}, {RG_TEST, 3, 512, 512, 19, 9, 0x8cb913fc399ba5bfull, 0u},
+};
+static const uint32_t s_rg_state[] = {   /* the texture: 64x256, 8888, nearest, REPLACE with its alpha */
+    0x13000000u, 0x9c100000u, 0x9e080000u, 0xd4000000u, 0x4c000000u, 0x4d000000u, 0xd6000000u, 0xd700ffffu,
+    0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u, 0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u,
+    0x24000000u, 0x25000000u, 0x27000000u, 0x28000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u,
+    0xe9000000u, 0xdbff0001u, 0xd8000001u, 0xd9000000u, 0xda000000u, 0xdcff0001u, 0xdd000000u, 0xde000001u,
+    0xe6000003u, 0xcf000000u, 0xcd000000u, 0xce000000u, 0x1e000001u, 0xc0000000u, 0xc2000000u, 0xc3000003u,
+    0xa0910000u, 0xa8080040u, 0xb8000806u, 0xc6000000u, 0xc7000101u, 0xc8000000u, 0xc9000103u, 0xca000000u,
+    0x483f8000u, 0x493f8000u, 0x4a000000u, 0x4b000000u, 0xcb000000u, 0x10080000u, 0x01920000u, 0x1280019fu,
+};
+
+static uint32_t rg_hash(uint32_t place) { return place * 2654435761u >> 20; }
+
+static uint32_t rg_pattern(uint32_t place) {
+    const uint32_t h = rg_hash(place);
+    return (h & 15u) | (h >> 4 & 15u) << 8 | h >> 8 << 16;
+}
+
+static uint32_t rg_colour(uint32_t n) {
+    return 0xff000000u | (n & 15u) << 4 | (n >> 4 & 15u) << 12 | (n >> 8 & 15u) << 20;
+}
+
+static uint32_t rg_number(uint32_t psm, uint32_t p) {
+    if (psm == 0u) return (p >> 1 & 15u) | (p >> 7 & 15u) << 4 | (p >> 12 & 15u) << 8;
+    if (psm == 1u) return (p >> 1 & 15u) | (p >> 6 & 15u) << 4 | (p >> 11 & 15u) << 8;
+    if (psm == 2u) return p & 0xfffu;
+    return (p >> 4 & 15u) | (p >> 12 & 15u) << 4 | (p >> 20 & 15u) << 8;
+}
+
+/* Depth word i of VRAM before a cell. ge.c keeps depth in the 0x04200000 view's order beside every format (#6147). */
+static uint32_t rg_depth_before(const struct rg_cell *c, uint32_t i) {
+    return c->kind == RG_TEST ? (rg_hash(i - RG_ZB / 2u) & 1u) << 15 : 0u;
+}
+
+/* Draw a cell over 0, or over its patterns. The scissor and the region end at column `last`. */
+static void rg_draw(const struct rg_cell *c, uint32_t last) {
+    const uint32_t x0 = c->x & ~31u, y0 = c->y & ~15u, end = (y0 + 47u) << 10 | last;
+    const int dots = c->kind == RG_DOT || c->kind == RG_Z || c->kind == RG_CLEAR;
+    uint32_t at = 0x08900000u, v = RG_VTX, count = 0;
+    for (uint32_t i = 0; i < RG_SPLIT / 2u; i++) MEM_W16(0x04200000u + 2u * i, (uint16_t)rg_depth_before(c, i));
+    for (uint32_t i = RG_SPLIT / 4u; i < 0x00200000u / 4u; i++)
+        MEM_W32(0x04000000u + 4u * i, c->kind == RG_ADD ? rg_pattern(i - RG_FB / 4u) : 0u);
+#define RG_W(cmd, data) (MEM_W32(at, (uint32_t)(cmd) << 24 | (uint32_t)(data)), at += 4u)
+#define RG_V(word) (MEM_W32(v, (word)), v += 4u)
+    for (uint32_t i = 0; i < sizeof(s_rg_state) / sizeof(s_rg_state[0]); i++, at += 4u) MEM_W32(at, s_rg_state[i]);
+    RG_W(0xd2, c->psm); RG_W(0x9d, c->width); RG_W(0x9f, c->depth_width ? c->depth_width : RG_COLS);
+    RG_W(0x15, (uint32_t)c->y << 10 | c->x); RG_W(0x16, end); RG_W(0xd5, end);
+    if (c->kind == RG_ADD) { RG_W(0x21, 1u); RG_W(0xdf, 0xaau); RG_W(0xe0, 0xffffffu); RG_W(0xe1, 0xffffffu); }
+    if (c->kind == RG_Z) { RG_W(0x23, 1u); RG_W(0xe7, 0u); }
+    if (c->kind == RG_TEST) { RG_W(0x23, 1u); RG_W(0xde, 7u); }
+    if (c->kind == RG_CLEAR) RG_W(0xd3, 0x501u);
+    if (dots) {                      /* 8888 colour, 16-bit x, y and z */
+        RG_W(0x1e, 0u); RG_W(0x12, 0x0080011cu);
+        for (uint32_t i = 0; i < RG_N; i++)
+            for (uint32_t corner = 0; corner < (c->kind == RG_DOT ? 1u : 2u); corner++, count++) {
+                RG_V(rg_colour(i + 1u));
+                RG_V((x0 + i % RG_COLS + corner) | (y0 + i / RG_COLS + corner) << 16);
+                RG_V(i + 1u);
+            }
+    } else {                         /* float u and v, 8888 colour, float x, y and z */
+        for (uint32_t corner = 0; corner < 4u; corner++) {
+            if (c->kind != RG_TRI && (corner == 1u || corner == 2u)) continue;
+            const float u = corner & 1u ? 64.0f : 0.0f, t = corner & 2u ? 48.0f : 0.0f;
+            RG_V(gf_fbits(u)); RG_V(gf_fbits(t)); RG_V(0xffffffffu);
+            RG_V(gf_fbits((float)x0 + u)); RG_V(gf_fbits((float)y0 + t));
+            RG_V(gf_fbits(c->kind == RG_TEST ? 16384.0f : 0.0f));
+            count++;
+        }
+    }
+    RG_W(0x04, (c->kind == RG_DOT ? 0u : c->kind == RG_TRI ? 4u : 6u) << 16 | count);
+    RG_W(0xd3, 0u); RG_W(0x15, 0u); RG_W(0x0f, 0u); RG_W(0x0c, 0u);
+#undef RG_V
+#undef RG_W
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08900000u;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    expect(sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u, "a region start cell's list completes");
+}
+
+/* The digest of where the numbers lie, as colours or as depths; 0 when one lies there twice, a word holds none, or the
+ * blend read the pattern somewhere else. */
+static uint64_t rg_places(const struct rg_cell *c, int depths) {
+    static uint32_t place[RG_N];
+    const uint32_t bytes = depths || c->psm != 3u ? 2u : 4u;
+    const uint32_t first = depths ? 0u : RG_SPLIT / bytes, end = (depths ? RG_SPLIT : 0x00200000u) / bytes;
+    memset(place, 0xff, sizeof(place));
+    for (uint32_t i = first; i < end; i++) {
+        const uint32_t p = depths ? MEM_R16(0x04200000u + 2u * i)
+                         : bytes == 2u ? MEM_R16(0x04000000u + 2u * i) : MEM_R32(0x04000000u + 4u * i);
+        const uint32_t n = depths ? p : rg_number(c->psm, p), at = i - (depths ? RG_ZB : RG_FB) / bytes;
+        if (p == 0u || (c->kind == RG_ADD && n == 0u)) continue;
+        if (n == 0u || n > RG_N || place[n - 1u] != 0xffffffffu) return 0u;
+        if (c->kind == RG_ADD && (p & 0x000f0f0fu) != rg_pattern(at)) return 0u;
+        place[n - 1u] = at;
+    }
+    uint64_t digest = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < 4u * RG_N; i++)
+        digest = (digest ^ (place[i / 4u] >> (8u * (i % 4u)) & 0xffu)) * 0x100000001b3ull;
+    return digest;
+}
+
+static void test_ge_region_start_cells_match_psp(void) {
+    unsigned matches = 0;
+    reset_fixture();
+    sr_hle_init();
+    for (uint32_t i = 0; i < RG_N; i++) MEM_W32(0x08910000u + 4u * i, rg_colour(i + 1u));
+    for (uint32_t k = 0; k < sizeof(rg_cells) / sizeof(rg_cells[0]); k++) {
+        const struct rg_cell *c = &rg_cells[k];
+        rg_draw(c, c->width - 1u);
+        const uint64_t colour = rg_places(c, 0), depth = c->depth ? rg_places(c, 1) : 0u;
+        uint32_t beside = 0;         /* a cell that writes no depth leaves every depth word as it was */
+        for (uint32_t i = 0; c->depth == 0u && i < RG_SPLIT / 2u; i++)
+            beside += MEM_R16(0x04200000u + 2u * i) != rg_depth_before(c, i);
+        if (colour == c->colour && depth == c->depth && beside == 0u) {
+            matches++;
+            continue;
+        }
+        fprintf(stderr, "GE-REGION kind %u, format %u, width %u, start (%u,%u): colours 0x%016llx, the PSP 0x%016llx; "
+                "depths 0x%016llx, the PSP 0x%016llx; %u other depth words\n", c->kind, c->psm, c->width, c->x, c->y,
+                (unsigned long long)colour, (unsigned long long)c->colour, (unsigned long long)depth,
+                (unsigned long long)c->depth, (unsigned)beside);
+    }
+    expect(matches == sizeof(rg_cells) / sizeof(rg_cells[0]),
+           "a drawing region that does not start at 0 puts every pixel and its depth where the PSP does");
+
+    /* Not measured: a picture right of a buffer 64 pixels wide and below its 48 rows, which the start moves into it.
+     * It follows from the two rules that are: only the scissor clips, and the place is the moved row and column. */
+    const struct rg_cell beyond = {RG_SPRITE, 3, 64, 0, 64, 48, 0, 0};
+    rg_draw(&beyond, 1023u);
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < RG_N; i++)      /* a draw leaves the top byte, the stencil, at 0 */
+        wrong += MEM_R32(0x04000000u + RG_FB + 4u * i) != (rg_colour(i + 1u) & 0x00ffffffu);
+    expect(wrong == 0u, "a region start brings a picture from outside a narrow buffer into it");
+}
+
 /* The near-plane cut (#5717). Everything here draws into a 64x32 buffer with the state of the probe's
  * list (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges of #5718): flat shading,
  * clipping on, no texture, culling off unless a caller's extra commands say otherwise. */
@@ -61897,15 +62148,18 @@ static void test_ge_region_end_beside_bounding_box_and_replay(void) {
     expect(ge_state_ptr()->scis_x2 == 63 && ge_state_ptr()->scis_y2 == 31,
            "a wide scissor in a replay is not held to the live run's region end");
 
-    /* PSP-GE-FAMILY-002: clip before the shift. Check a clear across the wrapped edge
-     * and guard the row past the measured buffer. */
+    /* PSP-GE-FAMILY-002: clip before the shift. A clear across the wrapped edge: column 19 moves to 1020, which at
+     * this width is column 60 of the row 15 further down (PSP-GE-REGION-001). So its last pixel lies in row 32, past
+     * the 32 rows counted, and row 33 stays as it was. */
     gpc_vertex(0, 0xff00ff00u, 16, 8, 0);
     gpc_vertex(1, 0xff00ff00u, 21, 26, 0);
     const uint32_t start[] = {0x12000000u | GPC_THROUGH | GPC_VC, 0x15002011u, 0xd4002013u, 0xd3000301u};
     const uint32_t guard = GPC_FB + (32u * 64u + 60u) * 4u;
     MEM_W32(guard, 0x12345678u);
+    MEM_W32(guard + 64u * 4u, 0x12345678u);
     expect(GPC_DRAW(start, GPC_SPRITE) == 17u + 18u, "only columns 19 and 20 survive the scissor");
-    expect(MEM_R32(guard) == 0x12345678u, "the wrapped column stays inside the target");
+    expect(MEM_R32(guard) == 0xff00ff00u, "a wrapped column's last pixel lies in the row past the target, as on a PSP");
+    expect(MEM_R32(guard + 64u * 4u) == 0x12345678u, "nothing is drawn below a wrapped column's last pixel");
     const GeState shifted = *ge_state_ptr();
     MEM_W32(list, 0x15000000u);
     expect(ge_run_list(list, 0) == 0 && !ge_state_ptr()->region_start, "REGION1 resets to zero");
@@ -71711,6 +71965,42 @@ static void test_display_framebuf_latch(void) {
            "SetFrameBuf rejects a misaligned address");
     expect(display_set(0x00100000u, 512, 3, 0) == 0x80000103u,
            "SetFrameBuf rejects scratchpad addresses");
+    /* pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/display/pointers.expected. */
+    static const uint32_t taken[] = {
+        0x04000000u, 0x44000000u, 0x84000000u, 0xa4000000u, 0x047ffff0u, 0x04600000u, 0x08000000u, 0x48800000u,
+        0x88800000u, 0xa8800000u, 0x09fffff0u, 0x0a000000u, 0x0bfffff0u, 0x0c000000u, 0x0e000000u, 0x0ffffff0u,
+    }, refused[] = {
+        0xc4000000u, 0x24000000u, 0x14000000u, 0x04800000u, 0x05000000u, 0xc8800000u, 0x28800000u, 0x18800000u,
+        0x10000000u,
+    };
+    for (size_t i = 0; i < sizeof taken / sizeof taken[0]; i++)
+        expect(display_set(taken[i], 512, 3, 1) == 0u && display_get(out_addr, 0, 0, 1) == 0u &&
+               MEM_R32(out_addr) == taken[i], "SetFrameBuf takes every address a PSP takes");
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
+        expect(display_set(refused[i], 512, 3, 1) == 0x80000103u && display_get(out_addr, 0, 0, 1) == 0u &&
+               MEM_R32(out_addr) == 0x0ffffff0u, "SetFrameBuf refuses every address a PSP refuses");
+    /* The game's call holds, but no presenter reads a frame outside memory or through another view. */
+    static const uint32_t unshown[] = { 0x04400000u, 0x04600000u, 0x047ffff0u, 0x0c000000u, 0x0ffffff0u };
+    s_test_gui_on = 1;
+    s_test_gui_present_calls = 0;
+    for (size_t i = 0; i < sizeof unshown / sizeof unshown[0]; i++)
+        expect(display_set(unshown[i], 512, 3, 1) == 0u && display_set(unshown[i], 512, 3, 0) == 0u &&
+               s_test_gui_present_calls == 0u, "a frame that the host can't read is not shown");
+    s_test_gui_on = 0;
+    expect(display_set(0x04000000u, 512, 3, 1) == 0u && display_set(0x04000000u, 512, 3, 0) == 0u,
+           "SetFrameBuf goes back to the first frame");
+    /* pspautotests display/pointers.expected covers NULL. Also check the runtime's span rule. */
+    const uint32_t bad[] = { 0, SR_GUEST_RAM_END };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        rt_capture_begin();
+        MEM_W32(out_stride, 99);
+        MEM_W32(out_fmt, 98);
+        expect(display_get(bad[i], out_stride, out_fmt, 0) == 0x80000103u &&
+               MEM_R32(out_stride) == 99 && MEM_R32(out_fmt) == 98,
+               "GetFrameBuf leaves stride and format alone without a writable address");
+        expect(count_occurrences(rt_capture_end(), "sceDisplayGetFrameBuf: invalid address pointer (0x80000103)") ==
+               (i == 0), "GetFrameBuf reports the null address once and stays quiet on the next refusal");
+    }
     expect(display_get(SR_GUEST_RAM_END, 0, 0, 0) == 0x80000103u,
            "GetFrameBuf rejects an output pointer outside guest memory");
     expect(display_get(0, 0, 0, 2) == 0x80000107u,
@@ -110199,7 +110489,7 @@ static void test_aot_return_boundary_nonlocal_return(void) {
         if (ev) fclose(ev);
         events[got] = '\0';
         expect(strstr(events, "BOOT_EVENT phase=stop reason=semantic-boundary "
-                              "boundary=aot-return-target-mismatch issue=1034") != NULL,
+                              "boundary=aot-return-target-mismatch\n") != NULL,
                "AOT nonlocal return: the refused return writes the player's stop event");
     }
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
@@ -110964,7 +111254,7 @@ static void test_aot_null_thread_entry(const char *self) {
     size_t got = ev ? fread(events, 1, sizeof(events) - 1u, ev) : 0u;
     if (ev) fclose(ev);
     events[got] = '\0';
-    expect(strstr(events, "boundary=null-code-pointer issue=1375") != NULL,
+    expect(strstr(events, "boundary=null-code-pointer\n") != NULL,
            "null thread entry: the stop records its boot event naming #1375");
     remove(events_path);
 
@@ -116088,6 +116378,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_family_edge_cells_match_psp();
     test_direct_state_goes_on_with_the_last_primitive();
     test_ge_region_start_rule_matches_psp();
+    test_ge_region_start_cells_match_psp();
     test_ge_corner_grid_cells_match_psp();
     test_ge_flat_near_cut_matches_psp();
     test_ge_bezier_near_cut_matches_triangles();

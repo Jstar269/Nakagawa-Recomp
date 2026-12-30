@@ -2613,7 +2613,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         error.retry_label = "Restart game";
         error.copy_available = true;
         error.report_available = true;
-        error.known_issue = which == FLOW_ERROR_STOP ? 308u : 0u;
+        error.known_issue = which == FLOW_ERROR_STOP ? 4323u : 0u;
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
         return player_ui_screen_error(ui, &error);
@@ -4162,8 +4162,8 @@ static void test_plain_cards(void) {
           "the stopped game's card never offers to continue");
     /* Report this game: a known cause says so and links its issue, and the
        report steps back to a small button; an unknown one leads with it. */
-    CHECK(strstr(dump, "This is a known issue (#308).") != NULL &&
-              strstr(dump, "\"VIEW ISSUE #308 ON GITHUB\"") != NULL &&
+    CHECK(strstr(dump, "This is a known issue (#4323).") != NULL &&
+              strstr(dump, "\"VIEW ISSUE #4323 ON GITHUB\"") != NULL &&
               strstr(dump, "\"REPORT THIS GAME\"") != NULL &&
               strstr(dump, "\"SEE EXISTING REPORTS\"") != NULL,
           "a known stop names its issue next to Report this game and the existing reports");
@@ -6378,6 +6378,10 @@ static void test_online_count_host_sentence(void) {
                   dump_says(dump, "how many people are playing") == (cases[i].said != NULL) &&
                   (cases[i].said == NULL || dump_says(dump, cases[i].said)), message);
     }
+    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ONLINE_DEVICE, 1600, 2000, dump, sizeof(dump)) &&
+              strstr(dump, "Windows Credential Manager") == NULL &&
+              dump_says(dump, "Signing in isn't available on this device yet."),
+          "Android explains why sign-in is unavailable without naming a Windows service");
     g_online_play_host = "socom.cc";
     static const char *const count_host[] = {"www.socom.cc"};
     CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT,
@@ -23777,6 +23781,19 @@ static void test_saves_dialog(void) {
         action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &unread);
         CHECK((saves_op(action) == PLAYER_UI_SAVES_BACK_UP) == (can_back_up != 0),
               "Back up saves is on for a save folder that was read in part");
+    }
+    /* #6241: so are backups. Those that were found stay in the list. */
+    for (size_t found = 0u; found < 2u; ++found) {
+        PlayerUiSavesModel unread = saves;
+        unread.backups_unread = true;
+        unread.total = unread.row_count = found;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &unread);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_BACKUPS_UNREAD) && strstr(dump, "NO BACKUPS YET") == NULL &&
+                  (strstr(dump, "BACKUPS 1-1 OF 1") != NULL) == (found == 1u),
+              "backups that could not all be read are not called missing");
     }
     check_saves_folder(ui, saves);
     nk_ui_destroy(ui);

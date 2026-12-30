@@ -315,6 +315,24 @@ static int run_bound(const char *folder) {
           "the restored code binds again");
     Call rebound = call_routine();
     CHECK(rebound.result >= 0 && rebound.v0 == 0x35u, "the rebound translation takes the call");
+
+    /* The same gap in a program file cannot be filled by a separate capture (#6318).
+     * The runtime binds whole images, even where their executable spans have holes. */
+    const SrModuleCode *capture = sr_module_code_at(0);
+    if (capture && sr_module_code_is_bound(capture, NULL)) {
+        SrModuleCode program = *capture;
+        program.name = "program.elf";
+        sr_module_code_unbind(capture);
+        CHECK(sr_module_code_bind(&program, 0u, NULL) == SR_MODULE_BIND_OK, "bind the program");
+        CHECK(sr_module_code_bind(capture, 0u, NULL) == SR_MODULE_BIND_OVERLAP,
+              "a capture cannot bind over the program");
+        Call miss = call_at(CAPTURE_GAP);
+        CHECK(miss.result == SR_GUEST_INTERP_NOT_EXECUTABLE && !s_code_capture_last[0],
+              "a gap in the program stops without a capture");
+        sr_module_code_unbind(&program);
+    } else {
+        CHECK(0, "expected a bound capture");
+    }
     return g_failures;
 }
 

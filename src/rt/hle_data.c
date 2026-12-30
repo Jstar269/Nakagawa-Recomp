@@ -439,7 +439,7 @@ static int data_loose_root_parse(const wchar_t *primary_root) {
     }
     size_t serialized_len = wcslen(serialized);
     if (serialized_len > 32767u || !primary_root) {
-        fprintf(stderr, "host_data: loose-content binding (in the works; #308) exceeds its limit\n");
+        fprintf(stderr, "host_data: loose-content binding exceeds its limit\n");
         free(serialized);
         return 0;
     }
@@ -564,7 +564,7 @@ static int data_loose_root_parse(const wchar_t *primary_root) {
             free(host_utf8);
         }
         if (!ok) {
-            fprintf(stderr, "host_data: loose-content binding (in the works; #308) is malformed, overlapping, or unavailable\n");
+            fprintf(stderr, "host_data: loose-content binding is malformed, overlapping, or unavailable\n");
             break;
         }
         cursor = (saved_end == L'\n') ? line_end + 1 : serialized_end;

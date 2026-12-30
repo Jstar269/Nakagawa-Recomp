@@ -240,6 +240,16 @@ a question or an error takes its place immediately. The library loads after the 
 main, window creation, first presentation and library loaded. The line appears once both the picture
 and the library are ready.
 
+Check both starts with a screen recording, one frame at a time.
+
+- Turn a handheld the other way, lay it flat and start from Home, with and without a task in Recents.
+  The N used to turn as SDL took over. It should now face the same way as Home from the first frame.
+  The launcher inherits the window behind it until Java sets the handheld direction. On a phone it
+  releases that direction. Try upright and sideways, then turn the phone and check that it still rotates.
+- In a light system theme, start a demo in each landscape direction and on a phone. Between the launcher
+  and the game the system colour used to show. Look for black throughout, with no flash of the status
+  or navigation bar. Check both a cold start and a second launch.
+
 The library keeps the name of a picked disc with its internal path. The launcher shows the name
 on the disc and game pages and when asking about removal. Older entries without a name say
 "Your disc" where a file is needed. Picking the disc again supplies its name.

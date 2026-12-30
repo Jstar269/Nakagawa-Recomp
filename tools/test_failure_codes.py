@@ -302,10 +302,10 @@ class DocumentTests(unittest.TestCase):
 
     def test_the_document_lists_every_stop_boundary(self) -> None:
         section = DOC.split("## Stop boundaries", 1)[1].split("\n## ", 1)[0]
-        documented = dict(re.findall(r"^\| `([a-z0-9<>-]+)` \| (\d+) \|", section, re.M))
+        documented = dict(re.findall(r"^\| `([a-z0-9<>-]+)` \| (\d+|—) \|", section, re.M))
         boundaries = REGISTRY["stop_boundaries"]
-        expected = {name: str(entry["issue"]) for name, entry in boundaries["names"].items()}
-        expected.update({prefix + "<name>": str(entry["issue"])
+        expected = {name: str(entry["issue"] or "—") for name, entry in boundaries["names"].items()}
+        expected.update({prefix + "<name>": str(entry["issue"] or "—")
                          for prefix, entry in boundaries["prefixes"].items()})
         self.assertEqual(documented, expected)
 
@@ -1646,14 +1646,15 @@ class StopBoundaryTests(unittest.TestCase):
         self.assertGreater(len(recorded), 1)
         # The linked-call tracking's stops go through aot_return_stop, under the same issue.
         helper = _c_function("src/rt/recomp.c", "aot_return_stop")
-        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 1034u);", helper)
-        recorded.update(dict.fromkeys(re.findall(r'"(aot-return-[a-z-]+)"', recomp), "1034"))
-        # The scheduler names a deadlock end the same way, with its issue (#3382).
+        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 0u);", helper)
+        recorded.update(dict.fromkeys(re.findall(r'"(aot-return-[a-z-]+)"', recomp), "0"))
+        # The scheduler names a deadlock end the same way, without an issue.
         sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
         deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
-        # Its relayed form (#4253) and the event file's carry the same number.
+        # Both the relayed stop and the event file omit the issue.
+        self.assertNotIn("boundary=%s issue=", sched)
         deadlock_issue = sorted(set(re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)))
-        self.assertEqual((len(deadlock), len(deadlock_issue)), (1, 1))
+        self.assertEqual((len(deadlock), deadlock_issue), (1, ["0"]))
         recorded[deadlock[0]] = deadlock_issue[0]
         names |= set(recorded)
         hle = hle_sources.text()
@@ -1675,7 +1676,7 @@ class StopBoundaryTests(unittest.TestCase):
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))
         for name, issue in recorded.items():
-            self.assertEqual(boundaries["names"][name]["issue"], int(issue), name)
+            self.assertEqual(boundaries["names"][name]["issue"], int(issue) or None, name)
         self.assertEqual(prefixes, set(boundaries["prefixes"]))
 
 

@@ -18,7 +18,7 @@
 #define SR_MPEG_HOST_DECODER 1
 #endif
 
-#define SR_H264_UNAVAILABLE_BOUNDARY "H.264 backend unavailable; in the works (#283)"
+#define SR_H264_UNAVAILABLE_BOUNDARY "H.264 backend unavailable"
 
 typedef enum {
     SR_H264_PIXEL_NONE = 0,

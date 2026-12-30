@@ -46,7 +46,7 @@ FRAME = "HOST_PRESENT_SUBMITTED f=2 buf=0x04000000 fmt=3 stride=512"
 BOUNDARY = "SEMANTIC_BOUNDARY: IO_SYNC_ARGUMENT: nonzero sceIoSync unk"
 REJECT = ("  INTERP_REJECT: target=0x08900000 result=NOT_EXECUTABLE fault_pc=0x08900000 "
           "opcode=unavailable/0x00000000 address=0x08900000")
-REJECT_BOUNDARY = "  SEMANTIC_BOUNDARY: target-not-executable; in the works: #308"
+REJECT_BOUNDARY = "  SEMANTIC_BOUNDARY: target-not-executable; not supported yet"
 
 GUEST = """
 #include <pspkernel.h>
@@ -177,7 +177,7 @@ class GapTests(unittest.TestCase):
                 ('"HLE: unimplemented nid 0x%08x (%s) (thread uid 0x%x)', hle),
                 ('"UNSUPPORTED_IMPORT: %s %s; the run stops here (#%u)', hle),
                 ('"  INTERP_REJECT: target=0x%08" PRIx32 " result=%s fault_pc=0x%08" PRIx32 " "', recomp),
-                ('"  SEMANTIC_BOUNDARY: %s; in the works: #308', recomp),
+                ('"  SEMANTIC_BOUNDARY: %s; not supported yet', recomp),
                 ('"sr_unimplemented: function 0x%08" PRIx32 ": %s', recomp)):
             self.assertIn(text, source)
 

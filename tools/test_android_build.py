@@ -2151,10 +2151,12 @@ class AndroidAppContractTests(unittest.TestCase):
         "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             text = manifest.read_text(encoding="utf-8")
-            # Only the launcher has a window background. Its theme must keep the same parent.
             for activity in re.findall(r'<activity[^>]*android:theme=[^>]*>', text):
-                self.assertIn('android:name=".LauncherActivity"', activity)
-                self.assertIn('android:theme="@style/LauncherStart"', activity)
+                if 'android:name=".LauncherActivity"' in activity:
+                    self.assertIn('android:theme="@style/LauncherStart"', activity)
+                else:
+                    self.assertIn('android:name=".TitleActivity', activity)
+                    self.assertIn('android:theme="@style/TitleStart"', activity)
         res = ANDROID / "app/src/main/res"
         style = ET.parse(res / "values/styles.xml").find("style[@name='LauncherStart']")
         assert style is not None
@@ -2887,6 +2889,7 @@ int main(int argc, char **argv) {
         self.assertIn('"(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;"\n'
                       '        "Ljava/lang/String;I)Z"', posix)
         self.assertIn("private static native int takeStickLock(int launch);", launcher)
+        self.assertIn("static native boolean childExitedWithoutReaping(int pid);", launcher)
         self.assertIn("jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeStickLock(\n"
                       "    JNIEnv *env, jclass cls, jint launch) {", posix)
         self.assertIn('return "nk_android_title_main";', title)
@@ -3083,8 +3086,8 @@ int main(int argc, char **argv) {
         """#5574: a title that ended without its exit file, whose process number Android then gave
         to another process, read as still running, and Stop did nothing or ended that process.
         The launcher's own functions, cut from nk_platform_posix.c, run here against real
-        processes named as Android names them; only another app's EPERM and an unreadable name
-        are staged. Failing before: every reused number read as running."""
+        processes. Linux fs/proc/base.c, proc_pid_permission: hidepid=2 can give ENOENT
+        for a live title even though kill(pid, 0) succeeds (#6317)."""
         app = "io.example.app"
         manifest = ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
         processes = {node.get(ANDROID_NS + "name"): node.get(ANDROID_NS + "process")
@@ -3113,18 +3116,35 @@ int main(int argc, char **argv) {
             cases = {
                 # name of the process that has the number, staged failure, what is said, who is stopped
                 "the title": (f"{app}:title", "", running, True),
+                "a hidden title": (f"{app}:title", "hidden", running, True),
+                "a reused number and name": (f"{app}:title", "reused", ended, False),
                 "the launcher's tool": (f"{app}:tool", "", ended, False),
                 "a process named as the app": (app, "", ended, False),
                 "a longer name": (f"{app}:title2", "", ended, False),
                 "a title of another app": ("io.example.other:title", "", ended, False),
                 "another app's process": (f"{app}:title", "foreign", ended, False),
-                "a name that cannot be read": (f"{app}:title", "unreadable", running, False),
+                "identity check failed": (f"{app}:title", "unreadable", running, False),
             }
+            lock = work / "title.lock"
             for case, (name, staged, said, stopped) in cases.items():
                 with self.subTest(case=case):
-                    process = subprocess.Popen([name, "sleep"], executable=program)
+                    lock.touch()
+                    held = str(lock) if stopped else ""
+                    process = subprocess.Popen([name, "sleep", held], executable=program, stdout=subprocess.PIPE)
+                    assert process.stdout
                     try:
+                        self.assertEqual(process.stdout.readline(), b"ready\n")
+                        os.kill(process.pid, 0)
                         (work / "title.pid").write_text(f"{process.pid}\n", encoding="ascii")
+                        if staged == "unreadable":
+                            lock.unlink()
+                        if staged == "reused":
+                            import fcntl
+                            with lock.open("wb") as other:
+                                fcntl.lockf(other, fcntl.LOCK_EX)
+                                self.assertEqual(launcher("query", "hidden"), ended)
+                                self.assertEqual(launcher("stop", "hidden"), ended)
+                                self.assertIsNone(process.poll())
                         self.assertEqual(launcher("query", staged), said)
                         after = launcher("stop", staged)
                         if stopped:
@@ -3140,9 +3160,11 @@ int main(int argc, char **argv) {
                     finally:
                         process.kill()
                         process.wait(timeout=60)
+                        process.stdout.close()
                         (work / "title.stop").unlink(missing_ok=True)
             # The number is free again, a status was recorded, and the title has not started yet.
             self.assertEqual(launcher("query"), ended)
+            self.assertEqual(launcher("query", "late-exit"), "running=0 exit=0")
             (work / "title.exit").write_text("5\n", encoding="ascii")
             self.assertEqual(launcher("query"), "running=0 exit=5")
             for reason in ("LIBRARY", "ENTRY", "PROCESS", "STOPPED", "STICK"):
@@ -6911,7 +6933,7 @@ class TitleActivity extends Host {
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws java.io.IOException {
         if (args[0].equals("--startup")) {
             TitleLibrary.Startup startup = new TitleLibrary.Startup();
             for (int i = 1; i < args.length; i++) {
@@ -6962,7 +6984,11 @@ public final class TitleLibraryProbe {
         if (args[0].equals("--record-start")) {
             TitleLibrary.StartFailure reason = TitleLibrary.recordStart(args[1], Integer.parseInt(args[2]),
                 e -> System.err.println("FAILURE " + e.getClass().getSimpleName()));
+            if (args.length == 4 && reason == null &&
+                    !TitleLibrary.writeStatus(args[1], Integer.parseInt(args[2]), null, e -> {}))
+                throw new AssertionError();
             System.out.println(reason == null ? "START" : reason.name());
+            if (args.length == 4) System.in.read();
             return;
         }
         for (int i = 2; i < args.length; i++) {
@@ -8604,6 +8630,22 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertEqual(result, "FAILED")
         self.assertFalse(os.path.lexists(bad), "a failed write must not be renamed into place")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux record locks")
+    def test_the_title_lock_survives_the_shim_replacing_the_pid(self) -> None:
+        """#6317: the Java lock survives another atomic pid write and ends with the process."""
+        import fcntl
+        pid = self.work / "held.pid"
+        with subprocess.Popen([*self.java, "--record-start", str(pid), "4242", "hold"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as title:
+            assert title.stdout and title.stdin
+            self.assertEqual(title.stdout.readline(), b"START\n")
+            with pid.with_suffix(".lock").open("r+b") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                title.stdin.close()
+                self.assertEqual(title.wait(timeout=60), 0)
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_a_title_stopped_before_its_process_existed_does_not_start(self) -> None:
         """#5952: the launcher leaves a ".stop" file beside the pid file when it stops a title
         whose process Android has not started yet. That title records its pid, finds the file
@@ -9315,6 +9357,14 @@ static int staged_kill(pid_t pid, int sig) {
 }
 
 static FILE *staged_fopen(const char *path, const char *mode) {
+    if (strcmp(s_staged, "hidden") == 0 && strncmp(path, "/proc/", 6) == 0 &&
+        strncmp(path, "/proc/self/", 11) != 0) { errno = ENOENT; return NULL; }
+    if (strcmp(s_staged, "late-exit") == 0 && strstr(path, "title.exit") && access(path, F_OK) != 0) {
+        FILE *out = fopen(path, "w");
+        if (!out || fputs("0\n", out) < 0 || fclose(out) != 0) abort();
+        errno = ENOENT;
+        return NULL;
+    }
     if (strcmp(s_staged, "unreadable") == 0 && strncmp(path, "/proc/", 6) == 0 &&
         strncmp(path, "/proc/self/", 11) != 0) { errno = EACCES; return NULL; }
     return fopen(path, mode);
@@ -9326,6 +9376,8 @@ static FILE *staged_fopen(const char *path, const char *mode) {
 #: For the test of the shared stick's lock: JNI as far as the start needs it, and
 #: LauncherActivity.startTitle, which keeps the launch number it was given.
 _TITLE_STICK_JNI = r"""
+#include <sys/wait.h>
+typedef unsigned char jboolean;
 #include <pthread.h>
 #include <stdint.h>
 #include <sys/file.h>
@@ -9378,6 +9430,16 @@ static bool start(NkFileLock *lock, NkProcessHandle *title) {
 }
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    /* BuildService must leave the child's exit status for the player (#6317). */
+    pid_t child = fork();
+    if (child < 0) return 3;
+    if (!child) _exit(27);
+    siginfo_t info = {0};
+    int status;
+    if (waitid(P_PID, child, &info, WEXITED | WNOWAIT) || kill(child, 0) ||
+        !Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(NULL, NULL, child) ||
+        waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 27 ||
+        Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(NULL, NULL, child)) return 4;
     s_dir = argv[1];
     (void)snprintf(s_lock, sizeof(s_lock), "%s/stick.lock", s_dir);
     NkFileLock lock;
@@ -9419,7 +9481,12 @@ int main(int argc, char **argv) {
 """
 _TITLE_PROCESS_MAIN = r"""
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "sleep") == 0) { for (;;) pause(); }
+    if (argc == 3 && strcmp(argv[1], "sleep") == 0) {
+        if (*argv[2] && lockf(open(argv[2], O_WRONLY), F_TLOCK, 0) != 0) return 2;
+        puts("ready");
+        fflush(stdout);
+        for (;;) pause();
+    }
     if (argc != 4) return 2;
     s_dir = argv[2];
     s_staged = argv[3];
@@ -9662,6 +9729,8 @@ static void title(long ms, char mode, bool races) {
     if (races && sigwait(&go, &got) != 0) _exit(2);
     snprintf(pid_file, sizeof(pid_file), "%s/title-launch-%d-1.pid", s_cache, (int)getppid());
     snprintf(stop, sizeof(stop), "%s/title-launch-%d-1.stop", s_cache, (int)getppid());
+    snprintf(temp, sizeof(temp), "%s/title-launch-%d-1.lock", s_cache, (int)getppid());
+    if (lockf(open(temp, O_CREAT | O_WRONLY, 0600), F_TLOCK, 0) != 0) _exit(2);
     snprintf(temp, sizeof(temp), "%s.tmp", pid_file);
     FILE *f = fopen(temp, "w");
     if (!f) _exit(2);
@@ -9682,8 +9751,7 @@ static void title(long ms, char mode, bool races) {
     for (;;) pause();   /* it plays */
 }
 
-/* The stand-in title's process: this program again, under the name Android gives the title's
-   process, "<app>:title" (#5574): only that name is taken for the game. */
+/* The stand-in title runs under the name Android gives it. */
 static pid_t start_title(const char *self, long delay, char mode, bool races) {
     pid_t child = fork();
     if (child != 0) return child;
@@ -11585,6 +11653,15 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
 
     JAVA = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
 
+    def test_launcher_starts_like_home_then_releases_phones(self) -> None:
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml")
+        launcher = next(a for a in manifest.iter("activity") if a.get(ANDROID_NS + "name") == ".LauncherActivity")
+        self.assertEqual(launcher.get(ANDROID_NS + "screenOrientation"), "behind")
+        java = (self.JAVA / "LauncherActivity.java").read_text()
+        create = _java_method(java, "    protected void onCreate(Bundle savedInstanceState)")
+        self.assertIn("if (!NakagawaHost.holdHandheldLandscape(this))", create)
+        self.assertLess(create.index("SCREEN_ORIENTATION_UNSPECIFIED"), create.index("super.onCreate("))
+
     def test_which_devices_are_held_one_way_up(self) -> None:
         """The decision, and what is read from Android for it and asked of it, compiled and run
         with the host JDK against stand-ins for the few Android classes it uses."""
@@ -11615,7 +11692,7 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
         for name in ("LauncherActivity.java", "TitleActivity.java"):
             java = (self.JAVA / name).read_text(encoding="utf-8")
             create = _java_method(java, "    protected void onCreate(Bundle savedInstanceState)")
-            self.assertLess(create.index("NakagawaHost.holdHandheldLandscape(this);"),
+            self.assertLess(create.index("NakagawaHost.holdHandheldLandscape(this)"),
                             create.index("super.onCreate(savedInstanceState);"), name)
             request = _java_method(java, "    public void setOrientationBis(")
             self.assertLess(request.index("NakagawaHost.holdHandheldLandscape(this)"),
@@ -11655,6 +11732,15 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
                     for activity in manifest.iter("activity")}
         self.assertEqual([declared["." + name][ANDROID_NS + "screenOrientation"] for name in entries],
                          ["landscape", "reverseLandscape", "fullUser"])
+        for name in entries:
+            self.assertEqual(declared["." + name].get(ANDROID_NS + "theme"), "@style/TitleStart")
+        styles = ET.parse(ANDROID / "app/src/main/res/values/styles.xml")
+        theme = next(s for s in styles.iter("style") if s.get("name") == "TitleStart")
+        self.assertEqual(theme.get("parent"), "@android:style/Theme.DeviceDefault.NoActionBar")
+        items = {item.get("name"): item.text for item in theme}
+        self.assertEqual(items["android:windowBackground"], "@android:color/black")
+        self.assertEqual(items["android:windowSplashScreenBackground"], "@android:color/black")
+        self.assertEqual(items["android:windowFullscreen"], "true")
         # Otherwise each entry is the same activity: its process, one instance, private, and the
         # changes it handles without a restart.
         differs = (ANDROID_NS + "name", ANDROID_NS + "screenOrientation")
@@ -11752,6 +11838,52 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertIn("end(false);", _java_method(java, "    public void onTimeout(int startId"))
         self.assertIn("stopSelf();", _java_method(java, "    private void end(boolean exited)"))
 
+    def test_a_hidden_build_keeps_its_wake_lock(self) -> None:
+        """#6317: proc_pid_permission can hide stat while the build still runs."""
+        service = self._java("BuildService.java")
+        self._run_probe("WatchProbe", """
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+public class WatchProbe {
+    static int mProcess = Integer.MAX_VALUE, WATCH_MS, mWatch;
+    static WatchProbe mHandler = new WatchProbe();
+    static boolean ended, watching;
+    static class LauncherActivity {
+        static boolean zombie;
+        static boolean childExitedWithoutReaping(int pid) {
+            if (pid != mProcess) throw new AssertionError(pid);
+            return zombie;
+        }
+    }
+    void end(boolean exited) { ended = exited; }
+    void postDelayed(int watch, int delay) { watching = true; }
+    static class OsConstants { static int ESRCH = 3; }
+    static class ErrnoException extends Exception { int errno = Os.error; }
+    static class Os {
+        static int error;
+        static void kill(int pid, int sig) throws ErrnoException {
+            if (pid != mProcess || sig != 0) throw new AssertionError();
+            if (error != 0) throw new ErrnoException();
+        }
+    }
+    public static void main(String[] args) {
+        for (int error : new int[]{0, 1, OsConstants.ESRCH}) {
+            ended = watching = false;
+            Os.error = error;
+            mHandler.watch();
+            if (ended == watching || ended != (error == OsConstants.ESRCH)) throw new AssertionError(error);
+        }
+        ended = watching = false;
+        Os.error = 0;
+        LauncherActivity.zombie = true;
+        mHandler.watch();
+        if (!ended || watching) throw new AssertionError("unreaped child");
+        System.out.println("WATCH_OK");
+    }
+""" + _java_method(service, "    private void watch()")
+            + _java_method(service, "    static boolean processEnded(String stat)") + "}", "WATCH_OK")
+
     def test_each_permission_is_asked_for_only_where_its_feature_starts(self) -> None:
         launcher = self._java("LauncherActivity.java")
         # One place asks Android, after the sentence's Continue.
@@ -11803,6 +11935,9 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertEqual(main.count("player_host_build_state("), 1)
         build = main.split("static void player_build_host_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;", build)
+        self.assertNotIn("wizard.updates", build)
+        self.assertIn("app->wizard.step == WIZARD_STEP_PLAY", build)
+        self.assertIn("player_host_setup_notifications(true)", build)
 
     def test_a_refusal_leaves_each_feature_working(self) -> None:
         launcher = self._java("LauncherActivity.java")

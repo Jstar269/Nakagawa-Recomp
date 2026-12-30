@@ -1021,8 +1021,8 @@ class FailureReportDetailTests(unittest.TestCase):
             timed_out=kwargs.pop("timed_out", False), duration_ms=kwargs.pop("duration_ms", 10), **kwargs)
         return report
 
-    def test_every_launch_failure_links_the_bringup_issue(self):
-        """Triage follows issue_numbers from a failed launch to the tracking issue."""
+    def test_launch_failures_have_no_unrelated_issue(self):
+        """A launch failure alone does not identify a known cause."""
         reports = {
             "timeout": self._report("", None, timed_out=True),
             "nonzero": self._report(_pass_output(exit_code=3), 3),
@@ -1031,7 +1031,7 @@ class FailureReportDetailTests(unittest.TestCase):
         }
         for name, report in reports.items():
             with self.subTest(name=name):
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
 
     def test_nonzero_exit_failure_classes_follow_the_output_kind(self):
         """A video-less host and an uncompiled entry are told apart from a plain launch failure."""

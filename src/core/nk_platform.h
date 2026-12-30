@@ -154,7 +154,8 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size);
 
 /* Call fn(name, ctx) for each regular file directly inside dir (names in UTF-8,
  * unsorted; subdirectories are skipped). Stops early when fn returns false.
- * Returns false when dir cannot be opened. */
+ * Returns false when dir cannot be opened, or when the listing stops on a read
+ * error part way: then fn has seen only some of the files. */
 typedef bool (*NkDirFileFn)(const char *name, void *ctx);
 bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx);
 /* Call fn(name, is_dir, ctx) for each regular file and each directory directly
@@ -1227,7 +1228,7 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
    for the same launch from playing; one whose process does not exist yet is told not to start
    that way, and counts as ended only once it is. No signal and no terminate goes to a process
    by a number alone: see "Whose number it is" (POSIX), "What a stop reaches" (Win32) and the
-   title's name check (Android) in the backends.
+   title's launch lock (Android) in the backends.
    A process that has not ended by then is not left at that: every NK_PLATFORM_FORCE_AGAIN_MS
    the next nk_platform_is_process_running that still sees it forces its end again (POSIX:
    SIGKILL; Win32: the job and the process are terminated), after the look, so only the

@@ -1071,27 +1071,6 @@ bool nk_platform_remove_empty_dir(const char *path) {
     return path && *path && rmdir(path) == 0;
 }
 
-bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
-    if (!dir || !*dir || !fn) return false;
-    DIR *handle = opendir(dir);
-    if (!handle) return false;
-    struct dirent *item;
-    while ((item = readdir(handle)) != NULL) {
-        /* Only "." and ".." are left out by name (lstat below would skip them as
-           directories anyway): a name that starts with a dot is listed, as the Win32
-           backend lists it. */
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
-        char path[4096];
-        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
-        if (written < 0 || (size_t)written >= sizeof(path)) continue;
-        struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (!fn(item->d_name, ctx)) break;
-    }
-    closedir(handle);
-    return true;
-}
-
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static char s_test_broken_listing[256];
 
@@ -1123,6 +1102,30 @@ static struct dirent *listing_next(DIR *handle, const char *dir, size_t *listed)
     } while (item && (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0));
     if (item) ++*listed;
     return item;
+}
+
+bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
+    if (!dir || !*dir || !fn) return false;
+    DIR *handle = opendir(dir);
+    if (!handle) return false;
+    size_t listed = 0u;
+    bool complete = true;
+    struct dirent *item;
+    /* A name that starts with a dot is listed, as the Win32 backend lists it. */
+    while ((item = listing_next(handle, dir, &listed)) != NULL) {
+        char path[4096];
+        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
+        struct stat st;
+        if (written < 0 || (size_t)written >= sizeof(path) || lstat(path, &st) != 0) {
+            complete = false;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (!fn(item->d_name, ctx)) break;
+    }
+    const bool whole = item || errno == 0;
+    closedir(handle);
+    return complete && whole;
 }
 
 /* Count or report skipped entries only for strict walks. */
@@ -3913,6 +3916,18 @@ JNIEXPORT jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeSti
     return (jint)android_stick_take((unsigned)launch);
 }
 
+/* A zombie still answers kill(pid, 0). Leave its status for the player's waitpid. */
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(
+    JNIEnv *env, jclass cls, jint pid);
+JNIEXPORT jboolean JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_childExitedWithoutReaping(
+    JNIEnv *env, jclass cls, jint pid) {
+    (void)env;
+    (void)cls;
+    siginfo_t info = {0};
+    return pid > 0 && waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+           info.si_pid == pid;
+}
+
 /* Starts the title, which gets the stick's lock when lock_fd is its descriptor (-1: none). */
 static bool android_spawn_title(const char *executable_path, const char *const *argv,
                                 const char *const *envp, const char *working_directory,
@@ -4005,44 +4020,29 @@ static bool android_read_int(const char *path, int *out, NkProcessHandle *title)
     return ok;
 }
 
-/* What TitleActivity's android:process adds to the app's own process name. */
-#define ANDROID_TITLE_PROCESS ":title"
-
-/* The name Android gave a process (/proc/<who>/cmdline); "" for one that has ended and waits to
-   be reaped. False, with errno, when it cannot be read. */
-static bool android_process_name(const char *who, char *out, size_t out_size) {
-    char path[64];
-    (void)snprintf(path, sizeof(path), "/proc/%s/cmdline", who);
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    size_t length = fread(out, 1, out_size - 1u, f);
-    int read_error = ferror(f) ? errno : 0;
-    fclose(f);
-    out[length] = '\0';
-    errno = read_error;
-    return read_error == 0;
-}
-
 typedef enum {
     ANDROID_TITLE_ENDED,     /* no such process, or its number is another process's now */
     ANDROID_TITLE_RUNNING,
-    ANDROID_TITLE_UNKNOWN    /* a process of this app, whose name cannot be read */
+    ANDROID_TITLE_UNKNOWN    /* could not check the lock */
 } AndroidTitleState;
 
-/* Android reuses a process number, so one that answers is the title only by its name (#5574).
-   The title has this app's user ID: a process that may not be signalled (EPERM) is another
-   app's. */
-static AndroidTitleState android_title_state(int pid) {
-    char own[256], name[256], who[16];
-    if (kill((pid_t)pid, 0) != 0) return ANDROID_TITLE_ENDED;
-    (void)snprintf(who, sizeof(who), "%d", pid);
-    if (!android_process_name(who, name, sizeof(name))) {
-        return errno == ENOENT || errno == ESRCH ? ANDROID_TITLE_ENDED : ANDROID_TITLE_UNKNOWN;
+/* Android can hide a live title's /proc entry (#6317). TitleLibrary.recordStart locks
+   this launch's file before publishing the pid. A reused pid owns no such lock (#5574). */
+static AndroidTitleState android_title_state(const NkProcessHandle *process) {
+    int pid = process->process_id;
+    if (kill((pid_t)pid, 0) != 0) {
+        return errno == ESRCH || errno == EPERM ? ANDROID_TITLE_ENDED : ANDROID_TITLE_UNKNOWN;
     }
-    if (!android_process_name("self", own, sizeof(own)) || !own[0]) return ANDROID_TITLE_UNKNOWN;
-    size_t length = strlen(own);
-    return strncmp(name, own, length) == 0 && strcmp(name + length, ANDROID_TITLE_PROCESS) == 0
-        ? ANDROID_TITLE_RUNNING : ANDROID_TITLE_ENDED;
+    char path[NK_MAX_PATH];
+    if (!android_launch_file((unsigned)(uintptr_t)process->native_handle, "lock", path,
+                             sizeof(path))) return ANDROID_TITLE_UNKNOWN;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) return ANDROID_TITLE_UNKNOWN;
+    struct flock lock = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    int result = fcntl(fd, F_GETLK, &lock);
+    close(fd);
+    if (result < 0) return ANDROID_TITLE_UNKNOWN;
+    return lock.l_type == F_WRLCK && lock.l_pid == pid ? ANDROID_TITLE_RUNNING : ANDROID_TITLE_ENDED;
 }
 
 static bool android_learn_pid(NkProcessHandle *process) {
@@ -4092,7 +4092,7 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
         /* It recorded its end, which it does last. After a stop, a process that is still
            there all the same gets the kill too: nobody would look at it again. */
         if (process->stop_requested && android_learn_pid(process) &&
-            android_title_state(process->process_id) == ANDROID_TITLE_RUNNING) {
+            android_title_state(process) == ANDROID_TITLE_RUNNING) {
             (void)kill((pid_t)process->process_id, SIGKILL);
         }
         return android_title_ended(process, value);
@@ -4103,20 +4103,15 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
         if (!process->stop_requested || !android_refuse_start(process)) return true;
         if (!android_learn_pid(process)) return android_title_ended(process, -1);
     }
-    /* Android reuses a process number, so one that answers is the title only by its name
-       (#5574). After a stop each look sends the kill, so a pid learned late is not missed; it
-       goes to no process but the title. Android may start the activity of a killed process
-       again, in a new process and with the same launch: the ".stop" file is left first, so
-       that process ends itself before it loads the game, as one that was stopped before it
-       existed does. */
-    AndroidTitleState state = android_title_state(process->process_id);
-    if (state != ANDROID_TITLE_ENDED) {
-        if (state == ANDROID_TITLE_RUNNING && process->stop_requested) {
-            (void)android_refuse_start(process);
-            (void)kill((pid_t)process->process_id, SIGKILL);
-        }
-        return true;
+    /* Leave the stop file before the kill in case Android restarts this activity.
+       Check the owner again after creating the file. The title may have ended meanwhile. */
+    AndroidTitleState state = android_title_state(process);
+    if (state == ANDROID_TITLE_RUNNING && process->stop_requested) {
+        (void)android_refuse_start(process);
+        state = android_title_state(process);
+        if (state == ANDROID_TITLE_RUNNING) (void)kill((pid_t)process->process_id, SIGKILL);
     }
+    if (state != ANDROID_TITLE_ENDED) return true;
     /* Gone. It may have recorded its status between the first check and now. */
     const bool recorded = android_launch_file(serial, "exit", path, sizeof(path)) &&
                           android_read_int(path, &value, process);
@@ -4158,7 +4153,7 @@ void nk_platform_terminate_process(NkProcessHandle *process) {
     process->stop_requested = true;   /* nk_platform_is_process_running sends the kill */
     (void)nk_platform_wait_process(process, 1000);
     if (process->is_active && process->process_id > 0 &&
-        android_title_state(process->process_id) == ANDROID_TITLE_UNKNOWN) {
+        android_title_state(process) == ANDROID_TITLE_UNKNOWN) {
         __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
                             "TITLE_STOP_REFUSED pid=%d: could not check that this process is "
                             "the game, so it was not stopped", process->process_id);
@@ -4173,6 +4168,7 @@ void nk_platform_close_process(NkProcessHandle *process) {
     if (!process) return;
     unsigned serial = (unsigned)(uintptr_t)process->native_handle;
     char path[NK_MAX_PATH];
+    if (serial && !process->is_active && android_launch_file(serial, "lock", path, sizeof(path))) (void)unlink(path);
     if (serial && android_launch_file(serial, "pid", path, sizeof(path))) (void)unlink(path);
     if (serial && android_launch_file(serial, "exit", path, sizeof(path))) (void)unlink(path);
     process->native_handle = NULL;

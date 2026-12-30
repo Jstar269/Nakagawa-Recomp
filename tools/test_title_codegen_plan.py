@@ -8,7 +8,7 @@ import copy
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import struct
@@ -1798,7 +1798,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
         plan = self.plan(manifest, module_dir=None)
         self.assertFalse(any(arg.startswith("--extra-elf=") for arg in plan["commands"]["codegen"]))
 
-    def test_missing_import_boundary_points_to_open_product_issue(self) -> None:
+    def test_untracked_import_boundary_has_no_issue(self) -> None:
         base = self.synthetic["executable"]["base"]
         elf_bytes, _stub = build_synthetic_import_prx(b"sceUntrackedSynthetic", base)
         with tempfile.TemporaryDirectory(prefix="title_codegen_missing_import_") as temp_dir:
@@ -1817,7 +1817,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
             "name": None,
             "classification": "missing",
             "status": "in the works",
-            "tracking_issue": 308,
+            "tracking_issue": None,
         }])
 
     def test_ad_hoc_play_imports_are_counted_for_the_player(self) -> None:
@@ -2905,6 +2905,10 @@ class PlainNamesTests(unittest.TestCase):
 class FolderNamesTests(unittest.TestCase):
     """#5618, on every system."""
 
+    def test_response_file_backslash_is_unsafe_only_as_a_literal(self) -> None:
+        self.assertFalse(title_codegen_plan._make_unsafe(PureWindowsPath(r"C:\Jane\2").as_posix()))
+        self.assertTrue(title_codegen_plan._make_unsafe(PurePosixPath(r"/Jane\2").as_posix()))
+
     def test_other_bytes_in_makes_listing_do_not_stop_a_build(self) -> None:
         """Make writes ``é`` as one byte. Read as UTF-8, that left no listing and a TypeError."""
         listing = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'Jos\\xe9 \\x81\\n')"]
@@ -2976,6 +2980,10 @@ class FolderNamesTests(unittest.TestCase):
                         "PYTHON": Path(sys.executable).as_posix()}
                 if text:
                     here["ANDROID_SDL3_TTF_INCLUDE"] = (home / "SDL_ttf" / "include").as_posix()
+                if not windows:
+                    # WSL adds Windows' folders to the PATH. Only Windows has other names for them.
+                    here["PATH"] = os.pathsep.join(folder for folder in os.environ["PATH"].split(os.pathsep)
+                                                   if folder.isascii() and plain_names._SPECIAL.isdisjoint(folder))
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.dict(
                         os.environ, {**_isolated_make_environment(os.environ), **here}, clear=True))

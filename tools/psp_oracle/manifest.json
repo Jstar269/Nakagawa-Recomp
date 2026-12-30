@@ -5152,8 +5152,21 @@
       {
         "id": "PSP-GE-REGION-001",
         "status": "implemented",
-        "hardware_evidence": "NOT_RUN",
-        "evidence_note": "Built as case 304: where a drawing region that does not start at 0 puts 64x48 numbered pixels and their depth, in 58 pictures of other widths and pixel formats than PSP-GE-FAMILY-002 has. No hardware run is cited.",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "8888-512-0-0", "565-512-0-0", "8888-128-0-4", "8888-128-8-0", "8888-128-17-3", "8888-128-18-0",
+          "8888-128-19-9", "8888-256-0-4", "8888-256-8-0", "8888-256-17-3", "8888-256-18-0", "8888-256-19-9",
+          "8888-512-0-4", "8888-512-8-0", "8888-512-17-3", "8888-512-18-0", "8888-512-19-9", "8888-64-18-3",
+          "8888-64-19-9", "8888-128-66-16", "8888-512-70-20", "8888-512-131-33", "8888-512-1-17", "8888-192-19-9",
+          "8888-480-18-3", "565-64-8-4", "565-64-18-0", "565-64-19-9", "565-128-8-4", "565-128-18-0",
+          "565-128-19-9", "565-256-8-4", "565-256-18-0", "565-256-19-9", "565-512-8-4", "565-512-18-0",
+          "565-512-19-9", "565-480-17-5", "5551-64-18-3", "5551-512-19-9", "4444-64-18-3", "4444-512-19-9",
+          "tri-8888-64-18-3", "tri-8888-512-19-9", "dot-8888-512-19-9", "add-8888-64-18-3", "add-8888-512-19-9", "z512-8888-512-0-0",
+          "z512-565-512-0-0", "z512-8888-512-19-9", "z512-565-512-19-9", "z512-8888-256-18-3", "z256-565-256-8-4", "z64-8888-64-18-3",
+          "c64-8888-64-18-3", "c512-8888-512-19-9", "t64-8888-64-18-3", "t512-8888-512-19-9", "ge-region-done"
+        ],
+        "measurement_note": "Measured by a 2026-12-29 (UTC) PSP-3000 launch (boot 505, game context) of commit 66c2337765be, case ge-region: 469 records and the done record, all PASS, acceptance-eligible. One console. A pixel left of or above the start is not drawn. Every other one moves up by the start's y and left by its x rounded up to a multiple of 4; with an odd x the four pixels of a group swap their places, and a column below 0 wraps at 1024. Depth moves the same way in its own buffer. docs/HARDWARE_ORACLE.md has the rule.",
         "group": "ge",
         "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
         "prx": "ge_region.prx",

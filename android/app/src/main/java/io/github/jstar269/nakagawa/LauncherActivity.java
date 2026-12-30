@@ -101,6 +101,7 @@ public class LauncherActivity extends SDLActivity {
      * libc is not the one Os.setenv changes.
      */
     private static native void nativeImportEnvironment();
+    static native boolean childExitedWithoutReaping(int pid);
 
     // SDL 3.4.22 on Android reports the current mode but no full-screen modes.
     @SuppressWarnings("deprecation") // getDefaultDisplay also works on API 29.
@@ -1115,7 +1116,10 @@ public class LauncherActivity extends SDLActivity {
         synchronized (sWaitLock) {
             sClosing = false;
         }
-        NakagawaHost.holdHandheldLandscape(this);
+        // Only the starting window follows the activity behind us. Let phones turn again.
+        if (!NakagawaHost.holdHandheldLandscape(this)) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
         if (Build.VERSION.SDK_INT >= 31)
             getSplashScreen().setOnExitAnimationListener(view -> mSplash.hold(view::remove));
         NakagawaHost.prepare(this);

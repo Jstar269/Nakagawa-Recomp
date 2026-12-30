@@ -3820,7 +3820,7 @@ static void sched_record_deadlock_stop(void) {
     /* When the launcher relays this process's output (#3750), the line goes to stderr, in
        order with the rest, and the launcher writes the file. */
     if (nk_shared_output_relayed_env()) {
-        nk_shared_relayed_stop(SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
+        nk_shared_relayed_stop(SCHED_GUEST_DEADLOCK_BOUNDARY, 0u);
         return;
     }
 #if defined(_WIN32)
@@ -3831,8 +3831,8 @@ static void sched_record_deadlock_stop(void) {
     FILE *events = path && *path ? fopen(path, "ab") : NULL;
 #endif
     if (!events) return;
-    fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
+    fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s\n",
+            SCHED_GUEST_DEADLOCK_BOUNDARY);
     fclose(events);
 }
 
@@ -8460,12 +8460,12 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                     fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
                                     "runtime runs can wake one (a wait on VBLANK, whose source "
                                     "cannot fire: interrupts_enabled=%d vbl_next_us=%s); the "
-                                    "run stops here (#3382)\n",
+                                    "run stops here\n",
                             end.waiting, s_interrupts_enabled,
                             s_vbl_next_us == UINT64_MAX ? "saturated" : "live");
                 else
                     fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
-                                    "runtime runs can wake one%s; the run stops here (#3382)\n",
+                                    "runtime runs can wake one%s; the run stops here\n",
                             end.waiting, handler_note);
                 sched_dump_threads();
                 if (end.kind == SCHED_END_DEADLOCK) {
@@ -8487,7 +8487,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 s_vbl_count == idle_vbl_mark) {
                 if (++idle_no_progress >= SCHED_IDLE_NO_PROGRESS_LIMIT) {
                     fprintf(stderr, "GUEST_DEADLOCK: %d idle iterations delivered no VBLANK and "
-                                    "readied no thread; the run stops here (#3382)\n",
+                                    "readied no thread; the run stops here\n",
                             SCHED_IDLE_NO_PROGRESS_LIMIT);
                     sched_dump_threads();
                     sched_record_deadlock_stop();
