@@ -1141,6 +1141,18 @@ static void test_route_over_loopback(void) {
     static const char kDatXml[] =
         "<?xml version=\"1.0\"?>\n<datafile>\n"
         "  <header><name>Synthetic Redump</name><version>1</version></header>\n"
+#define TITLE_ROW(title, id, digit) \
+        "<game name=\"" title "\"><serial>" id "</serial><category>Games</category>" \
+        "<rom size=\"1\" crc=\"11223344\" sha1=\"" digit "000000000000000000000000000000000000000\"/></game>"
+        TITLE_ROW("Sky™: Run (Europe)", "UCES-11111", "8")
+        TITLE_ROW("SKY - Run (USA)", "UCUS-11111", "9")
+        TITLE_ROW("Now Here (USA)", "ULUS-11111", "a")
+        TITLE_ROW("No-Where™: (USA)", "ULUS-22222", "b")
+        TITLE_ROW("NOW - Here™ (USA)", "ULUS-33333", "c")
+        TITLE_ROW("Now Here (usa)", "ULUS-55555", "e")
+        TITLE_ROW("Now Here", "ULUS-66666", "f")
+        TITLE_ROW("Nowhere (Europe)", "ULES-44444", "d")
+#undef TITLE_ROW
         ROUTE_ROW(" 2 (USA)", "Games", "1", "TEST-00001")
         ROUTE_ROW(" (USA) (Demo)", "Games", "2", "")
         ROUTE_ROW(" (USA) (En)", "Video", "3", "")
@@ -1232,7 +1244,97 @@ static void test_route_over_loopback(void) {
         assert(srv.served == 4 && strstr(srv.requests[0], "%28Japan%29.png "));
         assert(strstr(srv.requests[1], "%28Europe%29.png "));
         lb_finish(&srv);
+        /* #6219: the serial picks the region. The other region spells the same
+           name with a trademark and a colon instead of a dash. */
+        lb_start(&srv, replies, 2);
+        assert(COPY_ART("UCUS11111", copy, "deadbeef") == NK_COVER_ART_OK);
+        assert(srv.served == 2 && strstr(srv.requests[0], "SKY%20-%20Run%20%28USA%29.png "));
+        assert(strstr(srv.requests[1], "Sky%E2%84%A2_%20Run%20%28Europe%29.png "));
+        lb_finish(&srv);
+        remove_picture(path);
+        lb_start(&srv, replies, 2);
+        assert(COPY_ART("ULUS11111", copy, "deadbeef") == NK_COVER_ART_NOT_FOUND);
+        assert(srv.served == 1 && !file_exists(path));
+        lb_finish(&srv);
+        lb_start(&srv, replies, 2);
+        assert(COPY_ART("ULUS33333", "a000000000000000000000000000000000000000", "11223344")
+               == NK_COVER_ART_NOT_FOUND);
+        assert(srv.served == 1 && strstr(srv.requests[0], "Now%20Here%20%28USA%29.png "));
+        lb_finish(&srv);
 #undef COPY_ART
+    }
+
+    /* #6256: a fresh launcher has only the on-disk cache. */
+    {
+        const char *copy = "dddddddddddddddddddddddddddddddddddddddd";
+        bool cached;
+        char path[NK_MAX_PATH], retry[NK_MAX_PATH + 8], tmp[NK_MAX_PATH + 16];
+        assert(nk_cover_art_cache_path(data_root, copy, path, sizeof(path)));
+        snprintf(retry, sizeof(retry), "%s.retry", path);
+        snprintf(tmp, sizeof(tmp), "%s.tmp", retry);
+#define FETCH_AT(t, local) nk_cover_art_fetch_for_disc_at(lb_open, &srv, &dat, data_root, t, local, \
+                            "TEST00002", copy, "deadbeef", NULL, NULL, NULL, NULL, &source)
+        assert(nk_platform_mkdir_p_private(tmp));
+        lb_start(&srv, NULL, 0);
+        assert(FETCH_AT(999999, false) == NK_COVER_ART_IO_ERROR);
+        assert(srv.served == 4 && !file_exists(retry));
+        lb_finish(&srv);
+        assert(nk_platform_remove_empty_dir(tmp));
+        lb_start(&srv, NULL, 0);
+        assert(FETCH_AT(1000000, false) == NK_COVER_ART_NOT_FOUND);
+        assert(srv.served == 4);
+        lb_finish(&srv);
+        assert(!nk_cover_art_needs_download(data_root, copy, 1000000, false, &cached) && !cached);
+        assert(nk_cover_art_needs_download(data_root, copy, 1000000, true, &cached) && !cached);
+        assert(!nk_cover_art_needs_download(data_root, copy, 1086399, false, &cached));
+        assert(nk_cover_art_needs_download(data_root, copy, 1086400, false, &cached));
+        const LbReply timeout[] = {{0}};
+        lb_start(&srv, timeout, 1);
+        assert(FETCH_AT(1086400, false) == NK_COVER_ART_UNREACHABLE);
+        lb_finish(&srv);
+        assert(nk_cover_art_needs_download(data_root, copy, 1086401, false, &cached));
+
+        unsigned char other[SMALL_PNG_SIZE];
+        small_png(other, 1, 1, 0);
+        const LbReply fallback[] = {{410, NULL, NULL, NULL, 0, -1},
+                                    {200, NULL, "image/png", other, sizeof(other), -1}};
+        lb_start(&srv, fallback, 2);
+        assert(FETCH_AT(1086401, false) == NK_COVER_ART_OK);
+        assert(srv.served == 2 && strstr(srv.requests[1], "%28Europe%29.png "));
+        lb_finish(&srv);
+        const int64_t due = 1086401 + 7 * 86400;
+        assert(!nk_cover_art_needs_download(data_root, copy, due - 1, false, &cached) && cached);
+        assert(nk_cover_art_needs_download(data_root, copy, due - 1, true, &cached) && cached);
+        assert(nk_cover_art_needs_download(data_root, copy, due, false, &cached) && cached);
+        lb_start(&srv, NULL, 0);
+        assert(FETCH_AT(due, true) == NK_COVER_ART_NOT_FOUND);
+        assert(srv.served == 1 && strstr(srv.requests[0], "%28Japan%29.png "));
+        lb_finish(&srv);
+        assert(!nk_cover_art_needs_download(data_root, copy, due + 1, false, &cached) && cached);
+        assert(nk_cover_art_needs_download(data_root, copy, due + 1, true, &cached) && cached);
+        const int64_t refresh = due + 7 * 86400;
+        lb_start(&srv, NULL, 0);
+        assert(FETCH_AT(refresh, false) == NK_COVER_ART_NOT_FOUND && srv.served == 4);
+        lb_finish(&srv);
+        assert(!nk_cover_art_needs_download(data_root, copy, refresh + 1, false, &cached) && cached);
+        assert(nk_cover_art_needs_download(data_root, copy, refresh - 1, false, &cached) && cached);
+        const char *bad[] = {"R0", "R9223372036854775808", "M1", "R1x", "R000000000000000000000000000000000000000001"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            assert(install_previous_cover(retry, (const unsigned char *)bad[i], strlen(bad[i])));
+            assert(!nk_cover_art_needs_download(data_root, copy, refresh, false, &cached) && cached);
+        }
+        assert(install_previous_cover(retry, (const unsigned char *)"R1", 2));
+        const LbReply back[] = {{200, NULL, "image/png", png, png_size, -1}};
+        lb_start(&srv, back, 1);
+        assert(FETCH_AT(refresh + 1, false) == NK_COVER_ART_OK);
+        assert(srv.served == 1 && strstr(srv.requests[0], "%28Japan%29.png "));
+        lb_finish(&srv);
+        assert(!nk_cover_art_needs_download(data_root, copy, due + 7 * 86400, false, &cached));
+#undef FETCH_AT
+        assert(!file_exists(retry));
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == png_size && !memcmp(got, png, size));
+        remove_picture(path);
     }
 
     /* A good answer: the request names the host, the sanitized path and the player's client name
@@ -1299,8 +1401,8 @@ static void test_route_over_loopback(void) {
             if (i == 2) assert(size == sizeof(kStale) && !memcmp(got, kStale, size));
             else assert(size == png_size && !memcmp(got, png, size));
             bool cached;
-            assert(!nk_cover_art_needs_download(data_root, kSha1, false, &cached) && cached);
-            assert(nk_cover_art_needs_download(data_root, kSha1, true, &cached) && cached);
+            assert(!nk_cover_art_needs_download(data_root, kSha1, 1000000, false, &cached) && cached);
+            assert(nk_cover_art_needs_download(data_root, kSha1, 1000000, true, &cached) && cached);
             lb_finish(&srv);
         }
     }
@@ -1391,6 +1493,27 @@ static void test_route_over_loopback(void) {
             lb_finish(&srv);
         }
         assert(nk_remove_utf8(cache_path) == 0);
+    }
+    nk_disc_dat_free(&dat);
+    /* #6219: public serials and names from the bundled Redump list. Neither
+       synthetic hash identifies a disc, before or after picking its cover. */
+    assert(nk_disc_dat_load("assets/redump/redump-psp.zip", &dat, &dat_status));
+    const char *unknown = "ffffffffffffffffffffffffffffffffffffffff";
+    const char *ids[] = {"UCUS98744", "UCUS98632"};
+    const char *names[] = {"LittleBigPlanet%20%28USA%29", "Gran%20Turismo%20%28USA%29"};
+    const LbReply picture[] = {{200, NULL, "image/png", png, png_size, -1}};
+    assert(!nk_disc_dat_has_hash(&dat, unknown, "deadbeef"));
+    for (size_t i = 0; i < 2; ++i) {
+        char path[NK_MAX_PATH];
+        lb_start(&srv, picture, 1);
+        assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root,
+                                           ids[i], unknown, "deadbeef", NULL, NULL, NULL, NULL,
+                                           &source) == NK_COVER_ART_OK);
+        assert(srv.served == 1 && strstr(srv.requests[0], names[i]));
+        assert(!nk_disc_dat_find_game_name(&dat, unknown, "deadbeef", 0u));
+        lb_finish(&srv);
+        assert(nk_cover_art_cache_path(data_root, unknown, path, sizeof(path)));
+        remove_picture(path);
     }
     nk_disc_dat_free(&dat);
     printf("[COVER_ART_TEST] route_over_loopback: PASS\n");

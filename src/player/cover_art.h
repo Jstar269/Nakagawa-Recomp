@@ -91,10 +91,8 @@ typedef struct {
     void *context;
 } NkCoverArtCacheLock;
 
-/* A set of discs, by content SHA-1. The player keeps those whose cover art was not found this
-   session, so a library sync does not request them again (Refresh clears it), and those a
-   refresh is done with. It holds a library's worth
-   of discs; past that the oldest miss is forgotten and requested once more. */
+/* SHA-1 sets for dated misses, session failures and completed Refresh items.
+   Each holds one library, evicting the oldest entry when full. */
 #define NK_COVER_ART_MISS_SLOTS NK_MAX_GAMES
 typedef struct {
     char sha1[NK_COVER_ART_MISS_SLOTS][41];
@@ -120,8 +118,10 @@ bool nk_cover_art_boxart_url(const char *redump_name, char *out_url, size_t out_
 bool nk_cover_art_cache_dir(const char *data_root, char *out_dir, size_t out_size);
 bool nk_cover_art_cache_path(const char *data_root, const char *sha1_hex,
                              char *out_path, size_t out_size);
-/* Check the disc's cache before scheduling a request. Only Refresh asks again. */
-bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached);
+/* Check before scheduling. Pass Unix seconds here and to fetch_for_disc_at.
+   Refresh bypasses both the one-day miss and the seven-day regional retry. */
+bool nk_cover_art_needs_download(const char *root, const char *sha1, int64_t now,
+                                 bool refresh, bool *cached);
 
 /* Total bytes stored in `<data_root>/cache/cover-art` (0 if missing). */
 bool nk_cover_art_cache_size(const char *data_root, uint64_t *out_bytes);
@@ -166,6 +166,17 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              NkCoverArtCancelFn should_cancel, void *cancel_ctx,
                                              const NkCoverArtCacheLock *cache_lock,
                                              NkCoverArtSource *out_source);
+
+/* A scheduled regional retry sets preferred_only to keep the existing
+   fallback if all the local names miss. */
+NkCoverArtStatus nk_cover_art_fetch_for_disc_at(PackageHttpOpen transport, void *transport_context,
+                                               const NkDiscDat *dat, const char *data_root,
+                                               int64_t now, bool preferred_only, const char *disc_id,
+                                               const char *sha1_hex, const char *crc32_hex,
+                                               const NkCoverArtProviders *providers,
+                                               NkCoverArtCancelFn should_cancel, void *cancel_ctx,
+                                               const NkCoverArtCacheLock *cache_lock,
+                                               NkCoverArtSource *out_source);
 
 const char *nk_cover_art_status_name(NkCoverArtStatus status);
 

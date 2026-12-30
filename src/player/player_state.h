@@ -2271,9 +2271,8 @@ struct PlayerApp {
        Settings > Build tools and cache without stat'ing every frame. */
     uint8_t cover_art_state[MAX_LIBRARY_GAMES];
     uint64_t cover_art_generation;
-    /* Discs with no cover art found this session: a library sync resets
-       cover_art_state, so these are not requested again until Refresh. */
-    NkCoverArtMisses cover_art_misses;
+    NkCoverArtMisses cover_art_misses; /* dated misses, rechecked on library sync */
+    NkCoverArtMisses cover_art_failed_attempts; /* no usable date, held until Refresh */
     PlayerCoverArtRefresh cover_art_refresh;
     /* A request also invalidates an older result still on the worker. Empty
        labels mean the size is unknown, never zero. */

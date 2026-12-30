@@ -985,6 +985,8 @@ void player_app_sync_library(PlayerApp *app) {
     app->play_cursor = 0;
     memset(app->play_cache, 0, sizeof(app->play_cache));
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
+    /* Recheck retry dates on disk when the library is read again. */
+    nk_cover_art_misses_clear(&app->cover_art_misses);
     int stopped_count = 0;
     GameRecord *stopped = player_games_with_a_stop(app, &stopped_count);
     app->game_count = 0;
@@ -27266,6 +27268,7 @@ void player_app_refresh_cover_art(PlayerApp *app) {
         }
     }
     nk_cover_art_misses_clear(&app->cover_art_misses);
+    nk_cover_art_misses_clear(&app->cover_art_failed_attempts);
     memset(&app->cover_art_refresh, 0, sizeof(app->cover_art_refresh));
     app->cover_art_refresh.active = true;
     app->cover_art_generation++;
@@ -27297,9 +27300,12 @@ void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtSta
         }
     }
     if (cancelled) return;
-    /* Not requested again this session (a library sync resets cover_art_state); Refresh
-       forgets it. */
-    if (!there) (void)nk_cover_art_misses_add(&app->cover_art_misses, sha1);
+    if (status == NK_COVER_ART_NOT_FOUND) {
+        if (!there) (void)nk_cover_art_misses_add(&app->cover_art_misses, sha1);
+    } else if (status != NK_COVER_ART_OK && status != NK_COVER_ART_UNCHANGED) {
+        /* Even with a picture, an expired regional retry must not repeat on sync. */
+        (void)nk_cover_art_misses_add(&app->cover_art_failed_attempts, sha1);
+    }
     player_dev_log_add(app, "covers", "%s: %s%s", disc_id, nk_cover_art_status_name(status),
                        had_picture && status != NK_COVER_ART_OK ? ", the old cover stays" : "");
     if (!player_app_cover_art_refresh_due(app, sha1)) return;
