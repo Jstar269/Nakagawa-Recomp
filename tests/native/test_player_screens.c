@@ -22151,6 +22151,8 @@ static void test_title_enhancement_card(void) {
           "the card is tagged experimental unless its package is released");
     CHECK(strstr(dump, "Optional") == NULL && strstr(dump, "OPTIONAL") == NULL,
           "an experimental package's card is not tagged optional");
+    CHECK(!dump_says(dump, "Turn it off to play the original game."),
+          "a usable desktop package has no problem line");
     /* #6315: Tennis fell behind on the Retroid Pocket even at 59.9 pictures per second. */
     model.host = NK_HOST_ANDROID;
     nk_ui_begin(ui, 0.0);
@@ -22160,9 +22162,9 @@ static void test_title_enhancement_card(void) {
     CHECK(dump_says(dump, "Targets 60 FPS") && dump_says(dump, "SLOWED") &&
               !dump_says(dump, "Runs the game logic at 60 FPS."),
           "the Android card gives a target and warns about slowdowns");
+    CHECK(!dump_says(dump, "Turn it off to play the original game."),
+          "a usable Android package has no problem line");
     model.host = NK_HOST_WINDOWS;
-    CHECK(strstr(dump, "Turn it off to play the original game.") == NULL,
-          "a usable package has no problem line");
     /* A package that declares "experimental": false (ENHANCEMENT_CONTRACT.md section 9.10). */
     title.enhancement_released = true;
     nk_ui_begin(ui, 0.0);

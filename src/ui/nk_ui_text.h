@@ -1031,7 +1031,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_ANDROID_BUILDING_PARTS_FORMAT "Building for Android: %s (%u of %u parts)"
 #define NK_UI_EN_REMOVE_ANDROID_BUILDING_NOTE "This takes a few minutes. You can go back; the build continues and this page shows it when you return."
 #define NK_UI_EN_REMOVE_ANDROID_REPLACES "Another image of this game was built for Android into the same " "folder. Building this one replaces it."
-#define NK_UI_EN_REMOVE_ANDROID_BUSY "Another build is running. Build for Android can start once it has finished."
+#define NK_UI_EN_REMOVE_ANDROID_BUSY "Wait for the current build or tools setup to finish."
 #define NK_UI_EN_REMOVE_ANDROID_READY "Android build ready"
 #define NK_UI_EN_REMOVE_ANDROID_STEP_COPY "1. Copy the .nkandroid file to your device, for example by USB."
 #define NK_UI_EN_REMOVE_ANDROID_STEP_OPEN "2. Open the same game and match the play mode and Ace parts."
