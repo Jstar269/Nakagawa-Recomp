@@ -1037,6 +1037,12 @@ static void test_dat_reader_and_tiers(void) {
     printf("PASS datafile reader: verified retail, modified, unknown, not checked\n");
 }
 
+static bool count_file(const char *name, void *ctx) {
+    (void)name;
+    ++*(int *)ctx;
+    return true;
+}
+
 static void test_dat_import(void) {
     NkDiscExpandStatus status;
     NkDiscDat dat;
@@ -1109,6 +1115,17 @@ static void test_dat_import(void) {
     CHECK(strcmp(copy, "<datafile>") == 0);
     free(copy);
     free(text);
+
+    /* A folder in the list's place: the import fails, and the file it had written is gone. */
+    path_in(data_root, sizeof(data_root), "blocked");
+    CHECK(nk_disc_dat_path(data_root, imported, sizeof(imported)) && nk_platform_mkdir_p(imported));
+    CHECK(!nk_disc_dat_import(source, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_WRITE_FAILED) == 0);
+    char *name = strrchr(imported, nk_platform_path_separator());
+    CHECK(name != NULL);
+    *name = '\0';
+    int left = 0;
+    CHECK(nk_platform_list_files(imported, count_file, &left) && left == 0);
     printf("PASS datafile import into the data folder\n");
 }
 

@@ -3843,7 +3843,8 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   The triangle must face away from the sprite and its edge must span the full side. This also works for a
   rectangle drawn as two triangles. Only consecutive triangles before or after the sprite in the same Vulkan
   batch qualify. Triangle vertices never move. The sprite keeps every 1x pixel. In the added strip, even a
-  top-left sample in the next pixel can now show the sprite instead of the background.
+  top-left sample in the next pixel can now show the sprite instead of the background. Where the sprite's 1x
+  pixels reach past its corner, by up to half a pixel, the strip does too.
   Gaps across batches, partial matches, rebuilt glyphs and projected draws stay open. A strip too narrow
   to put a sprite at its far end in a different pixel also stays as drawn. An existing overlap can stay.
   At 2x a triangle ending at 10.5 and a sprite starting there both need sample 10.25 if the triangle

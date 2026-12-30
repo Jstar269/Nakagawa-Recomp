@@ -240,6 +240,16 @@ a question or an error takes its place immediately. The library loads after the 
 main, window creation, first presentation and library loaded. The line appears once both the picture
 and the library are ready.
 
+Check both starts with a screen recording, one frame at a time.
+
+- Turn a handheld the other way, lay it flat and start from Home, with and without a task in Recents.
+  The N used to turn as SDL took over. It should now face the same way as Home from the first frame.
+  The launcher inherits the window behind it until Java sets the handheld direction. On a phone it
+  releases that direction. Try upright and sideways, then turn the phone and check that it still rotates.
+- In a light system theme, start a demo in each landscape direction and on a phone. Between the launcher
+  and the game the system colour used to show. Look for black throughout, with no flash of the status
+  or navigation bar. Check both a cold start and a second launch.
+
 The library keeps the name of a picked disc with its internal path. The launcher shows the name
 on the disc and game pages and when asking about removal. Older entries without a name say
 "Your disc" where a file is needed. Picking the disc again supplies its name.
@@ -309,7 +319,7 @@ device tests; a release build keeps that activity private. Only a caller that ho
 may start it that way: adb's shell holds it, an ordinary app does not. It still takes only what the launcher
 sends ([Run in the emulator](#run-in-the-emulator)).
 
-The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
+By default the APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
 number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
 refuses an update with a lower one, so the code follows the version's order: `(MAJOR*100 + MINOR)*100 + PATCH`,
 times 1000, plus 0 for `X.Y.Z-dev`, N for `X.Y.Z-rc.N` and 999 for the release, so `0.0.4` is 4999, `0.1.0-dev`
@@ -403,6 +413,19 @@ python -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
 ```
 
 Without the three variables it reports `NOT_RUN` as a skip.
+
+### The nightly APK
+
+Add `-Pnk.nightly.versionName=nightly-20261230-a9fd43e` to the build below to make **Nakagawa Nightly**.
+Use the exact build name in the [nightly notes](PREVIEW_RELEASE.md#nightly-dev-builds). The tag stays `nightly`.
+The UTC date gives the version code (here `20261230`). The next day always sorts higher. A second build
+on the same day has the same code. Only the [nightly signer](RELEASE_SIGNING.md#the-key-for-nightly-android-apps)
+signs the published app.
+
+In the commands below, the nightly package is `io.github.jstar269.nakagawa.nightly`.
+Its inbox is `Android/data/io.github.jstar269.nakagawa.nightly/files/package-import`.
+For the smoke tests of a debug build with this ID, set `NK_ANDROID_NIGHTLY=1`.
+Class names stay the same, as in `io.github.jstar269.nakagawa.nightly/io.github.jstar269.nakagawa.LauncherActivity`.
 
 ### The release APK
 

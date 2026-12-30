@@ -2402,7 +2402,16 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
  * PSP-GE-FAMILY-003 (docs/HARDWARE_ORACLE.md) supplies the 1x sprite rule.
  * Above 1x these are tests of the host rasteriser's top-left rule. */
 enum { SEAM_WALL_3D, SEAM_WALL, SEAM_FAN, SEAM_GRID, SEAM_GRID_3, SEAM_GRID_45,
-       SEAM_GRID_3D, SEAM_RING, SEAM_RECT, SEAM_PAIR, SEAM_THIN, SEAM_COUNT };
+       SEAM_GRID_3D, SEAM_RING, SEAM_RING_LOW, SEAM_RING_HIGH, SEAM_RECT, SEAM_PAIR, SEAM_THIN, SEAM_COUNT };
+
+/* The rings' sprite: its corners, and where its pixels start and end above 1x. All four sides of the first
+ * have a gap. The low corner of the second and the high corner of the third lie inside a pixel that the
+ * sprite owns: it overlaps the triangles there, and the gaps on the other two sides close all the same. */
+static const struct {
+    float lo, hi, from, to;
+} k_seam_rings[] = {
+    { 16.625f, 24.5f, 16.625f, 24.5f }, { 16.4375f, 24.4375f, 16, 24.4375f }, { 16.625f, 24.5625f, 16.625f, 25 },
+};
 
 static GeVtx seam_vertex(float x, float y, float rw) {
     return (GeVtx){ .x = x, .y = y, .rw = rw, .r = 1, .a = 255 };
@@ -2460,9 +2469,10 @@ static int seam_mesh(int shape, GeVtx *rim, int *n) {
 }
 
 static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
-    GeVtx s[4] = { seam_vertex(16.625f, 16.625f, 1), seam_vertex(24.5f, 16.625f, 1),
-                   seam_vertex(24.5f, 24.5f, 1), seam_vertex(16.625f, 24.5f, 1) };
-    if (shape != SEAM_RING) {
+    const int ring = shape <= SEAM_RING_HIGH;
+    const float lo = k_seam_rings[ring ? shape - SEAM_RING : 0].lo, hi = k_seam_rings[ring ? shape - SEAM_RING : 0].hi;
+    GeVtx s[4] = { seam_vertex(lo, lo, 1), seam_vertex(hi, lo, 1), seam_vertex(hi, hi, 1), seam_vertex(lo, hi, 1) };
+    if (!ring) {
         s[0].x = s[3].x = 17;
         s[0].y = s[1].y = 17; s[2].y = s[3].y = 24;
     }
@@ -2472,7 +2482,7 @@ static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
     a.g = b.g = 1;
     if (!order && !hook_sprite(&a, &b, 0)) return 0;
     *n = 4;
-    if (shape != SEAM_RING) {
+    if (!ring) {
         rim[0] = s[0]; rim[1] = seam_vertex(32, a.y, 1);
         rim[2] = seam_vertex(32, b.y, 1); rim[3] = s[3];
         /* A second sprite owns pixel 24 (#5937), even with a strip from
@@ -2485,21 +2495,23 @@ static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
         }
         if (shape >= SEAM_PAIR && !order && !hook_sprite(&right, &rim[2], 0)) return 0;
     } else {
-        /* Tile the ring. The four sides meet along diagonals at the corners. */
+        /* Tile the ring. The four sides meet along diagonals at the corners.
+         * Order 2 draws two sides, the sprite, then the other two. */
         rim[0] = seam_vertex(8, 8, 1); rim[1] = seam_vertex(32, 8, 1);
         rim[2] = seam_vertex(32, 32, 1); rim[3] = seam_vertex(8, 32, 1);
         for (int i = 0; i < 4; i++) {
             const int j = (i + 1) % 4;
+            if (order == 2 && i == 2 && !hook_sprite(&a, &b, 0)) return 0;
             if (!hook_tri(&s[i], &s[j], &rim[i], 0) || !hook_tri(&rim[i], &s[j], &rim[j], 0)) return 0;
         }
     }
-    return !order || hook_sprite(&b, &a, 0);
+    return order != 1 || hook_sprite(&b, &a, 0);
 }
 
 static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, int order, float scale) {
     static const char *const names[SEAM_COUNT] = {
         "wall-projected", "wall-through", "fan", "grid-0", "grid-3", "grid-45", "grid-projected",
-        "sprite-triangle", "sprite-rect", "sprite-pair", "sprite-thin"
+        "sprite-triangle", "sprite-low", "sprite-high", "sprite-rect", "sprite-pair", "sprite-thin"
     };
     coherence_reset_targets();
     memset(SR_HOST(base), 0, bytes);
@@ -2525,12 +2537,17 @@ static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, i
         !coherence_read_device(s_cur->img, VK_IMAGE_ASPECT_COLOR_BIT, &s_cur->layout,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev)) return 0;
     int bad = 0, holes = 0, overlaps = 0;
+    const int ring = shape >= SEAM_RING && shape <= SEAM_RING_HIGH ? shape - SEAM_RING : -1;
     for (int y = 0; y < 64 * scale; y++) for (int x = 0; x < 64 * scale; x++) {
         const double px = (x + 0.5) / scale, py = (y + 0.5) / scale;
-        const int sprite = shape == SEAM_RING ? px >= 16.625 && px < 24.5 && py >= 16.625 && py < 24.5
-                         : shape >= SEAM_RECT && px >= 17 && px < (shape >= SEAM_PAIR ? 24 : 24.5) &&
-                           py >= 17 && py < 24;
-        const int hit = seam_inside(rim, n, x + 0.5, y + 0.5);
+        int sprite = shape >= SEAM_RECT && px >= 17 && px < (shape >= SEAM_PAIR ? 24 : 24.5) && py >= 17 && py < 24;
+        int hit = seam_inside(rim, n, x + 0.5, y + 0.5);
+        if (ring >= 0) {
+            const float lo = k_seam_rings[ring].lo, hi = k_seam_rings[ring].hi;
+            const float from = k_seam_rings[ring].from, to = k_seam_rings[ring].to;
+            sprite = px >= from && px < to && py >= from && py < to;
+            hit += sprite && (px < lo || px >= hi || py < lo || py >= hi);
+        }
         const uint32_t got = dev[(size_t)y * SCL_W + x];
         holes += hit && !(got & 255u);
         overlaps += (got & 255u) > 1u;
@@ -2547,7 +2564,7 @@ static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, i
  * Across the middle of each sprite, count 1.5 texels per pixel, even after a join.
  * PSP-GE-FAMILY-003 gives the 1x coverage. The joins above 1x are host behaviour. */
 static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
-    enum { FLUSH, GAP, OTHER, CULL, SWAP, TURN, DOWN, SIDE, BEFORE, CULL_QUAD };
+    enum { FLUSH, GAP, AGAIN, OTHER, CULL, SWAP, TURN, DOWN, SIDE, BEFORE, CULL_QUAD };
     static const struct {
         const char *name;
         int kind;
@@ -2556,6 +2573,7 @@ static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
     } cases[] = {
         { "flush",     FLUSH, 24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "gap",       GAP,   24.5, 28, 16, 24, 16, 24, 16, 24 },
+        { "again",     AGAIN, 24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "new image", OTHER, 24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "cull",      CULL,  24.5, 28, 16, 24, 16, 24, 16, 24 },
         { "right",     SIDE,  24.5, 28, 16, 24, 16, 24, 16, 24.5 },
@@ -2565,8 +2583,8 @@ static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
         { "left",      SIDE,  16.625, 12, 16, 24, 16, 24, 16.625, 24 },
         { "short lo",  SIDE,  24.5, 28, 16, 24, 15.75, 24, 16, 24 },
         { "short hi",  SIDE,  24.5, 28, 16, 24, 16, 24.25, 16, 24 },
-        { "quad lo",   SIDE,  24.5, 28, 16.25, 24, 16.25, 24, 16, 24 },
-        { "quad hi",   SIDE,  24.5, 28, 16, 23.75, 16, 23.75, 16, 24 },
+        { "quad lo",   SIDE,  24.5, 28, 16.25, 24, 16.25, 24, 16, 24.5 },
+        { "quad hi",   SIDE,  24.5, 28, 16, 23.75, 16, 23.75, 16, 24.5 },
         { "keep hi",   BEFORE,  24.625, 28, 16, 24, 16, 24, 16, 25 },
         { "keep lo",   BEFORE,  16.375, 12, 16, 24, 16, 24, 16, 24 },
         { "tip x",     SIDE,  24.5, 24.5625, 16, 24, 16, 24, 16, 24 },
@@ -2624,8 +2642,14 @@ static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
             if (!hook_tri(&a, &b, &c, 0)) return 0;
             continue;
         }
-        const int before = kind == SWAP || kind == BEFORE;
+        const int before = kind == SWAP || kind == BEFORE || kind == AGAIN;
         if (before && !hook_tri(&a, &b, &c, 0)) return 0;
+        /* A sprite between the two, 16 rows lower. It ends the run of triangles. */
+        if (kind == AGAIN) {
+            GeVtx r = p, t = q;
+            r.y += 16; t.y += 16;
+            if (!hook_sprite(&r, &t, 0)) return 0;
+        }
         if (!(kind == SWAP ? hook_sprite(&q, &p, 0) : hook_sprite(&p, &q, 0))) return 0;
         if (kind == GAP) {
             GeVtx r = p, t = q;
@@ -2674,11 +2698,13 @@ static int seam_pictures(uint32_t base, size_t bytes) {
     s_ge->zwrite_disable = 1;
     ge_state_note_external_write();
     int bad = 0;
-    for (int shape = 0; shape < SEAM_COUNT; shape++)
-        for (int order = 0; order <= (shape >= SEAM_RING); order++) {
+    for (int shape = 0; shape < SEAM_COUNT; shape++) {
+        const int ring = shape >= SEAM_RING && shape <= SEAM_RING_HIGH;
+        for (int order = 0; order < (ring ? 3 : shape > SEAM_RING ? 2 : 1); order++) {
             if (!seam_picture(dev, base, bytes, shape, order, (float)s_scale)) bad++;
-            if (s_scale == 2 && shape == SEAM_RING && !seam_picture(dev, base, bytes, shape, order, 2.5f)) bad++;
+            if (s_scale == 2 && ring && !seam_picture(dev, base, bytes, shape, order, 2.5f)) bad++;
         }
+    }
     if (!seam_textures(dev, base, bytes)) bad++;
     *s_ge = saved;
     ge_state_note_external_write();
@@ -9485,10 +9511,9 @@ static int pri_clear(uint32_t base, uint8_t *out) {
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
  * Set the unused linear filter so the sampled texel still has a number. */
 static int pri_picture_unchanged(uint32_t base) {
-    enum { MAG, MINIFY, MIP, REGION, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+    enum { MAG, MINIFY, MIP, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
     static const char *const names[] = {
-        "mag", "min", "mip", "region", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
-        "flat-u", "flat-v"
+        "mag", "min", "mip", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v", "flat-u", "flat-v"
     };
     /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
     GeState g = {0};
@@ -9502,24 +9527,17 @@ static int pri_picture_unchanged(uint32_t base) {
         fprintf(stderr, "picture unchanged: accepted rw = 0.5\n");
         return 0;
     }
-    /* hook_tri also excludes a region start at tri_uvq. */
-    c.rw = 1;
-    g.fbw = 64; g.fbfmt = 3; g.region_start = 4;
-    if (ge_picture_triangle(&g, &a, &b, &c)) {
-        fprintf(stderr, "picture unchanged: accepted region start\n");
-        return 0;
-    }
     uint32_t *tex = (uint32_t *)SR_HOST(CTP_TEX);
     for (unsigned i = 0; i < 4096; i++) tex[i] = (i & 63u) | (i >> 6) << 8;
     const GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 64, .width = 64, .height = 32 };
     int ok = 1;
     for (int k = MAG; k <= FLAT_V; k++) {
-        const int t = k == MAG ? 16 : 8, start = k == REGION ? 4 : 0;
+        const int t = k == MAG ? 16 : 8;
         const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
         PriList p;
         pri_begin(&p, base, 0);
         StpList *l = &p.l;
-        stp_emit(l, 0x9D, 0x040040); stp_emit(l, 0xD5, (31 << 10) | 63); stp_emit(l, 0x15, start);
+        stp_emit(l, 0x9D, 0x040040); stp_emit(l, 0xD5, (31 << 10) | 63);
         stp_emit(l, 0xA0, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA8, 0x080040); stp_emit(l, 0xB8, 0x606);
         stp_emit(l, 0xA1, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA9, 0x080040); stp_emit(l, 0xB9, 0x505);
         stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, k == MIP ? 1 << 16 : 0); stp_emit(l, 0xC3, 3);
@@ -9564,7 +9582,7 @@ static int pri_picture_unchanged(uint32_t base) {
             break;
         }
         for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
-            const int x = 9 + 24 * mirror + 9 * j - start, y = 9 + 9 * j;
+            const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
             const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
             const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
             const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
@@ -10450,11 +10468,11 @@ static int coherence_run_fallback_reasons(void) {
     struct { const char *what; int want; } cells[] = {
         {"stencil", GEGPU_FALLBACK_STENCIL}, {"color test (psp.frag runs it)", -1},
         {"logic op (psp.frag runs it)", -1}, {"ram fb", GEGPU_FALLBACK_RAM_FB},
-        {"wide stride", GEGPU_FALLBACK_WIDE_STRIDE},
+        {"wide stride", GEGPU_FALLBACK_WIDE_STRIDE}, {"region start", GEGPU_FALLBACK_WIDE_STRIDE},
     };
     s_ge->stencil_enable = s_ge->color_test_enable = s_ge->logic_op_enable = 0;
     s_ge->clear = 0; s_ge->mask_rgb = 0;   /* an exact write mask */
-    s_ge->fbp = 0x04000000u; s_ge->fbw = 512u;
+    s_ge->fbp = 0x04000000u; s_ge->fbw = 512u; s_ge->region_start = 0u;
     coherence_stencil_fallback_state(0);
     if (gpu_state_unsupported_reason() != -1) ok = 0;
     for (unsigned i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
@@ -10463,6 +10481,7 @@ static int coherence_run_fallback_reasons(void) {
         s_ge->color_test_enable = i == 1;
         s_ge->logic_op_enable = i == 2; s_ge->logic_op = 6u;   /* XOR */
         s_ge->fbw = i == 4 ? 2048u : 512u;
+        s_ge->region_start = i == 5 ? 1u : 0u;   /* (1, 0): ge.c moves the pixels (#5717) */
         const int got = gpu_state_unsupported_reason();
         if (got != cells[i].want) {
             fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
@@ -10470,6 +10489,7 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
+    s_ge->region_start = 0u;
     /* A colour buffer in main RAM (#3286): the GPU draws it where every row lies in RAM. An address in
      * neither RAM nor VRAM stays on ge.c. */
     static const struct { uint32_t fbp; int want; } rb[] = {
@@ -23815,7 +23835,8 @@ static int coherence_run_psp_dxt(void) {
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP's in ge.c and on the GPU\n",
+        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP's in ge.c; the GPU's do too, "
+               "the blended ones within the raster cells' rounding\n",
                "psp-dxt", (unsigned)(sizeof(k_rows) / sizeof(k_rows[0])));
     return ok;
 }
@@ -25050,7 +25071,7 @@ static int coherence_run_psp_family(void) {
         return 0;
     }
     GeState saved = *s_ge;
-    unsigned equal = 0, close = 0, empty = 0;
+    unsigned equal = 0, close = 0, empty = 0, soft = 0;
     int ok = 1;
     for (uint32_t k = 0; k < GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT; k++) {
         const struct gf_cell *c = k < GF_CELL_COUNT ? &gf_cells[k] : NULL;
@@ -25081,13 +25102,16 @@ static int coherence_run_psp_family(void) {
                                 "not noticed\n", name);
             }
         }
+        const uint32_t start = c ? c->w[0] : e->kind == G2_REGION ? e->w : 0u;
+        const int moved = start >> 24 == 0x15u && (start & 0xFFFFFu) != 0u;   /* ge.c's (#5717) */
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         const int nothing = sync == GEGPU_SYNC_NO_TARGET && fell == 0u && lit == 0u;
         const int in_near = gr_vk_named(k_gf_vk_near, GF_VK_NEAR, name);
         int pass;
         if (in_near) pass = on_gpu && ref_ok && delta <= GR_VK_DIVERGENT_MAX_DELTA;
-        else pass = (on_gpu || nothing) && ref_ok && matches;
-        if (nothing) empty++;
+        else pass = (moved ? fell != 0u : on_gpu || nothing) && ref_ok && matches;
+        if (moved) soft++;
+        else if (nothing) empty++;
         else if (matches) equal++;
         else close++;
         if (done && pass) continue;
@@ -25099,44 +25123,14 @@ static int coherence_run_psp_family(void) {
                 fell, sync, ref_ok ? "equal" : "not equal", matches ? "equal" : "not equal", (unsigned)delta,
                 in_near ? "near" : "equal to the PSP");
     }
-    /* Not measured: a texture on two triangles in transform mode under a region start (8, 0) and (17, 0). Both renderers
-     * place it by the drawing coordinates, before the start moves the picture. */
-    static const uint32_t starts[2] = { 0x15000008u, 0x15000011u };
-    for (int i = 0; i < 2; i++) {
-        struct gf_cell c = { "rs-tex", GF_K_QUAD, GF_XF | GF_TEX, 0, 0, 0, GF_VT, {0} };
-        c.tfmt = 3; c.seed = 1; c.w[0] = starts[i];
-        unsigned long long fell = 0, ref_fell = 0;
-        int sync = 0, ref_sync = 0;
-        unsigned lit = 0;
-        int same = gf_vk_draw(&c, NULL, 0, ref, &ref_fell, &ref_sync) && gf_vk_draw(&c, NULL, 1, px, &fell, &sync) &&
-                   sync == GEGPU_SYNC_OK && fell == 0u && memcmp(px, ref, sizeof px) == 0;
-        for (uint32_t k = 0; k < GF_STRIDE * GF_ROWS; k++) lit += ref[k] != 0u;
-        if (same && lit >= 32u) continue;
-        ok = 0;
-        fprintf(stderr, "gpu coherence selftest [psp-family]: a texture under region start %06x: the renderers %s, %u pixels\n",
-                starts[i] & 0xFFFFFFu, same ? "agree" : "differ", lit);
-    }
-    /* Nor one with mip levels, whose pixels psp.frag would look for at the edges the start moved them from: they were
-     * discarded. */
-    {
-        const struct gf_cell c = { "rs-mip", GF_K_QUAD, GF_XF | GF_TEX, 0, 3, 1, GF_VT,
-                                   { 0x15000008u, 0xC2010000u, 0xC6000004u, 0xA1610000u, 0xA9080008u, 0xB9000203u } };
-        unsigned long long fell = 0, ref_fell = 0;
-        int sync = 0, ref_sync = 0;
-        if (!gf_vk_draw(&c, NULL, 0, ref, &ref_fell, &ref_sync) || !gf_vk_draw(&c, NULL, 1, px, &fell, &sync) ||
-            ref[9 * GF_STRIDE + 9] == 0u || memcmp(px, ref, sizeof px) != 0) {
-            ok = 0;
-            fprintf(stderr, "gpu coherence selftest [psp-family]: mip levels under a region start: pixel (9,9) %08x, "
-                            "ge.c %08x\n", px[9 * GF_STRIDE + 9], ref[9 * GF_STRIDE + 9]);
-        }
-    }
     *s_ge = saved;
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-001 to -003 at 1x: %u cells drawn on the GPU "
-               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP (%u cells)\n", "psp-family",
-               equal, close, GR_VK_DIVERGENT_MAX_DELTA, empty, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
+               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP, and ge.c draws %u with a "
+               "region start as the PSP does (%u cells)\n", "psp-family", equal, close, GR_VK_DIVERGENT_MAX_DELTA,
+               empty, soft, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
     return ok;
 }
 
@@ -32379,14 +32373,13 @@ static int rfb_run(int gpu, uint32_t fmt, uint8_t *out) {
  * rows, a mip level or a palette that the second target drew must be its pixels; a texture that runs
  * past the last column or the last row reads the bytes ge.c reads there, not the edge of the
  * image; one of buffer width 0 has rows of its own width, as ge.c reads it; and a texture that meets
- * the rows the draw can write, at any level, stays on ge.c: the scissor's, or under a region start the
- * 32 rows it moves the pixels to. RFB_NEAR_BLEND reads no texture:
+ * the scissor's rows, at any level, stays on ge.c. RFB_NEAR_BLEND reads no texture:
  * one blended sprite over each tile of the 8888 target takes the fixed-function blend, as in a VRAM
  * target, so guest memory may differ from ge.c's by PARITY_FF_BOUND a colour channel, never in alpha. */
 enum { RFB_NEAR_5650, RFB_NEAR_8888, RFB_NEAR_LEVEL, RFB_NEAR_PALETTE, RFB_NEAR_COLUMNS, RFB_NEAR_ROWS,
        RFB_NEAR_WIDTH0, RFB_NEAR_WIDTH0_STRIDE, RFB_NEAR_BELOW, RFB_NEAR_ABOVE, RFB_NEAR_BLEND,
        RFB_NEAR_INTO, RFB_NEAR_SELF, RFB_NEAR_SELF_LEVEL, RFB_NEAR_SCISSOR_LAST, RFB_NEAR_SCISSOR_FIRST,
-       RFB_NEAR_REGION, RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
+       RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
 #define RFB_NEXT (RFB_BASE + 0x40000u)
 #define RFB_NEAR_BYTES (0x40000u + FB_W * (FB_H + 32u) * 4u)   /* with the bytes below the last row */
 
@@ -32395,15 +32388,6 @@ static uint32_t rfb_near_list(int kind) {
     StpList l; stp_begin(&l, RFB_BASE, 3u, 0);
     uint32_t vaddr = 0x08060000u;
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
-    if (kind == RFB_NEAR_REGION) {   /* 64 pixels wide: rows 8 to 31 land on rows 0 to 23, and the texture is rows 0 to 3 */
-        stp_emit(&l, 0x9D, 64u | ((RFB_BASE & 0xFF000000u) >> 8));
-        stp_emit(&l, 0x15, 8u << 10);
-        stp_emit(&l, 0xD4, 8u << 10); stp_emit(&l, 0xD5, (31u << 10) | 63u);
-        rfb_read_level(&l, &vaddr, RFB_BASE, 8u, 0u, 3u, 8u, 1.0f, 8.0f);
-        stp_emit(&l, 0x15, 0);
-        stp_end(&l);
-        return 0x08040000u;
-    }
     for (uint32_t t = 0; t < 2u; t++) {
         rfb_target(&l, t ? RFB_NEXT : RFB_BASE, 3u);
         for (uint32_t i = 0; i < (t ? 40u : 32u); i++) {   /* tiles over 480 x 128, or 480 x 240 */
@@ -32487,7 +32471,7 @@ static int rfb_near_cells(void) {
         "sprites blended into the 8888 target",
         "a texture that runs into the framebuffer", "a texture inside the framebuffer",
         "a mip level inside the framebuffer", "a texture from the scissor's last row",
-        "a texture to the scissor's first row", "a texture above the scissor's rows, under a region start" };
+        "a texture to the scissor's first row" };
     const uint32_t total = RFB_NEAR_BYTES + FB_W * FB_H * 4u;
     uint8_t *gpu_out = (uint8_t *)malloc(total), *sw_out = (uint8_t *)malloc(total);
     if (!gpu_out || !sw_out) { free(gpu_out); free(sw_out); return 0; }

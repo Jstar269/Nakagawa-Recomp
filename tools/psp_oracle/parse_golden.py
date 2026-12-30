@@ -2622,6 +2622,12 @@ _register_campaign_probe(
     "safe-scalar", "PSP-SAFE-SCALAR-001", SAFE_SCALAR_ROWS,
 )
 
+# Case 313. Each output has one extra guard word. CheckValid returns only a status.
+_register_campaign_probe("rtc-zero", "PSP-RTC-ZERO-001", (
+    ("rtc-time-zero", 2), ("rtc-time-zero-year", 2), ("rtc-time-year-one", 2), ("rtc-time-zero-hms", 2),
+    ("rtc-time64-zero", 3), ("rtc-tick-zero", 3), ("rtc-valid-zero", 0), ("rtc-dos-zero", 2),
+))
+
 # memory-edge (138, probe_memory_edge.c, fixture mem_edge.h): the #303 invalid-tail and
 # boundary cells and #1380's sceIoRead into a boundary buffer. Three measurement rows, then for
 # each of three placements (the last bytes of user RAM, the first bytes of user RAM, the last
@@ -5270,7 +5276,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "hle-io-names", "cpu-edges", "hle-intr-order", "cpu-costs",
                                    "thread-costs", "scratch-costs", "wait-kinds", "cpu-loops", "io-times",
-                                   "hle-font-calls",
+                                   "hle-font-calls", "rtc-zero",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",
@@ -5496,6 +5502,9 @@ def parse_campaign_probe_output(
                 )
     if campaign_case == GE_SOLID_TRIANGLE_CASE and require_complete:
         ge_solid_triangle_readback(sequence)
+    if campaign_case == "rtc-zero" and sequence.terminal_present:
+        if int(dict(sequence.results[spec.terminal_case].values)["result"], 16) != 0:
+            raise ProtocolError(f"{spec.test_id}: {spec.terminal_case} must have result zero")
     if campaign_case in HLE_MACHINERY_STATUS_CASES:
         for record in sequence.results.values():
             if record.status not in ("PASS", "SKIP"):

@@ -2465,7 +2465,7 @@ static void test_public_dispatch_wrapper_terminates_rejection(const char *self_p
     CHECK(child_status == 1,
           "public dispatch wrapper did not terminate an unregistered executable attempt "
           "with status 1 (status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=target-not-executable issue=308"),
+    CHECK(boot_event_file_names(event_path, "boundary=target-not-executable\n"),
           "unregistered executable attempt did not stop at the target-not-executable boundary");
     remove(event_path);
 }
@@ -3097,8 +3097,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
           "a dispatch to address 0 stopped the current thread or changed its state "
           "(stops=%d status=0x%08x v0=0x%08x)",
           g_thread_stops, s.cop0[SR_CP0_STATUS], s.r[2]);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "a dispatch to address 0 did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "a dispatch to address 0 did not record its boot event");
     remove(event_path);
 
     own_synthetic_aot_word(PROBE_RA);
@@ -3215,8 +3215,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(strcmp(dispatch_semantic_boundary_name((SrGuestInterpResult)dispatch_result),
                  "null-code-pointer") == 0,
           "null code pointer did not map to its product boundary name");
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "null code pointer stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "null code pointer stop did not record its boot event");
     remove(event_path);
 
     /* Generated code's check: a nonzero pointer passes, and 0 ends the process. */
@@ -3228,8 +3228,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(child_status == 1,
           "generated-code null code pointer check did not stop the run with status 1 "
           "(status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "generated-code null code pointer stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "generated-code null code pointer stop did not record its boot event");
 
     /* #363: a zero-based image's generated data access. An address past the PSP's unmapped
      * range passes, and a null base plus a field offset ends the process by name. */
@@ -3242,8 +3242,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(child_status == 1,
           "generated-code null data pointer check did not stop the run with status 1 "
           "(status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer issue=363"),
-          "null data pointer stop did not record its boot event naming #363");
+    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer\n"),
+          "null data pointer stop did not record its boot event");
     /* A native fill or copy standing in for a translated loop: an empty span at a null base
      * touches nothing and passes, and any other stops before a byte moves. */
     CHECK(sr_null_span_checked(0u, 0u, __func__) == 0u,
@@ -3255,8 +3255,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(child_status == 1,
           "generated-code null span check did not stop the run with status 1 "
           "(status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer issue=363"),
-          "null span stop did not record its boot event naming #363");
+    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer\n"),
+          "null span stop did not record its boot event");
 
     sr_exec_span_reset();
 }
@@ -3497,11 +3497,11 @@ static const struct {
     RecompFn body;
     const char *event;
 } tracking_stops[] = {
-    { tracking_lost_body, "boundary=aot-return-tracking-corrupt issue=1034\n" },
-    { tracking_other_state_body, "boundary=aot-return-tracking-corrupt issue=1034\n" },
-    { tracking_scope_pop_body, "boundary=aot-return-scope-pop issue=1034\n" },
-    { tracking_scope_corrupt_body, "boundary=aot-return-scope-corrupt issue=1034\n" },
-    { tracking_unavailable_body, "boundary=aot-return-tracking-unavailable issue=1034\n" },
+    { tracking_lost_body, "boundary=aot-return-tracking-corrupt\n" },
+    { tracking_other_state_body, "boundary=aot-return-tracking-corrupt\n" },
+    { tracking_scope_pop_body, "boundary=aot-return-scope-pop\n" },
+    { tracking_scope_corrupt_body, "boundary=aot-return-scope-corrupt\n" },
+    { tracking_unavailable_body, "boundary=aot-return-tracking-unavailable\n" },
 };
 
 /* The stop events in the file, and whether the first one ends in `want`. */
@@ -3619,7 +3619,7 @@ static void test_host_entries_return_through_the_host_return_address(const char 
           "a bad return under an interpreted caller did not stop (result=%d flow=%u target=0x%08x)",
           result, s.flow_kind, s.flow_target);
     CHECK(boot_event_file_stops(event_path) == 1 &&
-              boot_event_file_names(event_path, "boundary=aot-return-target-mismatch issue=1034"),
+              boot_event_file_names(event_path, "boundary=aot-return-target-mismatch\n"),
           "one bad return recorded %d stops", boot_event_file_stops(event_path));
     /* Two separate stops are both seen, the second one with the same target too. */
     sr_cpu_clear_flow(&s);
@@ -3633,7 +3633,7 @@ static void test_host_entries_return_through_the_host_return_address(const char 
     result = dispatch_try(&s, HOSTRET_EXEC_END + 0x100u);
     set_boot_event_file("");
     CHECK(result == SR_GUEST_INTERP_NOT_EXECUTABLE && boot_event_file_stops(event_path) == 3 &&
-              boot_event_file_names(event_path, "boundary=target-not-executable issue=308"),
+              boot_event_file_names(event_path, "boundary=target-not-executable\n"),
           "a later stop was not recorded under its own name (result=%d stops=%d)", result,
           boot_event_file_stops(event_path));
     remove(event_path);
@@ -3642,9 +3642,9 @@ static void test_host_entries_return_through_the_host_return_address(const char 
      * names the stop before the fatal flow goes on to the interpreted caller. That is one stop too. */
     static const struct { uint32_t target, flow_target; const char *event; } frame_stops[] = {
         { HOSTRET_EXEC_END + 0x100u, HOSTRET_EXEC_END + 0x100u,
-          "boundary=target-not-executable issue=308" },
-        { HOSTRET_FRAME_BAD, HOSTRET_FRAME_BAD, "boundary=unsupported-interpreter-form issue=308" },
-        { HOSTRET_FRAME_NULL, HOSTRET_FRAME_NULL, "boundary=null-code-pointer issue=" },
+          "boundary=target-not-executable\n" },
+        { HOSTRET_FRAME_BAD, HOSTRET_FRAME_BAD, "boundary=unsupported-interpreter-form\n" },
+        { HOSTRET_FRAME_NULL, HOSTRET_FRAME_NULL, "boundary=null-code-pointer\n" },
     };
     for (size_t i = 0; i < sizeof frame_stops / sizeof frame_stops[0]; i++) {
         hostret_frame_target = frame_stops[i].target;
@@ -3698,7 +3698,7 @@ static void test_host_entries_return_through_the_host_return_address(const char 
     CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_target == HOSTRET_LOST_ENTRY &&
               boot_event_file_stops(event_path) == 1 &&
               boot_event_file_names(event_path,
-                                    "boundary=aot-return-tracking-corrupt issue=1034"),
+                                    "boundary=aot-return-tracking-corrupt\n"),
           "a lost call was not recorded once under its own name (result=%d stops=%d)", result,
           boot_event_file_stops(event_path));
     sr_cpu_clear_flow(&s);
@@ -3801,8 +3801,8 @@ static void test_host_entries_return_through_the_host_return_address(const char 
     CHECK(child_status == 1,
           "a generated jr $ra with $ra = 0 did not stop the run with status 1 (status=%d)",
           child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "the null return address stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "the null return address stop did not record its boot event");
 
     /* A callback registered with function 0 stops before guest code runs; on this
      * zero-based layout it would otherwise run the offset-0 function. */
@@ -3813,8 +3813,8 @@ static void test_host_entries_return_through_the_host_return_address(const char 
     CHECK(child_status == 1,
           "a callback with function 0 did not stop the run with status 1 (status=%d)",
           child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "the null callback stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "the null callback stop did not record its boot event");
     remove(event_path);
 
     /* No normalization produces address 0: each of these is address 0 with offset or

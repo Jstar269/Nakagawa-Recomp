@@ -6,8 +6,8 @@ the native player and record the result. It covers public synthetic and homebrew
 titles only. Retail titles, including the checked-in HST manifest, are not qualified
 here: `validate` names a checked-in retail manifest as `SKIP`.
 
-Umbrella
-for title intake: [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+How far each game gets is in [`COMPATIBILITY.md`](COMPATIBILITY.md).
+A bring-up report lists only matching open issues in `issue_numbers`. An empty list means no known link.
 
 ## What the route proves
 
@@ -236,8 +236,7 @@ claim it.
 - **Input responsiveness.** The standard profile is validated, but no input is sent to
   the title. The `input-responsive` stage is not reported.
 - **Generic intake.** Only the display fixture has a launch surface. Other public
-  titles need a bundled entry or a generic launch path, tracked under
-  [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+  titles need a bundled entry or a generic launch path.
 - **Hardware.** Nothing here runs on a PSP. Hardware claims need the oracle route
   in [`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md).
 

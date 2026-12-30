@@ -2665,7 +2665,7 @@ static void test_deadlock_records_the_boot_event(void) {
         fclose(events);
     }
     expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
-               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock issue=3382\n") == 0,
+               strcmp(line, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=guest-deadlock\n") == 0,
            "the scheduler deadlock records the semantic-boundary boot event");
     remove(path);
 }

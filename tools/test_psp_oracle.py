@@ -4188,7 +4188,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
                          | {260, 261, 262, 263, 301, 304, 305}
-                         | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
+                         | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
@@ -5741,6 +5741,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-AT3-005",
                 # The 2026-12-28 (UTC) ge-depth-views run of 32809c9d22d0 (#2279, boot 480, game context).
                 "PSP-GE-DEPTHMAP-001",
+                # The 2026-12-29 (UTC) ge-region run of 66c2337765be (#5717, boot 505, game context).
+                "PSP-GE-REGION-001",
                 # The 2026-12-28 (UTC) io-times run of 6fca0a82e3f2 (#6092, boot 487, XMB context).
                 "PSP-IO-TIMES-001",
                 # The 2026-12-28 (UTC) cpu-loops run of ac6f49392598 (#6092, boot 484, game context).
@@ -17932,7 +17934,7 @@ def _campaign_stream(case: str, *, status: str = "PASS", result: int = 0,
                          commit=MEASURED_COMMIT)]
     for case_id in spec.semantic_cases:
         row_status, row_result, out0 = (records or {}).get(case_id, (status, result, 0))
-        words = [out0] + [0] * (counts[case_id] - 1)
+        words = [out0] + [0] * (counts[case_id] - 1) if counts[case_id] else []
         if case_id == "display-check" and display is not None:
             rc, address, flags, idle = display
             words = [rc, address, 512 if address else 0, 3 if address else 0xFFFFFFFF,
@@ -18591,6 +18593,51 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                        "sceUtility"):
             self.assertNotIn(banned, self.code, banned)
 
+    def test_rtc_zero(self) -> None:
+        case = "rtc-zero"
+        self.assertIn(case, CAMPAIGN_PROBE_CASES)
+        spec, counts = CAMPAIGN_PROBE_CASES[case]
+        self.assertEqual(spec.test_id, "PSP-RTC-ZERO-001")
+        self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+        self.assertIn("else ifeq ($(CASE),rtc-zero)\nCASE_ID = 313\n", self.makefile)
+        self.assertIn("#define KS_CASE_RTC_ZERO 313\n", self.probe)
+        self.assertIn("rtc_zero();", self.bodies["hle_run"])
+        body = self.bodies["rtc_zero"]
+        times = re.findall(r'\{ "(rtc-time-[\w-]+)", \{ (.*?) \} \}', body)
+        self.assertEqual([date for _, date in times], [
+            "0", ".month = 1, .day = 1", ".year = 1", ".hour = 12, .minute = 34, .second = 56"])
+        rows = [name for name, _ in times] + re.findall(r'hle_step\("(rtc-[\w-]+)"\)', body)
+        self.assertEqual(rows[4:], re.findall(r'hle_record\("(rtc-[\w-]+)"', body))
+        self.assertEqual(tuple(rows), spec.semantic_cases)
+        self.assertEqual([counts[row] for row in rows], [2, 2, 2, 2, 3, 3, 0, 2])
+        calls = re.findall(r"\b(sce\w+)\(", body)
+        self.assertEqual(calls, ["sceRtcGetTime_t", "sceRtcGetTime64_t", "sceRtcGetTick",
+                                 "sceRtcCheckValid", "sceRtcGetDosTime"])
+        self.assertIn("i < 4;", body)
+        self.assertIn("sceRtcGetTime_t(&times[i].date, (void *)out.w)", body)
+        self.assertEqual(body.count("out.w[0] = out.w[1] = HLE_SENTINEL;"), 2)
+        self.assertEqual(body.count("out.w[0] = out.w[1] = out.w[2] = HLE_SENTINEL;"), 2)
+        self.assertEqual([int(n) for n in re.findall(r"hle_record\([^;]*?, (\d+)\);", body)],
+                         [2, 3, 3, 0, 2])
+        self.assertIn('#define HLE_CAMPAIGN_ID "rtc-zero"\n', self.probe)
+        self.assertIn('#define HLE_LOG "host0:/rtc_zero_log.txt"\n', self.probe)
+        self.assertIn("else ifeq ($(CASE),rtc-zero)\nTARGET = $(BUILD_DIR)/rtc_zero\n", self.makefile)
+        self.assertIn("ifeq ($(CASE),rtc-zero)\nLIBS += -lpsprtc\n", self.makefile)
+        manifest = json.loads((Path(__file__).parent / "psp_oracle/manifest.json").read_text(encoding="utf-8"))
+        entry = next(row for row in manifest["tests"] if row["id"] == spec.test_id)
+        self.assertEqual(entry["apis"], calls)
+        self.assertEqual(entry["case_ids"], list(spec.ordered_cases))
+        self.assertIn("--exact-library sceRtc=0x27C4594C,0xE1C93E47,0x6FF40ACC,0x4B1B5E82,0x36075567",
+                      self.makefile)
+        stream = _campaign_stream(case, result=0x800001FE)
+        self.assertEqual(parse_campaign_probe_output(stream, case).record_count, 9)
+        done = stream.rindex("result=0x00000000")
+        for bad in (stream.replace(" out2=0x00000000", "", 1), stream.replace("PASS", "SKIP", 1),
+                    stream[:done] + stream[done:].replace("result=0x00000000", "result=0x00000001", 1),
+                    stream.replace("PASS", "FAIL", 1), stream[:stream.rindex("NAKAGAWA_PSP_TEST")]):
+            with self.assertRaises(ProtocolError):
+                parse_campaign_probe_output(bad, case)
+
     def test_every_called_import_is_in_a_pinned_library_or_the_shared_glue(self) -> None:
         called = set(re.findall(r"\b(sce\w+)\s*\(", self.code))
         expected = {
@@ -18615,6 +18662,7 @@ class KernelSemanticsProbeTests(unittest.TestCase):
             "sceKernelDeleteThread", "sceKernelGetThreadId",
             # safe-scalar (SafeScalarProbeTests pins its section's own set)
             *SafeScalarProbeTests.CALLS,
+            "sceRtcGetTime64_t", "sceRtcGetTick", "sceRtcGetDosTime",
         }
         self.assertEqual(sorted(called - expected), [])
 
@@ -18626,6 +18674,7 @@ class KernelSemanticsProbeTests(unittest.TestCase):
         self.assertEqual(literals, {"ms0:/NKKSEM00", "host0:/kernel_semantics_log.txt",
                                     "ms0:/NKKSEM01", "host0:/io_seek_eof_log.txt",
                                     "host0:/io_umd_eof_log.txt", "host0:/safe_scalar_log.txt",
+                                    "host0:/rtc_zero_log.txt",
                                     "host0:/partition_place_log.txt",
                                     "host0:/partition_frag_log.txt",
                                     "host0:/partition_high_frag_log.txt",
@@ -19372,7 +19421,7 @@ class SafeScalarProbeTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^OBJS \+?= .*kernel_library_tls_imports\.o.*$",
                                         self.makefile, re.MULTILINE)), 1)
         self.assertIn("#define KS_CASE_SAFE_SCALAR 141\n", self.probe)
-        self.assertIn("#if PSP_ORACLE_CASE == 141\n#include <psprtc.h>\n#endif\n", self.probe)
+        self.assertIn("#if PSP_ORACLE_CASE == 141 || PSP_ORACLE_CASE == 313\n#include <psprtc.h>\n#endif\n", self.probe)
         self.assertIn('#define HLE_CAMPAIGN_ID "safe-scalar"\n'
                       '#define HLE_TEST_ID "PSP-SAFE-SCALAR-001"\n'
                       '#define HLE_LOG "host0:/safe_scalar_log.txt"', self.probe)
@@ -26753,6 +26802,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-mpeg-rest", "PSP-MPEG-REST-001", "MEASURED"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
+            ("rtc-zero", "PSP-RTC-ZERO-001", "NOT_RUN"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
@@ -26765,7 +26815,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-steps", "PSP-GE-EXACT-007", "MEASURED"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
-            ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
+            ("ge-region", "PSP-GE-REGION-001", "MEASURED"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

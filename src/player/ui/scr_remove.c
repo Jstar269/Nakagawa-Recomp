@@ -603,8 +603,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     if (model->reading) {
         /* Whether there are backups is not known yet. */
     } else if (model->total == 0u) {
-        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
-                        NK_UI_TYPE_LABEL_S, theme->muted);
+        if (!model->backups_unread)
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
+                            NK_UI_TYPE_LABEL_S, theme->muted);
     } else {
         if (shown > 0u) {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BACKUPS_PAGE_FORMAT),
@@ -621,6 +622,10 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         }
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
                         theme->muted);
+    }
+    if (!model->reading && model->backups_unread) {
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 5u, NK_UI_STR(REMOVE_SAVES_BACKUPS_UNREAD), NK_UI_TYPE_BODY_S,
+                        theme->warning);
     }
     if (shown > 0u) {
         NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);

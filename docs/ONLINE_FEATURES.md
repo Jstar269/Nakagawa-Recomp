@@ -112,9 +112,9 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
-- **The question** "Tell me when a newer version is out?" (#5840) is asked once. Desktop setup asks it in its UPDATES
-  step. A player whom the setup has not asked gets it on the library, after the nickname prompt, but never in the run
-  that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
+- **The question** "Tell me when a newer version is out?" (#5840) is asked once. Setup asks it in its UPDATES
+  step. Otherwise it waits for a game in the library. Bundled demos do not count. It opens with the library,
+  after any nickname prompt, and never in the run that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
   Settings." Yes turns Check at start on and checks right away. No, Back and closing the window leave it off. Nothing
   connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
@@ -247,7 +247,7 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   Windows, the only system with achievements so far, the **Add to Steam** page says so, and so does the log of each such start with **Achievements** on,
   except for a game that can't have any with **Play** either
   ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
-- **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
+- **Settings > Online and developer** on Windows has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists what is sent:
   the user name and its token, the password once at sign-in, the game hash, the unlocks, the Rich Presence text
   and the user agent (**What is sent** below gives every field of each request). The player's requests go to `https://retroachievements.org/dorequest.php` over the existing
@@ -451,9 +451,8 @@ Built for v0.0.2: browser links, with no network call from the player.
 - **See existing reports** opens the same category searched for the disc ID.
 - **Known causes.** When the named boundary is in the player's table of known causes (`k_known_causes` in
   `src/player/player_state.c`), the card says "This is a known issue", links that issue, and shows Report as a
-  smaller button. Only open issues are listed. When an older package reports a recognized network stop
-  under issue #308, the reason and the known-issue link both use the issue number that stop maps to. The original
-  event in the log can still show the old number.
+  smaller button. The table links only open issues. The card and Copy details use the cause, ignoring any issue
+  number in the package log. Without a match, Report this game is the main button.
 - **Copy details** puts a longer report on the clipboard: the boundary, the last boot events, the renderer and
   the package check. The profile folder is shown as `~` and the user name as `<user>`; the folders below `~` stay
   readable, and any other drive, network or `/mnt/<letter>` path is `<path>`.
@@ -485,7 +484,7 @@ The plan below is the later in-player report.
 
 ## Online play
 
-Status: Experimental on every platform, opt-in ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
+Status: Experimental on every platform, opt-in,
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
 that says on without it is read as off. A consent card older than version 2 reads as off; version
@@ -503,7 +502,7 @@ game keeps the ID it started with), and the advanced **Port offset** (`online_pl
 default 10000).
 
 - **Android.** Choose a server from the list included with the app or enter its address.
-  Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
+  Android also downloads the live list only while Online play is on. Check the server on the card before you choose **TURN ON**.
   The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
   unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
   For a server on your home network, Android 17 and later ask you to allow Nearby

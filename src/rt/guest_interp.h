@@ -64,6 +64,9 @@ typedef struct SrGuestInterpCallBoundary {
     uint8_t redispatch;
 } SrGuestInterpCallBoundary;
 
+/* Installed by the dispatcher only while this thread has suspended calls. */
+extern void (*sr_interp_linked_call)(CpuState *s);
+
 /* The interpreter hands the live frame of the linked call `call` to the native body at
  * `target`, whose chain ends in that call's return (recomp.c). Returns 1 when that return
  * went somewhere other than the call's resume PC, a longjmp: the guest's $sp stands. */

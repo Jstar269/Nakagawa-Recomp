@@ -6,6 +6,8 @@ package io.github.jstar269.nakagawa;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -284,6 +286,10 @@ final class TitleLibrary {
         }
     }
 
+    // Only the title opens this file in its process. Closing any descriptor for it would
+    // drop the lock. The C shim replaces the pid file, so it cannot hold the lock (#6317).
+    private static FileLock sLaunchLock;
+
     /**
      * Records this process's {@code pid} in {@code pidFile} (NK_ANDROID_PID_FILE) and returns
      * null if the title may start. It may not when the launcher was asked to stop it before this
@@ -294,11 +300,28 @@ final class TitleLibrary {
      * the exception that kept it from being recorded.
      */
     static StartFailure recordStart(String pidFile, int pid, Consumer<Exception> failure) {
+        String base = pidFile.substring(0, pidFile.length() - "pid".length());
+        Path lock = Paths.get(base + "lock");
+        try {
+            if (sLaunchLock != null) throw new IOException("This process already holds a launch lock");
+            FileChannel channel = FileChannel.open(lock, StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+            try {
+                sLaunchLock = channel.tryLock();
+                if (sLaunchLock == null) throw new IOException("Another process holds the launch lock");
+            } finally {
+                if (sLaunchLock == null) channel.close();
+            }
+        } catch (IOException | SecurityException e) {
+            failure.accept(e);
+            return StartFailure.PROCESS;
+        }
         if (!writeStatus(pidFile, pid, null, failure)) return StartFailure.PROCESS;
-        File stop = new File(pidFile.substring(0, pidFile.length() - "pid".length()) + "stop");
+        File stop = new File(base + "stop");
         if (!stop.exists()) return null;
         stop.delete();
         new File(pidFile).delete();
+        lock.toFile().delete();
         return StartFailure.STOPPED;
     }
 

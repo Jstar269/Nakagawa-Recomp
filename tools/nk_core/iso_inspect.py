@@ -2826,7 +2826,7 @@ def _guest_modules_check(report: dict) -> dict:
         return {
             "code": "GUEST_MODULES", "status": "UNSUPPORTED",
             "message": f"Guest module discovery stopped: {discovery_error}",
-            "issues": [308],
+            "issues": [],
         }
     ready = report["ready"]
     total = report["total"]
@@ -2850,7 +2850,7 @@ def _guest_modules_check(report: dict) -> dict:
                 f"checks the disc; you can also place a decrypted {label} from your own "
                 f"copy in {module_dir}."
             ),
-            "issues": [308],
+            "issues": [],
         }
     return {
         "code": "GUEST_MODULES", "status": "UNSUPPORTED",
@@ -2858,7 +2858,7 @@ def _guest_modules_check(report: dict) -> dict:
             f"Guest modules: {ready} of {total} ready; {label} is not ready "
             f"({first['detail']}){more}. Supply decrypted modules at {module_dir}."
         ),
-        "issues": [308],
+        "issues": [],
     }
 
 
@@ -3236,7 +3236,7 @@ def inspect_compatibility_preflight(
         }
 
     if cfw_loader_detected and selected is None:
-        executable_check = {
+        executable_check: dict[str, Any] = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": (
                 "Custom-firmware-patched dump detected; EBOOT.OLD is the game executable "
@@ -3244,7 +3244,7 @@ def inspect_compatibility_preflight(
                 "titles/<DISC_ID>/decrypted/EBOOT.elf in user data. CFW dump intake is "
                 "in the works."
             ),
-            "issues": [308],
+            "issues": [],
         }
     elif selected == "BOOT.BIN":
         executable_check = {
@@ -3267,7 +3267,7 @@ def inspect_compatibility_preflight(
         }
     elif eboot_kind in user_decryptable_kinds and decrypted_elf is not None:
         executable_check = {
-            "code": "EXECUTABLE", "status": "UNSUPPORTED",
+            "code": "EXECUTABLE", "status": "UNSUPPORTED", "invalid": True,
             "message": (
                 f"Encrypted executable: {decrypted_elf} is invalid or not a usable MIPS ELF32; "
                 f"replace it with a valid decrypted EBOOT.elf and required PRXs at {module_dir}."
@@ -3278,36 +3278,36 @@ def inspect_compatibility_preflight(
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": encrypted_executable_message(module_dir),
-            "issues": [308],
+            "issues": [],
         }
     elif eboot_kind == "PSP_ENCRYPTED_CONTAINER":
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "Encrypted executable format is not supported yet; broader ISO-to-Play support is in the works.",
-            "issues": [308],
+            "issues": [],
         }
     elif eboot_kind == "EMPTY_OR_ZERO_FILLED":
         executable_check = {
-            "code": "EXECUTABLE", "status": "UNSUPPORTED",
+            "code": "EXECUTABLE", "status": "UNSUPPORTED", "invalid": True,
             "message": "EBOOT.BIN is empty or zero-filled and cannot be analyzed.", "issues": [],
         }
     elif eboot_kind == "SCE_WRAPPER":
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "~SCE wrapper could not be analyzed; broader ISO-to-Play support is in the works.",
-            "issues": [308],
+            "issues": [],
         }
     elif eboot_kind == "PBP":
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "PBP executable unpacking is not supported yet; broader ISO-to-Play support is in the works.",
-            "issues": [308],
+            "issues": [],
         }
     else:
         executable_check = {
             "code": "EXECUTABLE", "status": "UNSUPPORTED",
             "message": "Unknown or malformed executable; this game isn't supported yet.",
-            "issues": [308],
+            "issues": [],
         }
 
     package_dir = root / "packages" / metadata.disc_id
@@ -3319,7 +3319,7 @@ def inspect_compatibility_preflight(
         "code": "EXPERIMENTAL",
         "status": "IN_PROGRESS",
         "message": "Experimental: this game has not been verified. Compatibility is unknown. Verifying other games and starting any disc image aren't supported yet.",
-        "issues": [308],
+        "issues": [],
     } if is_experimental else None
 
     if is_experimental:
@@ -3327,7 +3327,7 @@ def inspect_compatibility_preflight(
             runtime_check = {
                 "code": "RUNTIME_PACKAGE", "status": "MISSING",
                 "message": "Experimental title runtime package is missing; build it from the library.",
-                "issues": [308],
+                "issues": [],
             }
         else:
             problem = _experimental_package_problem(
@@ -3340,13 +3340,13 @@ def inspect_compatibility_preflight(
                     f"Experimental title runtime package cannot be used. {problem} Rebuild it from the library."
                     if problem else "Experimental runtime package is present and matches the selected disc."
                 ),
-                "issues": [308] if problem else [],
+                "issues": [],
             }
     elif metadata.matched_profile is None:
         runtime_check = {
             "code": "RUNTIME_PACKAGE", "status": "UNSUPPORTED",
             "message": "This game isn't in Nakagawa's list of supported games yet.",
-            "issues": [308],
+            "issues": [],
         }
     elif package_cache.validate_package_cache(package_dir)[0]:
         runtime_check = {
@@ -3357,7 +3357,7 @@ def inspect_compatibility_preflight(
         runtime_check = {
             "code": "RUNTIME_PACKAGE", "status": "MISSING",
             "message": "Runtime package missing; build it from the library.",
-            "issues": [308],
+            "issues": [],
         }
 
     data_root_check: dict[str, object] | None = None
@@ -3393,7 +3393,7 @@ def inspect_compatibility_preflight(
                         "Add the game's data files before playing; broader ISO-to-play support "
                         "is coming later."
                     ),
-                    "issues": [308],
+                    "issues": [],
                 }
 
     from .fonts import inspect_font_cache, latin_index_states, own_font_count, slot_states
@@ -3402,7 +3402,7 @@ def inspect_compatibility_preflight(
     if font_status == "INVALID":
         fonts_check = {
             "code": "SYSTEM_FONTS", "status": "INVALID",
-            "message": font_message, "issues": [313],
+            "message": font_message, "issues": [],
         }
     else:
         # Per slot, as the player's preflight: an imported font, else the project font, else missing.
@@ -3421,12 +3421,12 @@ def inspect_compatibility_preflight(
             # Every font served; SYNTHETIC when one is a stand-in, not the user's own (#1300).
             fonts_check = {
                 "code": "SYSTEM_FONTS", "status": "OK" if exact else "SYNTHETIC",
-                "message": slot_message, "issues": [] if exact else [313],
+                "message": slot_message, "issues": [],
             }
         else:
             fonts_check = {
                 "code": "SYSTEM_FONTS", "status": "MISSING",
-                "message": slot_message, "issues": [313],
+                "message": slot_message, "issues": [],
             }
     audio_check = {
         "code": "AUDIO_OUTPUT", "status": "OK",
@@ -3451,7 +3451,7 @@ def inspect_compatibility_preflight(
                      "titles/<DISC_ID>/decrypted/EBOOT.elf in user data. CFW dump intake "
                      "is in the works."
             ),
-            "issues": [308],
+            "issues": [],
         })
     checks.append(executable_check)
     if modules_check is not None:

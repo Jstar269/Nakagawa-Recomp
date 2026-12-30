@@ -230,8 +230,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 # ---- app-smoke: the app itself on an emulator (#4972) ------------------------------------------
 
-APP_ID = "io.github.jstar269.nakagawa"
-LAUNCHER = f"{APP_ID}/{APP_ID}.LauncherActivity"
+APP_NAMESPACE = "io.github.jstar269.nakagawa"
+APP_ID = APP_NAMESPACE + (".nightly" if os.environ.get("NK_ANDROID_NIGHTLY") == "1" else "")
+LAUNCHER = f"{APP_ID}/{APP_NAMESPACE}.LauncherActivity"
 # The app's files folder and its external folder on the primary user, as the app names them.
 APP_FILES = PurePosixPath(f"/data/user/0/{APP_ID}/files")
 APP_EXTERNAL = PurePosixPath(f"/sdcard/Android/data/{APP_ID}/files")
@@ -568,7 +569,7 @@ class AppSmoke:
         for case in ("cancel", "unreadable", "revoked", "add"):
             self.call("logcat", "-b", "main", "-c")
             say(f"picker: {case}")
-            result = self.call("shell", f"am instrument -w -e scenario {case} {package}/{APP_ID}.PickerTest",
+            result = self.call("shell", f"am instrument -w -e scenario {case} {package}/{APP_NAMESPACE}.PickerTest",
                                timeout=START_SECONDS + IMPORT_SECONDS).decode("utf-8", "replace")
             (self.artifacts / f"{case}.txt").write_text(result, encoding="utf-8")
             self.step(case)

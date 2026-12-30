@@ -1222,7 +1222,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
         fprintf(stderr,
                 "GUEST_MODULE_LOAD_ADDRESS_COLLISION: %s: declared range "
                 "[0x%08x,0x%08x) is not free in the user partition; "
-                "refusing to relocate (#308)\n",
+                "refusing to relocate\n",
                 host_path, base, base + size);
     } else if (!sr_guest_span_writable(base, size)) {
         /* The reservation is already taken, so hand it straight back rather than
@@ -1251,7 +1251,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
         if (why) {
             free_block(alloc_uid);
             nk_guest_log("GUEST_MODULE_BOUNDARY: guest-module-variable-import-refused module=%s: "
-                            "variable import %s 0x%08x has %s (0x%08x); in the works (#704)\n",
+                            "variable import %s 0x%08x has %s (0x%08x)\n",
                     name, bad->library, bad->nid, why, bad_site);
             sr_prx_image_free(&img);
             return 0;
@@ -1339,7 +1339,7 @@ typedef struct {
 } GuestModuleLoadOption;
 
 static uint32_t guest_module_boundary(const char *boundary, const char *file, const char *detail) {
-    nk_guest_log("GUEST_MODULE_BOUNDARY: %s module=%s: %s; in the works (#704)\n",
+    nk_guest_log("GUEST_MODULE_BOUNDARY: %s module=%s: %s\n",
             boundary, file, detail);
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
 }
@@ -1364,13 +1364,13 @@ static uint32_t hle_libfont_startup_stop(const char *reason) {
                     "stops at %s\n", reason, HLE_LIBFONT_STARTUP_BOUNDARY);
     const char *path = getenv("SR_BOOT_EVENT_FILE");
     if (nk_shared_output_relayed_env()) {
-        nk_shared_relayed_stop(HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
+        nk_shared_relayed_stop(HLE_LIBFONT_STARTUP_BOUNDARY, 0u);
     } else if (path && path[0]) {
         FILE *events = fopen(path, "ab");
         if (events) {
             fprintf(events,
-                    "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-                    HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
+                    "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s\n",
+                    HLE_LIBFONT_STARTUP_BOUNDARY);
             fclose(events);
         }
     }
@@ -1546,7 +1546,7 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     if (!bytes && !unreadable) {
         if (required) {
             fprintf(stderr, "GUEST_MODULE_INPUT_MISSING: required module %s is absent from "
-                            "SR_MODULE_DIR; refusing load (#296)\n", file);
+                            "SR_MODULE_DIR; refusing load\n", file);
             return SCE_KERNEL_ERROR_NO_MEMORY;
         }
         /* An optional module that is not staged is served by host HLE, as an optional
@@ -2349,7 +2349,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
 
     if (!mod->start_entry_ran) {
         fprintf(stderr, "PRX_MODULE_HOST_SKIPPED_STOP: sceKernelStopModule uid=0x%x "
-                        "start entry was host-skipped; stop entry not called (#280)\n",
+                        "start entry was host-skipped; stop entry not called\n",
                 modid);
         mod->state = MODULE_STATE_STOPPED;
         return 0;
@@ -2373,7 +2373,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     }
     if (sr_lookup(mod->module_stop) == NULL) {
         fprintf(stderr, "PRX_MODULE_STOP_UNAVAILABLE: sceKernelStopModule uid=0x%x "
-                        "module_stop=0x%08x is untranslated; in the works (#280)\n",
+                        "module_stop=0x%08x is untranslated\n",
                 modid, mod->module_stop);
         return SCE_KERNEL_ERROR_CAN_NOT_STOP;
     }

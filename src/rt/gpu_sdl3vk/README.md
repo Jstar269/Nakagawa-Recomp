@@ -105,7 +105,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
   same stride may stand beside it. A wider stride stays on `ge.c`, and so does a depth stride (`zbw`, or
   the colour stride when `zbw` is 0) above 512, which no depth surface holds (`wide_stride`).
-  `wide-stride` in `gpu-coherence-selftest` compares the whole span.
+  `wide-stride` in `gpu-coherence-selftest` compares the whole span. A draw under a drawing region that
+  does not start at 0 (REGION1, #5717) stays on `ge.c` too, and counts as `wide_stride`: some of its
+  pixels land past the end of their row.
 - A framebuffer in main RAM is a target too (#3286), but only inside one `ge_run_list`. The guest's loads
   and stores of main RAM call no hook, and no guest code runs inside a run, so the run's end writes every
   RAM target back and gives it up (`hook_ram_release`), and the next run that draws there seeds it from

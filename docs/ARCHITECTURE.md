@@ -142,8 +142,8 @@ report is an optimizing IR or a production HST switch.
 `tests/fixtures/profile_zero`; each acceptance case names `profile-zero-e2e` as its
 proving gate and retains its declared evidence class. That gate drives both
 manifests through ProgramImage, analyzer/AOT package generation, and the headless
-production runtime. The fixtures cover the public source route only; broader
-title intake is tracked in [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+production runtime. The fixtures cover the public source route only. How far games
+get is in [`COMPATIBILITY.md`](COMPATIBILITY.md#whole-library).
 Generated output from a source-owned profile may be public in principle, but retail
 or private-input-derived AOT remains local, ignored, and outside publication.
 
@@ -970,6 +970,13 @@ of `$sp`, in generated code and in the interpreter alike. A link write replaces 
 in its destination register before the delay slot can read it. Where only some ways to such a move
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
 interpreter does, and the move is a load only when the way taken loaded it (#5961).
+
+With guest coroutines (#4937), a longjmp finds the smallest call entry `$sp` above the restored
+`$sp`, taking the innermost tie. A yield that leaves a body entered by `jalr` on another stack
+keeps its linked calls on the thread. Only the innermost saved PC and `$sp` together resume it.
+The interpreter runs each continuation in turn until the body returns or yields again. Reusing
+the stack top retires its old calls before the next lookup. A direct state refuses a thread
+with a `suspended-stack`.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still

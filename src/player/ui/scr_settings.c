@@ -3853,7 +3853,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     : NK_UI_STR(SETTINGS_UNAVAILABLE),
                 model->achievements_available
                     ? SCR_ACHIEVEMENTS_SENTENCE
-                    : SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE};
+                    : SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE(model->host)};
             if (model->achievements_enabled) {
                 rows[row_count++] = (WizardRow){SCR_ACHIEVEMENTS_ACCOUNT_NAME, account_value,
                                                 account_sentence};
@@ -4027,7 +4027,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 (void)scr_wizard_value_state(
                     ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS, SET_ID_TEXT + 0xF0u,
                     NK_UI_STR(SETTINGS_ACHIEVEMENTS), NK_UI_STR(SETTINGS_UNAVAILABLE),
-                    SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE,
+                    SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE(model->host),
                     false, true, false, inner - 32.0f, &column);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT);

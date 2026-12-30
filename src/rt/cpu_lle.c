@@ -278,7 +278,7 @@ static int sr_cpu_mtc0_safe_point(CpuState *s, uint32_t instr_pc) {
     if (s->in_delay_slot != 0u) {
         fprintf(stderr,
                 "SR_CPU_FATAL: mtc0 at 0x%08" PRIx32 " in a delay slot made an interrupt "
-                "deliverable; the delay-slot safe point is not modeled (issue #325)\n",
+                "deliverable; the delay-slot safe point is not modeled\n",
                 instr_pc);
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_CPU_FLOW, instr_pc,
                         s->cop0[SR_CP0_STATUS], SR_EXC_INT);

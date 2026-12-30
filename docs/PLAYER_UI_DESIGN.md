@@ -761,8 +761,8 @@ another card opens. PLAY of an installed build never asks, and no setting turns 
 Asked once (#5840; when it opens: [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The setup asks it in its
 UPDATES step: YES enables checks at startup and checks now, NO leaves them off, BACK returns to the previous step.
 A setup started later in the run that showed the welcome page, or while Go offline is on, leaves it out.
-A player whom the setup has not asked gets it over the library, but never in the run that showed the welcome page. There
-it has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
+Otherwise it waits for the first game, ignoring bundled demos. It opens with the library, without first showing
+the library alone. It has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
 ("Nakagawa checks GitHub when it starts. You can turn this off in Settings."), then YES (primary, the first focus) and
 NO. Back and closing the window are NO. Another view over the library takes the question down unanswered, and it comes
 back with the library. A press made before the card was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
@@ -1139,7 +1139,7 @@ lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the d
 an indeterminate bar and CANCEL. The card scrolls in a short window.
 
 A disc whose program files are encrypted, and that only needs decrypted copies the user makes from their own disc,
-is not a dead end ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Its pill reads NEEDS YOUR FILES
+is not a dead end. Its pill reads NEEDS YOUR FILES
 (`warning` triangle), the lead says the game needs files from the user's own disc, and a FILES TO ADD box takes the
 place of the check rows: one sentence that Nakagawa couldn't decrypt some files and can use decrypted copies, one row per
 file (NEEDED in `warning` or REPLACE in `error`, the file name to put in the folder in `DATA`, and "copy of" the disc
@@ -1623,7 +1623,7 @@ opens again.
 LOOK sets the library default, the game's Ace switch where available and text size.
 CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname
 and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes
-by an update question answered in this setup. Android can ask for build notifications instead during a build. PLAY shows
+by an update question answered in this setup. On the PLAY step Android can ask to show build notifications. PLAY shows
 progress, the ready game or how to build later.
 PLAY fades to the library over 0.45 seconds. The mark glides between the two top bars. Reduce motion
 keeps the cut. The build keeps running. Developer mode and PSP fonts live in Settings.
