@@ -13,7 +13,7 @@ that one listing. Nothing on this page is submitted by a workflow.
 | Where | Platform | What it needs from each release | Who does it |
 | --- | --- | --- | --- |
 | [GitHub Releases](https://github.com/Jstar269/Nakagawa-Recomp/releases) | Windows, Linux, Android | The release's assets, checked with `python tools/stage_install.py --check-assets` | The maintainer, at release |
-| [Obtainium](https://github.com/ImranR98/Obtainium) | Android | Exactly one `.apk` among the assets, a tag that matches the APK's version name, and the same signing certificate as every earlier release | Nothing: Obtainium reads the release itself |
+| [Obtainium](https://github.com/ImranR98/Obtainium) | Android | Exactly one `.apk` among the assets, a version name matching the tag (nightly builds use the title), and the same signing certificate as every earlier release | Nothing: Obtainium reads the release itself |
 
 ### Obtainium
 
@@ -32,10 +32,23 @@ that address, it opens the app's page instead
   leading `v`. A suffix such as `-beta` is not ignored.
 - **The same signing certificate every time.** Android refuses an update signed with another key
   ([Android signing](RELEASE_SIGNING.md)).
-- **Nightlies**: the [nightly dev builds](PREVIEW_RELEASE.md#nightly-dev-builds) are for Windows and Linux only. An
-  Android one ([#6302](https://github.com/Jstar269/Nakagawa-Recomp/issues/6302)) would be a separate track: a
-  Nightly's version name must match its tag exactly, and it needs its own application ID to install beside a
-  release.
+- **Nightlies** have a separate app ID and signing key. Once the owner sets up the
+  [nightly key](RELEASE_SIGNING.md#the-key-for-nightly-android-apps), the
+  [nightly dev builds](PREVIEW_RELEASE.md#nightly-dev-builds) include an arm64 APK alongside Windows and Linux.
+
+To follow **Nakagawa Nightly**, add the GitHub address above once the APK is available. Turn on **Include prereleases**
+and **Fallback to older releases**. Set **Filter release titles by regex** to `^nightly-[0-9]{8}-[0-9a-f]{7}$`.
+Choose **Version from release title** and match the installed app by **Version name**. Leave version extraction blank.
+For manual builds on the same day, turn off **Hide downgrades as updates** because commit IDs do not sort by time.
+
+The tag stays `nightly`. The title and APK version name both use `nightly-YYYYMMDD-abcdef0`, with the UTC date and
+first seven commit digits. A new build changes the title. After installation the names match, so the offer stops.
+The release date can stay the same when the page is edited, and using it disables installed version matching.
+
+In [Obtainium at 6d104b8](https://github.com/ImranR98/Obtainium/tree/6d104b8a485e03a9c6d9ef8b6986f55b5291cc2e/lib), see
+`app_sources/github.dart` lines 518-532, 653-675 and 739-743 (date, filter and title or tag),
+`providers/source_provider.dart` lines 287-298 (date as timestamp), `models/version_plan.dart` lines 161-186
+(installed matching) and `services/version_service.dart` lines 365-381 and 417-432 (matching and update offers).
 
 Joining Obtainium's own app directory (apps.obtainium.imranr.dev) is a pull request to that project's repository,
 so it is the maintainer's to make. A self-hosted Obtainium badge would be one new image file in this repository;

@@ -5,7 +5,7 @@
     <application>
         <provider
             android:name="io.github.jstar269.nakagawa.ExportProvider"
-            android:authorities="io.github.jstar269.nakagawa.test.exports"
+            android:authorities="${applicationId}.exports"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">
