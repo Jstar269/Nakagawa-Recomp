@@ -1464,6 +1464,8 @@ class LibrarySweepTests(unittest.TestCase):
         path = self.root / "previous.json"
         path.write_text(json.dumps(previous), encoding="utf-8")
         self.assertEqual(library_sweep._read_previous_public_aggregate(path), previous)
+        with self.assertRaisesRegex(ValueError, "blocker issue numbers are invalid"):
+            library_sweep._validate_public_aggregate(previous)
         current = library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1,
                                                   previous_aggregate=previous)
         self.assertEqual(current["top_blocker_classes"][0]["issue_numbers"], [])

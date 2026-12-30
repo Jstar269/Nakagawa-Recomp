@@ -1500,7 +1500,7 @@ _SAVE, _LOAD, _SWAP = 0x1400, 0x1500, 0x1600
 _RESUME, _BODY, _YIELD, _DEEP = 0x1100, 0x1200, 0x1300, 0x1340
 
 
-def _stack_coroutines(kind: str, *, above: bool = False) -> tuple[int, ...]:
+def _stack_coroutines(kind: str, *, above: bool = False, pc_read: int = 0) -> tuple[int, ...]:
     """Synthetic guest based on the project's #4937 Save/Load/Swap trace, not a PSP measurement.
 
     Each context holds parent and own register sets, then stack top, count and finishes.
@@ -1590,9 +1590,14 @@ def _stack_coroutines(kind: str, *, above: bool = False) -> tuple[int, ...]:
     at(_SAVE)
     words.extend([*save, _jr(_RA), _addiu(_V0, 0, 0)])
     at(_LOAD)
+    if pc_read:
+        words.append(pc_read)  # lw sp,0(a0) runs in the slot
     words.extend([*load, _jr(_RA), _addiu(_V0, 0, 1)])
     at(_SWAP)
     words.extend([*save, _addu(_A0, _A1, 0), *load, _jr(_RA), _addiu(_V0, 0, 2)])
+    if pc_read:
+        at(0x1800)
+        words.extend([_ori(_K0, 0, 0x55), _j(_YIELD + 20), _NOP])
     return _probe_program(words)
 
 
@@ -3909,10 +3914,16 @@ class GeneratedCallDepthTests(unittest.TestCase):
             else:
                 self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001388", output)
                 self.assertNotIn("CALLBACK returned", output)
-        for args in ((), ("--omit-aot=0x00001500",)):
-            _, [(_, output, _)] = self._probe(_stack_coroutines("stray", above=True), (16,), codegen_args=args)
-            self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001128", output)
-            self.assertIn("target was 0x00001800", output)
+        # pspautotests cpu_alu/branch_link_ra and cpu_branch2 cover link timing.
+        # Reading the PC with jal, bal or bgezall must leave the restored stack parked.
+        for pc_read in (0, _jal(_LOAD + 8), 0x04110001, 0x04130001):
+            words = _stack_coroutines("stray", above=True, pc_read=pc_read)
+            for args in ((), ("--omit-aot=0x00001500",)):
+                with self.subTest(pc_read=hex(pc_read), args=args):
+                    _, [(_, output, fields)] = self._probe(words, (16,), codegen_args=args)
+                    self.assertEqual((fields["fatal"], fields["saved"], fields["r26"]), (1, 1, 0), output)
+                    self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001128", output)
+                    self.assertIn("target was 0x00001800", output)
         _, [(rc, output, fields)] = self._probe(_stack_coroutines("reuse"), (16,))
         self.assertEqual((rc, fields["fatal"], fields["v0"], fields["saved"]), (0, 0, 1, 0), output)
 

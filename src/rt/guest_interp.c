@@ -2512,10 +2512,10 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * frame and this interpreted caller resumes at its link address. Handing
              * off through the loop-top AOT check below would return AOT_HANDOFF once
              * the callee returned and silently drop the rest of the interpreted
-             * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL
-             * to its own link: it writes the link register and continues at that address. */
-            const int jal_pc_read = (opcode >> 26) == 3u && transfer.target == pc + 8u;
-            const int linked_call = transfer.taken && transfer.link_register >= 0 && !jal_pc_read;
+             * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL or
+             * linking REGIMM branch to its own link address. It just reads the PC. */
+            const int link_pc_read = !transfer.computed && transfer.target == pc + 8u;
+            const int linked_call = transfer.taken && transfer.link_register >= 0 && !link_pc_read;
             if (linked_call && sr_lookup(transfer.target) &&
                 !sr_stale_block_is_stale(transfer.target)) {
                 const uint32_t resume_pc = pc + 8u;
@@ -2585,7 +2585,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 set_fault(fault, pc, opcode, transfer.target, 1);
                 return SR_GUEST_INTERP_RETURN_TARGET_MISMATCH;
             }
-            if (boundary && transfer.taken && transfer.link_register == 31 && !jal_pc_read &&
+            if (boundary && linked_call && transfer.link_register == 31 &&
                 pc + 8u == boundary->resume_pc) inline_site_calls++;
             /* A taken backward transfer is a yield point, as a loop edge of generated code is
              * (#5640): every loop that stays in this run takes one, so none can hold the CPU
