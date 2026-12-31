@@ -807,6 +807,11 @@ void sr_audio_replace_silent_queue(int ch, int frames, int hold) {
     }
 }
 
+void sr_audio_discard_channel(int ch) {
+    s_audio_sim_q[ch] = 0;
+    s_audio_sim_dry[ch] = 1;
+}
+
 int sr_audio_queued(int ch) {
     if (s_audio_sim_pull > 0 && ch >= 0 && ch < 9) {
         s_audio_queue_calls++;
@@ -35758,10 +35763,7 @@ static void test_audio_regular_contract_safety(void) {
  *   tests/audio/sceaudio/reserve.expected at ea71108f00933712c4662276261b39cd42249b1e (reference
  *   output recorded on a PSP; corroborative here) gives 7 for channels -9, -7, -2, -1 and
  *   0x80000000 with every channel free, and 0x80260005 once all eight are reserved.
- * - Partly occupied (the second block): the downward search order is
- *   PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
- *   Core/HLE/sceAudio.cpp, GetFreeChannel runs from PSP_AUDIO_CHANNEL_MAX - 1 down); reserve.expected
- *   records no such cell.
+ * - Partly occupied: PSP-HLE-AUDIO-CALLS-001 (captured) for -1, inferred for other negatives.
  * A game that reserves one channel with -1 and another by number then gets both. */
 static void test_audio_reserve_auto_channel_order(void) {
     CpuState cpu;
@@ -35785,7 +35787,7 @@ static void test_audio_reserve_auto_channel_order(void) {
            "recorded: AudioChReserve(-1) with all eight reserved returns 0x80260005");
     for (uint32_t ch = 0u; ch < 8u; ch++)
         (void)audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, ch, 0u, 0u);
-    /* PPSSPP-derived tier: the search order once some channels are held. */
+    /* audio-calls (captured) confirms -1 with some channels held. */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0xffffffffu, 1024u, 0u) == 7u,
            "AudioChReserve(-1) with every channel free takes channel 7, the highest");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
@@ -35900,6 +35902,7 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
     expect(s_contend_got[0] == AUDIO_CONTEND_BUSY && s_audio_push_calls == 1u,
            "contend: a second Output2 output is refused as busy and plays nothing");
     expect(s_contend_got[1] == 0x80268002u, "contend: Output2 is not released under a waiting thread");
+    expect(s_contend_got[2] == 0x80268002u, "#6289: SRC sees the Output2 waiter too");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
            "contend: Output2 releases after the wait");
 
@@ -35912,6 +35915,7 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
                    s_contend_got[0] == AUDIO_CONTEND_BUSY && s_audio_push_calls == 1u,
                "contend: a second SRC output is refused as busy and plays nothing");
         expect(s_contend_got[2] == 0x80268002u, "contend: SRC is not released under a waiting thread");
+        expect(s_contend_got[1] == 0x80268002u, "#6289: Output2 sees the SRC waiter too");
         /* The NULL output (#5800) waits as the channel's one thread too, and gives it back.
          * MUTANT: do not record it in audio_block_until_played -- the second one waits as well.
          * MUTANT: leave the record behind -- the output after it is refused as busy. */
@@ -35931,7 +35935,7 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
 
 /* A thread terminated while it waits in an output gives the channel back (#5649): its call never
  * returns, so without that the channel would answer busy for the rest of the run. Real threads on
- * the real scheduler. What a PSP does here is unmeasured.
+ * the real scheduler. The PSP keeps release busy (audio-calls, captured, #6289).
  *
  * MUTANT: drop the hle_audio_release_thread call in sr_hle_release_thread_resources -- the output
  *   after the termination is refused as busy.
@@ -36694,6 +36698,8 @@ static void test_audio_src_release_refuses_while_queued(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, 2u) == 0u &&
                audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x7fffu, AUDIO_CONTEND_BUF, 0u) == 64u,
            "SRC plays 64 samples");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80268002u,
+           "#6289: Output2 cannot release queued SRC");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80268002u &&
                audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 64u, 0u, 0u) == 0x80268002u,
            "SRC release with sound queued returns busy and keeps the slot");
@@ -36974,9 +36980,8 @@ static void test_audio_output2_calls_on_an_src_reservation(void) {
     reset_fixture();
 }
 
-/* The Output2/SRC blocking outputs accept volumes up to 0xFFFFF (PPSSPP-derived, unmeasured
- * on a PSP: hrydgard/ppsspp caa91b54b535 Core/HLE/sceAudio.cpp, "0xFFFFF, not 0xFFFF"), not
- * just up to the 0x8000 unity gain. A game that plays its
+/* PSP-HLE-AUDIO-CALLS-001 (captured) confirms Output2 and SRC accept
+ * volumes up to 0xFFFFF. A game that plays its
  * sound at 0xFFFF must get its block mixed, not 0x8026000B: a sound thread that ignores the
  * error never blocks and starves every lower-priority thread. Above the bound the call still
  * refuses and submits nothing; -1 is refused too, because the volume is compared unsigned.
@@ -37350,19 +37355,24 @@ static void test_audio_src_matches_the_measured_contract(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
            "and releases, leaving nothing reserved");
 
-    /* Releasing through the other API is unmeasured: it is refused, and the reservation stays. */
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 44100u, 2u) == 0u,
+    /* PSP-HLE-AUDIO-CALLS-001 (captured), PSPAutotests sceaudio/reserve.expected
+     * (49ed32cd). Check both directions, including the SRC converter. */
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 22050u, 2u) == 0u,
            "SRC reserves for the cross-API check");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80260008u,
-           "an Output2 release does not free an SRC reservation");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
-           "the SRC reservation survived and now releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, SRC_BUF, 0u) == 1024u &&
+               s_audio_push_frames == 2048, "Output2 uses the SRC rate");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+           "Output2 releases SRC");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "SRC is free after Output2 released it");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 512u, 0u, 0u) == 0u,
            "Output2 reserves for the other direction");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
-           "an SRC release does not free an Output2 reservation");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
-           "the Output2 reservation survived and now releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x8000u, SRC_BUF, 0u) == 512u &&
+               s_audio_push_frames == 512, "SRC plays Output2 at 44100 Hz");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "SRC releases Output2");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "Output2 is free after SRC released it");
 
     /* A 48000 Hz reservation is accepted and converted to the 44100 Hz mixer rate while the
      * guest-visible return stays in source frames. */
@@ -38039,6 +38049,7 @@ static void test_audio_host_hold_is_per_channel(void) {
         const uint32_t ch = i & 1u;
         (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, ch, 0x80008000u, AUDIO_SIM_BUF);
         const uint32_t rest = audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, ch, 0u, 0u);
+        if (i < 2u) expect(rest == (ch ? 256u : 192u), "only the output that starts the mixer loses 64 frames");
         if (rest > max_rest[ch]) max_rest[ch] = rest;
     }
     expect(s_audio_sim_pulls >= 400u, "the device pulled throughout the two-channel run");
@@ -38123,6 +38134,133 @@ static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
  * MUTANT: AUDIO_TAKEN_FRAMES is 0, or Output2 gets it too -- a first rest and a second wait differ. */
 static uint64_t s_one_block_us;
 static void audio_one_block_wait(uint32_t us) { s_vtime_us += us; s_one_block_us += us; }
+
+/* #6289, PSP-3000 audio-calls (boot 488, captured) and PSPAutotests 49ed32cd,
+ * tests/audio/blocking/{channels,contend,vaudio}.expected and sceaudio/output.expected. */
+static void test_audio_calls_6289(void) {
+    CpuState cpu;
+    AudioSimRun r;
+    const uint32_t vol = 0x8000u, buf = AUDIO_SIM_BUF;
+    audio_sim_begin(AUDIO_SIM_REGULAR, 4096u, 64, -1, 0u, &r);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 63u, 0u) == 0x80260003u,
+           "a taken channel wins over a bad length");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 1u) == 0x80260003u,
+           "a taken channel wins over a bad format");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x100000u, buf, 0u) == 0x8026000bu,
+           "Output2 checks volume before reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x100000u, buf, 0u) == 0x8026000bu,
+           "SRC checks volume before reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 16u, 64000u, 2u) == 0x80000104u,
+           "SRC checks length before rate");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 16u, 44100u, 4u) == 0x80000003u,
+           "SRC checks channels before length");
+    expect(audio_dispatch(&cpu, 0x8c1009b2u, 0u, vol, 0u) == 4096u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 4096u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 0u,
+           "a non-blocking NULL block counts only for RestLen");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 0u,
+           "release clears the NULL count");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0u, "Output2 reserves");
+    /* Preserve the existing isolation for cases outside blocking/vaudio.expected.
+     * No PSP evidence for Vaudio output on Output2 or a reserve refused by SRC. */
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_OUTPUT_BLOCKING, vol, buf, 0u) == 0x80260008u,
+           "Vaudio cannot play on Output2");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 16u, 0u, 0u) == 0x80000104u,
+           "Output2 checks length before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 16u, 44100u, 2u) == 0x80000104u,
+           "SRC checks length before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, 4u) == 0x80000003u,
+           "SRC checks channels before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 64000u, 2u) == 0x8026000au,
+           "SRC checks rate before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 64000u, 2u) == 0x8026000au,
+           "a bad rate does not claim Vaudio");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 16u, 44100u, 2u) == 0x80000104u,
+           "a bad length does not claim Vaudio");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0x80268002u,
+           "Output2 blocks Vaudio");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u, "Output2 releases");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0x80000021u,
+           "Vaudio remembers the refused reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_OUTPUT_BLOCKING, vol, buf, 0u) == 0x80260008u,
+           "the refused reservation cannot play");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "the refused reservation has no channel to release");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 44100u, 2u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0x80268002u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0u,
+           "only an Output2 refusal leaves Vaudio claimed here");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u, "Vaudio releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 256u, 48000u, 2u) == 0u,
+           "Vaudio releases idle Output2 (sceaudio/reserve.expected)");
+    audio_sim_end();
+
+    for (int model = 0; model <= 1; model++) {
+        audio_sim_begin(AUDIO_SIM_REGULAR, 4096u, 64, -1, 0u, &r);
+        s_det_clock = model;
+        expect(audio_oneshot(7u, 4096u, 0u, vol, vol, buf) == 7u, "one-shot starts on 7");
+        const uint32_t free_ch = audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 64u, 0u);
+        expect(free_ch == 6u, "automatic reserve skips a one-shot");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, free_ch, 0u, 0u) == 0u, "release automatic channel");
+        expect(audio_oneshot(7u, 64u, 0u, vol, vol, buf + 0x08000000u) == 0x80000103u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 7u, 0u, 0u) == 4032u,
+               "a refused replacement leaves the sound alone");
+        expect(audio_oneshot(7u, 64u, 0u, vol, vol, buf) == 7u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 7u, 0u, 0u) == 64u,
+               "the new one-shot replaces the rest of the old one");
+        expect(s_audio_sim_q[7] == 64, "the host keeps only the replacement");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 7u, 64u, 0u) == 7u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 7u, 0u, 0u) == 0u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 64u, 0u) == 6u,
+               "automatic reserve skips the released sound through its last 64 frames");
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+
+    audio_sim_begin(AUDIO_SIM_REGULAR, 2048u, 64, -1, 0u, &r);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 7u, 2048u, 0u) == 7u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 7u, vol, buf) == 2048u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 7u, 0u, 0u) == 0u,
+           "release while playing");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 2048u, 0u) == 6u,
+           "automatic reserve skips a released regular block");
+    audio_sim_advance(50000u);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 2048u, 0u) == 7u,
+           "automatic reserve takes the drained channel again");
+    audio_sim_end();
+
+    const uint32_t drains[] = {NID_SCE_AUDIO_OUTPUT_BLOCKING, 0x13f592bcu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING};
+    for (unsigned i = 0; i < 3u; i++) {
+        audio_sim_begin(i == 2 ? AUDIO_SIM_OUTPUT2 : AUDIO_SIM_REGULAR, 4096u, 0, -1, 0u, &r);
+        s_det_clock = 1;
+        sr_hle_test_audio_wait_hook(audio_one_block_wait);
+        audio_sim_outputs(1u, &r);
+        if (i == 2)
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80268002u,
+                   "SRC cannot release queued Output2");
+        const uint32_t got = audio_dispatch(&cpu, drains[i], i == 2 ? vol : 0u, i == 2 ? 0u : vol, 0u);
+        expect(got == (i == 2 ? 0u : 4096u) && s_audio_push_calls == 1u, "NULL adds no sound");
+        const uint64_t waited = sr_hle_test_audio_wait_total_us();
+        expect(waited >= 91000u && waited < 94000u && audio_sim_rest() == 0u,
+               i == 2 ? "Output2 drains" : i ? "panned output drains" : "regular output drains");
+        if (i != 2) {
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 4096u,
+                   "RestLen keeps one block after a drain");
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 0u,
+                   "RestLength sees silence after a drain");
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 0u, 2048u, 0u) == 0u &&
+                       audio_dispatch(&cpu, 0x8c1009b2u, 0u, vol, buf) == 2048u &&
+                       audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 2048u,
+                   "real output clears the drain count");
+        }
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+}
 
 static void test_audio_output_returns_with_one_block_left(void) {
     static const struct { AudioSimApi api; uint32_t frames, first; } cases[] = {
@@ -73808,6 +73946,51 @@ static int tk_at3_call(uint32_t id, uint32_t pos, uint32_t offset, uint32_t coun
     }
     return 1;
 }
+/* #6158, PSP-AT3-006, t-lower and t-raise. Compare each request through frame 9
+ * with a run that keeps the old count. The count itself changes at once. */
+static void test_at3_loop_requests_6158(void) {
+    tks_reset();
+    TksTrack t = tks_build(1u, 2u, 1024u, 0u, 4096, 8191);
+    t.size = t.data + 14u * t.align;
+    t.samples = 12000u;
+    MEM_W32(TK_FILE + 4u, t.size - 8u);
+    MEM_W32(TK_FILE + 60u, t.samples);
+    MEM_W32(TK_FILE + t.data - 4u, 14u * t.align);
+    for (int before = 0; before <= 1; before++) {
+        uint32_t requests[4][3];
+        for (int change = 0; change <= 1; change++) {
+            const uint32_t id = tk_open(t.data + 8u * t.align);
+            uint32_t pos = 0u, heard = 0u;
+            int loops = before;
+            expect(id < 8u && tks_reference(&t, 0u) &&
+                       tk_call(TK_SECOND_SET, id, TK_FILE + t.data + 10u * t.align, 3u * t.align, 0u) == 0u &&
+                       tk_call(TK_SET_LOOP, id, before, 0u, 0u) == 0u &&
+                       tks_play(id, &t, &pos, &loops, 5u, &heard), "#6158: play five frames");
+            if (change) {
+                loops = 1 - before;
+                expect(tk_call(TK_SET_LOOP, id, loops, 0u, 0u) == 0u &&
+                           tk_word(0xfaa4f89bu /* GetLoopStatus */, id) == (uint32_t)loops,
+                       "#6158: the new loop count is visible");
+            }
+            int same = 1;
+            for (unsigned i = 0; i < 4u; i++) {
+                expect(tk_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u,
+                       "#6158: read the next request");
+                for (unsigned k = 0; k < 3u; k++) {
+                    if (!change) requests[i][k] = MEM_R32(TK_OUT + k * 4u);
+                    else if (requests[i][k] != MEM_R32(TK_OUT + k * 4u)) same = 0;
+                }
+                expect(tks_play(id, &t, &pos, &loops, 1u, &heard), "#6158: play through the loop end");
+            }
+            expect(same, before ? "#6158: lowering keeps the loop requests" : "#6158: raising keeps the trailer requests");
+            expect(tks_play(id, &t, &pos, &loops, 14u, &heard) && pos == t.samples &&
+                       heard == t.samples + (change ? 1 - before : before) * (9u * 1024u - 69u - 4096u),
+                   "#6158: play the new number of loops and the trailer");
+            tk_close(id);
+        }
+    }
+}
+
 /* Maintainer report, boot 462. Applying the same frame rule to a ring is inferred. */
 static void test_at3_refusals(void) {
     tks_reset();
@@ -74783,6 +74966,32 @@ static void test_at3_set_data_delay_2048_1096(void) {
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
+/* #6158: PSP-AT3-005 boot 482 did not establish ATRAC3+ offsets. These
+ * checks cover the diagnostic only, without assuming a PSP return code. */
+static void test_at3plus_unknown_fact_6158(void) {
+    tks_reset();
+    sr_hle_test_atrac_refusals_reset();
+    const uint32_t sizes[] = {8u, 12u, 0u, 4u, 12u};
+    for (unsigned i = 0; i < 5u; i++) {
+        const uint32_t bytes = sizes[i], data = bytes ? 80u + bytes : 72u;
+        const uint32_t size = tk_build_at3p(2048u);
+        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+        memmove(f + data, f + 88u, size - 88u);
+        if (bytes) fixture_wr32(f + 76u, bytes);
+        if (bytes == 12u) fixture_wr32(f + 88u, i == 4u ? 1024u : 2048u);
+        fixture_wr32(f + 4u, size - 88u + data - 8u);
+        FILE *capture = NULL;
+        int saved = -1;
+        char log[1024] = "";
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+        tk_close(tk_open(size - 88u + data));
+        tk_close(tk_open(size - 88u + data));
+        if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+        expect(capturing && count_occurrences(log, "ATRAC3PLUS_FACT_UNMEASURED") == (i >= 2u),
+               "#6158: name each unknown ATRAC3+ header once");
+    }
+}
+
 /* headerfields.expected and getsoundsample.expected of hrydgard/pspautotests
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (tests/audio/atrac), recorded on a PSP: which fact chunks the
  * Set calls take, and the end sample sceAtracGetSoundSample then gives. The tracks have that file's frame
@@ -74826,7 +75035,7 @@ static void test_atrac_fact_fit_3703(void) {
                 expect(ok, what);
             }
         }
-        /* at3-starts skipped ATRAC3+. Keep its unmeasured 12-byte case unchanged. */
+        /* at3-starts boot 482 refused the synthetic ATRAC3+ frames before playback. */
         const uint32_t overrun = frames * spf;
         td1096_build_at3_frames(TRACK, tag, frames, overrun, 0x400u);
         uint8_t *track = &g_mem[TRACK - 0x08000000u];
@@ -116708,6 +116917,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_guest_reset_frees_a_waiting_channel();
     test_audio_regular_output_refuses_bad_channels();
     test_audio_oneshot_output();
+    test_audio_calls_6289();
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_channel_volume_and_plain_output();
     test_audio_output_panned_blocking_unreserved_channel();
@@ -117049,6 +117259,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_seek_and_loop_sound_5634();
     test_at3_data_runs_out_5432();
     test_at3_loop_count_change_5634();
+    test_at3_loop_requests_6158();
     test_at3_loop_and_seek_model_5634();
     test_at3_loop_fed_late_5634();
     test_atrac_loop_after_end_6158();
@@ -117066,6 +117277,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_every_loop_sample_5634();
     test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
+    test_at3plus_unknown_fact_6158();
     test_atrac_fact_fit_3703();
     test_atrac_set_entry_points_1379();
     test_atrac_mout_unreadable_track_5930();

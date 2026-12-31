@@ -2607,6 +2607,11 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `sceAudioSRCChReserve` | 4 channels `0x80000003`, any other number than 2 `0x80000104`; the samples as Output2; the rates 44101 and 64000 `0x8026000A`, 0 and 8000 are taken |
   | the two families on one output | `sceAudioSRCChRelease` ends an Output2 reservation, and the Output2 calls work on an SRC one |
 
+  #6289 also reports that automatic reserve skips playing channels. Output2 checks samples before busy,
+  and SRC checks four channels before a bad length. After a waiter dies the length and format stay busy too.
+  Nakagawa frees that waiter (#5649). The order of checks for a format change on an unreserved channel
+  playing a one-shot still needs a PSP run.
+
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -2786,6 +2791,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   | --- | --- | --- | --- |
   | `PSP-AT3-005` | `at3-starts-*` (boots 458 and 482) | where an ATRAC3plus track starts: `sceAtracSetData` refuses the probe's made-up silent frames with `0x80630002`; other start offsets; another console | MEASURED: 433 records and the done record, all PASS |
 
+  For ATRAC3plus, Nakagawa reports `ATRAC3PLUS_FACT_UNMEASURED` for a missing or four-byte fact chunk
+  and for different offsets in a twelve-byte chunk. These need frames a PSP accepts (#6158).
+
   What it establishes (#5634, #5685). Every sample of the ATRAC3 tracks was found in the reference play, and none
   differs. For every shape of the fact chunk, with D as the start offset of the file:
 
@@ -2835,8 +2843,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     refused with `0x80630011`. What follows the last pass comes from that buffer, wrong frames too.
   - #6158 names two more answers of this program. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
     track stays ended. A changed loop count never takes back what a streamed track has asked
-    for: the next places in the file stay as they were until the loop ends. Nakagawa answers
-    as the PSP does for the first, and not yet for the second (`atrac_refit_ring`).
+    for. Nakagawa keeps the file requests through the loop end (`t-lower` and `t-raise`).
+    The same rule for context writes, mono tracks and ATRAC3plus is inferred.
   - After a replacement returns `0x80630008`, the previous track is at position 0 and the
     next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
 - **PSP-3000 run of `ge-signal-handlers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 461, case

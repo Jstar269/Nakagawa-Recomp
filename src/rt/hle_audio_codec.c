@@ -135,8 +135,8 @@ static int atrac_loop_start(const Atrac *a) {
 /* Whether the last pass of a track that goes on after its loop end is in the ring or on its way once
  * `wraps` loop refills are queued: no loop comes after it. */
 static int atrac_last_pass(const Atrac *a, int wraps) {
-    return a->leadSamples && a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER && a->loopNum >= 0 &&
-           a->loopNum <= wraps;
+    return a->leadSamples && a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER && a->streamLoops >= 0 &&
+           a->streamLoops <= wraps;
 }
 /* Where the ring's file data ends once `wraps` loop refills are queued.  While a loop is still to
  * come, a track that goes on after its loop end is fed only up to that end (stream.expected).  A pass
@@ -253,6 +253,7 @@ static int atrac_piece_too_short(uint32_t buf, uint32_t size) {
     /* The next header is still to come, unless a broken chunk runs past the file. */
     return off + 8u > size && off + 8u <= file_end;
 }
+static unsigned s_at3plus_fact_noted;
 static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t capacity, uint32_t *refusal) {
     /* Scan the RIFF for "fmt " (frame size / blockAlign), "fact" (total samples),
      * "data" (frame payload offset) and "smpl" (loop points). The input is
@@ -279,7 +280,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
     uint16_t formatTag = 0;
     uint8_t at3Extradata[14] = {0};
     int hasFmt = 0, fact8 = 0;
-    uint32_t factOffset = 0;
+    uint32_t factOffset = 0, factBytes = 0;
     int factOffsetKnown = at3;
     int endSample = 0;
     int loopStartSample = -1, loopEndSample = -1;
@@ -301,6 +302,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
             uint32_t samples = MEM_R32(p + 8u);
             if (samples == 0u || samples > 0x7fffffffu) return 0;
             endSample = (int)samples;
+            factBytes = sz;
             fact8 = sz == 8u;
             factOffsetKnown = at3 || fact8 || (sz == 12u && MEM_R32(p + 12u) == MEM_R32(p + 16u));
             factOffset = sz >= 12u ? MEM_R32(p + 16u) : fact8 ? MEM_R32(p + 12u) : 0u;
@@ -362,6 +364,15 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
          * scan when the payload runs past them. */
         if (next > scan_end) break;
         off = next;
+    }
+    /* Boot 482 refused the probe's ATRAC3+ frames before it could measure
+     * these offsets. Keep the existing answers and name the gap (#6158). */
+    if (dataByteOffset && !factOffsetKnown) {
+        const unsigned kind = !factBytes ? 1u : factBytes == 4u ? 2u : factBytes == 12u ? 4u : 8u;
+        if (!(s_at3plus_fact_noted & kind)) {
+            s_at3plus_fact_noted |= kind;
+            fprintf(stderr, "ATRAC3PLUS_FACT_UNMEASURED: unknown start offset (%u fact bytes)\n", factBytes);
+        }
     }
     if ((at3 && !hasFmt) || (!at3 && !endSample)) return 0;
     if (dataByteOffset == 0u) return 0;   /* a whole file with nothing to play (atrac_piece_too_short) */
@@ -632,7 +643,7 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
     } else {
         (void)atrac_reset_decoder(a);
     }
-    a->posSample = a->loopNum = a->at3SkipApplied = 0;
+    a->posSample = a->loopNum = a->streamLoops = a->at3SkipApplied = 0;
     a->bufferPos = a->bufferValidBytes = a->bufferHeaderSize = 0;
     a->secondBuf = a->secondBufSize = a->sasToken = 0;
     a->at3FirstFramePending = 1;
@@ -870,6 +881,7 @@ static void atrac_loop_rewound(Atrac *a) {
             a->size = atrac_frame_offset(a, atrac_warm_frame(a, a->posSample));
         }
     }
+    a->streamLoops = a->loopNum;
     atrac_restart_warm_up(a);
 }
 /* Take back the last `bytes` bytes fed to the ring; the file goes on at `size` then. */
@@ -880,12 +892,9 @@ static void atrac_take_back(Atrac *a, uint32_t bytes, uint32_t size) {
     a->streamWindowQueued -= bytes;
     a->streamWindowWrite = (a->streamWindowWrite + a->streamWindowSize - bytes) % a->streamWindowSize;
 }
-/* The loop count changed after the ring was filled for the old one: what is not played next is taken
- * back, and the bytes that are come in its place.  A lower count leaves refills of loops that no
- * longer come, and what follows the loop end belongs there.  A higher one leaves the bytes after the
- * loop end, which are not played before the next loop.  UNMEASURED: a PSP plays what follows the
- * loop from the second buffer. */
+/* At a pass boundary, drop surplus refills or a trailer that will not play. */
 static void atrac_refit_ring(Atrac *a) {
+    a->streamLoops = a->loopNum;
     if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER || !a->streamWindow)
         return;
     if (a->loopNum >= 0 && a->loopNum < a->streamWraps) {
@@ -895,6 +904,13 @@ static void atrac_refit_ring(Atrac *a) {
     }
     const uint32_t end = atrac_feed_end(a, a->streamWraps);
     if (a->size > end && a->size - end <= a->bufferValidBytes) atrac_take_back(a, a->size - end, end);
+}
+/* PSP-AT3-006, t-lower and t-raise (#6158): while playing, the new count
+ * applies to playback at once but file requests keep their old course
+ * through the frame containing the loop end. Context writes are inferred. */
+static void atrac_set_loops(Atrac *a, int loops) {
+    a->loopNum = loops;
+    if (!a->posSample || a->posSample > a->loopEndSample) atrac_refit_ring(a);
 }
 /* Whether the file holds no further frame for the decoder to take (#5432).  Loop refills that wait
  * behind the file's last bytes are not part of this pass. */
@@ -1057,6 +1073,7 @@ static int atrac_refusal_first(uint32_t code) {
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_atrac_refusals_reset(void) {
     s_atrac_refusals_named_count = 0u;
+    s_at3plus_fact_noted = 0u;
     s_atrac_aa3_named = 0;
 }
 #endif
@@ -1303,10 +1320,7 @@ static int atrac_ctx_pull(Atrac *a, uint32_t id) {
         return 0;
     }
     const int loops = (int)MEM_R32(info + ATRAC_CTX_LOOP_NUM);
-    if (loops != a->loopNum) {
-        a->loopNum = loops;
-        atrac_refit_ring(a);
-    }
+    if (loops != a->loopNum) atrac_set_loops(a, loops);
     return 1;
 }
 static Atrac *atrac_of(uint32_t id) {
@@ -1414,6 +1428,7 @@ static uint32_t atrac_set_existing(uint32_t id, uint32_t buf, uint32_t readSize,
                     a->bufferPos = a->bufferValidBytes = a->bufferHeaderSize = 0;
                 }
                 a->streamWraps = 0;
+                a->streamLoops = a->loopNum;
                 (void)atrac_stream_window_init(a);
             }
         }
@@ -1840,6 +1855,8 @@ static uint32_t atrac_decode_data(CpuState *s) {
         if ((a->leadSamples || a->codecType == ATRAC_CODEC_AT3) &&
             a->posSample - a->at3SkipApplied < a->endSample && atrac_data_used_up(a))
             atrac_end_early(a);
+        if (a->streamLoops != a->loopNum && a->posSample > a->loopEndSample)
+            atrac_refit_ring(a);
         played_to = a->posSample;
         /* The loop end rewinds only while loops remain (loopNum != 0), in every buffer state, so
          * a play-once track with a loop chunk reaches its end and a looped linear track does
@@ -2158,8 +2175,7 @@ static uint32_t h_AtracSetLoopNum(CpuState *s) {
         }
         return ATRAC_ERROR_NO_LOOP_INFORMATION;
     }
-    a->loopNum = (int)A1;
-    atrac_refit_ring(a);
+    atrac_set_loops(a, (int)A1);
     atrac_ctx_push(a);
     return 0;
 }

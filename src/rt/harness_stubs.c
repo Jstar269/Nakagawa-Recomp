@@ -55,6 +55,7 @@ void gui_running_menu_frame(void) {}
 /* The HLE paces a virtual queue when the device reports -1. */
 int sr_audio_init(void) { fputs("audio: no host device\n", stderr); return -1; }
 int sr_audio_is_active(void) { return 0; }
+void sr_audio_discard_channel(int ch) { (void)ch; }
 int sr_audio_queued(int ch) { (void)ch; return -1; }
 int sr_audio_host_pull_frames(void) { return 0; }
 int sr_audio_played_dry(int ch) { (void)ch; return 0; }

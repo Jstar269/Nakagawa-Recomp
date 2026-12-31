@@ -1687,6 +1687,19 @@ int sr_audio_load_silent(void) {
     return 1;
 }
 
+/* A one-shot replaces even audible samples, including the limiter's tail. */
+void sr_audio_discard_channel(int ch) {
+    if (ch < 0 || ch >= SR_AUDIO_CHANNELS || s_audio_state != AUDIO_STATE_ACTIVE) return;
+    if (!SDL_ClearAudioStream(s_streams[ch])) {
+        fprintf(stderr, "audio: cannot replace sound on channel %d: %s\n", ch, SDL_GetError());
+        return;
+    }
+    sr_audio_shadow_sync(ch, 0u);
+    if (s_tpl_on) sr_audio_tpl_reset_channel(ch);
+    SDL_SetAtomicInt(&s_played_dry[ch], 1);
+    s_primed_frames[ch] = 0u;
+}
+
 /* Only automatic fast-forward calls this. Its entry proved the queues
  * silent, and it exits before accepting an audible block. */
 void sr_audio_replace_silent_queue(int ch, int frames, int hold) {
@@ -1931,6 +1944,11 @@ static void test_auto_load_keeps_dry_audio(void) {
     assert(sr_audio_played_dry(0) && sr_audio_load_silent());
     sr_audio_replace_silent_queue(0, 0, 0);
     assert(memcmp(&s_tpl[0], &pending, sizeof(pending)) == 0);
+    sr_audio_push(0, tone, 512, 0x8000, 0x8000);
+    sr_audio_push(1, tone, 512, 0x8000, 0x8000);
+    sr_audio_discard_channel(0);
+    assert(!sr_audio_load_pending_sound(0) && sr_audio_queued(0) == 0);
+    assert(sr_audio_queued(1) == 512);
 
     test_reset();
     assert(sr_audio_init() == 0 && SDL_PauseAudioDevice(s_device_id));

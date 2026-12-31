@@ -595,6 +595,7 @@ typedef struct {
     int riffTooSmall;             /* it claims more than the RIFF holds, there or not (#5930) */
     int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
     uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
+    int streamLoops;              /* loop count governing requests until the loop end */
     int streamWraps;              /* ring: loop refills queued and not yet reached */
     uint32_t streamWrapEnd;       /* ring: file offset the first queued loop refill follows */
     /* Host-side FIFO view of the same guest ring. The PSP stream may split one
