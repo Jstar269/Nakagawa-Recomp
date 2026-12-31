@@ -143,7 +143,7 @@ included; a pair of index samples counts as one.
 | `primitives/indices` | 7 | 7 | 7 |
 | `exact/planes` | 16 | 8 | 7 |
 | `exact/nearclip` | 16 | 6 | 6 |
-| `exact/transform` | 16 | 11 | 9 |
+| `exact/transform` | 16 | 11 | 11 |
 
 - `psp-depth-clip` also checks the seven 50 by 50 tiles of `primitives/indices.expected.bmp` on both renderers.
   Each CRC covers red, green and blue, starting at (5,5). The lines test index widths, unsigned index 255,
@@ -152,9 +152,9 @@ included; a pair of index samples counts as one.
   a sprite depth of 4659.5 is compared as 4659. They do not settle general matrix sums.
 - The software renderer steps depth and fog in floats and colours in fixed point; Vulkan leaves all three to the
   card.
-- With the measured products (#5832), software now matches `exact/transform` jobs 5 and 8. The remaining
+- With the measured products (#5832), both renderers now match `exact/transform` jobs 5 and 8. The remaining
   differences are `planes` 1, 4, 6, 9, 11–13 and 15, `nearclip` 1, 3, 5, 7, 9 and 11–15, and `transform` 1–4
-  and 11. The Vulkan counts on this page predate the change to shared setup.
+  and 11; on Vulkan `planes` 14 too.
 
 ### Textures
 

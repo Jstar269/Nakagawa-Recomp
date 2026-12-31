@@ -14028,9 +14028,16 @@ static float line_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : 
  * (PSP-GE-SAMPLE-001). Moving the origin to T + 0.5 - 0.5 * w puts every device sample of
  * pixel k inside that texel, so each guest pixel shows its PSP texel as a whole block and the
  * readback (the top-left device sample) returns it. An origin already on a texel edge does not
- * move. Any other mapping keeps its coordinates: its device samples fall where they are. */
+ * move. Any other mapping keeps its coordinates: its device samples fall where they are.
+ * A transform-mode corner lies on the sixteenth the PSP cuts it to (ge_corner_axis), so with a w other than 1 the sprite can be
+ * an eighth of a pixel wider or narrower than its texels. It counts as one texel per pixel when its last pixel shows it too. */
 static void sprite_nearest_axis(float *a, float *b, float span) {
-    const float w = (*b - *a) / span;
+    const float w = (*b - *a) / span, one = w < 0.0f ? -1.0f : 1.0f, texel = floorf(*a + 0.5f * w);
+    if (fabsf(w - one) * span <= 0.125f && floorf(*b - 0.5f * w) == texel + one * (span - 1.0f)) {
+        *a = w < 0.0f ? texel + 1.0f : texel;
+        *b = *a + one * span;
+        return;
+    }
     if (fabsf(fabsf(w) - 1.0f) > 1.0f / 1024.0f) return;
     const float origin = floorf(*a + 0.5f * w) + 0.5f - 0.5f * w;
     *b = origin + (*b - *a);
