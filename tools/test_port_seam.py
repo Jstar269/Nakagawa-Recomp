@@ -329,7 +329,9 @@ class PortRuntimeTests(PortFiles):
         self.assertEqual(driver.count("nk_port_run_start("), 1)
         call = driver.index("nk_port_run_start(")
         self.assertLess(driver.index("(void)sr_audio_init();"), call)
-        self.assertRegex(driver[call:], r"\A[^{]*\{\n            driver_run_teardown\(\);\n            return driver_run_end"
+        # A port that refuses ends the run there, on the thread that joined the MMCSS task (#4275).
+        self.assertRegex(driver[call:], r"\A[^{]*\{\n            sched_host_thread_end\(\);[^\n]*\n"
+                                        r"            driver_run_teardown\(\);\n            return driver_run_end"
                                         r"\(2, [^;]*;\n        \}\n#endif\n        for \(;;\) \{\n"
                                         r"            sr_driver_boot_event\(\"BOOT_EVENT phase=guest_start mode=scheduler")
 

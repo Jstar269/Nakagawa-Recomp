@@ -547,13 +547,15 @@ def synthetic_ready_package(
     supports_output_relay: bool = False,
     ace: bool = False,
     ad_hoc_play: int | None = None,
+    android_sdl: Path | None = None,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
 
     ``built_by`` names the Nakagawa the package records as its builder:
     ``"current"`` for this checkout, ``"v0.0.1"`` for the same checkout with
     v0.0.1's runtime sources, and None for no build identity at all (all-zero
-    tool digests and no planner digest), which the player does not judge."""
+    tool digests and no planner digest), which the player does not judge.
+    ``android_sdl`` is the app's libSDL3.so an Android package was linked with."""
     variant = f"{disc_id}-enhanced-fixture-60hz" if ace else disc_id
     package = runtime_root / "packages" / variant
     package.mkdir(parents=True)
@@ -643,6 +645,9 @@ def synthetic_ready_package(
         "runtime_abi_epoch": package_cache.RUNTIME_ABI_EPOCH,
         "runtime_source_digest": builder["runtime_source_digest"],
     }
+    if android_sdl is not None:
+        native_components["compiler_target"] = "aarch64-linux-android29"
+        native_components["sdl3_library_sha256"] = hashlib.sha256(android_sdl.read_bytes()).hexdigest()
     cache_key = {
         "schema_version": 2,
         "aot": {"digest": canonical_hash(aot_components), "components": aot_components},
@@ -16606,7 +16611,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     run, _, requests, _ = self.update_question_run(
                         "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x67000010 + choice}", "TOUCH_DOWN",
                         "TOUCH_UP", "WAIT_MS=800", *after, settings={"welcome_done": False},
-                        env_extra={"NK_UI_TEST_ANDROID_HOST": "1", "NK_UI_TEST_PAGE_TEXT": "1"})
+                        env_extra={"NK_UI_TEST_ANDROID_HOST": "1", "NK_UI_TEST_PAGE_TEXT": "1",
+                                   "NK_ANDROID_NATIVE_LIB_DIR": str(scratch)})
                     self.assertFalse(requests)
                     self.assertTrue(run["settings"]["welcome_done"])
                     return run
@@ -16617,9 +16623,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 demos = scratch / "demos"
                 (demos / "images").mkdir(parents=True)
                 source = b"synthetic demo executable"
+                sdl = scratch / "libSDL3.so"
+                sdl.write_bytes(b"synthetic app library")
                 for disc, title in (("TEST00007", "showcase-scene-v1"), ("TEST00008", "showcase-breakout-v1")):
                     synthetic_art_iso(demos / "images" / f"{disc}.iso", source_executable=source)
-                    synthetic_ready_package(demos, source, disc_id=disc, title_id=title)
+                    synthetic_ready_package(demos, source, disc_id=disc, title_id=title, android_sdl=sdl)
                 self.assertNotIn(self.TITLE_VIEW, self.screens(tap(2)))
                 opened = tap(1, "KEY_AC_BACK", "WAIT_MS=300")
                 self.assertEqual(self.screens(opened)[-2:], [self.TITLE_VIEW, self.LIBRARY_VIEW])

@@ -2010,6 +2010,7 @@ static uint32_t h_ExitGame(CpuState *s) {
     fputc('\n', stderr);
     fflush(stderr);
     sr_flight_exit(0u);
+    sched_host_thread_end();    /* as sr_run_end: the finalizers run outside the MMCSS task (#4275) */
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status("the game exited (sceKernelExitGame)", code);

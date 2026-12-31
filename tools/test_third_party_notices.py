@@ -611,7 +611,12 @@ _ASSET_COPIES = {
 }
 _CMAKE_SET = re.compile(r'\bset\((\w+)\s+"([^"]*)"\)')
 #: Copied files the project wrote itself.
-_PROJECT_ASSETS = frozenset({"assets/fonts/ui/manifest.json", "assets/redump/PROVENANCE.md"})
+_PROJECT_ASSETS = frozenset({
+    "assets/enhancements/ucus98701-60hz.json",
+    "assets/enhancements/ucus98744-60hz.json",
+    "assets/fonts/ui/manifest.json",
+    "assets/redump/PROVENANCE.md",
+})
 #: Copied folders whose upstream names no licence, so no SPDX identifier can be recorded, and the
 #: sentence of their PROVENANCE.md that says so. A maintainer decides on a new one.
 _ASSETS_WITHOUT_A_LICENCE = {"assets/redump/": "No page found states a licence for the datfiles."}

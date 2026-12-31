@@ -4632,12 +4632,19 @@ static bool package_validate_current_identity(
     const char *title_id,
     const char *selected_executable,
     const char *current_disc_version,
+    bool enhanced,
     const JsonNode *package_identity,
     char out_file_digest[65],
     char *error,
     size_t error_size
 ) {
     const JsonNode *package_disc = obj_get(package_identity, "disc");
+    if (enhanced && current_disc_version && *current_disc_version &&
+        nk_platform_host_kind() == NK_HOST_ANDROID &&
+        !package_string(obj_get(package_disc, "disc_version"), NULL)) {
+        snprintf(error, error_size, "The Ace build does not name its disc revision.");
+        return false;
+    }
     const JsonNode *package_disc_id = obj_get(package_disc, "id");
     if (package_disc_id->type == JSON_NULL) {
         out_file_digest[0] = '\0';
@@ -4878,6 +4885,20 @@ static bool package_validate_cache(const JsonNode *package,
         snprintf(error, error_size,
                  "package cache native key for an Android target names no sdl3_library_sha256 (the libSDL3.so it links); rebuild the package from the current inputs.");
         return false;
+    }
+    /* NakagawaHost names the APK's extracted libraries. A different SDL can break the link. */
+    const char *native_dir = getenv("NK_ANDROID_NATIVE_LIB_DIR");
+    if (nk_platform_host_kind() == NK_HOST_ANDROID && (!android || !native_dir || !*native_dir)) {
+        snprintf(error, error_size, "This build cannot be checked against this Android app.");
+        return false;
+    }
+    if (android && native_dir && *native_dir) {
+        char path[NK_MAX_PATH], actual[65];
+        if (!package_join_path(path, sizeof(path), native_dir, "libSDL3.so") ||
+            !package_hash_file(path, actual) || strcmp(actual, sdl3_library->u.str_val) != 0) {
+            snprintf(error, error_size, "The build does not match this app's libSDL3.so.");
+            return false;
+        }
     }
     if (!android && sdl3_library) {
         snprintf(error, error_size,
@@ -6149,7 +6170,9 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char package_path[NK_MAX_PATH * 2];
-    if (!package_variant_relative(normalized, enhancement_package_id,
+    /* The inbox carries one build per disc. Its metadata must still match the selected version. */
+    const char *folder_variant = comparison && comparison->staged ? NULL : enhancement_package_id;
+    if (!package_variant_relative(normalized, folder_variant,
                                   package_relative, sizeof(package_relative))) {
         if (reason && reason_size) snprintf(reason, reason_size,
             "The package folder name could not be formed.");
@@ -6324,7 +6347,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     char validated_identity_file_digest[65] = "";
     if (!package_validate_current_identity(
             user_data_root, normalized, title_id, selected_executable,
-            current_disc_version,
+            current_disc_version, enhanced,
             obj_get(package, "title_input_identity"),
             validated_identity_file_digest, parse_error, sizeof(parse_error)) ||
         strcmp(validated_identity_file_digest, current_identity_file_digest) != 0) {
@@ -6812,6 +6835,7 @@ static bool package_identity_replaceable(const char *root, const char *disc) {
  * replaces only when no installed package needs it (package_import_install_identity). */
 static PackageImportCheck package_import_check(
     const char *source_root, const char *user_data_root, const char *disc,
+    const NkGameEntry *game, NkAndroidDeclarationCheck check_declaration,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     NkSourceMediaCheck media_check, NkRuntimePackageInfo *info,
@@ -6819,10 +6843,18 @@ static PackageImportCheck package_import_check(
     char identity[NK_MAX_PATH * 2], relative[80], existing[NK_MAX_PATH * 2];
     char expected[65], actual[65];
     reason[0] = '\0';
-    if (validate_aot_package_with(source_root, disc, NULL, title_id, is_experimental,
+    const char *variant = game ? game->enhancement_package_id : NULL;
+    if (validate_aot_package_with(source_root, disc, variant, title_id, is_experimental,
             selected_executable, disc_version, iso_path, player_abi_version, media_check,
             info, snapshot, reason, reason_size) != NK_RUNTIME_PACKAGE_OK) {
         return PACKAGE_IMPORT_INVALID;
+    }
+    if (variant && variant[0]) {
+        const char *problem = check_declaration(user_data_root, game, info);
+        if (problem) {
+            snprintf(reason, reason_size, "%s", problem);
+            return PACKAGE_IMPORT_INVALID;
+        }
     }
     if (!package_import_is_arm64_library(info->executable_path)) {
         snprintf(reason, reason_size,
@@ -6927,17 +6959,15 @@ static void android_library_record(const char *disc, int record, char *out, size
 /* The installed side's metadata, whole or damaged: a missing or unreadable file is named
  * as missing rather than failing, so a damaged installed build still has a stamp to reuse
  * a result by, and a file that changes, goes or comes back still gives a new stamp. */
-static void android_installed_stamp(const char *base, const char *disc, NkSha256 *ctx) {
+static void android_installed_stamp(const char *base, const char *disc, const char *package,
+                                     NkSha256 *ctx) {
     static const uint8_t missing[] = "missing";
-    char package[NK_MAX_PATH * 2], relative[96], path[NK_MAX_PATH * 2], error[128];
+    char relative[96], path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
     PackageFileIdentity identity;
     JsonNode *manifest = NULL;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
-    bool have_package = package_join_path(package, sizeof(package), base, relative);
-    if (have_package &&
-        package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) &&
+    if (package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) &&
         package_file_identity(path, &identity) &&
         package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
         package_identity_update_file(ctx, NK_AOT_COMPLETION_MANIFEST, &identity);
@@ -7009,13 +7039,11 @@ static bool android_inbox_folder_denied(const char *folder, const char *name) {
  * Import stages it, so a file its record does not list is never looked at. The installed
  * side of an experimental game also reads its launch manifest when present, and the
  * library's profile (both are read by its launch validator whether listed or not). */
-static bool android_inbox_side_unreadable(const char *base, const char *disc, bool installed,
-                                          bool is_experimental) {
-    char package[NK_MAX_PATH * 2], relative[96], path[NK_MAX_PATH * 2], error[128];
+static bool android_inbox_side_unreadable(const char *base, const char *disc, const char *package,
+                                          bool installed, bool is_experimental) {
+    char relative[96], path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
-    if (!package_join_path(package, sizeof(package), base, relative)) return false;
     android_library_record(disc, 0, relative, sizeof(relative));
     bool unreadable = android_inbox_file_unreadable(package, NK_AOT_COMPLETION_MANIFEST) ||
                       android_inbox_file_unreadable(base, relative);
@@ -7043,7 +7071,7 @@ static bool android_inbox_side_unreadable(const char *base, const char *disc, bo
 }
 
 static bool android_inbox_inputs_unreadable(const char *inbox, const char *root,
-                                            const char *disc, const char *iso_path,
+                                            char paths[2][NK_MAX_PATH * 2], const char *disc, const char *iso_path,
                                             bool is_experimental) {
     bool image_unreadable = false;
     if (nk_platform_file_exists(iso_path)) {
@@ -7052,8 +7080,8 @@ static bool android_inbox_inputs_unreadable(const char *inbox, const char *root,
         if (image) fclose(image);
     }
     return image_unreadable ||
-           android_inbox_side_unreadable(root, disc, true, is_experimental) ||
-           android_inbox_side_unreadable(inbox, disc, false, is_experimental);
+           android_inbox_side_unreadable(root, disc, paths[0], true, is_experimental) ||
+           android_inbox_side_unreadable(inbox, disc, paths[1], false, is_experimental);
 }
 
 /* Everything a result depends on, by metadata (the inbox identity record by its bytes):
@@ -7061,6 +7089,7 @@ static bool android_inbox_inputs_unreadable(const char *inbox, const char *root,
  * disc image. False while the inbox tree is incomplete; `image_ok` is false when the
  * image's metadata could not be read, and such a stamp is never reused. */
 static bool android_inbox_stamp(const char *inbox, const char *root, const char *disc,
+                                const char *installed,
                                 const char *iso_path, char inbox_stamp[65], bool *image_ok,
                                 char out[65]) {
     PackageFileIdentity image;
@@ -7070,7 +7099,8 @@ static bool android_inbox_stamp(const char *inbox, const char *root, const char 
      * does; it never decides whether the two builds are the same. */
     nk_sha256_init(&ctx);
     nk_sha256_update(&ctx, (const uint8_t *)inbox_stamp, 64);
-    android_installed_stamp(root, disc, &ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)installed, strlen(installed) + 1u);
+    android_installed_stamp(root, disc, installed, &ctx);
     nk_sha256_update(&ctx, (const uint8_t *)iso_path, strlen(iso_path) + 1u);
     *image_ok = package_file_identity(iso_path, &image);
     if (*image_ok) package_identity_update_file(&ctx, "image", &image);
@@ -7105,13 +7135,11 @@ static int android_installed_json_equal(const char *package, const char *name,
 }
 
 static AndroidInstalledList android_installed_lists_build(
-    const char *root, const char *disc, const PackageComparisonSnapshot *inbox) {
-    char package[NK_MAX_PATH * 2], relative[32], path[NK_MAX_PATH * 2], error[128];
+    const char *package, const PackageComparisonSnapshot *inbox) {
+    char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
-    if (!package_join_path(package, sizeof(package), root, relative) ||
-        !package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+    if (!package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
         !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
         return ANDROID_INSTALLED_LISTS_UNREAD;
     JsonNode *completion = json_parse(text, length, error, sizeof(error));
@@ -7179,7 +7207,7 @@ static bool android_inbox_result_final(const NkAndroidInboxReport *report) {
 
 static bool android_record_path(const char *root, const char *folder, const char *disc,
                                 const char *suffix, char *out, size_t size) {
-    char relative[64];
+    char relative[64 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
     int written = snprintf(relative, sizeof(relative), "%s/%s.json%s", folder, disc, suffix);
     return written > 0 && (size_t)written < sizeof(relative) &&
            package_join_path(out, size, root, relative);
@@ -7222,12 +7250,15 @@ static bool android_record_names(const char *root, const char *records, const ch
 }
 
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
-    const char *inbox, const char *root, const char *disc_id,
-    const char *title_id, bool is_experimental, const char *selected_executable,
-    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    const char *inbox, const char *root, const NkGameEntry *game, uint32_t player_abi_version,
+    NkAndroidDeclarationCheck check_declaration,
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
-    char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
+    char disc[10], relative[32 + NK_MAX_ENHANCEMENT_PACKAGE_ID], paths[2][NK_MAX_PATH * 2];
+    char name[32 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    const char *variant = game->enhancement_package_id;
+    const char *iso_path = game->iso_path;
+    bool is_experimental = game->is_experimental;
     char inbox_before[65], inbox_after[65], stamp_after[65], reason[1024];
     char files[65], inbox_completion[65] = "";
     bool image_after = false;
@@ -7236,9 +7267,11 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     bool unreadable = false;
     const char *roots[] = {root, inbox};
     memset(out, 0, sizeof(*out));
-    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return out->result;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!check_declaration || !nk_manifest_normalize_disc_id(game->disc_id, disc) ||
+        !nk_title_manifest_package_dir_name(disc, variant, name, sizeof(name))) return out->result;
     for (size_t i = 0; i < 2; ++i) {
+        if (!package_variant_relative(disc, i ? NULL : variant, relative, sizeof(relative)))
+            return out->result;
         if (!package_join_path(paths[i], sizeof(paths[i]), roots[i], relative) ||
             nk_platform_path_missing(paths[i])) return out->result;
     }
@@ -7250,7 +7283,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         return out->result;
     }
     /* What a stopped removal left is no build to compare with: Import takes its place (#5924). */
-    if (nk_title_manifest_no_package(root, disc)) return out->result;
+    if (nk_title_manifest_no_variant(root, disc, variant)) return out->result;
     PackageComparisonSnapshot snapshots[2] = {0};
     NkRuntimePackageInfo packages[2];
     PackageImportCheck check;
@@ -7265,19 +7298,20 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
      * opened is a failed read, not a copy still arriving (#4498 round 4 L2). */
     if (!nk_platform_dir_exists(paths[1]) || package_path_is_symlink(paths[1]) ||
         !package_path_is_within(inbox, paths[1])) goto done;
-    if (!android_inbox_stamp(inbox, root, disc, iso_path, inbox_before, &out->stamp_ok,
+    if (!android_inbox_stamp(inbox, root, disc, paths[0], iso_path, inbox_before, &out->stamp_ok,
                              out->stamp)) {
         out->stamp_ok = false;
         /* Not the result the page shows: that result is obsolete. */
         if (rechecking) rechecking(cancel_user);
-        if (android_inbox_side_unreadable(inbox, disc, false, is_experimental))
+        if (android_inbox_side_unreadable(inbox, disc, paths[1], false, is_experimental))
             out->result = NK_ANDROID_INBOX_UNKNOWN;
         goto done;
     }
     /* A result is reused only once every file it was read from opens again: a reused
      * result never skips the readability check (#4498 round 4 M1). */
-    unreadable = android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental);
-    if (!unreadable && out->stamp_ok && previous && previous->stamp_ok &&
+    unreadable = android_inbox_inputs_unreadable(inbox, root, paths, disc, iso_path, is_experimental);
+    /* A local declaration or its symbol map can change independently of both packages. */
+    if (!variant[0] && !unreadable && out->stamp_ok && previous && previous->stamp_ok &&
         android_inbox_result_final(previous) && strcmp(previous->stamp, out->stamp) == 0) {
         *out = *previous;
         goto done;
@@ -7288,12 +7322,13 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     /* A file that is there but cannot be opened decides nothing: look again later. */
     if (unreadable) goto done;
     out->installed_plays = validate_aot_package_with(
-        root, disc, NULL, title_id, is_experimental, selected_executable, disc_version,
+        root, disc, variant, game->title_id, is_experimental, game->selected_executable, game->disc_version,
         iso_path, player_abi_version, NK_SOURCE_MEDIA_DISPLAY, &packages[0], &snapshots[0],
-        reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+        reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK &&
+        !check_declaration(root, game, &packages[0]);
     if (manifest_cancelled()) goto cancelled;
-    check = package_import_check(inbox, root, disc, title_id, is_experimental,
-        selected_executable, disc_version, iso_path, player_abi_version,
+    check = package_import_check(inbox, root, disc, game, check_declaration, game->title_id,
+        is_experimental, game->selected_executable, game->disc_version, iso_path, player_abi_version,
         NK_SOURCE_MEDIA_DISPLAY, &packages[1], &snapshots[1], reason, sizeof(reason));
     if (manifest_cancelled()) goto cancelled;
     if (check == PACKAGE_IMPORT_INVALID) {
@@ -7309,7 +7344,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
        another build: a lost record or file of the same build is no different build, and
        a record that cannot be read as a list proves no difference. */
     else {
-        AndroidInstalledList list = android_installed_lists_build(root, disc, &snapshots[1]);
+        AndroidInstalledList list = android_installed_lists_build(paths[0], &snapshots[1]);
         result = list == ANDROID_INSTALLED_LISTS_SAME ? NK_ANDROID_INBOX_SAME
                : list == ANDROID_INSTALLED_LISTS_OTHER ? NK_ANDROID_INBOX_DIFFERENT
                                                        : NK_ANDROID_INBOX_UNKNOWN;
@@ -7320,7 +7355,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
 #endif
     /* A result is published only while every input still has the stamp it started
      * with. A refused copy that changed while it was read is still arriving. */
-    if (!android_inbox_stamp(inbox, root, disc, iso_path, inbox_after, &image_after,
+    if (!android_inbox_stamp(inbox, root, disc, paths[0], iso_path, inbox_after, &image_after,
                              stamp_after) || strcmp(inbox_before, inbox_after) != 0) {
         out->result = check == PACKAGE_IMPORT_INVALID ? NK_ANDROID_INBOX_ARRIVING
                                                       : NK_ANDROID_INBOX_UNKNOWN;
@@ -7329,7 +7364,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     if (image_after != out->stamp_ok || strcmp(stamp_after, out->stamp) != 0 ||
         /* SAME offers Replace and play too when the installed build does not play (#5924). */
         ((result != NK_ANDROID_INBOX_SAME || !out->installed_plays) &&
-         android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental)) ||
+         android_inbox_inputs_unreadable(inbox, root, paths, disc, iso_path, is_experimental)) ||
         (check != PACKAGE_IMPORT_INVALID &&
          !package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) ||
         (out->installed_plays &&
@@ -7345,7 +7380,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
        is no older build but a damaged copy, and keeps its notice. */
     out->inbox_imported = out->installed_plays && inbox_completion[0] &&
                           strcmp(inbox_completion, packages[0].completion_digest) != 0 &&
-                          android_record_names(root, ANDROID_IMPORT_RECORDS, disc, inbox_completion);
+                          android_record_names(root, ANDROID_IMPORT_RECORDS, name, inbox_completion);
     goto done;
 cancelled:
 done:
@@ -7464,9 +7499,13 @@ static bool package_dir_leftover(const char *dir) {
 }
 
 bool nk_title_manifest_no_package(const char *root, const char *disc_id) {
-    char disc[10], relative[32], path[NK_MAX_PATH * 2];
-    if (!root || !*root || !nk_manifest_normalize_disc_id(disc_id, disc)) return false;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    return nk_title_manifest_no_variant(root, disc_id, NULL);
+}
+
+bool nk_title_manifest_no_variant(const char *root, const char *disc_id, const char *variant) {
+    char relative[32 + NK_MAX_ENHANCEMENT_PACKAGE_ID], path[NK_MAX_PATH * 2];
+    if (!root || !*root || !package_variant_relative(disc_id, variant, relative, sizeof(relative)))
+        return false;
     return package_join_path(path, sizeof(path), root, relative) &&
            (nk_platform_path_missing(path) || package_dir_leftover(path));
 }
@@ -8207,18 +8246,22 @@ static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    const NkGameEntry *game, NkAndroidDeclarationCheck check_declaration,
     bool replace, char *reason, size_t reason_size
 ) {
+    const char *variant = game ? game->enhancement_package_id : "";
+    char name[32 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
     const char *failure = "ANDROID_IMPORT_NO_BUILD: The Android package inbox or library disc is "
                           "unavailable.";
-    char disc[10], package_relative[32], identity_parent_relative[40], identity_relative[80];
+    char disc[10], package_relative[32 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    char identity_parent_relative[40], identity_relative[80];
     char target[NK_MAX_PATH * 2], target_identity[NK_MAX_PATH * 2];
     char packages[NK_MAX_PATH * 2], identity_parent[NK_MAX_PATH * 2];
     char source[NK_MAX_PATH * 2], staging[NK_MAX_PATH] = "";
     char staged_package[NK_MAX_PATH * 2], staged_identity[NK_MAX_PATH * 2];
     char inbox_stamp[65] = "";
     uint8_t nonce[8];
-    char leaf[40];
+    char leaf[40 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool created = false;
     AndroidImportLock lock;
     bool locked = false;
@@ -8235,6 +8278,8 @@ static bool android_package_install(
     if (!package_join_path(source, sizeof(source), inbox, package_relative) ||
         !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
         !package_path_is_within(inbox, source)) goto done;
+    if (!nk_title_manifest_package_dir_name(disc, variant, name, sizeof(name)) ||
+        !package_variant_relative(disc, variant, package_relative, sizeof(package_relative))) goto done;
     if (!android_inbox_tree_stamp(inbox, disc, inbox_stamp)) inbox_stamp[0] = '\0';
     failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     locked = android_import_lock(user_data_root, &lock);
@@ -8245,7 +8290,7 @@ static bool android_package_install(
     if (!package_join_path(target, sizeof(target), user_data_root, package_relative) ||
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
-                 : !nk_title_manifest_no_package(user_data_root, disc))) goto done;
+                 : !nk_title_manifest_no_variant(user_data_root, disc, variant))) goto done;
     if (is_experimental) snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
     failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
     if (!package_import_fits(source, inbox, identity_relative, user_data_root,
@@ -8253,9 +8298,10 @@ static bool android_package_install(
     failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     errno = 0; /* from here a full volume is named only by the step it stopped */
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
-    snprintf(leaf, sizeof(leaf), ANDROID_IMPORT_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x",
+    snprintf(leaf, sizeof(leaf), ANDROID_IMPORT_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x%s%s",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
-             (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+             (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7],
+             variant[0] ? "-" : "", variant);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
@@ -8273,7 +8319,8 @@ static bool android_package_install(
     char check_reason[1024];
     /* The title page's notice runs this same check on the inbox (#4498). */
     PackageImportCheck check = package_import_check(
-        staging, user_data_root, disc, title_id, is_experimental, selected_executable, disc_version,
+        staging, user_data_root, disc, game, check_declaration, title_id, is_experimental,
+        selected_executable, disc_version,
         iso_path, player_abi_version, NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason,
         sizeof(check_reason));
     if (check != PACKAGE_IMPORT_OK) {
@@ -8344,7 +8391,7 @@ static bool android_package_install(
     }
     /* The package is in place: a record that cannot be written only leaves the title page
        without it, which reads as before (#4942). */
-    if (!android_record_write(user_data_root, ANDROID_IMPORT_RECORDS, disc, info.completion_digest))
+    if (!android_record_write(user_data_root, ANDROID_IMPORT_RECORDS, name, info.completion_digest))
         fprintf(stderr, "[PLAYER] The Android package import record could not be written.\n");
     android_inbox_copy_remove(inbox, disc, info.completion_digest, inbox_stamp);
     if (reason && reason_size) reason[0] = '\0';
@@ -8367,7 +8414,7 @@ done:
 }
 
 typedef struct {
-    char (*names)[40];
+    char (*names)[40 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
     size_t count, capacity;
 } AndroidSettle;
 
@@ -8375,8 +8422,12 @@ static bool android_settle_name(const char *name, bool is_dir, void *ctx) {
     AndroidSettle *settle = ctx;
     static const char hex[] = "0123456789abcdef";
     const size_t prefix = sizeof(ANDROID_IMPORT_PREFIX) - 1u;
-    if (!is_dir || strlen(name) != prefix + 16u || strncmp(name, ANDROID_IMPORT_PREFIX, prefix) != 0 ||
+    if (!is_dir || strncmp(name, ANDROID_IMPORT_PREFIX, prefix) != 0 ||
         strspn(name + prefix, hex) != 16u) return true;
+    /* The suffix keeps recovery tied to the version moved aside, even after the new one moved in. */
+    const char *suffix = name + prefix + 16u;
+    if (*suffix && (*suffix != '-' || !nk_title_manifest_enhancement_variant_valid(suffix + 1)))
+        return true;
     if (settle->count == settle->capacity) {
         const size_t capacity = settle->capacity ? settle->capacity * 2u : 4u;
         void *grown = realloc(settle->names, capacity * sizeof(*settle->names));
@@ -8391,7 +8442,8 @@ static bool android_settle_name(const char *name, bool is_dir, void *ctx) {
 /* The build a replace had set aside in `staging` goes back when its game has none installed. The
  * game is the one folder in the staging's title-input-identities, which every import makes before
  * it moves anything. False when it is the only copy left and could not be put back. */
-static bool android_settle_replaced(const char *user_data_root, const char *staging) {
+static bool android_settle_replaced(const char *user_data_root, const char *staging, const char *variant) {
+    char name[32 + NK_MAX_ENHANCEMENT_PACKAGE_ID];
     char disc[10] = "", identities[NK_MAX_PATH * 2], replaced[NK_MAX_PATH * 2];
     char packages[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
     if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED)) return false;
@@ -8399,7 +8451,8 @@ static bool android_settle_replaced(const char *user_data_root, const char *stag
     if (!package_join_path(identities, sizeof(identities), staging, "title-input-identities") ||
         !nk_platform_list_dir(identities, android_settle_disc, disc) || !disc[0] ||
         !package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
-        !package_join_path(target, sizeof(target), packages, disc)) return false;
+        !nk_title_manifest_package_dir_name(disc, variant, name, sizeof(name)) ||
+        !package_join_path(target, sizeof(target), packages, name)) return false;
     if (nk_platform_dir_exists(target)) return true;   /* a build is in: the old one goes */
     if (!nk_platform_path_missing(target) || !nk_platform_mkdir_p_private(packages) ||
         nk_rename_noreplace_utf8(replaced, target) != 0) return false;
@@ -8416,7 +8469,8 @@ void nk_title_manifest_settle_android_imports(const char *user_data_root) {
     for (size_t i = 0u; i < settle.count; ++i) {
         char staging[NK_MAX_PATH];
         if (!package_join_path(staging, sizeof(staging), user_data_root, settle.names[i])) continue;
-        if (!android_settle_replaced(user_data_root, staging))
+        const char *suffix = settle.names[i] + sizeof(ANDROID_IMPORT_PREFIX) - 1u + 16u;
+        if (!android_settle_replaced(user_data_root, staging, *suffix ? suffix + 1 : NULL))
             fprintf(stderr, "[PLAYER] Android package import: the old build in %s could not be put "
                             "back; it is kept there.\n", staging);
         else if (!android_staging_remove(staging))
@@ -8424,6 +8478,16 @@ void nk_title_manifest_settle_android_imports(const char *user_data_root) {
     }
     free(settle.names);
     android_import_unlock(&lock);
+}
+
+bool nk_title_manifest_install_android_package(
+    const char *inbox, const char *root, const NkGameEntry *game, uint32_t player_abi_version,
+    NkAndroidDeclarationCheck check, bool replace, char *reason, size_t reason_size) {
+    if (!game || !check || !memchr(game->enhancement_package_id, '\0', sizeof(game->enhancement_package_id)))
+        return false;
+    return android_package_install(inbox, root, game->disc_id, game->title_id, game->is_experimental,
+                                   game->selected_executable, game->disc_version, game->iso_path,
+                                   player_abi_version, game, check, replace, reason, reason_size);
 }
 
 bool nk_title_manifest_import_android_package(
@@ -8434,7 +8498,7 @@ bool nk_title_manifest_import_android_package(
 ) {
     return android_package_install(inbox, user_data_root, disc_id, title_id, is_experimental,
                                    selected_executable, disc_version, iso_path,
-                                   player_abi_version, false, reason, reason_size);
+                                   player_abi_version, NULL, NULL, false, reason, reason_size);
 }
 
 bool nk_title_manifest_replace_android_package(
@@ -8445,7 +8509,7 @@ bool nk_title_manifest_replace_android_package(
 ) {
     return android_package_install(inbox, user_data_root, disc_id, title_id, is_experimental,
                                    selected_executable, disc_version, iso_path,
-                                   player_abi_version, true, reason, reason_size);
+                                   player_abi_version, NULL, NULL, true, reason, reason_size);
 }
 
 /* -----------------------------------------------------------------------------
