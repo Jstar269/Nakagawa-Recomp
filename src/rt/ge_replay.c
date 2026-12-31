@@ -176,7 +176,6 @@ static void usage(const char *exe) {
 #define FBD_MAX_GAPS 8
 #define FBD_MAX_SIDE 1024u      /* scissor and transfer coordinates are 10 bits */
 #define FBD_DEPTH_STRIDE 512u   /* ge.c's software depth buffer: 272 rows of 512 */
-#define FBD_DEPTH_ROWS 272u
 #define FBD_RASTER_W 512u       /* the widest target either renderer draws (ge.c raster_columns) */
 #define FBD_RASTER_H 272u       /* ge.c rasterizes rows 0..271 (the scissor clamp in tri, */
                                 /* sprite and the clear fill) */
@@ -280,16 +279,18 @@ static void fbd_add_region(FbdRun *run, int kind, uint32_t base, uint32_t stride
     run->regions[run->nregions++] = r;
 }
 
-/* The compared extent of each region: all it needs, except depth past ge.c's 272 rows and rows
- * outside guest memory, each recorded as a gap. */
+/* Compare materialized guest memory, including depth words past the cached rows. */
 static void fbd_finalize(FbdRun *run) {
     for (int i = 0; i < run->nregions; i++) {
         FbdRegion *r = &run->regions[i];
         uint32_t rows = r->need_h;
         const char *reason = NULL;
-        if (r->kind == FBD_KIND_DEPTH && rows > FBD_DEPTH_ROWS) { rows = FBD_DEPTH_ROWS; reason = "depth-rows"; }
         const uint32_t bpp = fbd_bpp(r);
-        while (rows && !sr_inrange_n(r->base, ((rows - 1u) * r->stride + r->need_w) * bpp)) {
+        const uint32_t end = SR_VRAM_CPU_BASE + 0x00200000u;
+        const int vram = r->kind != FBD_KIND_XFER && r->base >= SR_VRAM_CPU_BASE && r->base < end;
+        while (rows) {
+            const uint32_t span = ((rows - 1u) * r->stride + r->need_w) * bpp;
+            if (sr_inrange_n(r->base, span) && (!vram || span <= end - r->base)) break;
             rows--;
             reason = "memory";
         }
@@ -297,13 +298,6 @@ static void fbd_finalize(FbdRun *run) {
         r->rows = rows;
         if (reason) fbd_gap(run, r->kind, r->base, r->stride, r->need_w, r->need_h, r->width, rows, reason);
     }
-}
-
-/* The columns ge.c rasterizes on this target (ge.c's raster_columns): up to the stride's last
- * column, 512 at most. */
-static uint32_t fbd_raster_w(const GeState *st) {
-    const uint32_t stride = st->fbw ? st->fbw : 512u;
-    return stride < 512u ? stride : 512u;   /* ge.c's raster_columns (#2193) */
 }
 
 /* The scissor's extent from the buffer's origin: the pixels a draw can write. */
@@ -341,17 +335,14 @@ static int fbd_observer(void *ctx, unsigned long index, uint32_t op, uint32_t cm
                        need_w, need_h);
         return 0;
     }
-    /* Both renderers draw only inside the target's columns (fbd_raster_w: the stride, 512 at
-     * most) and 272 rows, so that is what a draw can write. A scissor past 512 columns or 272
-     * rows reaches pixels neither renderer has (their targets are 512x272) and whose PSP
-     * result is unmeasured: a gap, not a difference. */
-    const uint32_t raster_w = fbd_raster_w(st);
-    /* ge.c's strides: FBW 0 draws at 512, ZBW 0 at FBW and then 512 (zbuf_stride). */
+    /* fbd_add_region carries excess columns into rows at each buffer's stride.
+     * Beyond column 511 the ordinary raster rule is unmeasured.
+     * FBW 0 draws at 512, ZBW 0 at FBW and then 512 (zbuf_stride). */
     const uint32_t color_stride = st->fbw ? st->fbw : 512u;
     const uint32_t depth_stride = st->zbw ? st->zbw : color_stride;
     const uint32_t color_base = ge_fb_addr_of(st);
     const uint32_t scis_w = fbd_extent(st->scis_x2), scis_h = fbd_extent(st->scis_y2);
-    const uint32_t need_w = scis_w < raster_w ? scis_w : raster_w;
+    const uint32_t need_w = scis_w < FBD_RASTER_W ? scis_w : FBD_RASTER_W;
     const uint32_t need_h = scis_h < FBD_RASTER_H ? scis_h : FBD_RASTER_H;
     if (scis_w > FBD_RASTER_W || scis_h > FBD_RASTER_H)
         fbd_gap(run, FBD_KIND_COLOR, color_base, color_stride, scis_w, scis_h, need_w, need_h,
@@ -362,11 +353,8 @@ static int fbd_observer(void *ctx, unsigned long index, uint32_t op, uint32_t cm
     const int writes_depth = st->clear ? (st->clear_mode & 0x400u) != 0
                                        : st->ztest_enable && !st->zwrite_disable;
     if (writes_depth)
-        /* over the depth buffer's columns: ge.c writes a column past zbw into a later row's
-         * word (zbuf_write_px, PSP-GE-RASTER-004), so a draw on the last rows compared here can
-         * also write words below them, which this region does not compare */
         fbd_add_region(run, FBD_KIND_DEPTH, fbd_depth_base(st), depth_stride, st->fbfmt == 3u ? 3u : 0u,
-                       depth_stride < need_w ? depth_stride : need_w, need_h);
+                       need_w, need_h);
     if (st->blend_enable && !st->clear) run->blended = 1;
     return 0;
 }
@@ -941,6 +929,8 @@ static int fbd_self_check(void) {
         { 0x04600000u, 480u, 480u, 0x04000000u, 480u, 480u, 480u },   /* a mirror view */
         { 0x00044000u, 480u, 480u, 0x04044000u, 480u, 480u, 480u },   /* a 2 MiB-local offset */
         { 0x04000000u, 0u, 0u, 0x04000000u, 512u, 512u, 480u },       /* FBW 0, ZBW 0 */
+        { 0x04000000u, 256u, 512u, 0x04000000u, 256u, 512u, 480u },
+        { 0x04000000u, 512u, 256u, 0x04000000u, 512u, 256u, 256u },
         { 0x04000000u, 256u, 0u, 0x04000000u, 256u, 256u, 256u },     /* ZBW 0 under FBW 256 */
     };
     for (size_t i = 0; i < sizeof draws / sizeof draws[0]; i++) {
@@ -969,12 +959,13 @@ static int fbd_self_check(void) {
                    run.regions[1].stride == draws[i].depth_stride &&
                    fbd_addr(&run.regions[1], 16, 0) == 0x04002000u &&   /* PSP-GE-DEPTHMAP-001 */
                    run.regions[1].need_w == draws[i].depth_w, what);
+        fbd_finalize(&run);
+        FBD_EXPECT(!run.ngaps && run.regions[0].rows == (st.fbw == 256 ? 273u : 272u) &&
+                   run.regions[1].rows == (draws[i].depth_stride == 256 ? 273u : 272u), what);
         s_fbd_current = (unsigned long)-1;
     }
 
-    /* A compared pixel is the one a guest access to its address reaches: a transfer into the
-     * linear 0x044 view and a colour row that runs into the swizzled 0x042 view both land in
-     * physical VRAM, where ge.c's SR_HOST and MEM_W stores put them. */
+    /* The loader understands mirrors, but a draw may not carry into one. */
     const uint32_t xfer_px = 0x11223344u, color_px = 0x55667788u;
     memcpy(SR_HOST(0x04400010u), &xfer_px, 4);
     memcpy(SR_HOST(0x04200700u), &color_px, 4);
@@ -982,6 +973,12 @@ static int fbd_self_check(void) {
     FbdRegion edge = { FBD_KIND_COLOR, 0x041FFF00u, 512u, 3u, 8u, 2u, 8u, 2u };
     FBD_EXPECT(fbd_load(&xfer, 4u, 0u) == xfer_px, "a transfer through the 0x044 view is read where it landed");
     FBD_EXPECT(fbd_load(&edge, 0u, 1u) == color_px, "a colour row past 0x04200000 is read where it landed");
+    static FbdRun end;
+    fbd_add_region(&end, FBD_KIND_COLOR, 0x041ffc00u, 256, 3, 480, 1);
+    fbd_add_region(&end, FBD_KIND_DEPTH, 0x041ffe00u, 256, 0, 480, 1);
+    fbd_finalize(&end);
+    FBD_EXPECT(end.ngaps == 2 && end.regions[0].rows == 1 && end.regions[1].rows == 1,
+               "colour and depth stop at the end of VRAM");
 
     /* Each pass applies the fixture whatever depth layout the pass before it left: a ZBW past
      * 512 or a ZBP with bit 6 set, which ge.c refuses to draw with, is not the fixture's. */
@@ -1025,9 +1022,8 @@ static int fbd_self_check(void) {
  *   draw, lies right of x 480, in the stride's columns ge.c rasterizes too (#2193).
  * - "past": "wide" with the scissor to x 600, past the 512-pixel stride, where ge.c does not
  *   rasterize.
- * - "narrow": "wide"'s draws on a 256-stride target under a 480-pixel scissor. Both renderers
- *   stop at the stride (#2193), so draw 2 is cut at x 255 and draw 3 draws nothing; a column
- *   past the stride would land on the next row.
+ * - "narrow": a 480-pixel scissor on a 256 stride. Draw 2 crosses the stride.
+ *   Draw 3 lies wholly past it and lands in row 272 (PSP-GE-RASTER-002 indexing).
  * - "empty": a list with no draw.
  * - "many": 33 colour targets, one sprite each: one more than the tool compares.
  * - "deep": one sprite into a target of stride 1088, past the widest the tool compares.
@@ -1111,7 +1107,7 @@ static int fbd_write_synthetic(const char *path, const char *variant) {
         { 40, 40, 240, 200, 0, 0x800000FFu },               /* 1: red at alpha 0x80 ... */
         { 140, 100, 340, 240, 0, 0x8000FF00u },             /* ... and green over it, one PRIM */
     };
-    static const FbdSprite wide[4] = {
+    FbdSprite wide[4] = {
         { 0, 0, 512, 272, 0, 0xFF202020u },                 /* 0: clear colour */
         { 40, 40, 200, 160, 0, 0xFF0000E0u },               /* 1 */
         { 120, 100, 320, 220, 0, 0xFF00E000u },             /* 2 */
@@ -1204,6 +1200,7 @@ static int fbd_write_synthetic(const char *path, const char *variant) {
         sprites = wide; nsprites = 4; tail = past_tail;
         ntail = (unsigned)(sizeof past_tail / sizeof past_tail[0]);
     } else if (strcmp(variant, "narrow") == 0) {
+        wide[3] = (FbdSprite){ 256, 271, 480, 272, 0, 0xFFE00000u };
         sprites = wide; nsprites = 4; tail = narrow_tail;
         ntail = (unsigned)(sizeof narrow_tail / sizeof narrow_tail[0]);
     } else if (strcmp(variant, "stall") == 0) {

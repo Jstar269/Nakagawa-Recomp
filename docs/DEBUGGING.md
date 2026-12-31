@@ -3457,9 +3457,9 @@ What a game may still miss, and why:
   256 draws. A difference `src/rt/gpu_sdl3vk/README.md` allows (fixed-function blends within 2 LSB)
   is counted under its rule name (`rule=blend-2lsb`), and a frame with only those reports
   `result=RULE_ONLY`. Each buffer is compared over everything a draw can write there (the scissor,
-  or a transfer's rectangle). When a buffer cannot be compared in full (more than 32 buffers, a
-  stride past 1024, a scissor past 512 columns or 272 rows (both renderers draw up to the target's
-  stride, 512 at most, and compare that), depth past ge.c's 272 rows),
+  or a transfer's rectangle). Columns past the colour or depth stride extend the comparison into
+  later rows of that buffer. When a buffer cannot be compared in full (more than 32 buffers, a
+  stride past 1024, a scissor past 512 columns or 272 rows, or a draw that runs past VRAM),
   the tool prints `result=INCOMPLETE` with a
   `GE_FBD_UNCOMPARED` line per buffer and exits 5, and a capture with no draw is `result=NO_DRAWS`
   (exit 6): neither is ever `NO_DIFFERENCE`. A capture of a title is private, and so are its report

@@ -2910,10 +2910,8 @@ ge-thread-replay-selftest: ge-replay
 # overlap and nothing else. On the interlock path the capture must be NO_DIFFERENCE; a device
 # without the interlock refuses that path (sdl3vk prints the reason) and the leg is a SKIP.
 # The wide capture (a 512 scissor on a 512 stride) must compare clean, and so must the narrow one
-# (its draws on a 256 stride under a 480 scissor: both renderers stop at the stride, #2193). Then
-# fail-closed cells: a
-# scissor past 512 columns (the past capture: x2 600 on a 512 stride; both renderers draw up to
-# the stride, 512 at most), 33 targets
+# (a 480 scissor on a 256 stride reaches row 272, #6300). A scissor past 512 columns
+# (the past capture: x2 600 on a 512 stride), 33 targets
 # (one past the limit) and a stride past 1024 are INCOMPLETE (exit 5), and a capture with no
 # draw is NO_DRAWS (exit 6); none is ever NO_DIFFERENCE.
 # Before any of that, and with no Vulkan device: the stall capture (#3476), a list the runtime's
@@ -3089,7 +3087,7 @@ ge-first-bad-draw-selftest: ge-replay
 	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest narrow (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \
 	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the narrow capture (scissor 480 on a 256 stride) was not compared as NO_DIFFERENCE" >&2; exit 1; fi; \
-	echo "ge-first-bad-draw-selftest: the narrow capture is compared up to its stride, NO_DIFFERENCE"
+	echo "ge-first-bad-draw-selftest: the narrow capture includes row 272, NO_DIFFERENCE"
 	@log=$(GE_FBD_DIR)/stall-fbd.log; result=0; \
 	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --first-bad-draw --report $(GE_FBD_DIR)/stall-fbd > $$log 2>&1 || result=$$?; \
 	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest stall (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \
