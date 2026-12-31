@@ -3170,6 +3170,20 @@ VFPU_PREFIX_REST_ROWS = (
       for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1", *(("m",) if form in VFPU_PREFIX_REST[-7:] else ()))))
 _register_campaign_probe("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", VFPU_PREFIX_REST_ROWS)
 
+# Case 309. Branches give taken for each initial CC bit. Each arithmetic cell gives a quad and a checksum.
+_register_campaign_probe("vfpu-overlap", "PSP-VFPU-OVERLAP-001", {
+    "mtvc-bvt-6": 1,
+    **{f"{move}-{branch}-{gap}": 1 for move in ("mtvc", "mtv") for branch in ("bvt", "bvf") for gap in (3, 4, 5)},
+    "vrcp-p": 15, "vrcp-t": 25, "vdiv-p": 30, "vdiv-t": 50,
+    "vhtfm2": 20, "vhtfm3": 30, "vhtfm4": 35, "vqmul-q": 20,
+    **{f"pfx-{form}": 80 for form in ("vsub-s", "vsub-t", "vmul-s", "vmul-p", "vdiv-p")},
+    **{f"pfx-{form}": 50 for form in ("vmov-s", "vsat0-s", "vsat0-p", "vsat1-s")},
+    **{f"pfx-{form}": 80 for form in ("vmin-s", "vmax-p", "vslt-s", "vscmp-p")},
+    **{f"pfx-{form}": 10 for form in ("vscl-s", "vscl-t", "vmscl-p")},
+    **{f"pfx-vcmovf-{size}-{cc}": 80 for cc in (1, 6) for size in "sp"},
+    **{f"pfx-vcmov{tf}-{size}-{cc}": 80 for size in "spt" for tf in "tf" for cc in range(2, 6)},
+})
+
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
 # or sprite), filter and texture, one `-draw` record (the GE wait outcome, 7 words) and one
@@ -5282,7 +5296,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
                                    "vfpu-reserved-widths",
-                                   "vfpu-prefix-forms", "vfpu-prefix-widths", "vfpu-prefix-rest"})
+                                   "vfpu-prefix-forms", "vfpu-prefix-widths", "vfpu-prefix-rest", "vfpu-overlap"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (

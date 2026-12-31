@@ -59,6 +59,7 @@
 //     forms, for the forms no record had with a prefix, and for vcrsp.t and vqmul.q written over an operand.
 //   CASE=vfpu-prefix-rest (PSP-VFPU-PREFIX-004): what those two left open: vcmp, a lane from outside the width at .s
 //     and .p, a scalar in rows 1 to 3, forms of several steps written over an operand, vsbz.s and vlgb.s.
+//   CASE=vfpu-overlap (PSP-VFPU-OVERLAP-001): #326 branch timing, operand overlap and narrow prefixes.
 //   CASE=io-times (PSP-IO-TIMES-001): #6092 how long the Memory Stick and the flash take to answer; it
 //     writes one file of its own on the Memory Stick, reads it and removes it.
 //   CASE=null-code-registration (PSP-NULLCODE-001): #1375 entry $ra/$sp/$gp and ABI
@@ -90,8 +91,8 @@
 #include <string.h>
 
 PSP_MODULE_INFO("PSP_HLE_MEASURE", 0, 1, 0);
-#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 298 || PSP_ORACLE_CASE == 303 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 || PSP_ORACLE_CASE == 248
-/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, vfpu-prefix-widths, vfpu-prefix-rest, cpu-costs, cpu-loops and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
+#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 298 || PSP_ORACLE_CASE == 303 || PSP_ORACLE_CASE == 309 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 || PSP_ORACLE_CASE == 248
+/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, vfpu-prefix-widths, vfpu-prefix-rest, vfpu-overlap, cpu-costs, cpu-loops and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
    without the VFPU attribute the first VFPU instruction traps (probe.c's vfpu-compare case, measured). */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #else
@@ -125,6 +126,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_VFPU_PREFIX_FORMS 293
 #define HLE_CASE_VFPU_PREFIX_WIDTHS 298
 #define HLE_CASE_VFPU_PREFIX_REST 303
+#define HLE_CASE_VFPU_OVERLAP 309
 #define HLE_CASE_INTR_CAUSE 120
 #define HLE_CASE_CPU_EDGES 209
 #define HLE_CASE_INTR_ORDER 216
@@ -222,6 +224,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "vfpu-prefix-rest"
 #define HLE_TEST_ID "PSP-VFPU-PREFIX-004"
 #define HLE_LOG "host0:/vfpu_prefix_rest_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP
+#define HLE_CAMPAIGN_ID "vfpu-overlap"
+#define HLE_TEST_ID "PSP-VFPU-OVERLAP-001"
+#define HLE_LOG "host0:/vfpu_overlap_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_VFPU_RESERVED_WIDTHS
 #define HLE_CAMPAIGN_ID "vfpu-reserved-widths"
 #define HLE_TEST_ID "PSP-VFPU-RESERVED-001"
@@ -4759,7 +4765,7 @@ static int hle_run(void)
 
 #endif /* HLE_CASE_VFPU_RESERVED_WIDTHS */
 
-#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST || PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP
 
 /* #326 VFPU forms under vpfxs, vpfxt and vpfxd (PSP-VFPU-PREFIX-002), register-only: what each form that
    vfpu-prefix-state (182) left out does with a prefix; case 298 (PSP-VFPU-PREFIX-003) has the other widths of those
@@ -4789,6 +4795,7 @@ static int hle_run(void)
 #define PF_SETS 3u
 #define PF_CELLS 8u
 #define PF_CTL 12u              /* VFPU_PFXS, PFXT, PFXD, CC, RCX0 to 7 */
+#if PSP_ORACLE_CASE != HLE_CASE_VFPU_OVERLAP
 #define PF_VALUES 32u
 #if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
 #define PF_FORMS 66u
@@ -5061,6 +5068,8 @@ static const uint32_t s_pf_values[PF_VALUES] = {
     0x7fffffffu, 0xffffffffu, 0x7f800001u, 0xff800001u, 0x7f800100u, 0x7f812345u, 0x7fa00000u, 0xffaaaaaau,
 };
 
+#endif
+
 static const uint32_t s_pf_rcx[8] = {
     0x2468ace0u, 0x13579bdfu, 0x907f6e50u, 0xc4d5e6d8u, 0x3f800001u, 0x55555555u, 0x0f1e2d3cu, 0x7fc00000u,
 };
@@ -5091,6 +5100,184 @@ static void pf_cell(const uint32_t *in, uint32_t *out, uint32_t *ctl)
         : "t0", "t1", "memory");
 }
 
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP
+
+/* #326, case 309. pspautotests a9b26db vbranch_hazard.expected records the six-word control.
+   Result and out0 are taken (1) or fell through (0) for CC bit 0 initially clear and set.
+   mtvc flips it. mtv writes S000 instead. For bvt, 0,1 means old and 1,0 new. Reverse for bvf.
+   In src/rt/guest_interp.c sr_guest_interp_run_internal and tools/codegen.py _emit_conditional_branch,
+   use the observed age for mtvc. A change after mtv needs its own rule in _condition_delays.
+   Keep inconsistent pairs stopped. */
+#define OV_BRANCH(name, writer, gap, branch)                                      \
+    {                                                                             \
+        uint32_t taken[2];                                                        \
+        for (unsigned old = 0; old < 2u; old++) {                                 \
+            __asm__ volatile(                                                     \
+                ".set push\n\t.set noreorder\n\t"                                 \
+                "move $t0, %1\n\t.word 0x48e80083\n\t"                            \
+                "xori $t0, $t0, 1\n\t.rept 6\n\tnop\n\t.endr\n\t"                 \
+                ".word " #writer "\n\t.rept " #gap "\n\tnop\n\t.endr\n\t"         \
+                ".word " #branch "\n\tori %0, $zero, 1\n\tori %0, $zero, 0\n\t"   \
+                ".set pop\n\t"                                                    \
+                : "=r"(taken[old]) : "r"(old) : "t0", "memory");                  \
+        }                                                                         \
+        const int valid = gap != 6 || (taken[0] == 1 && taken[1] == 0);           \
+        hle_record(name, valid ? "PASS" : "FAIL", taken[0], taken + 1, 1u);       \
+        ok &= valid;                                                              \
+    }
+
+/* Each row tests the order in src/rt/vfpu_interp.c sr_vfpu_interp and tools/codegen.py.
+   A later read of a result identifies the earlier write. If neither direction feeds back,
+   snapshot the inputs. Otherwise follow the observed order in _ordered_lanes (vrcp, vdiv),
+   _vfpu_matrix_transform_effect or _vf_cross_lanes. See PSP-VFPU-PREFIX-003 and -004 for
+   the omitted vqmul D=S, D=T and partial S, and the quad vrcp and vdiv neighbours.
+   D=S first, then D=T where there is a T. For pairs cross C000 with R001 (D1 reads as
+   source 0), then C010 with R000 (D0 as source 1). Triples use C000 and C001 both ways,
+   then cross lanes 0 and 2. vdiv shifts S then T in each pair of directions.
+   vhtfm uses each column of M000 in turn, then crosses T (only 1/0 for vhtfm2,
+   whose T1 is implicit). vqmul crosses T at 1/0, 0/1, 2/0 and 3/0. Together the crossings separate
+   orders that a single in-place operation cannot distinguish. */
+static const struct {
+    const char *name;
+    unsigned count;  /* One opcode with count prefixes, or count opcodes with identity prefixes. */
+    uint32_t words[10];
+} s_ov_rows[] = {
+    {"vrcp-p", 3, {0xd0100080u, 0xd0102180u, 0xd0102081u}},
+    {"vrcp-t", 5, {0xd0108000u, 0xd010c000u, 0xd0108040u, 0xd010a200u, 0xd010a002u}},
+    {"vdiv-p", 6, {0x63840080u, 0x63840084u, 0x63842180u, 0x63842081u, 0x63a10480u, 0x63a00481u}},
+    {"vdiv-t", 10, {0x63848000u, 0x63848004u, 0x6384c000u, 0x63848040u, 0x63c08400u, 0x63808440u,
+                    0x6384a200u, 0x6384a002u, 0x63a28400u, 0x63a08402u}},
+    {"vhtfm2", 4, {0xf0840000u, 0xf0840004u, 0xf0840001u, 0xf0a10400u}},
+    {"vhtfm3", 6, {0xf1040080u, 0xf1040084u, 0xf1040081u, 0xf1040082u, 0xf1210480u, 0xf1200481u}},
+    {"vhtfm4", 7, {0xf1848000u, 0xf1848004u, 0xf1848001u, 0xf1848002u, 0xf1848003u, 0xf1a18400u, 0xf1a08401u}},
+    {"vqmul-q", 4, {0xf2a18480u, 0xf2a08481u, 0xf2a28480u, 0xf2a38480u}},
+    {"pfx-vsub-s", 16, {0x60840008u}},
+    {"pfx-vsub-t", 16, {0x60848008u}},
+    {"pfx-vmul-s", 16, {0x64040008u}},
+    {"pfx-vmul-p", 16, {0x64040088u}},
+    {"pfx-vdiv-p", 16, {0x63840088u}},
+    {"pfx-vmov-s", 10, {0xd0000008u}},
+    {"pfx-vsat0-s", 10, {0xd0040008u}},
+    {"pfx-vsat0-p", 10, {0xd0040088u}},
+    {"pfx-vsat1-s", 10, {0xd0050008u}},
+    {"pfx-vmin-s", 16, {0x6d040008u}},
+    {"pfx-vmax-p", 16, {0x6d840088u}},
+    {"pfx-vslt-s", 16, {0x6f840008u}},
+    {"pfx-vscmp-p", 16, {0x6e840088u}},
+    {"pfx-vscl-s", 2, {0x65040008u}},
+    {"pfx-vscl-t", 2, {0x65048008u}},
+    {"pfx-vmscl-p", 2, {0xf2040088u}},
+    {"pfx-vcmovf-s-1", 16, {0xd2a90008u}},
+    {"pfx-vcmovf-p-1", 16, {0xd2a90088u}},
+    {"pfx-vcmovf-s-6", 16, {0xd2ae0008u}},
+    {"pfx-vcmovf-p-6", 16, {0xd2ae0088u}},
+    {"pfx-vcmovt-s-2", 16, {0xd2a20008u}},
+    {"pfx-vcmovt-s-3", 16, {0xd2a30008u}},
+    {"pfx-vcmovt-s-4", 16, {0xd2a40008u}},
+    {"pfx-vcmovt-s-5", 16, {0xd2a50008u}},
+    {"pfx-vcmovf-s-2", 16, {0xd2aa0008u}},
+    {"pfx-vcmovf-s-3", 16, {0xd2ab0008u}},
+    {"pfx-vcmovf-s-4", 16, {0xd2ac0008u}},
+    {"pfx-vcmovf-s-5", 16, {0xd2ad0008u}},
+    {"pfx-vcmovt-p-2", 16, {0xd2a20088u}},
+    {"pfx-vcmovt-p-3", 16, {0xd2a30088u}},
+    {"pfx-vcmovt-p-4", 16, {0xd2a40088u}},
+    {"pfx-vcmovt-p-5", 16, {0xd2a50088u}},
+    {"pfx-vcmovf-p-2", 16, {0xd2aa0088u}},
+    {"pfx-vcmovf-p-3", 16, {0xd2ab0088u}},
+    {"pfx-vcmovf-p-4", 16, {0xd2ac0088u}},
+    {"pfx-vcmovf-p-5", 16, {0xd2ad0088u}},
+    {"pfx-vcmovt-t-2", 16, {0xd2a28008u}},
+    {"pfx-vcmovt-t-3", 16, {0xd2a38008u}},
+    {"pfx-vcmovt-t-4", 16, {0xd2a48008u}},
+    {"pfx-vcmovt-t-5", 16, {0xd2a58008u}},
+    {"pfx-vcmovf-t-2", 16, {0xd2aa8008u}},
+    {"pfx-vcmovf-t-3", 16, {0xd2ab8008u}},
+    {"pfx-vcmovf-t-4", 16, {0xd2ac8008u}},
+    {"pfx-vcmovf-t-5", 16, {0xd2ad8008u}},
+};
+
+/* The narrow gaps in docs/HARDWARE_ORACLE.md, VFPU prefixes pspautotests records.
+   S selects w, -w, -x, |x|, 1/2 in lane zero. D clamps to [0,1], [-1,1], masks x, masks w.
+   Then S swaps x and y. Binary forms repeat the six S tests on T. Scales only test w and -w with a negative
+   scalar and infinity respectively. A nonzero or signed zero from outside changes
+   src/rt/recomp.h sr_vfpu_zero_outside. Other source or mask differences change sr_vread
+   or sr_vwrite in src/rt/recomp.c, or sr_vfpu_interp and tools/codegen.py vfpu_effect
+   if only that form differs. A kept prefix changes eat_prefix and _EAT. */
+static const uint32_t s_ov_prefix[][3] = {
+    {0xe4, 0xe4, 0},
+    {0xe7, 0xe4, 0}, {0x100e7, 0xe4, 0}, {0x100e4, 0xe4, 0}, {0x1e4, 0xe4, 0}, {0x10e7, 0xe4, 0},
+    {0xe4, 0xe4, 0x55}, {0xe4, 0xe4, 0xff}, {0xe4, 0xe4, 0x100}, {0xe4, 0xe4, 0x800}, {0xe1, 0xe4, 0},
+    {0xe4, 0xe7, 0}, {0xe4, 0x100e7, 0}, {0xe4, 0x100e4, 0}, {0xe4, 0x1e4, 0}, {0xe4, 0x10e7, 0},
+    {0xe4, 0xe1, 0},
+};
+
+/* Four words of the destination column (including untouched lanes), then FNV over the
+   whole register image and the twelve controls, one xor and multiply per word. */
+static void ov_cell(uint32_t word, unsigned prefix, uint32_t *w)
+{
+    const uint32_t *p = s_ov_prefix[prefix];
+    pf_slot[0] = 0xdc000000u | p[0];
+    pf_slot[1] = 0xdd000000u | p[1];
+    pf_slot[2] = 0xde000000u | p[2];
+    pf_slot[3] = word;
+    sceKernelDcacheWritebackAll();
+    sceKernelIcacheInvalidateAll();
+    pf_cell(s_pf_in, s_pf_out[0], s_pf_ctl[0]);
+    unsigned at = (word & 31u) * 4u;
+    if (word == 0xf2040088u) at += 4u;  /* vmscl.p prefixes reach the last column */
+    memcpy(w, s_pf_out[0] + at, 16u);
+    uint32_t hash = 2166136261u;
+    for (unsigned i = 0; i < TN_IMAGE_WORDS; i++) {
+        hash = (hash ^ s_pf_out[0][i]) * 16777619u;
+    }
+    for (unsigned i = 0; i < PF_CTL; i++) {
+        hash = (hash ^ s_pf_ctl[0][i]) * 16777619u;
+    }
+    w[4] = hash;
+}
+
+static int hle_run(void)
+{
+    int ok = 1;
+    OV_BRANCH("mtvc-bvt-6", 0x48e80083, 6, 0x49010002)
+    OV_BRANCH("mtvc-bvt-3", 0x48e80083, 3, 0x49010002)
+    OV_BRANCH("mtvc-bvt-4", 0x48e80083, 4, 0x49010002)
+    OV_BRANCH("mtvc-bvt-5", 0x48e80083, 5, 0x49010002)
+    OV_BRANCH("mtvc-bvf-3", 0x48e80083, 3, 0x49000002)
+    OV_BRANCH("mtvc-bvf-4", 0x48e80083, 4, 0x49000002)
+    OV_BRANCH("mtvc-bvf-5", 0x48e80083, 5, 0x49000002)
+    OV_BRANCH("mtv-bvt-3", 0x48e80000, 3, 0x49010002)
+    OV_BRANCH("mtv-bvt-4", 0x48e80000, 4, 0x49010002)
+    OV_BRANCH("mtv-bvt-5", 0x48e80000, 5, 0x49010002)
+    OV_BRANCH("mtv-bvf-3", 0x48e80000, 3, 0x49000002)
+    OV_BRANCH("mtv-bvf-4", 0x48e80000, 4, 0x49000002)
+    OV_BRANCH("mtv-bvf-5", 0x48e80000, 5, 0x49000002)
+
+    static const float inputs[] = {
+        -2, 3, -5, 7, 11, -13, 17, 19, -23, 29, 31, -37, 41, 43, -47, 53,
+        -4, 8, -16, 32, 6, 9, -12, 15, 18, -21, 24, 27, -30, 33, 36, -39,
+    };
+    for (unsigned i = 0; i < TN_IMAGE_WORDS; i++) {
+        s_pf_in[i] = TN_SENTINEL + i;
+    }
+    memcpy(s_pf_in, inputs, sizeof(inputs));
+    const unsigned n = sizeof(s_ov_rows) / sizeof(s_ov_rows[0]);
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t w[80];
+        const unsigned count = s_ov_rows[i].count;
+        const int prefixed = s_ov_rows[i].words[1] == 0;
+        hle_step(s_ov_rows[i].name);
+        for (unsigned c = 0; c < count; c++) {
+            s_pf_in[16] = prefixed && count == 2 && c == 1 ? 0x7f800000u : 0xc0800000u;
+            ov_cell(s_ov_rows[i].words[prefixed ? 0 : c], prefixed ? c + 1 : 0, w + 5 * c);
+        }
+        hle_record(s_ov_rows[i].name, "PASS", s_ov_rows[i].words[0], w, 5 * count);
+    }
+    return ok;
+}
+
+#else
 /* One run over operand set `set`, or over value `set`, into output `to`. */
 static void pf_run(const struct pf_form *f, unsigned set, const uint32_t *prefix, unsigned to)
 {
@@ -5248,7 +5435,8 @@ static int hle_run(void)
     return 1;
 }
 
-#endif /* HLE_CASE_VFPU_PREFIX_FORMS, HLE_CASE_VFPU_PREFIX_WIDTHS, HLE_CASE_VFPU_PREFIX_REST */
+#endif
+#endif /* HLE_CASE_VFPU_PREFIX_FORMS, HLE_CASE_VFPU_PREFIX_WIDTHS, HLE_CASE_VFPU_PREFIX_REST, HLE_CASE_VFPU_OVERLAP */
 
 #if PSP_ORACLE_CASE == HLE_CASE_VFPU_CC_CMOV
 

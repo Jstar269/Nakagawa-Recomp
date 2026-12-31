@@ -4857,6 +4857,39 @@
         "reset": "one PRX launch, menu or game context; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-VFPU-OVERLAP-001",
+        "status": "PLANNED",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Case 309 awaits one PSP run in the XMB.",
+        "group": "cpu",
+        "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+        "prx": "vfpu_overlap.prx",
+        "apis": [
+          "Allegrex VFPU", "sceIoClose", "sceIoOpen", "sceIoRead", "sceIoWrite",
+          "sceKernelDcacheWritebackAll", "sceKernelIcacheInvalidateAll", "sceKernelDeleteThread",
+          "sceKernelExitThread", "sceKernelGetThreadId", "sceKernelWaitThreadEnd", "sceKernelWakeupThread"
+        ],
+        "diagnostic_case_ids": ["vfpu-overlap"],
+        "case_ids": [
+          "mtvc-bvt-6", "mtvc-bvt-3", "mtvc-bvt-4", "mtvc-bvt-5", "mtvc-bvf-3", "mtvc-bvf-4",
+          "mtvc-bvf-5", "mtv-bvt-3", "mtv-bvt-4", "mtv-bvt-5", "mtv-bvf-3", "mtv-bvf-4", "mtv-bvf-5",
+          "vrcp-p", "vrcp-t", "vdiv-p", "vdiv-t", "vhtfm2", "vhtfm3", "vhtfm4", "vqmul-q",
+          "pfx-vsub-s", "pfx-vsub-t", "pfx-vmul-s", "pfx-vmul-p", "pfx-vdiv-p", "pfx-vmov-s",
+          "pfx-vsat0-s", "pfx-vsat0-p", "pfx-vsat1-s", "pfx-vmin-s", "pfx-vmax-p", "pfx-vslt-s",
+          "pfx-vscmp-p", "pfx-vscl-s", "pfx-vscl-t", "pfx-vmscl-p", "pfx-vcmovf-s-1", "pfx-vcmovf-p-1",
+          "pfx-vcmovf-s-6", "pfx-vcmovf-p-6", "pfx-vcmovt-s-2", "pfx-vcmovt-s-3", "pfx-vcmovt-s-4",
+          "pfx-vcmovt-s-5", "pfx-vcmovf-s-2", "pfx-vcmovf-s-3", "pfx-vcmovf-s-4", "pfx-vcmovf-s-5",
+          "pfx-vcmovt-p-2", "pfx-vcmovt-p-3", "pfx-vcmovt-p-4", "pfx-vcmovt-p-5", "pfx-vcmovf-p-2",
+          "pfx-vcmovf-p-3", "pfx-vcmovf-p-4", "pfx-vcmovf-p-5", "pfx-vcmovt-t-2", "pfx-vcmovt-t-3",
+          "pfx-vcmovt-t-4", "pfx-vcmovt-t-5", "pfx-vcmovf-t-2", "pfx-vcmovf-t-3", "pfx-vcmovf-t-4",
+          "pfx-vcmovf-t-5", "vfpu-overlap-done"
+        ],
+        "invariant": "Branch timing after mtvc and mtv, overlapping operands and narrow prefixes. Only the six-word control has an expected answer.",
+        "issues": [326],
+        "risk": "Low. Only thread registers, aligned buffers and the four words of the probe's own instruction slot. Logs go to host0.",
+        "reset": "One PRX launch in menu context. PSPLink soft reset before the next launch."
+      },
+      {
         "id": "PSP-GE-SAMPLE-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

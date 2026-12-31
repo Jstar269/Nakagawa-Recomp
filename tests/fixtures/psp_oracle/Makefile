@@ -616,6 +616,8 @@ CASE_ID = 298
 # several steps over an operand, vsbz.s and vlgb.s (probe_hle_issues.c), register-only.
 else ifeq ($(CASE),vfpu-prefix-rest)
 CASE_ID = 303
+else ifeq ($(CASE),vfpu-overlap)
+CASE_ID = 309
 else ifeq ($(CASE),thread-k0-block)
 CASE_ID = 116
 else ifeq ($(CASE),sas-init)
@@ -1204,6 +1206,9 @@ TARGET = $(BUILD_DIR)/vfpu_prefix_widths
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-prefix-rest)
 TARGET = $(BUILD_DIR)/vfpu_prefix_rest
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),vfpu-overlap)
+TARGET = $(BUILD_DIR)/vfpu_overlap
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE sample-point cells: their own source (raw display lists, no libpspgu) with the
 # same writer, ThreadManForUser block and module lifecycle as the HLE issue cells.

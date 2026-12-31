@@ -4186,7 +4186,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
-                         | {285, 286, 287, 288, 293, 298, 299, 303}
+                         | {285, 286, 287, 288, 293, 298, 299, 303, 309}
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
@@ -10767,7 +10767,8 @@ class HleIssuesProbeTests(unittest.TestCase):
         for section in [("HLE_CASE_VFPU_FORMS",), ("HLE_CASE_INTR_CAUSE",), ("HLE_CASE_CPU_EDGES",),
                         ("HLE_CASE_INTR_ORDER",),
                         ("HLE_CASE_CPU_LOOPS",), ("HLE_CASE_IO_TIMES",),
-                        ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS", "HLE_CASE_VFPU_PREFIX_REST"),
+                        ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS", "HLE_CASE_VFPU_PREFIX_REST",
+                         "HLE_CASE_VFPU_OVERLAP"),
                         *((macro,) for macro in [*new_macros, *reversed(macros)])]:
             start = text.rindex(f"#if {' || '.join(f'PSP_ORACLE_CASE == {macro}' for macro in section)}\n")
             closing = f"#endif /* {', '.join(section)} */"
@@ -10946,7 +10947,7 @@ class HleIssuesProbeTests(unittest.TestCase):
                 "|| PSP_ORACLE_CASE == 184 "
                 "|| PSP_ORACLE_CASE == 293 "
                 "|| PSP_ORACLE_CASE == 298 "
-                "|| PSP_ORACLE_CASE == 303 "
+                "|| PSP_ORACLE_CASE == 303 || PSP_ORACLE_CASE == 309 "
                 "|| PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 "
                 "|| PSP_ORACLE_CASE == 248\n")
         self.assertIn(head, self.probe)
@@ -14497,7 +14498,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || "
                                  "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS || "
-                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST\n")
+                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST || PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP\n")
         cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* HLE_CASE_VFPU_PREFIX_FORMS, ", start)])
         table = cls.section[cls.section.index("s_pf_forms[PF_FORMS] = {"):]
         cls.widths, cls.rest, cls.forms = ([
@@ -14510,7 +14511,8 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
     def test_route_and_log(self) -> None:
         for case, test_id, number in (("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", 293),
                                       ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", 298),
-                                      ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", 303)):
+                                      ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", 303),
+                                      ("vfpu-overlap", "PSP-VFPU-OVERLAP-001", 309)):
             with self.subTest(case=case):
                 file = case.replace("-", "_")
                 self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", self.makefile)
@@ -14521,6 +14523,45 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                 self.assertEqual(self.rows[test_id]["prx"], f"{file}.prx")
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 self.assertIn(case, parse_golden.HLE_OBSERVATION_CASES)
+
+    def test_overlap_stream(self) -> None:
+        # pspautotests a9b26db vbranch_hazard has gap six. Only that control has a known answer.
+        case = "vfpu-overlap"
+        self.assertIn(case, tuple(CAMPAIGN_PROBE_CASES))
+        spec, counts = CAMPAIGN_PROBE_CASES[case]
+        row = self.rows[spec.test_id]
+        self.assertEqual(row["status"], "PLANNED")
+        self.assertEqual(row["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(row["case_ids"], [*spec.semantic_cases, spec.terminal_case])
+        self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, "vfpu_overlap_log.txt")
+        self.assertLess(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 60)
+        stream = _campaign_stream(case, records={"mtvc-bvt-6": ("PASS", 1, 0)})
+        self.assertTrue(parse_campaign_probe_output(stream, case).complete)
+        for broken in (stream.replace("status=PASS", "status=FAIL", 1),
+                       stream.replace(" out1=0x00000000", "", 1)):
+            with self.assertRaises(ProtocolError):
+                parse_campaign_probe_output(broken, case)
+        self.assertLess(max(map(len, stream.splitlines())), 1536)
+        section = self.probe.split("#if PSP_ORACLE_CASE == HLE_CASE_VFPU_OVERLAP\n")[-1].split("#else")[0]
+        branches = re.findall(r'OV_BRANCH\("([\w-]+)", (0x\w+), (\d), (0x\w+)\)', section)
+        self.assertEqual(branches, [(f"{move}-{branch}-{gap}", writer, str(gap), reader)
+                                    for move, writer in (("mtvc", "0x48e80083"), ("mtv", "0x48e80000"))
+                                    for branch, reader in (("bvt", "0x49010002"), ("bvf", "0x49000002"))
+                                    for gap in ((6, 3, 4, 5) if (move, branch) == ("mtvc", "bvt") else (3, 4, 5))])
+        self.assertIn(r'.set noreorder\n\t', section)
+        self.assertIn(r'.word " #writer "\n\t.rept " #gap "\n\tnop\n\t.endr\n\t', section)
+        self.assertIn("taken[0] == 1 && taken[1] == 0", section)
+        self.assertIn("ok &= valid;", section)
+        names = [name for name, *_ in branches]
+        for name, count, words in re.findall(r'\{"([\w-]+)", (\d+), \{([^}]+)\}\}', section):
+            names.append(name)
+            codes = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", words)]
+            self.assertEqual(counts[name], 5 * int(count))
+            self.assertEqual(len(codes), 1 if name.startswith("pfx-") else int(count))
+            for code in codes:
+                codegen.vfpu_effect(0x08804000, code)
+        self.assertEqual(names, list(spec.semantic_cases))
 
     def test_every_form_is_one_the_runtime_runs_without_a_prefix(self) -> None:
         self.assertEqual([name for name, *_rest in self.forms], list(parse_golden.VFPU_PREFIX_FORMS))
@@ -26791,6 +26832,7 @@ class Record20261015Tests(unittest.TestCase):
             ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "MEASURED"),
             ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "MEASURED"),
             ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", "MEASURED"),
+            ("vfpu-overlap", "PSP-VFPU-OVERLAP-001", "NOT_RUN"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
