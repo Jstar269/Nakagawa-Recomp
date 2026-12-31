@@ -30437,24 +30437,26 @@ static size_t walk_pad(FlowCase page, int width, int height, bool up, NkUiId *en
 }
 
 /* The reachability walk can get to a skipped row by a detour. Also walk
-   the waiting build in one go from Play, with no focus or scroll resets. */
+   the waiting build in one go from Replace and play (#6276), with no focus or
+   scroll resets. */
 static void test_waiting_build_order(int width, int height) {
     static const struct { NkUiNavDir dir; NkUiId target; } steps[] = {
+        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_PLAY_INSTALLED},
+        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_ACE},
         {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_ANDROID_FILE},
-        {NK_UI_DIR_RIGHT, PLAYER_UI_ID_TITLE_SAVES},
-        {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_INBOX_REPLACE},
         {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE},
         {NK_UI_DIR_RIGHT, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE},
         {NK_UI_DIR_DOWN, PLAYER_UI_ID_TITLE_PLAY_OPTIONS},
         {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE},
-        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_INBOX_REPLACE},
         {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_SAVES},
         {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_ACE},
-        {NK_UI_DIR_LEFT, PLAYER_UI_ID_TITLE_PRIMARY}
+        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_PLAY_INSTALLED},
+        {NK_UI_DIR_UP, PLAYER_UI_ID_TITLE_INBOX_REPLACE}
     };
     NkUi *ui = NULL;
     CHECK(flow_case_layout(FLOW_PAGE_TITLE_REPLACE, width, height, &ui) &&
-              nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "the installed game starts on Play");
+              nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+          "a waiting build starts on Replace and play");
     if (!ui) return;
     for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
         NkUiRect body, control;
@@ -30567,8 +30569,9 @@ static void test_every_pad_control(void) {
     CHECK(flow_focus_after_moves(FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VSYNC, down, 1) ==
           PLAYER_UI_ID_SETTINGS_FULLSCREEN, "VSync to fullscreen");
     g_flow_import_line = "Copying the picked file (42%)...";
-    CHECK(title_page_move(FLOW_PAGE_TITLE_REPLACE, 1280, 800, 100, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
-                          NK_UI_DIR_UP) == PLAYER_UI_ID_IMPORT_CANCEL, "Replace to Cancel copying");
+    CHECK(title_page_move(FLOW_PAGE_TITLE_REPLACE, 1280, 800, 100, PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
+                          NK_UI_DIR_UP) == PLAYER_UI_ID_IMPORT_CANCEL,
+          "Up from the card under the copy line goes to Cancel copying");
     g_flow_import_line = NULL;
     CHECK(title_page_move(FLOW_PAGE_TITLE_ANDROID, 1280, 800, 100, PLAYER_UI_ID_TITLE_ANDROID,
                           NK_UI_DIR_UP) == PLAYER_UI_ID_TITLE_PRIMARY,
