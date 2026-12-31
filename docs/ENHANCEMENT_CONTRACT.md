@@ -1257,7 +1257,7 @@ What each mode may change (#6091):
 | --- | --- | --- | --- |
 | The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
 | How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
-| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit color, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
 | The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
 | Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
@@ -1488,7 +1488,7 @@ with resolves in this order:
    logic included, and the line is `off`.
 2. **Each Enhanced part, for Enhanced and Ace alike.** The title's own value where it has one, else the library's. So
    Ace includes Enhanced, with the title's own choices first. Loading speed defaults to Automatic in both modes,
-   including with 60 FPS game logic. Authentic keeps the PSP's loading times.
+   including with 60 FPS game logic. Authentic uses the normal disc timing model.
 3. **Ace's parts.** Choosing Ace with only a culling package saves `"logic_60": "off"`.
    Wider culling starts off and needs Widescreen. With a timing package, 60 FPS game logic is on
    unless turned off. A saved request for missing timing still blocks Play until the package is
@@ -2087,13 +2087,13 @@ at `s_twin`) for the Vulkan renderer, and in `src/rt/ge.c` (the comment at `s_tw
     fails, are host waits.
   - I/O speed: unchanged. The twin performs no guest I/O.
 - **Default.** Off for a new library. The Ultra graphics preset turns it on (section 10.1, #2280); the other presets
-  do not change it, so it keeps the library's value. The player's part "Full 32-bit colour" (the launch line's `twin=on`), choosing Ultra or `SR_GPU_TWIN_COLOR`
+  do not change it, so it keeps the library's value. The player's part "Full 32-bit color" (the launch line's `twin=on`), choosing Ultra or `SR_GPU_TWIN_COLOR`
   turns it on (see Setting). Turning it on by default needs section 11.2 item 4's "nothing worse" runs: picture-gate
   or route runs on *Hot Shots Tennis* and *LittleBigPlanet*, and a library sweep, each with the twin on against the
   same run with it off (#2050). The launch line carries its key (`twin`, below), which follows section 11.2 item 2:
   a library switch and a per-title switch, each off by default.
 - **Setting.** The launch line's `twin=off|on` (section 10.1), a required key: `twin=on` asks for full colour. The
-  player writes it from the part "Full 32-bit colour" (`"twin"`, `on` or `off`) on the library's Settings > Enhanced
+  player writes it from the part "Full 32-bit color" (`"twin"`, `on` or `off`) on the library's Settings > Enhanced
   page and on each title's own page (sections 10.5 and 10.9); it is off for a new library unless the player turns it
   on or chooses the Ultra graphics preset (the other presets leave it to the library, and a title's own value wins
   over Ultra).

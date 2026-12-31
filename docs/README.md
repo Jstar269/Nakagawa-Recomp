@@ -44,7 +44,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | Find your way around the code for the first time | [`CODE_TOUR.md`](CODE_TOUR.md) — one game from disc image to a frame on screen, file by file |
 | Change runtime, codegen, or the two-phase build | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | Pick up work, or check whether something is already known | [`STATUS.md`](STATUS.md) (live GitHub Issues win) |
-| Check what may be committed (game titles and disc IDs yes; game data, keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts and [`SETUP.md`](SETUP.md#your-own-firmware) for the user's own firmware |
+| Check what may be committed (game titles and disc IDs yes; game data, user keys and firmware no) or how firmware and the user's own console files are handled | [`../AGENTS.md`](../AGENTS.md) — Hard limits and section 5; [`SETUP.md`](SETUP.md#system-fonts) for the user-supplied fonts and [`SETUP.md`](SETUP.md#your-own-firmware) for the user's own firmware |
 | Reopen a design choice that looks settled | [`decisions/README.md`](decisions/README.md) — one-page records of decisions already made, with their reasons |
 | **Add a tracked file that did not exist before** | [What admission means for your pull request](../CONTRIBUTING.md#what-admission-means-for-your-pull-request) — what to write in the pull request and which checks stay red until the maintainer admits the file; [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md) says why: a new implementation path needs its *own* record, and blanket records such as `tools/*` are deliberately inert |
 | **Change a `*_posix.c` / `*_win32.c` pair, or code behind a `!_WIN32` guard** | [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — hosted CI compiles the POSIX backend on Linux; a Windows-green change can still fail there |
@@ -117,8 +117,8 @@ a target and what isn't built yet.
 - [`HLE_COVERAGE.md`](HLE_COVERAGE.md) — the generated verification ledger: the
   evidence class of every registered HLE NID and every executed VFPU form, used to
   choose which HLE to replace with LLE first.
-- [`PROJECT_MODEL.md`](PROJECT_MODEL.md) — the three products in this repository
-  (the HST recompilation, its decompilation and the general toolkit), what each owns,
+- [`PROJECT_MODEL.md`](PROJECT_MODEL.md) — the three related projects
+  (the HST recompilation, its separate decompilation and the general toolkit), what each owns,
   and which way dependencies may point.
 - [`TITLE_PROFILE_ARCHITECTURE.md`](TITLE_PROFILE_ARCHITECTURE.md) — why no
   title id, address, or disc id may be hardcoded into generic code. The rule is
@@ -218,7 +218,7 @@ history lives in git, so nothing is deleted.
   describes the retained upstream notice contract.
 
 The active public repository and any publication candidate must not include
-private inputs, game-derived bytes, captures, saves, keys, oracle material,
+private inputs, game-derived bytes, captures, saves, user keys, oracle material,
 decrypted modules, generated retail code, private repository metadata, or
 counsel/incident work product. Unknown paths fail closed in the machine policy.
 
@@ -292,7 +292,7 @@ Every substantial document carries one status.
 | `PLAYER_UI_DESIGN.md` | CURRENT | Player UI design system for the default launcher: tokens, components, states, messages, contrast with its known shortfalls, the screen specs C6-C8 build against, and a machine-readable token record the player UI tests check against the source |
 | `ONLINE_FEATURES.md` | DRAFT | Launcher opt-ins, network consent, developer mode and the setup wizard. The About news card and report links are built. In-player reports are planned. |
 | `AOT_PRODUCTIZATION_ARCHITECTURE.md` | CURRENT | Maintained evaluation of end-user recompilation routes A-G; the zero-toolchain recommended routes remain unimplemented |
-| `RUNTIME_PACKAGING_ARCHITECTURE.md` | CURRENT | Maintained process-isolation decision record; installers and one-click end-user preparation remain unbuilt |
+| `RUNTIME_PACKAGING_ARCHITECTURE.md` | CURRENT | Maintained process-isolation decision record; see [Setup](SETUP.md#windows-installer-setupexe) for the Windows installer |
 | `ISO_ONLY_GAP_ANALYSIS.md` | CURRENT | Maintained LLE gap analysis; existing bounded ISO helpers and the remaining retail-preparation stages are distinguished inline |
 | `provenance/HST_PUBLIC_CENSUS.md` | CURRENT | Title-specific vs generic/synthetic classification |
 | `provenance/INDEPENDENCE_MODEL.md` | CURRENT | Independence model |

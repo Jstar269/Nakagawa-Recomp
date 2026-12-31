@@ -18,8 +18,9 @@ No binary icon or game image is committed. Each icon is a 144×80 PNG drawn the 
 pattern in the source, using only the Python standard library.
 
 The image writer makes an ISO9660 volume, identical on every build, that holds `PSP_GAME/PARAM.SFO`,
-`PSP_GAME/ICON0.PNG` and `PSP_GAME/SYSDIR/EBOOT.BIN`. `EBOOT.BIN` is the plain PSPDEV ELF, so the usual ISO inspector
-and package route can identify and analyze it without any decryption. The SFO `DISC_ID` values are `TEST00007` and
+`PSP_GAME/ICON0.PNG`, `PSP_GAME/PSPSDK.LICENSE` and `PSP_GAME/SYSDIR/EBOOT.BIN`.
+`EBOOT.BIN` is the plain PSPDEV ELF, so the usual ISO inspector and package route can identify and analyze it
+without any decryption. The SFO `DISC_ID` values are `TEST00007` and
 `TEST00008`, and the catalog maps those IDs only to the two `showcase-*` synthetic manifests. Their titles are
 Nakagawa showcase names, not commercial product names.
 

@@ -45,16 +45,16 @@ moves or deletes it.
 
 1. Look at the first screen, with no games added and no settings saved. The Nakagawa mark opens it for a moment.
    A key or a click skips the mark.
-2. On **Welcome to Nakagawa**, check the three buttons **ADD A GAME**, **TRY A DEMO** and **LOOK AROUND**, then choose
-   **LOOK AROUND**.
+2. On **Welcome to Nakagawa**, check **ADD A GAME** and **LOOK AROUND**. With a playable demo, check
+   **TRY A DEMO** too. Choose **LOOK AROUND**.
 3. Check the empty-library card and the tabs at the top.
 
-**Expected result:** Pass if **Welcome to Nakagawa** opens after the mark with its three buttons, **LOOK AROUND** opens the library, the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
+**Expected result:** Pass if **Welcome to Nakagawa** opens after the mark with the buttons above, **LOOK AROUND** opens the library, the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
 
 ### Step 4: Settings persist across a restart
 
 1. Open Settings: click the **SETTINGS** tab, or press `S`.
-2. Change a setting, for example **Resolution**, **Frame pacing**, or **Motion** under **Settings > Accessibility**.
+2. Open **Build tools and cache** and turn off **Build games when added** so Step 8 can start a build by hand. Go back to Settings.
 3. Leave Settings with **DONE**.
 4. Quit the player (press `Esc` in the library and choose **QUIT**, or close the window).
 5. Start the player again, the same executable as in Step 2 (`build/nakagawa_player.exe` or `bin/nakagawa_player.exe`), and reopen Settings.
@@ -71,27 +71,27 @@ moves or deletes it.
 ### Step 6: Add a disc image (synthetic or showcase image)
 
 1. Go back to the library.
-2. Drag a valid PSP `.iso` file into the window, or pick it in the Windows file picker: on an empty library use **CHOOSE A DISC IMAGE**, **START SETUP WIZARD** or the `O` key; once you have games, use the **Add a disc image you own** tile.
+2. Drag a valid PSP `.iso` file into the window, or pick it in the Windows file picker: on an empty library use **CHOOSE A DISC IMAGE** or the `O` key; once you have games, use the **Add a disc image you own** tile.
    - Use a synthetic test image or a showcase demo image when you have one ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).
 
 **Expected result:** Pass if the player moves through its checking step (`VIEW_INSPECTING`), reads `PSP_GAME/PARAM.SFO` itself in C with no outside tools, finds the title and disc ID, and shows the game's card.
 If you added a copy of a demo that comes with Nakagawa, check that its page offers **PLAY** and that it has only one
 card, under **Test this device**.
 
-### Step 7: Encrypted executables are refused by name
+### Step 7: A failed decryption is named
 
-1. Use one of the project's synthetic encrypted test files if you have one. Don't use a retail ISO for this public smoke test.
+1. Use a synthetic disc whose encrypted program the player can't decrypt if you have one. Don't use a retail ISO for this public smoke test.
 2. Check that the game card and checklist say in plain words that Nakagawa couldn't decrypt the game's program (or one of its program files), name `%LOCALAPPDATA%\Nakagawa\data\titles\<DISC_ID>\decrypted` as the folder for a decrypted copy from your own disc, and that nothing is written to that folder. The cards use plain words, not codes such as `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` ([#1280](https://github.com/Jstar269/nakagawa-recomp/issues/1280)).
 3. If the showcase image is the only one you have, record this step as **NOT RUN**: its plain program file doesn't go through the encrypted path.
 
-**Expected result:** Pass when the encrypted test file stops with the named message. The command-line build doesn't decrypt anything; the player decrypts when it checks a disc ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)).
+**Expected result:** Pass when the test file stops with the named message. The player and `nk_cli.py build-package` both [check the disc and decrypt supported programs](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli).
 
 ### Step 8: BUILD GAME and prerequisite consent
 
 1. With `PATH` limited to the Windows system folders, select a game that has no package yet and click **BUILD GAME**. A showcase demo doesn't offer it: its package is already built in the `demos` folder beside the player, so its page shows **PLAY**. Use a synthetic test image that isn't a showcase demo; if the showcase images are the only ones you have, record this step as **NOT RUN**.
-2. **From the release ZIP** (a `prereqs/` folder beside `bin/`): check that no consent card appears and that nothing is downloaded. The first build shows **Unpacking the build tools** ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)): choose **CANCEL** once, check that you are back on the game's page and that `tools\` in the data folder is empty, then click **BUILD GAME** again and check that the build starts by itself after the unpacking. The build checks the bundled tools against the pinned manifest and uses them ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). Go on to item 4.
+2. **From the release ZIP** (a `prereqs/` folder beside `bin/`): check that no consent card appears and that nothing is downloaded. The first build shows **Unpacking the build tools** ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)): choose **CANCEL** once, check that you are back on the library and that the unpack was cancelled, then reopen the game's page and click **BUILD GAME** again and check that the build starts by itself after the unpacking. The build checks the bundled tools against the pinned manifest and uses them ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). Go on to item 4.
 3. **From a source build** (no `prereqs/` folder): check that one consent card appears before anything is downloaded: it lists the first missing prerequisites, each with its version, source, download size and licence, says how many more there are, and gives the total for all of them ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)). Choose **DOWNLOAD** and watch the progress for each item. The player downloads only the pinned entries in its manifest, from their official HTTPS sources, checks each one's size and SHA-256, installs them into the isolated user profile, and then carries on with the build.
-4. Watch the four stages (Check, Extract, Compile, Finish), the time taken, the output log and the final package check. Cancel one build with **CANCEL BUILD** (or `Esc`), check that you are back in the library, then build again and let it finish.
+4. Watch the four stages (Check, Extract, Compile, Finish), the time taken, the output log and the final package check. Cancel one build with **CANCEL BUILD** (or `Esc`), confirm with **CANCEL BUILD**, check that you are back in the library, then build again and let it finish.
 
 **Expected result:** From the release ZIP, BUILD GAME starts with no consent card and no network connection, unpacks its tools once, and passes its package check. From a source build on a clean `PATH`, the consent card with the total for every missing prerequisite appears before anything is downloaded. After you agree, each pinned download checks out, the install shows its progress, and BUILD GAME carries on and passes its package check. Cancelling returns you to the library, and the second build finishes. A game or prerequisite that isn't supported stops on a card that names it.
 
@@ -122,7 +122,7 @@ card, under **Test this device**.
 ### Step 12: Quit
 
 1. If a game is still running, close its window first (`Alt+F4` or the window's close button): the game ends and the player stays open.
-2. In the library, press `Alt+F4`, click the window's close button (`X`), or press `Esc`.
+2. In the library, press `Alt+F4`, click the window's close button (`X`), or press `Esc` and choose **QUIT**.
 3. Check that the process has ended, in Task Manager or PowerShell (`Get-Process nakagawa_player -ErrorAction SilentlyContinue`).
 
 **Expected result:** Pass if the process exits cleanly with return code 0, all its threads stop straight away, no stray processes are left behind, and any temporary locks are released.

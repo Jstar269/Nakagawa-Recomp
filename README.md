@@ -70,7 +70,7 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
    of a UMD game.
 3. On **Game found**, choose **Add to library**. If the player copies the game's files, wait until the game's
    page opens.
-4. On that page, choose **Build game**, then **Play**.
+4. On that page, choose **Build game** if the build hasn't started, then **Play** when it's ready.
 
 [Your first game on Windows](docs/FIRST_GAME.md) covers every step, updating and your saves. The ZIP isn't
 code-signed, so Windows may warn you the first time

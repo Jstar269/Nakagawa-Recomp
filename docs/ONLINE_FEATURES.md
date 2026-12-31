@@ -14,8 +14,9 @@ for the hosts and data each feature uses.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
   part only once the user turned its feature on, is: the one update check at start; the update check when a game
   starts with Online play on, at most once an hour; the cover-art download when
-  **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
-  not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
+  **Download cover art** is on (Settings > Online and developer, off by default), up to four requests per
+  [matching game](SETUP.md#network-use) without a cached cover; the news request on the first visit to About
+  after enabling **Show news** or starting with it on;
   RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
   a running game's requests, Rich Presence every two minutes and the badge pictures); while Online play is on,
   its server list when the picker opens, the [player count](#player-count) while the library or a game's page
@@ -24,9 +25,10 @@ for the hosts and data each feature uses.
   Local play card names, where a hosting game also listens. Requests carry no cookie and no ID beyond what a
   feature's consent card names; the update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`,
   with no version or system details.
-- **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
-  capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
-  The same holds for your PSP's Fuse ID, if you add it for console-bound content: it stays in its private file and
+- **No game uploads.** No game code, game data, decrypted module, package, save, guest memory or
+  capture is ever uploaded (`AGENTS.md`, section 5). Opening a [report link](#reports) sends its fields to
+  GitHub in the browser.
+  If you add your PSP's Fuse ID for console-bound content, it stays in its private file and
   no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
@@ -417,14 +419,14 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 ## News
 
 Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
-Only a build with an HTTPS transport for it, Windows and Linux today, offers the switch (#5061). Elsewhere the row
-shows only while Show news is stored On, says that news isn't available in this version, and turns it off; About
-shows no News card and the player makes no request.
+Windows, Linux and Android offer the switch. Without an HTTPS transport for news, the row shows only while
+Show news is stored On, says that news isn't available in this version, and turns it off. About then shows no
+News card and the player makes no request.
 
 - The first visit to **About** after turning Show news on or starting with it on starts one request.
   **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
   The player keeps the feed in memory for the session.
-- The player's HTTPS transport (WinHTTP on Windows, the system's libcurl on Linux) sends one GET to
+- The player's HTTPS transport (WinHTTP, libcurl or Android's `HttpsURLConnection`) sends one GET to
   `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json` with the fixed user agent
   `NakagawaRecomp/News`. The request has no body, cookie or identifier. GitHub sees your IP address as any
   web host does. The player refuses redirects.
@@ -443,11 +445,10 @@ Built for v0.0.2: browser links, with no network call from the player.
 - **Report this game** is on the card of a game that stopped early, closed unexpectedly or did not start; each
   game's title page has a smaller **Report a problem**. Either opens the user's browser at a new discussion in
   the [Compatibility reports](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/compatibility-reports)
-  category, with the title ("game title (disc ID): boundary or crash code") and the body filled in: the disc ID
-  and version, the Nakagawa version and commit, the system, the named boundary or crash code, and empty "What I
-  did" and "What I saw" sections. The link carries no path, user name, log or setting, is percent-encoded and
-  stays under 2000 characters (Windows' shell takes links up to 2083). Nothing is posted until the user posts it
-  on GitHub.
+  category. The title names the game and disc ID, with the problem if known. The body lists the game, disc ID
+  and version, Nakagawa version (with the commit if known), system and, when available, the problem and last
+  recording's status. It leaves "What I did" and "What I saw" for the user. The percent-encoded link is at most
+  2000 characters. It includes no log or recording file. Nothing is posted until the user posts it on GitHub.
 - **See existing reports** opens the same category searched for the disc ID.
 - **Known causes.** When the named boundary is in the player's table of known causes (`k_known_causes` in
   `src/player/player_state.c`), the card says "This is a known issue", links that issue, and shows Report as a
@@ -664,13 +665,14 @@ default 10000).
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
     refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
-    access point: a game can start it, read its state, add handlers and end it, as often as it likes, but its
-    scans stop the run by name. `sceNetResolver` gives out resolvers, and every lookup fails at once. `sceHttp` keeps a
+    access point. After initialization, `sceNetApctlScan` and the two plain scan result calls return
+    `0x8002013a` (library not linked). Resolver lookups fail without sending anything. An asynchronous lookup
+    reports the failure when the game collects the result. `sceHttp` keeps a
     game's templates, connections and requests as on a PSP; a send fails at the host lookup and nothing is sent.
-    `sceSslInit`, `sceHttpsInit` and the calls around them succeed and do nothing, since no connection is ever
-    made ([#5679](https://github.com/Jstar269/nakagawa-recomp/issues/5679)). A network import with no
-    handler (the `sceNetInet` sockets among them) stops the run by name (`unsupported-import-<name>`),
-    and so does a call with a handler that reaches a state no recording covers.
+    `sceSslInit` and `sceHttpsInit` succeed without connecting. `sceHttpsEnableOption` stops the run by name
+    ([#5679](https://github.com/Jstar269/nakagawa-recomp/issues/5679)). `sceNetInet` models some offline TCP
+    and UDP socket calls without opening a host socket. A network import with no handler stops the run by name
+    (`unsupported-import-<name>`), as does a call that reaches an unmodelled state.
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,
     PDP sockets, PTP listeners/streams). `src/core/nk_adhoc_net.c` provides the in-process medium (`NkAdhocLoopNet`)
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
@@ -774,9 +776,9 @@ holds no ID and says only that the program is Nakagawa.
 ### Same game in a room
 
 Online play and Local play share one rule ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)):
-**Nakagawa players see each other in a room only when their games have the same build. A player without a room tag (a
-PSP, PPSSPP, another recompilation project that speaks the protocol, an older Nakagawa, or one who has not agreed to
-send it) sees and is seen by everybody.** 60 FPS game logic and cheats are no part of the rule: a game with either
+**Two players who send room tags see each other only when their games have the same build. By default, Nakagawa also
+shows players without a room tag** (a PSP, PPSSPP, another project that speaks the protocol, an older Nakagawa, or
+someone who hasn't agreed to send it). 60 FPS game logic and cheats are no part of the rule: a game with either
 never goes online ([only the original game does](#online-play)), so no login has anything to say about them.
 
 The switch **Play with PSP and PPSSPP players** (Settings > Online and developer, `multiplayer_cross_play` in
@@ -1064,8 +1066,8 @@ cover art again before release.
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
    art, Steam artwork, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
    **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
-   the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
-   the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give
+   the same redirect rule and host lists. It sends GET only. See [Network use](SETUP.md#network-use) for
+   the features it serves. RetroAchievements stays on Windows. The Linux tests give
    it a libcurl of their own and send nothing. **Built** on Android (Experimental, #5102): `HttpsURLConnection`
    behind JNI (`HttpsGet.java`), plugged into the same rule (`package_http_open_following`), GET only as on Linux.
    Not built: macOS, where the player has no HTTPS transport.

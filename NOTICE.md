@@ -48,11 +48,9 @@ We aim to respond promptly and will remove material where appropriate.
   KIRK-ENGINE (GPL-3.0-or-later), and carry no key for the kernel, VSH,
   updater, Media Engine or system-menu tags on Nakagawa's refusal list;
   Nakagawa decrypts a game the user owns, locally, and refuses firmware by tag,
-  by form and, in a disc image, by path. That is the code until the firmware
-  route that #4143 tracks lands; the project's rules also allow the user's own
-  firmware to be decrypted locally, as PPSSPP 2.0 does (`AGENTS.md` section 5).
-  The
-  PSN UMD image reader is adapted from the same PPSSPP revision:
+  by form and, in a disc image, by path. The separate Experimental
+  [font importer](docs/SETUP.md#your-own-firmware) reads the user's own updater.
+  The PSN UMD image reader is adapted from the same PPSSPP revision:
   `nk_psp_amctrl.*` from `ext/libkirk/amctrl.c` (written by tpu, shipped with
   no notice of its own; conveyed as GPL-3.0-or-later), `nk_psp_lzrc.*` from
   `Core/FileSystems/tlzrc.cpp` (Copyright (c) 2012- PPSSPP Project,
@@ -417,7 +415,7 @@ package, which is what lets a user modify and relink it (issue #421).
 
 The public source profile excludes the legacy PGF parser, all firmware font data
 and the retired private PGD backend; the project-authored PGF reader `src/rt/pgf_public.c`
-is public and reads only fonts the user supplies, and the disc PGD reader `src/rt/pgd.c`,
+is public and reads imported and project fonts, and the disc PGD reader `src/rt/pgd.c`,
 adapted from PPSSPP (`src/core/PROVENANCE.md`), is public and takes its key from the
 game at run time. It also excludes the sal063-
 derived ISO/VFS and SDL audio implementations until their separate public review
@@ -428,7 +426,7 @@ success.
 
 Private engineering/review documents are also outside the active public source tree. The
 HST title manifest (addresses only, no game data), synthetic title manifests and generic
-schemas are retained; no game executable, extracted asset, save, key, capture, oracle trace,
+schemas are retained; no game executable, extracted asset, save, user key, raw capture, oracle trace,
 or generated retail translation unit is part of the public source boundary.
 
 ## Attribution contract

@@ -23,9 +23,9 @@ is in the [closed issues](https://github.com/Jstar269/nakagawa-recomp/issues?q=i
 
 Some areas with a limit worth knowing, not a list of all open work:
 
-- **Save export to a PSP** ([#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511)) is open.
-  [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577) covers import. Export needs a PSP-readable
-  save, a check that the target is free and a load test on a PSP. Test that a name clash leaves both saves intact.
+- **Saves and a PSP.** Nakagawa writes plain saves. Don't copy them over your PSP's saves
+  ([save formats](SETUP.md#install-update-and-uninstall-windows)). [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)
+  covers reading encrypted saves and [#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511) covers the shared Memory Stick.
 - **Savedata LIST on a PSP** is unmeasured for overlapping game names. With a synthetic `SLOT0` save for
   each of `NKOTHER` and `NKOTHERG`, run mode 11 with `*` for each game and record the result, count and names.
   The host test in `test_saves_claims_record` gets `SLOT0` and `GSLOT0` for the shorter name and only `SLOT0`

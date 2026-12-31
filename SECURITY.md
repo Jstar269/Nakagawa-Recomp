@@ -64,8 +64,9 @@ dependency alert links it, so users can audit the decision.
   publication audit block a committed secret.
 - **What exists.** Workflows use the per-run `GITHUB_TOKEN` (read-only by default; jobs request only the extra
   scopes they need) and two fine-grained tokens: one for the provenance workflows and one read-only token for the
-  Trusted CI verdict. Neither runs pull-request code. The two update-signing secret keys are kept offline by the
-  maintainer and are never in the repository or in CI ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)).
+  Trusted CI verdict. Neither runs pull-request code. Android nightlies use a separate keystore and password
+  in the [nightly environment](docs/RELEASE_SIGNING.md#the-key-for-nightly-android-apps). The two update-signing
+  private keys and the release APK signing key stay offline.
 - **Who can access them.** Only the maintainer (see [Governance and roles](CONTRIBUTING.md#governance-and-roles)).
 - **Rotation.** Tokens are created with an expiry of at most one year and rotated before it, and immediately
   when exposure is suspected or a person with access leaves.
@@ -81,9 +82,7 @@ In scope:
 - path traversal or unsafe filesystem access in the VFS, extraction and staging tools, the native
   player;
 - host-side hardware-runner and oracle tooling (`tools/psp_oracle/`) that talks to a connected device;
-- every network connection the player can make, as `docs/SETUP.md` "Network use" lists them: the build-tool
-  download, the update check and update download, RetroAchievements, cover art, Online play (the ad hoc relay and
-  its server list) and the cheat database download;
+- every network connection the player or runtime can make, listed in [Network use](docs/SETUP.md#network-use);
 - publication and provenance controls that could let private inputs, paths, keys, or traces reach the
   public tree, an export, or a CI log; and
 - GitHub Actions workflows, dependencies, and release-packaging issues directly affecting this
@@ -101,12 +100,13 @@ you are authorized to use.
 ## Encrypted PSP files
 
 The player decrypts the encrypted executable and modules of a disc the user owns, locally, with built-in game tables
-(`src/core/nk_psp_*`, [#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). It never reads a key file, and,
-until the firmware route that #4143 tracks lands, it is built to refuse PSP system software: it refuses those files by tag, by form and, in a disc image, by path,
-before any key is read, and carries no key for the kernel, VSH, updater, Media Engine or system-menu tags on its
-refusal list ([Encrypted executables](docs/SETUP.md#encrypted-executables)). The user's own firmware, which
-`AGENTS.md` section 5 allows, will come through a separate route with its own boundary
-([Your own firmware](docs/SETUP.md#your-own-firmware), [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)). Every container is
+(`src/core/nk_psp_*`, [#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). The player's disc check reads no key file.
+It refuses PSP system software by tag, by form and, in a disc image, by path before reading a key.
+It carries no key for the kernel, VSH, updater, Media Engine or system-menu tags it refuses
+([Encrypted executables](docs/SETUP.md#encrypted-executables)). The separate Experimental
+[font importer](docs/SETUP.md#your-own-firmware) reads system fonts from the user's own updater.
+Installing or running the rest of the firmware is planned ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
+Each game container is
 size-bounded, integrity-checked (CMAC, SHA-1 or ECDSA) before its payload is used, and each output is validated as
 ELF32/MIPS before it is kept; one it cannot decrypt is refused by name. Every file is treated as untrusted input by the bounds-checked, fuzzed parsers listed in
 [`docs/PARSER_SAFETY_INVENTORY.json`](docs/PARSER_SAFETY_INVENTORY.json).
@@ -165,7 +165,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/rt/mpeg.c` | FNV-64 | Names a decoded YCbCr picture by its plane bytes, so the `SR_MPEGAV` measurement gives a copy the player converts the picture's presentation time; computed only while `SR_MPEGAV` is on | Keep: measurement key, not integrity |
 | `src/rt/hle_mpeg.c` | FNV-64 | Matches an audio block a guest player outputs to the sceMpeg block it copied (`psmf_av_content`, `SR_MPEGAV` only) | Keep: measurement key, not integrity |
 | `src/rt/h264_mf.c` | FNV-64 | Says whether Media Foundation gave a picture from long before for a movie unit that was cut off (`picture_mark`): the last 17 pictures' luma, kept in memory only; the last picture is then shown once more | Keep: tells pictures apart, not integrity; a collision could only repeat one picture where a movie was cut off |
-| `src/rt/ge.c` | FNV-64 | Two uses. Says whether an `SR_VRAMDUMP` raw image read back for the VRAM viewer's Capture row is still the image this run wrote (`ge_vram_capture_digest`); a missing, resized or changed file is refused, not shown. Change detection for a decoded movie picture the media HLE noted (`sr_movie_rows_hash`, #2111): a word-wise FNV-1a fold with a high-half fold after each multiply, checked again before a GE frame is taken for a movie frame; computed only while `SR_MOVIE_UPSCALE` is on. It is probabilistic: a collision keeps a changed note and only chooses the presentation upscaler. Whether a texture is a copy of a picture is decided by comparing bytes, not by this hash. `movie_mutant_fold` is the earlier fold, built only into the movie selftest's mutant | Keep: change detectors, not integrity or security checks: the capture digest is a debugging aid's check on the run's own file, the movie hash only chooses presentation |
+| `src/rt/ge.c` | FNV-64 | Two uses. Says whether an `SR_VRAMDUMP` raw image read back for the VRAM viewer's Capture row is still the image this run wrote (`ge_vram_capture_digest`); a missing, resized or changed file is refused, not shown. Change detection for a decoded movie picture the media HLE noted (`movie_hash_rows`, #2111): a word-wise FNV-1a fold with a high-half fold after each whole word, checked again before a GE frame is taken for a movie frame; used for movie upscaling and captions. A collision could keep a note for a changed picture. Whether a texture is a copy of a picture is decided by comparing bytes, not by this hash. `movie_mutant_fold` is the earlier fold, built only into the movie selftest's mutant | Keep: change detectors, not integrity or security checks: the capture digest is a debugging aid's check on the run's own file, the movie hash affects presentation |
 | `src/core/nk_cheats.c` | FNV-64 | Names a cheat in the Cheats panel's saved choices (`cheat_key`, #2639): FNV-1a over the cheat's name and its code lines, so a saved choice finds its cheat again after the file is edited around it; a choice that names no cheat in the list is ignored | Keep: a name for a saved choice, not an integrity or security check; it gates no data, and the cheat itself is checked before it runs |
 | `src/rt/savedata.c` | FNV-64 | Content identity in a SAVE's transaction record: crash recovery deletes or restores a save file only when its size and FNV-1a 64 match the recorded previous or new content, and the record's own hash finds a torn record | Keep: matches a save's own files after a crash, not a security check |
 | `src/rt/ge.c` | FNV-32 | GE transition trace draw identity and watched-buffer hash | Keep: trace key, not integrity |
@@ -191,10 +191,9 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/player/ui/scr_settings.c` | FNV-64 | Content key of the Settings licence viewer's wrapped-line cache (`settings_license_doc_hash`): FNV-1a over every line of the open licence document (not only the lines in view), compared with the cached key so the wrap is redone when the text, the document, the width, the text scale or the font changed | Keep: change detector, not integrity or security; the cache also compares the document kind, the line pointers (list, first, last) and the line count, and a collision could only show a stale wrap until the next change |
 | `src/platform/n3ds/lite_frame.h` | FNV-32 | Fingerprint of the 16 x 9 picture-centre samples of a presented New 3DS frame (`nk_lite_sample_top`), written to the `LITE_SCANOUT` device-log line so a run shows whether early frames changed | Keep: change detector in a device log, not integrity |
 
-Outside the scan: the vendored FFmpeg subset compiles its byte-identical `libavutil/sha.c`
-([`src/rt/h264_ffmpeg_sub/PROVENANCE.md`](src/rt/h264_ffmpeg_sub/PROVENANCE.md)), used only by its own
-`random_seed.c`; the NIDs of the PSP's own MD5 and SHA-1 functions and the `eap_md5` registry key are guest-visible API names, not
-host digests; and provenance tools use Git's own object and commit IDs.
+The [FFmpeg provenance record](src/rt/h264_ffmpeg_sub/PROVENANCE.md) covers the `libavutil/sha.c` row above.
+The scan excludes guest-visible names such as the NIDs of the PSP's own MD5 and SHA-1 functions and the
+`eap_md5` registry key. Provenance tools also use Git's own object and commit IDs.
 
 ## Assurance case
 
@@ -209,9 +208,9 @@ Why the project's security requirements are met, in brief:
   (4) Private inputs → the public tree, crossed only through the publication and provenance gates.
   (5) The player's opt-in network features → the player, each crossed only after its own opt-in, with the hosts
   and payloads in `docs/SETUP.md` "Network use". Check for updates also accepts only this repository's release
-  pages and assets, through a bounded parser and HTTPS to allowlisted GitHub hosts, and keeps a downloaded ZIP only
+  pages and assets, through a bounded parser and HTTPS to allowlisted GitHub hosts, and keeps a downloaded update only
   if the release's checksum file carries both update signatures
-  ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)) and the ZIP matches the SHA-256 in that file.
+  ([`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)) and the download matches the SHA-256 in that file.
 - **Secure design principles applied.** Fail closed: unsupported behaviour stops with a named reason instead of
   guessing. Complete mediation: every guest-to-host access is checked against the guest span. Least privilege:
   workflows default to read-only tokens and pin every action by commit. Economy of mechanism: one runtime,
