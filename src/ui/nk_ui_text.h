@@ -73,6 +73,13 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LIBRARY_SELECTED "Selected"
 #define NK_UI_EN_LIBRARY_ACE_GAMES "Using Ace"
 
+#define NK_UI_EN_GAME_BUILDER "Built with Nakagawa %s"
+#define NK_UI_EN_GAME_UPDATE_SETTING "Update the game to use this."
+#define NK_UI_EN_GAME_PREVIOUS_FAILED "Couldn't change the previous version."
+#define NK_UI_EN_GAME_PREVIOUS "Previous version"
+#define NK_UI_EN_GAME_REMOVE_PREVIOUS "Remove old copy"
+#define NK_UI_EN_GAME_GO_BACK "Go back"
+#define NK_UI_EN_GAME_NO_PREVIOUS "Android doesn't keep previous versions."
 #define NK_UI_EN_GAME_OPTIONS "Options"
 #define NK_UI_EN_GAME_MORE "More details"
 #define NK_UI_EN_GAME_ABOUT "About this copy"

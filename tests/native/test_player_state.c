@@ -14687,7 +14687,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 
 /* #4325: a game has one package for each way it was built (the authentic one, and one for
  * each Ace variant), and each records the Nakagawa that built it. The card, the header and
- * the launch reminder judge the package PLAY starts, the one the game's settings select,
+ * the rebuild queue judge the package PLAY starts, the one the game's settings select,
  * which is also the one a rebuild builds. They used to judge the authentic package whatever
  * was selected, so a rebuilt Ace game still said "Older build", and a game whose Ace package
  * was old said nothing. On entry ULUS99998 (games[0], disc in place) has a current authentic
@@ -14709,11 +14709,9 @@ static void test_play_during_package_selection_change(PlayerApp *app, const char
     assert(app->outdated.scan_requested);
 
     app->request_launch = false;
-    assert((player_app_request_play(app, 0) == !authentic_outdated) &&
-           "PLAY must use the selected Authentic package's age before the replacement scan");
-    assert(app->request_launch == !authentic_outdated);
-    assert(player_app_rebuild_reminder_visible(app) == authentic_outdated);
-    app->outdated.reminder_visible = false;
+    assert(player_app_selected_package_outdated(app, game) == authentic_outdated);
+    assert(player_app_request_play(app, 0) && app->request_launch);
+    assert(!player_app_rebuild_reminder_visible(app));
     app->request_launch = false;
     assert(!player_app_game_is_outdated(app, game)); /* Ace result was discarded */
     assert(player_app_outdated_count(app) == 1 &&
@@ -14773,8 +14771,7 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
 
     /* Rebuild now alone still follows PLAY. */
     app->outdated.played_anyway_count = 0;
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    player_app_rebuild_reminder_rebuild_now(app);
+    assert(player_app_build_queue_add(app, 0));
     assert(queue->count == 1 && !queue->entries[0].pinned);
     assert(player_app_build_queue_remove(app, game->disc_id));
 
@@ -14799,9 +14796,7 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     assert(!player_app_rebuild_packages(app, NULL, NULL) && queue->count == 3);
     for (int i = 0; i < 3; ++i) assert(player_app_build_queue_edit(app, 0, 0));
 
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    assert(player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id,
-                                       app->outdated.reminder_game.iso_path));
+    assert(player_app_rebuild_packages(app, game->disc_id, game->iso_path));
     assert(!player_app_rebuild_reminder_visible(app));
     assert(queue->count == 2 && "one choice queues both old packages");
     assert(queue->entries[0].pinned && !queue->entries[0].variant[0]);
@@ -14968,10 +14963,9 @@ static PlayerPlayOnline read_play_online_offer(PlayerApp *app, const char *user_
     return player_app_play_online_offer(app, 0);
 }
 
-/* #5842: Play online asks before it starts an outdated original package, and Play anyway then
- * starts the original game, with no cheats, as the button itself does. PLAY's own Play anyway
- * keeps the player's choices. */
-static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, const char *media,
+/* #5842 and #6343: both start directly. Play online still chooses the
+   original game without cheats. */
+static void test_play_online_older_package(PlayerApp *app, const char *user_root, const char *media,
                                          const NkPackageBuildIdentity *older, const char *ace) {
     GameRecord *game = &app->games[0];
     static PlayerSettings saved_settings;
@@ -14999,13 +14993,12 @@ static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, 
     for (int online = 1; online >= 0; --online) {
         app->outdated.played_anyway_count = 0;
         app->request_launch = false;
-        assert(!(online ? player_app_play_online(app, 0) : player_app_request_play(app, 0)));
-        assert(player_app_rebuild_reminder_visible(app) && !app->request_launch);
-        player_app_rebuild_reminder_play_anyway(app);
+        assert(online ? player_app_play_online(app, 0) : player_app_request_play(app, 0));
+        assert(!player_app_rebuild_reminder_visible(app));
         assert(app->request_launch && app->request_launch_index == 0);
         assert(player_app_take_launch_request(app, false) == 0);
         assert(player_app_launch_begin(app, 0, work));
-        assert(work->settings.cheats == !online && "Play anyway keeps what was pressed");
+        assert(work->settings.cheats == !online && "Play keeps the chosen mode");
         player_launch_work_release(work);
     }
 
@@ -15068,7 +15061,7 @@ static void test_play_online_reads_and_builds_packages(PlayerApp *app, const cha
         assert(read_play_online_offer(app, user_root) == counts[i].on_ace);
     }
     g_fixture_ad_hoc = -1;
-    test_play_online_play_anyway(app, user_root, media, older, ace);
+    test_play_online_older_package(app, user_root, media, older, ace);
 
     /* Only the Ace package is left: the press builds the original, on the build's own page. */
     assert(nk_platform_remove_tree(path, NULL));
@@ -15204,7 +15197,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
            "judged by the one it plays PASS\n");
 
     /* The reverse: the authentic package is current and the Ace package old. Set to Ace, it
-       is an older build: the card and the header say so, and PLAY asks first. */
+       is an older build: the card and the header say so, and PLAY starts it. */
     g_fixture_build_identity = current;
     write_runtime_package_fixture_with_source_media(
         user_root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable,
@@ -15227,8 +15220,8 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
     assert(strcmp(text, "2 games were built by an older Nakagawa.") == 0 && offers);
     app->request_launch = false;
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    assert(!app->request_launch);
+    assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
+    assert(player_app_take_launch_request(app, false) == 0);
     {
         /* #4820: before the first scan has read this player's own identity, PLAY starts the game
            and never hashes the source tree on the launcher's thread. */
@@ -15240,7 +15233,8 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
         assert(files_hashed() == hashed);
         app->outdated.identity_known = true;
         app->request_launch = false;
-        assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+        assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
+        assert(player_app_take_launch_request(app, false) == 0);
     }
     {
         /* --prepare keeps or rebuilds each of the two on its own age. */
@@ -15258,7 +15252,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID", ace);
     app->active_view = VIEW_LIBRARY;
-    player_app_rebuild_reminder_rebuild_now(app);
+    assert(player_app_build_queue_add(app, 0));
     assert(app->rebuild_queue.active && app->rebuild_queue.count == 1);
     player_app_rebuild_queue_step(app);
     assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
@@ -15591,7 +15585,7 @@ static void reset_build_queue(PlayerApp *app, const char *queue_path) {
 }
 
 /* #4923: two images share ULUS99998 (games[0] and a second one, last), and its package is
-   an older build. Rebuild now on the second image's reminder builds from that image: the
+   an older build. Rebuild now on the second image builds from that image: the
    build's --iso-path is the second file, which the child checks. Add to queue keeps its
    image the same way, and a queued image that left the library leaves the queue rather
    than building from the other one. Failing before: the queue looked the disc ID up again
@@ -15632,8 +15626,7 @@ static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_ro
 
     app->outdated.played_anyway_count = 0;
     app->request_launch = false;
-    assert(!player_app_request_play(app, second) && player_app_rebuild_reminder_visible(app));
-    player_app_rebuild_reminder_rebuild_now(app);
+    assert(player_app_build_queue_add(app, second));
     assert(queue->active && queue->count == 1);
     assert(player_app_build_queue_entry_game(app, 0) == second);
     memset(queue, 0, sizeof(*queue));
@@ -17074,6 +17067,189 @@ static void test_queue_keeps_the_pc_awake(PlayerApp *app, const char *user_root)
 
 #endif /* NK_PLAYER_STATE_TEST_SEAMS */
 
+/* #6344: synthetic packages and the player's real session monitor. A stop
+   before the next rename must leave both complete packages recoverable. */
+static void test_previous_package(const PlayerApp *fixture, const char *root, const char *media) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    GameRecord *game = &app->games[0];
+    *game = fixture->games[0];
+    snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", root);
+    char rollback[640], old[768], live[768], state[768], aside[768], path[896], line[256];
+    snprintf(rollback, sizeof(rollback), "%s/cache/packages/ULUS99998/rollback", root);
+    snprintf(live, sizeof(live), "%s/packages/ULUS99998", root);
+    snprintf(old, sizeof(old), "%s/packages/ULUS99998", rollback);
+    snprintf(state, sizeof(state), "%s/ULUS99998.state", rollback);
+    snprintf(aside, sizeof(aside), "%s/ULUS99998.swap", rollback);
+    write_runtime_package_fixture_with_source_media(
+        rollback, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION,
+        "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, media);
+    char current[65], prior[65];
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", live);
+    fixture_sha_file(path, current);
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", old);
+    fixture_sha_file(path, prior);
+    assert(strcmp(current, prior));
+    snprintf(line, sizeof(line), "NK1 %s %s N 0\n", current, prior);
+    write_text_file(state, line);
+    NkRuntimePackageInfo info = {0};
+    snprintf(info.completion_digest, sizeof(info.completion_digest), "%s", current);
+    PlayerOnlinePackageFacts facts = {0};
+    player_online_package_facts_read(root, game, true, &info, &facts);
+    uint64_t bytes = 0;
+    assert(nk_platform_tree_size(old, NULL, &bytes) && bytes && facts.previous_bytes == bytes);
+    assert(!facts.can_remove_previous && !facts.can_go_back);
+    assert(!strcmp(facts.builder, "v0.0.1"));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    player_online_package_facts_read(root, game, true, &info, &facts);
+    assert(!facts.previous_bytes && !facts.can_remove_previous && !facts.can_go_back);
+    nk_platform_test_set_host_kind(host);
+#endif
+    assert(!player_app_previous_action(app, 0, false));
+    assert(!player_app_previous_action(app, 0, true));
+    NkLaunchSession *run = &app->launch_session;
+    run->package_launch = true;
+    strcpy(run->disc_id, game->disc_id);
+    strcpy(run->package_root, root);
+    strcpy(run->package_identity, prior);
+    player_previous_session(app, true, false);  /* an earlier process finishes late */
+    assert(!player_app_previous_action(app, 0, false));
+    strcpy(run->package_identity, current);
+    for (int i = 0; i < 7; ++i) {
+        player_previous_session(app, true, false);
+        player_online_package_facts_read(root, game, true, &info, &facts);
+        assert(facts.can_remove_previous && !facts.can_go_back);
+        app->active_view = VIEW_LIBRARY;
+        app->is_game_running = true;
+        app->launch_time_ms = 100;
+        app->child_first_frame = i != 0;
+        run->exit_code = i == 1 ? 7 : 0;
+        app->relay_semantic_stop = i == 2;
+        app->startup_stop[0] = i == 3 ? 'x' : 0;
+        assert(player_app_monitor_game_session(app, 2000));
+        assert(nk_platform_dir_exists(old) == (i != 6));
+        if (i == 1) {
+            player_online_package_facts_read(root, game, true, &info, &facts);
+            assert(facts.can_go_back);
+            snprintf(path, sizeof(path), "%s/experimental-ulus99998.exe", old);
+            write_text_file(path, "damaged");
+            player_online_package_facts_read(root, game, true, &info, &facts);
+            assert(!facts.can_go_back && !player_app_previous_action(app, 0, true));
+            write_file(path);
+        }
+    }
+    assert(!nk_platform_file_exists(state) && nk_platform_dir_exists(live));
+    write_runtime_package_fixture_with_source_media(
+        rollback, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION,
+        "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, media);
+    snprintf(line, sizeof(line), "NK1 %s %s F 0\n", current, prior);
+    write_text_file(state, line);
+    assert(player_app_previous_action(app, 0, true));
+    assert(app->request_launch && nk_platform_dir_exists(old));
+    assert(!player_app_previous_action(app, 0, false));
+    PlayerLaunchWork *work = calloc(1, sizeof(*work));
+    assert(work && player_app_launch_begin(app, 0, work));
+    assert(work->settings.save_backup_keep && work->save_backup_stamp[0]);
+    assert(!app->settings.save_backup_keep);
+    player_launch_work_release(work);
+    free(work);
+    /* Stop Go back after each rename, reversing direction each time. */
+    for (int i = 1; i <= 3; ++i) {
+        snprintf(line, sizeof(line), "NK1 %s %s R 0\n", i == 2 ? current : prior, i == 2 ? prior : current);
+        write_text_file(state, line);
+        assert(!nk_rename_utf8(live, aside));
+        if (i >= 2) assert(!nk_rename_utf8(old, live));
+        if (i >= 3) assert(!nk_rename_utf8(aside, old));
+        player_previous_recover(root, game);
+        assert(nk_platform_dir_exists(old) && nk_platform_dir_exists(live) && nk_platform_path_missing(aside));
+    }
+    player_previous_session(app, true, false);
+    assert(player_app_previous_action(app, 0, false));
+    assert(!nk_platform_dir_exists(old) && nk_platform_dir_exists(live));
+    snprintf(path, sizeof(path), "%s/completion-manifest.json", live);
+    fixture_sha_file(path, prior);
+    assert(!strcmp(prior, current));
+    /* Interrupted removal, including the last file and the empty folder. */
+    for (int step = 0; step < 4; ++step) {
+        write_runtime_package_fixture_with_source_media(
+            rollback, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION,
+            "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, media);
+        snprintf(path, sizeof(path), "%s/completion-manifest.json", old);
+        fixture_sha_file(path, prior);
+        snprintf(line, sizeof(line), "NK1 %s %s D 3\n", current, prior);
+        write_text_file(state, line);
+        if (step >= 1) assert(!nk_rename_utf8(old, aside));
+        if (step >= 2) assert(nk_platform_remove_tree(aside, "completion-manifest.json"));
+        if (step >= 3) {
+            snprintf(path, sizeof(path), "%s/completion-manifest.json", aside);
+            assert(!nk_remove_utf8(path));
+        }
+        player_previous_recover(root, game);
+        assert(nk_platform_path_missing(old) && nk_platform_path_missing(aside));
+        assert(nk_platform_path_missing(state) && nk_platform_dir_exists(live));
+    }
+    assert(test_remove_tree(rollback));
+    free(app);
+}
+
+/* #6343. Markers come from Nakagawa's runtime readers in ace.c, gui.c,
+   hle.c, hle_network.c, sched.c, cheats.c, sdl3vk.c and nk_input_profile.c. */
+static void test_older_runtime_settings(const char *root) {
+    static const struct { const char *marker; unsigned bit; } rows[] = {
+        {"SR_CHEATS_FILE", NK_RUNTIME_CHEATS}, {"SR_CHEATS_CHOICES", NK_RUNTIME_CHOICES},
+        {"SR_RECORD_PLAYED", NK_RUNTIME_RECORD}, {"SR_ADHOC_CROSS_PLAY", NK_RUNTIME_CROSS_PLAY},
+        {"second_stick", NK_RUNTIME_SECOND_STICK}, {"wideshape", NK_RUNTIME_SHAPE},
+        {"ACE_MODE: lines smooth", NK_RUNTIME_LINES}, {"SR_GAME_LANGUAGE", NK_RUNTIME_LANGUAGE},
+        {"SR_HDR", NK_RUNTIME_HDR}, {"SR_MOVIE_CAPTIONS", NK_RUNTIME_CAPTIONS},
+        {"SR_FAST_FORWARD_SPEED", NK_RUNTIME_FF_SPEED}
+    };
+    GameRecord game = {0};
+    NkRuntimePackageInfo info = {0};
+    PlayerOnlinePackageFacts facts = {0};
+    snprintf(info.executable_path, sizeof(info.executable_path), "%s/markers.bin", root);
+    strcpy(info.runtime_source_commit, "0034d3ef5af5c8a0e4ab32487b6939005c21a34c");
+    PlayerPlayResolved saved = {.on = true, .mode = PLAYER_PLAY_ACE};
+    saved.part[PLAYER_PART_WIDE] = saved.part[PLAYER_PART_WIDE_SHAPE] = 1;
+    saved.part[PLAYER_PART_CAPTIONS] = saved.part[PLAYER_PART_LINES] = 1;
+    saved.part[PLAYER_PART_HDR] = 200;
+    saved.part[PLAYER_PART_FF_SPEED] = 5;
+    const size_t count = sizeof(rows) / sizeof(rows[0]);
+    for (size_t omit = 0; omit <= count; ++omit) {
+        FILE *file = nk_fopen_utf8(info.executable_path, "wb");
+        assert(file);
+        assert(fseek(file, 65534, SEEK_SET) == 0);
+        for (size_t i = 0; i < count; ++i)
+            if (i != omit) assert(fprintf(file, "%s\n", rows[i].marker) > 0);
+        assert(!fclose(file));
+        player_online_package_facts_read(root, &game, true, &info, &facts);
+        assert(!strcmp(facts.builder, "v0.1.0"));
+        unsigned missing = omit == count ? 0 : rows[omit].bit;
+        assert(facts.missing == missing);
+        PlayerPlayResolved play = saved;
+        NkRuntimeConfig config = {.hdr_nits = 200, .game_language = 7, .fast_forward_speed = 5};
+        assert(player_play_launch_line(&play, config.ace_spec, sizeof(config.ace_spec)));
+        player_fit_runtime_settings(missing, &play, &config);
+        assert((strstr(config.ace_spec, ";wideshape=") == NULL) == (missing == NK_RUNTIME_SHAPE));
+        assert((strstr(config.ace_spec, ";lines=") == NULL) == (missing == NK_RUNTIME_LINES));
+        assert((strstr(config.ace_spec, ";captions=") == NULL) == (missing == NK_RUNTIME_CAPTIONS));
+        assert(config.hdr_nits == (missing == NK_RUNTIME_HDR ? 0 : 200));
+        assert(config.game_language == (missing == NK_RUNTIME_LANGUAGE ? 1 : 7));
+        assert(config.fast_forward_speed == (missing == NK_RUNTIME_FF_SPEED ? 3 : 5));
+    }
+    assert(!nk_remove_utf8(info.executable_path));
+    char builder[NK_MAX_PATH];
+    snprintf(builder, sizeof(builder), "%s/builder.txt", root);
+    write_text_file(builder, "v1.2.3-dev 2026-12-31");
+    snprintf(info.package_root, sizeof(info.package_root), "%s", root);
+    info.runtime_source_commit[0] = 0;
+    player_online_package_facts_read(root, &game, true, &info, &facts);
+    assert(!strcmp(facts.builder, "v1.2.3-dev 2026-12-31"));
+    assert(!nk_remove_utf8(builder));
+}
+
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
  * experimental title with a valid package and a disc in place; install_root
@@ -17155,6 +17331,8 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
        about it is incompatible. */
     assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
                                                sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    test_older_runtime_settings(user_root);
+    test_previous_package(app, user_root, source_media_json);
     NkPackageBuildIdentity recorded;
     assert(nk_title_manifest_aot_package_build_identity(user_root, "ULUS99998", NULL, &recorded));
     assert(!nk_package_build_identity_equal(&recorded, &current));
@@ -17222,20 +17400,9 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     test_android_host_refuses_build_requests(app);
 #endif
 
-    /* Another image of the same disc cannot take over Play anyway (#4811). */
+    /* #6343: Play goes straight to the installed package. */
     app->request_launch = false;
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    GameRecord original = app->games[0];
-    strcpy(app->games[0].iso_path, "other.iso");
-    player_app_rebuild_reminder_play_anyway(app);
-    assert(!app->request_launch && !app->outdated.played_anyway_count);
-    app->games[0] = original;
-
-    /* Launching an outdated game reminds once; Play anyway launches. */
-    app->request_launch = false;
-    assert(!player_app_request_play(app, 0));
-    assert(player_app_rebuild_reminder_visible(app) && !app->request_launch);
-    player_app_rebuild_reminder_play_anyway(app);
+    assert(player_app_request_play(app, 0));
     assert(!player_app_rebuild_reminder_visible(app));
     assert(app->request_launch && app->request_launch_index == 0);
     app->request_launch = false;
@@ -17244,39 +17411,16 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     app->request_launch = false;
     assert(player_app_request_play(app, 1) && app->request_launch_index == 1);
     app->request_launch = false;
-    /* A build of that game starts while its reminder is open (#4658): the
-       reminder closes, since the game's page says it rebuilds, and it does not
-       come back when the build ends. Play anyway never does nothing silently. */
-    app->outdated.played_anyway_count = 0;
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    package_builder_init_session(&app->build_session, "ULUS99998", "Reminder fixture");
+    /* #4658: Play is blocked only while this game's own build runs. */
+    package_builder_init_session(&app->build_session, "ULUS99998", "Build fixture");
     app->build_session.is_building = true;
-    player_app_rebuild_queue_step(app);
-    assert(!player_app_rebuild_reminder_visible(app) && !app->outdated.reminder_visible);
-    app->build_session.is_building = false;
-    player_app_rebuild_queue_step(app);
-    assert(!player_app_rebuild_reminder_visible(app) && !app->request_launch);
-    /* Pressed in the frame the build started, before the step ran. */
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    app->build_session.is_building = true;
-    player_app_rebuild_reminder_play_anyway(app);
-    assert(!player_app_rebuild_reminder_visible(app) && !app->request_launch &&
-           app->outdated.played_anyway_count == 0);
-    app->build_session.is_building = false;
-    player_app_rebuild_queue_step(app);
-    assert(!player_app_rebuild_reminder_visible(app));
-    /* Another game's build leaves the reminder open. */
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    assert(!player_app_request_play(app, 0) && !app->request_launch);
     package_builder_init_session(&app->build_session, "ULUS99997", "Other fixture");
     app->build_session.is_building = true;
-    player_app_rebuild_queue_step(app);
-    assert(player_app_rebuild_reminder_visible(app));
+    assert(player_app_request_play(app, 0) && app->request_launch);
+    assert(player_app_take_launch_request(app, false) == 0);
     app->build_session.is_building = false;
-    app->outdated.reminder_visible = false;
-    /* Rebuild now enqueues. */
-    app->outdated.played_anyway_count = 0;
-    assert(!player_app_request_play(app, 0));
-    player_app_rebuild_reminder_rebuild_now(app);
+    assert(player_app_build_queue_add(app, 0));
     assert(!app->request_launch && !player_app_rebuild_reminder_visible(app));
     assert(app->rebuild_queue.active && app->rebuild_queue.count == 1);
     assert(strcmp(app->rebuild_queue.entries[0].disc_id, "ULUS99998") == 0);
@@ -17349,12 +17493,11 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
            strcmp(card.word, "Disc missing") == 0);
     printf("[PLAYER_STATE_TEST] a failed rebuild keeps the old package; a missing disc is skipped PASS\n");
 
-    /* A rebuild that passes leaves a package this Nakagawa built. #4793: the game's PLAY
-       reminder is open when the queue starts its rebuild. The next step closes the reminder,
-       and the game's card says the queue rebuilds it (REBUILDING on its page). */
+    /* An explicit rebuild still replaces this package. */
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
     app->request_launch = false;
-    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
+    assert(player_app_take_launch_request(app, false) == 0);
     assert(player_app_rebuild_enqueue(app, "ULUS99998"));
     assert(app->rebuild_queue.count == 1);                    /* a new run */
     player_app_rebuild_queue_step(app);

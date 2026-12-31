@@ -279,6 +279,13 @@ bool nk_title_manifest_package_dir_name(const char *disc_id,
                                         const char *enhancement_package_id,
                                         char *out, size_t out_size);
 
+/* A saved package uses the current library's inputs, profile and disc. */
+NkRuntimePackageStatus nk_title_manifest_validate_previous_package(
+    const char *package_base, const char *user_data_root, const char *disc_id,
+    const char *variant, const char *title_id, bool experimental, const char *executable,
+    const char *version, const char *media, uint32_t abi, NkRuntimePackageInfo *info
+);
+
 /* Validate the v2 generated package at <user_data_root>/packages/<DISC_ID>, or
  * at <user_data_root>/packages/<DISC_ID>-enhanced-<id> when
  * `enhancement_package_id` names one. The package must be the variant its

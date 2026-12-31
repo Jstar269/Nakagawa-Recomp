@@ -7,6 +7,7 @@
 
 #include "player_ui_nk.h"
 #include "nk_steam_shortcuts.h"
+#include "nk_launch.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
@@ -909,6 +910,11 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
     if (name_room < room) game_title(ui, name, p, name_room);
     else scr_name(ui, GAME_ID(11), name, room, p->game_name, mobile ? 18 : 24, theme->paper, false);
     game_text(ui, GAME_ID(12), facts, room, p->caption+1, theme->muted);
+    if (m->builder && *m->builder) {
+        char line[128];
+        snprintf(line, sizeof(line), NK_UI_STR(GAME_BUILDER), m->builder);
+        game_text(ui, GAME_ID(70), line, room, p->caption, theme->muted);
+    }
     game_text(ui, GAME_ID(13), m->copy_label, room, p->caption, theme->muted);
     if (game->older_save_detail && *game->older_save_detail)
         game_text(ui, TITLE_ID_STATUS_PILL, game->library_status, room, p->caption, theme->muted);
@@ -1237,6 +1243,20 @@ static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const 
     if (scr_row(ui, PLAYER_UI_ID_GAME_DETAILS, p, NK_UI_STR(GAME_MORE),
                 game->library_status_detail, NULL, room, SCR_LINK, 0, SCR_INFO))
         result = game_page(m, PLAYER_UI_GAME_DETAILS);
+    if (m->previous_size[0]) {
+        if (m->go_back && scr_row(ui, PLAYER_UI_ID_GAME_GO_BACK, p, NK_UI_STR(GAME_GO_BACK),
+                                  NK_UI_STR(GAME_PREVIOUS), NULL, room, SCR_LINK, 0, SCR_NONE))
+            result = action(PLAYER_UI_ACTION_REBUILD, m->title_index, (PlayerUiPrimaryAction)PLAYER_UI_GO_BACK);
+        if (scr_row(ui, PLAYER_UI_ID_GAME_PREVIOUS, p,
+                    m->remove_previous ? NK_UI_STR(GAME_REMOVE_PREVIOUS) : NK_UI_STR(GAME_PREVIOUS),
+                    NULL, m->previous_size, room, SCR_VALUE,
+                    m->remove_previous ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT
+                                       : NK_UI_BUTTON_DISABLED, SCR_NONE))
+            result = action(PLAYER_UI_ACTION_REBUILD, m->title_index,
+                            (PlayerUiPrimaryAction)PLAYER_UI_REMOVE_PREVIOUS);
+    } else if (m->host == NK_HOST_ANDROID && !game->is_demo) {
+        game_text(ui, GAME_ID(71), NK_UI_STR(GAME_NO_PREVIOUS), room, p->caption, nk_ui_theme(ui)->muted);
+    }
     if (m->play_online) {
         const char *hint = m->play_online_offline ? NK_UI_STR(SHARED_OFFLINE_REASON)
                          : m->play_online_builds ? NK_UI_STR(TITLE_PLAY_ONLINE_BUILD_DETAIL)
@@ -1254,9 +1274,25 @@ static PlayerUiAction game_options(NkUi *ui, const PlayerUiTitleModel *m, const 
         scr_row(ui, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, p, NK_UI_STR(SETTINGS_ENHANCED), NULL,
                 NULL, room, SCR_LINK, 0, SCR_FILTER))
         result = action(PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    const char *update = NK_UI_STR(GAME_UPDATE_SETTING);
+    bool cheats = !(m->missing_features & (NK_RUNTIME_CHEATS | NK_RUNTIME_CHOICES));
     if (m->cheats_shown && scr_row(ui, PLAYER_UI_ID_TITLE_CHEATS, p,
-            safe_text(m->cheats_label, NK_UI_STR(TITLE_CHEATS)), NULL, NULL, room, SCR_LINK, 0, SCR_SPACE))
+            cheats ? safe_text(m->cheats_label, NK_UI_STR(TITLE_CHEATS)) : NK_UI_STR(TITLE_CHEATS),
+            cheats ? NULL : update, NULL, room, SCR_LINK, cheats ? 0 : NK_UI_BUTTON_DISABLED, SCR_SPACE))
         result = action(PLAYER_UI_ACTION_OPEN_CHEATS, m->title_index, PLAYER_UI_PRIMARY_NONE);
+    /* Library settings stay editable for the other games. */
+    if (m->missing_features & NK_RUNTIME_LANGUAGE)
+        scr_row(ui, GAME_ID(72), p, NK_UI_STR(GAME_LANGUAGE), update, NULL, room, SCR_VALUE,
+                NK_UI_BUTTON_DISABLED, SCR_NONE);
+    if (m->missing_features & NK_RUNTIME_SECOND_STICK)
+        scr_row(ui, GAME_ID(73), p, NK_UI_STR(CONTROLLER_SECOND_STICK_TITLE), update, NULL, room,
+                SCR_VALUE, NK_UI_BUTTON_DISABLED, SCR_NONE);
+    if (m->missing_features & NK_RUNTIME_CROSS_PLAY)
+        scr_row(ui, GAME_ID(74), p, NK_UI_STR(SETTINGS_CROSS_PLAY), update, NULL, room, SCR_VALUE,
+                NK_UI_BUTTON_DISABLED, SCR_NONE);
+    if (m->record_shown && (m->missing_features & NK_RUNTIME_RECORD))
+        scr_row(ui, PLAYER_UI_ID_TITLE_RECORD, p, NK_UI_STR(TITLE_RECORD_HEADING), update, NULL,
+                room, SCR_VALUE, NK_UI_BUTTON_DISABLED, SCR_NONE);
     if ((m->achievements_status || m->achievements_notice) &&
         scr_row(ui, PLAYER_UI_ID_GAME_ACHIEVEMENTS, p, NK_UI_STR(SETTINGS_ACHIEVEMENTS),
                 NULL, NULL, room, SCR_LINK, 0, SCR_CUP))
@@ -1827,7 +1863,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         const char *cheats = safe_text(model->cheats_label, NK_UI_STR(TITLE_CHEATS));
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, cheats, NK_UI_BUTTON_LARGE));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_CHEATS, cheats,
-                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT |
+                                         ((model->missing_features & (NK_RUNTIME_CHEATS | NK_RUNTIME_CHOICES))
+                                             ? NK_UI_BUTTON_DISABLED : 0))) {
                             result = action(PLAYER_UI_ACTION_OPEN_CHEATS, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
@@ -2283,6 +2321,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 /* Focus on the switch shows what it does and what the last session left. */
                 nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_RECORD, TITLE_ID_RECORD_CARD);
                 nk_ui_text_role(ui, TITLE_ID_RECORD_TEXT,
+                                model->missing_features & NK_RUNTIME_RECORD ? NK_UI_STR(GAME_UPDATE_SETTING) :
                                 model->record_next ? NK_UI_STR(TITLE_RECORD_ON_DETAIL)
                                                    : NK_UI_STR(TITLE_RECORD_OFF_DETAIL),
                                 NK_UI_TYPE_BODY_S, theme->paper);

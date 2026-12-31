@@ -5560,6 +5560,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         /* Games an older Nakagawa built: the prompt, the library banner, the
            launch reminder and the title page's Rebuild. */
         PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
+        if (op == PLAYER_UI_REMOVE_PREVIOUS || op == PLAYER_UI_GO_BACK) {
+            if (!player_app_previous_action(app, (int)action->title_index, op == PLAYER_UI_GO_BACK))
+                player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", NK_UI_STR(GAME_PREVIOUS),
+                                     NK_UI_STR(GAME_PREVIOUS_FAILED), NK_UI_STR(TITLE_BACK), VIEW_LIBRARY);
+            return;
+        }
         if (action->choice_index == 1) {
             if (op == PLAYER_UI_REBUILD_ALL) {
                 (void)player_app_rebuild_packages(app, NULL, NULL);
@@ -5844,7 +5850,6 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     } else if (action->kind == PLAYER_UI_ACTION_PRIMARY) {
         switch (action->primary) {
             case PLAYER_UI_PRIMARY_PLAY:
-                /* An outdated game asks first (Rebuild now or Play anyway). */
                 (void)player_app_request_play(app, index);
                 break;
             case PLAYER_UI_PRIMARY_BUILD:
@@ -6064,6 +6069,7 @@ static int SDLCALL player_package_status_thread_main(void *userdata) {
         root = default_root;
     }
 
+    if (root && !player_game_is_showcase(&job->game)) player_previous_recover(root, &job->game);
     char before_identity[65] = "";
     bool before_valid = root && nk_launch_runtime_package_cache_identity_for_launch(
         root, &job->game, &job->enhancement_sources, before_identity);

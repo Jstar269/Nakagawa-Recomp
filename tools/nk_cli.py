@@ -3006,7 +3006,11 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
     one) shares one cache folder, so only the backups named for this target are
     looked at: another variant's package is never moved into this one's folder.
     """
-    if target_dir.exists() or target_dir.is_symlink() or not cache_dir.is_dir():
+    if _is_link(target_dir) or not cache_dir.is_dir():
+        return None
+    installed = target_dir.exists()
+    if installed and (_is_android_export_package(target_dir) or
+                      not (target_dir / package_cache.COMPLETION_MANIFEST).is_file()):
         return None
     prefix = _swap_backup_prefix(target_dir)
     try:
@@ -3028,6 +3032,13 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
     if not backups:
         return None
     newest = max(backups, key=lambda path: int(path.name[len(prefix):]))
+    if installed:
+        if package_cache.validate_package_cache(target_dir)[0]:
+            try:
+                package_cache.keep_previous_package(newest, target_dir, cache_dir)
+            except (OSError, ValueError, package_cache.PackageCacheError) as exc:
+                print(f"PREVIOUS_PACKAGE: could not recover the previous version: {exc}", file=sys.stderr)
+        return None
     # The backup was renamed out of target_dir's parent, so the two share a file system
     # and the rename back needs no copy; the parent itself may have been removed since.
     target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -3093,7 +3104,14 @@ def _swap_in_recorded_package(staging: Path, target_dir: Path, cache_dir: Path,
                     _replace_package_folder(backup, target_dir)
             raise
     if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+        if not _is_android_export_package(target_dir):
+            try:
+                package_cache.keep_previous_package(backup, target_dir, cache_dir)
+            except (OSError, ValueError, package_cache.PackageCacheError) as exc:
+                print(f"PREVIOUS_PACKAGE: kept the backup but could not register it: {exc}", file=sys.stderr)
+                return
+        if backup.exists():
+            shutil.rmtree(backup)
 
 
 def _package_tree_file_bytes(root: Path) -> int:
@@ -5212,6 +5230,12 @@ def _package_validate(st):
             print(f"PACKAGE_RUNTIME_ONLY: removed {removed_files} build outputs ({removed_bytes} bytes)")
     if module_dir is not None:
         _require_packaged_modules(build_dir, package_json)
+    from make_app_icon import read_version
+
+    builder = "v" + read_version()
+    if "-dev" in builder:
+        builder += time.strftime(" %Y-%m-%d", time.gmtime())
+    _write_private_file(build_dir / "builder.txt", builder.encode("ascii"))
     package_cache.write_completion_manifest(
         build_dir,
         cache_key,

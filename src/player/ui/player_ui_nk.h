@@ -368,6 +368,8 @@ typedef enum {
     PLAYER_UI_REBUILD_HIDE_BANNER,   /* the banner's Hide: for this session */
     PLAYER_UI_REBUILD_NOW,           /* the launch reminder's Rebuild now */
     PLAYER_UI_REBUILD_PLAY_ANYWAY,   /* the launch reminder's Play anyway */
+    PLAYER_UI_REMOVE_PREVIOUS,
+    PLAYER_UI_GO_BACK,
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
@@ -1096,6 +1098,7 @@ typedef struct {
     bool stored_on;             /* the library switch, even when another option overrides it */
     bool inherited;             /* this title follows the library value */
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
+    bool needs_update;
     const char *disabled_reason;
     const char *tag;            /* a condition tag ("Ace only"), or NULL */
     bool experimental;          /* an Experimental part: "Experimental" tag beside the name */
@@ -1600,6 +1603,7 @@ typedef struct {
     bool aim_no_buttons;            /* and none is chosen yet: the mouse does nothing */
     /* The second stick (#1791): the controller buttons' button that opens its page, and on the
        page each direction's button, up, down, left and right, and its two points */
+    bool second_unavailable;
     const char *second_stick;       /* "Second stick: Off" */
     bool second_stick_left;         /* the second stick is the controller's left one */
     bool second_stick_for_mouse;    /* opened from the mouse aiming settings */
@@ -1825,6 +1829,11 @@ typedef struct {
     /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
        demo. The button's words say how many cheats a start applies while the Cheats setting
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
+    unsigned missing_features;
+    const char *builder;
+    char previous_size[48];
+    bool remove_previous;
+    bool go_back;
     bool cheats_shown;
     const char *cheats_label;
     bool learning, play_offer;
@@ -1982,6 +1991,8 @@ enum {
     PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2027u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
+    PLAYER_UI_ID_GAME_PREVIOUS = 0x204cu,
+    PLAYER_UI_ID_GAME_GO_BACK = 0x204du,
     PLAYER_UI_ID_GAME_OPTIONS = 0x2040u,
     PLAYER_UI_ID_GAME_DISC = 0x204cu,
     PLAYER_UI_ID_GAME_DETAILS = 0x2041u,

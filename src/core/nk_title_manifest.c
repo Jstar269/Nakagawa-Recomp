@@ -6024,6 +6024,7 @@ typedef struct {
 } PackageComparisonSnapshot;
 
 static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
+    const char *package_base,
     const char *user_data_root,
     const char *disc_id,
     const char *enhancement_package_id,
@@ -6057,7 +6058,7 @@ static NkRuntimePackageStatus validate_aot_package_with(
     size_t reason_size
 ) {
     NkRuntimePackageStatus status = nk_title_manifest_validate_aot_package_checked(
-        user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
+        NULL, user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable,
         current_disc_version, source_iso_path, player_abi_version, media_check, out_info,
         comparison,
@@ -6070,6 +6071,18 @@ static NkRuntimePackageStatus validate_aot_package_with(
         return NK_RUNTIME_PACKAGE_UNKNOWN;
     }
     return status;
+}
+
+/* A saved package uses the current library's inputs, profile and disc. */
+NkRuntimePackageStatus nk_title_manifest_validate_previous_package(
+    const char *package_base, const char *user_data_root, const char *disc_id,
+    const char *variant, const char *title_id, bool experimental, const char *executable,
+    const char *version, const char *media, uint32_t abi, NkRuntimePackageInfo *info
+) {
+    char reason[512];
+    return nk_title_manifest_validate_aot_package_checked(
+        package_base, user_data_root, disc_id, variant, title_id, experimental, executable,
+        version, media, abi, NK_SOURCE_MEDIA_FULL, info, NULL, reason, sizeof(reason));
 }
 
 /* The launch path: the source media are hashed in full (NK_SOURCE_MEDIA_FULL). */
@@ -6115,6 +6128,7 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package_for_display(
 }
 
 static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
+    const char *package_base,
     const char *user_data_root,
     const char *disc_id,
     const char *enhancement_package_id,
@@ -6178,7 +6192,8 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
             "The package folder name could not be formed.");
         return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
     }
-    if (!package_join_path(package_root, sizeof(package_root), user_data_root, package_relative) ||
+    if (!package_join_path(package_root, sizeof(package_root),
+                           package_base ? package_base : user_data_root, package_relative) ||
         !nk_platform_dir_exists(package_root)) {
         package_rebuild_reason(reason, reason_size,
             enhanced ? "The enhanced runtime package is missing."
@@ -6265,7 +6280,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     char package_digest[65];
     package_hash_bytes(package_text, package_length, package_digest);
     char status_identity_digest[65] = "";
-    bool status_identity_valid = !comparison && !is_experimental &&
+    bool status_identity_valid = !package_base && !comparison && !is_experimental &&
         nk_title_manifest_aot_package_cache_identity_at_epoch(
             user_data_root, normalized, enhancement_package_id, title_id, false,
             selected_executable,
@@ -6495,7 +6510,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         memcpy(resolved_info.executable_path, resolved_executable,
                strlen(resolved_executable) + 1);
         memcpy(resolved_info.image_path, resolved_image, strlen(resolved_image) + 1);
-        if (!comparison && !is_experimental) {
+        if (!package_base && !comparison && !is_experimental) {
             /* The publication point. A catalog clear/reload landing here must
                not be absorbed into the entry: the digest below is the one that
                gets published next to `catalog_epoch`, so it has to be computed

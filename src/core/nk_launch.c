@@ -83,77 +83,109 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
     return true;
 }
 
-/* Whether the runtime in a package's executable knows the cheats switch (#2639). A package is
-   linked with the runtime of the Nakagawa that built it, and one built before cheats existed
-   ignores SR_CHEATS without a word: no marker in its window and no line in its log. The
-   package's build identity (NkPackageBuildIdentity) says only that another Nakagawa built it,
-   not which one came first, and nothing else a package records names its runtime's features.
-   So the launcher asks the executable: a runtime that reads the switch holds the name of the
-   variable its file comes from in its data. An executable that cannot be read (or no memory
-   to read it with) answers true, so the launch itself reports what is wrong with it. */
-static bool launch_runtime_names(const char *executable_path, const char *marker) {
-    const size_t marker_len = strlen(marker);
-    const size_t block_size = 65536u;
-    unsigned char *block;
-    size_t kept = 0u;
-    bool found = false;
-    FILE *f;
-    if (!executable_path || !executable_path[0]) return true;
-    f = nk_fopen_utf8(executable_path, "rb");
-    if (!f) return true;
-    block = (unsigned char *)malloc(block_size);
-    if (!block) {
-        fclose(f);
-        return true;
+/* A package runs the runtime that built it. Look for the names its readers
+   use. Leave unreadable executables to the launcher's own error reporting. */
+typedef struct {
+    unsigned feature;
+    const char *name;
+} LaunchMarker;
+
+static const LaunchMarker launch_markers[] = {
+    {NK_RUNTIME_CHEATS, "SR_CHEATS_FILE"},
+    {NK_RUNTIME_CHOICES, "SR_CHEATS_CHOICES"},
+    {NK_RUNTIME_RECORD, "SR_RECORD_PLAYED"},
+    {NK_RUNTIME_CROSS_PLAY, "SR_ADHOC_CROSS_PLAY"},
+    {NK_RUNTIME_SECOND_STICK, "second_stick"},
+    {NK_RUNTIME_SHAPE, "wideshape"},
+    {NK_RUNTIME_LINES, "ACE_MODE: lines smooth"},
+    {NK_RUNTIME_LANGUAGE, "SR_GAME_LANGUAGE"},
+    {NK_RUNTIME_HDR, "SR_HDR"},
+    {NK_RUNTIME_CAPTIONS, "SR_MOVIE_CAPTIONS"},
+    {NK_RUNTIME_FF_SPEED, "SR_FAST_FORWARD_SPEED"}
+};
+
+/* Read the executable once, including markers split across blocks. */
+static unsigned launch_missing(const char *path, const LaunchMarker *markers, size_t count,
+                               unsigned requested) {
+    unsigned missing = 0;
+    size_t overlap = 0, kept = 0;
+    for (size_t i = 0; i < count; ++i) {
+        missing |= markers[i].feature & requested;
+        size_t tail = strlen(markers[i].name) - 1;
+        if (tail > overlap) overlap = tail;
     }
-    for (;;) {
-        size_t got = fread(block + kept, 1u, block_size - kept, f);
+    FILE *file = path && *path ? nk_fopen_utf8(path, "rb") : NULL;
+    if (!file) return 0;
+    unsigned char block[65536];
+    while (missing) {
+        size_t got = fread(block + kept, 1, sizeof(block) - kept, file);
+        if (!got) break;
         size_t have = kept + got;
-        if (got == 0u) break;
-        for (size_t i = 0u; i + marker_len <= have && !found; i++) {
-            if (block[i] == (unsigned char)marker[0] && memcmp(block + i, marker, marker_len) == 0) found = true;
+        for (size_t m = 0; m < count; ++m) {
+            if (!(missing & markers[m].feature)) continue;
+            const char *name = markers[m].name;
+            size_t len = strlen(name);
+            const unsigned char *at = block, *end = block + have;
+            while ((size_t)(end - at) >= len) {
+                at = memchr(at, name[0], (size_t)(end - at) - len + 1);
+                if (!at) break;
+                if (memcmp(at, name, len) == 0) {
+                    missing &= ~markers[m].feature;
+                    break;
+                }
+                ++at;
+            }
         }
-        if (found) break;
-        /* Keep the tail a marker could start in. */
-        kept = have < marker_len - 1u ? have : marker_len - 1u;
+        kept = have < overlap ? have : overlap;
         memmove(block, block + have - kept, kept);
     }
-    /* A read that failed part way (a lock, a drive that went away) is an executable that
-       cannot be read, not one whose runtime predates cheats. */
-    if (!found && ferror(f)) found = true;
-    free(block);
-    fclose(f);
-    return found;
+    if (ferror(file)) missing = 0;
+    fclose(file);
+    return missing;
+}
+
+static bool launch_runtime_names(const char *path, const char *name) {
+    const LaunchMarker marker = {1, name};
+    return !launch_missing(path, &marker, 1, 1);
+}
+
+static unsigned launch_missing_features(const char *path, unsigned features) {
+    return launch_missing(path, launch_markers, sizeof(launch_markers) / sizeof(launch_markers[0]),
+                          features);
+}
+
+unsigned nk_launch_runtime_missing(const char *path) {
+    return launch_missing_features(path, ~0u);
 }
 
 bool nk_launch_runtime_reads_cheats(const char *executable_path) {
-    return launch_runtime_names(executable_path, "SR_CHEATS_" "FILE");
+    return !launch_missing_features(executable_path, NK_RUNTIME_CHEATS);
 }
 
 /* The same question for recording a run a person plays (#4969). */
 bool nk_launch_runtime_records_play(const char *executable_path) {
-    return launch_runtime_names(executable_path, "SR_RECORD_PLAYED");
+    return !launch_missing_features(executable_path, NK_RUNTIME_RECORD);
 }
 
 /* The same question for the Cheats panel's saved choices: a runtime built before them reads the
    cheat file and ignores the choices, so it would run a cheat the user turned off. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
-    return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
+    return !launch_missing_features(executable_path, NK_RUNTIME_CHOICES);
 }
 
 /* And for "Play with PSP and PPSSPP players" (#4952): a runtime built before it plays with everyone. */
 static bool launch_runtime_reads_cross_play(const char *executable_path) {
-    return launch_runtime_names(executable_path, "SR_ADHOC_" "CROSS_PLAY");
+    return !launch_missing_features(executable_path, NK_RUNTIME_CROSS_PLAY);
 }
 
 /* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
 bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
-    return launch_runtime_names(executable_path, "wide" "shape");
+    return !launch_missing_features(executable_path, NK_RUNTIME_SHAPE);
 }
 
 /* The runtime's own start line for the part (src/rt/ace.c): the key's name alone is too common a word. */
 bool nk_launch_runtime_reads_smooth_lines(const char *executable_path) {
-    return launch_runtime_names(executable_path, "ACE_MODE: lines " "smooth");
+    return !launch_missing_features(executable_path, NK_RUNTIME_LINES);
 }
 
 /* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
@@ -166,7 +198,7 @@ static bool launch_cheat_database_path(const char *user_data_root, char *out_pat
 
 /* The profile member's name, in the runtime's profile reader (nk_input_profile.c). */
 bool nk_launch_runtime_reads_second_stick(const char *executable_path) {
-    return launch_runtime_names(executable_path, "second_" "stick");
+    return !launch_missing_features(executable_path, NK_RUNTIME_SECOND_STICK);
 }
 
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else

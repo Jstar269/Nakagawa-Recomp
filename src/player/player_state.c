@@ -653,11 +653,69 @@ NkRuntimePackageStatus player_runtime_package_status_check(
     return status;
 }
 
+static bool previous_backup_required(const char *root, const GameRecord *game);
+static void previous_facts(const char *root, const GameRecord *game, const char *digest,
+                           PlayerOnlinePackageFacts *facts);
+
+/* Release tags from Jstar269/Nakagawa-Recomp. Earlier development builds only
+   recorded a commit, so show that revision instead of guessing a release. */
+static void player_package_builder(const char *root, const GameRecord *game,
+                                   const NkRuntimePackageInfo *info, char *out, size_t cap) {
+    static const struct { const char *commit, *version; } releases[] = {
+        {"d1c7d80dfeaae4d6b94254b8c3158c2d319b8f9d", "v0.0.1"},
+        {"9a94f20408baa907d8a48693adc693c98720121c", "v0.0.2"},
+        {"2263985dd8882acbbf1a7313f3752979e7f88e2d", "v0.0.3"},
+        {"c7a345d154b3721d7a4ba82e40dd890d75d61905", "v0.0.4"},
+        {"0034d3ef5af5c8a0e4ab32487b6939005c21a34c", "v0.1.0"}
+    };
+    const char *commit = info->runtime_source_commit;
+    for (size_t i = 0; i < sizeof(releases) / sizeof(releases[0]); ++i) {
+        if (strcmp(commit, releases[i].commit) == 0) {
+            snprintf(out, cap, "%s", releases[i].version);
+            return;
+        }
+    }
+    char path[NK_MAX_PATH], version[64] = "";
+    if (player_join_path(path, sizeof(path), info->package_root, "builder.txt") &&
+        nk_platform_inspect_entry(path, &(uint64_t){0}) == NK_ENTRY_FILE) {
+        FILE *file = nk_fopen_utf8(path, "rb");
+        if (file) {
+            if (!fgets(version, sizeof(version), file)) version[0] = 0;
+            fclose(file);
+        }
+    }
+    if (version[0] == 'v' && !version[strspn(version, "v0123456789.-devrc ")])
+        snprintf(out, cap, "%s", version);
+    else if (*commit) snprintf(out, cap, "%.12s", commit);
+    else {
+        NkPackageBuildIdentity id;
+        /* The first release recorded the runtime digest without a revision. */
+        if (root && nk_title_manifest_aot_package_build_identity(
+                        root, game->disc_id, game->enhancement_package_id, &id) &&
+            !strcmp(id.runtime_source_digest,
+                    "d1de93861db9fa8c572e2ff473bc6aab1245e8338469d488e5cebbe0fce80beb"))
+            snprintf(out, cap, "v0.0.1");
+        else out[0] = 0;
+    }
+}
+
+const PlayerOnlinePackageFacts *player_app_package_facts(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count) return NULL;
+    const PlayerRuntimePackageCacheEntry *entry = player_runtime_cache_for_game(app, &app->games[index]);
+    return entry && entry->status_valid && entry->status == NK_RUNTIME_PACKAGE_OK ? &entry->online : NULL;
+}
+
 void player_online_package_facts_read(const char *user_data_root, const GameRecord *game,
                                       bool selected_ok, const NkRuntimePackageInfo *info,
                                       PlayerOnlinePackageFacts *out) {
     if (!out || !game) return;
-    if (info) out->selected_ad_hoc = selected_ok && info->ad_hoc_play;
+    if (info) {
+        out->selected_ad_hoc = selected_ok && info->ad_hoc_play;
+        out->missing = selected_ok ? nk_launch_runtime_missing(info->executable_path) : 0;
+        out->builder[0] = 0;
+        previous_facts(user_data_root, game, selected_ok ? info->completion_digest : "", out);
+        if (selected_ok) player_package_builder(user_data_root, game, info, out->builder, sizeof(out->builder));
+    }
     if (!game->enhancement_package_id[0]) {
         out->original_available = selected_ok;
         out->original_ad_hoc = out->selected_ad_hoc;
@@ -6082,6 +6140,28 @@ int player_play_fast_forward_speed(const PlayerPlayResolved *play) {
    ACE_SPEC_MAX, checked here in the C99 form because the core cannot include src/rt/ace.h. */
 typedef char player_ace_spec_is_ace_spec_max_check
     [(sizeof(((NkRuntimeConfig *)0)->ace_spec) == ACE_SPEC_MAX) ? 1 : -1];
+
+unsigned player_part_feature(int part) {
+    switch (part) {
+    case PLAYER_PART_WIDE_SHAPE: return NK_RUNTIME_SHAPE;
+    case PLAYER_PART_LINES: return NK_RUNTIME_LINES;
+    case PLAYER_PART_HDR: return NK_RUNTIME_HDR;
+    case PLAYER_PART_FF_SPEED: return NK_RUNTIME_FF_SPEED;
+    case PLAYER_PART_CAPTIONS: return NK_RUNTIME_CAPTIONS;
+    default: return 0;
+    }
+}
+
+/* Change the launch copy only. Neutral values also clear inherited settings. */
+void player_fit_runtime_settings(unsigned missing, PlayerPlayResolved *play, NkRuntimeConfig *config) {
+    for (int p = 0; p < PLAYER_PART_COUNT; ++p)
+        if (missing & player_part_feature(p)) play->part[p] = 0;
+    if (missing & (NK_RUNTIME_SHAPE | NK_RUNTIME_LINES | NK_RUNTIME_CAPTIONS))
+        (void)player_play_launch_line(play, config->ace_spec, sizeof(config->ace_spec));
+    if (missing & NK_RUNTIME_HDR) config->hdr_nits = 0;
+    if (missing & NK_RUNTIME_FF_SPEED) config->fast_forward_speed = 3;
+    if (missing & NK_RUNTIME_LANGUAGE) config->game_language = 1;
+}
 
 void player_play_config_session(const PlayerSettings *settings, const char *disc_id,
                                 bool logic_60_package, bool acceptance, NkRuntimeConfig *config,
@@ -12773,6 +12853,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         work->has_package_root = true;
     }
     work->settings = app->settings;
+    char data_root[NK_MAX_PATH];
+    if (!work->settings.save_backup_keep && player_app_data_root(app, data_root, sizeof(data_root)) &&
+        previous_backup_required(data_root, &work->game))
+        work->settings.save_backup_keep = PLAYER_SAVE_BACKUP_KEEP_MAX;
     /* From here on this game can go online, or have a room, whatever the switches say later. */
     app->running_online_play = player_app_online_play_consented(&work->settings);
     app->running_local_play = player_app_local_play_consented(&work->settings);
@@ -12831,7 +12915,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     }
     snprintf(work->boot_event_file_path, sizeof(work->boot_event_file_path), "%s",
              app->boot_event_file_path);
-    if (have_key && app->headless_accept_presented_frames == 0u && player_app_record_next(app, game_index)) {
+    const PlayerOnlinePackageFacts *facts = player_app_package_facts(app, game_index);
+    if (have_key && app->headless_accept_presented_frames == 0u &&
+        player_app_record_next(app, game_index) && !(facts && (facts->missing & NK_RUNTIME_RECORD))) {
         char folder[NK_MAX_PATH];
         if (!player_recording_new_file(game_key, folder, work->record_path)) {
             char details[PLAYER_ERROR_DETAILS_MAX];
@@ -13385,23 +13471,11 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                                    work->timing_enabled,
                                    work->headless_accept_presented_frames > 0u, &session->config,
                                    &ace);
-        if (strstr(session->config.ace_spec, ";wideshape=") &&
-            !nk_launch_runtime_reads_wide_shape(session->executable_path)) {
-            /* This game was built before the picture shapes (#5727): it gets the line it knows. */
-            ace.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_ADAPTIVE;
-            (void)player_play_launch_line(&ace, session->config.ace_spec,
-                                          sizeof(session->config.ace_spec));
-            printf("[PLAYER] %s was built before Picture shape existed: Widescreen follows the "
-                   "window. Rebuild the game to use the chosen shape.\n", game->disc_id);
-        }
-        if (strstr(session->config.ace_spec, ";lines=") &&
-            !nk_launch_runtime_reads_smooth_lines(session->executable_path)) {
-            /* The same for a game built before smooth lines. */
-            ace.part[PLAYER_PART_LINES] = 0;
-            (void)player_play_launch_line(&ace, session->config.ace_spec,
-                                          sizeof(session->config.ace_spec));
-            printf("[PLAYER] %s was built before Smooth lines existed: its lines are drawn as before. "
-                   "Rebuild the game to use them.\n", game->disc_id);
+        if (session->package_launch) {
+            unsigned missing = nk_launch_runtime_missing(session->executable_path);
+            player_fit_runtime_settings(missing, &ace, &session->config);
+            if (!work->cheats_session && (missing & (NK_RUNTIME_CHEATS | NK_RUNTIME_CHOICES)))
+                session->config.cheats = false;
         }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
         work->run_changes = player_run_changes(&session->config);
@@ -13437,7 +13511,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                  work->boot_event_file_path);
     }
 
+    const bool back = session->package_launch && previous_backup_required(session->package_root, game);
     player_save_backup_before_launch(work);
+    if (back && (!work->settings.save_backup_keep || work->save_backup_error[0] || work->save_backup_redirected ||
+                 work->save_backup_left_out[0] || work->save_backup_unsure)) {
+        work->failed_step = PLAYER_LAUNCH_STEP_PREPARE;
+        work->result = NK_ERROR_IO;
+        snprintf(session->last_error, sizeof(session->last_error), "%s", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR));
+        return;
+    }
     if (work->save_backup_error[0]) {
         fprintf(stderr, "[PLAYER] SAVE_BACKUP_FAILED: %s: %s\n",
                 game->disc_id, work->save_backup_error);
@@ -14137,6 +14219,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
 
     app->is_game_running = true;
+    player_previous_session(app, true, false);
     app->launch_time_ms = 0;
     app->exit_pending = false;
     if (app->launch_session.output_unbounded) {
@@ -14587,6 +14670,7 @@ static void player_game_stop_finish(PlayerApp *app, char *log_path, size_t log_s
        with code 0 was played and quit: no card. Anything else is the start that timed out. */
     char boundary[96 + sizeof(app->startup_stop)] = "";
     unsigned int boundary_issue = 0;
+    if (why != PLAYER_GAME_STOP_REQUESTED) player_previous_session(app, false, true);
     bool named = false, late_start = false;
     if (why == PLAYER_GAME_STOP_START_TIMEOUT) {
         named = player_read_semantic_stop(app->boot_event_file_path, boundary, sizeof(boundary),
@@ -16219,6 +16303,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
                        app->startup_stop[0] ? app->startup_stop :
                        premature_exit ? "RUNTIME_PREMATURE_EXIT" : code ? "RUNTIME_ERROR_EXIT" : NULL,
                        !runtime_failed);
+    player_previous_session(app, false, runtime_failed || app->startup_stop[0]);
     if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
@@ -29358,6 +29443,194 @@ static void player_copies_lock_release(PlayerCopiesLock *copies) {
     copies->held = false;
 }
 
+/* #6344. The installer binds this record to both completion manifests. Never
+   take a folder name from the record, even during recovery. */
+typedef struct {
+    char root[NK_MAX_PATH], live[NK_MAX_PATH], old[NK_MAX_PATH], aside[NK_MAX_PATH];
+    char record[NK_MAX_PATH], active[65], previous[65], phase;
+    int good;
+} PlayerPrevious;
+
+static bool previous_folder(char *path, const char *parent, const char *leaf) {
+    return player_join_path(path, NK_MAX_PATH, parent, leaf) &&
+           nk_platform_inspect_entry(path, &(uint64_t){0}) == NK_ENTRY_DIRECTORY;
+}
+
+static bool previous_read(PlayerPrevious *p, const char *root, const char *disc, const char *variant) {
+    char name[128], leaf[160], a[NK_MAX_PATH], b[NK_MAX_PATH];
+    if (!root || nk_platform_host_kind() == NK_HOST_ANDROID ||
+        !nk_title_manifest_package_dir_name(disc, variant, name, sizeof(name)) ||
+        !previous_folder(a, root, "cache") || !previous_folder(b, a, "packages") ||
+        !previous_folder(a, b, disc) || !previous_folder(p->root, a, "rollback")) return false;
+    snprintf(leaf, sizeof(leaf), "%s.state", name);
+    if (!player_join_path(p->record, sizeof(p->record), p->root, leaf) ||
+        nk_platform_inspect_entry(p->record, &(uint64_t){0}) != NK_ENTRY_FILE ||
+        !previous_folder(a, root, "packages") || !previous_folder(b, p->root, "packages") ||
+        !player_join_path(p->live, sizeof(p->live), a, name) ||
+        !player_join_path(p->old, sizeof(p->old), b, name)) return false;
+    snprintf(leaf, sizeof(leaf), "%s.swap", name);
+    if (!player_join_path(p->aside, sizeof(p->aside), p->root, leaf)) return false;
+    FILE *file = nk_fopen_utf8(p->record, "rb");
+    if (!file) return false;
+    char extra;
+    int fields = fscanf(file, "NK1 %64[0-9a-f] %64[0-9a-f] %c %1d %c",
+                        p->active, p->previous, &p->phase, &p->good, &extra);
+    bool ok = fields == 4 && !ferror(file) && strlen(p->active) == 64 &&
+              strlen(p->previous) == 64 && strcmp(p->active, p->previous) != 0 &&
+              p->phase && strchr("NLFRBD", p->phase) && p->good <= 3;
+    fclose(file);
+    return ok;
+}
+
+static bool previous_write(PlayerPrevious *p, char phase) {
+    char temp[NK_MAX_PATH + 8];
+    snprintf(temp, sizeof(temp), "%s.part", p->record);
+    if (nk_platform_inspect_entry(temp, &(uint64_t){0}) == NK_ENTRY_FILE && nk_remove_utf8(temp)) return false;
+    FILE *file = nk_platform_fopen_private(temp, "wbx");
+    if (!file) return false;
+    bool ok = fprintf(file, "NK1 %s %s %c %d\n", p->active, p->previous, phase, p->good) > 0 &&
+              nk_platform_sync_file(file);
+    if (fclose(file) != 0 || !ok || nk_rename_utf8(temp, p->record) != 0) return false;
+    p->phase = phase;
+    return true;
+}
+
+static bool previous_matches(const char *folder, const char *digest) {
+    char path[NK_MAX_PATH], hex[65];
+    return nk_platform_inspect_entry(folder, &(uint64_t){0}) == NK_ENTRY_DIRECTORY &&
+           player_join_path(path, sizeof(path), folder, "completion-manifest.json") &&
+           nk_platform_inspect_entry(path, &(uint64_t){0}) == NK_ENTRY_FILE &&
+           player_hash_file(path, hex) && !strcmp(hex, digest);
+}
+
+/* D retires the copy before deletion. R exchanges two entire packages. Each
+   rename can be resumed after closing the player. B requires a backup before Play. */
+static bool previous_finish(PlayerPrevious *p) {
+    if (p->phase == 'D') {
+        if (!previous_matches(p->live, p->active)) return false;
+        if (!nk_platform_path_missing(p->old) &&
+            (!previous_matches(p->old, p->previous) || !nk_platform_path_missing(p->aside) ||
+             nk_rename_utf8(p->old, p->aside))) return false;
+        if (!nk_platform_path_missing(p->aside)) {
+            char manifest[NK_MAX_PATH];
+            if (nk_platform_inspect_entry(p->aside, &(uint64_t){0}) != NK_ENTRY_DIRECTORY ||
+                !player_join_path(manifest, sizeof(manifest), p->aside, "completion-manifest.json"))
+                return false;
+            /* Keep the identity until all the other files have gone. */
+            if (!nk_platform_path_missing(manifest) &&
+                (!previous_matches(p->aside, p->previous) ||
+                 !nk_platform_remove_tree(p->aside, "completion-manifest.json") ||
+                 nk_remove_utf8(manifest))) return false;
+            if (!nk_platform_remove_empty_dir(p->aside)) return false;
+        }
+        return nk_remove_utf8(p->record) == 0;
+    }
+    if (p->phase != 'R') return false;
+    if (previous_matches(p->live, p->active) &&
+        (!previous_matches(p->old, p->previous) || !nk_platform_path_missing(p->aside) ||
+         nk_rename_utf8(p->live, p->aside))) return false;
+    if (nk_platform_path_missing(p->live) &&
+        (!previous_matches(p->aside, p->active) || !previous_matches(p->old, p->previous) ||
+         nk_rename_utf8(p->old, p->live))) return false;
+    if (!previous_matches(p->live, p->previous)) return false;
+    if (nk_platform_path_missing(p->old) &&
+        (!previous_matches(p->aside, p->active) || nk_rename_utf8(p->aside, p->old))) return false;
+    if (!previous_matches(p->old, p->active)) return false;
+    char saved[65];
+    memcpy(saved, p->active, sizeof(saved));
+    memcpy(p->active, p->previous, sizeof(saved));
+    memcpy(p->previous, saved, sizeof(saved));
+    p->good = 0;
+    return previous_write(p, 'B');
+}
+
+void player_previous_recover(const char *root, const GameRecord *game) {
+    PlayerPrevious p;
+    if (!previous_read(&p, root, game->disc_id, game->enhancement_package_id) ||
+        (p.phase != 'R' && p.phase != 'D')) return;
+    PlayerCopiesLock lock;
+    player_copies_lock_init(&lock, root, game->disc_id);
+    if (!player_copies_lock_take(&lock)) return;
+    if (previous_read(&p, root, game->disc_id, game->enhancement_package_id) && !previous_finish(&p))
+        fprintf(stderr, "[PLAYER] Previous package operation unfinished for %s.\n", game->disc_id);
+    player_copies_lock_release(&lock);
+}
+
+static bool previous_valid(const PlayerPrevious *p, const char *root, const GameRecord *game) {
+    NkRuntimePackageInfo info;
+    return nk_title_manifest_validate_previous_package(
+               p->root, root, game->disc_id, game->enhancement_package_id, game->title_id,
+               game->is_experimental, game->selected_executable, game->disc_version,
+               game->is_showcase_package ? NULL : game->iso_path, SR_CPUSTATE_ABI_VERSION,
+               &info) == NK_RUNTIME_PACKAGE_OK && !strcmp(info.completion_digest, p->previous);
+}
+
+static void previous_facts(const char *root, const GameRecord *game, const char *digest,
+                           PlayerOnlinePackageFacts *facts) {
+    PlayerPrevious p;
+    facts->previous_bytes = 0;
+    facts->can_go_back = facts->can_remove_previous = false;
+    if (!previous_read(&p, root, game->disc_id, game->enhancement_package_id) ||
+        strcmp(p.active, digest) || !strchr("NLFB", p.phase) ||
+        !previous_matches(p.old, p.previous) ||
+        !nk_platform_tree_size(p.old, NULL, &facts->previous_bytes)) return;
+    facts->can_remove_previous = p.phase == 'L' || p.phase == 'F';
+    facts->can_go_back = p.phase == 'F' && previous_valid(&p, root, game);
+}
+
+static bool previous_backup_required(const char *root, const GameRecord *game) {
+    PlayerPrevious p;
+    return previous_read(&p, root, game->disc_id, game->enhancement_package_id) &&
+           (p.phase == 'B' || p.phase == 'R');
+}
+
+bool player_app_previous_action(PlayerApp *app, int index, bool back) {
+    if (!app || index < 0 || index >= app->game_count || app->is_game_running ||
+        app->launch_pending || player_app_game_build_running(app, &app->games[index])) return false;
+    const GameRecord *game = &app->games[index];
+    char root[NK_MAX_PATH];
+    PlayerPrevious p;
+    if (!player_app_data_root(app, root, sizeof(root))) return false;
+    PlayerCopiesLock lock;
+    player_copies_lock_init(&lock, root, game->disc_id);
+    if (!player_copies_lock_take(&lock)) return false;
+    bool ok = previous_read(&p, root, game->disc_id, game->enhancement_package_id) &&
+              (p.phase == 'F' || (!back && p.phase == 'L')) &&
+              previous_matches(p.live, p.active) && previous_matches(p.old, p.previous) &&
+              (!back || previous_valid(&p, root, game)) && nk_platform_path_missing(p.aside) &&
+              previous_write(&p, back ? 'R' : 'D') && previous_finish(&p);
+    player_copies_lock_release(&lock);
+    player_app_runtime_package_cache_invalidate(app);
+    if (ok && back) {
+        app->outdated.scan_requested = true;
+        return player_app_request_play(app, index);
+    }
+    return ok;
+}
+
+/* Launch unlocks removal. Only a natural, clean exit after a first frame
+   counts toward the three sessions. A forced stop never counts. */
+void player_previous_session(PlayerApp *app, bool started, bool failed) {
+    const NkLaunchSession *run = &app->launch_session;
+    PlayerPrevious p;
+    if (!run->package_launch || !run->package_identity[0] ||
+        !previous_read(&p, run->package_root, run->disc_id, run->enhancement_package_id)) return;
+    PlayerCopiesLock lock;
+    player_copies_lock_init(&lock, run->package_root, run->disc_id);
+    if (!player_copies_lock_take(&lock)) return;
+    if (previous_read(&p, run->package_root, run->disc_id, run->enhancement_package_id) &&
+        !strcmp(p.active, run->package_identity) && previous_matches(p.live, p.active) &&
+        previous_matches(p.old, p.previous) && strchr("NBLF", p.phase)) {
+        char phase = started ? 'L' : failed ? 'F' : p.phase;
+        if (!started && !failed && app->child_first_frame && p.phase == 'L' && ++p.good == 3)
+            phase = 'D';
+        if (!previous_write(&p, phase) || (phase == 'D' && !previous_finish(&p)))
+            fprintf(stderr, "[PLAYER] Previous package record unfinished for %s.\n", run->disc_id);
+        player_app_runtime_package_cache_invalidate(app);
+    }
+    player_copies_lock_release(&lock);
+}
+
 /* Why a copy was left as it is: the words of nk_cli.py's refusal of a second build. */
 static const char *player_copies_lock_refusal(const PlayerCopiesLock *copies) {
     return copies->lock.failure == NK_FILE_LOCK_HELD
@@ -33743,24 +34016,6 @@ static bool player_app_request_play_as(PlayerApp *app, int game_index, bool onli
         player_app_discard_launch_request(app);
         player_dev_log_add(app, "launch", "%s: not started while its package rebuilds",
                            game->disc_id);
-        return false;
-    }
-    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
-    bool queued = entry && app->rebuild_queue.active &&
-                  (entry->state == PLAYER_REBUILD_PENDING ||
-                   entry->state == PLAYER_REBUILD_ACTIVE);
-    /* Ask only when a rebuild can follow: its disc is there and it is not
-       already waiting its turn. A PLAY pressed before the first scan has ended
-       starts the game without asking: an older package still runs. */
-    /* Rebuild now builds the package PLAY starts, so Play online asks only when it starts
-       that one too. */
-    if (!queued && !(online && game->enhancement_package_id[0]) &&
-        !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
-        nk_platform_file_exists(game->iso_path) && player_selected_package_known_outdated(app, game)) {
-        player_app_discard_launch_request(app);
-        app->outdated.reminder_visible = true;
-        app->outdated.reminder_online = online;
-        app->outdated.reminder_game = player_game_identity(game);
         return false;
     }
     player_app_request_start(app, game_index, online);

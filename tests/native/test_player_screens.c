@@ -160,6 +160,7 @@ static int g_enhanced_mode_index = -1;
 static const char *g_enhanced_title_name;
 static int g_enhanced_mode_count;
 static bool g_enhanced_texpack_chosen;  /* a game's Enhanced page has a texture pack to remove */
+static int g_missing_part = -1;
 static int g_enhanced_tab;
 static int g_enhanced_tab_chosen = -1; /* the tab the page last handed back */
 static NkUiId g_enhanced_focus_id;
@@ -986,6 +987,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 snprintf(followed[i], sizeof(followed[i]), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), library);
             }
             settings.enhanced_rows[i].part = part;
+            settings.enhanced_rows[i].needs_update = part == g_missing_part;
             settings.enhanced_rows[i].group = k_enhanced_layout_fixture[i].group;
             settings.enhanced_rows[i].selected_index = 0;
             settings.enhanced_rows[i].name =
@@ -1431,6 +1433,7 @@ static PlayerUiTouchEditor *g_editor;
 static NkTouchLayout g_layouts[2];
 /* FLOW_CONTROLLER_GAME while it edits the global mapping, the game keeping its own (#5648). */
 static bool g_flow_pad_global = false;
+static bool g_older_pad = false;
 
 /* The mouse that presses buttons, with no direction's button chosen yet (#1791). */
 static bool g_flow_aim_no_buttons;
@@ -1505,6 +1508,11 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.status = "Conflict: PSP Triangle and Square both use Y (Triangle)";
         pad.status_error = true;
         if (g_flow_pad_status) pad.status = g_flow_pad_status;
+        if (g_older_pad) {
+            pad.second_unavailable = true;
+            pad.capturing = -1;
+            pad.conflicted[8] = pad.conflicted[11] = pad.status_error = false;
+        }
         if (g_flow_pad_global) {
             pad.scope = "global mapping";
             pad.scope_title = false;
@@ -7560,6 +7568,18 @@ static void test_settings_pages(void) {
                   "Right on a row that follows the library sets the part's first own value");
         }
         g_enhanced_mode_index = PLAYER_PLAY_ACE;
+        if (i == PLAYER_PART_HDR || i == PLAYER_PART_LINES || i == PLAYER_PART_WIDE_SHAPE ||
+            i == PLAYER_PART_FF_SPEED || i == PLAYER_PART_CAPTIONS) {
+            g_missing_part = i;
+            CHECK(activate_flow_button(row, FLOW_SETTINGS_ACE_TITLE).kind == PLAYER_UI_ACTION_NONE,
+                  "an older build keeps the saved choice on activation");
+            CHECK(enhanced_send(FLOW_SETTINGS_ACE_TITLE, row, NK_UI_EV_NAV, NK_UI_DIR_RIGHT).kind ==
+                      PLAYER_UI_ACTION_NONE, "Right cannot change a missing setting");
+            CHECK(enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, 1),
+                                NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE).kind == PLAYER_UI_ACTION_NONE,
+                  "a click cannot change a missing setting");
+            g_missing_part = -1;
+        }
         part = activate_flow_button(row, FLOW_SETTINGS_ACE_TITLE);
         CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART) &&
                   part.title_index == (size_t)i,
@@ -18691,6 +18711,8 @@ static void test_device_report(PlayerUiTitleModel page) {
     }
 }
 
+static bool rebuild_op_is(PlayerUiAction action, PlayerUiRebuildOp op);
+
 static void test_game_home(void) {
     PlayerUiTitle game = k_titles[0];
     game.title = "Synthetic Rally";
@@ -18811,6 +18833,30 @@ static void test_game_home(void) {
           "the old file and package actions remain reachable");
     a = activate_title_button(PLAYER_UI_ID_TITLE_SAVES, &m);
     CHECK(a.kind == PLAYER_UI_ACTION_OPEN_SAVES && a.title_index == 7, "Saves uses this game");
+    strcpy(m.previous_size, "94 MB");
+    CHECK(activate_title_button(PLAYER_UI_ID_GAME_PREVIOUS, &m).kind == PLAYER_UI_ACTION_NONE,
+          "the previous build is kept before launch");
+    m.remove_previous = true;
+    a = activate_title_button(PLAYER_UI_ID_GAME_PREVIOUS, &m);
+    CHECK(rebuild_op_is(a, PLAYER_UI_REMOVE_PREVIOUS) && a.title_index == 7, "remove just this copy");
+    m.go_back = true;
+    a = activate_title_button(PLAYER_UI_ID_GAME_GO_BACK, &m);
+    CHECK(rebuild_op_is(a, PLAYER_UI_GO_BACK) && a.title_index == 7, "go back for this game");
+    m.cheats_shown = true;
+    m.missing_features = NK_RUNTIME_CHEATS;
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_CHEATS, &m).kind == PLAYER_UI_ACTION_NONE,
+          "an older build without cheats cannot open their switches");
+    m.missing_features = NK_RUNTIME_CHOICES;
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_CHEATS, &m).kind == PLAYER_UI_ACTION_NONE,
+          "an older build without saved choices cannot open cheats");
+    m.missing_features = NK_RUNTIME_RECORD;
+    m.record_shown = true;
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_RECORD, &m).kind == PLAYER_UI_ACTION_NONE,
+          "an older build cannot arm a recording");
+    g_older_pad = true;
+    CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SECOND_OPEN, FLOW_CONTROLLER_GAME).kind ==
+          PLAYER_UI_ACTION_NONE, "the game cannot edit buttons its build ignores");
+    g_older_pad = false;
 }
 
 static void test_screen_actions(void) {
@@ -22160,6 +22206,12 @@ static bool capture_enhanced_panel(const char *directory, const NkUiTextBackend 
         g_flow_height = scale.logical_h;
         g_flow_text_size_pct = 100;
         ok = true;
+        g_missing_part = PLAYER_PART_HDR;
+        g_flow_case = FLOW_SETTINGS_ACE_TITLE;
+        nk_ui_focus(ui, PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_HDR));
+        snprintf(name, sizeof(name), "older-hdr-%d", pixel_w);
+        ok = capture_one(&rig, name, NULL, NULL);
+        g_missing_part = -1;
         for (int which = 0; ok && which <= ENHANCED_PANEL_CASES; ++which) {
             const int c = which < ENHANCED_PANEL_CASES ? which : ENHANCED_PANEL_CASES - 1;
             enhanced_panel_case_set(c);
@@ -22405,6 +22457,13 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
             page.device_result = "On this device · December 30, 2026 · Nakagawa 0.2.0 · The game stopped at resume-fault.";
             page.earlier_run = "It ran on Nakagawa 0.1.0 on December 29, 2026. Get that version from GitHub Releases.";
         }
+        if (strstr(shot->name, "-older")) {
+            page.builder = "v0.1.0";
+            page.go_back = page.remove_previous = page.record_shown = true;
+            strcpy(page.previous_size, "94 MB");
+            page.missing_features = NK_RUNTIME_CHEATS | NK_RUNTIME_LANGUAGE | NK_RUNTIME_SECOND_STICK |
+                                    NK_RUNTIME_RECORD | NK_RUNTIME_CROSS_PLAY;
+        }
         if (strstr(shot->name, "-devices")) page.page = PLAYER_UI_GAME_DEVICES;
         if (strstr(shot->name, "-note")) page.page = PLAYER_UI_GAME_ANDROID_NOTE;
         page.remember_android = page.skip_android_note = strstr(shot->name, "-skip") != NULL;
@@ -22621,6 +22680,10 @@ static int capture_screens(const char *directory) {
         {"game-note", 1280, 720, 100, 1, false, false},
         {"game-note-skip", 1920, 1080, 150, 1, false, false},
         {"game-note-phone", 412, 915, 100, 1, false, false},
+        {"game-older", 1280, 800, 100, 1, false, false},
+        {"game-older-phone", 412, 915, 150, 1, false, false},
+        {"game-older-options", 960, 544, 100, 1, false, false},
+        {"game-older-options-phone", 412, 915, 150, 1, false, false},
         {"game-options", 1600, 900, 100, 1, false, false},
         {"game-copy", 1280, 720, 100, 1, false, false},
         {"game-gallery", 1280, 720, 100, 1, false, false},
@@ -22965,6 +23028,12 @@ static int capture_screens(const char *directory) {
         for (size_t i = 0u; i < sizeof(flows) / sizeof(flows[0]); ++i) {
             g_flow_case = flows[i].which;
             nk_ui_focus(ui, flows[i].focus);
+            if (flows[i].which == FLOW_CONTROLLER_GAME) {
+                g_older_pad = true;
+                bool captured = capture_one(&rig, "controller-older", NULL, &title);
+                g_older_pad = false;
+                if (!captured) goto done;
+            }
             if (!capture_one(&rig, flows[i].name, NULL, &title)) {
                 g_flow_case = FLOW_NONE;
                 g_enhanced_value[PLAYER_PART_TEXSCALE] = NULL;

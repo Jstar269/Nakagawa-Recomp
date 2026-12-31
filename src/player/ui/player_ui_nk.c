@@ -1675,6 +1675,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                                     PlayerUiSettingsModel *model) {
     const PlayerSettings *settings = &app->settings;
     int title = player_app_enhanced_page_title(app);
+    const PlayerOnlinePackageFacts *facts = player_app_package_facts(app, title);
     bool library_on = settings->enhanced.library == PLAYER_PLAY_ENHANCED;
     model->enhanced_library_on = library_on;
     model->enhanced_title = NULL;
@@ -1808,6 +1809,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         row->library_value = NULL;
         row->selected_index = player_ui_enhanced_value_index(p, library);
         row->inherited = false;
+        row->needs_update = facts && (facts->missing & player_part_feature(p));
         row->disabled = false;
         row->disabled_reason = NULL;
         row->tag = player_ui_enhanced_tag(p);
@@ -2984,6 +2986,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
         model.glyphs[i] = player_ui_binding_glyph(&player->pad_glyphs[i]);
     }
     model.scope_title = input_settings_is_title_scope(input);
+    const PlayerOnlinePackageFacts *facts = player_app_package_facts(app, app->selected_game_index);
+    model.second_unavailable = model.scope_title && facts && (facts->missing & NK_RUNTIME_SECOND_STICK);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
     model.has_own = input_settings_has_title_mapping(input, player_app_selected_disc_id(app));
     model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
@@ -9145,6 +9149,19 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
             player_ui_title_recording(player, app, index, &model);
+            const PlayerOnlinePackageFacts *facts = player_app_package_facts(app, index);
+            if (facts) {
+                model.builder = facts->builder;
+                model.missing_features = facts->missing;
+                if (facts->missing & NK_RUNTIME_RECORD) model.record_enabled = false;
+                if (facts->previous_bytes) {
+                    player_ui_format_size(model.previous_size, sizeof(model.previous_size), facts->previous_bytes);
+                    bool idle = !app->is_game_running && !app->launch_pending &&
+                                !player_app_game_build_running(app, game);
+                    model.remove_previous = idle && facts->can_remove_previous;
+                    model.go_back = idle && facts->can_go_back;
+                }
+            }
             if (app->settings.achievements_enabled) {
                 /* Static: the rows outlive this function, for the frame that draws them. */
                 static PlayerUiAchievementRow rows[PLAYER_ACHIEVEMENTS_LIST_MAX];

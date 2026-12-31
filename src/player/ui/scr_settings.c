@@ -2761,6 +2761,13 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             bool focused;
                             if (!settings_enhanced_row_visible(model, i)) continue;
                             if ((int)row->group != active_group) continue;
+                            PlayerUiEnhancedRow older;
+                            if (title && row->needs_update) {
+                                older = *row;
+                                older.disabled = true;
+                                older.disabled_reason = NK_UI_STR(GAME_UPDATE_SETTING);
+                                row = &older;
+                            }
                             settings_enhanced_list_divider(ui, &placed);
                             focused = settings_enhanced_part_row(
                                 ui, model, row, row_width, row_height,

@@ -358,6 +358,11 @@ typedef enum {
 /* What Play online needs to know of a game's packages (#5842). It starts the original game's
    package, which is not the one PLAY starts while the game's page is on Ace. */
 typedef struct {
+    unsigned missing;
+    char builder[64];
+    uint64_t previous_bytes;
+    bool can_remove_previous;
+    bool can_go_back;
     bool selected_ad_hoc;        /* the package PLAY starts: usable, and it imports ad hoc play */
     bool original_available;     /* the original game's package is there and usable */
     bool original_ad_hoc;
@@ -3853,6 +3858,12 @@ void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int gam
                                                          const char *commit,
                                                          const char *origin,
                                                          const char *reason);
+void player_previous_recover(const char *root, const GameRecord *game);
+bool player_app_previous_action(PlayerApp *app, int index, bool back);
+void player_previous_session(PlayerApp *app, bool started, bool failed);
+const PlayerOnlinePackageFacts *player_app_package_facts(const PlayerApp *app, int index);
+unsigned player_part_feature(int part);
+void player_fit_runtime_settings(unsigned missing, PlayerPlayResolved *play, NkRuntimeConfig *config);
 /* Reads *out for the package check that just ran: its result (selected_ok and info) for the
  * package PLAY starts, and, when that is an Ace package, the original game's package too.
  * `out` holds the facts of the last check, whose original_* stay while that package's files are
@@ -5496,12 +5507,8 @@ void player_app_update_question_answer(PlayerApp *app, bool yes);
    refuses changes nothing and returns false, so the old nickname stays. */
 bool player_app_set_nickname(PlayerApp *app, const char *nickname);
 
-/* PLAY for a game. An outdated game whose disc is in place asks first (the
-   reminder: Rebuild now or Play anyway) unless Play anyway was chosen for it
-   this session; anything else asks the event loop to launch. Returns true when
-   the launch was asked for. A game never launches while a build of it runs, and a
-   build of that game starting under its open reminder closes the reminder (the
-   next rebuild_queue_step, or Play anyway itself), as its page says it rebuilds. */
+/* Play requests the installed game straight away, including an older build.
+   A build in progress for that game still blocks Play. */
 bool player_app_request_play(PlayerApp *app, int game_index);
 /* A build of this game runs: any of its packages (the one PLAY starts or
    another the build queue rebuilds) or its Android export. The game does not

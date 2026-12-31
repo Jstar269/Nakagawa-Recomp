@@ -559,7 +559,10 @@ static void controller_actions(NkUi *ui, const PlayerUiControllerModel *model, b
                under the stick card, unless it is the only one there. The
                second row goes Up by position. */
             bool under_stick = two ? i > 0u && i + 1u < count && !list[i].end && list[i + 1u].end : list[i].end;
-            if (nk_ui_button_between(ui, list[i].id, list[i].label, NK_UI_BUTTON_ROW,
+            unsigned flags = NK_UI_BUTTON_ROW;
+            if (model->second_unavailable && list[i].op == PLAYER_UI_CONTROLLER_SECOND_OPEN)
+                flags |= NK_UI_BUTTON_DISABLED;
+            if (nk_ui_button_between(ui, list[i].id, list[i].label, flags,
                                      under_stick ? above : 0, 0)) {
                 *result = controller_op(list[i].op, 0u);
             }
@@ -669,6 +672,8 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
     const float half = columns->half;
     const float name_width = columns->name_width;
     const char *status = safe_text(model->status, NK_UI_STR(CONTROLLER_REMAP_INSTRUCTIONS));
+    if (model->second_unavailable && !model->keyboard && !model->status_error && model->capturing < 0)
+        status = NK_UI_STR(GAME_UPDATE_SETTING);
     NkUiTextStyle status_text = nk_ui_type(NK_UI_TYPE_BODY_S,
                                            model->status_error ? theme->error : theme->muted);
     NkUiTextStyle hint_text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
@@ -981,7 +986,8 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
         nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_AIM_TARGET);
         if (model->aim_buttons &&
             nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS,
-                         NK_UI_STR(CONTROLLER_AIM_CHOOSE_BUTTONS), NK_UI_BUTTON_ROW)) {
+                         NK_UI_STR(CONTROLLER_AIM_CHOOSE_BUTTONS),
+                         NK_UI_BUTTON_ROW | (model->second_unavailable ? NK_UI_BUTTON_DISABLED : 0))) {
             *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u);
         }
         nk_ui_end_container(ui);

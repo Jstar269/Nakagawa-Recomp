@@ -19069,9 +19069,7 @@ class NativePlayerUiTests(unittest.TestCase):
         The fixture has v0.0.1's package format and ABI epochs (they did not
         change) and records v0.0.1's runtime source digest. The player says so
         once at start (Later here), keeps a library line, labels the title, and
-        a PLAY asks once before launching (Play anyway here). Failing-before:
-        nothing read the package's build identity, so the package was simply
-        ready, with no prompt, label or reminder.
+        PLAY starts it without asking again.
 
         The script waits for the scan's result, not for a time: the scan hashes the
         source tree on a worker, and a fixed 2.5 s ran out before it on a slow hosted
@@ -19081,8 +19079,7 @@ class NativePlayerUiTests(unittest.TestCase):
             (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}",
              "KEY_ESCAPE", "WAIT_MS=300",            # the prompt: Later
              "KEY_RETURN", "WAIT_MS=400",            # open the title
-             "KEY_RETURN", "WAIT_MS=300",            # PLAY: the reminder
-             "KEY_ESCAPE", "WAIT_MS=2000"),          # Play anyway
+             "KEY_RETURN", "WAIT_MS=2000"),          # PLAY
             post_build_ready=True, wait_background=True,
             package_built_by="v0.0.1",
             # This flow needs tools/nk_cli.py (CLI_INSTALL_ROOT).
@@ -19111,12 +19108,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(titled[0]["next_package"], self.PACKAGE_READY)
         self.assertIn("next_ui_library_status index=0 status=Older build", str(run["stdout"]))
         reminded = [frame for frame in after if frame.get("rebuild_reminder", "0") == "1"]
-        self.assertTrue(reminded, "PLAY on an outdated game asks first")
-        self.assertEqual(reminded[-1]["next_route"], self.ROUTE_REBUILD)
-        launched = frames[frames.index(reminded[-1]) + 1:]
+        self.assertFalse(reminded, "PLAY starts the installed package without asking")
+        launched = after
         self.assertIn("1", [frame["launch_pending"] for frame in launched], run["stdout"])
         self.assertTrue(all(frame.get("rebuild_queue", "0") == "0" for frame in frames),
-                        "nothing was queued: Later and Play anyway rebuild nothing")
+                        "nothing was queued: Later and Play rebuild nothing")
         # The synthetic package has no real program: the launch ends on the
         # launch's own card, as for any ready package (see the slow-start test).
         self.assertIn(frames[-1]["error"], ("RUNTIME_NOT_FOUND", "PROCESS_SPAWN_FAILED",

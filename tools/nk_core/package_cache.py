@@ -2598,6 +2598,43 @@ def package_manifest_schema_version(package_dir: Path) -> int | None:
     return None
 
 
+def keep_previous_package(backup: Path, live: Path, cache: Path) -> bool:
+    """Keep one whole package per variant. A second update keeps the first fallback."""
+    record = live / COMPLETION_MANIFEST
+    if not record.is_file() or not (backup / COMPLETION_MANIFEST).is_file():
+        return False
+    valid, why = validate_package_cache(backup)
+    if not valid:
+        raise PackageCacheError(why)
+    active = sha256_file(record)
+    previous = sha256_file(backup / COMPLETION_MANIFEST)
+    if active == previous:
+        return False
+    root = cache / "rollback"
+    packages = root / "packages"
+    for folder in (root, packages):
+        if is_link(folder):
+            raise PackageCacheError("Previous package folder is a link.")
+        folder.mkdir(exist_ok=True, mode=0o700)
+    old = packages / live.name
+    state = root / (live.name + ".state")
+    if is_link(old) or is_link(state):
+        raise PackageCacheError("Previous package or record is a link.")
+    keep = old.exists()
+    if keep:
+        fields = state.read_text(encoding="ascii").split()
+        if (len(fields) != 5 or fields[0] != "NK1" or fields[1] != previous
+                or fields[2] != sha256_file(old / COMPLETION_MANIFEST)):
+            raise PackageCacheError("Previous package record does not match.")
+        previous = fields[2]
+    # Publish the record first. An interruption leaves either a usable copy
+    # or the installer's original previous-<name>-<time> for the next build.
+    _atomic_write(state, f"NK1 {active} {previous} N 0\n".encode("ascii"))
+    if not keep:
+        replace_folder(backup, old)
+    return True
+
+
 def validate_package_cache(
     package_dir: Path,
     *,
