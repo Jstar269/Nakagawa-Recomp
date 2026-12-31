@@ -19,6 +19,7 @@ PUBLIC_TARGETS := \
 	test \
 	native-core-tests \
 	shared-helpers-selftest \
+	player-art-selftest \
 	player-ui-tests \
 	player-ui-regressions \
 	fuzz-parsers \
@@ -284,6 +285,7 @@ HELP_DESCRIPTION_format-portability-check := compile the portable core against a
 HELP_DESCRIPTION_atrac3p-objects := build ATRAC decoder objects
 HELP_DESCRIPTION_player := build the native player
 HELP_DESCRIPTION_linux-portable := write a portable Linux tar.gz of the player with its SDL3, fonts, notices and launcher (Experimental)
+HELP_DESCRIPTION_player-art-selftest := test disc art, moving icons and menu sounds (needs SDL3)
 HELP_DESCRIPTION_player-ui-tests := build and run native player UI tests (needs SDL3)
 HELP_DESCRIPTION_player-ui-regressions := run scripted native player UI event and recovery flows (needs SDL3)
 HELP_DESCRIPTION_public-safe-verify := build public-safe host-neutral core objects

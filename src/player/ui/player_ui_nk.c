@@ -670,11 +670,15 @@ static PlayerUiSnd0ReadResult player_ui_read_snd0(const char *iso_path, uint8_t 
                : PLAYER_UI_SND0_READ_FAILED;
 }
 
-/* The player's art reader: ICON0.PNG and PIC1.PNG from the user's disc image,
-   through the ISO reader's own size and header checks. */
+/* Read stills or the silent clip from the user's disc image. */
 static void player_ui_read_disc_art(const char *iso_path, unsigned wanted,
                                     uint8_t **icon, size_t *icon_size,
                                     uint8_t **picture, size_t *picture_size) {
+    if (wanted == PLAYER_UI_ART_MOVIE) {
+        (void)nk_iso_read_bounded_entry(iso_path, NK_ISO_ICON1_PATH, PLAYER_UI_ICON_MAX_BYTES,
+                                        icon, icon_size, NULL, NULL);
+        return;
+    }
     NkIsoImageData icon_data;
     NkIsoImageData picture_data;
     unsigned iso_wanted = 0u;
@@ -2291,6 +2295,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.display_refresh_hz = player_ui_display_refresh_hz(player->window);
     model.fullscreen = app->settings.fullscreen;
     model.volume = app->settings.master_volume;
+    model.moving_icons = app->settings.moving_icons;
     model.ui_sounds = app->settings.ui_sounds;
     model.launcher_music = app->settings.launcher_music;
     model.launcher_music_value = player_ui_music_row_value(app->settings.launcher_music,
@@ -8930,6 +8935,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 opening->welcomed = true;
             }
         } else {
+            if (!model.menu && !model.filters && !model.find_open && player_app_moving_icon(app, true)) {
+                size_t index = model.selected_index;
+                size_t pos = player_ui_library_grid_position(&model, index);
+                if (index < count && pos < model.grid_count && pos >= model.first_visible &&
+                    pos - model.first_visible < model.page_size)
+                    model.moving_icon = player_ui_art_motion(player->art, app->games[index].iso_path,
+                                                             true, now_s);
+            }
             action = player_ui_screen_library(player->ui, &model);
             if (!model.menu && !model.filters && action.kind == PLAYER_UI_ACTION_NONE && action.title_index < count)
                 app->selected_game_index = (int)action.title_index;
@@ -9071,6 +9084,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.music = player_app_launcher_game_music_on(app);
             player_ui_note_shown(player, (size_t)index);
             player_ui_title_art(player, app, (size_t)index, true, true);
+            if (model.page == PLAYER_UI_GAME_HOME && player_app_moving_icon(app, false))
+                model.moving_icon = player_ui_art_motion(player->art, game->iso_path, false, now_s);
             model.title = &player->titles[index];
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {
@@ -10156,6 +10171,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
     player_ui_secret_draw(player, scale, now_s);
     if (app->close_confirmation_pending) player_ui_quit_notice(player->ui, scale);
+    player_ui_art_end(player->art);
     draw_list = nk_ui_end(player->ui);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player->test_draw = draw_list;

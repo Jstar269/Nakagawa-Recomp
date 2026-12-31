@@ -22,6 +22,10 @@ struct NkH264Decoder {
 };
 
 NkH264Decoder *nk_h264_open(int verbose) {
+    return nk_h264_open_limited(verbose, 0);
+}
+
+NkH264Decoder *nk_h264_open_limited(int verbose, int64_t max_pixels) {
     static int log_level_set;
     if (!log_level_set) {            /* keep libavcodec's own chatter out of the runtime log */
         log_level_set = 1;
@@ -35,6 +39,10 @@ NkH264Decoder *nk_h264_open(int verbose) {
     dec->pic = av_frame_alloc();
     dec->pkt = av_packet_alloc();
     if (!dec->ctx || !dec->pic || !dec->pkt) { nk_h264_close(dec); return NULL; }
+    if (max_pixels > 0) {
+        dec->ctx->max_pixels = max_pixels;
+        dec->ctx->err_recognition = AV_EF_EXPLODE;
+    }
     dec->ctx->thread_count = 1;                 /* deterministic, low memory, no frame delay */
     dec->ctx->pkt_timebase = (AVRational){1, 90000};
     if (avcodec_open2(dec->ctx, codec, NULL) < 0) { nk_h264_close(dec); return NULL; }

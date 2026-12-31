@@ -725,6 +725,7 @@ typedef struct {
     int theme_unlock_count;
     PlayerLibrarySort library_sort;
     int icon_size; /* 0 large, 1 medium, 2 small */
+    bool moving_icons;
     bool launcher_window_maximized;
     bool launcher_window_position_valid;
     int launcher_window_x;
@@ -4105,6 +4106,8 @@ void player_app_read_system_preferences_for_host(PlayerApp *app, NkHostKind host
  * system's preference as last read. */
 bool player_app_reduce_motion(const PlayerApp *app);
 bool player_app_high_contrast_focus(const PlayerApp *app);
+bool player_app_moving_icon(const PlayerApp *app, bool library);
+void player_app_toggle_moving_icons(PlayerApp *app);
 void player_app_toggle_ui_sounds(PlayerApp *app);
 void player_app_toggle_launcher_music(PlayerApp *app);
 void player_app_skip_android_build_note(PlayerApp *app, bool skip);

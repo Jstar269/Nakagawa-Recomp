@@ -467,6 +467,10 @@ static void settings_choices(SettingsList *list, const PlayerUiSettingsModel *m,
                      m->icon_size == 2 ? NK_UI_STR(SETTINGS_ICON_SMALL) :
                      m->icon_size == 1 ? NK_UI_STR(SETTINGS_PRESET_MEDIUM) : NK_UI_STR(SETTINGS_ICON_LARGE),
                      SCR_VALUE);
+        settings_row(list, PLAYER_UI_ID_SETTINGS_MOVING_ICONS, PLAYER_UI_SETTINGS_TOGGLE_MOVING_ICONS,
+                     NK_UI_STR(SETTINGS_MOVING_ICONS),
+                     m->performance_mode ? NK_UI_STR(SETTINGS_PERFORMANCE_MOTION_SENTENCE) : NULL,
+                     NULL, m->moving_icons ? SCR_ON : SCR_OFF);
         if (pc || m->launcher_fullscreen_choice)
             settings_row(list, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
                          PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN,

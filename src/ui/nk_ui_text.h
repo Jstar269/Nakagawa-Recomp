@@ -1726,6 +1726,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_THE_DOWNLOAD "the download"
 #define NK_UI_EN_SETTINGS_THE_ZIP_HOLDS "The ZIP holds:"
 #define NK_UI_EN_SETTINGS_THE_ZIP_WOULD_HOLD "The ZIP would hold:"
+#define NK_UI_EN_SETTINGS_MOVING_ICONS "Moving icons"
 #define NK_UI_EN_SETTINGS_THEME "Theme"
 #define NK_UI_EN_SETTINGS_ICON_SIZE "Icon size"
 #define NK_UI_EN_SETTINGS_ICON_LARGE "Large"

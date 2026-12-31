@@ -525,6 +525,12 @@ picture fills the art panel, cropped, and a contain picture (the icon) sits whol
 device pixels. Clay's image elements hold one picture each, cannot crop to fill, and keep an aspect ratio only by
 deriving the height from the width, so they would not make this simpler.
 
+The game page plays the disc's silent `ICON1.PMF` in the icon slot. **Moving icons** in Settings > Library
+also plays it on the selected card after 0.60 seconds. This switch starts off. Reduce motion, Performance mode
+and starting or running a game keep both icons still. The art worker uses the runtime's PSMF reader and H.264
+decoder. It keeps one loop in memory, up to 2 MiB of input and 360 frames of 144 × 80 pixels. A missing,
+damaged or unsupported clip leaves the still icon in place.
+
 Optional launcher sounds (Kenney's CC0 "Interface Sounds": a tick when focus moves, a chime on confirm, a click on
 back) are off by default; **Menu sounds** in Settings (`ui_sounds` in `settings.json`) turns them on. While they are off
 no audio device is opened, and they never play while a game runs.

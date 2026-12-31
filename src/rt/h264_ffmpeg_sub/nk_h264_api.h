@@ -48,6 +48,7 @@ typedef struct {
 
 /* verbose != 0 lets libavcodec warnings reach stderr; otherwise only errors. NULL on failure. */
 NkH264Decoder *nk_h264_open(int verbose);
+NkH264Decoder *nk_h264_open_limited(int verbose, int64_t max_pixels);
 void nk_h264_close(NkH264Decoder *dec);
 
 /* Give one complete Annex-B access unit to the decoder. */

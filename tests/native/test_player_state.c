@@ -51673,7 +51673,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"local_play_consent", "\"192.168.77.5/24\""}, {"font_note_hidden", "[\"TEST00001\"]"},
     {"reduce_motion", "true"}, {"reduce_motion_choice", "\"on\""}, {"high_contrast_focus", "\"on\""},
     {"interface_size", "150"}, {"text_size", "125"}, {"icon_size", "1"},
-    {"ui_sounds", "true"}, {"launcher_music", "true"},
+    {"ui_sounds", "true"}, {"launcher_music", "true"}, {"moving_icons", "true"},
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"skip_android_build_note", "true"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
@@ -64153,7 +64153,22 @@ static int run_player_state_test(int argc, char **argv) {
        Automatic follows the system's preference as last read. */
     assert(settings->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_AUTO);
     assert(settings->settings.high_contrast_choice == PLAYER_SYSTEM_CHOICE_AUTO);
+    settings->system_reduced_motion = false;
+    assert(player_app_moving_icon(settings, false) && !player_app_moving_icon(settings, true));
+    player_app_toggle_moving_icons(settings);
+    assert(player_app_moving_icon(settings, true));
+    settings->is_game_running = true;
+    assert(!player_app_moving_icon(settings, false) && !player_app_moving_icon(settings, true));
+    settings->is_game_running = false;
+    settings->launch_pending = true;
+    assert(!player_app_moving_icon(settings, false) && !player_app_moving_icon(settings, true));
+    settings->launch_pending = false;
+    settings->settings.performance_mode = true;
+    assert(!player_app_moving_icon(settings, false) && !player_app_moving_icon(settings, true));
+    settings->settings.performance_mode = false;
     settings->system_reduced_motion = true;
+    assert(!player_app_moving_icon(settings, false) && !player_app_moving_icon(settings, true));
+    player_app_toggle_moving_icons(settings);
     settings->system_high_contrast = false;
     assert(player_app_reduce_motion(settings) == true);
     assert(player_app_high_contrast_focus(settings) == false);
@@ -68164,10 +68179,16 @@ static int run_player_state_test(int argc, char **argv) {
             char *saved = read_text_file(test_settings_path);
             assert(sorted != NULL && saved != NULL);
             assert(strstr(saved, "\"library_sort\": \"name\",") != NULL);
+            assert(strstr(saved, "\"moving_icons\": false,") != NULL);
             free(saved);
             assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
             assert(sorted->settings.library_sort == PLAYER_LIBRARY_SORT_NAME);
             assert(sorted->settings.icon_size == 2);
+            assert(!sorted->settings.moving_icons);
+            player_app_toggle_moving_icons(sorted);
+            assert(player_app_save_settings(sorted, test_settings_path) == NK_OK);
+            assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
+            assert(sorted->settings.moving_icons);
             write_text_file(test_settings_path,
                             "{\"schema_version\": 2, \"library_sort\": \"rating\"}");
             assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
@@ -68180,6 +68201,7 @@ static int run_player_state_test(int argc, char **argv) {
                 assert(player_app_load_settings(sorted, test_settings_path) == NK_OK);
                 assert(sorted->settings.icon_size == 0);
             }
+            assert(!sorted->settings.moving_icons);
             /* The build speed is saved by name; a name this build does not know, or none,
                keeps Balanced. */
             write_text_file(test_settings_path,

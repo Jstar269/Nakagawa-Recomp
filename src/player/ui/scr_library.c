@@ -1586,9 +1586,10 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                         else if (title->render_notice && *title->render_notice)
                             tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
                         tile.art = (NkUiArtKind)title->art_kind;
-                        tile.icon = title->icon;
+                        bool moving = model->moving_icon && index == model->selected_index;
+                        tile.icon = moving ? model->moving_icon : title->icon;
                         if (title->own_settings) tile.mark = scr_symbol_art(SCR_SETTINGS);
-                        tile.grey = title->grey;
+                        tile.grey = moving ? NULL : title->grey;
                         tile.needs_setup = title->primary_action == PLAYER_UI_PRIMARY_BUILD ||
                                            title->package_state == PLAYER_UI_PACKAGE_MISSING;
                         tile.building = title->setting_up;

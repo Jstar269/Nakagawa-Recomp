@@ -836,6 +836,7 @@ static PlayerUiSection settings_test_section(NkUiId id) {
     case PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND: return PLAYER_UI_DISPLAY;
     case PLAYER_UI_ID_SETTINGS_CONTROLLER: return PLAYER_UI_CONTROLS;
     case PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN:
+    case PLAYER_UI_ID_SETTINGS_MOVING_ICONS:
     case PLAYER_UI_ID_SETTINGS_FONTS:
     case PLAYER_UI_ID_SETTINGS_BUILD_CACHE:
     case PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME:
@@ -9155,6 +9156,8 @@ static void test_settings_pages(void) {
     g_settings_section = PLAYER_UI_LIBRARY;
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_ICON_SIZE, FLOW_SETTINGS),
                          PLAYER_UI_SETTINGS_CYCLE_ICON_SIZE), "Library offers the icon size");
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_MOVING_ICONS, FLOW_SETTINGS),
+                         PLAYER_UI_SETTINGS_TOGGLE_MOVING_ICONS), "Library can turn moving icons on");
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
           strstr(dump, NK_UI_EN_SETTINGS_BUILD_TOOLS_AND_CACHE), "Library has build tools and cache");
     g_settings_section = -1;
@@ -18713,6 +18716,58 @@ static void test_device_report(PlayerUiTitleModel page) {
 
 static bool rebuild_op_is(PlayerUiAction action, PlayerUiRebuildOp op);
 
+static void test_icon_slot(void) {
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER};
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui, "create the icon check");
+    if (!ui) return;
+    uint8_t pixel[4] = {0, 0, 0, 255};
+    NkUiImage still = {1, 1, pixel, nk_ui_image_new_serial()};
+    NkUiImage frame = {1, 1, pixel, nk_ui_image_new_serial()};
+    PlayerUiTitle games[2] = {k_titles[0], k_titles[0]};
+    for (int i = 0; i < 2; ++i) {
+        games[i].icon = &still;
+        games[i].art_kind = NK_UI_ART_NONE;
+        games[i].is_demo = false;
+    }
+    PlayerUiLibraryModel shelf = {.titles = games, .title_count = 2, .selected_index = 1,
+        .logical_width = 1280, .logical_height = 800};
+    PlayerUiTitleModel home = {.title = games + 1, .page = PLAYER_UI_GAME_HOME,
+        .logical_width = 1280, .logical_height = 800};
+    set_test_viewport(ui, 1280, 800);
+    for (int library = 0; library <= 1; ++library) {
+        for (int moving = 0; moving <= 1; ++moving) {
+            shelf.moving_icon = home.moving_icon = moving ? &frame : NULL;
+            const NkUiDrawList *draw = NULL;
+            for (int i = 0; i < 2; ++i) {
+                nk_ui_begin(ui, library * 4 + moving * 2 + i);
+                if (library) (void)player_ui_screen_library(ui, &shelf);
+                else (void)player_ui_screen_title(ui, &home);
+                draw = end_frame(ui);
+            }
+            int frames = 0, icons = 0;
+            for (uint32_t i = 0; draw && i < draw->ncmd; ++i) {
+                const NkUiDrawCmd *cmd = &draw->cmd[i];
+                if (cmd->custom_kind != NK_UI_CUSTOM_IMAGE) continue;
+                if (!library && cmd->element_id == nk_ui_child_id(PLAYER_UI_ID_GAME_PICTURES, 1)) {
+                    CHECK(cmd->custom == &still, "the gallery keeps the still icon");
+                    continue;
+                }
+                if (cmd->custom == &still) ++icons;
+                if (cmd->custom == &frame) {
+                    ++frames;
+                    if (library)
+                        CHECK(cmd->element_id == nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(1), 3),
+                              "only the selected card moves");
+                }
+            }
+            CHECK(draw && frames == moving && icons == 1 + library - moving,
+                  "a movie replaces one icon and a missing frame keeps the still");
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_game_home(void) {
     PlayerUiTitle game = k_titles[0];
     game.title = "Synthetic Rally";
@@ -19661,6 +19716,41 @@ static void test_settings_main_pause_in_background(int w, int h, int pct) {
         CHECK(!nk_ui_element_rect(ui, id, &at), "Android omits Pause in background");
     }
     nk_ui_destroy(ui);
+}
+
+static void test_moving_icon_switch(void) {
+    static const struct { int w, h; } sizes[] = {{1280, 800}, {960, 544}, {412, 915}};
+    const NkUiId id = PLAYER_UI_ID_SETTINGS_MOVING_ICONS;
+    NkUiTextBackend text = screen_test_text_backend();
+    for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); ++i) {
+        for (int touch = 0; touch <= 1; ++touch) {
+            PlayerUiSettingsModel model;
+            NkUi *ui = settings_main_ui(sizes[i].w, sizes[i].h, 150, &model, &text, NULL);
+            CHECK(ui, "create Library settings");
+            if (!ui) return;
+            model.section = PLAYER_UI_LIBRARY;
+            if (sizes[i].w < sizes[i].h) model.host = NK_HOST_ANDROID;
+            nk_ui_set_prefs(ui, &(NkUiPrefs){.reduce_motion = true, .touch = touch != 0});
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME);
+            for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
+            push_nav(ui, NK_UI_DIR_DOWN);
+            for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
+            CHECK(nk_ui_focused(ui) == id, "Down reaches Moving icons from Theme");
+            NkUiRect row = {0};
+            CHECK(nk_ui_element_rect(ui, id, &row) && row.h >= 44 && row.x >= 0 && row.y >= 0 &&
+                  row.x + row.w <= model.logical_width && row.y + row.h <= model.logical_height,
+                  "the whole switch fits at 150 percent");
+            float x = row.x + row.w / 2, y = row.y + row.h / 2;
+            push_pointer_to(ui, x, y, true);
+            (void)settings_main_frame(ui, &model);
+            push_pointer_to(ui, x, y, false);
+            nk_ui_begin(ui, 0);
+            PlayerUiAction action = player_ui_screen_settings(ui, &model);
+            CHECK(end_frame(ui) && settings_op_is(action, PLAYER_UI_SETTINGS_TOGGLE_MOVING_ICONS),
+                  "a click or tap on the row changes Moving icons");
+            nk_ui_destroy(ui);
+        }
+    }
 }
 
 /* Lock the device-pixel geometry of every command in each section, including
@@ -20916,6 +21006,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     test_settings_main_rows_stay_level(960, 540, 100);
     test_settings_main_last_row_is_reached(960, 540, 100);
     test_settings_switch_held_press(960, 540, 100, false);
+    test_moving_icon_switch();
     test_settings_main_keeps_main_layout();
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         test_settings_main_help(sizes[i].w, sizes[i].h, sizes[i].pct);
@@ -22392,6 +22483,10 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         nk_ui_round_icon(&square);
         games[1].icon = &square;
     }
+    if (strstr(shot->name, "shelf-icon")) {
+        library.moving_icon = &icon;
+        games[0].icon = &grey;
+    }
     if (!strncmp(shot->name, "folder-", 7)) {
         bool review = strstr(shot->name, "-review-") != NULL;
         PlayerUiCollectionModel model = {
@@ -22463,6 +22558,10 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
             strcpy(page.previous_size, "94 MB");
             page.missing_features = NK_RUNTIME_CHEATS | NK_RUNTIME_LANGUAGE | NK_RUNTIME_SECOND_STICK |
                                     NK_RUNTIME_RECORD | NK_RUNTIME_CROSS_PLAY;
+        }
+        if (strstr(shot->name, "game-icon") || strstr(shot->name, "game-phone")) {
+            page.moving_icon = &icon;
+            game.icon = &grey;
         }
         if (strstr(shot->name, "-devices")) page.page = PLAYER_UI_GAME_DEVICES;
         if (strstr(shot->name, "-note")) page.page = PLAYER_UI_GAME_ANDROID_NOTE;
@@ -22643,6 +22742,8 @@ static int capture_screens(const char *directory) {
         {"prefs-games", 1600, 900, 100, PLAYER_UI_GAMES, false, false},
         {"prefs-display", 1280, 720, 100, PLAYER_UI_DISPLAY, false, false},
         {"prefs-controls", 1600, 900, 100, PLAYER_UI_CONTROLS, false, false},
+        {"prefs-library-hand", 960, 544, 150, PLAYER_UI_LIBRARY, false, false},
+        {"prefs-library-phone", 412, 915, 150, PLAYER_UI_LIBRARY, false, false},
         {"prefs-library", 1600, 900, 100, PLAYER_UI_LIBRARY, false, false},
         {"prefs-library-phone", 412, 915, 150, PLAYER_UI_LIBRARY, false, false},
         {"game-discs", 1280, 800, 100, 1, false, false},
@@ -22666,6 +22767,8 @@ static int capture_screens(const char *directory) {
         {"game-result", 1280, 800, 100, 1, false, false},
         {"game-result-hand", 960, 544, 150, 1, false, false},
         {"game-result-phone", 412, 915, 150, 1, false, false},
+        {"game-icon", 1280, 800, 100, 1, false, false},
+        {"game-icon-hand", 960, 544, 150, 1, false, false},
         {"game-home", 1600, 900, 100, 1, false, false},
         {"game-new", 1600, 900, 100, 1, false, false},
         {"game-small", 960, 540, 100, 1, false, false},
@@ -22689,6 +22792,9 @@ static int capture_screens(const char *directory) {
         {"game-gallery", 1280, 720, 100, 1, false, false},
         {"game-phone", 412, 915, 100, 1, false, false},
         {"game-phone-large", 412, 915, 150, 1, false, false},
+        {"shelf-icon", 1280, 800, 100, 13, false, false},
+        {"shelf-icon-hand", 960, 544, 150, 13, false, false},
+        {"shelf-icon-phone", 412, 915, 150, 13, false, false},
         {"shelf", 1600, 900, 100, 13, false, false},
         {"whole-hand", 960, 544, 100, 13, false, false},
         {"whole-hand-big", 960, 544, 200, 13, false, false},
@@ -32458,6 +32564,7 @@ int main(int argc, char **argv) {
     test_library_launch_bar();
     test_library_icons();
     test_library_pairs();
+    test_icon_slot();
     test_game_home();
     test_player_page_edges();
     test_screen_actions();

@@ -568,6 +568,7 @@ typedef struct {
     size_t first_visible; /* first without the icon cache's extra rows */
     const struct NkUiImage *backdrop;
     bool backdrop_shown;
+    const struct NkUiImage *moving_icon; /* selected_index only */
     size_t columns;
     float card_height; /* zero for the roomy grid */
     size_t selected_index;
@@ -1035,6 +1036,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
     PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_TOGGLE_MOVING_ICONS,
     PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
 } PlayerUiSettingsOp;
 
@@ -1161,6 +1163,7 @@ typedef struct {
     bool pause_in_background;       /* the row is not shown on Android */
     bool fullscreen;
     int volume;                     /* 0-100 */
+    bool moving_icons;
     bool ui_sounds;
     /* Launcher music (#2207): the setting, the row's words ("Off", "On", or what
        stops it: "On: file missing") and its own level, 0-100 */
@@ -1761,6 +1764,7 @@ typedef enum {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const struct NkUiImage *moving_icon;
     PlayerUiGamePage page;
     const char *disc_version;
     int disc_number; /* zero unless both discs are in the library */
@@ -2073,6 +2077,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,
+    PLAYER_UI_ID_SETTINGS_MOVING_ICONS = 0x45F6u,
     PLAYER_UI_ID_SETTINGS_FONTS = 0x451Du,
     PLAYER_UI_ID_SETTINGS_IMPORT_FONTS = 0x451Eu,
     PLAYER_UI_ID_SETTINGS_REMOVE_FONTS = 0x451Fu,

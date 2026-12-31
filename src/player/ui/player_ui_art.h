@@ -38,10 +38,11 @@ extern "C" {
 enum {
     PLAYER_UI_ART_ICON = 1u << 0,
     PLAYER_UI_ART_PICTURE = 1u << 1,
-    PLAYER_UI_ART_COVER = 1u << 2
+    PLAYER_UI_ART_COVER = 1u << 2,
+    PLAYER_UI_ART_MOVIE = 1u << 3 /* separate request, PMF bytes in icon */
 };
 
-/* Reads the wanted images' PNG bytes from a disc image (bit set in `wanted`),
+/* Reads the wanted PNGs or one PMF from a disc image (bits in `wanted`),
    returning malloc'd buffers the caller frees; a missing image is NULL / 0.
    The player uses the ISO reader; tests pass their own. Runs on the worker. */
 typedef void (*PlayerUiArtReader)(const char *iso_path, unsigned wanted,
@@ -49,6 +50,18 @@ typedef void (*PlayerUiArtReader)(const char *iso_path, unsigned wanted,
                                   uint8_t **picture, size_t *picture_size);
 
 typedef struct PlayerUiArt PlayerUiArt;
+
+/* Worker only. The UI keeps one loop and frees it when the selection changes. */
+#define PLAYER_UI_ICON_MAX_BYTES (2u * 1024u * 1024u)
+typedef struct PlayerUiIcon PlayerUiIcon;
+PlayerUiIcon *player_ui_icon_decode(const uint8_t *bytes, size_t size,
+                                    bool (*cancel)(void *), void *user);
+const NkUiImage *player_ui_icon_frame(const PlayerUiIcon *clip, double elapsed);
+void player_ui_icon_free(PlayerUiIcon *clip);
+
+/* Request at most one moving icon per frame. End each frame even on other pages. */
+const NkUiImage *player_ui_art_motion(PlayerUiArt *art, const char *path, bool library, double now);
+void player_ui_art_end(PlayerUiArt *art);
 
 /* A reader is required: a NULL reader is refused (returns NULL), as is a
    creation that runs out of memory. The player passes its ISO reader. */

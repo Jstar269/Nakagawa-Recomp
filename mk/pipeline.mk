@@ -465,6 +465,18 @@ $(PLAYER_ATRAC_O): $(PLAYER_ATRAC_SRC) src/player/ui/player_ui_at3.h src/player/
 	@$(call nk_mkdir,$(@D))
 	$(CC) -std=c99 -O2 -Wall -Wextra $(PLAYER_ATRAC_INCLUDES) $(DEPFLAGS) -c $(PLAYER_ATRAC_SRC) -o $@
 -include $(PLAYER_ATRAC_OBJS:.o=.d)
+
+PLAYER_H264_DIR := $(BUILD_ROOT)/player-objects/h264
+PLAYER_H264_OBJS := $(patsubst $(H264_SUB_DIR)/%.c,$(PLAYER_H264_DIR)/%.o,$(PLAYER_H264_SRCS))
+$(PLAYER_H264_OBJS): $(PLAYER_H264_DIR)/%.o: $(H264_SUB_DIR)/%.c
+	@$(call nk_mkdir,$(@D))
+	$(CC) -I$(H264_SUB_DIR) -O2 -fno-strict-aliasing $(if $(filter %/nk_h264_api.c,$<),-Wall -Wextra,-w) $(H264_SUB_BUILD_FLAGS) $(DEPFLAGS) -c $< -o $@
+-include $(PLAYER_H264_OBJS:.o=.d)
+PLAYER_H264_LIB := $(PLAYER_H264_DIR)/libh264.a
+$(PLAYER_H264_LIB): $(PLAYER_H264_OBJS)
+	$(file >$(BUILD_ROOT)/player-h264.rsp,$(subst \,/,$^))
+	$(AR) rcs $@ @$(BUILD_ROOT)/player-h264.rsp
+
 # The UI units (the nk_ui core, its SDL edge and renderer backend, and the launcher's screens
 # and host pieces) are compiled on their own at NK_UI_OPT (mk/nk_ui.mk), not on the player's
 # one compile line at RUNTIME_OPT: layout, text measuring, the draw list and the background
@@ -490,7 +502,7 @@ $(PLAYER_UI_TEST_OBJS): $(PLAYER_UI_TEST_OBJ_DIR)/%.o: %.c $(PLAYER_UI_UNIT_DEPS
 	@$(call nk_mkdir,$(@D))
 	$(PLAYER_UI_UNIT_COMPILE) -DNK_PLAYER_UI_REGRESSION_TEST -c $< -o $@
 -include $(PLAYER_UI_OBJS:.o=.d) $(PLAYER_UI_TEST_OBJS:.o=.d) $(PLAYER_UI_PSEUDO_OBJS:.o=.d)
-PLAYER_LINK_SRCS = $(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS)) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS)
+PLAYER_LINK_SRCS = $(filter-out $(PLAYER_DISC_EXPAND_SRC) $(PLAYER_UI_UNIT_SRCS),$(PLAYER_SRCS)) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_H264_LIB)
 # An absolute BUILD_ROOT is repeated in every UI and ATRAC object path and can push
 # the link past the Windows shell limit. Give each program its own GCC response file,
 # with forward slashes so GCC does not read Windows separators as escapes.
@@ -546,6 +558,7 @@ $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER
 # NK_LOCAL_BUILD_NOTICES: a player for this computer takes the licence texts of its own
 # MSYS2 libraries (tools/package_notices.py); the release staging compares them (#5710).
 .PHONY: player
+player: export H264_FFMPEG := 1
 player: export NK_LOCAL_BUILD_NOTICES := 1
 player: $(PLAYER_EXE)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $(PLAYER_EXE))) --include-ui-fonts --refresh
@@ -564,6 +577,7 @@ PLAYER_UI_PSEUDO_EXE := $(BUILD_ROOT)/nakagawa_player_ui_pseudo_test$(EXE_EXT)
 PLAYER_UI_PSEUDO_DIR := $(BUILD_ROOT)/player-ui-pseudo
 PLAYER_UI_PSEUDO_CATALOG := $(PLAYER_UI_PSEUDO_DIR)/nk_ui_pseudo_text.h
 
+$(PLAYER_EXE) $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): $(PLAYER_H264_LIB)
 $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): $(NK_SDL_STARTUP) $(NK_SDL_DELAY) | player-vulkan-check sdl3-check
 
 $(PLAYER_UI_TEST_EXE): export NK_LOCAL_BUILD_NOTICES := 1

@@ -89,6 +89,8 @@ NkIconStatus nk_iso_read_image_entry(const char *iso_path, const char *rel_path,
                                      uint8_t **out_data, size_t *out_size,
                                      uint32_t *out_w, uint32_t *out_h);
 
+#define NK_ISO_ICON1_PATH "PSP_GAME/ICON1.PMF"
+
 /* Reads any file from an ISO9660 disc image into memory, unvalidated, for a
  * reader that checks its own format (the launcher's PSP_GAME/SND0.AT3 clip).
  * NK_ICON_ERR_MISSING: no image, or no such file (or it is a directory);

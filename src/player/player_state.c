@@ -2404,6 +2404,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->confirm_east = false;
     settings->interface_size_pct = 0;
     settings->text_size_pct = 100;
+    settings->moving_icons = false;
     settings->ui_sounds = false;
     settings->launcher_music = false;
     settings->launcher_music_volume = 80;
@@ -3735,6 +3736,7 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         app->settings.nickname_asked = asked_val;
     }
 
+    (void)nk_json_get_bool(nk_json_obj_get(root, "moving_icons"), &app->settings.moving_icons);
     NkJsonNode *sounds_node = nk_json_obj_get(root, "ui_sounds");
     bool sounds_val = false;
     if (sounds_node && nk_json_get_bool(sounds_node, &sounds_val)) {
@@ -4052,6 +4054,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"text_size\": %d,\n",
             text_size_valid(app->settings.text_size_pct) ? app->settings.text_size_pct : 100);
     fprintf(f, "  \"icon_size\": %d,\n", app->settings.icon_size);
+    fprintf(f, "  \"moving_icons\": %s,\n", app->settings.moving_icons ? "true" : "false");
     fprintf(f, "  \"ui_sounds\": %s,\n", app->settings.ui_sounds ? "true" : "false");
     fprintf(f, "  \"launcher_music\": %s,\n", app->settings.launcher_music ? "true" : "false");
     fprintf(f, "  \"launcher_music_volume\": %d,\n", app->settings.launcher_music_volume);
@@ -5158,6 +5161,17 @@ bool player_app_launcher_game_music_on(const PlayerApp *app) {
 bool player_app_cover_downloads_on(const PlayerApp *app) {
     return app && app->settings.download_cover_art && !app->settings.performance_mode &&
            !nk_offline();
+}
+
+bool player_app_moving_icon(const PlayerApp *app, bool library) {
+    return app && (!library || app->settings.moving_icons) && !player_app_reduce_motion(app) &&
+           !app->is_game_running && !app->launch_pending;
+}
+
+void player_app_toggle_moving_icons(PlayerApp *app) {
+    if (!app) return;
+    app->settings.moving_icons = !app->settings.moving_icons;
+    maybe_persist_settings(app);
 }
 
 void player_app_toggle_ui_sounds(PlayerApp *app) {

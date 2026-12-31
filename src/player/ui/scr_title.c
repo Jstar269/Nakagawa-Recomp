@@ -1138,6 +1138,7 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
 static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
     const PlayerUiTitle *game = m->title;
     float w = m->logical_width, h = m->logical_height;
+    const NkUiImage *image = m->moving_icon ? m->moving_icon : game->icon;
     const NkUiImage *scene = nk_ui_high_contrast(ui) ? NULL : game->picture;
     NkUiTheme saved = *nk_ui_theme(ui);
     NkUiTheme theme = scene ? nk_ui_game_theme(scene) : saved;
@@ -1191,7 +1192,7 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
             bool message = m->stalled_game_notice_visible || m->startup_stop ||
                            (m->earlier_run && p->large) ||
                            (game->older_save_detail && *game->older_save_detail);
-            float icon = game->icon && !message && !tight && !zoom ? 144 : 0;
+            float icon = image && !message && !tight && !zoom ? 144 : 0;
             if (phone && scene)
                 nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1),
                              sizing_fixed(lead - 168 - body.gap - (icon ? icon / NK_UI_TILE_ASPECT + 12 : 0)));
@@ -1203,17 +1204,17 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
                 if (scene && !phone)
                     nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1), sizing_grow());
                 if (icon && (phone || scene))
-                    game_picture(ui, GAME_ID(6), game->icon, icon, icon / NK_UI_TILE_ASPECT);
+                    game_picture(ui, GAME_ID(6), image, icon, icon / NK_UI_TILE_ASPECT);
                 PlayerUiAction intro = game_intro(ui, m, p, left, scene && !phone && !zoom ? .42f * w : left);
                 if (intro.kind) result = intro;
                 nk_ui_end_container(ui);
             }
-            if (!phone && !scene && !warning) {
+            if (!phone && !warning && (!scene || (!icon && image))) {
                 float art = fminf(.26f*w, NK_UI_TILE_MAX_ART*p->base);
                 NkUiLayout cover = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0);
                 cover.align_x = NK_UI_ALIGN_CENTER;
                 if (nk_ui_begin_container(ui, GAME_ID(7), &cover, NULL)) {
-                    if (game->icon) game_picture(ui, GAME_ID(8), game->icon, art, art/NK_UI_TILE_ASPECT);
+                    if (image) game_picture(ui, GAME_ID(8), image, art, art/NK_UI_TILE_ASPECT);
                     else if (game->art_kind != NK_UI_ART_NONE)
                         nk_ui_hero(ui, GAME_ID(8), game->art_kind, game->disc_id,
                                    NULL, NULL, art, NULL, NULL);
