@@ -690,9 +690,8 @@ stays possible (#5355).
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK) and,
-last and 44 px, BUILD FOR ANDROID (EXPERIMENTAL) on a PC (the [Build for Android](#build-for-android-built) dialog),
-which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game with ad hoc play has PLAY ONLINE, 52 px
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK).
+The WHAT TO EXPECT card follows. A game with ad hoc play has PLAY ONLINE, 52 px
 and never the default focus, on its own line under the row, with a `BODY_S` `muted` line below it: "Plays the original
 game with people around the world.", or "Build this game once to play online." when only its Ace package is there
 ([what it starts](ONLINE_FEATURES.md#online-play), #5842). It goes while a game starts or runs and while this one
@@ -715,7 +714,7 @@ section 9). When the switch is saved on but the package is gone, the card stays 
 primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
 line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
 STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
-button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
+button). ADD TO STEAM and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds, a disc is being copied or
 another game is being removed.
@@ -1029,12 +1028,15 @@ While a request is on its way, the card shows only what it is doing and CANCEL. 
 
 ### Build for Android (built)
 
-BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
-(#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
+On a computer, a disc the user added has **Options > Build for other devices > Android** (#6311).
+Android is the only target. Continue on the setup note opens the 640 px build card (#3956).
+With **Don't show this again** on, Android opens the card directly. **Show setup note** brings the note back.
+The Android app has no device list. The build is
 [`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), written to
 `<user data>/exports/android/<package name>`. The title names the build selected by Play mode,
 Standard by default, or Ace with 60 FPS, wider view or both. The eyebrow is BUILD FOR ANDROID
-(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line that explains how to copy the build and get the tools. The build tools download is BUILD GAME's,
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line that explains
+how to copy the build and get the tools. The build tools download is BUILD GAME's,
 behind its consent card, per build. A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`

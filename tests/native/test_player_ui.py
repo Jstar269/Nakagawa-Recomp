@@ -10405,16 +10405,15 @@ class NativePlayerUiTests(unittest.TestCase):
     OPEN_TITLE = ("WAIT_LAID_OUT=5000", "KEY_RETURN", *MORE_BY_KEY)
     # Tab follows declaration order at every text size. Before an Ace package is found,
     # SAVES, CHEATS and BACK precede Play mode: four Tabs from PLAY. With Ace, Play mode sits beside Play.
-    # The device chooser moved into Options, leaving five Tabs to Enhanced options.
+    # From Play mode with Ace, the same three stops precede Enhanced options.
     # The FONTS card, which a game in Authentic shows while PSP fonts are missing, adds two stops
     # after BACK: Get fonts and Hide.
     TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
-    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 5
+    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 4
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
     # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
     # Authentic shows Get fonts and Hide between the actions and Play mode.
-    # Build for Android stands between BACK and those (#4915).
-    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE, *(("KEY_TAB", "WAIT_MS=80") * 3),
+    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE, *(("KEY_TAB", "WAIT_MS=80") * 2),
                       *(("KEY_RETURN", "WAIT_MS=120") * 3), "WAIT_MS=200")
 
     @staticmethod
@@ -20090,12 +20089,11 @@ class NativePlayerUiTests(unittest.TestCase):
     OPEN_DEVICES = ("KEY_RETURN", *CHOOSE_ANDROID)
 
     def test_build_for_android_opens_its_dialog_and_takes_the_apk_picked(self) -> None:
-        """#3956: Build for Android on a game's page opens its dialog with Choose APK
-        focused; the APK picked moves the focus to Build; Back returns to the button.
+        """#3956: Android under Options opens its dialog with Choose APK focused.
+        Picking an APK moves focus to Build. Back retraces the device list to Options.
         Nothing is built: the press on Build is never made."""
         apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
-        # One game the user added (SCAL00000): the samples offer no Build for Android. Its
-        # page opens on Saves, with Build for Android under it (#4915).
+        # One game the user added (SCAL00000). The samples offer no device list.
         to_android = ("WAIT_MS=1000", "KEY_RETURN", *self.TO_DEVICES)
         run = self.run_player(
             "library", (*to_android, *self.OPEN_DEVICES, f"PICK_FILE={apk}",
@@ -20106,7 +20104,7 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         focus = [(frame["next_route"], frame["next_focus"]) for frame in frames]
-        self.assertIn(("2", self.TITLE_ANDROID), focus, "the title page offers Build for Android")
+        self.assertIn(("2", self.TITLE_ANDROID), focus, "Options offers Build for other devices")
         dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
         self.assertGreater(len(dialog), 1, f"Build for Android opens its dialog: {focus}")
         self.assertEqual(dialog[1]["next_focus"], self.ANDROID_CHOOSE,
@@ -20117,7 +20115,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(("2", self.DEVICE_ANDROID), focus[focus.index((self.ROUTE_ANDROID, self.ANDROID_BUILD)) + 1:],
                       "Back returns to Android before leaving the device list")
         self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
-                         ("2", self.TITLE_ANDROID), "Back returns to the button")
+                         ("2", self.TITLE_ANDROID), "Back returns to the row in Options")
         self.assertEqual(frames[-1]["view"], frames[0]["view"], "nothing was built")
 
     ANDROID_BUILD = str(0x4482)
@@ -20518,7 +20516,6 @@ class NativePlayerUiTests(unittest.TestCase):
         an APK: Choose APK keeps the focus and the log names the dropped reply.
         Failing before: any APK reply filled whichever dialog was open, and Build took the focus."""
         apk = str(ROOT / "build" / "synthetic-late-nakagawa.apk")
-        # As the test above: Down passes Fonts and Play mode to Build for Android.
         to_android = ("WAIT_MS=1000", "KEY_RETURN", *self.TO_DEVICES)
         run = self.run_player(
             "library", (*to_android, *self.OPEN_DEVICES,               # the dialog opens
@@ -21297,9 +21294,11 @@ class NativePlayerUiTests(unittest.TestCase):
         opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                   "KEY_RETURN", "WAIT_MS=800", "PAD_WEST", "WAIT_LAID_OUT=5000",
                   "PAD_SOUTH", "WAIT_LAID_OUT=5000")
-        # Visit each line to Fonts, back to Build game and down again.
-        down = ("PAD_DPAD_DOWN", pause) * 2
-        before = down + ("PAD_DPAD_UP", pause) * 2 + down
+        # Down past any wrapped line to the Fonts card's GET FONTS FROM MY PSP, up to the page's main button
+        # (Back starts a second line at 150 %) and down again.
+        def before(size: int) -> tuple[str, ...]:
+            down = (f"PAD_DOWN_TO={fonts_get},3", pause)
+            return down + ("PAD_DPAD_UP", pause) * (1 if size == 100 else 2) + down
 
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
@@ -21311,7 +21310,7 @@ class NativePlayerUiTests(unittest.TestCase):
             label = f"{width}x{height} {size}%"
             with self.subTest(label):
                 run = self.next_ui_run(
-                    "library", opened + before + change +
+                    "library", opened + before(size) + change +
                     after,
                     drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
                     env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
@@ -21339,8 +21338,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 trail = [focus for i, focus in enumerate(held) if not i or focus != held[i - 1]]
                 self.assertEqual(trail.count(fonts_get), 2, trail)
                 self.assertIn(self.TITLE_PRIMARY, trail[trail.index(fonts_get) + 1:], trail)
-                # Build for other devices starts the second line at 100%, Back at 150%.
-                above = self.TITLE_ANDROID if size == 100 else str(0x2001)
+                # One line at 100%. Back starts the second one at 150%.
+                above = self.TITLE_PRIMARY if size == 100 else str(0x2001)
                 first_fonts = trail.index(fonts_get)
                 self.assertEqual(trail[first_fonts - 1:first_fonts + 2], [above, fonts_get, above])
                 self.assertIn("wait_disc_check result=PASS", stdout, label)
@@ -21394,10 +21393,10 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.title_play(run)["TEST00006"],
                              {"mode": "library", "ace_offer": "shown"}, label)
 
-        # 960x540 at 150 %: six Tabs reach REPORT A PROBLEM (the recording switch is off while
+        # 960x540 at 150 %: five Tabs reach REPORT A PROBLEM (the recording switch is off while
         # a game runs), at the foot of the page's card column, and the game ends. The offer
         # appears above the view; the wheel over that column scrolls back up to it.
-        deep = opened + ("KEY_TAB", "WAIT_MS=150") * 6 + ended
+        deep = opened + ("KEY_TAB", "WAIT_MS=150") * 5 + ended
         settings = {"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED}
         unseen = self.next_ui_run("ready", deep, width=960, height=540, settings=settings,
                                   **common)  # type: ignore[arg-type]
@@ -21474,7 +21473,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # view (test_next_ui_ace_offer_counts_only_once_seen); then move by control ID
         # up through the wrapped action row to Play mode, which steps Library default to Authentic,
         # Enhanced and Ace without showing the offer.
-        deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
+        deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 5 + (
             "GAME_EXIT=0", "WAIT_MS=600")
         to_ace = (f"KEY_UP_TO={self.TITLE_PLAY_MODE},12", "WAIT_MS=200") + (
             "KEY_RETURN", "WAIT_MS=300") * 3
@@ -21512,7 +21511,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # (one fewer than TITLE_TO_PLAY_MODE, which starts from Library default), which steps
         # Ace to Library default, and Up leaves it for the page above, never for an offer.
         back = self.next_ui_run(
-            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 4), "KEY_RETURN", "WAIT_MS=600",
+            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
                       "KEY_UP", "WAIT_MS=300"),
             settings=after, **common)  # type: ignore[arg-type]
         self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
@@ -21533,7 +21532,7 @@ class NativePlayerUiTests(unittest.TestCase):
         package = {"TEST00006": "display-smoke-v1"}
         common = dict(post_build_ready=True, wait_background=True)
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
-        deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
+        deep = (*self.OPEN_TITLE, "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 5 + (
             "GAME_EXIT=0", "WAIT_MS=600")
         to_ace = (f"KEY_UP_TO={self.TITLE_PLAY_MODE},12", "WAIT_MS=200") + (
             "KEY_RETURN", "WAIT_MS=300") * 3
@@ -21561,7 +21560,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(after, dict)
         # The declaration returns: Ace to Library default, then Up never reaches an offer.
         back = self.next_ui_run(
-            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 4), "KEY_RETURN", "WAIT_MS=600",
+            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
                       "KEY_UP", "WAIT_MS=300"),
             settings=after, enhancement_packages=package, **common)  # type: ignore[arg-type]
         self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
@@ -21707,7 +21706,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # No package of its own: Play mode stays in the ENHANCEMENTS card below PLAY, where the
         # Fonts card can push it under the prompt bar. With a package it sits beside PLAY
         # (#4263; test_next_ui_ace_offer_keeps_play_mode_visible_and_reachable).
-        # With 60 FPS off, PLAY starts enabled, and Down passes Build for Android to Play mode.
+        # With 60 FPS off, PLAY starts enabled and Down reaches Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
         # Until the background check has found the package ready, PLAY is disabled and Play mode

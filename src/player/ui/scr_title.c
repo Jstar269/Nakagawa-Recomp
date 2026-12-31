@@ -1681,8 +1681,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (model->play_offer)
                 nk_ui_text_role(ui, TITLE_ID(0x0000E9u), NK_UI_STR(TITLE_PLAY_OFFER),
                                 NK_UI_TYPE_BODY_S, theme->paper);
-            /* One action row on the column's left edge, every button the same
-               52 px height but the quieter Build for Android; the focus ring may spill into the column gap. */
+            /* The focus ring may spill into the column gap. */
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
             row.align_y = NK_UI_ALIGN_CENTER;
             row.padding_top = NK_UI_SPACE_2;
@@ -1808,22 +1807,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     if (back_row > 1u) {
                         above = saves_row == back_row && title->save_folder_enabled
                             ? PLAYER_UI_ID_TITLE_SAVES : PLAYER_UI_ID_TITLE_BACK;
-                    }
-                    /* Build for other devices (#3956), which opens the list: the other build this
-                       page offers, so it stands with the first, last in the row and smaller, where
-                       it shows without scrolling (#4915). */
-                    if (title->can_build_for_android) {
-                        const char *android = NK_UI_STR(TITLE_DEVICES);
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, android,
-                                                                      NK_UI_BUTTON_NOT_DEFAULT));
-                        /* A line of its own. The wide label can put its centre
-                           under Saves even when Play starts the line above. */
-                        const bool wrapped = flow.rows > back_row;
-                        if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_ANDROID, android,
-                                                 NK_UI_BUTTON_NOT_DEFAULT, wrapped ? above : 0u, 0u)) {
-                            result = game_page(model, PLAYER_UI_GAME_DEVICES);
-                        }
-                        if (wrapped) above = PLAYER_UI_ID_TITLE_ANDROID;
                     }
                     nk_ui_flow_end(ui, &flow);
                 }

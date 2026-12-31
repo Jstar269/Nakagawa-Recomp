@@ -515,7 +515,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_STEAM_ART_ASK, FLOW_PAGE_STEAM_ART_NO_KEY, FLOW_PAGE_STEAM_ART_WAIT,
                FLOW_PAGE_STEAM_ART_GAMES, FLOW_PAGE_STEAM_ART_PICTURES,
                FLOW_PAGE_STEAM_ART_PICTURE, FLOW_PAGE_STEAM_ART_REPLACE,
-               /* Build for Android (#3956): the title page's button, the dialog before an
+               /* Build for Android (#3956): an eligible game's details, the dialog before an
                   APK is chosen, building, the result card, a failure and the NDK screen. */
                FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID, FLOW_PAGE_ANDROID_BUILDING,
                FLOW_PAGE_ANDROID_READY, FLOW_PAGE_ANDROID_FAILED, FLOW_PAGE_ANDROID_NDK,
@@ -2418,8 +2418,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_TITLE_ANDROID) {
-        /* #3956: a disc's title page with Add to Steam, Build for Android, Report a problem
-           and Remove from library in one row. */
+        /* #6311: More details for a disc that can be built for Android. */
         static PlayerUiTitle fixture;
         PlayerUiTitleModel title;
         fixture = k_titles[3];
@@ -22395,8 +22394,8 @@ static int capture_screens(const char *directory) {
             {FLOW_PAGE_CHEATS, "flow-cheats", PLAYER_UI_ID_CHEATS_SWITCH},
             {FLOW_PAGE_CHEATS_OFF, "flow-cheats-off", PLAYER_UI_ID_CHEATS_SWITCH},
             {FLOW_PAGE_CHEATS_NONE, "flow-cheats-none", PLAYER_UI_ID_CHEATS_SWITCH},
-            /* #3956: Build for Android, from the title page's button to the result card. */
-            {FLOW_PAGE_TITLE_ANDROID, "title-build-for-android", PLAYER_UI_ID_TITLE_ANDROID},
+            /* #6311: the eligible game's details have no second way to build for Android. */
+            {FLOW_PAGE_TITLE_ANDROID, "title-build-for-android", PLAYER_UI_ID_TITLE_PRIMARY},
             {FLOW_PAGE_ANDROID, "android-choose-apk", PLAYER_UI_ID_ANDROID_CHOOSE},
             {FLOW_PAGE_ANDROID_BUILDING, "android-building", PLAYER_UI_ID_ANDROID_BACK},
             {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER},
@@ -25089,7 +25088,7 @@ static NkUiId android_default_focus(const PlayerUiAndroidModel *model) {
     return focused;
 }
 
-/* #3956: the title page offers Build for Android (Experimental) for a game on a PC, and its
+/* #3956: Options offers Build for Android (Experimental) for a game on a PC, and its
    dialog says what it makes and that nothing is sent, keeps Build off until an APK is
    chosen, shows the build with Stop build, then a card with the export's folder and how to
    copy it to the phone, a failure with its log, and for a missing NDK one screen that names
@@ -25119,20 +25118,14 @@ static void test_build_for_android_dialog(void) {
     title.title_index = 3u;
     title.logical_width = 1280.0f;
     title.logical_height = 800.0f;
-    nk_ui_begin(ui, 0.0);
-    (void)player_ui_screen_title(ui, &title);
-    (void)end_frame(ui);
-    (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Build for other devices") != NULL,
-          "a buildable game on a computer offers the device list");
-    action = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID, &title);
+    title.page = PLAYER_UI_GAME_HOME;
+    action = activate_title_button(PLAYER_UI_ID_GAME_OPTIONS, &title);
     CHECK(action.kind == PLAYER_UI_ACTION_GAME_PAGE && action.title_index == 3u &&
-          action.choice_index == PLAYER_UI_GAME_DEVICES,
-          "the device button opens a list before any build dialog");
+          action.choice_index == PLAYER_UI_GAME_OPTIONS, "the game opens its own Options");
     title.page = PLAYER_UI_GAME_OPTIONS;
     action = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID, &title);
-    CHECK(action.kind == PLAYER_UI_ACTION_GAME_PAGE && action.choice_index == PLAYER_UI_GAME_DEVICES,
-          "Options opens the same device list");
+    CHECK(action.kind == PLAYER_UI_ACTION_GAME_PAGE && action.title_index == 3u &&
+          action.choice_index == PLAYER_UI_GAME_DEVICES, "Options opens this game's device list");
     title.page = PLAYER_UI_GAME_DEVICES;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &title);
@@ -25162,6 +25155,9 @@ static void test_build_for_android_dialog(void) {
     fixture.can_build_for_android = false;
     action = activate_title_button(PLAYER_UI_ID_DEVICE_ANDROID, &title);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "eligibility is rechecked on the list");
+    title.page = PLAYER_UI_GAME_ANDROID_NOTE;
+    action = activate_title_button(PLAYER_UI_ID_DEVICE_CONTINUE, &title);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "eligibility is rechecked on Continue");
     title.page = PLAYER_UI_GAME_DETAILS;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &title);
@@ -25729,11 +25725,41 @@ static void test_android_ready_card_deep_path_and_widths(void) {
     }
 }
 
-/* #4915: on the game page of a PC, Build for Android shows without scrolling, whether the page
-   offers PLAY or BUILD PACKAGE and with the ENHANCEMENTS card under it. It moves neither, and
-   Remove from library stays the page's last button. */
-static void test_title_shows_build_for_android(void) {
-    static const struct { int w, h; } sizes[] = {{960, 540}, {1280, 720}};
+static void check_device_row(NkUi *ui, const PlayerUiTitleModel *title, int w, int h) {
+    const NkUiId id = PLAYER_UI_ID_TITLE_ANDROID;
+    const NkUiDrawList *draw = NULL;
+    NkUiRect row;
+    if (title->title->can_build_for_android) nk_ui_focus(ui, id);
+    for (int frame = 0; frame < 3; ++frame) {
+        nk_ui_begin(ui, 2.0 + frame);
+        (void)player_ui_screen_title(ui, title);
+        draw = end_frame(ui);
+    }
+    bool found = nk_ui_element_rect(ui, id, &row);
+    CHECK(found == title->title->can_build_for_android, "Options checks eligibility for the device list");
+    if (!found) return;
+    CHECK(draw_button_on_screen(draw, id, w, h), "the focused Options row is visible");
+    CHECK(text_drawn_whole(draw, nk_ui_child_id(id, 2), NK_UI_EN_TITLE_DEVICES),
+          "the row shows the full device list label");
+    for (int touch = 0; touch < 2; ++touch) {
+        PlayerUiAction go = {0};
+        for (int down = 1; down >= 0; --down) {
+            push_layout_pointer(ui, row.x + row.w / 2, row.y + row.h / 2, down, touch, false);
+            nk_ui_begin(ui, 6.0 + 2 * touch - down);
+            go = player_ui_screen_title(ui, title);
+            (void)end_frame(ui);
+        }
+        CHECK(go.kind == PLAYER_UI_ACTION_GAME_PAGE && go.title_index == title->title_index &&
+              go.choice_index == PLAYER_UI_GAME_DEVICES, "a click or tap opens this game's device list");
+    }
+}
+
+/* #6311: only Options offers the device list. Keep the checks on Play, Build
+   package and Remove from library from #4915. */
+static void test_build_for_other_devices_only_in_options(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {960, 540, 100}, {1280, 720, 100}, {1280, 800, 100}, {960, 544, 150}, {412, 915, 150}
+    };
     static const size_t games[] = {3u, 0u}; /* one to build, one ready to play */
     for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
         for (size_t g = 0u; g < sizeof(games) / sizeof(games[0]); ++g) {
@@ -25749,7 +25775,7 @@ static void test_title_shows_build_for_android(void) {
                 fixture.can_build_for_android = offered != 0;
                 fixture.enhancement_shown = true;
                 fixture.enhancement_enabled = true;
-                if (!android_test_open(&screen, sizes[z].w, sizes[z].h, 100)) {
+                if (!android_test_open(&screen, sizes[z].w, sizes[z].h, sizes[z].pct)) {
                     CHECK(false, "create the game page");
                     continue;
                 }
@@ -25767,19 +25793,26 @@ static void test_title_shows_build_for_android(void) {
                 }
                 CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_PRIMARY, &primary[offered]),
                       "the page has its main button");
-                CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_TITLE_ANDROID, sizes[z].w,
-                                            sizes[z].h) == (offered != 0),
-                      "Build for Android shows without scrolling where the page offers it");
-                if (offered) {
-                    CHECK(draw_shows(draw, "Build for other devices"),
-                          "the button names the device list");
-                    CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_ANDROID, &android) &&
-                              nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_STEAM, &steam) &&
-                              nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_REMOVE, &remove) &&
-                              android.y + android.h <= steam.y &&
-                              (remove.y > steam.y || remove.x > steam.x),
-                          "Remove from library stays last");
-                }
+                CHECK(!nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_ANDROID, &android) &&
+                      !draw_shows(draw, NK_UI_EN_TITLE_DEVICES), "More details has no device button");
+                CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_STEAM, &steam) &&
+                      nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_REMOVE, &remove) &&
+                      (remove.y > steam.y || remove.x > steam.x), "Remove from library stays last");
+                NkUiViewport viewport = launcher_viewport(sizes[z].w, sizes[z].h, 1);
+                viewport.text_size_pct = sizes[z].pct;
+                player_ui_fit_viewport(&viewport, sizes[z].w < 1280);
+                nk_ui_set_viewport(screen.ui, &viewport);
+                screen.scale = nk_ui_scale_for_viewport(&viewport);
+                title.logical_width = screen.scale.logical_w;
+                title.logical_height = screen.scale.logical_h;
+                title.page = PLAYER_UI_GAME_HOME;
+                nk_ui_begin(screen.ui, 1.0);
+                (void)player_ui_screen_title(screen.ui, &title);
+                draw = end_frame(screen.ui);
+                CHECK(!nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_ANDROID, &android) &&
+                      !draw_shows(draw, NK_UI_EN_TITLE_DEVICES), "Home has no device button");
+                title.page = PLAYER_UI_GAME_OPTIONS;
+                check_device_row(screen.ui, &title, sizes[z].w, sizes[z].h);
                 nk_ui_destroy(screen.ui);
             }
             CHECK(same_rect(primary[0], primary[1]),
@@ -31696,7 +31729,7 @@ int main(int argc, char **argv) {
     test_steam_answer_is_in_view();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
-    test_title_shows_build_for_android();
+    test_build_for_other_devices_only_in_options();
     test_wizard_steps_match_the_route();
     test_wizard_chips_hold_their_words();
     test_outcome_lines_take_their_colour();
