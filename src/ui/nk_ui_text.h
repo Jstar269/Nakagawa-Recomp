@@ -1247,6 +1247,9 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_CHEATS_SWITCH_OFF "Cheats: Off"
 #define NK_UI_EN_REMOVE_CHEATS_TURN_ON "Turn on"
 #define NK_UI_EN_REMOVE_CHEATS_TURN_OFF "Turn off"
+/* The pages of the menu shown while a game runs (src/rt/overlay/overlay_pause.c). */
+#define NK_UI_EN_REMOVE_CHEATS_PREVIOUS "Previous"
+#define NK_UI_EN_REMOVE_CHEATS_NEXT "Next"
 #define NK_UI_EN_REMOVE_CHEATS_ALL_OFF "Turn all off"
 #define NK_UI_EN_REMOVE_CHEATS_INFO "(i)"
 #define NK_UI_EN_REMOVE_CHEATS_EMPTY "No cheats match."
