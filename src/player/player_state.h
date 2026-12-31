@@ -936,7 +936,8 @@ typedef enum {
     PLAYER_REPORT_CREATING,     /* writing the ZIP (runs the toolchain check) */
     PLAYER_REPORT_DONE,         /* the ZIP is at path */
     PLAYER_REPORT_FAILED,
-    PLAYER_REPORT_NO_PYTHON     /* no interpreter: the page gives the command to run */
+    PLAYER_REPORT_NO_PYTHON,    /* no interpreter: the page gives the command to run */
+    PLAYER_REPORT_DISK_FULL    /* Copy details without unpacking the tools */
 } PlayerReportPhase;
 
 #define PLAYER_REPORT_MAX_FILES 24
@@ -2334,6 +2335,8 @@ struct PlayerApp {
     bool save_backup_failed;
     char save_backup_disc_id[NK_MAX_DISC_ID_LEN];
     char save_backup_notice[PLAYER_SAVE_BACKUP_NOTICE_MAX];
+    char save_backup_originals_disc_id[NK_MAX_DISC_ID_LEN];
+    char save_backup_originals_notice[PLAYER_SAVE_BACKUP_NOTICE_MAX];
     char saves_left_out[NK_MAX_PATH]; /* the odd stick entry the log named last, so once each */
     bool vulkan_missing;       /* Android says it has no Vulkan 1.1 (player_vulkan_missing) */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
@@ -3480,7 +3483,7 @@ void player_app_drop_show_refusal(PlayerApp *app);
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: a failed automatic
-   save backup before play (save_backup_notice, #3405), settings that could not be saved
+   save backup before play (#3405), omitted originals (#6192), settings that could not be saved
    (settings_save_failed, #5585), the data folder notice, the library file's notice, the drop
    summary, what the command line had that was ignored (cli_notice), the first move's kept copies
    (#2744), the saves the last run's recovery refused (#4584), the last cancel (#4884), a game
@@ -3490,6 +3493,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
     (sizeof(((PlayerApp *)0)->save_backup_notice) + \
+     sizeof(((PlayerApp *)0)->save_backup_originals_notice) + \
      sizeof(NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
@@ -4634,6 +4638,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
+    char save_backup_originals[400]; /* unchanged files only the import holds */
     char save_backup_left_out[400]; /* installs too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     bool timing_enabled;
@@ -4739,6 +4744,13 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
    (`inbox_imported`), no longer holds, so it reads as being checked again, with no
    offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
+/* Even an empty inbox was a completed check. A change invalidates that answer too. */
+static inline bool player_android_inbox_changed(NkAndroidInboxReport *report, bool *checked) {
+    if (!*checked) return false;
+    *checked = false;
+    (void)player_android_inbox_pending(report);
+    return true;
+}
 /* True for the first report of a folder that can't be read, false for every later one, whatever
    came between: the player's log says it once per run (#5902). `logged` remembers it. */
 bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged);

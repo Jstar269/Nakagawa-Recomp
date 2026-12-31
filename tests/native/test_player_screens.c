@@ -558,6 +558,7 @@ static NkHostKind g_flow_host = NK_HOST_WINDOWS;
 /* Android's Problem report page: nothing logged yet, and after Copy details. */
 static bool g_flow_log_empty;
 static bool g_flow_report_copied;
+static bool g_flow_report_full;
 /* One game's Enhanced page: whether it has a texture pack. */
 static bool g_enhanced_texpack_chosen;
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 8: the others). */
@@ -1275,7 +1276,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.tool_count = 2u;
     settings.tools_incomplete = which == FLOW_SETTINGS_NOTICES;
     if (settings.tools_incomplete && player_ui_host_is_pc(g_flow_host)) settings.host = g_notices_host;
-    if (which == FLOW_SETTINGS_REPORT && !player_ui_host_is_pc(g_flow_host)) {
+    if (which == FLOW_SETTINGS_REPORT && (!player_ui_host_is_pc(g_flow_host) || g_flow_report_full)) {
+        if (g_flow_report_full) settings.report_step = PLAYER_UI_REPORT_DISK_FULL;
         /* Android's page has the log's newest lines instead (player_ui_render_settings). */
         settings.report_line_count = g_flow_log_empty ? 0u : 2u;
         settings.report_lines[0] = "[ui] synthetic log line";
@@ -15158,18 +15160,23 @@ static void test_title_android_inbox_notice(void) {
         g_inbox_case = c;
         for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
             g_flow_text_size_pct = sizes[s].pct;
-            /* At rest, before any scrolling: PLAY whole on screen and focused. */
+            /* #6276: no scroll or prior focus move to find a waiting build. */
             draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, &ui);
-            if (!title_play_whole(draw, sizes[s].w, sizes[s].h))
-                fprintf(stderr, "  PLAY not whole at rest: notice %d at %d x %d, %d%% text\n", c,
-                        sizes[s].w, sizes[s].h, sizes[s].pct);
-            CHECK(title_play_whole(draw, sizes[s].w, sizes[s].h),
-                  "PLAY is whole on screen at rest with the inbox notice");
-            CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
-                  "Play stays the default controller focus");
             NkUiRect replace;
             CHECK(ui && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE, &replace) == (c == 0),
                   "Replace and play is drawn only with its line");
+            if (c == 0) {
+                CHECK(draw_shows_whole(draw, "REPLACE AND PLAY", sizes[s].w, sizes[s].h) &&
+                      draw_shows_whole(draw, "PLAY INSTALLED", sizes[s].w, sizes[s].h),
+                      "both build choices are visible at rest");
+                CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                      "the installed build is not the default");
+            } else {
+                CHECK(title_play_whole(draw, sizes[s].w, sizes[s].h),
+                      "PLAY is whole on screen at rest with the inbox notice");
+                CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+                      "Play stays the default controller focus without a replacement");
+            }
             nk_ui_destroy(ui);
             ui = NULL;
             /* The notice and what Replace and play does are reached by scrolling, uncut. */
@@ -15183,6 +15190,45 @@ static void test_title_android_inbox_notice(void) {
     }
     g_inbox_case = 0;
     g_flow_text_size_pct = saved;
+    const bool compact = g_flow_compact;
+    g_flow_compact = true;
+    for (int portrait = 0; portrait < 2; ++portrait) {
+        int w = portrait ? 540 : 1920, h = 1080;
+        draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, w, h, &ui);
+        CHECK(draw_shows_whole(draw, "REPLACE AND PLAY", w, h) &&
+              draw_shows_whole(draw, "PLAY INSTALLED", w, h),
+              "the handheld and upright phone show both choices");
+        if (!ui) continue;
+        NkUiPrefs prefs = {.touch = true, .reduce_motion = true};
+        nk_ui_set_prefs(ui, &prefs);
+        NkUiViewport viewport = flow_viewport(w, h);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        for (int old = 0; old < 2; ++old) {
+            NkUiRect rect = {0};
+            NkUiId id = old ? PLAYER_UI_ID_TITLE_PLAY_INSTALLED : PLAYER_UI_ID_TITLE_INBOX_REPLACE;
+            CHECK(nk_ui_element_rect(ui, id, &rect), "the build button has a touch target");
+            NkUiEvent tap = {.type = NK_UI_EV_POINTER, .x = rect.x + rect.w / 2,
+                             .y = rect.y + rect.h / 2, .down = true};
+            nk_ui_push_event(ui, &tap);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
+            (void)end_frame(ui);
+            tap.down = false;
+            nk_ui_push_event(ui, &tap);
+            nk_ui_begin(ui, 0.0);
+            PlayerUiAction result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
+            (void)end_frame(ui);
+            CHECK(result.title_index == 6u && (old
+                  ? result.kind == PLAYER_UI_ACTION_PRIMARY && result.primary == PLAYER_UI_PRIMARY_PLAY
+                  : result.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE),
+                  "a tap picks the named build");
+        }
+        nk_ui_destroy(ui);
+        ui = NULL;
+    }
+    g_flow_compact = compact;
     draw = flow_case_layout(FLOW_PAGE_TITLE_INBOX, 640, 480, &ui);
     if (ui) {
         NkUiViewport viewport = launcher_viewport(640, 480, 1.0f);
@@ -15194,16 +15240,20 @@ static void test_title_android_inbox_notice(void) {
         nk_ui_begin(ui, 0.0);
         PlayerUiAction result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
         (void)end_frame(ui);
-        CHECK(result.kind == PLAYER_UI_ACTION_PRIMARY && result.primary == PLAYER_UI_PRIMARY_PLAY,
-              "controller activation still plays the installed game");
-        /* The button, once focused, asks for the replace of this page's game. */
-        nk_ui_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
+        CHECK(result.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE && result.title_index == 6u,
+              "controller activation checks the replacement");
+        push_nav(ui, NK_UI_DIR_DOWN);
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
+        (void)end_frame(ui);
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PLAY_INSTALLED,
+              "Down reaches Play installed");
         nk_ui_push_event(ui, &accept);
         nk_ui_begin(ui, 0.0);
         result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
         (void)end_frame(ui);
-        CHECK(result.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE && result.title_index == 6u,
-              "Replace and play asks for the replace of its own game");
+        CHECK(result.kind == PLAYER_UI_ACTION_PRIMARY && result.primary == PLAYER_UI_PRIMARY_PLAY &&
+              result.title_index == 6u, "only Play installed starts the old build");
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
         nk_ui_destroy(ui);
@@ -27337,6 +27387,18 @@ static void test_android_pages_offer_only_what_works(void) {
     }
     CHECK(drawn > 200, "the sweep drew the pages");
 
+    /* #6191: a full PC drive still offers the clipboard without a ZIP. */
+    g_flow_host = NK_HOST_WINDOWS;
+    g_flow_log_empty = false;
+    g_flow_report_full = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+          dump_says(dump, NK_UI_EN_SETTINGS_REPORT_DISK_FULL) &&
+          strstr(dump, "synthetic last line") && !strstr(dump, "CREATE REPORT"),
+          "the full drive page shows why there is no file and includes diagnostics");
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_REPORT_COPY, FLOW_SETTINGS_REPORT),
+                         PLAYER_UI_SETTINGS_COPY_REPORT), "Copy details works without a report folder");
+    g_flow_report_full = false;
+    g_flow_host = NK_HOST_ANDROID;
     /* What is there instead. */
     g_flow_log_empty = false;
     CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
@@ -27583,11 +27645,64 @@ static void test_android_exported_file_page(void) {
         act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
         CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
               "pressing it asks for the picker for that game");
+        playable.library_status_detail = "";
+        playable.save_folder_enabled = true;
+        for (int moved = 0; moved < 2; ++moved) {
+            PlayerUiTitleFocus focus = {.pending = true};
+            ready.primary_focus = &focus;
+            nk_ui_focus(ui, 0u);
+            ready.android_inbox_checking = true;
+            for (int i = 0; i < 3; ++i)
+                (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_SAVES, "Saves takes focus during the check");
+            if (moved) nk_ui_focus(ui, PLAYER_UI_ID_TITLE_BACK);
+            ready.android_inbox_checking = false;
+            for (int i = 0; i < 3; ++i)
+                (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == (moved ? PLAYER_UI_ID_TITLE_BACK : PLAYER_UI_ID_TITLE_PRIMARY),
+                  "Play takes focus after the check unless the user moved");
+            ready.primary_focus = NULL;
+        }
+        ready.play_online = true;
+        act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_PLAY_ONLINE, dump, sizeof(dump));
+        CHECK(act.kind == PLAYER_UI_ACTION_PLAY_ONLINE, "online play is available before the check");
+        ready.android_inbox_checking = true;
+        act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_PLAY_ONLINE, dump, sizeof(dump));
+        CHECK(act.kind != PLAYER_UI_ACTION_PLAY_ONLINE, "online play waits for the inbox check");
+        CHECK(!dump_says(dump, NK_UI_EN_TITLE_PACKAGE_READY), "the checking page does not say ready");
+        act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
+        CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY, "a press during the new check cannot play the old build");
+        ready.android_inbox_checking = false;
         ready.android_file_working = "Adding the exported file: 42%";
+        act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_PLAY_ONLINE, dump, sizeof(dump));
+        CHECK(act.kind != PLAYER_UI_ACTION_PLAY_ONLINE, "online play waits for Add");
         (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
         (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
         CHECK(strstr(dump, "42%") != NULL && strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
               "while a file is added an installed game's page shows its percent too");
+        ready.android_file_working = NULL;
+        player_ui_title_added_file(&ready, &playable, NK_INBOX_UNAVAILABLE);
+        act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
+        CHECK(act.kind == PLAYER_UI_ACTION_PRIMARY && act.primary == PLAYER_UI_PRIMARY_PLAY &&
+              strstr(dump, "PLAY INSTALLED") && dump_says(dump, "checks again"),
+              "a failed check after Add warns and lets the installed build play");
+    }
+
+    /* #5867: a sound build with an unavailable disc needs the picker, not a new build. */
+    {
+        PlayerUiTitle missing = game;
+        PlayerUiTitleModel moved = model;
+        moved.title = &missing;
+        missing.library_status_detail = nk_android_disc_advice(-2);
+        player_ui_package_action(&missing, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
+        player_ui_title_inbox(&missing, NK_INBOX_INSTALLED_INCOMPLETE);
+        moved.android_inbox_state = NK_UI_STR(TITLE_INBOX_UNUSABLE);
+        (void)android_fonts_frame(ui, &moved, NULL, 0u, dump, sizeof(dump));
+        act = android_fonts_frame(ui, &moved, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
+        CHECK(dump_says(dump, "Choose it again.") && !strstr(dump, "inbox") &&
+              !strstr(dump, "Build for Android") && !strstr(dump, "CHOOSE EXPORTED FILE"),
+              "a moved image keeps the recovery advice instead of inbox or build instructions");
+        CHECK(act.kind == PLAYER_UI_ACTION_ADD_DISC, "the primary button reopens the disc picker");
     }
 
     /* A PC's page, and an Android page that takes no file, never offer it. */
@@ -30137,6 +30252,12 @@ int main(int argc, char **argv) {
     size_t title_size = 0u;
     bool write = false;
     const char *capture_dir = NULL;
+    if (argc == 2 && strcmp(argv[1], "--android-recovery") == 0) {
+        test_title_android_inbox_notice();
+        test_android_exported_file_page();
+        test_android_pages_offer_only_what_works();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--online-review") == 0) {
         test_online_count_host_sentence();
         return failures ? 1 : 0;

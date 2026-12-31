@@ -999,16 +999,19 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size,
                                             char *details, size_t details_size);
+#if defined(NK_PLAYER_UI_REGRESSION_TEST) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test only: what package_builder_unpack_tools asks for the free space, and what puts a file it
+   wrote on the disk (from several threads). */
+extern bool (*package_builder_unpack_free_space)(const char *path, uint64_t *available);
+extern bool (*package_builder_unpack_flush)(FILE *file);
+#endif
+
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 /* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
    after the listing and before the probe, so a test can change the file in between. NULL
    clears it. */
 void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
                                               void *ctx);
-/* Test only: what package_builder_unpack_tools asks for the free space, and what puts a file it
-   wrote on the disk (from several threads). */
-extern bool (*package_builder_unpack_free_space)(const char *path, uint64_t *available);
-extern bool (*package_builder_unpack_flush)(FILE *file);
 /* Set before starting workers. A nonzero port sends native requests to 127.0.0.1 without TLS.
    Zero restores the normal destination. */
 void package_builder_test_http_loopback(unsigned short port);

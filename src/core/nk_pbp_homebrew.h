@@ -286,6 +286,7 @@ typedef struct {
     size_t count;
     char **own;       /* files with the import's bytes, never the EBOOT.PBP, sorted */
     size_t own_count;
+    size_t omitted_count; /* names after own_count in own, left out by the backup limits */
     char version[65]; /* which state of the program the import is: a digest over the names and contents
                          of its files, but for those that a system leaves in a folder (Thumbs.db) */
 } NkPbpHomebrewWritten;

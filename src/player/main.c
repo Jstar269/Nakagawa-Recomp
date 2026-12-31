@@ -5433,6 +5433,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     /* Most frames carry no action, and its title_index is 0: selecting that
        index here made every open title page show the first game (#1301). */
     if (app == NULL || action == NULL || action->kind == PLAYER_UI_ACTION_NONE) return;
+    /* A change can arrive after layout, including while an expose action is held. */
+    if ((action->kind == PLAYER_UI_ACTION_PLAY_ONLINE ||
+         (action->kind == PLAYER_UI_ACTION_PRIMARY && action->primary == PLAYER_UI_PRIMARY_PLAY)) &&
+        player_ui_nk_inbox_changed(run->next_ui)) return;
     player_app_android_file_note_end(app);
     if (action->kind == PLAYER_UI_ACTION_QUIT) {
         /* The question the player answered already said what a running game loses. */

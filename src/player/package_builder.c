@@ -321,7 +321,7 @@ bool (*package_builder_folder_read_only)(const char *path) = nk_platform_folder_
 
 /* What the unpacking of a packed ZIP asks for the free space, and what puts a written file on
    the disk. */
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
+#if defined(NK_PLAYER_UI_REGRESSION_TEST) || defined(NK_PLAYER_STATE_TEST_SEAMS)
 bool (*package_builder_unpack_free_space)(const char *, uint64_t *) = nk_platform_available_disk_bytes;
 bool (*package_builder_unpack_flush)(FILE *) = nk_platform_sync_file;
 #else

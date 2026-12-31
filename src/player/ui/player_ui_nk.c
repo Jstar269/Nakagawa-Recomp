@@ -421,12 +421,7 @@ struct PlayerUiNk {
     unsigned job_screen;
     NkUiId pre_flow_focus;  /* the library focus to give back on leaving */
     int pre_flow_game_count; /* titles in the library when the flow opened */
-    /* The title page's PLAY or BUILD PACKAGE went off while it had focus
-       (STARTING..., a running game): focus returns to it when it comes back
-       on, unless the user has moved since. title_primary_fallback is where
-       focus went meanwhile. */
-    bool title_primary_refocus;
-    NkUiId title_primary_fallback;
+    PlayerUiTitleFocus title_focus;
     /* The requested Ace variant while its own package check runs. */
     GameRecord ace_build;
     char ace_offer_disc[MAX_DISC_ID_LEN]; /* visible on this visit to the title */
@@ -2663,7 +2658,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.report_lines[model.report_line_count++] = player->report_lines[i];
         }
         model.report_file_total = report->file_total > 0 ? (size_t)report->file_total : 0u;
-        if (!player_ui_host_is_pc(model.host)) {
+        if (!player_ui_host_is_pc(model.host) || report->phase == PLAYER_REPORT_DISK_FULL) {
             /* No ZIP: the page shows the log's newest lines, which Copy details takes along. */
             const size_t count = player_dev_log_count(app);
             const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
@@ -3681,7 +3676,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
-                focus = !player_ui_host_is_pc(player_ui_nk_host()) ? PLAYER_UI_ID_REPORT_COPY
+                focus = !player_ui_host_is_pc(player_ui_nk_host()) || app->report.phase == PLAYER_REPORT_DISK_FULL
+                    ? PLAYER_UI_ID_REPORT_COPY
                     : app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
@@ -6745,6 +6741,7 @@ static void player_ui_nk_inbox_not_checked(PlayerUiNk *player, const GameRecord 
     player->inbox_check.game = *game;
     memset(&player->inbox_check.report, 0, sizeof(player->inbox_check.report));
     player->inbox_check.copy = NK_INBOX_UNAVAILABLE;
+    player->inbox_check.report_file_serial = player->inbox_check.file_serial;
     player->inbox_check.report_valid = true;
     player->inbox_check.checked_this_visit = true;
     player_ui_nk_request_present(player);
@@ -6781,6 +6778,11 @@ static void player_ui_log_android_page(PlayerUiNk *player, const PlayerUiTitle *
     printf("[PLAYER] ANDROID_GAME_PAGE %s\n", line);
 }
 
+bool player_ui_nk_inbox_changed(const PlayerUiNk *player) {
+    PlayerUiInboxJob *job = player->inbox_check.job;
+    return job && !SDL_GetAtomicInt(&job->cancel) && SDL_GetAtomicInt(&job->rechecking);
+}
+
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (player && nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE)
         player->inbox_check.logged[0] = '\0';
@@ -6800,11 +6802,9 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         if (!on_page || !player_android_inbox_same_game(&job->game, game))
             SDL_SetAtomicInt(&job->cancel, 1);
         if (!SDL_GetAtomicInt(&job->done)) {
-            /* The running check found a change: the steps shown so far may no longer
-               hold, so they go until it finishes. */
-            if (SDL_GetAtomicInt(&job->rechecking) && player->inbox_check.report_valid &&
-                player_android_inbox_same_game(&player->inbox_check.game, &job->game) &&
-                player_android_inbox_pending(&player->inbox_check.report))
+            if (player_ui_nk_inbox_changed(player) &&
+                player_android_inbox_changed(&player->inbox_check.report,
+                                             &player->inbox_check.checked_this_visit))
                 player_ui_nk_request_present(player);
             return;
         }
@@ -6822,6 +6822,8 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
             player->inbox_check.report_file_serial = job->file_serial;
             player->inbox_check.report_valid = true;
             player->inbox_check.checked_this_visit = true;
+            /* A slow failed comparison must not go straight back into another check. */
+            player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
             player_ui_nk_request_present(player);
         }
         free(job);
@@ -6834,6 +6836,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     /* An exported file was just unpacked into the inbox (#4212): look again at once, not at the
        next two-second turn, so the page reaches its ready notice without waiting. */
     if (player->inbox_check.file_serial != app->android_file.finished_serial) {
+        player->inbox_check.checked_this_visit = false;
         player->inbox_check.file_serial = app->android_file.finished_serial;
         player->inbox_check.next_ms = 0u;
     }
@@ -7269,6 +7272,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
            from the build queue); the package card says so. */
         out->primary_action_label = rebuild.kind == PLAYER_QUEUE_BUILD
             ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILDING) : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILDING);
+    } else if (on_title_page && !can_build && !checking && !package_ready &&
+               nk_android_disc_needs_picker(reason)) {
+        out->library_status_detail = reason;
+        player_ui_package_action(out, false, package_status, false, false);
     } else if (player_app_title_60hz_blocked(app, index)) {
         /* 60 FPS game logic is on but its package is gone: neither variant
            builds or plays until the user turns it off or brings it back. */
@@ -8089,8 +8096,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
             nk_ui_router_set_focus(player->router, PLAYER_UI_ID_LIBRARY_ITEM(index));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
-            player->title_primary_refocus = true;
-            player->title_primary_fallback = 0u;
+            player->title_focus = (PlayerUiTitleFocus){.pending = true};
         }
     }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
@@ -8733,8 +8739,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* A page opened while PLAY is still off (its package check has not ended)
                puts focus on the next button; arm the refocus so PLAY takes it back
                when it turns on, unless the user moves first. */
-            player->title_primary_refocus = true;
-            player->title_primary_fallback = 0u;
+            player->title_focus = (PlayerUiTitleFocus){.pending = true};
             /* Welcome still saves the choice and holds the update question. */
             if (!demo) action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_PREVIOUS) {
@@ -8884,7 +8889,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             NkAndroidInboxReport inbox_report = player->inbox_check.report;
             inbox_report.just_added = player_app_android_file_just_added(
                 app, game, player->inbox_check.report_file_serial);
-            if (player->inbox_check.checked_this_visit &&
+            model.android_inbox_checking = nk_platform_android_package_inbox() &&
+                (!player->inbox_check.checked_this_visit || player_ui_nk_inbox_changed(player) ||
+                 !player_android_inbox_same_game(&player->inbox_check.game, game) ||
+                 player->inbox_check.report_file_serial != app->android_file.finished_serial);
+            if (!model.android_inbox_checking && player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
                     &player->inbox_check.game, game, &inbox_report,
                     player_app_count_games_with_disc_id(app, game->disc_id) > 1,
@@ -8897,6 +8906,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (player_app_can_replace_and_play(app, index) && model.android_file_working == NULL)
                     model.android_inbox_replace = inbox_notice.replace;
             }
+            if (!model.android_inbox_checking && inbox_report.just_added)
+                player_ui_title_added_file(&model, &player->titles[index], player->inbox_check.copy);
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
             player_ui_title_recording(player, app, index, &model);
@@ -9058,48 +9069,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.now_s =player_app_reduce_motion(app) ? 0.0 : now_s;
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
-            {
-                /* Keep PLAY or BUILD PACKAGE focused across a game's start
-                   and exit: while it is off (STARTING..., STOP GAME is not
-                   offered as a default) focus waits on the fallback, and
-                   comes back when it is on again unless the user moved. */
-                const PlayerUiTitle *shown = &player->titles[index];
-                bool primary_default = shown->primary_action_enabled &&
-                    (shown->primary_action == PLAYER_UI_PRIMARY_PLAY ||
-                     shown->primary_action == PLAYER_UI_PRIMARY_BUILD);
-                NkUiId focused = nk_ui_focused(player->ui);
-                if (!primary_default) {
-                    if (focused == PLAYER_UI_ID_TITLE_PRIMARY ||
-                        focused == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
-                        /* Play online goes from the page while its game starts and runs. */
-                        player->title_primary_refocus = true;
-                        player->title_primary_fallback = 0u;
-                    } else if (player->title_primary_refocus &&
-                               player->title_primary_fallback == 0u &&
-                               !shown->primary_action_enabled) {
-                        /* Only an action that is off (STARTING...) pushes focus away,
-                           so only then is the next button the fallback; leaving STOP
-                           GAME, which stays on, is the user's own move (#2002).
-                           A page just opened still shows the library's focus for a
-                           frame or two; the fallback is the page's own button. */
-                        if (focused >= 0x2000u && focused < 0x3000u) {
-                            player->title_primary_fallback = focused;
-                        }
-                    } else if (player->title_primary_refocus &&
-                               focused != player->title_primary_fallback) {
-                        player->title_primary_refocus = false;
-                    }
-                } else if (player->title_primary_refocus) {
-                    /* No fallback recorded yet means the action was off for a
-                       single frame: focus is where the fallback put it. */
-                    if (player->title_primary_fallback == 0u ||
-                        focused == player->title_primary_fallback ||
-                        focused == PLAYER_UI_ID_TITLE_PRIMARY) {
-                        nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_PRIMARY);
-                    }
-                    player->title_primary_refocus = false;
-                }
-            }
+            model.primary_focus = &player->title_focus;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             player->test_no_start_note = model.recorded_no_start;
 #endif
