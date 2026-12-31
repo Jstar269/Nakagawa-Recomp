@@ -3475,14 +3475,13 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 self.assertEqual(fields.get("v0"), 0x5B, output)
                 self.assertEqual(fields.get("v1"), loaded, output)
 
-        def stays(r, loaded=_PROBE_SP + 0x40):
-            return r[0][0] != 0 or r[0][2].get("v1") != loaded
+        def stays(r):
+            return r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP + 0x40
 
         self._assert_mutant_fails(
             "a-switch-into-the-old-frame-always-restores", _a_load_above_the_entry_then_a_live_frame_tail(
                 head="switch"), (0,),
-            {"recomp.c": ("(boundary->flags & (SR_BOUNDARY_SP_SPLIT | SR_BOUNDARY_SP_OUT)) == SR_BOUNDARY_SP_SPLIT",
-                          "boundary->flags & SR_BOUNDARY_SP_SPLIT")},
+            {"recomp.c": ("s->r[29] = boundary->left_sp;", "s->r[29] = boundary->call_sp;")},
             lambda r: r[0][0] == 0 and r[0][2]["v1"] == _PROBE_SP)
 
         # U1: generated code's check drops its `>= _sp_entry` part: F's record comes first.
@@ -3497,14 +3496,12 @@ class GeneratedCallDepthTests(unittest.TestCase):
         interp_upward = {"guest_interp.c": (
             "return frame_sp == NULL || after < before || after >= *frame_sp;",
             "return frame_sp == NULL || after < before;")}
-        for head, omitted in (("none", 0x1010), ("switch", 0x1024)):
-            loaded = (_PROBE_SP - 0x60 if head == "switch" else _PROBE_SP) + 0x40
-            self._assert_mutant_fails(
-                f"U2-an-interpreted-sp-load-above-the-entry-stays-in-the-frame-head-{head}",
-                _a_load_above_the_entry_then_a_live_frame_tail(head=head), (0,),
-                interp_upward, lambda r, loaded=loaded: stays(r, loaded),
-                codegen_args=(f"--omit-aot=0x{omitted:08x}",),
-            )
+        # With the head "switch" the call keeps the guest's own $sp (#6201), whatever this check says.
+        self._assert_mutant_fails(
+            "U2-an-interpreted-sp-load-above-the-entry-stays-in-the-frame",
+            _a_load_above_the_entry_then_a_live_frame_tail(head="none"), (0,),
+            interp_upward, stays, codegen_args=("--omit-aot=0x00001010",),
+        )
 
     def test_a_register_sp_write_above_the_entry_leaves_the_frame(self):
         # #3576: F's `addu sp, sp, t8` lands 0x40 above its entry $sp, as eh_return's

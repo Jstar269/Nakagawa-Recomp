@@ -34,9 +34,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 try:
-    from tools import scratch_dir
+    from tools import codegen, scratch_dir
     from tools import test_dispatch_call_boundary as boundary
 except ModuleNotFoundError:
+    import codegen  # type: ignore[no-redef]
     import scratch_dir  # type: ignore[no-redef]
     import test_dispatch_call_boundary as boundary  # type: ignore[no-redef]
 
@@ -1178,6 +1179,58 @@ def _image_of(shapes: dict[str, Shape]
             tuple(labels[label] for label in firsts), tuple(labels[label] for label in others))
 
 
+class _Words:
+    """An image of ``words`` from 0x1000."""
+
+    def __init__(self, words: list[int]) -> None:
+        self.words = words
+
+    def read_at_vaddr(self, address: int, size: int) -> bytes | None:
+        index = (address - 0x1000) // 4
+        return self.words[index].to_bytes(size, "little") if 0 <= index < len(self.words) else None
+
+
+class ReturnNoteTests(unittest.TestCase):
+    """Which returns keep the guest's $sp for a call whose stack switch a jump cut (#6201): all but
+    those of a body that one look shows to end on the $sp it got."""
+
+    def test_only_a_plain_function_needs_no_note(self) -> None:
+        down, up, more = (boundary._addiu(_SP, _SP, n) for n in (-0x20, 0x20, 0x30))
+        back, call = boundary._jr(_RA), boundary._jal(0x1100)
+
+        def when_zero(at: int, target: int) -> int:   # beq a0, $zero, target
+            return boundary._beq(_A0, 0, at, target)
+
+        plain: dict[str, list[int]] = {
+            "a leaf": [back, _NOP],
+            "a frame freed in the slot": [down, call, _NOP, back, up],
+            "a frame freed before the return": [down, call, _NOP, up, back, _NOP],
+            "two ways out": [down, when_zero(0x1004, 0x1018), _NOP, back, up, _NOP, back, up],
+            "a frame made after two words": [_NOP, _NOP, down, call, _NOP, back, up],
+            "a word that names $sp": [boundary._addu(_S0, _SP, 0), boundary._sw(_SP, 0x10, _A0), back, _NOP],
+        }
+        noted = {
+            "another piece's frame": [boundary._lw(_RA, 0x1C, _SP), back, up],
+            "another size": [down, call, _NOP, back, more],
+            "no free": [down, call, _NOP, back, _NOP],
+            "a return before the frame": [when_zero(0x1000, 0x1014), _NOP, down, back, up, back, _NOP],
+            "a frame made on one way": [when_zero(0x1000, 0x100C), _NOP, down, call, _NOP, back, up],
+            "a loop to the entry": [down, when_zero(0x1004, 0x1000), _NOP, back, up],
+            "a way in after the free": [down, when_zero(0x1004, 0x1010), _NOP, up, back, _NOP],
+            "code after the free": [down, up, when_zero(0x1008, 0x1014), _NOP, _NOP, back, _NOP],
+            "a free on the way to a loop": [down, call, _NOP, when_zero(0x100C, 0x1004), up, back, up],
+            "two frames": [down, down, call, _NOP, back, up],
+            "a move": [down, boundary._addu(_FP, _SP, 0), call, _NOP, boundary._addu(_SP, _FP, 0), back, up],
+        }
+        for expected, bodies in ((0, plain), (1, noted)):
+            for name, words in bodies.items():
+                with self.subTest(name):
+                    text = "\n".join(codegen.emit_function(
+                        _Words(words), 0x1000, [(0x1000, 0x1000 + 4 * len(words))], {0x1000, 0x1100}))
+                    self.assertIn("SR_AOT_RETURN_CAPTURE", text)
+                    self.assertEqual("sr_note_stack_return(s);" in text, bool(expected), text)
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
 class StackShapeTests(unittest.TestCase):
     """Each shape of _stack_shapes, translated and in the interpreter.
@@ -1285,6 +1338,24 @@ class StackShapeTests(unittest.TestCase):
              "        call->left_sp = before;", "        if (!call->left_sp) call->left_sp = before;",
              "twice, -512 then -512, memory False, grown 32, cuts 10",
              _BELOW - 0x40),
+            # Such a call ends with the $sp the guest had at its return, not with one a piece owes.
+            ("the end of the call gives nothing back", "generated", "recomp.c",
+             "if (boundary->flags & SR_BOUNDARY_SP_RETURNED) s->r[29] = boundary->left_sp;", "",
+             "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("a return hides the guest's $sp", "generated", "codegen.py",
+             'note = "sr_note_stack_return(s); " if own_sp else ""', 'note = ""',
+             "split 110, offset -512, memory False", -0x20),
+            ("a piece that frees another's frame counts as a whole function", "generated", "codegen.py",
+             "    if not written:\n        return True\n", "    if not made:\n        return True\n",
+             "split 110, offset -512, memory False", -0x20),
+            ("the end of a chain hides the guest's $sp", "the rest", "guest_interp.c",
+             "    sr_note_stack_return(s);\n", "", "split 110, offset 512, memory False", _ABOVE - 0x20),
+            ("the census hides the guest's $sp", "census", "codegen.py",
+             '        "    sr_note_stack_return(s);\\n"\n', "", "split 010, offset -512, memory False",
+             _BELOW - 0x20),
+            ("an outer piece's $sp replaces the guest's", "census", "recomp.h",
+             "(SR_BOUNDARY_SP_SPLIT | SR_BOUNDARY_SP_RETURNED)) != SR_BOUNDARY_SP_SPLIT",
+             "SR_BOUNDARY_SP_SPLIT) == 0u", "split 011, offset -512, memory False", -0x20),
             # The frame walk and the emitter agree which edges leave a body.
             ("a j to code the body holds is no exit", "generated", "codegen.py",
              "if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):",

@@ -244,6 +244,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
         }
         sr_tail_after_body(s, &chain);
     }
+    sr_note_stack_return(s);
     /* The native pieces of a frame handed on live were entered below the outermost body's
      * entry SP and returned there; the restore gives that frame back. A chain that ends
      * above it left through a longjmp or an unwind, or freed a frame that a body owing no

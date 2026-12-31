@@ -1035,11 +1035,12 @@ hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether t
 not.
 
 When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
-the guest left. If another piece sets `$sp` back inside that frame and returns to the call's resume
-PC, the call gives back its entry `$sp`. Each later switch has a bottom of its own, because the
-frame may have grown since; a call that ends on another stack gives nothing back. A direct save
-during a switch, or after a cut one in the same call, is refused as `tail-chain-live`. The frame
-list has no slot for the saved range.
+the guest left. If another piece sets `$sp` back inside that frame, the call ends with the `$sp`
+the guest returns with, whatever a piece or the chain owes. Generated code notes that `$sp` at a
+return that can differ from the body's entry `$sp`. A function that makes one frame and frees it on
+every way out needs no note. Each later switch has a bottom of its own, because the frame may have
+grown since. A direct save during a switch, or after a cut one in the same call, is refused as
+`tail-chain-live`. The frame list has no slot for the saved range.
 
 A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
 addresses, so there such a write can read as a return to a frame that is gone. That changes no

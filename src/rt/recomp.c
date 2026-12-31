@@ -3352,8 +3352,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
         return 1;
     }
     if (actual_target == boundary->resume_pc) {
-        if ((boundary->flags & (SR_BOUNDARY_SP_SPLIT | SR_BOUNDARY_SP_OUT)) == SR_BOUNDARY_SP_SPLIT)
-            s->r[29] = boundary->call_sp;
+        if (boundary->flags & SR_BOUNDARY_SP_RETURNED) s->r[29] = boundary->left_sp;
         return 0;
     }
     if (!boundary->dispatch_owned) {

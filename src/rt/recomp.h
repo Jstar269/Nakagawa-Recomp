@@ -2229,7 +2229,8 @@ typedef struct SrAotReturnBoundary {
     CpuState *state;
     uint32_t resume_pc;
     uint32_t has_resume_pc;
-    uint32_t left_sp;          /* with SR_BOUNDARY_SP_OUT: where $sp was when it left the call's frame */
+    uint32_t left_sp;          /* with SR_BOUNDARY_SP_OUT: where $sp was when it left the call's frame;
+                                * with SR_BOUNDARY_SP_RETURNED: the guest's $sp at the return */
     uint64_t observed_target;  /* bit 32 marks a captured target, including target 0 */
     uint32_t call_sp;          /* guest $sp at the call, after its delay slot: the callee's entry $sp */
     uint32_t dispatch_owned;   /* begun by dispatch_call_aot, whose caller ignores the end result */
@@ -2280,6 +2281,7 @@ typedef struct SrAotReturnBoundary {
 #define SR_BOUNDARY_SP_OUT 0x100u     /* $sp is on another stack; the frame's bottom is left_sp */
 #define SR_BOUNDARY_SP_HANDED 0x200u  /* a tail transfer happened there */
 #define SR_BOUNDARY_SP_SPLIT 0x400u   /* another piece than the one that left came back, now or earlier */
+#define SR_BOUNDARY_SP_RETURNED 0x800u /* such a call's last piece returned; left_sp is the guest's $sp there */
 
 /* Inline calls keep the image live without becoming native resume points. */
 typedef struct {
@@ -2591,6 +2593,16 @@ static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
 static inline void sr_note_stack_handoff(CpuState *s) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
     if (call && call->state == s && (call->flags & SR_BOUNDARY_SP_OUT)) call->flags |= SR_BOUNDARY_SP_HANDED;
+}
+
+/* The end of such a call: keep the $sp the guest returned with, before the last piece or the drain
+ * puts back one that was right for a piece alone. */
+static inline void sr_note_stack_return(const CpuState *s) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (!call || call->state != s || !call->observed_target ||
+        (call->flags & (SR_BOUNDARY_SP_SPLIT | SR_BOUNDARY_SP_RETURNED)) != SR_BOUNDARY_SP_SPLIT) return;
+    call->left_sp = s->r[29];
+    call->flags |= SR_BOUNDARY_SP_RETURNED;
 }
 
 /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path

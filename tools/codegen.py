@@ -2362,13 +2362,75 @@ def guest_owns_entry_sp(elf, start, insns, labels, ranges, edges=None):
     return bool(guest_sp_exits(elf, start, insns, labels, ranges, edges))
 
 
-def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
+def _returns_at_entry_sp(elf, start, insns, labels, repeats, edges):
+    """True when one look at each word shows that every `jr $ra` leaves with the entry $sp: nothing
+    writes $sp, or the code the entry runs straight through makes the only frame, and each free of it
+    runs straight out of the body. ``repeats`` is whether a branch leads back to the entry. A piece
+    that frees a frame another piece made (#6201) is not such a body."""
+    returns, made, freed, written = set(), [], [], set()
+
+    def writes(addr, w):
+        if (w >> 16 & 31 != 29 and w >> 11 & 31 != 29) or 29 not in _walk_writes(w):
+            return True
+        written.add(addr)
+        if w >> 26 not in (0x08, 0x09) or rs(w) != 29:
+            return False
+        (made if s16(w) < 0 else freed).append((addr, abs(s16(w))))
+        return True
+
+    def way_out(addr):
+        # The transfer that the word at `addr` runs straight to, when it leaves the body.
+        while addr not in returns:
+            w = read32(elf, addr)
+            if is_control(w):
+                away = (edges.jumps_out(addr, jump_target(addr, w)) or jump_target(addr, w) not in insns
+                        if w >> 26 == 2 else w >> 26 == 0 and w & 0x3F == 0x08)
+                return addr if away else None
+            addr += 4
+            if addr not in insns or addr in labels or addr in written:
+                return None
+        return addr
+
+    for addr in insns:
+        w = read32(elf, addr)
+        if w is None:
+            return False
+        if is_control(w):
+            if w >> 26 == 0 and w & 0x3F == 0x09 and rd(w) == 29:
+                return False
+            if w == 0x03E00008:
+                returns.add(addr)
+            if addr + 4 not in insns:   # a body holds its delay slots
+                return False
+        elif not writes(addr, w):
+            return False
+    if not written:
+        return True
+    if len(made) != 1 or repeats or any(size != made[0][1] for _, size in freed):
+        return False
+    for addr in range(start, made[0][0], 4):
+        if addr not in insns or addr + 4 in labels or is_control(read32(elf, addr)):
+            return False
+    ends = set()
+    for addr, _ in freed:
+        in_slot = addr - 4 in insns and is_control(read32(elf, addr - 4))
+        if in_slot and addr in labels:
+            return False    # a branch leads there too
+        end = way_out(addr - 4 if in_slot else addr)
+        if end is None or not in_slot and (end + 4 in written or end + 4 in labels):
+            return False
+        ends.add(end)
+    return returns <= ends
+
+
+def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False, own_sp=False):
     """The single host-exit policy for callable and live-frame resume entries.
 
     ``sp_kept`` is a guest-owned exit of a body that checks its $sp loads and register writes
     of $sp (_sp_load_check):
     the drain that ran it learns whether one of them left the frame, and the release's bound
-    (sr_tail_note_exit).
+    (sr_tail_note_exit). ``own_sp`` is a return that may leave the guest another $sp than
+    the entry $sp (not _returns_at_entry_sp): a call whose stack switch a jump cut keeps it (#6201).
     """
     if sp_kept:
         return "sr_tail_note_exit(_sp_kept, _sp_named); return;"
@@ -2380,7 +2442,8 @@ def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False)
         return f"return; /* {comment} */" if comment else "return;"
     if comment:
         return f"s->r[29] = _sp_entry; /* {comment} */\n    return;"
-    return "s->r[29] = _sp_entry; return;"
+    note = "sr_note_stack_return(s); " if own_sp else ""
+    return f"{note}s->r[29] = _sp_entry; return;"
 
 
 def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, comment=None,
@@ -2695,6 +2758,7 @@ def stack_census_wrapper(symbol, body, addr):
         "    SR_TAIL_DRAIN(s);\n"
         f"    sr_stack_census_exit(0x{addr:08x}u, _sr_census_entry_sp, "
         "s->r[29], s->flow_kind);\n"
+        "    sr_note_stack_return(s);\n"
         "    if (s->flow_kind == 0u) s->r[29] = _sr_census_entry_sp;\n"
         "}"
     )
@@ -5942,7 +6006,8 @@ class _BodyContext:
     address; ``guest_continuations`` are the entries it runs on into through such an exit.
     ``sp_kept`` is a body whose guest-owned exits tell the drain whether a $sp load it ran
     left its frame (a TAIL by its record, a return by sr_tail_note_exit), and ``sp_checks``
-    are those loads and its register writes of $sp (_sp_load_check).
+    are those loads and its register writes of $sp (_sp_load_check). ``own_sp`` is a body that may
+    return with another $sp than its entry $sp.
     """
     elf: object
     ranges: object
@@ -5961,6 +6026,7 @@ class _BodyContext:
     guest_continuations: frozenset
     sp_kept: bool = False
     sp_checks: frozenset = frozenset()
+    own_sp: bool = False
     delayed: dict = dataclass_field(default_factory=dict)
     cc_reads: dict = dataclass_field(default_factory=dict)
     after_vcmp: set = dataclass_field(default_factory=set)
@@ -6340,7 +6406,7 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
             out.extend(delay_slot_lines(ds, dsw, addr,
                                         resumable=resumable,
                                         indent="      ", options=ctx.options))
-        out.append(f"      {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
+        out.append(f"      {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits, own_sp=ctx.own_sp)} }}")
     elif ds_is_syscall and dsw is not None and not lle_cpu:
         # The syscall runs before the tail is recorded, and may change the target register.
         out.append(f"    {{ uint32_t _t = {emit_latched_target(a)};")
@@ -6730,7 +6796,10 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     ctx = _BodyContext(elf, ranges, known, resume_owners, dispatch_boundaries, labels, continuations,
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
                        guest_continuations, sp_kept,
-                       notes.words(elf, insns) if sp_kept else frozenset(), options=options)
+                       notes.words(elf, insns) if sp_kept else frozenset(),
+                       # The words entries share are written once for all of them, so with the note.
+                       own_sp=not (resumable or stack_census or region is None and _returns_at_entry_sp(
+                           elf, start, insns, labels, start in flow_labels, edges)), options=options)
     ctx.delayed.update(_condition_delays(elf, insns))
     for pc, (reader, source, gap) in sorted(ctx.delayed.items()):
         if ((read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083 and pc - 4 in insns
