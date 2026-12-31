@@ -4409,6 +4409,22 @@ static int coherence_run_texture_clean_page_index(void) {
         return 0;
     }
 
+    /* A store on an empty page still submits the earlier draw. The next can go direct. */
+    ge_zbuf_invalidate_guest_span(tex_b, 8u);
+    const uint64_t clean = s_cnt_word_clean;
+    sr_w32(tex_b, blue);
+    if (s_nbatch || s_cnt_word_clean != clean) {
+        fprintf(stderr, "gpu coherence selftest: a word store skipped a queued draw\n");
+        coherence_reset_targets();
+        return 0;
+    }
+    sr_w32(tex_b + 4u, blue);
+    if (!g_ace_on && s_cnt_word_clean != clean + 1u) {
+        fprintf(stderr, "gpu coherence selftest: no direct store before the texture upload\n");
+        coherence_reset_targets();
+        return 0;
+    }
+
     s_ge->tex_addr = tex_b;
     ge_state_note_external_write();   /* a TEXADDR command would bump the state serial */
     wrap_vtx(&p0, 30.0f, 10.0f, white); p0.u = 0.0f; p0.v = 0.0f;
@@ -4421,9 +4437,26 @@ static int coherence_run_texture_clean_page_index(void) {
 
     /* The store under test: B's texels change with no GE register change before the draw. */
     uint64_t invalidations_before = s_cnt_tex_invalidations;
-    for (unsigned i = 0; i < 64u; i++) b[i] = green;
-    sr_gpu_vram_dirty(tex_b, 64u * 4u);
-    /* B is now the only entry on its page and invalid: a second store there skips the scan. */
+    if (!submit_pending()) {
+        coherence_reset_targets();
+        return 0;
+    }
+    sr_w32(tex_b, green);
+    if (s_cnt_tex_invalidations != invalidations_before + 1u) {
+        fprintf(stderr, "gpu coherence selftest: the first word missed the new texture\n");
+        coherence_reset_targets();
+        return 0;
+    }
+    const uint64_t quiet = s_cnt_word_quiet;
+    s_tmpl_ok = 1;   /* a quiet store must drop even a reusable template */
+    sr_w32(tex_b + 4u, green);
+    if (s_tmpl_ok || (!g_ace_on && s_cnt_word_quiet != quiet + 1u)) {
+        fprintf(stderr, "gpu coherence selftest: quiet store missed its shortcut or kept the template\n");
+        coherence_reset_targets();
+        return 0;
+    }
+    for (unsigned i = 2; i < 64u; i++) sr_w32(tex_b + i * 4u, green);
+    /* A bulk notice on the same page still skips the scan. */
     uint64_t quiet_before = s_cnt_tex_quiet_skips;
     sr_gpu_vram_dirty(tex_b, 64u * 4u);
     if (s_cnt_tex_quiet_skips != quiet_before + 1u) {
@@ -4458,8 +4491,8 @@ static int coherence_run_texture_clean_page_index(void) {
     const uint32_t yellow = 0xFF00FFFFu;
     quiet_before = s_cnt_tex_quiet_skips;
     invalidations_before = s_cnt_tex_invalidations;
-    for (unsigned i = 0; i < 64u; i++) b[i] = yellow;
-    sr_gpu_vram_dirty(tex_b, 64u * 4u);
+    sr_w32(tex_b, yellow);
+    for (unsigned i = 1; i < 64u; i++) b[i] = yellow;
     wrap_vtx(&p0, 70.0f, 10.0f, white); p0.u = 0.0f; p0.v = 0.0f;
     wrap_vtx(&p1, 78.0f, 18.0f, white); p1.u = 8.0f; p1.v = 8.0f;
     if (!hook_sprite(&p0, &p1, 0) || !s_cur || !target_readback(s_cur)) {
@@ -4484,6 +4517,8 @@ static int coherence_run_texture_clean_page_index(void) {
     return 1;
 }
 
+static uint64_t direct_words(void) { return s_cnt_word_clean + s_cnt_word_quiet; }
+
 /* The page table of the slots (#4664). A CPU store looks only at the slots its pages name, so a slot
  * whose bytes grow must be named by its new pages at once: a target of stride 256 taken again at
  * stride 512 covers twice the bytes, and a store into the new half must reach its image. A page no
@@ -4497,6 +4532,13 @@ static int coherence_run_vram_page_slots(void) {
     memset(SR_HOST(base), 0, 512u * FB_H * 4u);
     sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
     ge_set_gpu_hooks(&k_hooks);
+    ge_zbuf_invalidate_guest_span(base + at, 4u);
+    const uint64_t direct = direct_words();
+    sr_w32(base + at, 0u);
+    if (!g_ace_on && direct_words() != direct + 1u) {
+        fprintf(stderr, "gpu coherence selftest: no direct store before the colour target grew\n");
+        return 0;
+    }
     Target *t = target_color_acquire(fba, 256u, 3u, 1);
     const uint32_t narrow = vram_page_slots(fba + at, 4u), made = vram_page_slots(fba, 4u);
     if (t) t = target_color_acquire(fba, 512u, 3u, 1);
@@ -4507,8 +4549,7 @@ static int coherence_run_vram_page_slots(void) {
     }
     const uint32_t bit = 1u << (uint32_t)(t - s_tgts);
     const uint32_t wide = vram_page_slots(fba + at, 4u), none = vram_page_slots(empty, 4u);
-    memcpy(SR_HOST(base + at), &want, sizeof want);
-    sr_gpu_vram_dirty(base + at, sizeof want);
+    sr_w32(base + at, want);
     int ok = target_sync_cpu_writes(t);
     memset(SR_HOST(base + at), 0, sizeof want);          /* only the image holds the store now */
     coherence_image_newer(t);
@@ -29470,6 +29511,67 @@ static DepthEnt *aud2_depth(uint32_t zba) {
     return s_zbuf ? depth_acquire(zba, 512u) : NULL;
 }
 
+/* The two reordered views use the address rules from PSP-VRAM-MIRROR-001.
+ * Exercise each observer on a page which otherwise takes the direct path (#6293). */
+static int coherence_run_vram_words(void) {
+    const uint32_t zba = 0x80000u, base = SR_VRAM_CPU_BASE + zba, at = base + 0x2040u;
+    const int ace = g_ace_on;
+    coherence_reset_depths();
+    ge_set_gpu_hooks(&k_hooks);
+    ge_zbuf_invalidate_guest_span(base, 512u * FB_H * 2u);
+    sr_gpu_vram_dirty(at - 64u, 4096u);
+    g_ace_on = 0;
+    const char *fault = NULL;
+    uint64_t before = direct_words();
+    ge_watch_cpu_scanout(at, at + 48u, 32u, 16u);
+    sr_w32(at + 16u, 1u);
+    if (ge_scanout_written()) fault = "row padding";
+    sr_w32(0x44200000u + zba + 32u, 2u);
+    if (!ge_scanout_written() || sr_r32(at + 32u) != 2u) fault = "second row";
+    ge_watch_cpu_scanout(0, 0, 0, 0);
+    sr_w32(0x04600000u + zba + 32u, 3u);
+    if (sr_r32(at - 64u) != 3u || direct_words() != before + 3u) fault = "direct words";
+
+    before = direct_words();
+    g_ace_on = 1;
+    sr_w32(at, 4u);
+    g_ace_on = 0;
+    if (direct_words() != before) fault = "Ace";
+    before = direct_words();
+    sr_set_last_writer_enabled(1);
+    sr_w32(at, 5u);
+    sr_set_last_writer_enabled(0);
+    if (direct_words() != before) fault = "last writer";
+    before = direct_words();
+    ge_thread_set_busy(1);
+    sr_w32(at, 6u);
+    ge_thread_set_busy(0);
+    if (direct_words() != before) fault = "GE thread";
+
+    s_ge->zbp = base;
+    s_ge->zbw = 512u;
+    s_zbuf = ge_zbuf_ptr();
+    sr_w32(at, 7u);
+    if (!s_zbuf || !ge_zbuf_ptr() || s_zbuf[0] != 7u) fault = "software depth";
+    ge_zbuf_invalidate_guest_span(at, 4u);
+    if (!ge_capture_begin("vram-words", 1u, 0x08800000u, s_ge, s_zbuf)) fault = "capture begin";
+    else {
+        sr_w32(at, 8u);
+        if (!ge_capture_drop_after_cpu_vram_store()) fault = "capture store";
+        ge_capture_abort();
+    }
+
+    DepthEnt *d = aud2_depth(zba);
+    ge_zbuf_invalidate_guest_span(at, 4u);   /* only the Vulkan slot can catch this store */
+    sr_w32(0x44400000u + zba + 0x2040u, 9u);
+    if (!d || !d->cpu_dirty || sr_r32(at) != 9u) fault = "Vulkan depth";
+    coherence_reset_depths();
+    g_ace_on = ace;
+    if (fault) fprintf(stderr, "gpu coherence selftest [vram-words]: failed %s\n", fault);
+    else printf("gpu coherence selftest: PASS vram-words\n");
+    return fault == NULL;
+}
+
 static int coherence_run_depth_init_fail(void) {
     const char *name = "depth-init-fail";
     const uint32_t zba = 0x044000u;
@@ -32796,6 +32898,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "depth-partial-users") == 0) return coherence_run_depth_partial_users();
         if (strcmp(only, "depth-partial-order") == 0) return coherence_run_depth_partial_order();
         if (strcmp(only, "depth-readback-causes") == 0) return coherence_run_depth_readback_causes();
+        if (strcmp(only, "texture-clean-page-index") == 0) return coherence_run_texture_clean_page_index();
+        if (strcmp(only, "vram-words") == 0) return coherence_run_vram_words();
         if (strcmp(only, "vram-page-slots") == 0) return coherence_run_vram_page_slots();
         if (strcmp(only, "depth-zbw-switch") == 0) return coherence_run_depth_zbw_switch();
         if (strcmp(only, "depth-evict-overlap") == 0) return coherence_run_depth_evict_overlap();
@@ -32982,6 +33086,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_fb_address_switch()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
     if (!coherence_run_vram_page_slots()) ok = 0;
+    if (!coherence_run_vram_words()) ok = 0;
     /* After texture-clean-page-index: its strips are notified a strip at a time into the pages of
      * that case's textures, whose first store must find them unmarked. */
     if (!coherence_run_movie_forms()) ok = 0;

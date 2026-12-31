@@ -43,6 +43,7 @@
 #include "recomp.h"
 #include "debug.h"
 #include "ge_capture.h"
+#include "state_direct.h"
 #include "perf.h"
 #include "ge_shared.h"
 #include "motion_tap.h"
@@ -1168,6 +1169,19 @@ static void test_ge_vram_cpu_visibility(void) {
            "vram_depth", "GE depth clear is visible in the base and linear mirror views");
     expect(MEM_R32(0x04100000u + (200u * 512u + 300u) * 4u) == 0xFF646464u,
            "vram_color", "CPU load after the software GE clear sees the linear colour row");
+
+    /* A load restores the software copy too. Its first word must still track stores
+     * through the linear depth view (PSP-VRAM-MIRROR-001). */
+    SrStateIo saved = {0};
+    ge_state_walk(&saved);
+    ge_zbuf_invalidate_guest_span(zbase + 0x2040u, 4u);
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    ge_state_walk(&loaded);
+    free(saved.out);
+    MEM_W32(zbase + 0x00200000u, 0xABCD1234u);
+    const uint16_t *z = ge_zbuf_ptr();
+    expect(!saved.failed && !loaded.failed && z && z[0] == 0x1234u && z[1] == 0xABCDu,
+           "vram_depth", "a word store after a load replaces both depth values");
 
     MEM_W16(zbase + 0x2040u, 0xFFFFu);
     uint32_t color_addr = 0x04100000u + (2u * 512u + 2u) * 4u;
@@ -3737,7 +3751,7 @@ static void txc_run(void) {
 }
 static void test_ge_texcache_counts(void) {
     enum { BARE, FLUSH, SYNC, ADDR, OTHERS };
-    enum { STORE, DRAWN, COPIED };
+    enum { STORE, WORD, DRAWN, COPIED };
     static const struct { const char *name; uint8_t vram, how, x, kib, t8, one, cold; uint16_t w, h; uint8_t old; } cell[] = {
         { "ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-flush", 0, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
         { "ram-next-sync", 0, STORE, SYNC, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-addr", 0, STORE, ADDR, 0, 0, 0, 0, 32, 32, 1 },
@@ -3747,6 +3761,7 @@ static void test_ge_texcache_counts(void) {
         { "line-one", 0, STORE, BARE, 0, 0, 1, 0, 32, 32, 1 }, { "t8-next-bare", 0, STORE, BARE, 0, 1, 0, 0, 32, 32, 1 },
         { "t8-next-flush", 0, STORE, FLUSH, 0, 1, 0, 0, 32, 32, 0 },
         { "vram-next-bare", 1, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "vram-next-flush", 1, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "vram-word", 1, WORD, BARE, 0, 0, 0, 0, 32, 32, 1 },
         { "vram-next-o16", 1, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 },
         { "rtt-next-bare", 1, DRAWN, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "rtt-next-flush", 1, DRAWN, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
         { "over-cold-next-bare", 1, DRAWN, BARE, 0, 0, 0, 1, 32, 16, 0 },
@@ -3769,7 +3784,9 @@ static void test_ge_texcache_counts(void) {
         W(0xCB, 0u);
         if (!cell[i].cold) txc_sprite(cell[i].one ? 5u : 0u, cell[i].one ? 3u : 0u, cell[i].one ? 1u : cell[i].w, cell[i].one ? 1u : cell[i].h, 0u);
         txc_run();
-        if (cell[i].how == STORE) {
+        if (cell[i].how == WORD) {
+            MEM_W32(at, 0x62626262u);
+        } else if (cell[i].how == STORE) {
             memset(SR_HOST(at), 0x62, bytes);
             if (cell[i].vram) sr_gpu_vram_dirty(at, bytes);
         } else if (cell[i].how == DRAWN) {

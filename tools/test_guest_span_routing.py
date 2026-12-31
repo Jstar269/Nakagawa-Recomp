@@ -222,6 +222,12 @@ class TestGuestSpanRouting(unittest.TestCase):
         self.assertTrue(0 <= readable < opened < host)
 
     def test_ge_direct_guest_host_pointers_have_named_complete_span_owners(self) -> None:
+        # PSP-VRAM-MIRROR-001 preserves the low five bits. The caller proves that
+        # the whole word fits before the GE maps its first byte.
+        header = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
+        store = " ".join(_body(header, "sr_w32_pc").split())
+        self.assertIn("sr_vram_cpu_aperture(a) && !(a & 3u) && sr_store_plain() && "
+                      "sr_ge_vram_store_word && sr_ge_vram_store_word(a, v)", store)
         cases: dict[Path, dict[str, tuple[str, ...]]] = {
             ROOT / "src" / "rt" / "ge.c": {
                 "ge_decode_tex_rgba": ("sr_guest_rect_readable",),
@@ -253,6 +259,8 @@ class TestGuestSpanRouting(unittest.TestCase):
                                       "ge_vram_quiet_bytes(addr, n)"),
                 "ge_list_word": ("addr >= w->lo && addr <= w->hi - 4u",),
                 "ge_zbuf_copy_row": ("sr_inrange_n(addr, run * 2u)",),
+                "sr_ge_vram_store_word": ("sr_vram_cpu_address(addr)", "ge_zbuf_range_overlaps(canonical, 4u)",
+                                          "memcpy(SR_HOST_LINEAR(canonical), &value, sizeof value)"),
                 "ge_ram_span": ("phys < SR_RAM_BASE", "phys >= SR_GUEST_RAM_END", "bytes > SR_GUEST_RAM_END - phys"),
                 # The vertex readers load host bytes only from the span vtx_linear_begin
                 # proved whole through ge_ram_span or ge_vram_quiet_span.
