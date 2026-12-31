@@ -23579,7 +23579,7 @@ static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float p
     const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
     pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
     pos[1] = form ? (136.0f - y) / 136.0f * w : y;
-    pos[2] = form ? w - 1.0f : 0.0f;
+    pos[2] = form ? w : 0.0f;
 }
 
 /* The list's state, over a cleared 512-wide 8888 target. Smooth shading, so that psp_tnl.vert may take it. */
@@ -23598,10 +23598,10 @@ static void corner_begin(TnlpList *L) {
     TNLP_W(L, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
 }
 
-/* Transform mode: w is 1 plus the model z. */
+/* Transform mode: w is the model z. A constant added to it would keep every draw on ge.c's T&L (translated_w). */
 static void corner_viewport(TnlpList *L, float sx, float sy, float cx, float cy, float half_w, float half_h) {
     static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
     tnlp_matrix(L, 0x3A, ident43, 12);
     tnlp_matrix(L, 0x3C, ident43, 12);
     tnlp_matrix(L, 0x3E, proj, 16);
@@ -23669,7 +23669,7 @@ static int coherence_run_corner_grid(void) {
                 }
                 static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
                 for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
-                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], through ? 0.0f : 1.0f);
             }
             const int drawn = corner_draw(&L, sprite ? 6u : 3u, n, route, &taken);
             for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
