@@ -777,6 +777,7 @@ void hle_callback_state_walk(SrStateIo *io) {
             sr_state_fail(io, "a callback's name does not end");
     }
     SR_STATE_FIELD(io, s_exit_cb_uid);
+    SR_STATE_FIELD(io, s_rtc_cb_uid);
 }
 
 uint32_t sr_callback_table_register(uint32_t name_addr, uint32_t entry,

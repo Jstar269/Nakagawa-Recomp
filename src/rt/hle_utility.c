@@ -252,6 +252,13 @@ int hle_utility_inet_modules_loaded(void) {
            s_utility_module_loaded[common] && s_utility_module_loaded[inet];
 }
 
+int hle_utility_adhoc_modules_loaded(void) {
+    const int common = utility_module_index(UTILITY_NET_COMMON);
+    const int adhoc = utility_module_index(0x101u);
+    return common >= 0 && adhoc >= 0 &&
+           s_utility_module_loaded[common] && s_utility_module_loaded[adhoc];
+}
+
 static uint32_t utility_module_load(const char *api, uint32_t module, int av_api) {
     int index = utility_module_index(module);
     if (index < 0)
@@ -2131,6 +2138,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     memset(s_memstick_callbacks, 0, sizeof(s_memstick_callbacks));
     s_memstick_callback_count = 0u;
     s_exit_cb_uid = 0u;
+    s_rtc_cb_uid = UINT32_MAX;
     s_exit_request_pending = 0;
     s_exit_request_deadline_us = 0u;
     memset(s_utility_module_loaded, 0, sizeof(s_utility_module_loaded));

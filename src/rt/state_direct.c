@@ -921,7 +921,7 @@ static const NkStateExporter k_exporters[] = {
     {"MODL", "loaded modules", 2u, walk_save, walk_load, &s_module_walk},
     {"SYNC", "semaphores, event flags, message pipes, mutexes and mailboxes", 1u, walk_save, walk_load, &s_sync_walk},
     {"POOL", "memory pools", 2u, walk_save, walk_load, &s_pool_walk},
-    {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
+    {"CALB", "callbacks", 2u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 2u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
     {"FONT", "fonts", 1u, walk_save, walk_load, &s_font_walk},

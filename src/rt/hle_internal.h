@@ -539,7 +539,6 @@ typedef struct {
     uint32_t arg;
     uint32_t owner_thread_uid;
     int used;
-    int rtc_registered;
     int pending;
     uint32_t notify_count;
     uint32_t notify_arg;
@@ -1319,6 +1318,7 @@ enum { HLE_NETCONF_ADHOC_FAILED = -1, HLE_NETCONF_ADHOC_WAITING = 0, HLE_NETCONF
 int hle_net_online_play(void);
 int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error);
 int hle_utility_inet_modules_loaded(void);
+int hle_utility_adhoc_modules_loaded(void);
 /* sceReg handles (hle_system.c): closed at LoadExec; the registry stays. */
 void hle_sysreg_loadexec_reset(void);
 void sr_hle_umd_loadexec_reset(void);  /* LoadExec: drop the UMD callback, drive at entry state */
@@ -1430,6 +1430,7 @@ int another_record_references_image(const LoadedModule *mod);
 int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
                               const char **file_out);
 extern uint32_t s_exit_cb_uid;
+extern uint32_t s_rtc_cb_uid;
 extern int s_exit_request_pending;
 extern uint64_t s_exit_request_deadline_us;
 int sr_utf8_to_wide_alloc(const char *src, wchar_t **out);

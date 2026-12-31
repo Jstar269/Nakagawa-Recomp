@@ -1255,7 +1255,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_core_without_network",
             "PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids)",
         ],
-        "limitation": "the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name",
+        "limitation": "Only the library state and user pool are modelled. No sockets or Net threads are started. PSP-HLE-ADHOCCTL-SWITCH-001 recorded success with WLAN off at priorities 42. Pool placement and argument errors follow PPSSPP. A second Init checks arguments before replacing the pool. Rounding past 4 GB gives NO_MEMORY. Init while Inet is active stops by name.",
     },
     "h_NetAdhocctlInit": {
         "status": "partial",
@@ -3261,6 +3261,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/gpu/ge/queue.expected (2ed7c9c5, recorded on a PSP): an id naming no list (0, or a dequeued list) returns 0x80000100, updating an enqueued list returns 0",
             "tests/native/hle_thread_selftest.c:test_ge_update_stall_unknown_id",
+            "PSP-GE-SIGNAL-002 in-stall (suspend), tests/native/hle_thread_selftest.c:test_ge_signal_handler_dispatch",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
         ],
         "limitation": "a list the runtime already ran to its END returns 0 as a deliberate no-op (a GU ring buffer issues one update per chunk), where the 'Completed' cell returns 0x80000020; the 'Same stackAddr' cells that depend on the compiled SDK version are not compared (#341)",
@@ -4024,17 +4025,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
-            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+            "PSP-HLE-RTC-CALLBACK-001, boots 456 and 478",
         ],
-        "limitation": "boot 456 found a taken slot. One free slot in a game and release on callback deletion are inferred. No alarm delivery",
+        "limitation": "One slot. Registration notifies once with argument zero. No alarm delivery.",
     },
     "h_RtcUnregisterCallback": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
-            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+            "PSP-HLE-RTC-CALLBACK-001, boots 456 and 478",
         ],
-        "limitation": "compares the UID only. Successful removal without cancelling a notification is inferred. No alarm delivery",
+        "limitation": "Removal compares the UID even after deletion or owner exit and keeps pending notifications. An empty slot matches -1. No alarm delivery.",
     },
     "h_RtcIsAlarmed": {
         "status": "partial",
@@ -6700,7 +6701,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state)",
             "tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on",
         ],
-        "limitation": "this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807)",
+        "limitation": "PSP-KERNEL-SEM-001 covers the wlan-state cell only. In an acceptance-eligible run on one PSP-3000 in game context (boot 84, 0c3cf0da) the two NIDs this handler serves return 1 with the switch on. PSP-HLE-ADHOCCTL-SWITCH-001 also records 1 in XMB context and 0 with the switch off. The profile's wlan_switch overrides the play mode default. Moving the switch during play is not reviewed here (#2807).",
     },
     "h_DcacheWritebackAll": {
         "status": "partial",
@@ -6876,6 +6877,12 @@ for _adhoc_handler in _ADHOC_ONLINE_HANDLERS:
             "unless SR_ADHOC_ENABLED=1 (#1139)"
         ),
     }
+
+for _adhoc_handler in ("h_NetAdhocInit", "h_NetAdhocTerm"):
+    HANDLER_METADATA[_adhoc_handler]["limitation"] = (
+        "PSP-HLE-ADHOCCTL-SWITCH-001 also covers offline startup and shutdown after COMMON, ADHOC and Net. "
+        "Other offline calls keep the named refusal (0x80010086). Online play follows PPSSPP."
+    )
 
 # The public NID corpus covers more games than the private route in #4323.
 OFFLINE_STOPS = {

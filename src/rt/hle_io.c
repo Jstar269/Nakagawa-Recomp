@@ -1565,6 +1565,15 @@ static uint32_t h_IoDopen(CpuState *s) {
     return rc != 0u ? rc : h_io_dopen_path(path);
 }
 
+/* #6331: no PSP record yet pairs the stat with the disc directory record. */
+static void disc_dates_note(int listing, int folder) {
+    static int noted[2][2];
+    if (noted[listing][folder]) return;
+    noted[listing][folder] = 1;
+    fprintf(stderr, "HLE: %s: disc %s dates are unmeasured and left empty (#6331)\n",
+            listing ? "sceIoDread" : "sceIoGetstat", folder ? "folder" : "file");
+}
+
 static uint32_t h_IoDread(CpuState *s) {
     uint32_t fd = A0, de = A1;
     uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_DREAD,
@@ -1585,6 +1594,7 @@ static uint32_t h_IoDread(CpuState *s) {
     if (sr_ms0_classify(d->path, NULL) == SR_MS0_OWNED) {
         ms0_stat_write(de, ve);
     } else {
+        if (io_path_is_disc_device(d->path)) disc_dates_note(1, ve->is_dir != 0);
         MEM_W32(de, (ve->is_dir ? 0x1000u : 0x2000u) | 0x0124u);
         MEM_W32(de + 4u, ve->is_dir ? 0x0010u : 0x0020u);
         MEM_W32(de + 8u, (uint32_t)ve->size);
@@ -3588,6 +3598,7 @@ static uint32_t h_io_getstat_flash0(const char *path, uint32_t st) {
  * here, as in sceIoDopen. */
 static int io_getstat_disc_folder(const char *path, uint32_t st) {
     if (!strchr(path, ':') || io_path_equals_ci(path, "disc0:") || !iso_is_folder(path)) return 0;
+    disc_dates_note(0, 1);
     for (uint32_t i = 0; i < 0x58u; i++) MEM_W8(st + i, 0);
     MEM_W32(st + 0x00u, 0x1000u | 0x0124u);
     MEM_W32(st + 0x04u, 0x0010u);
@@ -3700,6 +3711,7 @@ static uint32_t h_IoGetstat(CpuState *s) {
         return 0x80010002;
     }
     if (io_statlog_on()) nk_guest_log("Getstat(%s) -> lba=0x%x size=0x%x\n", path, lba, size);
+    disc_dates_note(0, 0);
     (void)data_stat_write(st, size, iso_physical_lba(lba));
     return 0;
 }

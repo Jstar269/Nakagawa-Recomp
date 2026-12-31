@@ -1132,6 +1132,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `PSP-IO-EOF-002` | `umd-eof-state-before`, `umd-eof-a-open`, `umd-eof-a-seek-past`, `umd-eof-a-read-past`, `umd-eof-a-seek-negative`, `umd-eof-a-seek-wide`, `umd-eof-b-open`, `umd-eof-b-seek-past`, `umd-eof-b-read-past`, `umd-eof-b-seek-negative`, `umd-eof-b-seek-wide`, `umd-eof-raw-open`, `umd-eof-raw-seek-past`, `umd-eof-raw-read-end`, `umd-eof-state-after`, `io-umd-eof-done` | File sizes, the last sector's number and the bytes read; writes (UMD media is read-only); `umd1:`, `isofs:` and ISO files on the Memory Stick; other discs | MEASURED (`io-umd-eof`) |
   | `PSP-HLE-UTILITY-NONE-001` | `utility-none-savedata`, `utility-none-msgdialog`, `utility-none-netconf`, `utility-none-gamedata`, `utility-none-sharing`, `hle-utility-none-done` | Every call after an `InitStart` (the INIT, RUNNING, FINISHED and SHUTDOWN states and their timing); a process in game context | MEASURED (`hle-utility-none`) |
 
+  Disc dates remain unmeasured (#6331). The runtime leaves the three dates empty and logs this once per API
+  and kind of entry. The missing comparison needs all 88 bytes from both `sceIoGetstat` and `sceIoDread` for
+  `UMD_DATA.BIN` and `PSP_GAME`, alongside their ISO directory records from the same disc. Keep those bytes private.
+
   What the records establish, on this console and this disc:
   - *Seeks on a `disc0:` file (#1380).* On both files, from position 8: `sceIoLseek` 16 past the end from
     `SEEK_END`, 0x1000 past the end from `SEEK_SET`, -1 from `SEEK_SET`, one before the start from `SEEK_END`,
@@ -2724,7 +2728,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   - **Registering a callback notifies it at once**: its count goes up by one, with the argument 0.
   - Taking a callback out drops none of its waiting notifications.
   - A callback that was deleted while it was registered, or whose thread has ended, can still be taken out once, with 0.
-    Registering it again gives `0x80000100`. Whether another one can be registered before it is taken out wasn't asked.
+    Registering it again gives `0x80000100`. The runtime keeps the UID until removal. The probe did not try a
+    different live callback between deletion and removal.
   - A refused call leaves the callback and its waiting notifications as they were.
 - **PSP-3000 run of `ge-region` (2026-12-29 UTC)**: one PSP-3000, one launch on boot 505 in the game context, case 304 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `66c2337765be`. It is complete and acceptance-eligible: 469 records
@@ -2855,6 +2860,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In the handler of 0x01, for its own list: `sceGeListUpdateStallAddr` returns 0 and the list goes on to the new
     address, `sceGeListEnQueue` puts a list behind this one, `sceGeListEnQueueHead` returns `0x800001FE`,
     `sceGeListDeQueue` `0x80000021` and `sceGeContinue` `0x80000020`.
+  - The runtime repeats the 0x01 stall update in a chain like PSPSDK `gu/signals` (#3747). It also resumes
+    a 0x02 list already at its old stall. The probe tested the update only for 0x01 (`in-stall`). Updating
+    another list from a signal handler stops by name. The [uofw driver](https://github.com/uofw/uofw/blob/f7b0623168842f02cddbdbf9437ac0c2380c51c8/src/kd/ge/ge.c#L1995-L2029)
+    shows when each handler runs. It does not establish what a stall update inside it does.
   - The runtime tests cover a NULL handler. Only 0x03 pauses. In `in-cont-b03`, `sceGeContinue` returns 0
     in the pause handler and the list runs on when the handler returns.
   - For SDK 2.00 the tests check that the suspend handler sees list state 4 for END arguments 0 through 4.
@@ -6962,6 +6971,7 @@ so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParame
 WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
 Create, Connect and Scan, and the state staying 0. The runtime answers so when the console profile's
 `wlan_switch` is 0 and neither Online play nor Local play is on (`adhocctl_start` in `src/rt/hle_network.c`).
+That is now the default when playing alone. The event after Disconnect with the switch off remains unmeasured.
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 

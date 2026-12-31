@@ -1514,12 +1514,12 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
          strcmp(guest_path, "disc0:/PSP_GAME/SYSDIR") == 0))
         return 0;
     if (s_umd_io_synthetic_enabled && guest_path && strcmp(guest_path, "disc0:/FOLDERS") == 0) {
-        if (index > 0u) return 0;
+        if (index > 1u) return 0;
         memset(out, 0, sizeof(*out));
-        strcpy(out->name, "FOLDER");
+        strcpy(out->name, index ? "ITEM.BIN" : "FOLDER");
         out->lba = 0x2345u;
         out->size = 2048u;
-        out->is_dir = 1;
+        out->is_dir = !index;
         return 1;
     }
     if (guest_path && strcmp(guest_path, "disc0:/data/menu/text") == 0) {
@@ -9593,7 +9593,12 @@ static void test_io_getstat_disc_folder(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = list;
     cpu.r[5] = entry;
-    expect(list < 64u && sr_hle_test_io_dread(&cpu) == 1u, "sceIoDread lists the disc folder");
+    /* #6331: no PSP record pairs disc dates with these stats. Check the warning only. */
+    rt_capture_begin();
+    expect(list < 64u && sr_syscall(&cpu, 0xe3eb004cu) == 1u, "sceIoDread lists the disc folder");
+    cpu.r[4] = list;
+    cpu.r[5] = entry + 0x200u;
+    expect(sr_syscall(&cpu, 0xe3eb004cu) == 1u, "sceIoDread lists the disc file");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = list;
     (void)sr_hle_test_io_dclose(&cpu);
@@ -9613,6 +9618,12 @@ static void test_io_getstat_disc_folder(void) {
                (MEM_R32(MS_CELL_STAT) & 0xf000u) == 0x2000u &&
                MEM_R32(MS_CELL_STAT + 8u) == 2048u,
            "sceIoGetstat still reports a disc file as a file");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceIoDread: disc folder dates are unmeasured") &&
+               strstr(log, "sceIoDread: disc file dates are unmeasured") &&
+               strstr(log, "sceIoGetstat: disc file dates are unmeasured") &&
+               count_occurrences(log, "sceIoGetstat: disc folder dates are unmeasured") == 1,
+           "both calls identify missing disc dates once per kind of entry");
     expect(ms_cell_path_call(MS_CELL_GETSTAT, "disc0:/FOLDERS/NONE", MS_CELL_STAT) == 0x80010002u &&
                ms_cell_path_call(MS_CELL_GETSTAT, "disc0:", MS_CELL_STAT) == 0x80010002u &&
                ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/FOLDERS/FOLDER", MS_CELL_STAT) ==
@@ -15322,8 +15333,8 @@ static void test_console_profile_identity(void) {
     expect(memcmp(mac, want_mac, 6) == 0 && memcmp(psid, want_psid, 16) == 0,
            "a configured identity in the overlay is the MAC address and OpenPSID reported");
 
-    expect(profile_call(0x93440b11u, 0u) == 1u && profile_call(0xd7763699u, 0u) == 1u,
-           "the WLAN switch and power state read 1 by default (measured with the switch on)");
+    expect(profile_call(0x93440b11u, 0u) == 0u && profile_call(0xd7763699u, 0u) == 0u,
+           "a saved identity without a switch defaults to WLAN off when playing alone");
     static const char switch_off[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
         "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
@@ -15380,17 +15391,21 @@ static void test_console_profile_identity(void) {
     sysreg_restart();
 }
 
+static void wlan_on_profile(void) {
+    static const char on[] =
+        "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
+        "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
+        "\"open_psid_hex\": \"00112233445566778899aabbccddeeff\", \"wlan_switch\": 1}}";
+    expect(sysreg_write_file(SYSREG_SCRATCH_FILE, on, sizeof(on) - 1u), "write the WLAN-on profile");
+    sysreg_restart();
+}
+
 /* sceWlanGetSwitchState (0xd7763699) and sceWlanDevIsPowerOn (0x93440b11), the one handler
  * h_WlanOn: the wlan-state cell of PSP-KERNEL-SEM-001 (#2807). The record (docs/HARDWARE_ORACLE.md,
  * case kernel-semantics: a PSP-3000 on system software 6.61 with ARK-5.1.0, PSPLink 3.2.1, boot 84,
  * game context, one acceptance-eligible launch of the probe built from 0c3cf0da, 2026-10-31) calls
  * sceWlanGetSwitchState and then sceWlanDevIsPowerOn, neither with an argument, and records both
- * results: each answered 1 with the console's WLAN switch on.
- *
- * Here the production path makes the same two calls in the same order through sr_syscall, with no
- * registry overlay present, so the console profile is the default one, whose switch is on. The
- * answer with the switch off is not in the record: the runtime takes it from the profile's
- * "wlan_switch" setting for both calls (test_console_profile_identity), unmeasured. */
+ * results: each answered 1 with the console's WLAN switch on. */
 #define NID_WLAN_GET_SWITCH_STATE 0xd7763699u
 #define NID_WLAN_DEV_IS_POWER_ON  0x93440b11u
 
@@ -15399,7 +15414,7 @@ static void test_wlan_state_with_the_switch_on(void) {
     sr_hle_init();
     sysreg_scratch_clean();
     sysreg_env(SYSREG_SCRATCH_FILE);
-    sysreg_restart();
+    wlan_on_profile();
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     const uint32_t switch_state = sr_syscall(&cpu, NID_WLAN_GET_SWITCH_STATE);
@@ -16677,6 +16692,7 @@ static void test_net_inet_lifecycle_without_network(int stop_at_socket) {
 }
 
 static int resolver_test_start_inet_stack(void) {
+    wlan_on_profile();
     return net_call(0x1579a159u /* LoadNetModule */, 1u /* COMMON */, 0, 0, 0, 0) == 0u &&
            net_call(0x1579a159u /* LoadNetModule */, 3u /* INET */, 0, 0, 0, 0) == 0u &&
            net_call(0x39af39a6u /* NetInit */, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
@@ -16736,8 +16752,7 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
                net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                sr_hle_test_unmodelled_stops() == stops + 3u,
            "Resolver lifecycle: the unmeasured WLAN-off cell stops by name");
-    sysreg_scratch_clean();
-    sysreg_restart();
+    wlan_on_profile();
 
     const int resolver_ready = net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u;
     expect(resolver_ready && sr_hle_test_net_inited() && sr_hle_test_net_pool_uid() == pool,
@@ -17664,6 +17679,7 @@ static void test_net_core_without_network(void) {
     sr_hle_init();
     hle_net_reset();
     sr_hle_test_net_note_reset();
+    wlan_on_profile();
     /* Section 7: each PPSSPP-derived sceNetInit cell logs its label the first time it answers. */
     static char net_log[4096];
     FILE *net_capture = NULL;
@@ -17751,8 +17767,7 @@ static void test_net_core_without_network(void) {
            "sceNetInit with a pool size near 4 GB: NO_MEMORY, nothing initialized");
     free_block(keep);
 
-    /* The recordings were made with the WLAN switch on. With the profile's switch off sceNetInit
-     * still returns 0: the chosen behaviour for an UNMEASURED case (PPSSPP does not consult it). */
+    /* PSP-HLE-ADHOCCTL-SWITCH-001 used priorities 42. These priorities remain unmeasured with WLAN off. */
     static const char switch_off[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
         "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
@@ -17762,6 +17777,18 @@ static void test_net_core_without_network(void) {
            "the switch-off overlay is written");
     sysreg_restart();
     expect(profile_call(0xd7763699u, 0u) == 0u, "the profile's WLAN switch reads off");
+    /* Vary each argument of adhocsw-init alone. Only the recorded call needs no note. */
+    for (int vary = -1; vary < 5; vary++) {
+        uint32_t args[] = {POOL, 42, 0x1000u, 42, 0x1000u};
+        if (vary >= 0) args[vary]++;
+        sr_hle_test_net_note_reset();
+        rt_capture_begin();
+        const uint32_t rc = net_call(NID_NET_INIT, args[0], args[1], args[2], args[3], args[4]);
+        const char *note = strstr(rt_capture_end(), "returns 0 with the WLAN switch off");
+        expect(rc == 0u && (note != NULL) == (vary >= 0), "WLAN-off NetInit labels only unmeasured arguments");
+        expect(net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u, "end Net between WLAN-off calls");
+    }
+    sr_hle_test_net_note_reset();
     net_capturing = hle_data_stderr_capture_begin(&net_capture, &net_saved_fd);
     expect(net_call(NID_NET_INIT, POOL, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u && sr_hle_test_net_inited(),
            "sceNetInit with the WLAN switch off returns 0 (UNMEASURED; the switch-on result is kept)");
@@ -18475,6 +18502,7 @@ static int adh_startup(void) {
 
 static void test_adhocctl_lone_console(void) {
     const uint32_t loaded_end = adh_fixture_begin();
+    wlan_on_profile();
     adh_run(ADH_MAIN_ENTRY, adh_main_fn);
     expect(s_adh_done, "adhocctl: the lone-console fixture ran to its end");
     adh_fixture_end(loaded_end);
@@ -18516,9 +18544,19 @@ static void adh_loadexec_new_fn(CpuState *cpu) {
  * each get event 0 with 0x80410B03 at once, with the state 0 before, in and after the handler. */
 static void adh_switch_off_fn(CpuState *cpu) {
     uint32_t state;
-    expect(profile_call(0xd7763699u, 0u) == 0u, "adhocctl, switch off: sceWlanGetSwitchState reads 0");
-    expect(adh_startup() && adh_get_state(&state) == 0u && state == 0u,
-           "adhocctl, switch off: sceNetInit, Init, AddHandler and GetState answer 0, state 0");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 0u && profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == 0u,
+           "adhocctl, switch off: switch and power read 0");
+    expect(adh(0x1579a159u, 1, 0, 0) == 0u && adh(0x1579a159u, 2, 0, 0) == 0u,
+           "adhocsw-load: load COMMON and ADHOC");
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 42, 0x1000u, 42, 0x1000u) == 0u &&
+               adh(ADH_NID_CONNECT, adh_name(0, ""), 0, 0) == 0x80410b08u,
+           "adhocsw-init: Net starts and empty Connect before Init fails");
+    expect(adh(0xe1d621d7u, 0, 0, 0) == 0u && !sr_hle_net_online_session(),
+           "adhocsw-init: AdhocInit succeeds without opening a session");
+    MEM_W32(ADH_ID, 0u);
+    title_hle_write_cstr(ADH_ID + 4u, "NKOR00000");
+    expect(adh_init(0x2000u, 0x20u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0, 0) == 0u &&
+               adh_get_state(&state) == 0u && state == 0u, "adhocsw-handler: Init and AddHandler leave state 0");
     const uint32_t thread = sr_hle_test_adhocctl_thread();
     const uint32_t stops = sr_hle_test_unmodelled_stops();
     const struct { const char *what; uint32_t nid, name; } calls[] = {
@@ -18552,9 +18590,11 @@ static void adh_switch_off_fn(CpuState *cpu) {
             adh_delay_until(cpu, sched_vtime_us() + ADH_DISCONNECT_US + ADH_SLACK_US);
         }
     }
-    expect(sr_hle_test_unmodelled_stops() == stops && adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
-               adh(ADH_NID_NET_TERM, 0u, 0u, 0u) == 0u,
-           "adhocctl, switch off: no call stopped the run, and Term and sceNetTerm answer 0");
+    expect(sr_hle_test_unmodelled_stops() == stops && adh(ADH_NID_DEL_HANDLER, 0, 0, 0) == 0u &&
+               adh(ADH_NID_TERM, 0, 0, 0) == 0u, "adhocsw-term: remove the handler and end control");
+    expect(adh(0xa62c6f57u, 0, 0, 0) == 0u, "adhocsw-term: AdhocTerm succeeds offline");
+    expect(adh(ADH_NID_NET_TERM, 0, 0, 0) == 0u && adh(0x64d50c56u, 2, 0, 0) == 0u &&
+               adh(0x64d50c56u, 1, 0, 0) == 0u, "adhocsw-term: end Net and unload ADHOC and COMMON");
     s_adh_done = 4;
 }
 
@@ -18584,9 +18624,39 @@ static uint32_t adh_switch_off_begin(void) {
     return loaded_end;
 }
 
+/* Only the startup with both modules and Net is recorded. Missing prerequisites
+ * and a second Init keep the offline refusal. Neither switch position opens sockets. */
+static void adh_offline_init(void) {
+    const uint32_t load = 0x1579a159u, unload = 0x64d50c56u, init = 0xe1d621d7u, term = 0xa62c6f57u;
+    const uint32_t refused = 0x80010086u;
+    expect(adh(load, 1, 0, 0) == 0u && adh(load, 2, 0, 0) == 0u &&
+               adh(init, 0, 0, 0) == refused, "offline AdhocInit needs Net");
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 42, 0x1000u, 42, 0x1000u) == 0u,
+           "adhocsw-init: start Net with WLAN on");
+    for (uint32_t module = 1; module <= 2; module++) {
+        expect(adh(unload, module, 0, 0) == 0u && adh(init, 0, 0, 0) == refused &&
+                   adh(load, module, 0, 0) == 0u, "offline AdhocInit needs both modules");
+    }
+    expect(adh(ADH_NID_CONNECT, adh_name(0, ""), 0, 0) == 0x80410b08u &&
+               adh(init, 0, 0, 0) == 0u, "adhocsw-init: empty Connect before Init and AdhocInit with WLAN on");
+    expect(adh(init, 0, 0, 0) == refused && adh(0x6f92741bu, 0, 0, 0) == refused,
+           "offline AdhocInit still refuses a second Init and PDP creation");
+    expect(adh(term, 0, 0, 0) == 0u && adh(term, 0, 0, 0) == refused &&
+               adh(ADH_NID_NET_TERM, 0, 0, 0) == 0u && adh(unload, 2, 0, 0) == 0u &&
+               adh(unload, 1, 0, 0) == 0u, "offline AdhocTerm ends the library once");
+}
+
 static void test_adhocctl_switch_off(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    uint32_t loaded_end = adh_switch_off_begin();
+    uint32_t loaded_end = adh_fixture_begin();
+    adh_run(ADH_MAIN_ENTRY, adh_switch_off_fn);
+    expect(s_adh_done == 4, "adhocctl: the default profile gets the WLAN-off events");
+    adh_fixture_end(loaded_end);
+    loaded_end = adh_fixture_begin();
+    wlan_on_profile();
+    adh_offline_init();
+    adh_fixture_end(loaded_end);
+    loaded_end = adh_switch_off_begin();
     adh_run(ADH_MAIN_ENTRY, adh_switch_off_fn);
     expect(s_adh_done == 4, "adhocctl, switch off: the fixture ran to its end");
     adh_fixture_end(loaded_end);   /* takes the overlay away again */
@@ -18687,6 +18757,7 @@ static void adh_teardown_fn(CpuState *cpu) {
 
 static void test_adhocctl_teardown(void) {
     uint32_t loaded_end = adh_fixture_begin();
+    wlan_on_profile();
     adh_run(ADH_MAIN_ENTRY, adh_loadexec_old_fn);
     expect(s_adh_done == 1 && tcb_by_uid(s_adh_loadexec_thread) != NULL,
            "adhocctl LoadExec: the old program stops with the library's thread alive");
@@ -18702,6 +18773,7 @@ static void test_adhocctl_teardown(void) {
     adh_fixture_end(loaded_end);
 
     loaded_end = adh_fixture_begin();
+    wlan_on_profile();
     adh_run(ADH_MAIN_ENTRY, adh_teardown_fn);
     expect(s_adh_done == 1, "adhocctl teardown: the fixture ran to its end");
     adh_fixture_end(loaded_end);
@@ -18769,7 +18841,8 @@ static void test_adhocctl_nickname_from_profile(void) {
     static const char overlay[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, \"categories\": [],"
         " \"keys\": [{\"category\": \"/CONFIG/SYSTEM\", \"name\": \"owner_name\", \"type\": \"str\","
-        " \"value_hex\": \"4e4b5445535400\"}]}";
+        " \"value_hex\": \"4e4b5445535400\"}], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
+        "\"open_psid_hex\": \"00112233445566778899aabbccddeeff\", \"wlan_switch\": 1}}";
     const uint32_t loaded_end = adh_fixture_begin();
     expect(sysreg_write_file(SYSREG_SCRATCH_FILE, overlay, sizeof(overlay) - 1u),
            "adhocctl nickname: the owner_name overlay is written");
@@ -18812,6 +18885,7 @@ static int run_adhocctl_handler_fault_child(void) {
     char log[MAX_PATH];
     if (!adh_fault_log(log, sizeof(log), getenv("SR_FLIGHT_OUTPUT")) || !freopen(log, "w", stderr)) return 96;
     (void)adh_fixture_begin();
+    wlan_on_profile();
     sr_flight_test_reset(SR_FLIGHT_CLASS_FATAL, 8u);   /* SR_FLIGHT_OUTPUT is the parent's */
     adh_run(ADH_MAIN_ENTRY, adh_fault_fn);
     return s_adh_done ? s_adh_done : 98;
@@ -18877,6 +18951,8 @@ static void test_adhoc_online_play_init_contract(void) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_net_reset();
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u && profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == 1u,
+           "Online play defaults to WLAN on");
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x20000u; /* sceNetInit */
@@ -18952,9 +19028,15 @@ static void test_adhoc_offline_refusal_stays_closed(void) {
         {0x8db83fdcu, "sceNetAdhocctlGetPeerInfo"},
     };
     const uint32_t loaded_end = adh_fixture_begin();
-    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
-    hle_test_setenv("SR_ADHOC_SERVER", "socom.cc");
     hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", "");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 0u, "a missing server does not turn WLAN on");
+    hle_test_setenv("SR_ADHOC_SERVER", "socom.cc");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u, "an enabled server turns WLAN on");
+    nk_offline_force_for_test(true);
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 0u, "a switch query leaves Go offline in effect");
+    nk_offline_force_for_test(false);
     for (int pass = 0; pass < 5; pass++) {
         const char *en_vals[5] = {NULL, "0", "off", "false", "00"};
         hle_test_setenv("SR_ADHOC_ENABLED", en_vals[pass]);
@@ -21730,6 +21812,10 @@ static void lp_run(const char *enabled, const char *server, const char *host, in
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
     hle_net_reset();
+    const unsigned active = enabled && !nk_offline();
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == active &&
+               profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == active, "Local play sets the default WLAN switch");
+    if (!active) wlan_on_profile();  /* Exercise the lone group with the switch explicitly on. */
     s_lp_wait_connected = wait;
     adh_run(ADH_P2_MAIN, lp_main_fn);
     hle_net_reset();
@@ -65358,6 +65444,22 @@ static void gsh_sig_fn(CpuState *cpu) {
     case 12: (void)gsw_call(0x809ce29bu, 0u, 0u, 0u, 0u); break;   /* sceKernelExitDeleteThread */
     case 13: (void)gsw_call(NID_SCE_GE_LIST_SYNC, GSH_QID, 0u, 0u, 0u); break;
     case 14: (void)gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u); break;
+    case 15: {
+        const unsigned n = s_gsh_sig_calls;
+        const uint32_t p = GSH_LIST + 8u + (n - 1u) * 12u;
+        expect(id == n && a2 == p && !s_gsh_fin_calls, "GE signals arrive in order before FINISH");
+        expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == (0xcd000000u | (n - 1u)),
+               "the GE drew the previous marker");
+        MEM_W32(p, 0xcd000000u | n);
+        MEM_W32(p + 4u, n == GSH_MAX_CALLS ? 0x0f005678u : 0x0e010000u | (n + 1u));
+        MEM_W32(p + 8u, 0x0c000000u);
+        expect(gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, GSH_QID, p + 12u, 0u, 0u) == 0u &&
+                   s_gsh_sig_calls == n && !s_gsh_fin_calls &&
+                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == (0xcd000000u | (n - 1u)),
+               "the new slice waits for the handler to return");
+        break;
+    }
+    case 16: s_gsh_result = gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, GSH_QID + 0x40u, 0u, 0u, 0u); break;
     default: break;
     }
     s_gsh_after = gsw_call(NID_SCE_GE_LIST_SYNC, GSH_QID, 1u, 0u, 0u);
@@ -65713,6 +65815,36 @@ static void test_ge_signal_handler_dispatch(void) {
         snprintf(msg, sizeof msg, "%s from inside a GE signal handler stops the run by name, and the "
                  "handler is not entered again", apis[mode]);
         expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 1u, msg);
+    }
+
+    /* #3747, PSPSDK gu/signals shape. Repeat the PSP-GE-SIGNAL-002 suspend update. */
+    gsh_reset_counts();
+    s_gsh_mode = 15;
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
+        expect(q == GSH_QID && !s_gsh_sig_calls && !s_gsh_fin_calls, "GE waits at the list start");
+        MEM_W32(GSH_LIST, 0x0e010001u);
+        MEM_W32(GSH_LIST + 4u, 0x0c000000u);
+        expect(gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, GSH_LIST + 8u, 0u, 0u) == 0u &&
+                   s_gsh_sig_calls == GSH_MAX_CALLS && s_gsh_fin_calls == 1u &&
+                   s_gsh_fin_id == 0x5678u && s_gsh_fin_seq == s_gsh_last_sig_seq + 1u &&
+                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == (0xcd000000u | GSH_MAX_CALLS) &&
+                   gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 0u && sr_hle_test_unmodelled_stops() == stops,
+               "GE draws every slice and finishes once after the last handler");
+    }
+    gsh_reset_counts();
+    s_gsh_mode = 16;
+    gsh_write_list(GSH_LIST, 1u);
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
+        expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, GSH_LIST2, s_gsh_cbid, 0u) == GSH_QID + 0x40u,
+               "GE queues a second list");
+        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, GSH_LIST + 12u, 0u, 0u);
+        expect(s_gsh_sig_calls == 1u && s_gsh_result == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+                   sr_hle_test_unmodelled_stops() == stops + 1u,
+               "updating another list from a signal handler stops by name");
     }
 
     /* A CONTINUE's handler may find the list at its stall address already. */
@@ -103360,8 +103492,7 @@ static void rtc_other_owner(CpuState *s) {
     (void)sr_syscall(s, NID_SCE_KERNEL_SLEEP_THREAD);
 }
 
-/* #5334, hle-rtc-callback, boot 456. Use a live callback in place of the menu's clock.
- * Taking and freeing the empty slot in a game are inferred. */
+/* #5334, PSP-HLE-RTC-CALLBACK-001, boots 456 (menu) and 478 (game). */
 static void rtc_callback_runner(CpuState *s) {
     const uint32_t self = sched_current_uid();
     const uint32_t owner = rt_guest_thread(s, PROVIDER_RUNNER_ENTRY + 4u, sched_current_priority() - 1);
@@ -103372,11 +103503,17 @@ static void rtc_callback_runner(CpuState *s) {
     const uint32_t sema = oracle_syscall4(s, ORACLE_NID_CREATE_SEMA, PROVIDER_NAME, 0, 0, 1);
     expect((int32_t)sema > 0 && owner && s_rtc_other_cb, "RTC has a semaphore and another live owner");
     expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, 0, 0, 0, 0) == 0x80000025u, "RTC empty slot rejects zero");
-    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC takes another owner's callback");
-    const uint32_t bad[] = {0u, UINT32_MAX, sema, self, gone};
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, UINT32_MAX, 0, 0, 0) == 0u && s->r[2] == 0u,
+           "RTC accepts -1 when empty");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u && s->r[2] == 0u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, s_rtc_other_cb, 0, 0, 0) == 1u,
+           "RTC notifies another owner's callback at registration");
+    const uint32_t bad[] = {0u, 1u, UINT32_MAX, sema, self, gone};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, bad[i], 0, 0, 0) == 0x80000100u, "RTC checks UID first");
-        expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, bad[i], 0, 0, 0) == 0x80000025u, "RTC removal compares only");
+        expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, bad[i], 0, 0, 0) == 0x80000100u &&
+                   s->r[2] == 0x80000100u, "RTC checks UID first");
+        expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, bad[i], 0, 0, 0) == 0x80000025u &&
+                   s->r[2] == 0x80000025u, "RTC removal compares only");
     }
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, 0, cb, 0, 0) == 0x80000100u, "RTC takes the UID in a0");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000020u,
@@ -103394,19 +103531,44 @@ static void rtc_callback_runner(CpuState *s) {
         expect(s_rtc_provider_runs == n && s_rtc_provider_last_count == n && s_rtc_provider_last_arg == n * 17u &&
                    s_rtc_provider_ran_on == self, "RTC owner gets one call with the count and latest argument");
     }
-    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC releases its slot");
+    expect(oracle_syscall4(s, NID_PROVIDER_COUNT_CB, s_rtc_other_cb, 0, 0, 0) == 1u,
+           "RTC refusals and the caller's polls leave the other owner's notification alone");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u && s->r[2] == 0u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, s_rtc_other_cb, 0, 0, 0) == 1u,
+           "RTC releases its slot without cancelling the notification");
+    expect(oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u, "notify before registration");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u, "RTC reuses its slot");
-    expect(oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u &&
-           oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
-           oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 1u, "RTC release leaves a pending notification");
+    expect(oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 2u && s_rtc_provider_runs == 2u,
+           "RTC adds one notification without running the callback");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0x80000025u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 2u, "RTC release keeps both notifications");
     (void)sr_syscall(s, NID_PROVIDER_CHECK_CB);
-    expect(s_rtc_provider_runs == 3 && s_rtc_provider_last_arg == 33u, "RTC release leaves delivery to the owner");
+    expect(s_rtc_provider_runs == 3 && s_rtc_provider_last_count == 2u && s_rtc_provider_last_arg == 0u &&
+               s_rtc_provider_ran_on == self, "RTC release leaves delivery with argument zero to the owner");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 2u, "RTC also keeps a later notification");
+    (void)sr_syscall(s, NID_PROVIDER_CHECK_CB);
+    expect(s_rtc_provider_runs == 4 && s_rtc_provider_last_count == 2u && s_rtc_provider_last_arg == 33u &&
+               s_rtc_provider_ran_on == self, "the later argument reaches the owner");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC registers before owner exit");
     (void)oracle_syscall4(s, NID_SCE_KERNEL_WAKEUP_THREAD, owner, 0, 0, 0);
     expect(sched_is_dormant(owner), "RTC callback owner ended");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000100u,
            "RTC rejects a callback whose owner ended");
-    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u, "RTC releases the slot on owner exit (inferred)");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000025u,
+           "RTC removes the UID once after its owner exits");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, LATE_OBJ_DELETE_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0x80000100u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0x80000025u,
+           "RTC removes the UID once after callback deletion");
+    s_rtc_other_cb = oracle_syscall4(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME, PROVIDER_RUNNER_ENTRY + 8u, 0, 0);
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "leave the RTC slot taken");
     (void)oracle_syscall4(s, ORACLE_NID_DELETE_SEMA, sema, 0, 0, 0);
     s->r[2] = 0u;
 }
@@ -103425,8 +103587,19 @@ static void test_rtc_callback_and_alarm(void) {
     sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
     s_cur = -1;
     sr_test_guest_fn_reset();
-    expect(s_rtc_provider_runs == 3u, "RTC runner reached both refusals and the release");
+    expect(s_rtc_provider_runs == 4u, "RTC runner reached both refusals and both releases");
     CpuState cpu = {0};
+    SrStateIo saved = {0};
+    hle_callback_state_walk(&saved);
+    sr_hle_loadexec_reset_guest_state();
+    expect(oracle_syscall4(&cpu, NID_RTC_UNREGISTER_CB, UINT32_MAX, 0, 0, 0) == 0u,
+           "LoadExec starts with the RTC slot empty");
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_callback_state_walk(&loaded);
+    expect(!saved.failed && !loaded.failed &&
+               oracle_syscall4(&cpu, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u,
+           "a direct state keeps the RTC UID after the owner exits");
+    free(saved.out);
     const uint32_t tick = PROVIDER_NAME;
     MEM_W32(tick, 1u);
     MEM_W32(tick + 4u, 2u);
