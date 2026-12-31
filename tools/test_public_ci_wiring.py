@@ -6903,6 +6903,7 @@ class CmakePinTests(unittest.TestCase):
         "quick_player_ui": "Key the pinned SDL3 install",
         "python_tools": "Enforce tools mypy baseline",
         "native_tools": "Key the pinned SDL3 install",
+        "lite_3ds": "Build static SDL3 and link three 3DSX programs with devkitARM r68",
         "c_coverage": "Key the pinned SDL3 install",
         "android_build": "Build the Android launcher APK for arm64-v8a",
         "static_analysis": "List how the project's own C sources are compiled",
@@ -8047,7 +8048,7 @@ class CiRunHarness(unittest.TestCase):
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
     #: back a pull request's or a landing batch's verdict, nor a runner from it (c_coverage, docs/CI.md
     #: "Coverage"; windows_vulkan, "Windows drawing on lavapipe"; the two canaries, "GCC 16 canary").
-    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64"})
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64", "lite_3ds"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     #: Only a manual run starts it (docs/CI.md, "Static analysis on request").
     ON_REQUEST = frozenset({"static_analysis"})

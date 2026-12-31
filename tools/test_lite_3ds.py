@@ -23,7 +23,7 @@ CC = shutil.which("gcc")
 def _code(path: str) -> str:
     """The file's C code without comments and string literals."""
     text = (ROOT / path).read_text(encoding="utf-8")
-    return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+    return re.sub(r"""/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", " ", text, flags=re.S)
 
 
 def _linked_sources() -> list[str]:
@@ -37,10 +37,85 @@ def _linked_sources() -> list[str]:
     return sorted(set(re.findall(r"\bsrc/[\w/]+\.c\b", files)))
 
 
+def _platform_gaps(sources: dict[str, str]) -> dict[str, set[str]]:
+    """Select Lite's branches without needing SDK headers on the PC."""
+    assert CC is not None
+    calls = {}
+    defined = set()
+    for path, source in sources.items():
+        if "nk_platform_" not in source:
+            continue
+        # hle_io.c checks the cluster size against the shared header during preprocessing.
+        if path == "src/rt/hle_io.c":
+            source = _code("src/core/nk_memstick_layout.h") + "\n" + source
+        code = subprocess.check_output(
+            [CC, "-E", "-P", "-undef", "-D__3DS__", "-DSR_LITE_COMPACT_MEMORY", "-DSR_PUBLIC_SAFE",
+             "-DSR_CD_BACKEND_3DS", "-x", "c", "-"],
+            input=re.sub(r"(?m)^[ \t]*#\s*include\b.*", "", source), text=True)
+        defined.update(re.findall(r"^(?!static\b)[A-Za-z_][\w \t*]*?\bnk_platform_(\w+)\s*\([^;{}]*\)\s*\{",
+                                  code, flags=re.M))
+        calls[path] = set(re.findall(r"\bnk_platform_(\w+)\s*\(", code))
+    return {path: names - defined for path, names in calls.items() if names - defined}
+
+
 class LiteLinkTests(unittest.TestCase):
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
+    def test_platform_link(self) -> None:
+        # --gc-sections drops these desktop paths. Keep each exception local to its caller.
+        discarded = {
+            # Importing fonts and editing input profiles belong to the player.
+            "src/core/nk_font.c": {"file_lock_acquire", "file_lock_release", "list_drive_roots",
+                                   "list_files", "remove_empty_dir", "sync_dir", "sync_file"},
+            "src/core/nk_input_profile.c": {"open_regular_file", "sync_file"},
+            # Lite reads archives in memory. It never extracts or backs them up on the host.
+            "src/core/nk_xb.c": {"compare_file_names", "path_exceeds_limit", "paths_fold_case"},
+            "src/core/nk_zip.c": {"clear_stream_error", "file_write_time", "last_os_error", "last_stream_error",
+                                  "list_dir_counted", "list_dir_report_skipped", "open_regular_file_shared",
+                                  "os_error_is_disk_full", "set_file_write_time", "sync_dir", "sync_file"},
+            # No texture dumping or scanning of replacement folders on Lite.
+            "src/rt/fbcap.c": {"path_is_absolute", "process_id"},
+            "src/rt/texrepl.c": {"list_dir", "list_files"},
+        }
+        linked = _linked_sources()
+        self.assertIn("src/rt/hle_route.c", linked)
+        self.assertIn("src/core/nk_platform_n3ds.c", linked)
+        self.maxDiff = None
+        self.assertEqual(_platform_gaps({path: _code(path) for path in linked}), discarded)
+
+    def test_nightly_cross_build(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = ci.partition("\n  lite_3ds:\n")[2]
+        job = re.split(r"\n  \w+:", job, maxsplit=1)[0]
+        self.assertRegex(job, r"devkitpro/devkitarm@sha256:[0-9a-f]{64}\s")
+        for command in ('-DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/3DS.cmake"', "-DSDL_STATIC=ON",
+                        "cmake --build", "cmake --install", "wheel/cmake/data:/opt/cmake:ro",
+                        'make -j"$(nproc)" -f mk/lite_3ds.mk lite-3ds',
+                        "homebrew_corpus.py build gu-cube", "homebrew_corpus.py build controller-basic",
+                        "production_smoke/generate.py generate", "build_lite gu-cube build/cube.elf",
+                        "build_lite minimal build/minimal/guest.prx", "build_lite controller build/controller.elf",
+                        'GAME_ELF="$2"', 'test -s "build/$1/lite-3ds/cube/$1.3dsx"'):
+            with self.subTest(command=command):
+                self.assertIn(command, job)
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
+    def test_missing_platform_link(self) -> None:
+        # #6225 hid mkdir_p behind NK_NEWLIB_DATA. A declaration cannot satisfy the link either.
+        for definition in ("", "bool nk_platform_mkdir_p(void);", "static bool nk_platform_mkdir_p(void) {}",
+                           "#ifdef NK_NEWLIB_DATA\nbool nk_platform_mkdir_p(void) {}\n#endif"):
+            with self.subTest(definition=definition):
+                gaps = _platform_gaps({
+                    "src/core/nk_platform_n3ds.c": definition,
+                    "src/rt/hle_route.c": "void open_log(void) { nk_platform_mkdir_p(); }",
+                })
+                self.assertEqual(gaps.get("src/rt/hle_route.c"), {"mkdir_p"})
+
+        # The fbcap.c exception cannot cover a live call in a different file.
+        self.assertEqual(_platform_gaps({
+            "src/rt/hle_route.c": "#ifdef __3DS__\nint f(void) { return nk_platform_path_is_absolute(0); }\n#endif",
+        }), {"src/rt/hle_route.c": {"path_is_absolute"}})
+
     def test_presenter_defines_every_gui_function_the_driver_uses(self) -> None:
-        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c, and no hosted
-        job builds that link."""
+        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c."""
         recipe = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
         self.assertIn("src/platform/n3ds/lite_present.c", recipe)
         self.assertNotIn("src/rt/gui.c", recipe)

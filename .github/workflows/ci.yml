@@ -2936,6 +2936,73 @@ jobs:
             tools.test_miss_seeds.PspsdkRoutineTests 2>&1 | tee "$log"
           tail -n 1 "$log" | grep -qx 'OK'
 
+  lite_3ds:
+    name: New 3DS Lite
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.allow_substantive == 'true' &&
+          needs.classify.outputs.run_native == 'true' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
+      - name: Build the public guests with the locked PSPDEV
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          url=$(jq -er .archive.download_url assets/upstream/pspdev.evidence.json)
+          sha=$(jq -er .distribution.archive_sha256 assets/upstream/pspdev.lock.json)
+          curl -fL --retry 3 "$url" -o build/pspdev.tar.gz
+          echo "$sha  build/pspdev.tar.gz" | sha256sum --check --strict
+          tar -xzf build/pspdev.tar.gz -C build
+          export PSPDEV="$PWD/build/pspdev"
+          python3 tools/homebrew_corpus.py build gu-cube --pspdev "$PSPDEV" --out build/cube.elf
+          python3 tools/homebrew_corpus.py build controller-basic --pspdev "$PSPDEV" --out build/controller.elf
+          python3 tests/fixtures/production_smoke/generate.py generate --out-dir build/minimal
+
+      - name: Build static SDL3 and link three 3DSX programs with devkitARM r68
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz -o build/sdl.tar.gz
+          echo "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  build/sdl.tar.gz" | sha256sum --check --strict
+          tar -xzf build/sdl.tar.gz -C build
+          docker run --rm --network none -i -v "$PWD:/work" -w /work \
+            -v "$RUNNER_TEMP/wheel/cmake/data:/opt/cmake:ro" \
+            devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5 \
+            bash -eu <<'BUILD'
+          test -x /opt/cmake/bin/cmake
+          export PATH="/opt/cmake/bin:$PATH"
+          export LITE_CTRU="$DEVKITPRO/libctru" LITE_SDL_PREFIX="$PWD/build/sdl"
+          cmake -S build/SDL3-3.4.22 -B build/sdl-build -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/3DS.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$LITE_SDL_PREFIX" \
+            -DSDL_STATIC=ON -DSDL_SHARED=OFF -DSDL_TEST_LIBRARY=OFF
+          cmake --build build/sdl-build --parallel "$(nproc)"
+          cmake --install build/sdl-build
+
+          # Each guest gets fresh generated C and objects. Keep make's cube rule off the supplied inputs.
+          build_lite() {
+            make -j"$(nproc)" -f mk/lite_3ds.mk lite-3ds -o "$2" PYTHON=python3 BUILD_ROOT="build/$1" \
+              GAME_NAME="${1#gu-}" LITE_APP="$1" GAME_ELF="$2" "${@:3}"
+            test -s "build/$1/lite-3ds/cube/$1.elf"
+            test -s "build/$1/lite-3ds/cube/$1.3dsx"
+          }
+          build_lite gu-cube build/cube.elf
+          build_lite minimal build/minimal/guest.prx GAME_PSP_HEADER=build/minimal/guest.psp
+          build_lite controller build/controller.elf
+          BUILD
+
   linux_gcc16:
     name: Linux GCC 16 canary
     # A released GCC 16.2 on Linux, beside native_tools (ubuntu-24.04, GCC 13.3), not instead of

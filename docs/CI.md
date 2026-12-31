@@ -33,10 +33,10 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | Static analysis |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, New 3DS Lite, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, New 3DS Lite and the release prerequisites route | Static analysis |
 | Dev build every night (`nightly.yml`, `20 6 * * *` UTC, or by hand on `main`) | builds, checks and publishes the [nightly dev build](#nightly-dev-build) | everything else; it is no check of a pull request |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full required matrix regardless of paths. Every required check reports on the group commit | C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and static analysis |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full required matrix regardless of paths. Every required check reports on the group commit | C coverage, the Windows drawing job, the two Linux canaries, New 3DS Lite, the release prerequisites route and static analysis |
 
 ### A manual run on a pull request's branch blocks its commit
 
@@ -80,7 +80,8 @@ Windows-runtime changes add one path-gated Windows installer job. The nightly sc
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
 makes 28, the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29, and the static analysis of a
-manual run (`static_analysis`, #2575) 30. Since 28 December 2026 the two
+manual run (`static_analysis`, #2575) 30. New 3DS Lite (`lite_3ds`, #6226) adds one nightly and manual job.
+Since 28 December 2026 the two
 Linux canaries run on the nightly schedule and a manual run only. A pull request that routes every gate uses 25 jobs.
 Nothing was dropped and no command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
@@ -108,6 +109,7 @@ The jobs:
 | `hygiene` ("Hygiene and security") | 3 jobs: `hygiene` 2.2 min, `markdown` 0.4 min, `main_smoke` (pushes to `main` and full-matrix events only) | 1 job, about 2.5 min: hygiene's steps, then the main smoke steps, then the Markdown lint |
 | `public_export` ("Public export audit") | 2 jobs: `public_export` 0.2 min, `profile_zero_fixture` 0.4 min | 1 job: the export audit. The fixture builds were its later steps (the merged job's median 0.7 min) until they became `guest_fixtures` again |
 | `guest_fixtures` ("Guest fixtures built from source") | the `profile_zero_fixture` job above | 1 job again, on the Python, Windows and installer routes: the profile-zero, Nakagawa Font Copy and homebrew builds |
+| `lite_3ds` ([New 3DS Lite](#new-3ds-lite)) | not present | 1 hosted job on nightly and manual runs only (not required) |
 | `linux_gcc16` ("Linux GCC 16 canary") | 1 job, 3.3 min | 1 job, on the nightly schedule and a manual run only (not required, Docker on a hosted runner; [GCC 16 canary](#gcc-16-canary)) |
 | `linux_arm64` ("Linux arm64 canary") | not present | 1 job, added later, on the nightly schedule and a manual run only: `linux_gcc16`'s container on a hosted arm64 runner (not required; [Linux arm64 canary](#linux-arm64-canary)) |
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
@@ -944,8 +946,8 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 
 ### The pinned CMake
 
-The hosted images ship different CMake releases, so the eight Linux jobs of `ci.yml` that run CMake
-(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `c_coverage`,
+The hosted images ship different CMake releases, so the nine Linux jobs of `ci.yml` that run CMake
+(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `lite_3ds`, `c_coverage`,
 `android_build` and `static_analysis`) first install one exact release and put it first on `PATH`
 ([#5440](https://github.com/Jstar269/nakagawa-recomp/issues/5440)). The two Python jobs need it because
 some of their tests configure and build with CMake, and the Android job because Gradle's `fetchNativeDeps`
@@ -1453,6 +1455,14 @@ Add but never started the game. The payload now includes the data folder the tes
 
 **What it doesn't cover.** Touch controls, sound, a controller, saves, the pause menu, a real device
 and a real game.
+
+### New 3DS Lite
+
+Nightly and manual runs build static SDL3 with a digest-pinned devkitARM image. The `lite_3ds` job links
+the PSPSDK cube, the project's minimal production smoke guest and the PSPSDK controller sample into separate
+`.3dsx` files. It checks the ARM ABI and memory budget. It runs no guest and publishes no packages.
+On a PC, `python -m unittest tools.test_lite_3ds` checks platform calls against the 3DS definitions and
+lists the exceptions for code the linker discards.
 
 ### GCC 16 canary
 
