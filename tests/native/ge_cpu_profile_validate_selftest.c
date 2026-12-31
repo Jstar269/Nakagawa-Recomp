@@ -3920,10 +3920,7 @@ static void test_ge_wide_rgb_clear(void) {
     free(frames[1]);
 }
 
-/* The GE clock charges a sprite for the columns ge.c rasterizes (#2193): on a 512 stride a
- * scissor to x 511 times the 32 columns past 480 too, on a 500 stride the 20 up to its last
- * column, and on a 480 stride 480 columns, as before. One through-mode sprite, x 0-512, rows
- * 0-15, no texture, wing off. */
+/* The GE clock charges all covered columns, even when two rows share pixels. */
 static double wide_raster_sprite_clk(uint32_t fbw, uint32_t x2) {
     const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
     memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
@@ -3961,23 +3958,18 @@ static void test_ge_wide_raster_timing(void) {
     const double mid = wide_raster_sprite_clk(500u, 511u);
     const double small = wide_raster_sprite_clk(256u, 479u);
     ge_timing_set_enabled(0);
-    if (!(screen > 0.0 && wide > screen && narrow == screen && mid > screen && mid < wide &&
-          small > 0.0 && small < screen)) {
+    if (!(screen > 0.0 && wide > screen && narrow == wide && mid == wide && small == screen)) {
         fprintf(stderr, "wide_raster_clk: GE clock %.3f (512 stride, x2 511), %.3f (512 stride, x2 479), "
                         "%.3f (480 stride, x2 511), %.3f (500 stride, x2 511), %.3f (256 stride, x2 479)\n",
                 wide, screen, narrow, mid, small);
         expect(0, "wide_raster_clk",
-               "a 512 scissor times 512 columns on a 512 stride, 500 on a 500 stride, 480 on a 480 stride, "
-               "and 256 on a 256 stride");
+               "only the scissor changes the number of columns charged");
     }
 }
 
 /* Raster writes against the buffers' strides (#2193). Column x of row y is guest address
  * (y * stride + x), so a write past the stride lands in the next row, or past the last row.
- * Three cells, software rasterizer, wing off:
- *   colour: a 256-stride 8888 target, scissor x2 479, a sprite x 0-512 on rows 100-109. Rows
- *     100-109 must hold it in columns 0-255, and nothing else may change: not row 110, not the
- *     row past the buffer (ge.c's raster_columns).
+ * Colour follows PSP-GE-RASTER-002 in docs/HARDWARE_ORACLE.md, including the stencil byte.
  *   depth: a 512-stride target with a 256-wide depth buffer, cleared to depth A over 512x272,
  *     then a depth-writing sprite (ALWAYS, depth B) on rows 0-9 at x 256-511. A depth write past
  *     zbw is word y * zbw + x (PSP-GE-RASTER-004, docs/HARDWARE_ORACLE.md, PSP-3000 2026-11-20):
@@ -4095,28 +4087,42 @@ static void rsb_check_depth(const char *scenario, uint32_t zbw,
     }
 }
 
-static void test_ge_raster_stride_bounds(void) {
-    ge_wide_set_wing(0);
-
-    /* colour: a 256 stride, scissor x2 479 */
-    for (uint32_t i = 0; i < 256u * 273u; i++) {
-        const uint32_t bg = RSB_BG;
-        memcpy(SR_HOST(RSB_FB + i * 4u), &bg, 4);
-    }
-    rsb_begin(256u, 256u, 479u);
-    rsb_sprite(RSB_SPRITE, 0.0f, 100.0f, 512.0f, 110.0f, 0.0f);
+static void rsb_colour(uint32_t stride, uint32_t x2, uint32_t y, uint32_t rows, uint32_t count) {
+    memset(SR_HOST(RSB_FB), 0x5a, stride * 273u * 4u);
+    rsb_begin(stride, 512u, x2);
+    rsb_sprite(0xff00ff00u, 0, (float)y, 512, (float)(y + rows), 0);
     rsb_end("raster_stride_colour");
-    for (uint32_t i = 0; i < 256u * 273u; i++) {
-        const uint32_t y = i / 256u;
-        const uint32_t want = y >= 100u && y < 110u ? RSB_SPRITE : RSB_BG;
-        if ((rsb_fb(i) & 0x00ffffffu) != (want & 0x00ffffffu)) {
-            fprintf(stderr, "raster_stride_colour: pixel (%u,%u) of a 256-stride target is %08x, want %08x\n",
-                    (unsigned)(i % 256u), (unsigned)y, rsb_fb(i), want);
-            expect(0, "raster_stride_colour",
-                   y >= 272u ? "a colour write landed past the target's last row"
-                             : "a colour write past the stride landed in another row");
+    for (uint32_t i = 0; i < stride * 273u; i++) {
+        const uint32_t want = i - y * stride < count ? 0x5a00ff00u : RSB_BG;
+        if (rsb_fb(i) != want) {
+            fprintf(stderr, "raster_stride_colour: stride %u pixel (%u,%u) is %08x, want %08x\n",
+                    stride, i % stride, i / stride, rsb_fb(i), want);
+            expect(0, "raster_stride_colour", "wrong extent or stencil byte");
             break;
         }
+    }
+}
+
+static void test_ge_raster_stride_bounds(void) {
+    ge_wide_set_wing(0);
+    rsb_colour(500, 511, 0, 16, 8012);
+    rsb_colour(256, 479, 100, 10, 2784);
+
+    /* One pixel fits past the stride. The next would wrap into the 0x042 mirror. */
+    for (int mode = 0; mode < 3; mode++) {
+        const uint32_t bytes = mode == 2 ? 2u : 4u;
+        const uint32_t base = 0x04200000u - 257u * bytes;
+        MEM_W32(0x041ffffcu, RSB_BG);
+        MEM_W32(0x04200000u, RSB_BG);
+        rsb_begin(256u, 512u, 511u);
+        W(0x9C, base & 0x00ffffffu);
+        if (mode) W(0xD3, 0x301u);
+        if (bytes == 2) W(0xD2, 2u);   /* 4444 */
+        rsb_sprite(RSB_SPRITE, 256, 0, 258, 1, 0);
+        rsb_end("raster_stride_end");
+        const uint32_t want = mode == 2 ? 0xf38c5a5au : mode ? RSB_SPRITE : 0x5a3080c0u;
+        expect(MEM_R32(0x041ffffcu) == want, "raster_stride_end", "missing last pixel in VRAM");
+        expect(MEM_R32(0x04200000u) == RSB_BG, "raster_stride_end", "colour wrapped past VRAM");
     }
 
     /* depth: a 512-stride target, a 256-wide depth buffer */

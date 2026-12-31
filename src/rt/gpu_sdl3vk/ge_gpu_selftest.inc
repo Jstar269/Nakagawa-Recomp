@@ -1266,27 +1266,14 @@ static int coherence_run_software_sprite_semantics(void) {
     return 1;
 }
 
-/* ---- raster bounds: the scissor and the target's stride, not the 480-pixel screen (#2193) ----
- *
- * #2193 states that a PSP draws anywhere inside the scissor on a target up to 512 pixels
- * wide: an offscreen render target, or a display buffer's stride padding. This cell checks
- * that the two renderers agree on that bound, not what a PSP draws; stopping at a stride of
- * 481 to 511 is unmeasured on a PSP. One list draws three bands reaching
- * x = 512 on an 8888 target pre-filled with a sentinel: a clear (rows 0-89), a sprite (rows
- * 90-179, x from 400) and two triangles (rows 180-271, x from 400). The Vulkan backend and
- * ge.c each run it, and each must draw every column up to the scissor's x2 or the stride's
- * last column, whichever is less, leave the rest of each row alone, and agree byte for byte.
- * The 480-pixel scissor on a 512 stride is the screen case: columns 480-511 keep the
- * sentinel and columns 0-479 hold what they held before this bound changed. A 256 stride
- * under that scissor is the narrow case: a column past the stride would be the next row's
- * pixel in guest memory, so each renderer must stop at column 255, and the row past the
- * target (checked in every case) must keep the sentinel. */
+/* PSP-GE-RASTER-002 (docs/HARDWARE_ORACLE.md). Check the two measured sprites
+ * and a clear, sprite and triangle pair in three bands, including the row past the target. */
 typedef struct CohWideVtx { uint32_t c; float x, y, z; } CohWideVtx;
 
 enum { COH_WIDE_CLEAR = 0xff2040c0u, COH_WIDE_SPRITE = 0xff30a050u, COH_WIDE_TRI = 0xffc06030u };
 static const uint32_t k_coh_wide_bg = 0xa5a5a5a5u;
 
-static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int scis_x2) {
+static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int scis_x2, int measured) {
     const uint32_t vaddr = 0x00102000u;
     CohWideVtx *v = (CohWideVtx *)SR_HOST(vaddr);
     const CohWideVtx verts[] = {
@@ -1297,6 +1284,11 @@ static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int s
         { COH_WIDE_TRI, 400.0f, 272.0f, 0.0f },   { COH_WIDE_TRI, 512.0f, 272.0f, 0.0f },
     };
     memcpy(v, verts, sizeof verts);
+    if (measured) {
+        v[0].c = v[1].c = 0xff00ff00u;
+        v[0].y = stride == 500 ? 0 : 100;
+        v[1].y = stride == 500 ? 16 : 110;
+    }
 
     const uint32_t list_addr = 0x00100000u;
     uint32_t *dl = (uint32_t *)SR_HOST(list_addr);
@@ -1307,6 +1299,7 @@ static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int s
     DL_EMIT(0x4D, 0);
     DL_EMIT(0x9C, base & 0x00FFFFFFu);
     DL_EMIT(0x9D, stride | ((base & 0xFF000000u) >> 8));
+    DL_EMIT(0x9F, 256u);                                 /* inactive depth must not limit colour */
     DL_EMIT(0xD2, 3);
     DL_EMIT(0x23, 0);
     DL_EMIT(0x22, 0);
@@ -1322,71 +1315,86 @@ static uint32_t coherence_wide_raster_list(uint32_t base, uint32_t stride, int s
     DL_EMIT(0xD5, ((FB_H - 1) << 10) | (uint32_t)scis_x2);
     DL_EMIT(0x12, (7u << 2) | (3u << 7) | (1u << 23));   /* 8888 colour, float position, through */
     DL_EMIT(0x01, vaddr & 0x00FFFFFFu);
-    DL_EMIT(0xD3, 1u | (3u << 8));                       /* clear mode: colour and alpha */
-    DL_EMIT(0x04, (6u << 16) | 2u);
-    DL_EMIT(0xD3, 0);
-    DL_EMIT(0x04, (6u << 16) | 2u);
-    DL_EMIT(0x04, (3u << 16) | 6u);
+    if (measured) {
+        DL_EMIT(0xD3, 0);
+        DL_EMIT(0x04, (6u << 16) | 2u);
+    } else {
+        DL_EMIT(0xD3, 1u | (3u << 8));                   /* clear mode: colour and alpha */
+        DL_EMIT(0x04, (6u << 16) | 2u);
+        DL_EMIT(0xD3, 0);
+        DL_EMIT(0x04, (6u << 16) | 2u);
+        DL_EMIT(0x04, (3u << 16) | 6u);
+    }
     DL_EMIT(0x0F, 0);
     DL_EMIT(0x0C, 0);
     #undef DL_EMIT
     return list_addr;
 }
 
-/* The pixel (x, y) must hold: its band's colour inside the bound, the sentinel outside. The
- * sprite and triangles keep the sentinel's alpha (the stencil byte), so only RGB is theirs. */
 static int coherence_wide_raster_verify(const char *path, const char *name, const uint32_t *fb,
-                                        uint32_t stride, int last_col) {
-    for (int y = 0; y <= FB_H; y++) {                   /* row FB_H: the one past the target */
-        for (int x = 0; x < (int)stride; x++) {
-            uint32_t got = fb[(uint32_t)y * stride + (uint32_t)x], want = k_coh_wide_bg, mask = ~0u;
-            if (x <= last_col && y < FB_H) {
+                                        uint32_t stride, int scis_x2, int measured) {
+    const uint32_t width = (uint32_t)scis_x2 + 1u;
+    for (uint32_t i = 0; i < stride * (FB_H + 1u); i++) {
+        uint32_t want = k_coh_wide_bg;
+        if (measured) {
+            const int drawn = stride == 500 ? i < 8012u : i - 100u * stride < 2784u;
+            want = drawn ? 0x5a00ff00u : 0x5a5a5a5au;
+        } else {
+            /* This row or the preceding row may have written this word. */
+            for (int y = (int)(i / stride) - 1; y <= (int)(i / stride); y++) {
+                const uint32_t x = i - (uint32_t)y * stride;
+                if (y < 0 || y >= FB_H || x >= width) continue;
                 if (y < 90) want = COH_WIDE_CLEAR;
-                else if (x >= 400) { want = y < 180 ? COH_WIDE_SPRITE : COH_WIDE_TRI; mask = 0x00ffffffu; }
+                else if (x >= 400) want = (want & 0xff000000u) |
+                    ((y < 180 ? COH_WIDE_SPRITE : COH_WIDE_TRI) & 0xffffffu);
             }
-            if ((got & mask) != (want & mask)) {
-                fprintf(stderr, "gpu coherence selftest [%s]: %s pixel=(%d,%d) got=%08x want=%08x "
-                                "(last column %d)\n", name, path, x, y, got, want, last_col);
-                return 0;
-            }
+        }
+        if (fb[i] != want) {
+            fprintf(stderr, "gpu coherence selftest [%s]: %s pixel=(%u,%u) got=%08x want=%08x\n",
+                    name, path, i % stride, i / stride, fb[i], want);
+            return 0;
         }
     }
     return 1;
 }
 
-static int coherence_run_wide_raster_one(const char *name, uint32_t stride, int scis_x2) {
+static int coherence_run_wide_raster_one(const char *name, uint32_t stride, int scis_x2, int measured) {
     const uint32_t base = 0x04000000u | 0x00160000u;
-    const size_t bytes = (size_t)stride * (FB_H + 1u) * 4u;   /* the target and the row past it */
-    const int last_col = scis_x2 < (int)stride - 1 ? scis_x2 : (int)stride - 1;
+    const size_t bytes = (size_t)stride * (FB_H + 1u) * 4u;
+    const uint32_t bg = measured ? 0x5a5a5a5au : k_coh_wide_bg;
+    const int spill = (uint32_t)scis_x2 >= stride;
     uint32_t *fb = (uint32_t *)SR_HOST(base);
 
     coherence_reset_targets();
-    for (size_t i = 0; i < bytes / 4u; i++) fb[i] = k_coh_wide_bg;
+    for (size_t i = 0; i < bytes / 4u; i++) fb[i] = bg;
     sr_gpu_vram_dirty(base, (uint32_t)bytes);
     const unsigned long spr_before = s_cnt_spr, tri_before = s_cnt_tri;
     ge_set_gpu_hooks(&k_hooks);
-    ge_run_list(coherence_wide_raster_list(base, stride, scis_x2), 0);
+    ge_run_list(coherence_wide_raster_list(base, stride, scis_x2, measured), 0);
     /* the visible width, never past the stride (a narrower one is refused) */
     GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = stride,
                                .width = stride < 480u ? stride : 480u, .height = 272 };
-    if (s_cnt_spr != spr_before + 2u || s_cnt_tri != tri_before + 2u ||
-        gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) {
+    const unsigned long taken = spill ? 0u : 2u;
+    const int sync = gegpu_sync_guest_fb(&desc);
+    if (s_cnt_spr != spr_before + taken || s_cnt_tri != tri_before + taken ||
+        sync != (spill ? GEGPU_SYNC_NO_TARGET : GEGPU_SYNC_OK)) {
         fprintf(stderr, "gpu coherence selftest [%s]: the GPU took %lu sprite(s) and %lu triangle(s), "
-                        "want 2 and 2, or the sync failed\n", name, s_cnt_spr - spr_before, s_cnt_tri - tri_before);
+                        "want %lu of each, or the sync failed\n", name, s_cnt_spr - spr_before,
+                s_cnt_tri - tri_before, taken);
         coherence_reset_targets();
         return 0;
     }
-    int ok = coherence_wide_raster_verify("gpu", name, fb, stride, last_col);
+    int ok = coherence_wide_raster_verify("gpu", name, fb, stride, scis_x2, measured);
     uint32_t *gpu = (uint32_t *)malloc(bytes);
     if (!gpu) { coherence_reset_targets(); return 0; }
     memcpy(gpu, fb, bytes);
     coherence_reset_targets();
 
-    for (size_t i = 0; i < bytes / 4u; i++) fb[i] = k_coh_wide_bg;
+    for (size_t i = 0; i < bytes / 4u; i++) fb[i] = bg;
     ge_set_gpu_hooks(NULL);
-    ge_run_list(coherence_wide_raster_list(base, stride, scis_x2), 0);
+    ge_run_list(coherence_wide_raster_list(base, stride, scis_x2, measured), 0);
     ge_set_gpu_hooks(&k_hooks);
-    ok = coherence_wide_raster_verify("software", name, fb, stride, last_col) && ok;
+    ok = coherence_wide_raster_verify("software", name, fb, stride, scis_x2, measured) && ok;
     size_t mismatch = 0;
     while (mismatch < bytes && ((const uint8_t *)gpu)[mismatch] == ((const uint8_t *)fb)[mismatch])
         mismatch++;
@@ -1410,13 +1418,7 @@ static int coherence_run_wide_raster_one(const char *name, uint32_t stride, int 
  * list on an 8888 target with stride fbw and a depth buffer with stride zbw, depth pre-filled
  * with a sentinel: a depth clear (depth A) of the whole 512x272, a depth-writing sprite (test
  * ALWAYS, depth B) on rows 0-9 at x 256-511, and under a scissor of x 0-99 a depth clear
- * (depth C) of rows 200-271. Both renderers draw only the colour target's columns. ge.c must
- * leave exactly the words that rule gives. The Vulkan backend keeps a column past zbw in that
- * column's own depth texel and writes back only zbw columns (depth_readback_to_guest), a known
- * difference from the PSP: it must leave the same words everywhere a column past zbw does not
- * reach, and the two must agree byte for byte there. A 512-stride target with a 256-wide depth
- * buffer is the case where the draws lie past zbw; a 256-stride target with a 512-wide depth
- * buffer the case where they reach past the colour target. */
+ * (depth C) of rows 200-271. Check every word on both paths. */
 static void coherence_reset_depths(void);
 
 enum { COH_WIDE_DEPTH_A = 0x4000u, COH_WIDE_DEPTH_B = 0x0100u, COH_WIDE_DEPTH_C = 0x7777u,
@@ -1432,6 +1434,8 @@ static uint32_t coherence_wide_depth_list(uint32_t base, uint32_t fbw, uint32_t 
         { COH_WIDE_SPRITE, 512.0f, 10.0f, (float)COH_WIDE_DEPTH_B },
         { COH_WIDE_CLEAR, 0.0f, 200.0f, (float)COH_WIDE_DEPTH_C },
         { COH_WIDE_CLEAR, 512.0f, 272.0f, (float)COH_WIDE_DEPTH_C },
+        { COH_WIDE_TRI, 255.0f, 0.0f, (float)COH_WIDE_DEPTH_B },
+        { COH_WIDE_TRI, 257.0f, 1.0f, (float)COH_WIDE_DEPTH_B },
     };
     memcpy(v, verts, sizeof verts);
 
@@ -1466,6 +1470,15 @@ static uint32_t coherence_wide_depth_list(uint32_t base, uint32_t fbw, uint32_t 
     DL_EMIT(0xD3, 0);
     DL_EMIT(0x23, 1);                                    /* depth test on */
     DL_EMIT(0x04, (6u << 16) | 2u);
+    if (zbw == 256) {
+        /* PSP-GE-RASTER-004 dr-zbw256: x 256 reads the first word of row 1. */
+        DL_EMIT(0xE7, 1);
+        DL_EMIT(0xDE, 2);                                /* EQUAL */
+        DL_EMIT(0x01, vaddr + 6u * sizeof *v);
+        DL_EMIT(0x04, (6u << 16) | 2u);
+        DL_EMIT(0x01, vaddr + 4u * sizeof *v);
+        DL_EMIT(0xE7, 0);
+    }
     DL_EMIT(0x23, 0);
     DL_EMIT(0xD5, ((FB_H - 1) << 10) | 99u);             /* the scissor, to x 99 */
     DL_EMIT(0xD3, 1u | (4u << 8));
@@ -1490,32 +1503,26 @@ static void coherence_wide_depth_fill(uint32_t zbase, uint32_t zbw, uint32_t spa
 }
 
 /* The words the list leaves in the depth buffer and the row past it (zbw * (FB_H + 1) words):
- * each word holds the last of the three writes that reaches it. With `past_zbw` 0 a column at
- * or past zbw writes nothing, the words the Vulkan backend writes back. */
-static void coherence_wide_depth_expect(uint16_t *want, uint32_t fbw, uint32_t zbw, int past_zbw) {
+ * each word holds the last of the three writes that reaches it. */
+static void coherence_wide_depth_expect(uint16_t *want, uint32_t zbw) {
     static const struct { uint32_t x0, y0, x1, y1, last_col; uint16_t z; } draws[] = {
         {0u, 0u, 512u, FB_H, FB_W - 1u, COH_WIDE_DEPTH_A},
         {256u, 0u, 512u, 10u, FB_W - 1u, COH_WIDE_DEPTH_B},
         {0u, 200u, 512u, FB_H, 99u, COH_WIDE_DEPTH_C},
     };
-    const uint32_t words = zbw * (FB_H + 1u), cols = fbw < FB_W ? fbw : FB_W;
+    const uint32_t words = zbw * (FB_H + 1u);
     for (uint32_t i = 0; i < words; i++) want[i] = COH_WIDE_DEPTH_SENT;
     for (size_t d = 0; d < sizeof draws / sizeof draws[0]; d++)
         for (uint32_t y = draws[d].y0; y < draws[d].y1; y++)
-            for (uint32_t x = draws[d].x0; x < draws[d].x1 && x < cols && x <= draws[d].last_col; x++)
-                if ((past_zbw || x < zbw) && y * zbw + x < words) want[y * zbw + x] = draws[d].z;
+            for (uint32_t x = draws[d].x0; x < draws[d].x1 && x <= draws[d].last_col; x++)
+                want[y * zbw + x] = draws[d].z;
 }
 
-/* `want` is the PSP rule's words, `vk` the Vulkan backend's; a word where they differ is
-   checked only on the software path. */
 static int coherence_wide_depth_verify(const char *path, const char *name, uint32_t zbase,
-                                       uint32_t fbw, uint32_t zbw, const uint16_t *want,
-                                       const uint16_t *vk) {
-    const int gpu = strcmp(path, "gpu") == 0;
+                                       uint32_t fbw, uint32_t zbw, const uint16_t *want) {
     for (uint32_t i = 0; i < zbw * (FB_H + 1u); i++) {
         const uint32_t x = i % zbw, y = i / zbw;
         uint16_t got;
-        if (gpu && want[i] != vk[i]) continue;
         memcpy(&got, coherence_wide_depth_px(zbase, i), 2);
         if (got != want[i]) {
             fprintf(stderr, "gpu coherence selftest [%s]: %s depth pixel=(%u,%u) got=%04x want=%04x "
@@ -1534,24 +1541,8 @@ static int coherence_run_wide_raster_depth(const char *name, uint32_t fbw, uint3
     const uint32_t words = zbw * (FB_H + 1u);
     const size_t fb_bytes = (size_t)fbw * FB_H * 4u;
     uint16_t *want = (uint16_t *)malloc(words * sizeof *want);
-    uint16_t *vk = (uint16_t *)malloc(words * sizeof *vk);
-    uint8_t *gap = (uint8_t *)calloc(span, 1);   /* bytes of the words the two rules differ in */
-    if (!want || !vk || !gap) {
-        free(want);
-        free(vk);
-        free(gap);
-        return 0;
-    }
-    coherence_wide_depth_expect(want, fbw, zbw, 1);
-    coherence_wide_depth_expect(vk, fbw, zbw, 0);
-    uint32_t gap_words = 0;
-    for (uint32_t i = 0; i < words; i++) {
-        if (want[i] == vk[i]) continue;
-        const uint32_t at = (uint32_t)((uint8_t *)coherence_wide_depth_px(zbase, i) -
-                                       (uint8_t *)SR_HOST_LINEAR(zbase));
-        gap[at] = gap[at + 1u] = 1u;
-        gap_words++;
-    }
+    if (!want) return 0;
+    coherence_wide_depth_expect(want, zbw);
 
     coherence_reset_depths();
     memset(SR_HOST(base), 0, fb_bytes);
@@ -1560,25 +1551,29 @@ static int coherence_run_wide_raster_depth(const char *name, uint32_t fbw, uint3
     const unsigned long spr_before = s_cnt_spr;
     ge_set_gpu_hooks(&k_hooks);
     ge_run_list(coherence_wide_depth_list(base, fbw, zbase, zbw), 0);
-    int ok = s_cnt_spr == spr_before + 3u && submit_pending();
+    /* Only the scissored clear stays on the GPU at zbw 256. At fbw 256 both
+     * depth-only clears fit their own buffer. */
+    const unsigned long taken = zbw == 256 ? 1u : 2u;
+    int ok = s_cnt_spr == spr_before + taken && submit_pending() && ge_zbuf_materialize_current();
     for (int i = 0; ok && i < MAX_DEP; i++)
         if (s_deps[i].used) ok = depth_readback_to_guest(&s_deps[i]);
     if (!ok) {
-        fprintf(stderr, "gpu coherence selftest [%s]: the GPU took %lu sprite(s), want 3, or the depth "
-                        "readback failed\n", name, s_cnt_spr - spr_before);
+        fprintf(stderr, "gpu coherence selftest [%s]: the GPU took %lu sprite(s), want %lu, or the depth "
+                        "readback failed\n", name, s_cnt_spr - spr_before, taken);
         coherence_reset_depths();
         free(want);
-        free(vk);
-        free(gap);
         return 0;
     }
-    ok = coherence_wide_depth_verify("gpu", name, zbase, fbw, zbw, want, vk);
+    ok = coherence_wide_depth_verify("gpu", name, zbase, fbw, zbw, want);
+    if (zbw == 256 && (MEM_R32(base + 255u * 4u) != 0 ||
+                       MEM_R32(base + 256u * 4u) != (COH_WIDE_TRI & 0xffffffu))) {
+        fprintf(stderr, "gpu coherence selftest [%s]: wrong EQUAL result across zbw\n", name);
+        ok = 0;
+    }
     uint8_t *gpu = (uint8_t *)malloc(span);
     if (!gpu) {
         coherence_reset_depths();
         free(want);
-        free(vk);
-        free(gap);
         return 0;
     }
     memcpy(gpu, SR_HOST_LINEAR(zbase), span);
@@ -1595,10 +1590,10 @@ static int coherence_run_wide_raster_depth(const char *name, uint32_t fbw, uint3
         fprintf(stderr, "gpu coherence selftest [%s]: ge.c's depth surface was not written back\n", name);
         ok = 0;
     }
-    ok = coherence_wide_depth_verify("software", name, zbase, fbw, zbw, want, vk) && ok;
+    ok = coherence_wide_depth_verify("software", name, zbase, fbw, zbw, want) && ok;
     const uint8_t *sw = (const uint8_t *)SR_HOST_LINEAR(zbase);
     uint32_t mismatch = 0;
-    while (mismatch < span && (gap[mismatch] || gpu[mismatch] == sw[mismatch])) mismatch++;
+    while (mismatch < span && gpu[mismatch] == sw[mismatch]) mismatch++;
     if (mismatch != span) {
         fprintf(stderr, "gpu coherence selftest [%s]: GPU/software depth mismatch at byte=%u gpu=%02x "
                         "software=%02x\n", name, (unsigned)mismatch, gpu[mismatch], sw[mismatch]);
@@ -1606,25 +1601,59 @@ static int coherence_run_wide_raster_depth(const char *name, uint32_t fbw, uint3
     }
     free(gpu);
     free(want);
-    free(vk);
-    free(gap);
     sr_gpu_vram_dirty(base, (uint32_t)fb_bytes);
     sr_gpu_vram_dirty(zbase, span);
     ge_zbuf_invalidate_guest_span(zbase, span);
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s fmt=3 stride=%u depth_stride=%u scale=%d "
-               "past_zbw_words=%u\n", name, (unsigned)fbw, (unsigned)zbw, s_scale, (unsigned)gap_words);
+        printf("gpu coherence selftest: PASS %-22s fmt=3 stride=%u depth_stride=%u scale=%d\n",
+               name, (unsigned)fbw, (unsigned)zbw, s_scale);
+    return ok;
+}
+
+/* Check the hook decisions with the scissor open, including two triangles
+ * sharing cached state. A hook returns 0 when ge.c must draw the primitive. */
+static int coherence_stride_hooks(void) {
+    GeState saved = *s_ge;
+    coherence_reset_depths();
+    int ok = coherence_queue_g1_batch(0x04160000u, 256u, 3u);
+    GeVtx a = { .x = 250, .y = 10, .rw = 1 }, b = a, c = a;
+    b.x = 256;
+    b.y = 11;
+    ok &= hook_sprite(&a, &b, 0) == 1;
+    b.y = 10;
+    c.y = 20;
+    ok &= hook_point(&a, 0) == 1;
+    ok &= hook_line(&a, &b, 0) == 1;
+    b.x = 256.25f;   /* no pixel centre past the stride */
+    ok &= hook_tri(&a, &b, &c, 0) == 1;
+    b.x = 260;
+    ok &= hook_tri(&a, &b, &c, 0) == 0;
+    ok &= hook_point(&b, 0) == 0;
+    ok &= hook_line(&a, &b, 0) == 0;
+    s_ge->clear = 0;
+    s_ge->cull_enable = 1;
+    ge_state_note_external_write();
+    if (!getenv("SR_NOCULL")) ok &= hook_tri(&a, &c, &b, 0) == 1;
+    s_ge->scis_x2 = 255;
+    ge_state_note_external_write();
+    ok &= hook_tri(&a, &b, &c, 0) == 1;
+    coherence_reset_depths();
+    *s_ge = saved;
+    if (!ok) fprintf(stderr, "gpu coherence selftest: wrong stride handoff\n");
     return ok;
 }
 
 static int coherence_run_wide_raster(void) {
-    int ok = coherence_run_wide_raster_one("wide-raster-512", 512u, 511);
-    ok = coherence_run_wide_raster_one("wide-raster-screen", 512u, 479) && ok;
-    ok = coherence_run_wide_raster_one("wide-raster-stride", 500u, 511) && ok;
-    ok = coherence_run_wide_raster_one("wide-raster-narrow", 256u, 479) && ok;
+    const int hooks_ok = coherence_stride_hooks();
+    int ok = coherence_run_wide_raster_one("wide-raster-512", 512u, 511, 0);
+    ok = coherence_run_wide_raster_one("wide-raster-screen", 512u, 479, 0) && ok;
+    ok = coherence_run_wide_raster_one("wide-raster-stride", 500u, 511, 0) && ok;
+    ok = coherence_run_wide_raster_one("wide-raster-narrow", 256u, 479, 0) && ok;
+    ok = coherence_run_wide_raster_one("raster-500-x511", 500u, 511, 1) && ok;
+    ok = coherence_run_wide_raster_one("raster-256-x479", 256u, 479, 1) && ok;
     ok = coherence_run_wide_raster_depth("wide-raster-depth", 512u, 256u) && ok;
     ok = coherence_run_wide_raster_depth("wide-raster-depth-narrow", 256u, 512u) && ok;
-    return ok;
+    return hooks_ok && ok;
 }
 
 /* ---- linearly filtered sprite: nothing from outside the sampled region may bleed ----

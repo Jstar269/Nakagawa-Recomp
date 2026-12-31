@@ -100,9 +100,12 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
   `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
   for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
+- A draw past the colour or depth stride uses the next rows of that buffer (`y * stride + x`,
+  PSP-GE-RASTER-002 and -004). The primitive hooks hand those draws to `ge.c` (`wide_stride`).
+  An open scissor alone keeps the draw on the GPU. Colour stops at the end of VRAM.
+  The ordinary raster limit is still column 511. The records do not settle later columns.
 - A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
-  pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
-  them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
+  pixels of each row, and the rest of the row stays in guest VRAM alone, where another buffer of the
   same stride may stand beside it. A wider stride stays on `ge.c`, and so does a depth stride (`zbw`, or
   the colour stride when `zbw` is 0) above 512, which no depth surface holds (`wide_stride`).
   `wide-stride` in `gpu-coherence-selftest` compares the whole span. A draw under a drawing region that

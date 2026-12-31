@@ -3785,12 +3785,26 @@ void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accesso
     if (accessor) *accessor = s_fb_accessor_accesses;
 }
 
+/* Do not let a row carry colour into a VRAM mirror. The PSP address there is unknown.
+ * Render-to-RAM draws still use the guest accessors. */
+static int ge_fb_past_vram(uint32_t addr, uint32_t bytes) {
+    if (addr <= SR_VRAM_CPU_BASE + 0x00200000u - bytes || addr >= SR_RAM_BASE ||
+        !ge_is_vram_view(ge.fbp)) return 0;
+    static int reported;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "SEMANTIC_BOUNDARY: VRAM_COLOUR_PAST_VRAM. Skipping colour beyond VRAM.\n");
+    }
+    return 1;
+}
+
 static uint32_t ge_fb_load(uint32_t addr, int is32) {
     uint8_t *host = ge_fb_pixel(addr, is32 ? 4u : 2u);
     if (host) {
         if (is32) { uint32_t v; memcpy(&v, host, 4); return v; }
         uint16_t v; memcpy(&v, host, 2); return v;
     }
+    if (ge_fb_past_vram(addr, is32 ? 4u : 2u)) return 0;
     return is32 ? MEM_R32(addr) : MEM_R16(addr);
 }
 
@@ -3801,6 +3815,7 @@ static void ge_fb_store(uint32_t addr, int is32, uint32_t value) {
         else { uint16_t v = (uint16_t)value; memcpy(host, &v, 2); }
         return;
     }
+    if (ge_fb_past_vram(addr, is32 ? 4u : 2u)) return;
     if (is32) MEM_W32(addr, value);
     else      MEM_W16(addr, (uint16_t)value);
 }
@@ -3875,19 +3890,10 @@ static inline void ge_blend_rgb(int *r, int *g, int *b, int src_a, int dr, int d
     *b = blend_chan(sb, db, bfa, bfb, eq);
 }
 
-/* The columns the rasteriser may write, before the scissor. #2193 states that a PSP draws
- * anywhere inside the scissor on a target up to 512 pixels wide (not measured here; the Vulkan
- * backend already draws there), so a stride past 480 (an offscreen target, or a display
- * buffer's padding) is drawn up to its last column, 511 at most. A narrower stride bounds the
- * draw the same way: column x of row y is guest address (y * stride + x), so a column past the
- * stride would land in the next row, or past the buffer's last row, and never in the target
- * the draw was given (#2193). The Vulkan backend clamps its scissor to the same columns
- * (build_state). A PSP does not stop there: a column past the stride is drawn, in the next row
- * (PSP-GE-RASTER-002). Under a region start, which moves a picture to other columns, neither does
- * this rasteriser (region_move). */
+/* PSP-GE-RASTER-002: colour at (x, y) uses y * fbw + x, even past fbw. The scissor
+ * clips it. Columns past 511 remain unmeasured here. Keep REGION1's own range (#5717). */
 static inline int raster_columns(void) {
-    const uint32_t stride = ge.fbw ? ge.fbw : 512u;
-    return ge.region_start ? 1024 : stride < 512u ? (int)stride : 512;
+    return ge.region_start ? 1024 : 512;
 }
 
 static int pixel_in_bounds(int x, int y) {
@@ -6895,12 +6901,20 @@ static void fill_rect_clear_fast(int xa, int ya, int xb, int yb, int r, int g, i
     uint32_t stride = ge.fbw ? ge.fbw : 512;
     uint32_t fb = ge_fb_addr();
     int wide = (ge.fbfmt & 3) == 3;
+    const uint32_t bytes = wide ? 4u : 2u;
     for (int y = ya; y < yb; y++) {
-        uint32_t row = fb + (uint32_t)(y * (int)stride) * (wide ? 4u : 2u);
-        if (wide) for (int x = xa; x < xb; x++) MEM_W32(row + (uint32_t)x*4, c);
-        else      for (int x = xa; x < xb; x++) MEM_W16(row + (uint32_t)x*2, (uint16_t)c);
+        uint32_t row = fb + (uint32_t)y * stride * bytes;
+        int end = xb;
+        if (ge_fb_past_vram(row + (uint32_t)(xb - 1) * bytes, bytes)) {
+            const uint32_t limit = SR_VRAM_CPU_BASE + 0x00200000u;
+            if (row >= limit) break;
+            end = (int)((limit - row) / bytes);
+            if (end <= xa) break;
+        }
+        if (wide) for (int x = xa; x < end; x++) MEM_W32(row + (uint32_t)x*4, c);
+        else      for (int x = xa; x < end; x++) MEM_W16(row + (uint32_t)x*2, (uint16_t)c);
+        g_ge_pixels += (unsigned long)(end - xa);
     }
-    g_ge_pixels += (unsigned long)(xb - xa) * (unsigned long)(yb - ya);
 }
 
 /* A clear-mode sprite that writes colour but not alpha, undithered and unmasked, on an 8888
@@ -6927,8 +6941,8 @@ static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *co
      * 29-bit mask commutes with the addition, and the span is below 4 * (272 * 0xFFFF + 512)
      * bytes, far below 2^29, so once ge_fb_direct_span has put [first, end) inside VRAM each
      * pixel lies at first + 4 * ((y - ya) * stride + x - xa); a span that wrapped would have an
-     * end below its first and fail that check. pixel_in_bounds keeps x below the stride, so no
-     * two rows share a pixel. */
+     * end below its first and fail that check. Overlapping rows set the same RGB and
+     * preserve the same alpha. */
     const uint32_t fb = ge_fb_addr();
     const uint32_t first = SR_PHYS(fb + 4u * ((uint32_t)ya * stride + (uint32_t)xa));
     const uint32_t end = SR_PHYS(fb + 4u * ((uint32_t)(yb - 1) * stride + (uint32_t)xb));

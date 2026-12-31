@@ -6308,7 +6308,7 @@ static int depth_to_cpu(DepthEnt *d) {
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     if (!cmd_submit_wait(SR_PERF_GE_DEPTH_READBACK)) return 0;
     for (uint32_t y = 0; y < FB_H; y++)
-        for (uint32_t x = 0; !depth_row_stale(d, (int)y) && x < FB_W; x++)   /* a stale row: s_zbuf has it */
+        for (uint32_t x = 0; !depth_row_stale(d, (int)y) && x < d->zstride; x++)   /* a stale row: s_zbuf has it */
             s_zbuf[y * d->zstride + x] =
                 depth_texel(s_xfer_map, (size_t)y * readback_row_step() * SCL_W + (size_t)x * (size_t)s_scale);
     depth_readback_note(DEPTH_RB_FALLBACK, 0u, (uint32_t)readback_bytes(DEPTH_BPP));
@@ -10992,12 +10992,9 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
     int clear = g->clear;
     int premul = 0;
 
-    /* scissor: the GE state drives the rect; only clamp to the target image bounds
-     * (512-wide render targets legitimately draw in columns 480..511 — the 480-pixel
-     * crop is a PRESENTATION property, not a rasterization limit). A narrower stride bounds
-     * the rect too, as ge.c's raster_columns does: a column past it is not the target's
-     * (#2193), and the guest sync never copies it. */
-    const int last_col = g->fbw && g->fbw < (uint32_t)FB_W ? (int)g->fbw - 1 : FB_W - 1;
+    /* The hooks hand a draw past either active stride to ge.c. A depth-only
+     * clear can use the full depth image even when the colour stride is smaller. */
+    const int last_col = FB_W - 1;
     int sx1 = g->scis_x1 > 0 ? g->scis_x1 : 0, sy1 = g->scis_y1 > 0 ? g->scis_y1 : 0;
     int sx2 = (int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col;
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
@@ -12252,6 +12249,56 @@ static int hook_finite(const GeVtx *const *v, int n) {
     return 1;
 }
 
+/* PSP-GE-RASTER-002 and -004: x at or past a stride belongs to a later row.
+ * The images cannot alias those pixels. Only check coverage when the scissor
+ * reaches such a column in a buffer the draw uses, including read-only depth. */
+static inline int spill_column(void) {
+    const GeState *g = s_ge;
+    if (g->fbw >= FB_W && g->zbw >= FB_W) return FB_W;
+    const uint32_t fbw = g->fbw ? g->fbw : FB_W;
+    const uint32_t zbw = g->zbw ? g->zbw : fbw;
+    uint32_t x = g->clear && !(g->clear_mode & 0x300u) ? FB_W : fbw;
+    if (zbw < x && (g->clear ? (g->clear_mode & 0x400u) != 0 : g->ztest_enable)) x = zbw;
+    if (x >= FB_W || (int)x > g->scis_x2) return FB_W;
+    return (int)x > g->scis_x1 ? (int)x : g->scis_x1;
+}
+
+static int spill_pixel(int x, int y, int first) {
+    return x >= first && x < FB_W && x <= s_ge->scis_x2 &&
+           y >= 0 && y < FB_H && y >= s_ge->scis_y1 && y <= s_ge->scis_y2;
+}
+
+/* A corner outside the stride is not enough. Intersect each scissored row
+ * with raster_tri's three top-left edges, in sixteenths of a pixel. */
+static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first) {
+    if (a->x <= first && b->x <= first && c->x <= first) return 0;
+    const GeVtx *v[3] = { a, b, c };
+    int64_t x[3], y[3];
+    for (int i = 0; i < 3; i++) {
+        x[i] = (int64_t)ge_corner16(v[i]->x, v[i]->rw);
+        y[i] = (int64_t)ge_corner16(v[i]->y, v[i]->rw);
+    }
+    const int64_t area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    if (!area) return 0;
+    if (area < 0 && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL")) return 0;
+    const int right = s_ge->scis_x2 < FB_W ? s_ge->scis_x2 : FB_W - 1;
+    for (int row = s_ge->scis_y1; row <= s_ge->scis_y2 && row < FB_H; row++) {
+        int64_t lo = first, hi = right;
+        for (int i = 0; i < 3 && lo <= hi; i++) {
+            const int j = (i + (area > 0 ? 1 : 2)) % 3;
+            const int64_t dx = x[j] - x[i], dy = y[j] - y[i];
+            const int64_t e = dx * (row * 16 + 8 - y[i]) - dy * (8 - x[i]) -
+                              (dy > 0 || (dy == 0 && dx < 0));
+            /* At column k the inside test is e - 16 * dy * k >= 0. */
+            if (dy > 0 && e < 16 * dy * hi) hi = ge_line_floordiv(e, 16 * dy);
+            if (dy < 0 && e < 16 * dy * lo) lo = -ge_line_floordiv(e, -16 * dy);
+            if (!dy && e < 0) break;
+            if (i == 2 && lo <= hi) return 1;
+        }
+    }
+    return 0;
+}
+
 /* The triangles of one PRIM share its state: the fallback verdict, the batch state and the
  * bound target depend only on GE state, which a GE command changes (the state serial), and
  * on the backend's own submissions and target changes. hook_tri keeps the verdict of the
@@ -12386,7 +12433,7 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
     const GeState *g = s_ge;
     if (gpu_state_unsupported_reason() >= 0) return -1;
     const uint32_t fba = vram_off(g->fbp);
-    const int last_col = g->fbw && g->fbw < (uint32_t)FB_W ? (int)g->fbw - 1 : FB_W - 1;
+    const int last_col = FB_W - 1;
     SnapRect px;
     verts_span(x0, x1, g->scis_x1 > 0 ? (int)g->scis_x1 : 0,
                ((int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col) + 1, &px.x0, &px.x1);
@@ -12973,7 +13020,9 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     int own = -1;
     if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
         const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
-        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
+        const int first = spill_column();
+        if (first < FB_W && tri_spills(A, B, C, first)) own = GEGPU_FALLBACK_WIDE_STRIDE;
+        else own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
     }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &prim, &b)) return cpu_profile_hook_leave(1);
@@ -13108,6 +13157,8 @@ static int tnl_prim_declined(const Batch *b, uint32_t ntri) {
  * own T&L and hook_tri would give them; the fragment state and batching are hook_tri's. */
 static int hook_tnl_prim(const GeTnlPrim *p) {
     if (!s_ready) return 0;
+    const int spill = spill_column();
+    if (spill < FB_W && p->box[2] > spill) return 0;   /* let hook_tri check each projected triangle */
     if (!s_vs_tnl) {
         static int device_reported;
         if (!device_reported) {
@@ -13208,16 +13259,6 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     const TexPrim prim = { { p0, p1, NULL }, 2, persp };
-    if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, 0, 0) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, &prim, &b)) return cpu_profile_hook_leave(1);
-    } else {
-        const int ctest_cause = color_test_soft(0, 0, 0);
-        const int own = ctest_cause >= 0 ? -1 : sprite_own_forced(p0, p1, persp);
-        const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause, own));
-        if (fb >= 0) return cpu_profile_hook_leave(fb);
-        if (!state_get(persp, 1, &prim, &b)) return cpu_profile_hook_leave(target_failed_fallback());
-        if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
-    }
     /* As in ge.c's fill_sprite, from here on u is the coordinate that runs across the sprite and v
      * the one that runs down it. A turned sprite (ge_sprite_turned) swaps the two. Every rule below
      * (smart 2D, a 1:1 draw, texel alignment) treats its two axes alike, so only the glyph's texel
@@ -13248,6 +13289,21 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     float ul, ur, vt, vbm;
     ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &ixa, &ixb, &ul, &ur);
     ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &iya, &iyb, &vt, &vbm);
+    if (__builtin_expect(s_wing_dst != NULL, 0)) {
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, 0, 0) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, &prim, &b)) return cpu_profile_hook_leave(1);
+    } else {
+        const int ctest_cause = color_test_soft(0, 0, 0);
+        const int first = spill_column();
+        int own = -1;
+        if (first < FB_W && ixb > first && ixb > ixa && iyb > iya && iyb > s_ge->scis_y1 &&
+            spill_pixel(ixa > first ? ixa : first, iya > s_ge->scis_y1 ? iya : s_ge->scis_y1, first))
+            own = GEGPU_FALLBACK_WIDE_STRIDE;
+        else if (ctest_cause < 0) own = sprite_own_forced(prim.v[0], prim.v[1], persp);
+        const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause, own));
+        if (fb >= 0) return cpu_profile_hook_leave(fb);
+        if (!state_get(persp, 1, &prim, &b)) return cpu_profile_hook_leave(target_failed_fallback());
+        if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
+    }
     const float xa = (float)ixa, xb = (float)ixb, ya = (float)iya, yb = (float)iyb;
     const int xl = p0->x <= p1->x, yt = p0->y <= p1->y;   /* p0 on the left, on the top */
     const float r0 = persp ? p0->rw : 1.0f, r1 = persp ? p1->rw : 1.0f;
@@ -13952,15 +14008,26 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int fb = fallback_hook_result(software_fallback_begin(line_forced()));
+    LineDda d;
+    line_dda(A, B, &d);
+    const int spill = spill_column();
+    int forced = line_forced();
+    if (forced < 0 && spill < FB_W && (A->x >= spill - 0.5f || B->x >= spill - 0.5f)) {
+        for (int i = 0; i < d.steps; i++) {
+            const int p = d.p0 + i * d.dir;
+            const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
+            if (spill_pixel(d.xmajor ? p : q, d.xmajor ? q : p, spill)) {
+                forced = GEGPU_FALLBACK_WIDE_STRIDE;
+                break;
+            }
+        }
+    }
+    const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     if (!state_get(persp, 1, NULL, &b)) return cpu_profile_hook_leave(target_failed_fallback());
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
 
-    /* ge.c draw_line_vtx, expression for expression. */
-    LineDda d;
-    line_dda(A, B, &d);
     if (textured && (b.tsrc || b.tsnap)) {   /* a render target bound directly: the rows between the ends */
         float u, va, vb;
         (void)line_texel(A, B, persp, 0.0f, d.len, &u, &va);
@@ -14172,7 +14239,9 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int forced = textured && ge_tex_mip_active(s_ge) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
+    const int spill = spill_column();
+    const int forced = spill < FB_W && spill_pixel((int)A->x, (int)A->y, spill) ? GEGPU_FALLBACK_WIDE_STRIDE :
+                       textured && ge_tex_mip_active(s_ge) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
     const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
