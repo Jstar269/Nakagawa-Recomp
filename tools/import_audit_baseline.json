@@ -296,6 +296,12 @@
     "name": "sceRegCloseCategory",
     "status": "partial"
   },
+  "0x0cd7d4aa": {
+    "classification": "dedicated",
+    "handler": "h_UsbAccGetInfo",
+    "name": "sceUsbAccGetInfo",
+    "status": "partial"
+  },
   "0x0d5bc6d2": {
     "classification": "dedicated",
     "handler": "h_UtilityLoadUsbModule",
@@ -408,6 +414,12 @@
     "classification": "dedicated",
     "handler": "h_IoRmdir",
     "name": "sceIoRmdir",
+    "status": "partial"
+  },
+  "0x112cc951": {
+    "classification": "dedicated",
+    "handler": "h_UsbGetDrvState",
+    "name": "sceUsbGetDrvState",
     "status": "partial"
   },
   "0x1181e963": {
@@ -2577,6 +2589,12 @@
     "name": "sceHttpEnableKeepAlive",
     "status": "partial"
   },
+  "0x78a1a796": {
+    "classification": "dedicated",
+    "handler": "h_PowerIsSuspendRequired",
+    "name": "scePowerIsSuspendRequired",
+    "status": "partial"
+  },
   "0x78b54c09": {
     "classification": "dedicated",
     "handler": "h_HttpEndCache",
@@ -2587,6 +2605,12 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocMatchingTerm",
     "name": "sceNetAdhocMatchingTerm",
+    "status": "partial"
+  },
+  "0x79a1c743": {
+    "classification": "dedicated",
+    "handler": "h_UsbAccGetAuthStat",
+    "name": "sceUsbAccGetAuthStat",
     "status": "partial"
   },
   "0x79d1c3fa": {
@@ -2818,6 +2842,12 @@
     "name": "scePowerSetCpuClockFrequency",
     "status": "partial"
   },
+  "0x857b47d3": {
+    "classification": "dedicated",
+    "handler": "h_NpInit",
+    "name": "sceNpInit",
+    "status": "partial"
+  },
   "0x86255ada": {
     "classification": "dedicated",
     "handler": "h_DeleteMbx",
@@ -2828,6 +2858,12 @@
     "classification": "dedicated",
     "handler": "h_AtracSetLoopNum",
     "name": "sceAtracSetLoopNum",
+    "status": "partial"
+  },
+  "0x86a03a27": {
+    "classification": "dedicated",
+    "handler": "h_InactiveDialog",
+    "name": "sceUtilityScreenshotContStart",
     "status": "partial"
   },
   "0x86abdb1b": {
@@ -3667,6 +3703,12 @@
     "name": "sceNetResolverStartAtoNAsync",
     "status": "partial"
   },
+  "0xab083ea9": {
+    "classification": "dedicated",
+    "handler": "h_InactiveDialog",
+    "name": "sceUtilityScreenshotUpdate",
+    "status": "partial"
+  },
   "0xab1abe07": {
     "classification": "dedicated",
     "handler": "h_HttpInit",
@@ -3719,6 +3761,12 @@
     "classification": "dedicated",
     "handler": "h_SasSetPitch",
     "name": "__sceSasSetPitch",
+    "status": "partial"
+  },
+  "0xae5de6af": {
+    "classification": "dedicated",
+    "handler": "h_UsbStart",
+    "name": "sceUsbStart",
     "status": "partial"
   },
   "0xae6d2027": {
@@ -4165,6 +4213,12 @@
     "name": "snprintf",
     "status": "partial"
   },
+  "0xc2464fa0": {
+    "classification": "dedicated",
+    "handler": "h_UsbStop",
+    "name": "sceUsbStop",
+    "status": "partial"
+  },
   "0xc2ddbeb5": {
     "classification": "dedicated",
     "handler": "h_RtcGetAlarmTick",
@@ -4307,6 +4361,12 @@
     "classification": "dedicated",
     "handler": "h_SasSetSimpleADSR",
     "name": "__sceSasSetSimpleADSR",
+    "status": "partial"
+  },
+  "0xcbd4ac51": {
+    "classification": "dedicated",
+    "handler": "h_VaudioSetAlcMode",
+    "name": "sceVaudioSetAlcMode",
     "status": "partial"
   },
   "0xcbe9f02a": {
@@ -4761,6 +4821,12 @@
     "name": "__sceSasGetOutputmode",
     "status": "partial"
   },
+  "0xe19c97d6": {
+    "classification": "dedicated",
+    "handler": "h_InactiveDialog",
+    "name": "sceUtilityNpSigninShutdownStart",
+    "status": "partial"
+  },
   "0xe1c93e47": {
     "classification": "dedicated",
     "handler": "h_RtcGetTime64_t",
@@ -5133,6 +5199,12 @@
     "name": "sceUtilityOskGetStatus",
     "status": "partial"
   },
+  "0xf3fbc572": {
+    "classification": "dedicated",
+    "handler": "h_InactiveDialog",
+    "name": "sceUtilityNpSigninUpdate",
+    "status": "partial"
+  },
   "0xf475845d": {
     "classification": "dedicated",
     "handler": "h_StartThread",
@@ -5270,6 +5342,12 @@
     "classification": "dedicated",
     "handler": "h_HttpsEnd",
     "name": "sceHttpsEnd",
+    "status": "partial"
+  },
+  "0xf9e0008c": {
+    "classification": "dedicated",
+    "handler": "h_InactiveDialog",
+    "name": "sceUtilityScreenshotShutdownStart",
     "status": "partial"
   },
   "0xfa324b4e": {

@@ -25,11 +25,11 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 169 |
-| `ppsspp-derived` | 263 | 87 |
+| `ppsspp-derived` | 268 | 87 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 540 | 176 |
+| `synthetic` | 548 | 176 |
 | `unverified` | 28 | 12 |
-| total | 895 | 444 |
+| total | 908 | 444 |
 
 The VFPU census also lists 296 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -148,6 +148,7 @@ a title that translates none has generated code unchanged.
 | `0x0c622081` | `sceWlanGetEtherAddr` | network | `synthetic` | HLE selftest dispatch |
 | `0x0c7ffa5c` | `sceNetApctlGetBSSDescIDList` | network | `synthetic` | HLE selftest dispatch |
 | `0x0cae832b` | `sceRegCloseCategory` | system | `synthetic` | HLE selftest dispatch |
+| `0x0cd7d4aa` | `sceUsbAccGetInfo` | utility | `synthetic` | HLE selftest dispatch |
 | `0x0d5bc6d2` | `sceUtilityLoadUsbModule` | utility | `synthetic` | HLE selftest dispatch |
 | `0x0d69bf40` | `sceRegFlushCategory` | system | `synthetic` | HLE selftest dispatch |
 | `0x0d81716a` | `sceKernelPollMbx` | kernel_sync | `synthetic` | HLE selftest dispatch |
@@ -167,6 +168,7 @@ a title that translates none has generated code unchanged.
 | `0x10f3bb61` | `memset` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x110dec9a` | `sceKernelUSec2SysClock` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0x1117c65f` | `sceIoRmdir` | io | `synthetic` | HLE selftest dispatch |
+| `0x112cc951` | `sceUsbGetDrvState` | utility | `synthetic` | HLE selftest dispatch |
 | `0x1181e963` | `sceKernelDelaySysClockThreadCB` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x12748eb9` | `sceNetResolverWaitAsync` | network | `synthetic` | HLE selftest dispatch |
 | `0x132f1eca` | `sceAtracReinit` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
@@ -437,7 +439,7 @@ a title that translates none has generated code unchanged.
 | `0x5deac81b` | `sceNetApctlGetState` | network | `synthetic` | HLE selftest dispatch |
 | `0x5e3d4b79` | `sceNetAdhocMatchingSelectTarget` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x5e7f79c9` | `sceNetAdhocctlJoin` | network | `ppsspp-derived` | registry notes name PPSSPP |
-| `0x5ec81c55` | `sceAudioChReserve` | audio | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
+| `0x5ec81c55` | `sceAudioChReserve` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x5f10d406` | `sceKernelCpuResumeIntr` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
 | `0x5f32beaa` | `sceKernelReferVTimerStatus` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-001, PSP-HLE-VTIMER-002 |
 | `0x5f9529f6` | `__sceSasSetSL` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
@@ -491,7 +493,7 @@ a title that translates none has generated code unchanged.
 | `0x6d212bac` | `sceKernelWaitSemaCB` | kernel_sync | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x6d4bec68` | `sceAudioInput` | audio | `synthetic` | HLE selftest dispatch |
 | `0x6f92741b` | `sceNetAdhocPdpCreate` | network | `ppsspp-derived` | handler comment names PPSSPP; sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
-| `0x6fc46853` | `sceAudioChRelease` | audio | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
+| `0x6fc46853` | `sceAudioChRelease` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x6ff40acc` | `sceRtcGetTick` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x707b7629` | `sceMpegFlushAllStream` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x70a703f8` | `sceAudiocodecDecode` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_audiocodec` |
@@ -527,8 +529,10 @@ a title that translates none has generated code unchanged.
 | `0x787d04d5` | `__sceSasSetPause` | audio | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x7893f79a` | `sceKernelSetCompiledSdkVersion507` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x78a0d3ec` | `sceHttpEnableKeepAlive` | network | `ppsspp-derived` | registry notes name PPSSPP |
+| `0x78a1a796` | `scePowerIsSuspendRequired` | power | `synthetic` | HLE selftest dispatch |
 | `0x78b54c09` | `sceHttpEndCache` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x7945ecda` | `sceNetAdhocMatchingTerm` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0x79a1c743` | `sceUsbAccGetAuthStat` | utility | `synthetic` | HLE selftest dispatch |
 | `0x79d1c3fa` | `sceKernelDcacheWritebackAll` | cache_dma | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x7a20e7af` | `sceAtracSetDataAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x7a662d6b` | `sceNetAdhocPollSocket` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
@@ -567,8 +571,10 @@ a title that translates none has generated code unchanged.
 | `0x840259f1` | `sceKernelUtilsSha1Digest` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x840e8133` | `sceKernelWaitThreadEndCB` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x843fbf43` | `scePowerSetCpuClockFrequency` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x857b47d3` | `sceNpInit` | utility | `synthetic` | HLE selftest dispatch |
 | `0x86255ada` | `sceKernelDeleteMbx` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
 | `0x868120b5` | `sceAtracSetLoopNum` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
+| `0x86a03a27` | `sceUtilityScreenshotContStart` | utility | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x86abdb1b` | `sceUtilityNpSigninGetStatus` | utility | `synthetic` | HLE selftest dispatch |
 | `0x87440f5e` | `scePowerIsPowerOnline` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x874624d6` | `sceMpegFinish` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -707,6 +713,7 @@ a title that translates none has generated code unchanged.
 | `0xa9ed66b9` | `sceNetInetTerm` | network | `synthetic` | HLE selftest dispatch |
 | `0xaa73c935` | `sceKernelExitThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xaac09184` | `sceNetResolverStartAtoNAsync` | network | `synthetic` | HLE selftest dispatch |
+| `0xab083ea9` | `sceUtilityScreenshotUpdate` | utility | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xab1abe07` | `sceHttpInit` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xab49e76a` | `sceGeListEnQueue` | ge | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xab96437f` | `sceIoSync` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
@@ -716,6 +723,7 @@ a title that translates none has generated code unchanged.
 | `0xace946e8` | `sceIoGetstat` | io | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xad6844c6` | `sceNetThreadAbort` | network | `synthetic` | HLE selftest dispatch |
 | `0xad84d37f` | `__sceSasSetPitch` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xae5de6af` | `sceUsbStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0xae6d2027` | `sceMp3GetMPEGVersion` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0xae948fee` | `sceHttpDisableAuth` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xaee7404d` | `sceUmdRegisterUMDCallBack` | umd | `ppsspp-derived` | registry notes name PPSSPP |
@@ -790,6 +798,7 @@ a title that translates none has generated code unchanged.
 | `0xc152080a` | `sceCtrlPeekBufferNegative` | input | `synthetic` | HLE selftest dispatch |
 | `0xc1734599` | `sceKernelReferLwMutexStatus` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xc2145e80` | `snprintf` | kernel_utils | `ppsspp-derived` | handler comment names PPSSPP |
+| `0xc2464fa0` | `sceUsbStop` | utility | `synthetic` | HLE selftest dispatch |
 | `0xc2ddbeb5` | `sceRtcGetAlarmTick` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xc2df770e` | `sceKernelIcacheInvalidateRange` | cache_dma | `synthetic` | HLE selftest dispatch |
 | `0xc41c2853` | `sceRtcGetTickResolution` | rtc | `synthetic` | HLE selftest dispatch |
@@ -814,6 +823,7 @@ a title that translates none has generated code unchanged.
 | `0xcb05f8d6` | `sceIoGetAsyncStat` | io | `synthetic` | HLE selftest dispatch |
 | `0xcb2e439e` | `sceAudioSetChannelDataLen` | audio | `synthetic` | HLE selftest dispatch |
 | `0xcbcd4f79` | `__sceSasSetSimpleADSR` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xcbd4ac51` | `sceVaudioSetAlcMode` | audio | `synthetic` | HLE selftest dispatch |
 | `0xcbe9f02a` | `sceUmdReplacePermit` | umd | `synthetic` | HLE selftest dispatch |
 | `0xcc1d3699` | `sceKernelStopUnloadSelfModule` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0xcc393e48` | `sceNetGetMallocStat` | network | `synthetic` | HLE selftest dispatch |
@@ -889,6 +899,7 @@ a title that translates none has generated code unchanged.
 | `0xe1619d7c` | `sceKernelSysClock2USecWide` | kernel_time | `ppsspp-derived` | registry notes name PPSSPP; PSP-measured cells only: `sceKernelSysClock2USecWide(clock, &usec_low, &usec_high)` clock is 1234567890 microseconds with valid outputs. Returns 0 and writes 1234 seconds and 567890 remaining microseconds (public confirmation in PR #3078) (PSP-KERNEL-MISC-001 `sysclock-wide`) |
 | `0xe162cb14` | `sceNetAdhocctlGetPeerList` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xe175ef66` | `__sceSasGetOutputmode` | audio | `synthetic` | HLE selftest dispatch |
+| `0xe19c97d6` | `sceUtilityNpSigninShutdownStart` | utility | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xe1c93e47` | `sceRtcGetTime64_t` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xe1cd9561` | `__sceSasSetVoicePCM` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xe1ce83a7` | `sceMpegGetAtracAu` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; registry notes name PPSSPP |
@@ -951,6 +962,7 @@ a title that translates none has generated code unchanged.
 | `0xf3370e61` | `sceNetResolverInit` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xf3986382` | `sceKernelReceiveMbxCB` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xf3f76017` | `sceUtilityOskGetStatus` | utility | `synthetic` | HLE selftest dispatch |
+| `0xf3fbc572` | `sceUtilityNpSigninUpdate` | utility | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xf475845d` | `sceKernelStartThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf5478233` | `sceMp3ReleaseMp3Handle` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision; registry notes name PPSSPP |
 | `0xf5ce1134` | `sceUtilityHtmlViewerShutdownStart` | utility | `ppsspp-derived` | registry notes name PPSSPP |
@@ -974,6 +986,7 @@ a title that translates none has generated code unchanged.
 | `0xf9275d98` | `sceKernelLoadModuleBufferUsbWlan` | kernel_module | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xf983b186` | `__sceSasRevVON` | audio | `synthetic` | HLE selftest dispatch |
 | `0xf9d8eb63` | `sceHttpsEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
+| `0xf9e0008c` | `sceUtilityScreenshotShutdownStart` | utility | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xfa324b4e` | `sceNetAdhocGameModeUpdateReplica` | network | `synthetic` | HLE selftest dispatch |
 | `0xfa835cde` | `sceKernelGetTlsAddr` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xfa8a5739` | `sceRegCloseRegistry` | system | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -1076,7 +1089,7 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `sceNetInetSend` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) | Unconnected TCP or UDP without flags. No data leaves the guest. |
 | `sceNetInetSocket` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/states.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP) | IPv4 TCP and UDP only. Descriptors 1 to 255 stay in guest state. |
 | `sceNetInetTerm` | tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): active sceNetInetTerm returns 0 before core Net Term and module unload | clears active Inet state before core Net teardown; early or repeated Term and Term with open sockets or active Resolver or Apctl stop by name; LoadExec clears Inet with the process's core Net and module state |
-| `sceNetInit` | tests/native/hle_thread_selftest.c:test_net_core_without_network PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids) | the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name |
+| `sceNetInit` | tests/native/hle_thread_selftest.c:test_net_core_without_network PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids) | Only the library state and user pool are modelled. No sockets or Net threads are started. PSP-HLE-ADHOCCTL-SWITCH-001 recorded success with WLAN off at priorities 42. Pool placement and argument errors follow PPSSPP. A second Init checks arguments before replacing the pool. Rounding past 4 GB gives NO_MEMORY. Init while Inet is active stops by name. |
 | `sceNetResolverCreate` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; ids count from 1 here, which the recording does not print; the 33rd live resolver stops |
 | `sceNetResolverDelete` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; with an asynchronous lookup not collected it stops |
 | `sceNetResolverInit` | tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): after normal Net/Inet setup, AP Term and a preceding resolver Create/lookup/Stop/Delete, first Init returns 0 and duplicate Init returns 0x80000020 PPSSPP Core/HLE/sceNetResolver.cpp:sceNetResolverInit (cdf563b85c42c275ec2835a0883f48d63a9c9406): Init consults only the initialized flag; equivalence of Init without prior resolver object operations is reference-derived | tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations, and Init after a Term in the same or a later Inet lifetime, are PPSSPP-derived and each logs once; Init outside that stack stops by name |
@@ -1092,9 +1105,9 @@ The sources below apply only to the cases they cover. They do not change the evi
 | `sceNetThreadAbort` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | offline only: no call modelled here waits, so an abort of a live thread returns 0 and ends nothing; with ad hoc play on it stops by name |
 | `sceSslEnd` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (pspssl.h: 0 on success) | PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken |
 | `sceSslInit` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (pspssl.h: 0 on success) | PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken; unloading its module without an End ends the library too (assumed, not measured) |
-| `sceWlanDevIsPowerOn` | docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state) tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on | this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807) |
+| `sceWlanDevIsPowerOn` | docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state) tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on | PSP-KERNEL-SEM-001 covers the wlan-state cell only. In an acceptance-eligible run on one PSP-3000 in game context (boot 84, 0c3cf0da) the two NIDs this handler serves return 1 with the switch on. PSP-HLE-ADHOCCTL-SWITCH-001 also records 1 in XMB context and 0 with the switch off. The profile's wlan_switch overrides the play mode default. Moving the switch during play is not reviewed here (#2807). |
 | `sceWlanGetEtherAddr` | PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on tests/native/hle_thread_selftest.c:test_console_profile_identity | answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured. |
-| `sceWlanGetSwitchState` | docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state) tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on | this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807) |
+| `sceWlanGetSwitchState` | docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state) tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on | PSP-KERNEL-SEM-001 covers the wlan-state cell only. In an acceptance-eligible run on one PSP-3000 in game context (boot 84, 0c3cf0da) the two NIDs this handler serves return 1 with the switch on. PSP-HLE-ADHOCCTL-SWITCH-001 also records 1 in XMB context and 0 with the switch off. The profile's wlan_switch overrides the play mode default. Moving the switch during play is not reviewed here (#2807). |
 
 | Import | Why it stops by name |
 | --- | --- |
