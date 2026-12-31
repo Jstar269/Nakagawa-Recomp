@@ -20476,9 +20476,9 @@ class NativePlayerUiTests(unittest.TestCase):
                     "the page asks for the exported file either way")
                 self.assertIn("pick_file answered", str(run["stdout"]),
                               "the button asked for the picker")
-                # The device test waits for these buttons before each key (#4972).
+                # The device test (PickerTest.java) waits for these buttons before each key (#4972).
                 buttons = re.findall(r"\[PLAYER\] ANDROID_FOCUS (\w+)", str(run["stdout"]))
-                self.assertRegex(" ".join(buttons), r"2003 .*2025 .*4416 .*4417", buttons)
+                self.assertRegex(" ".join(buttons), r"2003 200a 2025 .*4416 .*4417", buttons)
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
