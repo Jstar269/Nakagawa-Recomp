@@ -5788,7 +5788,8 @@ class LinkerSpellingTests(unittest.TestCase):
                      "LINK_MAP=probe.map",
                      "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS); "
                                "echo LINK_MAP_ARG=$(LINK_MAP_ARG); "
-                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS)",
+                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS); "
+                               "echo DARWIN_SOURCE=$(filter -D_DARWIN_C_SOURCE,$(CFLAGS))",
                      "nkprobe"],
                     cwd=ROOT, capture_output=True, text=True, check=False,
                 )
@@ -5804,6 +5805,44 @@ class LinkerSpellingTests(unittest.TestCase):
                     self.assertIn(f"LD_GC_SECTIONS={expected}", lines)
                     self.assertIn(f"LINK_MAP_ARG={link_map}", lines)
                     self.assertIn(f"RUNPATH=-Wl,-rpath,{origin}" if origin else "RUNPATH=", lines)
+                    # Only a build for the Mac itself needs the Darwin declarations back.
+                    define = "-D_DARWIN_C_SOURCE" if origin == "@loader_path" else ""
+                    self.assertIn(f"DARWIN_SOURCE={define}", lines)
+
+    def test_the_vendored_libav_headers_come_before_an_installed_one(self) -> None:
+        """Homebrew's prefix holds FFmpeg's libavutil/ beside the Vulkan headers, so a compile
+        line that names the SDK's folder first takes the wrong libavutil/common.h (#3390)."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is required")
+        with tempfile.TemporaryDirectory(prefix="nakagawa-libav-order-") as temp:
+            root = Path(temp).as_posix()
+            completed = subprocess.run(
+                [make, "--no-print-directory", "-n", "-B", "GAME_NAME=probe", "OS=", "CC=gcc",
+                 f"PYTHON={Path(sys.executable).as_posix()}", f"VULKAN_SDK={root}/sdk",
+                 f"BUILD_ROOT={root}", f"BUILD_DIR={root}", "--eval",
+                 "nk-preprocess-probe: ; $(call VERIFY_PREPROCESS,recomp)", "nk-preprocess-probe",
+                 "runtime-objects", "atrac3p-selftest", "atrac3p-bridge-selftest",
+                 "videocodec-selftest", "hle-thread-selftest-build", "psmf-media-selftest",
+                 "psmf-media-selftest-csc-mutant", "psmf-media-focused-selftest"],
+                cwd=ROOT, capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        vendored, sdk = "-Isrc/rt/atrac3p/libavutil ", f'-I"{root}/sdk/include"'
+        lines = completed.stdout.replace("\\\n", " ").splitlines()
+        for output in ("default_recomp.i", "psmf_media_selftest.exe",
+                       "psmf_media_selftest_csc_mutant.exe", "hle_focus_media_stubs.o",
+                       "psmf_media_focused_selftest.exe"):
+            with self.subTest(output=output):
+                recipes = [line for line in lines if f"-o {root}/{output}" in line]
+                self.assertEqual(len(recipes), 1)
+                recipe = recipes[0]
+                self.assertIn(vendored, recipe)
+                self.assertIn(sdk, recipe)
+                self.assertLess(recipe.index(vendored), recipe.index(sdk))
+        commands = [line for line in lines if vendored in line and sdk in line]
+        self.assertGreater(len(commands), 60)
+        self.assertEqual([line[-120:] for line in commands if line.index(vendored) > line.index(sdk)], [])
 
     def test_the_build_host_is_detected_when_not_given(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")
