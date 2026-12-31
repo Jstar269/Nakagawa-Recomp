@@ -393,6 +393,7 @@ typedef struct {
     /* The package's runtime source commit line for the problem report (#2875), e.g.
      * "<40 hex> (install record)" or "unknown (reason)"; empty when not recorded. */
     char runtime_source[192];
+    char built_with[48];
     NkRuntimePackageStatus status;
     uint64_t last_checked_ms;
     /* Why the package is not usable, as the validator said it (may be empty). */
@@ -3109,6 +3110,9 @@ bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size);
 /* The space the saves in `folder` take, in *bytes: 0 and true when it is missing or holds no
    data. False when a part of them could not be read; *bytes is then what could be. */
 bool player_app_measure_saves(const char *folder, uint64_t *bytes);
+bool player_game_play_time(const GameRecord *game, bool reset, uint64_t *ms);
+bool player_copy_save_size(PlayerApp *worker, int index, PlayerSavesWatch *watch, uint64_t *bytes);
+bool player_copy_sha256(const char *path, char hex[65], PlayerSavesWatch *watch);
 /* Where the Saves page works now (PlayerSavesPlace above). For REFUSED, *code (when given) is
    the record's code; otherwise NULL. */
 PlayerSavesPlace player_app_saves_place(const char **code);
@@ -3855,6 +3859,7 @@ NkRuntimePackageStatus player_runtime_package_status_check(
  * stored at game_index: commit and origin as NkRuntimePackageInfo holds them. Called
  * only after a validation ran; an empty origin (a package from before the record)
  * clears the line. */
+void player_app_package_build(PlayerApp *app, int index, const NkRuntimePackageInfo *info);
 void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int game_index,
                                                          const char *commit,
                                                          const char *origin,

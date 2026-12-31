@@ -168,6 +168,27 @@ typedef struct {
 /* Room for the words a saves action puts before player_state.c's own in the Saves page's status. */
 #define PLAYER_UI_SAVES_STATUS_LEAD_MAX 1024u
 
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done, cancel, percent;
+    PlayerApp *app; /* only the saves walk needs a snapshot */
+    int index;
+    char path[NK_MAX_PATH], digest[65];
+    uint64_t bytes;
+    int64_t image_bytes;
+    bool measured;
+} PlayerCopyJob;
+
+typedef struct {
+    PlayerGameIdentity game;
+    uint64_t played, next_read;
+    char path[NK_MAX_PATH], sha1[41], last_played[32];
+    bool running, open, confirm, unread;
+    char image_size[48], save_size[48], hash[65];
+    const char *note;
+    PlayerCopyJob *job;
+} PlayerCopyPage;
+
 struct PlayerUiNk {
     PlayerOpening opening;
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
@@ -215,6 +236,7 @@ struct PlayerUiNk {
     PlayerCollectionPhase collection_phase;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
     PlayerUiGamePage game_page;
+    PlayerCopyPage copy;
     /* Each sheet can be reached from more than one place. Remember the
        incoming edge until Back, including the control that opened it. */
     PlayerUiGamePage game_parent[PLAYER_UI_GAME_PAGE_COUNT];
@@ -1008,8 +1030,18 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
 
 static void player_ui_remove_sizes_end(PlayerUiNk *player);
 
+static void player_copy_end(PlayerCopyPage *page) {
+    PlayerCopyJob *job = page->job;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+    free(job->app);
+    free(job);
+    page->job = NULL;
+}
+
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
+    if (player->copy.job) player_copy_end(&player->copy);
     if (player->inbox_check.job) {
         /* Bounded: the cancel stops the check's hashing within one read (32 KiB for a
            package file, 1 MiB for a disc member). */
@@ -1145,6 +1177,7 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
     const bool moving = nk_ui_in_motion(player->ui) || player->secret_animating;
     uint32_t wait_ms = (uint32_t)(moving ? floor(wait_s * 1000.0) : ceil(wait_s * 1000.0));
     wait_ms = player_ui_snd0_wait_ms(player->snd0, wait_ms);
+    if (player->copy.job && wait_ms > 100) wait_ms = 100;
     /* Each read serves one disc and is collected on a frame; without this a
        library page filled in one card per idle wake (audit 2026-11-17). */
     return player_ui_art_wait_ms(player->art, wait_ms);
@@ -4287,6 +4320,141 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     } else {
         (void)snprintf(out, cap, NK_UI_STR(ADAPTER_SIZE_GB), (double)bytes / (1024.0 * 1024.0 * 1024.0));
     }
+}
+
+static bool player_copy_progress(void *ctx, uint64_t done, uint64_t total) {
+    PlayerCopyJob *job = ctx;
+    if (total) {
+        int percent = (int)(100.0 * done / total);
+        if (percent != SDL_GetAtomicInt(&job->percent)) SDL_SetAtomicInt(&job->percent, percent);
+    }
+    return !SDL_GetAtomicInt(&job->cancel);
+}
+
+static int SDLCALL player_copy_worker(void *ctx) {
+    PlayerCopyJob *job = ctx;
+    PlayerSavesWatch watch = {.step = player_copy_progress, .context = job};
+    if (job->app) {
+        job->image_bytes = nk_platform_get_file_size(job->path);
+        job->measured = player_copy_save_size(job->app, job->index, &watch, &job->bytes);
+    } else {
+        (void)player_copy_sha256(job->path, job->digest, &watch);
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+static bool player_copy_start(PlayerCopyPage *page, const PlayerApp *app, int index) {
+    PlayerCopyJob *job = calloc(1, sizeof(*job));
+    if (!job) return false;
+    job->index = index;
+    if (app) job->app = player_app_worker_copy(app);
+    memcpy(job->path, page->path, sizeof(job->path));
+    if (!app || job->app) job->thread = SDL_CreateThread(player_copy_worker, NULL, job);
+    if (!job->thread) {
+        free(job->app);
+        free(job);
+        return false;
+    }
+    page->job = job;
+    return true;
+}
+
+/* Back cancels the work. Only collect it once it has stopped, and never
+ * show the result on a later visit or another copy's page. */
+static void player_copy_poll(PlayerCopyPage *page, bool showing) {
+    PlayerCopyJob *job = page->job;
+    if (!showing) {
+        page->open = false;
+        if (job) SDL_SetAtomicInt(&job->cancel, 1);
+    }
+    if (!job || !SDL_GetAtomicInt(&job->done)) return;
+    if (!SDL_GetAtomicInt(&job->cancel)) {
+        if (job->app) {
+            if (job->image_bytes >= 0)
+                player_ui_saves_bytes(page->image_size, sizeof(page->image_size), job->image_bytes);
+            if (job->measured) player_ui_saves_bytes(page->save_size, sizeof(page->save_size), job->bytes);
+        } else if (*job->digest) {
+            memcpy(page->hash, job->digest, sizeof(page->hash));
+        } else {
+            page->note = NK_UI_STR(INPUT_FILES_UNREADABLE);
+        }
+    }
+    player_copy_end(page);
+}
+
+static void player_copy_model(PlayerCopyPage *page, const PlayerApp *app, int index,
+                              PlayerUiTitleModel *model) {
+    const GameRecord *game = &app->games[index];
+    uint64_t now = SDL_GetTicks();
+    const char *path = *game->source_image_path ? game->source_image_path : game->iso_path;
+    if (strcmp(page->game.iso_path, game->iso_path) || strcmp(page->game.disc_id, game->disc_id) ||
+        strcmp(page->path, path) || strcmp(page->sha1, game->content_sha1)) {
+        player_copy_poll(page, false);
+        snprintf(page->path, sizeof(page->path), "%s", path);
+        memcpy(page->sha1, game->content_sha1, sizeof(page->sha1));
+        page->game = player_game_identity(game);
+        page->next_read = 0;
+    }
+    if (!page->next_read || page->running != app->is_game_running ||
+        strcmp(page->last_played, game->last_played) || (app->is_game_running && now >= page->next_read)) {
+        memcpy(page->last_played, game->last_played, sizeof(page->last_played));
+        page->unread = !player_game_play_time(game, false, &page->played);
+        page->next_read = now + 30000;
+        page->running = app->is_game_running;
+    }
+    model->played_ms = page->played;
+    if (model->page != PLAYER_UI_GAME_COPY || (!page->open && page->job)) return;
+    if (!page->open) {
+        page->open = true;
+        page->confirm = false;
+        page->note = NULL;
+        page->hash[0] = page->save_size[0] = page->image_size[0] = 0;
+        (void)player_copy_start(page, app, index);
+    }
+    const PlayerRuntimePackageCacheEntry *entry = &app->runtime_package_cache[index];
+    if (player_runtime_package_cache_entry_is_for(entry, game) && entry->status_valid &&
+        entry->status == NK_RUNTIME_PACKAGE_OK)
+        model->built_with = entry->built_with;
+    model->time_locked = app->is_game_running || app->launch_pending;
+    model->confirm_time = page->confirm;
+    model->image_path = player_game_added_image(game);
+    model->measuring = page->job && page->job->app;
+    model->image_size = model->measuring ? NK_UI_STR(REMOVE_MEASURING) : page->image_size;
+    model->save_size = model->measuring ? NK_UI_STR(REMOVE_MEASURING) : page->save_size;
+    model->copy_note = page->note ? page->note : page->unread ? NK_UI_STR(GAME_TIME_UNREAD) : NULL;
+    model->sha256 = *page->hash ? page->hash : NULL;
+    model->hashing = page->job && !page->job->app;
+    if (model->hashing) model->hash_percent = SDL_GetAtomicInt(&page->job->percent);
+}
+
+static void player_copy_action(PlayerCopyPage *page, const GameRecord *game, PlayerUiAction *action) {
+    switch (action->kind) {
+        case PLAYER_UI_ACTION_GAME_HASH:
+            page->note = player_copy_start(page, NULL, 0) ? NULL : NK_UI_STR(INPUT_FILES_UNREADABLE);
+            break;
+        case PLAYER_UI_ACTION_GAME_CANCEL_HASH:
+            SDL_SetAtomicInt(&page->job->cancel, 1);
+            break;
+        case PLAYER_UI_ACTION_GAME_COPY_HASH:
+            page->note = SDL_SetClipboardText(page->hash) ? NK_UI_STR(GAME_COPIED) :
+                         NK_UI_STR(WIZARD_DISC_BADGE_COPY_FAILED);
+            break;
+        case PLAYER_UI_ACTION_GAME_RESET_TIME:
+            if (!page->confirm) {
+                page->confirm = true;
+                action->kind = PLAYER_UI_ACTION_NONE;
+                return;
+            }
+            if (!player_game_play_time(game, true, &page->played)) {
+                page->note = NK_UI_STR(GAME_TIME_FAILED);
+                page->next_read = 0;
+            }
+            break;
+        default: return;
+    }
+    page->confirm = false;
+    action->kind = PLAYER_UI_ACTION_NONE;
 }
 
 /* Why the game's saves are not listed: the page says the sentence, the log keeps its code. */
@@ -8357,6 +8525,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (restore != 0u) nk_ui_focus_return(player->ui, restore);
     }
     route = nk_ui_router_current(player->router);
+    player_copy_poll(&player->copy, route == PLAYER_UI_ROUTE_TITLE && player->game_page == PLAYER_UI_GAME_COPY);
+    if (route != PLAYER_UI_ROUTE_TITLE) player->copy.next_read = 0;
     const bool love_all_shown = player->love_all_drawn;
     player->love_all_drawn = false;
     player->settings_portrait = nk_ui_page(scale.logical_w, scale.logical_h, nk_ui_text_scale(player->ui)).portrait;
@@ -9080,6 +9250,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.other_disc = (size_t)other;
             }
             model.copy_label = player_app_image_label(app, index);
+            player_copy_model(&player->copy, app, index, &model);
             model.performance = app->settings.performance_mode;
             model.music = player_app_launcher_game_music_on(app);
             player_ui_note_shown(player, (size_t)index);
@@ -9381,6 +9552,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->test_no_start_note = model.recorded_no_start;
 #endif
             action = player_ui_screen_title(player->ui, &model);
+            if (model.page == PLAYER_UI_GAME_COPY) player_copy_action(&player->copy, game, &action);
             if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && other >= 0) {
                 if (app->request_launch) player_app_discard_launch_request(app);
                 player->ace_build.disc_id[0] = '\0';

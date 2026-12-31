@@ -35,6 +35,7 @@
 #ifndef NK_USER_DATA_SCHEMA_H
 #define NK_USER_DATA_SCHEMA_H
 
+#include "nk_input_profile.h"
 #include "nk_json.h"
 #include "nk_platform.h"
 #include "nk_types.h"
@@ -153,6 +154,94 @@ static inline NkResult nk_user_data_prepare_replace(const char *path, long curre
     if (found < 0 || found == current_version) return NK_OK;
     if (found > current_version) return NK_ERROR_NEWER_SCHEMA;
     return nk_user_data_backup_version(path, found) ? NK_OK : NK_ERROR_IO;
+}
+
+/* Local play time belongs to a game, across package rebuilds. A checked image
+ * has the library's SHA-1 as well as its disc ID. Never put a path in the name. */
+static inline bool nk_play_time_path(char path[NK_MAX_PATH], const char *root,
+                                     const char *id, const char *sha1, bool create) {
+    if (!root || !nk_platform_path_is_absolute(root) || !nk_input_profile_disc_id_safe(id) ||
+        (*sha1 && (strlen(sha1) != 40 || sha1[strspn(sha1, "0123456789abcdef")]))) return false;
+    char sep = nk_platform_path_separator();
+    int n = snprintf(path, NK_MAX_PATH, "%s%ctitles", root, sep);
+    if (n <= 0 || n >= NK_MAX_PATH) return false;
+    const char *parts[] = {id, "played"};
+    for (size_t i = 0; i < 2; ++i) {
+        if (create && !nk_platform_mkdir_p_private(path)) return false;
+        uint64_t size;
+        NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+        if (kind != NK_ENTRY_DIRECTORY && kind != NK_ENTRY_MISSING) return false;
+        int added = snprintf(path + n, NK_MAX_PATH - n, "%c%s", sep, parts[i]);
+        if (added <= 0 || added >= NK_MAX_PATH - n) return false;
+        n += added;
+    }
+    int added = snprintf(path + n, NK_MAX_PATH - n, "%s%s.json", *sha1 ? "-" : "", sha1);
+    return added > 0 && added < NK_MAX_PATH - n;
+}
+
+static inline bool nk_play_time_read(const char *path, uint64_t *ms) {
+    *ms = 0;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return nk_platform_path_missing(path);
+    char text[256], error[64];
+    size_t n = fread(text, 1, sizeof(text), file);
+    bool whole = n < sizeof(text) && !ferror(file);
+    fclose(file);
+    if (!whole) return false;
+    NkJsonNode *root = nk_json_parse(text, n, error, sizeof(error));
+    if (!root) return false;
+    int64_t version, value;
+    bool ok = nk_json_get_int64(nk_json_obj_get(root, "schema_version"), &version) &&
+              version == 1 && nk_json_get_int64(nk_json_obj_get(root, "ms"), &value) && value >= 0;
+    nk_json_free(root);
+    if (ok) *ms = (uint64_t)value;
+    return ok;
+}
+
+/* Add only this interval under the lock. A reset or another run may have
+ * changed the total since the last checkpoint. Never replace an unknown file. */
+static inline bool nk_play_time_store(const char *path, uint64_t add, bool reset) {
+    char name[NK_MAX_PATH + 8];
+    NkFileLock lock = {0};
+    snprintf(name, sizeof(name), "%s.lock", path);
+    if (!nk_platform_file_lock_acquire(&lock, name, 0)) return false;
+    uint64_t ms;
+    bool ok = nk_play_time_read(path, &ms) && add <= INT64_MAX - ms;
+    if (ok) {
+        snprintf(name, sizeof(name), "%s.tmp", path);
+        (void)nk_remove_utf8(name);
+        FILE *out = nk_platform_fopen_private(name, "wbx");
+        ok = out && fprintf(out, "{\"schema_version\":1,\"ms\":%llu}\n",
+                            (unsigned long long)(reset ? 0 : ms + add)) > 0 &&
+             nk_platform_sync_file(out);
+        if (out && fclose(out)) ok = false;
+        if (ok) ok = nk_rename_utf8(name, path) == 0;
+        if (!ok && out) (void)nk_remove_utf8(name);
+    }
+    nk_platform_file_lock_release(&lock);
+    return ok;
+}
+
+typedef struct {
+    uint64_t last, pending, retry;
+    bool running;
+} NkPlayTime;
+
+/* Charge the interval to the state at its start. Save on leaving play and
+ * twice a minute so a missed frame at the deadline still leaves time. */
+static inline bool nk_play_time_tick(NkPlayTime *clock, const char *path, uint64_t now,
+                                     bool focused, bool hidden, bool paused) {
+    if (clock->running && now >= clock->last) clock->pending += now - clock->last;
+    clock->last = now;
+    clock->running = focused && !hidden && !paused;
+    if (!clock->pending || (clock->running && clock->pending < 30000) || now < clock->retry)
+        return true;
+    if (!nk_play_time_store(path, clock->pending, false)) {
+        clock->retry = now + 5000;
+        return false;
+    }
+    clock->pending = 0;
+    return true;
 }
 
 #endif /* NK_USER_DATA_SCHEMA_H */

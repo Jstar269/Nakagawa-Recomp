@@ -667,6 +667,12 @@ since its file may hold other bytes now.
 
 ### Title detail (C5, built)
 
+The game page shows time played beside the disc version. Only the focused game counts, outside the pause menu.
+The game saves the total locally every 30 seconds and when play stops. In Options, About this copy shows
+the build version or older source commit, the size of the game's saves and the path and size of the image
+you added. For an Android document it shows the picked name. Calculate SHA-256 reads that image on request.
+The same row shows progress and Cancel, then Copy. Reset play time asks once more before it clears the total.
+
 Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.

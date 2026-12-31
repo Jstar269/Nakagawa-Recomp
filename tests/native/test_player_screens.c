@@ -18841,9 +18841,11 @@ static void test_game_home(void) {
     if (ui) {
         static char dump[CASE_DUMP_CAP];
         set_test_viewport(ui, 1280, 800);
+        m.played_ms = 12000000;
         nk_ui_begin(ui, 0);
         (void)player_ui_screen_title(ui, &m);
         CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) &&
+              strstr(dump, "Played 3 h 20 min") &&
               strstr(dump, "North America") && strstr(dump, "Disc 2.03") &&
               !strstr(dump, game.compatibility_expect), "disc facts come from this copy");
         CHECK(dump_says(dump, "No test for this copy on this version."),
@@ -18865,6 +18867,14 @@ static void test_game_home(void) {
         a = player_ui_screen_title(ui, &m);
         CHECK(end_frame(ui) && a.kind == PLAYER_UI_ACTION_GAME_PAGE &&
               a.choice_index == PLAYER_UI_GAME_OPTIONS, "the pad's west button opens Options");
+        m.page = PLAYER_UI_GAME_COPY;
+        m.played_ms = 120000;
+        nk_ui_begin(ui, 4);
+        (void)player_ui_screen_title(ui, &m);
+        CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) &&
+              strstr(dump, "Game build (Unknown)") && strstr(dump, "Disc image") && strstr(dump, "Played 2 min"),
+              "About names the build and image even when their details are unknown");
+        m.page = PLAYER_UI_GAME_HOME;
         game.primary_action_enabled = false;
         nk_ui_destroy(ui);
     }
@@ -18912,6 +18922,24 @@ static void test_game_home(void) {
     CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SECOND_OPEN, FLOW_CONTROLLER_GAME).kind ==
           PLAYER_UI_ACTION_NONE, "the game cannot edit buttons its build ignores");
     g_older_pad = false;
+    a = activate_title_button(PLAYER_UI_ID_GAME_COPY, &m);
+    CHECK(a.kind == PLAYER_UI_ACTION_GAME_PAGE && a.choice_index == PLAYER_UI_GAME_COPY, "About this copy");
+    m.page = PLAYER_UI_GAME_COPY;
+    m.image_path = "Sample.iso";
+    CHECK(activate_title_button(PLAYER_UI_ID_GAME_HASH, &m).kind == PLAYER_UI_ACTION_GAME_HASH,
+          "SHA-256 starts on request");
+    m.hashing = true;
+    CHECK(activate_title_button(PLAYER_UI_ID_GAME_HASH, &m).kind == PLAYER_UI_ACTION_GAME_CANCEL_HASH,
+          "Cancel during a read");
+    m.hashing = false;
+    m.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    CHECK(activate_title_button(PLAYER_UI_ID_GAME_HASH, &m).kind == PLAYER_UI_ACTION_GAME_COPY_HASH,
+          "Copy the result");
+    CHECK(activate_title_button(PLAYER_UI_ID_GAME_RESET_TIME, &m).kind == PLAYER_UI_ACTION_GAME_RESET_TIME,
+          "Reset this game");
+    m.time_locked = true;
+    CHECK(activate_title_button(PLAYER_UI_ID_GAME_RESET_TIME, &m).kind == PLAYER_UI_ACTION_NONE,
+          "No reset during play");
 }
 
 static void test_screen_actions(void) {
@@ -22569,7 +22597,18 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         if (strstr(shot->name, "-menu")) page.page = PLAYER_UI_GAME_MENU;
         if (strstr(shot->name, "-options")) page.page = PLAYER_UI_GAME_OPTIONS;
         if (strstr(shot->name, "-gallery")) page.page = PLAYER_UI_GAME_PICTURES;
-        if (strstr(shot->name, "-copy")) page.page = PLAYER_UI_GAME_COPY;
+        if (!setup) page.played_ms = 12000000;
+        if (strstr(shot->name, "-copy")) {
+            page.page = PLAYER_UI_GAME_COPY;
+            page.built_with = "v0.1.1-dev-20261229";
+            page.image_path = "Games/Discs/Summer Rally/The Last Set.iso";
+            page.image_size = "824.6 MB";
+            page.save_size = "316 KB";
+            page.hashing = strstr(shot->name, "-progress") != NULL;
+            page.hash_percent = 42;
+            if (!page.hashing)
+                page.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        }
         if (strstr(shot->name, "-busy")) {
             game.primary_action_enabled = false;
             game.primary_action_label = "Setting up";
@@ -22789,6 +22828,12 @@ static int capture_screens(const char *directory) {
         {"game-older-options-phone", 412, 915, 150, 1, false, false},
         {"game-options", 1600, 900, 100, 1, false, false},
         {"game-copy", 1280, 720, 100, 1, false, false},
+        {"game-home-wide", 1280, 800, 100, 1, false, false},
+        {"game-home-handheld", 960, 544, 150, 1, false, false},
+        {"game-copy-wide", 1280, 800, 100, 1, false, false},
+        {"game-copy-handheld", 960, 544, 150, 1, false, false},
+        {"game-copy-progress", 960, 544, 100, 1, false, false},
+        {"game-copy-phone", 412, 915, 150, 1, false, false},
         {"game-gallery", 1280, 720, 100, 1, false, false},
         {"game-phone", 412, 915, 100, 1, false, false},
         {"game-phone-large", 412, 915, 150, 1, false, false},

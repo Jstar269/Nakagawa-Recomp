@@ -4908,6 +4908,19 @@ static bool package_validate_cache(const JsonNode *package,
     return true;
 }
 
+/* Same forms as make_app_icon.read_version: X.Y.Z, -dev or -rc.N. */
+static bool package_build_version(const char *s) {
+    for (int part = 0; part < 3; ++part) {
+        size_t digits = strspn(s, "0123456789");
+        if (!digits || (digits > 1 && *s == '0')) return false;
+        s += digits;
+        if (part < 2 && *s++ != '.') return false;
+    }
+    if (!*s || !strcmp(s, "-dev")) return true;
+    return !strncmp(s, "-rc.", 4) && s[4] >= '1' && s[4] <= '9' &&
+           !s[4 + strspn(s + 4, "0123456789")];
+}
+
 static bool package_validate_contract(const JsonNode *package,
                                       const char *expected_title_id,
                                       uint32_t player_abi_version,
@@ -4930,7 +4943,7 @@ static bool package_validate_contract(const JsonNode *package,
     static const char * const inputs_required[] = {"manifest", "executable", "modules", "psp_header", NULL};
     static const char * const runtime_keys[] = {
         "abi", "abi_version", "abi_header_sha256", "run_entry", "runtime_contract",
-        "runtime_bindings", "required_runtime_bindings", "source_commit", NULL
+        "runtime_bindings", "required_runtime_bindings", "source_commit", "version", "build_date", NULL
     };
     static const char * const runtime_required[] = {
         "abi", "abi_version", "abi_header_sha256", "run_entry", "runtime_contract",
@@ -5073,6 +5086,17 @@ static bool package_validate_contract(const JsonNode *package,
         obj_get(runtime, "required_runtime_bindings")->type != JSON_ARRAY) {
         snprintf(error, error_size, "$.runtime does not match the v1 package schema");
         return false;
+    }
+    if (obj_get(runtime, "version") || obj_get(runtime, "build_date")) {
+        const char *version, *date;
+        if (!package_string(obj_get(runtime, "version"), &version) ||
+            strlen(version) >= sizeof(((NkRuntimePackageInfo *)0)->runtime_version) ||
+            !package_build_version(version) ||
+            !package_string(obj_get(runtime, "build_date"), &date) ||
+            strlen(date) != 8 || strspn(date, "0123456789") != 8) {
+            snprintf(error, error_size, "$.runtime has an invalid build version or date");
+            return false;
+        }
     }
     /* Optional: packages built before #2875 do not record it. */
     if (obj_get(runtime, "source_commit") &&
@@ -6331,7 +6355,14 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     }
     {
         /* Validated by package_validate_contract when present. */
-        const JsonNode *source = obj_get(obj_get(package, "runtime"), "source_commit");
+        const JsonNode *runtime = obj_get(package, "runtime");
+        const JsonNode *source = obj_get(runtime, "source_commit");
+        const char *version, *date;
+        if (package_string(obj_get(runtime, "version"), &version) &&
+            package_string(obj_get(runtime, "build_date"), &date)) {
+            snprintf(resolved_info.runtime_version, sizeof(resolved_info.runtime_version), "%s", version);
+            snprintf(resolved_info.runtime_build_date, sizeof(resolved_info.runtime_build_date), "%s", date);
+        }
         const char *text = NULL;
         if (source) {
             if (package_string(obj_get(source, "commit"), &text)) {

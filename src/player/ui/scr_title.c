@@ -798,6 +798,16 @@ static void game_facts(const PlayerUiTitleModel *m, char *facts, size_t cap) {
     }
     snprintf(facts, cap, "%s%s%s", region ? region : "", region && copy ? " \xC2\xB7 " : "",
              copy ? copy : "");
+    if (m->played_ms) {
+        char played[80];
+        unsigned long long minutes = m->played_ms / 60000;
+        if (minutes >= 60)
+            snprintf(played, sizeof(played), NK_UI_STR(GAME_PLAYED), minutes / 60, minutes % 60);
+        else
+            snprintf(played, sizeof(played), NK_UI_STR(GAME_MINUTES), minutes);
+        size_t used = strlen(facts);
+        snprintf(facts + used, cap - used, "%s%s", used ? " \xC2\xB7 " : "", played);
+    }
 }
 
 static void game_text(NkUi *ui, NkUiId id, const char *s, float room, int size, uint32_t color) {
@@ -1433,6 +1443,43 @@ static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const Nk
             game_text(ui, GAME_ID(55), m->copy_label, room, p->body, theme->muted);
             game_text(ui, GAME_ID(56), game->badge, room, p->body, theme->muted);
             game_text(ui, GAME_ID(57), game->library_status_detail, room, p->body, theme->muted);
+            nk_ui_spacer(ui, GAME_ID(70), sizing_fixed(1), sizing_fixed(p->gap));
+            const char *unknown = NK_UI_STR(WIZARD_DISC_ID_UNKNOWN);
+            if (!m->built_with || !*m->built_with)
+                snprintf(facts, sizeof(facts), NK_UI_STR(ADAPTER_FLOW_PACKAGE_BUILD), unknown);
+            else if (m->built_with[0] != 'v')
+                snprintf(facts, sizeof(facts), NK_UI_STR(ABOUT_SOURCE_COMMIT_FORMAT), m->built_with);
+            else
+                snprintf(facts, sizeof(facts), NK_UI_STR(GAME_BUILT), m->built_with);
+            game_text(ui, GAME_ID(71), facts, room, p->body, theme->paper);
+            snprintf(facts, sizeof(facts), NK_UI_STR(GAME_SAVE_SIZE), safe_text(m->save_size, unknown));
+            game_text(ui, GAME_ID(72), facts, room, p->body, theme->paper);
+            snprintf(facts, sizeof(facts), NK_UI_STR(GAME_IMAGE_SIZE), safe_text(m->image_size, unknown));
+            game_text(ui, GAME_ID(73), facts, room, p->body, theme->paper);
+            NkUiTextStyle path = scr_type(NK_UI_FONT_BODY, p->caption, theme->muted);
+            if (m->image_path && *m->image_path)
+                nk_ui_text(ui, GAME_ID(74), nk_ui_text_break_path(ui, m->image_path, &path, room), &path);
+            nk_ui_spacer(ui, GAME_ID(75), sizing_fixed(1), sizing_fixed(p->gap));
+            if (m->sha256) {
+                game_text(ui, GAME_ID(76), NK_UI_STR(GAME_SHA256), room, p->body, theme->paper);
+                nk_ui_text(ui, GAME_ID(77), nk_ui_text_break_path(ui, m->sha256, &path, room), &path);
+            }
+            if (m->hashing)
+                snprintf(facts, sizeof(facts), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), m->hash_percent);
+            const char *label = m->hashing ? NK_UI_STR(LIBRARY_CANCEL) :
+                                m->sha256 ? NK_UI_STR(DEVLOG_COPY) : NK_UI_STR(GAME_HASH);
+            game_text(ui, GAME_ID(78), m->copy_note, room, p->caption, theme->paper);
+            if (m->image_path && *m->image_path &&
+                scr_row(ui, PLAYER_UI_ID_GAME_HASH, p, label, NULL, m->hashing ? facts : NULL,
+                        room, SCR_VALUE, m->measuring ? NK_UI_BUTTON_DISABLED : 0, SCR_NONE))
+                result.kind = m->hashing ? PLAYER_UI_ACTION_GAME_CANCEL_HASH :
+                              m->sha256 ? PLAYER_UI_ACTION_GAME_COPY_HASH : PLAYER_UI_ACTION_GAME_HASH;
+            if (m->played_ms && !m->time_locked &&
+                scr_row(ui, PLAYER_UI_ID_GAME_RESET_TIME, p,
+                        m->confirm_time ? NK_UI_STR(GAME_CONFIRM_TIME) : NK_UI_STR(GAME_RESET_TIME),
+                        NULL, NULL, room, SCR_VALUE, NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT |
+                        (m->confirm_time ? NK_UI_BUTTON_FINAL : 0), SCR_NONE))
+                result.kind = PLAYER_UI_ACTION_GAME_RESET_TIME;
         }
         nk_ui_end_container(ui);
     }

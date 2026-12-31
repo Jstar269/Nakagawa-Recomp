@@ -250,6 +250,11 @@ directory, so it does not apply to the data root.
 | `cache` | Versioned AOT/native cache key, codegen options, and runtime ABI compatibility decision. |
 | `completion-manifest.json` | Completion marker containing the cache key, the exact title input identity, and SHA-256 for every file retained in the package; written last. |
 
+New packages also record the Nakagawa version in `runtime.version` and the UTC
+build day in `runtime.build_date` (`YYYYMMDD`, from `SOURCE_DATE_EPOCH` when set).
+The pair is optional for older packages. About this copy falls back to the
+recorded source commit when available.
+
 The v3 player package contains the files needed to launch and validate the
 title: its executable, runtime DLLs, generated guest image, declared guest
 modules, runtime data/assets, notices, package/build reports, completion
@@ -894,6 +899,10 @@ version and lets the direct write proceed (`:151-163`). The three readers parse
 the version themselves, so they can still refuse a larger value as newer; the
 ceiling is a bound on the direct writer's probe, not a reader format limit. No
 migration or versioned backup is defined for a version above it.
+
+Play time stays in `<data>/titles/<DISC_ID>/played.json`, or `played-<SHA1>.json`
+for a checked image. Schema 1 stores foreground milliseconds in `ms`. A missing
+file means zero. Neither play nor Reset replaces an unreadable or newer total.
 
 The folders are the per-user ones of [`SETUP.md`](SETUP.md) (on Windows
 `%LOCALAPPDATA%\Nakagawa\data` and `...\config`, plus the saves folder).

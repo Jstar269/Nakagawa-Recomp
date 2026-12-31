@@ -26330,6 +26330,9 @@ static void test_saves_on_a_ready_shared_stick(void) {
     stick_test_path(shared_folder, sizeof(shared_folder), s.paths.stick, "PSP/SAVEDATA");
     assert(strcmp(folder, shared_folder) == 0);
     assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 2u);
+    PlayerSavesWatch size_watch = {0};
+    uint64_t copy_size;
+    assert(player_copy_save_size(app, 0, &size_watch, &copy_size) && copy_size == summary.bytes);
     assert(summary.place == PLAYER_SAVES_SHARED_STICK && summary.unit_count == 2u &&
            summary.shared_count == 1u && summary.unclaimed_count == 1u &&
            summary.problem[0] == '\0' && summary.bytes > summary.own_bytes &&
@@ -37535,6 +37538,109 @@ static void test_images_of_one_disc_id_come_back_one_by_one(PlayerApp *app) {
     versioned_remove(bak);
     memset(app, 0, sizeof(*app));
     printf("[PLAYER_STATE_TEST] images of one disc ID come back one by one PASS\n");
+}
+
+static bool interrupt_copy_hash(void *ctx, uint64_t done, uint64_t total) {
+    assert(done > 0 && done <= total);
+    if (ctx && done == total) {
+        /* Lose the file after the last read but before the result is published. */
+        assert(nk_remove_utf8(ctx) == 0);
+    }
+    return ctx != NULL;
+}
+
+/* Host behaviour from #6221. The clock is synthetic and the hash is the
+ * NIST SHA-256 "abc" example. No guest or disc data. */
+static void test_copy_facts(void) {
+    GameRecord game = {.disc_id = "TEST06221"};
+    char path[NK_MAX_PATH], other[NK_MAX_PATH], hash[65];
+    uint64_t ms;
+    char root[NK_MAX_PATH];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    assert(!nk_play_time_path(path, root, "../test", "", true));
+    assert(!nk_play_time_path(path, "relative", game.disc_id, "", true));
+    assert(!nk_play_time_path(path, root, game.disc_id, "abc", true));
+    assert(nk_play_time_path(path, root, game.disc_id, "", true));
+    assert(player_game_play_time(&game, false, &ms) && ms == 0);
+    NkPlayTime clock = {0};
+    assert(nk_play_time_tick(&clock, path, 1, true, false, false));
+    assert(nk_play_time_tick(&clock, path, 30001, true, false, false));
+    assert(player_game_play_time(&game, false, &ms) && ms == 30000);
+    /* Drop the process between checkpoints. The next one starts from disk. */
+    memset(&clock, 0, sizeof(clock));
+    uint64_t now = 100000;
+    for (int i = 0; i < 3; ++i) {
+        assert(nk_play_time_tick(&clock, path, now, true, false, false));
+        assert(nk_play_time_tick(&clock, path, now + 1234, i != 0, i == 1, i == 2));
+        now += 90000;
+        assert(nk_play_time_tick(&clock, path, now, true, false, false));
+        assert(player_game_play_time(&game, false, &ms) && ms == 30000 + 1234u * (i + 1));
+    }
+    strcpy(game.content_sha1, "0123456789abcdef0123456789abcdef01234567");
+    assert(player_game_play_time(&game, false, &ms) && !ms);
+    game.content_sha1[0] = 0;
+    assert(nk_play_time_path(other, root, "TEST06222", "", true));
+    assert(nk_play_time_store(other, 7, false));
+    assert(player_game_play_time(&game, true, &ms));
+    assert(player_game_play_time(&game, false, &ms) && !ms);
+    assert(nk_play_time_read(other, &ms) && ms == 7);
+    write_text_file(path, "{\"schema_version\":2,\"ms\":1}");
+    assert(!player_game_play_time(&game, true, &ms));
+    assert(nk_user_data_file_version(path, 256) == 2);
+    assert(!nk_play_time_tick(&clock, path, now + 30000, true, false, false));
+    assert(clock.pending == 30000 && nk_user_data_file_version(path, 256) == 2);
+    assert(nk_remove_utf8(path) == 0 && nk_remove_utf8(other) == 0);
+    assert(nk_play_time_tick(&clock, path, now + 35000, true, false, false));
+    assert(player_game_play_time(&game, false, &ms) && ms == 35000);
+    assert(nk_remove_utf8(path) == 0);
+
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    app->games[0] = game;
+    app->game_count = 1;
+    assert(player_app_save_folder(&game, path, sizeof(path)) && nk_platform_mkdir_p(path));
+    stick_test_path(other, sizeof(other), path, "test.bin");
+    write_text_file(other, "abc");
+    PlayerSavesWatch watch = {0};
+    uint64_t bytes;
+    assert(player_copy_save_size(app, 0, &watch, &bytes) && bytes == 3);
+    watch = (PlayerSavesWatch){0};
+    assert(player_copy_sha256(other, hash, &watch));
+    assert(!strcmp(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    char data[8193];
+    memset(data, 'a', sizeof(data) - 1);
+    data[sizeof(data) - 1] = 0;
+    write_text_file(other, data);
+    watch = (PlayerSavesWatch){.step = interrupt_copy_hash};
+    assert(!player_copy_sha256(other, hash, &watch) && watch.stopped && !hash[0]);
+    assert(watch.done > 0 && watch.done < watch.total);
+#ifndef _WIN32
+    /* POSIX lets a file disappear while a reader has it open. */
+    watch = (PlayerSavesWatch){.step = interrupt_copy_hash, .context = other};
+    assert(!player_copy_sha256(other, hash, &watch) && !watch.stopped && !hash[0]);
+#else
+    assert(nk_remove_utf8(other) == 0);
+#endif
+    assert(nk_platform_remove_empty_dir(path));
+    watch = (PlayerSavesWatch){0};
+    assert(!player_copy_sha256(other, hash, &watch) && !hash[0]);
+
+    NkRuntimePackageInfo info = {.runtime_version = "0.1.0", .runtime_build_date = "20261229",
+                                 .runtime_source_origin = "install-record"};
+    player_app_package_build(app, 0, &info);
+    assert(!strcmp(app->runtime_package_cache[0].built_with, "v0.1.0"));
+    strcpy(info.runtime_source_origin, "git");
+    player_app_package_build(app, 0, &info);
+    assert(!strcmp(app->runtime_package_cache[0].built_with, "v0.1.0-20261229"));
+    strcpy(info.runtime_source_origin, "install-record");
+    strcpy(info.runtime_version, "0.1.1-dev");
+    player_app_package_build(app, 0, &info);
+    assert(!strcmp(app->runtime_package_cache[0].built_with, "v0.1.1-dev-20261229"));
+    info.runtime_version[0] = 0;
+    strcpy(info.runtime_source_commit, "0123456789abcdef0123456789abcdef01234567");
+    player_app_package_build(app, 0, &info);
+    assert(!strcmp(app->runtime_package_cache[0].built_with, info.runtime_source_commit));
+    free(app);
 }
 
 static void test_versioned_user_data(void) {
@@ -63491,6 +63597,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_fonts_disc_action(NULL);
     test_disc_font_import_steps();
     test_remove_moved_build_tools();
+    test_copy_facts();
     test_versioned_user_data();
     test_setup_text_by_host();
     test_psn_package_imports_as_its_iso();
@@ -71271,6 +71378,35 @@ static int run_player_state_test(int argc, char **argv) {
         char runtime_source_runtime[512];
         char runtime_source_report[512];
         NkRuntimePackageInfo runtime_source_info;
+        g_fixture_runtime_extra = ",\"version\":\"0.1.1-dev\",\"build_date\":\"20261229\"";
+        write_runtime_package_fixture(validation_root, cached_disc_id,
+                                      "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
+                                      "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
+        assert(nk_launch_validate_runtime_package(validation_root, &game, &runtime_source_info,
+                                                   reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+        assert(!strcmp(runtime_source_info.runtime_version, "0.1.1-dev"));
+        assert(!strcmp(runtime_source_info.runtime_build_date, "20261229"));
+        const char *bad_builds[] = {
+            ",\"version\":\"0.1.1-dev\"",
+            ",\"build_date\":\"20261229\"",
+            ",\"version\":\"bad\",\"build_date\":\"20261229\"",
+            ",\"version\":\"0.1\",\"build_date\":\"20261229\"",
+            ",\"version\":\"01.1.1\",\"build_date\":\"20261229\"",
+            ",\"version\":\"0.1.1-rc.0\",\"build_date\":\"20261229\"",
+            ",\"version\":\"0.1.1-rc.1e\",\"build_date\":\"20261229\"",
+            ",\"version\":\"0.1.12345678901234567890123456789012345678\",\"build_date\":\"20261229\"",
+            ",\"version\":\"0.1.1-dev\",\"build_date\":\"2026122X\"",
+            ",\"version\":\"0.1.1-dev\",\"build_date\":\"2026122\"",
+        };
+        for (size_t i = 0; i < sizeof(bad_builds) / sizeof(bad_builds[0]); ++i) {
+            g_fixture_runtime_extra = bad_builds[i];
+            write_runtime_package_fixture(validation_root, cached_disc_id,
+                                          "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
+                                          "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
+            assert(nk_launch_validate_runtime_package(validation_root, &game, &runtime_source_info,
+                                                       reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_INCOMPATIBLE);
+            assert(strstr(reason, "build version or date"));
+        }
         for (size_t i = 0; i < sizeof(runtime_source_records) / sizeof(runtime_source_records[0]); i++) {
             snprintf(runtime_source_runtime, sizeof(runtime_source_runtime),
                      ",\"source_commit\":%s", runtime_source_records[i]);

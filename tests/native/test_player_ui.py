@@ -3082,6 +3082,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_first_disc_id: str | None = None,
         library_missing_sources: tuple[int, ...] = (),
         library_first_fields: dict[str, object] | None = None,
+        played_ms: int | None = None,
         library_verified_sha1s: tuple[str, ...] = (),
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
@@ -3414,6 +3415,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_first_fields,
                     library_verified_sha1s,
                 )
+            if played_ms is not None:
+                played = data_folder / "titles" / "SCAL00000" / "played.json"
+                played.parent.mkdir(parents=True, exist_ok=True)
+                played.write_text(json.dumps({"schema_version": 1, "ms": played_ms}), encoding="utf-8")
             unlock_queue_file = data_folder / "achievements" / "unlock-queue.bin"
             if saved_unlocks is not None:
                 unlock_queue_file.parent.mkdir(parents=True)
@@ -7727,6 +7732,61 @@ class NativePlayerUiTests(unittest.TestCase):
                               "PAD_DPAD_UP", "PAD_DPAD_UP", "PAD_DPAD_UP", "PAD_DPAD_UP",
                               f"PAD_DOWN_TO={0x2041},3", "PAD_SOUTH", "WAIT_LAID_OUT=5000")
     OPEN_GAME_AND_GO_DOWN = OPEN_GAME_DETAILS_PAD + ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=200",)
+
+    def test_about_this_copy(self) -> None:
+        """#6221. Read the original image, copy its digest, then clear only the timer."""
+        wait = "WAIT_LAID_OUT=5000"
+        options, about, calculate, reset = 0x2040, 0x2042, 0x204C, 0x204D
+
+        def click(button: int) -> tuple[str, ...]:
+            return wait, f"MOUSE_ON={button}", "MOUSE_DOWN", "MOUSE_UP", wait
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "Original.cso"
+            image.write_bytes(b"abc")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            run = self.next_ui_run(
+                "library",
+                (wait, "KEY_RETURN", *click(options), f"KEY_DOWN_TO={about},12", "KEY_RETURN",
+                 wait, wait, f"KEY_DOWN_TO={calculate},4", "KEY_RETURN", wait, wait,
+                 *click(calculate), f"PAD_DOWN_TO={reset},4", "PAD_SOUTH", wait,
+                 self.FINAL_WAIT, "PAD_SOUTH", wait, wait),
+                library_titles=1, library_first_fields={"source_image_path": str(image)},
+                played_ms=12000000, width=1280, height=800, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        frames = [" ".join(line.split()) for line in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.M)]
+        self.assertTrue(any("Played 3 h 20 min" in page and "About this copy" not in page for page in frames))
+        pages = [page for page in frames if "About this copy" in page]
+        ready = next(page for page in pages if "Disc image 3 bytes" in page)
+        self.assertIn("Original.cso", ready)
+        self.assertIn("Saves 0 bytes", ready)
+        self.assertIn("Calculate SHA-256", ready)
+        self.assertNotIn(digest, ready)
+        self.assertTrue(any(digest in page.replace(" ", "") for page in pages))
+        self.assertTrue(any("SHA-256 copied" in page for page in pages))
+        self.assertTrue(any("Set play time to zero?" in page and "Played 3 h 20 min" in page
+                            for page in pages))
+        self.assertNotIn("Played", pages[-1])
+        self.assertNotIn("Reset play time", pages[-1])
+        self.assertIn(digest, pages[-1].replace(" ", ""))
+
+    def test_about_this_copy_phone(self) -> None:
+        """#6221. A touch opens the sheet and starts the check without a keyboard."""
+        wait = "WAIT_LAID_OUT=5000"
+
+        def tap(button: int) -> tuple[str, ...]:
+            return wait, f"MOUSE_ON={button}", "TOUCH_DOWN", "TOUCH_UP", wait
+
+        run = self.next_ui_run(
+            "library", (*tap(0x10000), *tap(0x2040), *tap(0x2042), wait, *tap(0x204C), wait, wait),
+            library_titles=1, width=412, height=915, settings={"text_size": 150},
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ANDROID_HOST": "1"})
+        pages = [" ".join(line.split()) for line in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.M) if "About this copy" in line]
+        self.assertTrue(any("Calculate SHA-256" in page for page in pages))
+        self.assertIn("SCAL00000.iso", pages[-1].replace(" ", ""))
+        self.assertRegex(pages[-1].replace(" ", ""), r"SHA-256[a-f0-9]{64}Copy")
+        self.assertNotIn("Reset play time", pages[-1])
 
     def test_next_ui_up_to_the_first_control_shows_the_games_title(self) -> None:
         """#5337: with a controller alone, a game's page scrolled down to its last controls comes

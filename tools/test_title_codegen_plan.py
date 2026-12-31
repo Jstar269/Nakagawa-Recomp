@@ -1374,7 +1374,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 self.assertIn("ANDROID_SDL3_LIBDIR", str(missing.exception))
                 output = io.StringIO()
                 build_began = time.perf_counter()
-                with contextlib.redirect_stdout(output):
+                with contextlib.redirect_stdout(output), mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "86400"}):
                     package = title_codegen_plan.build_package(
                         self.synthetic,
                         manifest_path=manifest_path,
@@ -1393,6 +1393,9 @@ class TitleCodegenPlanTests(unittest.TestCase):
             # total over what the build took. The line rounds the total to 0.1 s.
             self.assertLessEqual(float(times[2]), build_took + 0.05)
             self.assertEqual(package["executable"]["path"], "libsynthetic.so")
+            from make_app_icon import read_version
+            self.assertEqual(package["runtime"]["version"], read_version())
+            self.assertEqual(package["runtime"]["build_date"], "19700102")
             # #3957 hosted Android run: the notices treat the linked title library as the
             # project's output, which the real notice step then accepts without a third-party record.
             self.assertEqual(notices.call_args.kwargs["project_outputs"], ("libsynthetic.so",))

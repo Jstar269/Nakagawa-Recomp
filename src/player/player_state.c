@@ -606,14 +606,17 @@ void player_app_runtime_package_cache_store(
     /* A stored reason survives a store for the same title; a warm cache hit
      * stores no new reason, and the earlier one still describes the package. */
     char prior_reason[sizeof(entry->reason)] = "";
+    char built_with[sizeof(entry->built_with)] = "";
     char prior_runtime_source[sizeof(entry->runtime_source)] = "";
     if (player_runtime_package_cache_entry_is_for(entry, game)) {
+        memcpy(built_with, entry->built_with, sizeof(built_with));
         snprintf(prior_reason, sizeof(prior_reason), "%s", entry->reason);
         snprintf(prior_runtime_source, sizeof(prior_runtime_source), "%s",
                  entry->runtime_source);
     }
     memset(entry, 0, sizeof(*entry));
     player_runtime_cache_set_game_key(entry, game);
+    memcpy(entry->built_with, built_with, sizeof(built_with));
     snprintf(entry->reason, sizeof(entry->reason), "%s", prior_reason);
     snprintf(entry->runtime_source, sizeof(entry->runtime_source), "%s",
              prior_runtime_source);
@@ -765,6 +768,21 @@ static void player_runtime_source_text(const char *commit, const char *origin,
      * kept to one line here too. */
     for (char *c = out; *c; c++) {
         if ((unsigned char)*c < 0x20u || (unsigned char)*c == 0x7fu) *c = ' ';
+    }
+}
+
+void player_app_package_build(PlayerApp *app, int index, const NkRuntimePackageInfo *info) {
+    if (!app || index < 0 || index >= app->game_count || !info) return;
+    player_app_runtime_package_cache_set_runtime_source(app, index, info->runtime_source_commit,
+        info->runtime_source_origin, info->runtime_source_reason);
+    PlayerRuntimePackageCacheEntry *entry = &app->runtime_package_cache[index];
+    const char *version = info->runtime_version;
+    if (*version) {
+        bool dated = strchr(version, '-') || strcmp(info->runtime_source_origin, "install-record");
+        snprintf(entry->built_with, sizeof(entry->built_with), "v%s%s%s", version,
+                 dated ? "-" : "", dated ? info->runtime_build_date : "");
+    } else {
+        snprintf(entry->built_with, sizeof(entry->built_with), "%s", info->runtime_source_commit);
     }
 }
 
@@ -25497,6 +25515,31 @@ static size_t player_list_save_units(const PlayerApp *app, int game_index, Playe
     return written;
 }
 
+bool player_game_play_time(const GameRecord *game, bool reset, uint64_t *ms) {
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    *ms = 0;
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !nk_play_time_path(path, root, game->disc_id, game->content_sha1, reset)) return false;
+    return reset ? nk_play_time_store(path, 0, true) : nk_play_time_read(path, ms);
+}
+
+bool player_copy_save_size(PlayerApp *worker, int index, PlayerSavesWatch *watch, uint64_t *bytes) {
+    PlayerSaveUnitSummary summary;
+    worker->saves_watch = watch;
+    (void)player_app_list_save_units(worker, index, NULL, 0, &summary);
+    bool ok = false;
+    if (summary.place == PLAYER_SAVES_SHARED_STICK) {
+        *bytes = summary.bytes;
+        ok = !summary.part_unread && !summary.problem[0] && !summary.left_out_own;
+    } else if (summary.place == PLAYER_SAVES_OLD_FOLDER || summary.place == PLAYER_SAVES_MOVING) {
+        char folder[NK_MAX_PATH];
+        ok = player_app_save_folder(&worker->games[index], folder, sizeof(folder)) &&
+             player_saves_measure(worker, folder, bytes);
+    }
+    worker->saves_watch = NULL;
+    return ok && !watch->stopped;
+}
+
 /* ---- How full the shared stick is (#5716) ---- */
 
 #if defined(NK_SAVES_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
@@ -29198,7 +29241,7 @@ static bool player_hash_disc_member(NkIsoReader *reader, const char *member_path
     return ok;
 }
 
-static bool player_hash_stream(FILE *file, char hex[65]) {
+static bool player_hash_stream(FILE *file, char hex[65], PlayerSavesWatch *watch) {
     uint8_t chunk[4096];
     size_t got;
     NkSha256 hash;
@@ -29206,15 +29249,35 @@ static bool player_hash_stream(FILE *file, char hex[65]) {
     nk_sha256_init(&hash);
     bool cancelled;
     while (!(cancelled = nk_title_manifest_thread_cancelled()) &&
-           (got = fread(chunk, 1, sizeof(chunk), file)) > 0) nk_sha256_update(&hash, chunk, got);
-    bool ok = !cancelled && !ferror(file);
+           (got = fread(chunk, 1, sizeof(chunk), file)) > 0) {
+        nk_sha256_update(&hash, chunk, got);
+        if (!player_saves_watch_goes_on(watch, got)) break;
+    }
+    bool ok = !cancelled && !ferror(file) && (!watch || (!watch->stopped && watch->done == watch->total));
     fclose(file);
     if (ok) player_sha256_hex(&hash, hex);
     return ok;
 }
 
 static bool player_hash_file(const char *path, char hex[65]) {
-    return player_hash_stream(nk_fopen_utf8(path, "rb"), hex);
+    return player_hash_stream(nk_fopen_utf8(path, "rb"), hex, NULL);
+}
+
+/* Hash the image the player added, including an Android document. Discard a
+ * partial result, or one for an image replaced while the worker was reading. */
+bool player_copy_sha256(const char *path, char hex[65], PlayerSavesWatch *watch) {
+    uint64_t before[3], after[3];
+    char digest[65];
+    hex[0] = 0;
+    nk_platform_file_change_identity(path, before, before + 1, before + 2);
+    int64_t bytes = nk_platform_get_file_size(path);
+    if (bytes < 0) return false;
+    watch->total = (uint64_t)bytes;
+    if (!player_hash_stream(nk_platform_open_regular_file(path), digest, watch)) return false;
+    nk_platform_file_change_identity(path, after, after + 1, after + 2);
+    if (memcmp(before, after, sizeof(before))) return false;
+    memcpy(hex, digest, sizeof(digest));
+    return true;
 }
 
 /* Schema 1 in tools/stage_runtime_dlls.py. Only plain names beside the player. */
@@ -29319,7 +29382,7 @@ static void runtime_hashes(void *arg) {
         const char *hash = nk_json_get_string(nk_json_obj_get(file, "sha256"));
         char path[NK_MAX_PATH], actual[65];
         if (!player_join_path(path, sizeof(path), check->bin, name) ||
-            !player_hash_stream(nk_platform_open_regular_file(path), actual) ||
+            !player_hash_stream(nk_platform_open_regular_file(path), actual, NULL) ||
             strcmp(actual, hash) != 0) {
             snprintf(check->error, sizeof(check->error),
                      "%s is damaged or can't be read. Install Nakagawa again.", name);

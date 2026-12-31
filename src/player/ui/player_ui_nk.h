@@ -168,6 +168,10 @@ typedef enum {
                                            Enhanced for that game */
     PLAYER_UI_ACTION_GAME_PAGE,
     PLAYER_UI_ACTION_GAME_PICTURE,
+    PLAYER_UI_ACTION_GAME_HASH,
+    PLAYER_UI_ACTION_GAME_CANCEL_HASH,
+    PLAYER_UI_ACTION_GAME_COPY_HASH,
+    PLAYER_UI_ACTION_GAME_RESET_TIME,
     PLAYER_UI_ACTION_ANDROID_NOTE_TOGGLE,
     PLAYER_UI_ACTION_LIBRARY_NOTICE,
     PLAYER_UI_ACTION_LIBRARY_VIEW,
@@ -1770,6 +1774,11 @@ typedef struct {
     int disc_number; /* zero unless both discs are in the library */
     size_t other_disc;
     const char *copy_label;
+    uint64_t played_ms;
+    const char *built_with, *image_path, *image_size, *save_size;
+    const char *sha256, *copy_note;
+    bool hashing, measuring, confirm_time, time_locked;
+    int hash_percent;
     bool performance, music;
     bool skip_android_note, remember_android;
     size_t picture_index;
@@ -2010,6 +2019,8 @@ enum {
     PLAYER_UI_ID_DEVICE_REMEMBER = 0x2049u,
     PLAYER_UI_ID_DEVICE_CONTINUE = 0x204au,
     PLAYER_UI_ID_DEVICE_SHOW = 0x204bu,
+    PLAYER_UI_ID_GAME_HASH = 0x204cu,
+    PLAYER_UI_ID_GAME_RESET_TIME = 0x204du,
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,

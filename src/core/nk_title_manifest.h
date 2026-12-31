@@ -72,6 +72,8 @@ typedef struct {
     bool validation_cache_hit;
     /* SHA-256 of the validated completion manifest bytes. */
     char completion_digest[65];
+    char runtime_version[32];
+    char runtime_build_date[9];
     /* The runtime source commit the package records (#2875): 40 lowercase hex, or empty
      * when the package predates the record or records it as unknown. origin is
      * "install-record", "git", "unknown", or empty when not recorded; reason names why

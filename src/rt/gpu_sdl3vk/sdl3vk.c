@@ -28,6 +28,7 @@
 #include "../osk_overlay.h"
 #include "../dialog_ui.h"   /* DialogHitMap */
 #include "nk_platform.h"
+#include "nk_user_data_schema.h"
 #include "../../core/nk_display_size.h"
 #include "../../core/nk_shared_helpers.h"
 #include "../../ui/nk_ui_text.h"
@@ -4698,6 +4699,10 @@ static bool pad_button_event_is_stale(const SDL_Event *ev) {
                                         ev->gbutton.which);
 }
 
+/* A trip away can start and end within a single event pump. Stop at the
+ * event timestamp and resume only when the window has focus again. */
+static void play_time_sync(bool leaving, uint64_t now);
+
 /* The app went to the background (#360, #3444). Android destroys the window's surface there: pause
  * the guest, audio and clock so nothing keeps running invisibly, and replace the surface once the
  * app returns. The time away begins at the event, but never before the last poll ended, because
@@ -4714,6 +4719,7 @@ static void app_left(uint64_t ns) {
         aim_reset();
         nk_second_stick_state_reset(&s_second_stick);
         s_app_away_since_ns = ns > s_poll_end_ns ? ns : s_poll_end_ns;
+        play_time_sync(true, s_app_away_since_ns / 1000000);
     }
     s_app_background = 1;
     s_surface_lost = 1;
@@ -4857,6 +4863,7 @@ static void poll_input_on_this_stack(void *arg) {
             s_mouse_held = 0;
             nk_second_stick_state_reset(&s_second_stick);
             s_window_unfocused = true;
+            play_time_sync(true, ev.common.timestamp / 1000000);
             focus_pause_event(ev.type);
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
@@ -5117,6 +5124,38 @@ static void poll_input_on_this_stack(void *arg) {
  * system its screen saver and display sleep back, and play takes them again. Checked after every
  * event pump, so a minimise or restore is seen at the next frame; SDL is told only of a change. */
 static int s_play_paused;
+static NkPlayTime s_play_time;
+static char s_play_path[NK_MAX_PATH];
+static bool s_play_checked;
+
+static void play_time_sync(bool leaving, uint64_t now) {
+    if (!s_play_checked && !leaving && s_win) {
+        s_play_checked = true;
+        const char *id = getenv("SR_DISC_ID"), *digest = getenv("SR_DISC_DIGEST");
+        if (id && *id && !nk_input_profile_padscript_active()) {
+            /* nk_launch appends the SHA-1 and CRC after the optional file stamp. */
+            char sha1[41] = "";
+            if (digest && (strlen(digest) == 112 || strlen(digest) == 48))
+                memcpy(sha1, digest + strlen(digest) - 48, 40);
+#ifdef _WIN32
+            const char *root = SDL_getenv("SR_USER_DATA_ROOT"); /* UTF-8 */
+#else
+            const char *root = getenv("SR_USER_DATA_ROOT");
+#endif
+            if (!nk_play_time_path(s_play_path, root, id, sha1, true)) {
+                s_play_path[0] = 0;
+                fprintf(stderr, "Play time could not be saved.\n");
+            }
+        }
+    }
+    if (!s_play_path[0]) return;
+    SDL_WindowFlags flags = s_win ? SDL_GetWindowFlags(s_win) : 0;
+    if (!nk_play_time_tick(&s_play_time, s_play_path, now,
+                           !leaving && !s_window_unfocused && (flags & SDL_WINDOW_INPUT_FOCUS),
+                           sdl3vk_window_minimized() || (flags & SDL_WINDOW_HIDDEN), s_play_paused))
+        fprintf(stderr, "Play time could not be saved.\n");
+}
+
 static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
 
 static int touch_edges(int edges[NK_TOUCH_EDGE_INTS]) {
@@ -5168,6 +5207,7 @@ static void display_awake_on_this_stack(void *arg) {
 
 static void display_awake_sync(void) {
     if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    play_time_sync(false, SDL_GetTicks());
     const int awake = !s_play_paused && !sdl3vk_window_minimized();
 #ifdef SDL_PLATFORM_ANDROID
     int playing = awake && !s_quit_requested;
@@ -8564,6 +8604,10 @@ void sdl3vk_shutdown(void) {
 
 static void shutdown_on_this_stack(void *unused) {
     (void)unused;
+    play_time_sync(true, SDL_GetTicks());
+    memset(&s_play_time, 0, sizeof(s_play_time));
+    s_play_checked = false;
+    s_play_path[0] = 0;
 #ifdef SDL_PLATFORM_ANDROID
     int playing = 0;
     if (s_win) android_play_state(&playing);
