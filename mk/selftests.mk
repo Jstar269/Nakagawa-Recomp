@@ -2783,7 +2783,7 @@ GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_
 gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	$(GPU_GLYPH_BUILD) -o $(BUILD_DIR)/gpu_glyph_selftest.exe
-	@for args in "--scale 4" "--scale 2" "--scale 3" "--scale 1"; do \
+	@for args in "--scale 4" "--scale 2" "--scale 3" "--scale 8" "--scale 1"; do \
 		rc=0; $(BUILD_DIR)/gpu_glyph_selftest.exe $$args || rc=$$?; \
 		if [ $$rc -eq 77 ]; then echo "SKIP gpu-texscale gpu-glyph-selftest $$args (exit 77; the reason is printed above)"; exit 0; \
 		elif [ $$rc -ne 0 ]; then echo "FAIL gpu-glyph-selftest $$args (exit $$rc)"; exit $$rc; fi; \

@@ -1884,7 +1884,7 @@ its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at 
 member that is not a disc ID is skipped.
 
 A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does not name follows the library; its
-`"logic_60": "off"` turns Ace's 60 FPS game logic off, and its `"render_scale"` (1 to 4) is the scale its Enhanced and
+`"logic_60": "off"` turns Ace's 60 FPS game logic off, and its `"render_scale"` (1 to 4, or 8) is the scale its Enhanced and
 Ace sessions draw at in place of the library's (section 10.25; any other value follows the library). After the first successful play with an available Ace package,
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
@@ -2693,10 +2693,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   is optional and an Enhanced part, so an Enhanced or an Ace line may carry it; any other value refuses the whole
   line (`ACE_MODE: refused (bad value)`), and the run is Authentic. The renderer takes it once when it starts
   (`nk_glyph_init`). An authentic run has no valid line with Ace on, so nothing can turn the feature on there,
-  and the unit's own Ace gate keeps it off even if asked (the `glyph-recon-selftest` settings cell). It needs a render scale of 2 to 4, the
-  factor the rebuild is made at (4 is the renderer's largest scale; the rebuild itself is tested up to 6); at 1x
+  and the unit's own Ace gate keeps it off even if asked (the `glyph-recon-selftest` settings cell). It needs a render scale of 2 to 8, the
+  factor the rebuild is made at (8 is the renderer's largest scale); at 1x
   there is nothing to sharpen, a run prints `GLYPHS: idle (render scale <n> leaves nothing to sharpen; it takes 2
-  to 4)`, and the report names `glyphs` unavailable with that reason. A run on the software GE, which has no
+  to 8)`, and the report names `glyphs` unavailable with that reason. A run on the software GE, which has no
   rebuild, names it unavailable at exit (`did not run: its renderer or presenter did not start`). It is not the
   launch line's `text` key, which only sets the on-screen keyboard to the window's resolution; neither reads or
   implies the other. In the player it is the part "Sharp game text" (`"glyphs"`: `on` or `off`) on the library's
@@ -2817,7 +2817,7 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   render scale 1, the mip chain, the two buffer formats, the downsample check, the colour check, the hard-edge check,
   the size check, the smooth blocks, the soft-rectangle rule, a soft-art threshold of 1.0, and a rebuild that fits no
   threshold), and passes only when each fails the cell that names it. `gpu-glyph-selftest` runs the production
-  path on a Vulkan device at render scales 2, 3 and 4, and fails if the renderer runs at another scale than asked:
+  path on a Vulkan device at render scales 2, 3, 4 and 8, and fails if the renderer runs at another scale than asked:
   a 1:1 sprite draws the rebuilt tile, device pixel for pixel, with and without other content beside
   the cell, and without the feature it does not; a page in VRAM, a hard-edged page, a two-colour page, a magnified
   sprite, a rectangle too small and one past the page draw exactly as without the feature and make no image; fade
@@ -3284,7 +3284,10 @@ what the guest draws into, reads or waits for. The code is the comment at `s_ssa
   its `"4"`, which is plain 4x: it launches as 2x at render scale 3x or 4x and the row warns until 4x anyway is
   picked. A launch it lowers prints `[PLAYER] Supersampling 4x runs at 2x at render scale <n>x: 4x anyway is not
   chosen`. `test_ssaa_guard` (`test_player_state`), `test_ssaa_warning_rows` (`test_player_screens`) and
-  `test_next_ui_enhanced_page_warns_for_supersampling_4x_at_4x` (`test_player_ui.py`) pin it.
+  `test_next_ui_enhanced_page_warns_for_supersampling_4x_at_4x` (`test_player_ui.py`) pin it. At 8x (#6385) the
+  same rule holds, but 2x already makes the 8192 x 4352 images that 4x makes at 4x: on an RTX 3080 the drawing of
+  a tennis court in Hot Shots Tennis with full 32-bit colour took 7.5 ms of GPU time at 8x, 16.4 ms with 2x and
+  55 ms with 4x anyway, of the 16.7 ms a frame has at 60 FPS.
 - **How.** It runs the host twin (section 10.11) at the render scale times the factor; the twin keeps the authentic
   colour unless full colour was asked for. At each present the twin is averaged down to the render scale by
   halving blits with linear filtering: one at 2x, two at 4x. Each halving step weighs four samples equally and
@@ -3326,7 +3329,7 @@ what the guest draws into, reads or waits for. The code is the comment at `s_ssa
 - **Cost.** Every render op is drawn a second time, into the twin, at factor x factor times the render scale's
   pixels: 4 times at 2x and 16 times at 4x, plus one or two blits per present. The estimate above, with 16-bit depth, is
   17 MB at render scale 1 and 2x, 64 MB at 1x and 4x, 68 MB and 255 MB at 2x render scale, and 272 MB and 1020 MB at 4x
-  render scale (render scale 4 with 4x makes 8192 x 4352 images).
+  render scale (render scale 4 with 4x makes 8192 x 4352 images). At 8x they are about four times those at 4x.
 - **Stamps.** `ACE_MODE: ssaa <n>` at start; `SSAA: on (<n>x: the twin renders <w>x<h>, ...)` when the twin starts;
   the Ace report's `"ssaa"` (the factor in effect, 1 when unavailable) and `"ssaa_requested"` when the size check
   lowered it; and "2x supersampling" or "4x supersampling" in the pause menu's list of parts. Section 10.4
@@ -3854,7 +3857,7 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   to put a sprite at its far end in a different pixel also stays as drawn. An existing overlap can stay.
   At 2x a triangle ending at 10.5 and a sprite starting there both need sample 10.25 if the triangle
   keeps its edge and the sprite keeps its first readback sample. The software renderer draws at 1x.
-  `sprite-scaled` counts hits in both orders at 1x, 2x, 3x and 4x and scales the ring vertices for 2.5x.
+  `sprite-scaled` counts hits in both orders at 1x, 2x, 3x, 4x and 8x and scales the ring vertices for 2.5x.
 - At the edges of an axis-aligned through-mode primitive (a sprite, or a strip or quad drawn as screen-aligned
   rectangles, flipped or not), no device pixel samples outside the texture range the primitive's 1x pixel centres
   cover. Those centres follow the rasteriser's top-left rule. A device pixel in the outer part of an edge pixel shows

@@ -152,10 +152,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   carries it as `glyphs=on`. It changes the frames the game can read back, so save pictures show the sharp text too,
   and a soft shape drawn like text can get double edges, so it stays off by default
   ([section 11.3.5](ENHANCEMENT_CONTRACT.md#1135-sharp-game-text-glyphs-not-yet-admitted)). It needs an internal
-  resolution of 2x to 4x; at 1x there is nothing to sharpen, and the log says so. There, a small sprite that maps one
+  resolution of 2x or more; at 1x there is nothing to sharpen, and the log says so. There, a small sprite that maps one
   texel to one pixel over a page of anti-aliased text is redrawn from a version of just that rectangle rebuilt at the
   render scale, checked against the game's own bytes. A page with a rebuilt rectangle
-  costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB), taken from the
+  costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB, at 8x 16 MB), taken from the
   same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 rectangles are checked or rebuilt per
   frame, on the game's thread. Text drawn as triangles, or from a page in VRAM, is drawn as the game made it. The
   rules are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
@@ -173,7 +173,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1014-finer-bezier-and-spline-patches).
 - **Supersampling.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Supersampling** (2x, 4x, 4x anyway or Off), for the library or for one game, and the launch line
-  carries it as `ssaa=`. At a render scale of 3x or 4x (the Resolution row's, or the graphics preset's), 4x runs at
+  carries it as `ssaa=`. At a render scale of 3x or more (the Resolution row's, or the graphics preset's), 4x runs at
   2x and the row says why: "About 16 times the graphics work at this resolution; may stutter. Runs at 2x; pick 4x
   anyway." **4x anyway** keeps 4x at any render scale. A settings file from before this choice existed that has 4x
   runs at 2x at those render scales until 4x anyway is picked. It draws every frame at 2 or 4 times the render scale
@@ -181,7 +181,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   its samples, which smooths jagged edges; the frames the game can read back do not change. It costs the GPU 4
   times (2x) or 16 times (4x) the drawing work of the render scale alone, on top of it, and GPU memory for the
   larger images: by the renderer's estimate about 17 MB (2x) or 64 MB (4x) at render scale 1, 68 or 255 MB at 2,
-  and 272 or 1020 MB at 4. At start the renderer checks that the images fit the GPU; when 4x does not, the run
+  and 272 or 1020 MB at 4; at 8, where 2x already draws as much as 4x does at 4, about four times that. At start the renderer checks that the images fit the GPU; when 4x does not, the run
   uses 2x, and when neither does, it runs without supersampling, and the log says why in either case. The rules
   are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1021-supersampling-ssaa).
 - **Full 32-bit colour.** A part of Enhanced and Ace, off for a new library and turned on by the Ultra graphics

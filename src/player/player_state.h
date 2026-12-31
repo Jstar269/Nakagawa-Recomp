@@ -617,7 +617,7 @@ typedef struct {
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
-    int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4, set on
+    int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4 or 8, set on
                                       its page or kept from its pause menu (#3391); 0 follows the
                                       library (player_settings_enhanced_render_scale) */
     PlayerAceOffer ace_offer;
@@ -670,7 +670,7 @@ typedef struct {
 #define PLAYER_SAVE_BACKUP_KEEP_MAX 20
 
 typedef struct {
-    int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p. For Enhanced
+    int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p, 8 = 8x 4K. For Enhanced
                              and Ace sessions: an Authentic one always draws at 1x (#6091) */
     int present_scaling;  /* NK_PRESENT_SCALING_*: how the game window scales its frames */
     bool fullscreen;

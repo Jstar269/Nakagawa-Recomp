@@ -61,6 +61,9 @@ static uint64_t s_cnt_gl_bound, s_cnt_gl_built, s_cnt_gl_kept, s_cnt_gl_stale, s
 /* The render scale is the renderer's, and the tile buffer is sized for its largest. */
 _Static_assert(MAX_SCALE <= NK_GLYPH_MAX_FACTOR, "the glyph rebuild must take every render scale the renderer runs at");
 #define GL_TILE_SIDE (NK_GLYPH_MAX_SIDE * MAX_SCALE)
+/* The largest side of a page's image: every Vulkan device takes it, and a 512-texel page needs it at 8x. */
+#define GL_MAX_DIM 4096
+_Static_assert(512 * MAX_SCALE <= GL_MAX_DIM, "a whole font page must fit its image at every render scale");
 static uint64_t s_cnt_gl_refused[NK_GLYPH_VERDICT_COUNT];
 
 static uint64_t gl_hash_rect(const uint32_t *page, int pw, int x0, int y0, int w, int h) {
@@ -301,7 +304,7 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
         x0 < 0 || y0 < 0 || x0 + w > e->w || y0 + h > e->h)
         return 0;
     const int f = s_scale;
-    if ((e->w > e->h ? e->w : e->h) * f > NK_TEX_SCALE_MAX_DIM) return 0;
+    if ((e->w > e->h ? e->w : e->h) * f > GL_MAX_DIM) return 0;
     NkGlyphSource src = { gl_format_of(s_ge->tex_fmt), is_vram(e->addr), 1 + (int)e->mip.max_level, f };
     /* The rebuilt tile replaces level 0 only. A blend with another level still needs the chain. */
     if (e->mip.max_level && !tex_lod_per_fragment(e->mip.mode)) {

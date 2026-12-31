@@ -63822,10 +63822,11 @@ static int run_player_state_test(int argc, char **argv) {
     player_app_set_resolution_scale(settings, 4);
     player_app_cycle_resolution_scale(settings, -1);
     assert(settings->settings.resolution_scale == 2);
-    /* 8x is no longer offered: the GPU rasterizer caps at 4x, so the setter
-       refuses it instead of letting the UI claim an unsupported preset. */
     player_app_set_resolution_scale(settings, 8);
-    assert(settings->settings.resolution_scale == 2);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 16);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 2);
 
     /* Game-frame scaling (#1129): three modes, cycled in both directions; an unknown value is refused. */
     settings->settings.present_scaling = NK_PRESENT_SCALING_SHARP;
