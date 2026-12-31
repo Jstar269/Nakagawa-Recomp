@@ -2456,6 +2456,8 @@ static void settings_enhanced_row_detail(SettingsEnhancedDetail *detail,
     detail->value = row->value;
     detail->sentence = row->sentence;
     detail->note = row->disabled ? row->disabled_reason : NULL;
+    if (detail->note && detail->sentence && strcmp(detail->note, detail->sentence) == 0)
+        detail->note = NULL;
     detail->tag = row->tag;
     detail->experimental = row->experimental;
     /* Whose value it is; a value the page forces (a dimmed row's Off) is nobody's choice. */

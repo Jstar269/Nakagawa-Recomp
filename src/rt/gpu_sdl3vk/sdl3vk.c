@@ -1511,7 +1511,9 @@ static int hdr_pick(const SurfacePairs *sp, VkExtent2D ext) {
         why = "the display offers no HDR10 format";
     else if (!s_hdr && !(s_hdr = hdr_create(s_pdev, s_dev, s_qfam, error, sizeof error)))
         why = "the HDR pass could not be made";
-    else if (!hdr_resize(s_hdr, ext.width, ext.height)) why = "the HDR images could not be made";
+    else if (!hdr_resize(s_hdr, ext.width, ext.height, s_pdev_api_version >= VK_API_VERSION_1_1
+                         ? sp->pairs[at].format : VK_FORMAT_R32_UINT))
+        why = "the HDR images could not be made";
     if (why && at >= 0) s_hdr_failed = 1;
     if (why && why != s_hdr_why)
         fprintf(stderr, "sdl3vk: HDR is unavailable: %s%s%s; the window shows SDR\n", why,
