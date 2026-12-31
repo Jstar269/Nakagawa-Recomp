@@ -39371,8 +39371,9 @@ static void test_rtc_date_conversions_autotest(void) {
     expect(!strstr(rt_capture_end(), "not PSP-measured"), "the measured DOS answer logs no derived one");
     MEM_W32(RTCT_DATE + 12u, 1u);
     rt_capture_begin();
-    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu &&
-               strstr(rt_capture_end(), "not PSP-measured"),
+    const uint32_t derived = td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u);
+    const char *derived_line = rt_capture_end();
+    expect(derived == 0xffffffffu && strstr(derived_line, "not PSP-measured"),
            "sceRtcGetDosTime says that its answer is derived when only the microsecond is set");
     MEM_W16(RTCT_DATE, 1979u);
     expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 1979");
