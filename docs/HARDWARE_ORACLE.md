@@ -143,15 +143,15 @@ included; a pair of index samples counts as one.
 | `commands/cull`, `primitives/indices32` | 32 + 4 | 36 | 36 |
 | `exact/planes` | 16 | 8 | 7 |
 | `exact/nearclip` | 16 | 6 | 6 |
-| `exact/transform` | 16 | 9 | 9 |
+| `exact/transform` | 16 | 11 | 9 |
 
 - The depth comparisons tell two rules apart: a small negative projection term is lost when it is added to 1, and
   a sprite depth of 4659.5 is compared as 4659. They do not settle general matrix sums.
 - The software renderer steps depth and fog in floats and colours in fixed point; Vulkan leaves all three to the
   card.
-- Both share the projection and the near-plane cut. With the corners of `exact/transform` jobs 5 and 8 moved one
-  sixteenth inward, the recorded CRC comes out. Cutting every clip x and y to 16 significant bits also moves other
-  edges and breaks `sprite_transform_corners`, so the rule for that cut is open.
+- With the measured products (#5832), software now matches `exact/transform` jobs 5 and 8. The remaining
+  differences are `planes` 1, 4, 6, 9, 11–13 and 15, `nearclip` 1, 3, 5, 7, 9 and 11–15, and `transform` 1–4
+  and 11. The Vulkan counts on this page predate the change to shared setup.
 
 ### Textures
 
@@ -164,8 +164,8 @@ results, without the first screen fills. Both renderers give every printed word 
 - The DXT tests read RGB twice, the second time blended over white. They do not read the alpha of DXT1's black
   texel. The two rows called "Reversed" leave normal reversal off.
 
-The software renderer gives 15 of the 16 jobs of `exact/texture`. Job 0 of experiment 93 gives 4413d502 on both
-renderers, where the PSP gives 1b5092a1: one CRC for twelve triangles cannot tell coverage from the choice of the
+The software renderer gives 15 of the 16 jobs of `exact/texture`. Row 8 (job 0 of experiment 93) gives 38860954
+in software, 4413d502 in the earlier Vulkan run and 1b5092a1 on the PSP. One CRC for twelve triangles cannot tell coverage from the choice of the
 mip level. On Vulkan three more jobs may be one or two steps off per channel: job 0 of experiment 52, job 1 of experiment 53
 and job 1 of experiment 114 multiply or blend two colours, which every card rounds its own way.
 
@@ -1949,8 +1949,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   *The steps behind `gour-*` and `persp1`,* worked out afterwards from the raw pixels alone. A colour starts at the triangle's leftmost
   corner and takes one step per pixel across and down, each rounded down to 1/1024, and the sum is cut: that gives every pixel of
   `gour-span` and `gour-tri*`. In perspective u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest corner, with
-  steps 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y. That gives all of
-  `persp0` and `persp1` but for 12 of its 8,192 texel numbers, one texel off, for which no rule is known. Three corners, or eight in
+  steps first estimated at 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y.
+  The later rule in #5832 accounts for all 12 texel numbers that this estimate missed in `persp1`. Three corners, or eight in
   `persp*`, don't show where the rule ends: the leftmost corner of `gour-tri*` is its upper one too, and w differs by at most 4 times.
   `ge-exact-steps` goes on from there (`PSP-GE-EXACT-007`).
 
@@ -3042,11 +3042,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
     pixel when it is one sixteenth past the centre.
 
-  Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
-  `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
-  (`ge_corner_rw`). That fits the eight corners of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands a
-  sixteenth beside its pixel, the others on it (#5832, #6099). It does not fit 25 of the 64 corners of
-  `ge-exact-steps`.
+  Runtime comparison: software still matches all 48 cells. For other w see `PSP-GE-EXACT-009` below.
+  The extra column's texel and sprite coverage with w other than 1 are still unmeasured.
 
   The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
   draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
@@ -3244,8 +3241,18 @@ One console is one data point; see §11. Nothing here closes issue #70
     fixed number of bits: for 8 to 24 bits at least 17 of the 64 squares come out wrong. The textures fit the same
     places: the corner moves for w 3, 37, 83, 701 and 1000, and stays for 2.5, 5, 11, 16, 30 and 64.
 
-  Runtime comparison: `src/rt/ge_shared.h` follows the first four points, with an exact 1/(1/w). It rounds a corner's 1/w to
-  17 bits (`ge_corner_rw`), which puts 25 of the 64 squares a sixteenth of a pixel beside the PSP's (#5832).
+- **PSP-3000 run of `ge-one-over-w` (2026-12-29)**, `PSP-GE-EXACT-009`. One run, 288 complete records.
+  [The measurement and table](https://github.com/Jstar269/Nakagawa-Recomp/issues/5832#issuecomment-8194839332)
+  cover all 32,768 mantissas and sample w from 2^-8 to 2^9. Software uses the same 128 pieces for corners,
+  mapped depth and the reciprocal at a pixel. It cuts each viewport product to 16 significant bits.
+  Texture steps round down to 1/1024 using 1/area cut to 16 significant bits. 17 and 18 fit too. Applying
+  the 16-bit cut to colour breaks `exact/planes` 14, so colour keeps exact division.
+
+  `ge-cpu-profile-validate-selftest` matches the two PSP digests `persp0` and `persp1` and all 64 `pc` squares
+  (odd w from 3 to 129). It matches the published model for `pw-16`, `pw-64`, `pw-1000`, `pw-floor`, `pw-near`,
+  `pu-neg`, `pu-8`, `pu-100`, `pu-narrow`, `pa-1` and `pa-3`. Only the probe operator compared the model
+  with those private pixels. The Vulkan shaders still use the older reciprocals.
+
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
   done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered

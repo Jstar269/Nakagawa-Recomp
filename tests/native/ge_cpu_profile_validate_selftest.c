@@ -3535,8 +3535,7 @@ static void test_ge_sprite_huge(void) {
 }
 
 /* What a PSP interpolates over a triangle and along a line (#6099): the raw pictures of PSP-GE-EXACT-006, drawn from the
- * probe's own vertices. A picture's FNV-1a 64 digest, a pixel's red, green and blue a step, must be the PSP's. In persp1
- * twelve of the 8,192 texel numbers are known to be one off; a listed one that comes right fails the test. */
+ * probe's own vertices. Each step of the FNV-1a 64 digest takes one pixel's red, green and blue. */
 #define IP_TEX 0x08600000u
 static uint32_t *s_ip_v;
 static uint32_t s_ip_n;
@@ -3565,11 +3564,11 @@ static uint64_t ip_digest(uint32_t w, uint32_t y0, uint32_t y1) {
         for (uint32_t x = 0; x < w; x++) d = (d ^ (fb[y * 512u + x] & 0xFFFFFFu)) * 0x100000001B3ull;
     return d;
 }
-static void ip_check(const char *what, uint32_t w, uint32_t y0, uint32_t y1, uint64_t psp) {
+static void ip_check(const char *what, uint32_t w, uint32_t y0, uint32_t y1, uint64_t expected) {
     const uint64_t d = ip_digest(w, y0, y1);
     char text[128];
-    snprintf(text, sizeof text, "%s: digest %016" PRIx64 ", a PSP's is %016" PRIx64, what, d, psp);
-    expect(d == psp, "interpolation_psp", text);
+    snprintf(text, sizeof text, "%s: digest %016" PRIx64 ", expected %016" PRIx64, what, d, expected);
+    expect(d == expected, "interpolation_psp", text);
 }
 /* Transform mode over the 256 x 256 picture, clip w = view z (the probe's gq_transform). */
 static void ip_transform(void) {
@@ -3583,6 +3582,71 @@ static void ip_transform(void) {
 static void ip_run(void) {
     W(0x0F, 0u); W(0x0C, 0u);
     expect(ge_run_list(LIST_WIDE, 0) == 0, "interpolation_psp", "a list did not reach END");
+}
+/* PSP-GE-EXACT-009 (#5832, comment 8194839332). Hash the published results in mantissa order.
+ * Also exercise the discarded eight bits and both ends of the measured exponent range. */
+static void test_ge_reciprocal(void) {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    unsigned low = 0, high = 0, fractional = 0;
+    for (unsigned m = 32768; m < 65536; m++) {
+        const float w = (float)m / 32768, rw = ge_corner_rw(w);
+        hash = (hash ^ (unsigned)(rw * 65536)) * 0x100000001B3ull;
+        fractional += rw * 65536 != truncf(rw * 65536);
+        low += ge_corner_rw((w + 255 * 0x1p-23f) / 256) != rw * 256;
+        high += ge_corner_rw(w * 256) != rw / 256;
+    }
+    expect(hash == 0xC5FF6D4A8E7F0D33ull, "reciprocal", "32768 PSP values");
+    expect(!fractional, "reciprocal", "whole mantissas");
+    expect(!low, "reciprocal", "cut w before lookup");
+    expect(!high, "reciprocal", "scale by exponent");
+    expect(ge_corner_rw(512) == 1.0f / 512, "reciprocal", "power of two");
+    expect(ge_mapped_depth(1, 5, 32768, 0) == 6553.625f, "reciprocal", "depth uses the table");
+    expect(ge_mapped_depth(32771, 3, 2, 0) == 21846.5f, "reciprocal", "cut before float rounding");
+    expect(ge_mapped_depth(32771.0f / 16384, 5, 240, 0) == 96.005859375f,
+           "reciprocal", "cut before scaling");
+    expect(ge_mapped_depth(36761.0f / 65536, 1, 61441.0f / 256, 0) == 134.62109375f,
+           "reciprocal", "cut the scale product before float rounding");
+
+    /* Synthetic boundaries from the same rule. Without the first cut x reaches 31.5.
+     * Rounding the second product to float before cutting puts y at 22.5. */
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04100000u);
+    ip_begin();
+    ip_transform();
+    W(0x42, f24(240)); W(0x43, f24(61446.0f / 256));
+    W(0x4C, (2048u - 160u) << 4); W(0x4D, (2048u - 160u) << 4);
+    for (unsigned k = 0; k < 4; k++)
+        ip_vert(0, 0, 0xFFFFFFFFu, k & 1 ? 0 : -35089.0f * 5 / 65536, k & 2 ? 0 : -37543.0f * 5 / 65536, 5);
+    ip_prim(4u, 0);
+    ip_run();
+    expect(!fb[23 * 512 + 31], "reciprocal", "x product");
+    expect(!fb[22 * 512 + 32], "reciprocal", "y product");
+    expect((fb[23 * 512 + 32] & 0xFFFFFFu) == 0xFFFFFFu, "reciprocal", "inside both edges");
+
+    /* PSP-GE-EXACT-007 pc, probe_ge_sample.c gx_run. Only these squares light the first pixel. */
+    static const unsigned lit[] = { 5, 11, 15, 29, 43, 53, 59, 71, 95, 105, 109, 111, 113 };
+    ip_begin();
+    ip_transform();
+    for (unsigned i = 0; i < 64; i++) {
+        const float w = (float)(2 * i + 3);
+        for (unsigned k = 0; k < 4; k++) {
+            const float x = (float)(i % 8 * 8) + (k & 1 ? 5.75f : 2.5f);
+            const float y = (float)(i / 8 * 8) + (k & 2 ? 5.75f : 2.5f);
+            ip_vert(0, 0, 0xFFFFFFFFu, (x / 128 - 1) * w, (y / 128 - 1) * w, w);
+        }
+        ip_prim(4u, i * 4);
+    }
+    ip_run();
+    for (unsigned i = 0; i < 64; i++) {
+        const unsigned w = 2 * i + 3, at = (i / 8 * 8 + 2) * 512 + i % 8 * 8 + 2;
+        int stays = 0;
+        for (unsigned j = 0; j < sizeof lit / sizeof lit[0]; j++) stays |= w == lit[j];
+        char what[32];
+        snprintf(what, sizeof what, "pc w=%u", w);
+        const uint32_t edge = stays ? 0xFFFFFFu : 0u;
+        expect((fb[at] & 0xFFFFFFu) == edge && (fb[at + 1] & 0xFFFFFFu) == edge &&
+               (fb[at + 512] & 0xFFFFFFu) == edge && (fb[at + 513] & 0xFFFFFFu) == 0xFFFFFFu,
+               "reciprocal", what);
+    }
 }
 static void test_ge_interpolation_psp(void) {
     static const float width[6] = { 256.0f, 255.0f, 100.0f, 37.0f, 200.5f, 3.0f };
@@ -3628,28 +3692,39 @@ static void test_ge_interpolation_psp(void) {
     ip_run();
     ip_check("a ramp whose w goes from 1 to 4", 256u, 0u, 1u, ramp[0]);
 
-    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX), *fb = (uint32_t *)SR_HOST(0x04100000u);
+    /* persp0 and persp1 are PSP digests. The other eleven are model digests from #5832's
+     * measured rules and the PSP-GE-EXACT-007 inputs in gx_run. The raw pictures are private. */
+    static const struct { const char *name; float w[4], u0, u1, v0, v1; uint64_t digest; } cells[] = {
+        { "persp0", { 1, 4, 1, 4 }, 0, 1, 0, 1, 0xB36C2F585C8535A5ull },
+        { "persp1", { 1, 2.5f, 3, 1.25f }, 0, 1, 0, 1, 0x70F0F623E6BFDD08ull },
+        { "pw-16", { 1, 16, 11, 5 }, 0, 1, 0, 1, 0xE5918766E87B4A2Dull },
+        { "pw-64", { 1, 64, 37, 11 }, 0, 1, 0, 1, 0xDF7473D0A02A59A5ull },
+        { "pw-1000", { 1, 1000, 701, 83 }, 0, 1, 0, 1, 0x07B877DEA9CE5E96ull },
+        { "pw-floor", { 30, 30, 1, 1 }, 0, 1, 0, 1, 0xA22DC1CF8AAE77D1ull },
+        { "pw-near", { 0.015625f, 0.0390625f, 0.046875f, 0.01953125f }, 0, 1, 0, 1, 0x70F0F623E6BFDD08ull },
+        { "pu-neg", { 1, 2.5f, 3, 1.25f }, -1, 1, -0.75f, 0.5f, 0xE10998D7C0393642ull },
+        { "pu-8", { 1, 2.5f, 3, 1.25f }, 0, 8, 0, 3, 0x642C21113124BFF6ull },
+        { "pu-100", { 1, 2.5f, 3, 1.25f }, 100, 101, 0, 100, 0xDAD584EC9BC2BEF3ull },
+        { "pu-narrow", { 1, 2.5f, 3, 1.25f }, 5.25f, 5.75f, 0.5f, 0.75f, 0x8B9E25896DA83DD2ull },
+        { "pa-1", { 1, 1, 1, 1 }, 0, 0.7f, 0.1f, 0.9f, 0x54AA9A9243427E25ull },
+        { "pa-3", { 3, 3, 3, 3 }, 0, 0.7f, 0.1f, 0.9f, 0x19C20E8582C7D825ull },
+    };
+    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX);
     for (uint32_t i = 0; i < 256u * 256u; i++) tex[i] = 0xFF000000u | i;     /* red and green name the texel */
-    for (uint32_t i = 0; i < 2u; i++) {
-        static const float w[2][4] = { { 1.0f, 4.0f, 1.0f, 4.0f }, { 1.0f, 2.5f, 3.0f, 1.25f } };
-        /* x, y, and what ge.c's texel number is over a PSP's, in the picture's units. */
-        static const struct { uint8_t x, y; int16_t over; } known[12] = {
-            { 62, 1, 1 }, { 46, 3, 1 }, { 52, 4, -256 }, { 24, 12, 256 }, { 48, 16, -256 }, { 42, 34, -256 },
-            { 33, 35, -1 }, { 51, 36, -256 }, { 0, 39, -256 }, { 38, 42, -1 }, { 36, 47, -1 }, { 3, 52, -256 } };
+    for (uint32_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
         ip_begin();
         W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xA0, IP_TEX & 0x00FFFFFFu);
-        W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u);
+        W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, i < 2 ? 0x101u : 0u); W(0xC8, 0u);
         W(0xC9, 0x103u); W(0xCB, 0u); W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u); W(0x50, 0u);
         ip_transform();
         for (uint32_t k = 0; k < 4u; k++) {
-            const float z = w[i][k], x = k & 1u ? 64.0f : 0.0f, y = k & 2u ? 64.0f : 0.0f;
-            ip_vert(k & 1u ? 1.0f : 0.0f, k & 2u ? 1.0f : 0.0f, 0xFFFFFFFFu, (x / 128.0f - 1.0f) * z, (y / 128.0f - 1.0f) * z, z);
+            const float z = cells[i].w[k], x = k & 1u ? 64.0f : 0.0f, y = k & 2u ? 64.0f : 0.0f;
+            ip_vert(k & 1u ? cells[i].u1 : cells[i].u0, k & 2u ? cells[i].v1 : cells[i].v0,
+                    0xFFFFFFFFu, (x / 128 - 1) * z, (y / 128 - 1) * z, z);
         }
         ip_prim(4u, 0u);
         ip_run();
-        for (uint32_t k = 0; i && k < 12u; k++) fb[known[k].y * 512u + known[k].x] -= (uint32_t)known[k].over;
-        ip_check(i ? "a texture in perspective, w 1, 2.5, 3 and 1.25, but for the 12 known texels" : "a texture in perspective, w 1 and 4",
-                 64u, 0u, 64u, i ? 0x70F0F623E6BFDD08ull : 0xB36C2F585C8535A5ull);
+        ip_check(cells[i].name, 64u, 0u, 64u, cells[i].digest);
     }
 }
 
@@ -9716,6 +9791,7 @@ int main(int argc, char **argv) {
     test_ge_sprite_huge();
     test_ge_wide_rgb_clear();
     test_ge_texcache_counts();
+    test_ge_reciprocal();
     test_ge_interpolation_psp();
     test_ge_interpolation_outside();
     test_ge_bilinear_psp();
