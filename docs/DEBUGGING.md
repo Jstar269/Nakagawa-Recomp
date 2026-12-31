@@ -972,6 +972,18 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_NAN_TRAP_LIMIT=N` | Report limit for the `SR_NAN_TRAP` build option below (default 20; `0` silences it). Only has an effect in a package built with `make NAN_TRAP=1` |
 | `SR_NAN_TRAP_CONTEXT=1` | After each `NAN_TRAP` line, a `NAN_TRAP_CTX` line with `ra`, `v0`, `a0`..`a3`, `t0`, `s0`, `s1` and `f12`, then one line per readable 16-byte span behind `v0` and `a0`..`a3` (four floats), so an origin instruction's inputs in guest memory can be read without editing generated code. Same build requirement as the limit. |
 
+### Which movie stores skip the renderer? (#6293)
+
+With `SR_GPU_STATS=1`, the `GEGPU stores` line counts aligned VRAM words that skipped both write hooks
+(`direct_words`). A `clean` page has no cached texture. On a `quiet` page all cached textures are already
+invalid. Neither kind can take the shortcut while a colour or depth buffer covers the page, a draw is
+queued, or Ace is on. The first store after a texture upload checks the page again. `scan_skipped` counts
+write notices that reached the renderer but skipped its texture scan, including bulk writes.
+
+For the device comparison, repeat the opening movie of Hot Shots Tennis: Get a Grip on the Retroid
+Pocket Duo at Authentic 1x without input. Use three 15-second starts with logging off. Compare main
+thread time in the VRAM helpers per second with the original 340 ms. The target is at most 170 ms.
+
 ### Does a title enable mipmapping? (issue #1373)
 
 The GE prints one line, with no environment variable, at the first textured draw made with mip

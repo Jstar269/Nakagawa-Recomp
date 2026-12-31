@@ -942,7 +942,7 @@ static unsigned long s_cnt_tnl_prims, s_cnt_tnl_tris;
 static TexEnt  s_tex[MAX_TEX];
 static int     s_tex_n = 0;
 
-/* CPU-store page index (#282). hook_vram_dirty runs for every guest store into VRAM, and
+/* CPU-store page index (#282). hook_vram_dirty used to run for every guest store into VRAM, and
  * comparing each store with every cache entry was the largest single host cost of titles whose
  * CPU writes VRAM. Two facts about 4 KiB pages of the canonical physical space SR_PHYS covers
  * let a store skip that scan:
@@ -1346,6 +1346,7 @@ static void tex_invalidate_span(uint64_t a0, uint64_t a1) {
 }
 static uint64_t s_cnt_tex_clean_skips = 0;   /* CPU stores that skipped the texture scan (#282): */
 static uint64_t s_cnt_tex_quiet_skips = 0;   /* clean pages, and quiet pages */
+static uint64_t s_cnt_word_clean, s_cnt_word_quiet;   /* VRAM words that skipped both hooks */
 static uint64_t s_cnt_shadow_checks = 0, s_cnt_shadow_hits = 0, s_cnt_shadow_misses = 0;
 static uint64_t s_cnt_shadow_bytes = 0, s_cnt_shadow_avoided = 0, s_cnt_shadow_required = 0;
 static GeGpuReplayStats s_replay_stats;
@@ -4836,6 +4837,9 @@ static void stats_emit(int final) {
             (unsigned long long)s_cnt_shadow_avoided, (unsigned long long)s_cnt_shadow_required,
             s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
             (unsigned long long)sr_movie_dropped(), final);
+    fprintf(stderr, "GEGPU stores: scan_skipped[clean=%llu quiet=%llu] direct_words[clean=%llu quiet=%llu] final=%d\n",
+            (unsigned long long)s_cnt_tex_clean_skips, (unsigned long long)s_cnt_tex_quiet_skips,
+            (unsigned long long)s_cnt_word_clean, (unsigned long long)s_cnt_word_quiet, final);
     char depth[512];
     if (depth_readbacks_line(depth, sizeof depth)) fprintf(stderr, "%s final=%d\n", depth, final);
     if (s_stats_texcache) {
@@ -14186,6 +14190,23 @@ static int hook_point(const GeVtx *A, int persp) {
 
 /* ---- CPU writes: invalidate overlapping textures; merge bytes into overlapping targets ---- */
 
+/* Use the live indices. A new slot, upload or revalidation must affect the very next word. */
+static int hook_vram_word_direct(uint32_t addr) {
+    if (!s_ready || s_nbatch || g_ace_on) return 0;
+    vram_pages_check("a word store");
+    if (s_vram_page[vram_off(addr) >> VRAM_PAGE_SHIFT]) return 0;
+    const uint32_t page = addr >> TEX_CLEAN_PAGE_SHIFT;
+    if (tex_clean_pages(page, page)) {
+        tex_pages_check(page, page, 1);
+        s_cnt_word_clean++;
+    } else if (s_tex_quiet[page] == s_tex_valid_gen) {
+        tex_pages_check(page, page, 0);
+        s_tmpl_ok = 0;
+        s_cnt_word_quiet++;
+    } else return 0;
+    return 1;
+}
+
 static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return;
     /* CPU HLE calls may use any PSP address alias (KSEG mirrors for RAM or the
@@ -15020,7 +15041,7 @@ static const GeGpuHooks k_hooks = {
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
     hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
     hook_depth_written,
-    hook_ram_prepare, hook_ram_release,
+    hook_ram_prepare, hook_ram_release, hook_vram_word_direct,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render

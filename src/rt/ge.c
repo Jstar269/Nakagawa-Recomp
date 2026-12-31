@@ -1710,6 +1710,22 @@ static void ge_note_scanout_draw(void) {
     ge_note_scanout_cpu_write(SR_PHYS(ge.fbp), 1u);
 }
 
+static void ge_watch_store(uint32_t canonical, uint32_t width) {
+    if (s_scanout_cpu_watch.first && !s_scanout_cpu_watch.written && !s_ge_capture_own_store)
+        ge_note_scanout_cpu_write(canonical, width);
+}
+
+int sr_ge_vram_store_word(uint32_t addr, uint32_t value) {
+    /* Check ownership before reading any state the GE thread can change. */
+    if (g_ge_thread_busy || g_ge_capture_active || s_texcache_vram) return 0;
+    const uint32_t canonical = sr_vram_cpu_address(addr);
+    if (ge_zbuf_range_overlaps(canonical, 4u)) return 0;
+    if (s_gpu && (!s_gpu->vram_word_direct || !s_gpu->vram_word_direct(canonical))) return 0;
+    memcpy(SR_HOST_LINEAR(canonical), &value, sizeof value);
+    ge_watch_store(canonical, 4u);
+    return 1;
+}
+
 void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width) {
     ge_thread_gate(GE_THREAD_WAIT_VRAM_WRITE);
     uint32_t canonical = sr_vram_cpu_aperture(physical_addr)
@@ -1720,8 +1736,7 @@ void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width) {
     }
     if (g_ge_capture_active && !s_ge_capture_own_store)
         ge_capture_note_cpu_vram_store(physical_addr, width);
-    if (s_scanout_cpu_watch.first && !s_scanout_cpu_watch.written && !s_ge_capture_own_store)
-        ge_note_scanout_cpu_write(canonical, width);
+    ge_watch_store(canonical, width);
     sr_gpu_vram_dirty(physical_addr, width);
     ge_set_vram_read_pending(ge_vram_pending_now());
 }

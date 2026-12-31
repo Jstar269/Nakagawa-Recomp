@@ -1076,6 +1076,8 @@ typedef struct GeGpuHooks {
      * be written back. A backend that never sets the span may leave both NULL. */
     int  (*ram_prepare)(uint32_t addr, uint32_t bytes);
     int  (*ram_release)(void);
+    /* 1 if an aligned word at this canonical address needs neither write hook. */
+    int  (*vram_word_direct)(uint32_t addr);
 } GeGpuHooks;
 
 /* The span of physical RAM addresses [lo, hi) that holds a backend's colour targets in main RAM:

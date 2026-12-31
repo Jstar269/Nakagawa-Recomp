@@ -470,6 +470,8 @@ extern volatile int g_sr_vram_read_pending;
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width);
 void sr_ge_vram_write_prepare(uint32_t physical_addr, uint32_t width);
 void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width);
+/* Standalone CPU tests link just the checked accessors, without ge.c. */
+int sr_ge_vram_store_word(uint32_t addr, uint32_t value) __attribute__((weak));
 /* Watch CPU stores in the visible rows of one validated GPU scanout.
  * first/end are canonical VRAM addresses, end exclusive. Zero disables it.
  * Rearming after an accepted present clears the previous write indication. */
@@ -1111,8 +1113,8 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
 #endif
 
 /* The accessors guest code calls on every load and store. Main RAM with no store
- * instrumentation armed is a plain host access, small enough to inline; everything else
- * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
+ * instrumentation armed is a plain host access. The GE can also accept an aligned
+ * VRAM word directly. All other accesses take the *_slow body. */
 static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
 /* No store instrument armed: one load of their armed word (debug.h, #3978). */
 static inline int sr_store_plain(void) {
@@ -1146,6 +1148,9 @@ static inline void sr_w16_pc(uint32_t a, uint16_t v, uint32_t pc) {
 static inline void sr_w32_pc(uint32_t a, uint32_t v, uint32_t pc) {
     const uint32_t o = sr_ram_offset(a);
     if (__builtin_expect(o <= SR_GUEST_RAM_SIZE - 4u && sr_store_plain(), 1)) { memcpy(g_mem + o, &v, 4); return; }
+    /* All four views preserve the low five bits, so an aligned word stays in one page. */
+    if (sr_vram_cpu_aperture(a) && !(a & 3u) && sr_store_plain() &&
+        sr_ge_vram_store_word && sr_ge_vram_store_word(a, v)) return;
     sr_w32_pc_slow(a, v, pc);
 }
 static inline void sr_w8 (uint32_t a, uint8_t v) { sr_w8_pc(a, v, 0); }
