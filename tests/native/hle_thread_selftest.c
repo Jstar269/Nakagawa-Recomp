@@ -69,6 +69,7 @@ static void *run_end_mmcss_set(unsigned long *error);
 static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #define SCHED_MMCSS_SET run_end_mmcss_set
 #define SCHED_MMCSS_REVERT run_end_mmcss_revert
+#define SCHED_MMCSS_CPU_NS() 0u
 #include "sched.c" /* white-box fixture setup and observable TCB state */
 #include "flight_recorder.h"
 #include "fbcap.h"            /* capture API this harness stubs (stub presenter) */

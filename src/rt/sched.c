@@ -3258,12 +3258,15 @@ static void det_host_pace(void) {
     }
 }
 
+static void sched_mmcss_look(uint64_t now);
+
 static void deliver_vblank(void) {
     sched_pause_assert_no_guest("deliver_vblank");
     /* Reset the host-clock quantum so the OOB source check in sr_yield won't double-fire. */
     vblank_pace_quantum_init();
     vblank_clock_reset();
     s_vbl_count++;
+    sched_mmcss_look(s_last_vblank_ns);
     if (g_ace_on) {
         const int normal_epoch = s_readout_old_vblanks == 0;
         if (!normal_epoch) s_readout_old_vblanks--;
@@ -5145,16 +5148,27 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * thread (sched_host_thread_end). When the system refuses to take the thread out, the handle is
  * kept: the thread is still in the task, so nothing joins it a second time and the next leave
  * tries again. SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and
- * leaves it off). Linux is unchanged. The selftests replace SCHED_MMCSS_SET and
- * SCHED_MMCSS_REVERT before they include this file. */
+ * leaves it off). Linux is unchanged.
+ *
+ * The lowering costs a heavy game more than the task gives it. With a load on every core, frames of
+ * 6 and 13 ms of work kept their length in the task, and frames of 15.5 ms took 19 ms instead of 15.
+ * So the thread's own CPU time is read twice a second: a thread that used more than three quarters
+ * of a core leaves the task, and it joins again no sooner than five seconds later, once it needs
+ * less than two thirds. CPU time, not elapsed time: a thread that waits for its core is not busy.
+ *
+ * The selftests replace SCHED_MMCSS_SET, SCHED_MMCSS_REVERT and SCHED_MMCSS_CPU_NS before they
+ * include this file. */
 #if NK_HOST_THREADS && !defined(NK_SCHED_HOST_HEADER) && (defined(_WIN32) || defined(SR_SCHED_MMCSS_TEST))
 #ifndef SCHED_MMCSS_SET
 typedef void *(__stdcall *SchedAvSetFn)(const wchar_t *task, unsigned long *index);
 typedef int (__stdcall *SchedAvRevertFn)(void *handle);
 typedef unsigned long (__stdcall *SchedLastErrorFn)(void);
+typedef int (__stdcall *SchedThreadTimesFn)(void *thread, uint64_t *made, uint64_t *ended,
+                                            uint64_t *kernel, uint64_t *user);
 static SchedAvSetFn s_av_set;
 static SchedAvRevertFn s_av_revert;
 static SchedLastErrorFn s_last_error;
+static SchedThreadTimesFn s_thread_times;
 
 static int sched_mmcss_load(void) {
     static int loaded = -1;
@@ -5165,7 +5179,10 @@ static int sched_mmcss_load(void) {
         s_av_set = (SchedAvSetFn)SDL_LoadFunction(avrt, "AvSetMmThreadCharacteristicsW");
         s_av_revert = (SchedAvRevertFn)SDL_LoadFunction(avrt, "AvRevertMmThreadCharacteristics");
     }
-    if (kernel) s_last_error = (SchedLastErrorFn)SDL_LoadFunction(kernel, "GetLastError");
+    if (kernel) {
+        s_last_error = (SchedLastErrorFn)SDL_LoadFunction(kernel, "GetLastError");
+        s_thread_times = (SchedThreadTimesFn)SDL_LoadFunction(kernel, "GetThreadTimes");
+    }
     loaded = s_av_set && s_av_revert;
     return loaded;
 }
@@ -5187,12 +5204,25 @@ static int sched_mmcss_system_revert(void *handle, unsigned long *error) {
     if (s_last_error) *error = s_last_error();
     return 0;
 }
+
+/* The CPU time this thread has used; 0 when the system does not say. */
+static uint64_t sched_mmcss_system_cpu_ns(void) {
+    uint64_t made, ended, kernel = 0, user = 0;   /* FILETIMEs: 100 ns units, in steps of a tick */
+    if (!s_thread_times || !s_thread_times((void *)(intptr_t)-2, &made, &ended, &kernel, &user))
+        return 0;   /* -2 is GetCurrentThread() */
+    return (kernel + user) * 100u;
+}
 #define SCHED_MMCSS_SET sched_mmcss_system_set
 #define SCHED_MMCSS_REVERT sched_mmcss_system_revert
+#define SCHED_MMCSS_CPU_NS sched_mmcss_system_cpu_ns
 #endif
 
+#define SCHED_MMCSS_LOOK_NS 500000000u
+#define SCHED_MMCSS_LOOKS_OUT 10
 static void *s_mmcss_handle;
 static int s_mmcss_wanted = -1;   /* -1 until the scheduler's thread first asks */
+static int s_mmcss_heavy;         /* out because of its load; the looks left before it may join */
+static uint64_t s_mmcss_look_ns, s_mmcss_look_cpu_ns;
 
 static void sched_mmcss_join(void) {
     if (s_mmcss_wanted < 0) {
@@ -5205,7 +5235,7 @@ static void sched_mmcss_join(void) {
             fprintf(stderr, "sched: SR_MMCSS=0: the scheduler's thread does not join MMCSS\n");
         fflush(stderr);
     }
-    if (!s_mmcss_wanted || s_mmcss_handle) return;
+    if (!s_mmcss_wanted || s_mmcss_handle || s_mmcss_heavy) return;
     static int s_said;
     unsigned long error = 0;
     s_mmcss_handle = SCHED_MMCSS_SET(&error);
@@ -5242,7 +5272,36 @@ static void sched_mmcss_rejoin(int pause_exit_reason) {
     if (sr_sched_stop_requested && sr_sched_stop_requested()) return;
     sched_mmcss_join();
 }
+
+/* At every VBLANK, on the scheduler's thread. */
+static void sched_mmcss_look(uint64_t now) {
+    if (s_mmcss_wanted <= 0 || now - s_mmcss_look_ns < SCHED_MMCSS_LOOK_NS) return;
+    const uint64_t cpu = SCHED_MMCSS_CPU_NS();
+    if (!cpu) return;
+    const uint64_t span = now - s_mmcss_look_ns, used = cpu - s_mmcss_look_cpu_ns;
+    s_mmcss_look_ns = now;
+    s_mmcss_look_cpu_ns = cpu;
+    /* The first look has nothing to compare with, and a long gap was a pause or a stop. */
+    if (span > 2u * SCHED_MMCSS_LOOK_NS) return;
+    if (s_mmcss_handle && used * 4u > span * 3u) {
+        static int s_said;
+        if (!s_said) {
+            fprintf(stderr, "sched: this game needs most of a core; the scheduler's thread is out of "
+                            "the MMCSS task Games while it does\n");
+            fflush(stderr);
+        }
+        s_said = 1;
+        s_mmcss_heavy = SCHED_MMCSS_LOOKS_OUT;
+        sched_mmcss_leave();
+    } else if (s_mmcss_heavy > 1) {
+        s_mmcss_heavy--;
+    } else if (s_mmcss_heavy && used * 3u < span * 2u) {
+        s_mmcss_heavy = 0;
+        sched_mmcss_join();
+    }
+}
 #else
+static void sched_mmcss_look(uint64_t now) { (void)now; }
 static inline void sched_mmcss_join(void) {}
 static inline void sched_mmcss_leave(void) {}
 static inline void sched_mmcss_rejoin(int pause_exit_reason) { (void)pause_exit_reason; }

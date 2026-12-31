@@ -61,6 +61,8 @@ static void *sched_selftest_mmcss_set(unsigned long *error);
 static int sched_selftest_mmcss_revert(void *handle, unsigned long *error);
 #define SCHED_MMCSS_SET sched_selftest_mmcss_set
 #define SCHED_MMCSS_REVERT sched_selftest_mmcss_revert
+static uint64_t g_mmcss_cpu_ns;
+#define SCHED_MMCSS_CPU_NS() g_mmcss_cpu_ns
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_ready_back, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
@@ -2737,6 +2739,59 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
      * MUTANT: drop the sr_preempt_due test in sr_slice_tick -- the waiter runs a slice late. */
     expect(preempt_timer_run(16, 0, 1) == PT_DUE_AT_YIELD,
            "a timer edge whose slice store a racing count overwrote still reaches the next yield point");
+}
+
+/* Half a second in which the thread used this share of a core. */
+static void mmcss_half_second(uint64_t *now, unsigned percent) {
+    *now += SCHED_MMCSS_LOOK_NS;
+    g_mmcss_cpu_ns += SCHED_MMCSS_LOOK_NS / 100u * percent;
+    sched_mmcss_look(*now);
+}
+
+/* A heavy game leaves the task that would slow it down, and comes back when it is light again.
+ * MUTANT: drop the s_mmcss_heavy test in sched_mmcss_join -- a resume joins a heavy thread.
+ * MUTANT: count elapsed time as CPU time -- the light thread leaves. */
+static void test_mmcss_heavy_game_stays_out(void) {
+    uint64_t now = 7000000000u;
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", NULL);
+    g_mmcss_cpu_ns = 3000000000u;
+    sched_mmcss_join();
+    sched_mmcss_look(now);
+    expect(s_mmcss_handle != NULL, "the first look only takes the time");
+    for (int i = 0; i < 20; ++i) mmcss_half_second(&now, 70u);
+    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 0, "a thread at 70 % of a core stays in the task");
+    g_mmcss_cpu_ns += 3000000000u;
+    now += 3000000000u;
+    sched_mmcss_look(now);
+    expect(s_mmcss_handle != NULL, "a gap between two looks says nothing about the load");
+    mmcss_half_second(&now, 93u);
+    expect(!s_mmcss_handle && g_mmcss_reverts == 1, "a thread at 93 % leaves the task");
+    sched_mmcss_rejoin(SR_PAUSE_EXIT_RESUME);
+    expect(!s_mmcss_handle, "a resume does not bring a heavy thread back");
+    for (int i = 0; i < 40; ++i) mmcss_half_second(&now, 70u);
+    expect(!s_mmcss_handle, "70 % is not light enough to join again");
+    mmcss_half_second(&now, 40u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "a light thread joins again");
+    mmcss_half_second(&now, 93u);
+    for (int i = 0; i < SCHED_MMCSS_LOOKS_OUT - 1; ++i) mmcss_half_second(&now, 40u);
+    expect(!s_mmcss_handle, "a thread that left stays out for five seconds");
+    mmcss_half_second(&now, 40u);
+    expect(s_mmcss_handle != NULL, "and joins after them");
+    const uint64_t cpu = g_mmcss_cpu_ns;
+    g_mmcss_cpu_ns = 0;
+    now += SCHED_MMCSS_LOOK_NS;
+    sched_mmcss_look(now);
+    expect(s_mmcss_handle != NULL, "without a CPU time the thread keeps its place");
+    g_mmcss_cpu_ns = cpu;
+    mmcss_half_second(&now, 40u);
+    expect(s_mmcss_handle != NULL, "and one missing time does not count as load afterwards");
+    sched_mmcss_leave();
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    s_mmcss_wanted = -1;
+    s_mmcss_look_ns = s_mmcss_look_cpu_ns = 0;
 }
 
 /* #4275: MMCSS "Games" for the scheduler's thread. SR_MMCSS=0 or any value other than 1 keeps it
@@ -12195,6 +12250,7 @@ int main(int argc, char **argv) {
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
     test_mmcss_games_task_policy();
+    test_mmcss_heavy_game_stays_out();
     test_mmcss_leaves_at_the_end_of_a_run();
     test_long_sleep_needs_the_granted_priority();
     test_paced_host_threads_ask_for_high_priority();

@@ -1873,7 +1873,7 @@ the maintained references for exact behavior.
 
 | Variable | Values | Purpose |
 | --- | --- | --- |
-| `SR_MMCSS` | unset, empty, `1` / `0` | Windows, paced runs: unset, empty or `1` = the runtime thread joins the MMCSS task "Games" while the game runs; `0` = it does not. Any other value is logged once and leaves it out ([#4275](https://github.com/Jstar269/nakagawa-recomp/issues/4275)) |
+| `SR_MMCSS` | unset, empty, `1` / `0` | Windows, paced runs: unset, empty or `1` = the runtime thread joins the MMCSS task "Games" while the game runs, except while it needs more than three quarters of a core; `0` = it does not. Any other value is logged once and leaves it out ([#4275](https://github.com/Jstar269/nakagawa-recomp/issues/4275)) |
 | `SR_NOVBPACE` | unset, empty, `0` / `1` | Vblank pacing mode: unset, empty, or `0` = paced (default); `1` = turbo. Other values fail closed |
 | `SR_DETERMINISTIC_CLOCK` | unset, empty, `0` / `1` | Deterministic guest clock: `1` = on; unset, empty or `0` = off (paced, or turbo with `SR_NOVBPACE=1`). `1` with `SR_NOVBPACE=0` and other values fail closed |
 | `SR_DETERMINISTIC_SLICE_US` | `1`..`100000` | Guest microseconds the deterministic clock charges per scheduler boundary (default 100). Other values fail closed |
