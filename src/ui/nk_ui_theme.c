@@ -153,14 +153,18 @@ NkUiTheme nk_ui_game_theme(const NkUiImage *scene) {
     if (!scene || !scene->rgba_pm || !scene->width || !scene->height) return t;
     /* Each sample votes once. Near-grey pixels do not dictate hue. */
     enum { GREY, SKY, GREEN, RED, GOLD, COLOURS };
-    unsigned votes[COLOURS] = {0}, light = 0, samples = 0;
+    unsigned votes[COLOURS] = {0}, samples = 0;
+    unsigned side[3] = {0}, side_samples = 0;   /* the part the text lies on */
     for (size_t y = 0; y < scene->height; y += 1 + scene->height/12) {
         for (size_t x = 0; x < scene->width; x += 1 + scene->width/20) {
             const uint8_t *p = scene->rgba_pm + 4 * (y * scene->width + x);
             if (p[3] < 192) continue;
             unsigned r = p[0], g = p[1], b = p[2];
-            light += (54*r + 183*g + 19*b) / 256;
             ++samples;
+            if (x * 12 < scene->width * 5) {
+                side[0] += r, side[1] += g, side[2] += b;
+                ++side_samples;
+            }
             if (fmaxf(r,fmaxf(g,b)) - fminf(r,fminf(g,b)) < 26) continue;
             ++votes[g > b && g >= r ? GREEN : r > b && r > g ? (g > .73f*r ? GOLD : RED) : SKY];
         }
@@ -174,18 +178,25 @@ NkUiTheme nk_ui_game_theme(const NkUiImage *scene) {
     static const uint32_t accents[] = {0xACCAFAFF,0x82E1FFFF,0xC3F77BFF,0xFFB993FF,0xFFDA86FF};
     t.surface = backgrounds[hue];
     t.accent_dark = accents[hue];
-    if (light/samples >= 150 && (hue == GREEN || hue == GOLD)) {
-        t.surface = 0xE8F5DBFF;
-        t.paper = 0x152918FF;
-        t.muted = 0x354E39FF;
-        t.line = 0xB9CDB1FF;
-        t.line_strong = 0x5C715EFF;
-        t.surface_raised = t.surface_high = 0xD8EAC9FF;
-        t.pressed = 0xB9CDB1FF;
+    /* A bright side keeps its light, with dark type on a leaf, sand or ice paper. */
+    if (25*side[0] + 65*side[1] + 10*side[2] >= 12500 * side_samples && side_samples) {
+        static const struct {
+            uint32_t surface, paper, muted, line, line_strong, raised, accent, hover, pressed;
+        } day[] = {
+            {0xE8F5DBFF,0x152918FF,0x354E39FF,0xB9CDB1FF,0x5C715EFF,0xD8EAC9FF,0x366600FF,0x274D00FF,0x1B3900FF},
+            {0xFFF0DCFF,0x301F10FF,0x674823FF,0xDCC5AAFF,0x86694AFF,0xF4DBBCFF,0x8D390DFF,0x702B07FF,0x542004FF},
+            {0xDEF7FAFF,0x0B2336FF,0x355266FF,0xA6CBD7FF,0x52717FFF,0xBCEAF4FF,0x025679FF,0x01415CFF,0x013044FF}};
+        int k = side[0] > side[1] ? 1 : side[2] > side[1] ? 2 : 0;
+        t.surface = day[k].surface;
+        t.paper = day[k].paper;
+        t.muted = day[k].muted;
+        t.line = t.pressed = day[k].line;
+        t.line_strong = day[k].line_strong;
+        t.surface_raised = t.surface_high = day[k].raised;
         t.ink = 0xFFFFFFFF;
-        t.accent_dark = 0x366600FF;
-        t.accent_hover = 0x274D00FF;
-        t.accent_pressed = 0x1B3900FF;
+        t.accent_dark = day[k].accent;
+        t.accent_hover = day[k].hover;
+        t.accent_pressed = day[k].pressed;
         t.warning = 0x814217FF;
     }
     t.focus = t.accent_dark;

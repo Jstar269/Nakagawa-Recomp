@@ -149,6 +149,15 @@ typedef char nk_ui_error_bits_fit_check[(NK_UI_ERROR_END <= 29) ? 1 : -1];
 /* The buttons on one page whose action can't be undone. */
 #define NK_UI_FINALS 8u
 
+/* A page's picture with its shade on it (nk_ui_page_scene), and what it was made from. */
+typedef struct {
+    NkUiImage image;
+    uint64_t source;
+    uint32_t paper;
+    float aspect, from;
+    NkUiSceneShade shade;
+} NkUiSceneSlot;
+
 struct NkUi {
     NkUiHostKind host;
     NkUiTheme theme;
@@ -273,6 +282,8 @@ struct NkUi {
     NkUiWavePalette wave_palette;
     float wave_level;
     NkUiDrawBuffer previous, blend;
+    NkUiSceneSlot scenes[2];
+    unsigned scene_last;
     NkUiPage outgoing, incoming;
     NkUiRect mark_from, mark_now;
     float glide;
@@ -758,6 +769,8 @@ void nk_ui_destroy(NkUi *ui) {
     nk_ui_draw_buffer_destroy(&ui->draw);
     nk_ui_draw_buffer_destroy(&ui->previous);
     nk_ui_draw_buffer_destroy(&ui->blend);
+    nk_ui_image_free(&ui->scenes[0].image);
+    nk_ui_image_free(&ui->scenes[1].image);
     free(ui->access);
     free(ui->access_words);
     while (ui->text_blocks != NULL) {
@@ -2833,54 +2846,59 @@ static bool nk_ui_paint_image(NkUiDrawBuffer *draw, const NkUiImageArt *art, flo
     return true;
 }
 
-/* One premultiplied white strip, tinted by the draw command. The stops
-   are fractions of the window, independent of the disc picture's crop. */
-static const NkUiImage *nk_ui_paper_edge(void) {
-    static uint8_t pixels[256 * 4];
-    static NkUiImage image = {256, 1, pixels, 0};
-    static const float stops[][2] = {{0,1}, {.42f,1}, {.48f,.94f}, {.52f,.76f},
-                                      {.59f,.22f}, {.67f,0}, {1,0}};
-    if (!image.serial) {
-        int k = 1;
-        for (int i = 0; i < 256; ++i) {
-            float x = i / 255.f;
-            while (x > stops[k][0]) ++k;
-            const float *a = stops[k-1], *b = stops[k];
-            float alpha = a[1] + (b[1]-a[1]) * (x-a[0]) / (b[0]-a[0]);
-            memset(pixels + i*4, (int)(255 * alpha + .5f), 4);
+/* The last two pictures stay: a page glides over the one before it. */
+static const NkUiImage *nk_ui_scene_image(NkUi *ui, const NkUiImage *source, uint32_t paper,
+                                          float aspect, NkUiSceneShade shade, float from) {
+    for (unsigned i = 0; i < 2; ++i) {
+        const NkUiSceneSlot *slot = &ui->scenes[i];
+        if (slot->source == source->serial && slot->paper == paper && slot->aspect == aspect &&
+            slot->shade == shade && slot->from == from) {
+            ui->scene_last = i;
+            return &slot->image;
         }
-        image.serial = nk_ui_image_new_serial();
     }
-    return &image;
+    NkUiImage image;
+    if (!nk_ui_image_scene(source, paper, aspect, shade, from, &image)) return NULL;
+    ui->scene_last ^= 1u;
+    NkUiSceneSlot *slot = &ui->scenes[ui->scene_last];
+    nk_ui_image_free(&slot->image);
+    *slot = (NkUiSceneSlot){image, source->serial, paper, aspect, from, shade};
+    return &slot->image;
+}
+
+static void nk_ui_background_end(NkUi *ui, bool ok) {
+    if (!ok) nk_ui_fail(ui, NK_UI_ERROR_DRAW, "DRAW_COMMAND_FAILED",
+                        "The draw list refused the page background.");
+}
+
+void nk_ui_page_scene(NkUi *ui, NkUiId id, NkUiRect view, NkUiRect art, uint32_t paper,
+                      const NkUiImage *scene, NkUiSceneShade shade) {
+    if (!ui || ui->host != NK_UI_HOST_LAUNCHER || !ui->frame_open || nk_ui_high_contrast(ui) ||
+        !nk_ui_image_usable(scene) || !(art.w > 0) || !(art.h > 0) || !(view.w > 0)) return;
+    float d = ui->scale.density;
+    float from = shade == NK_UI_SCENE_SIDE ? (art.x - view.x) / view.w : 0;
+    const NkUiImage *image = nk_ui_scene_image(ui, scene, paper, art.w / art.h, shade, from);
+    if (!image) return;
+    NkUiPixelRect clip = nk_ui_round_rect(view, d);
+    nk_ui_background_end(ui, nk_ui_draw_add_scissor(&ui->draw, true, clip, id) &&
+        nk_ui_draw_add_image(&ui->draw, image, nk_ui_round_rect(art, d), 0xFFFFFFFFu, id) &&
+        nk_ui_draw_add_scissor(&ui->draw, false, clip, id));
 }
 
 void nk_ui_page_background(NkUi *ui, NkUiId id, NkUiRect rect, uint32_t paper,
                            const NkUiImage *scene, bool shelf) {
     if (!ui || ui->host != NK_UI_HOST_LAUNCHER || !ui->frame_open) return;
     float d = ui->scale.density;
-    NkUiPixelRect box = nk_ui_round_rect(rect, d);
-    bool ok;
     if (shelf && !nk_ui_high_contrast(ui)) {
         const NkUiImage *wave = nk_ui_shelf_wave(rect.w < .96f * rect.h);
-        ok = nk_ui_draw_add_image(&ui->draw, wave, box, 0xFFFFFFFFu, id);
-    } else {
-        ok = nk_ui_draw_add_rect(&ui->draw, rect, d, 0, paper, id);
-        if (ok && nk_ui_image_usable(scene) && !nk_ui_high_contrast(ui)) {
-            float width = fmaxf(.58f * rect.w, fminf(.92f * rect.w, rect.h * 480 / 272));
-            NkUiPixelRect clip = box;
-            clip.x0 = box.x1 - nk_ui_round_edge(width, d);
-            NkUiPixelRect pic = nk_ui_image_fit(scene, (clip.x0 + clip.x1) * .5f,
-                (clip.y0 + clip.y1) * .5f, clip.x1 - clip.x0, clip.y1 - clip.y0, true);
-            pic.x0 += clip.x1 - pic.x1;
-            pic.x1 = clip.x1;
-            ok = nk_ui_draw_add_scissor(&ui->draw, true, clip, id) &&
-                 nk_ui_draw_add_image(&ui->draw, scene, pic, 0xFFFFFFFFu, id) &&
-                 nk_ui_draw_add_image(&ui->draw, nk_ui_paper_edge(), box, paper, id) &&
-                 nk_ui_draw_add_scissor(&ui->draw, false, clip, id);
-        }
+        nk_ui_background_end(ui, nk_ui_draw_add_image(&ui->draw, wave, nk_ui_round_rect(rect, d),
+                                                      0xFFFFFFFFu, id));
+        return;
     }
-    if (!ok) nk_ui_fail(ui, NK_UI_ERROR_DRAW, "DRAW_COMMAND_FAILED",
-                        "The draw list refused the page background.");
+    nk_ui_background_end(ui, nk_ui_draw_add_rect(&ui->draw, rect, d, 0, paper, id));
+    float width = fmaxf(.58f * rect.w, fminf(.92f * rect.w, rect.h * 480 / 272));
+    nk_ui_page_scene(ui, id, rect, (NkUiRect){rect.x + rect.w - width, rect.y, width, rect.h},
+                     paper, scene, NK_UI_SCENE_SIDE);
 }
 
 /* Fits the art's view box inside rect ("contain", centred) and draws its shapes

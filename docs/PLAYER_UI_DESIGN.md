@@ -24,8 +24,11 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 ## Principles
 
 - **One family of surfaces.** The shelf and settings share a navy ground and mint actions.
-  A game page picks its ink, ground and accent from a small sample of its picture. Performance mode
-  keeps the default colours and omits the picture and waves.
+  A game page picks its ink, ground and accent from a small sample of its picture. The picture covers the
+  page, and the text and the buttons lie at the bottom left. The shade under them is painted into the picture
+  once (`nk_ui_image_scene`), so the page draws one opaque image. A title too long for one line takes two
+  before it gets smaller: the second starts after its colon, or both are about as long. Performance mode
+  has the same game page and omits the shelf's waves.
 - **Controller first.** Every action is reachable with a D-pad and two buttons, focus is always visible, and the
   prompt bar names the buttons that work on this screen. Nothing needs a pointer or hover.
 - **Status is a word and a shape, then a colour:** `●` Ready, `▲` needs setup, `◆` experimental, `?` untested,

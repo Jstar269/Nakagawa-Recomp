@@ -150,6 +150,9 @@ typedef struct {
 
 /* Static page layers are drawn behind the normal layout. A scene is
    anchored on the right and fades into paper on the reading side. */
+/* A picture over art, clipped to view, that gives way to the paper where the text lies. */
+void nk_ui_page_scene(NkUi *ui, NkUiId id, NkUiRect view, NkUiRect art, uint32_t paper,
+                      const NkUiImage *scene, NkUiSceneShade shade);
 void nk_ui_page_background(NkUi *ui, NkUiId id, NkUiRect rect, uint32_t paper,
                            const NkUiImage *scene, bool shelf);
 bool nk_ui_disc_icon(NkUi *ui, NkUiId id, float width, float height,

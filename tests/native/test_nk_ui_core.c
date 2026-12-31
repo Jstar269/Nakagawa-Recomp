@@ -1404,16 +1404,57 @@ static float page_luminance(uint32_t color) {
                      ((color >> 8) & 255u) / 255.f);
 }
 
+static int test_page_scene(void) {
+    /* White on a black paper: what is left in a pixel is how much of the picture shows there. */
+    enum { W = 480, H = 272 };
+    static uint8_t white[W * H * 4];
+    memset(white, 255, sizeof(white));
+    NkUiImage source = {W, H, white, nk_ui_image_new_serial()}, out = {0};
+    CHECK(!nk_ui_image_scene(&source, 0x000000FFu, 0, NK_UI_SCENE_CORNER, 0, &out) &&
+          !nk_ui_image_scene(NULL, 0x000000FFu, 1, NK_UI_SCENE_CORNER, 0, &out),
+          "no picture and no area make no scene");
+    CHECK(nk_ui_image_scene(&source, 0x000000FFu, 16 / 9.f, NK_UI_SCENE_CORNER, 0, &out),
+          "make a page's picture");
+    CHECK(out.width == W && out.height == 270 && out.serial != source.serial,
+          "the picture takes the page's shape");
+#define SHOWN(u, v) out.rgba_pm[4 * ((size_t)((v) * (out.height - 1)) * out.width + \
+                                     (size_t)((u) * (out.width - 1)))]
+    CHECK(SHOWN(0, 1) < 3 && SHOWN(.4, .9) < 26 && SHOWN(.05, .6) < 26,
+          "the text's corner is paper");
+    CHECK(SHOWN(.6, .97) < 26 && SHOWN(.95, .97) == 255, "the links at the bottom are on paper too");
+    CHECK(SHOWN(.95, .5) == 255 && SHOWN(.6, .3) == 255 && SHOWN(.95, 1) == 255,
+          "the rest of the page is the picture");
+    CHECK(SHOWN(.95, 0) < 64, "the bar's end of the page is shaded");
+    for (size_t i = 3; i < (size_t)out.width * out.height * 4; i += 4)
+        CHECK(out.rgba_pm[i] == 255, "a scene is opaque");
+    nk_ui_image_free(&out);
+    CHECK(nk_ui_image_scene(&source, 0x000000FFu, 16 / 9.f, NK_UI_SCENE_TALL, 0, &out) &&
+          SHOWN(.5, .3) < 12 && SHOWN(.5, .95) < 12 && SHOWN(1, .5) > 250,
+          "a long text has the whole left side");
+    nk_ui_image_free(&out);
+    CHECK(nk_ui_image_scene(&source, 0x000000FFu, 412 / 470.f, NK_UI_SCENE_BELOW, 0, &out) &&
+          out.height == H && out.width == 238 && SHOWN(.5, .2) == 255 && SHOWN(.5, .65) < 26 &&
+          SHOWN(.5, 1) == 0, "a phone's picture ends in paper");
+    nk_ui_image_free(&out);
+    /* A clear source pixel shows the paper, not black. */
+    memset(white, 0, sizeof(white));
+    CHECK(nk_ui_image_scene(&source, 0x204060FFu, 16 / 9.f, NK_UI_SCENE_CORNER, 0, &out) &&
+          SHOWN(.95, .5) == 0x20 && out.rgba_pm[2] == 0x60, "a clear picture is paper");
+    nk_ui_image_free(&out);
+#undef SHOWN
+    return 1;
+}
+
 static int test_game_colors(void) {
-    /* One fully opaque sample for each family, then a bright green scene. */
+    /* One fully opaque sample for each family, then a bright leaf, sand and ice scene. */
     uint8_t samples[][4] = {
         {40,40,40,255}, {20,80,190,255}, {0,60,0,255},
-        {160,10,40,255}, {110,90,0,255}, {120,255,80,255}
+        {160,10,40,255}, {110,90,0,255}, {120,255,80,255}, {240,190,120,255}, {150,200,240,255}
     };
     for (size_t i = 0; i < sizeof(samples)/sizeof(samples[0]); ++i) {
         NkUiImage scene = {1, 1, samples[i], nk_ui_image_new_serial()};
         NkUiTheme t = nk_ui_game_theme(&scene);
-        CHECK((page_luminance(t.surface) > page_luminance(t.paper)) == (i == 5),
+        CHECK((page_luminance(t.surface) > page_luminance(t.paper)) == (i >= 5),
               "a bright field gets dark type, dark pictures get light type");
         uint32_t pairs[][2] = {
             {t.paper, t.surface}, {t.muted, t.surface}, {t.muted, t.surface_raised},
@@ -5628,7 +5669,7 @@ int main(int argc, char **argv) {
         !test_rounding_edges() || !test_progress_sweep() || !test_focused_button_activation() ||
         !test_input_waits_for_a_new_screen_layout() ||
         !test_click_needs_press_and_release_on_one_control() ||
-        !test_final_button_waits() || !test_control_owns_horizontal() || !test_game_colors() || !test_wave_caps() ||
+        !test_final_button_waits() || !test_control_owns_horizontal() || !test_page_scene() || !test_game_colors() || !test_wave_caps() ||
         !test_wave_picture() ||
         !test_image_decode() || !test_image_decode_bounds() ||
         !test_image_resample_wide_average() || !test_image_command() ||

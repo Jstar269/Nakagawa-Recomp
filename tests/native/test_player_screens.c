@@ -21828,7 +21828,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         game.can_build_for_android = game.can_add_to_steam = game.can_remove = true;
         game.last_played = setup ? NULL : "2026-12-30 22:11";
         game.icon = &icon;
-        if (!setup && !shot->performance) {
+        if (!setup) {
             if (!capture_gradient(&scene, 480, 272, nk_ui_image_new_serial())) goto done;
             /* A bright grass and sky test for the light theme and the fade. */
             for (unsigned y = 0; y < scene.height; ++y)

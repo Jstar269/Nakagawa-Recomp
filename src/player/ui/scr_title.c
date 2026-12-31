@@ -851,8 +851,37 @@ static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buff
 }
 
 
+/* Over a picture a long title takes two lines of about the same length, or breaks after its
+   colon, before it gets smaller. */
+static void game_title(NkUi *ui, const char *name, const NkUiPageSize *p, float width) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiTextStyle text = scr_type(NK_UI_FONT_DISPLAY_BOLD, p->game_name, theme->paper);
+    if (nk_ui_text_width(ui, name, &text) > width - 1 && !p->short_page) {
+        const char *colon = strstr(name, ": ");
+        char two[256];
+        bool split = colon && snprintf(two, sizeof(two), "%.*s\n%s", (int)(colon + 1 - name), name,
+                                       colon + 2) < (int)sizeof(two);
+        for (int size = p->game_name; size >= 28; size -= 2) {
+            text = scr_type(NK_UI_FONT_DISPLAY_BOLD, size, theme->paper);
+            if (split && nk_ui_text_wrap(ui, two, &text, width - 1, NULL) == 2) {
+                scr_name(ui, GAME_ID(11), two, width, size, size, theme->paper, false);
+                return;
+            }
+            if (nk_ui_text_wrap(ui, name, &text, width - 1, NULL) == 2) {
+                float even = width;
+                while (even > width / 2 && nk_ui_text_wrap(ui, name, &text, even - 9, NULL) == 2)
+                    even -= 8;
+                (void)nk_ui_text_wrap(ui, name, &text, even, &name);
+                scr_name(ui, GAME_ID(11), name, width, size, size, theme->paper, false);
+                return;
+            }
+        }
+    }
+    scr_name(ui, GAME_ID(11), name, width, p->game_name, 24, theme->paper, false);
+}
+
 static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
-                                  const NkUiPageSize *p, float room) {
+                                  const NkUiPageSize *p, float room, float name_room) {
     const PlayerUiTitle *game = m->title;
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiAction result = {0};
@@ -872,8 +901,9 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
     if (!nk_ui_begin_container(ui, GAME_ID(10), &intro, NULL)) return result;
     char facts[160], status[128];
     game_facts(m, facts, sizeof(facts));
-    scr_name(ui, GAME_ID(11), safe_text(game->title, NK_UI_STR(LIBRARY_UNTITLED_GAME)), room,
-             p->game_name, mobile ? 18 : 24, theme->paper, false);
+    const char *name = safe_text(game->title, NK_UI_STR(LIBRARY_UNTITLED_GAME));
+    if (name_room < room) game_title(ui, name, p, name_room);
+    else scr_name(ui, GAME_ID(11), name, room, p->game_name, mobile ? 18 : 24, theme->paper, false);
     game_text(ui, GAME_ID(12), facts, room, p->caption+1, theme->muted);
     game_text(ui, GAME_ID(13), m->copy_label, room, p->caption, theme->muted);
     if (game->older_save_detail && *game->older_save_detail)
@@ -972,8 +1002,13 @@ typedef struct {
     PlayerUiAction go;
 } GameLink;
 
+static float game_links_height(const NkUiPageSize *p, bool bare) {
+    return bare ? fmaxf(74, .8f * p->shortcuts) : p->shortcuts;
+}
+
+/* bare: straight on the picture, without a ground, a rule or an arrow of their own. */
 static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p,
-                                  float width) {
+                                  float width, bool bare) {
     const PlayerUiTitle *game = m->title;
     const NkUiTheme *theme = nk_ui_theme(ui);
     GameLink links[3];
@@ -995,7 +1030,7 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
         links[count++] = (GameLink){PLAYER_UI_ID_GAME_CONTROLS, NK_UI_STR(SETTINGS_CONTROLS), input,
             NULL, game_setting(m, PLAYER_UI_SETTINGS_OPEN_CONTROLLER)};
     }
-    if (!m->performance && (game->picture || game->icon || game->cover))
+    if (game->picture || game->icon || game->cover)
         links[count++] = (GameLink){PLAYER_UI_ID_GAME_PICTURES, NK_UI_STR(GAME_GALLERY),
             NK_UI_STR(GAME_VIEW_GALLERY), game->icon ? game->icon : game->picture,
             game_page(m, PLAYER_UI_GAME_PICTURES)};
@@ -1006,16 +1041,18 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
     PlayerUiAction result = {0};
     bool column = p->portrait;
     NkUiLayout strip = layout_make(column ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW, sizing_grow(),
-                                 column ? sizing_fit() : sizing_fixed(p->shortcuts), 0);
+                                 column ? sizing_fit() : sizing_fixed(game_links_height(p, bare)), 0);
     strip.padding_left = strip.padding_right = p->inset;
-    if (!column) strip.padding_top = strip.padding_bottom = p->shortcuts * .12f;
-    NkUiStyle bg = {.fill_rgba = theme->surface};
-    scr_rule(ui, GAME_ID(20), false, theme->line);
+    if (bare) strip.padding_bottom = p->gap;
+    else if (!column) strip.padding_top = strip.padding_bottom = p->shortcuts * .12f;
+    NkUiStyle bg = {.fill_rgba = bare ? 0 : theme->surface};
+    if (!bare) scr_rule(ui, GAME_ID(20), false, theme->line);
     if (!nk_ui_begin_container(ui, GAME_ID(21), &strip, &bg)) return result;
-    float room = (width - 2*p->inset - (column ? 0 : count-1)) / (column ? 1 : count);
+    float room = ((bare ? .66f * width - p->inset : width - 2*p->inset) -
+                  (column || bare ? 0 : count-1)) / (column ? 1 : count);
     for (int i = 0; i < count; ++i) {
         const GameLink *link = &links[i];
-        if (i) scr_rule(ui, GAME_ID(22+i), !column, theme->line);
+        if (i && !bare) scr_rule(ui, GAME_ID(22+i), !column, theme->line);
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(floorf(room)),
                                        column ? sizing_fit() : sizing_grow(), p->gap);
         cell.align_y = NK_UI_ALIGN_CENTER;
@@ -1028,12 +1065,13 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
         NkUiStyle style = {.fill_rgba = nk_ui_hovered(ui,id) ? theme->surface_high : 0};
         if (!nk_ui_begin_container(ui, id, &cell, &style)) continue;
         if (nk_ui_button_focused(ui, id)) nk_ui_focus_ring(ui, id, NK_UI_PAGE_RADIUS);
-        bool thumb = room / nk_ui_text_scale(ui) > 295;
-        float text_room = room - cell.padding_left - 26 - p->gap;
-        if (thumb && !m->performance) {
+        bool thumb = room / nk_ui_text_scale(ui) > (bare ? 200 : 295);
+        float text_room = room - cell.padding_left - (bare ? 0 : 26 + p->gap);
+        if (thumb) {
+            float picture = bare ? 64 : 80;
             if (link->image) {
-                game_picture(ui, nk_ui_child_id(id, 1), link->image, 80, 45);
-                text_room -= 80 + p->gap;
+                game_picture(ui, nk_ui_child_id(id, 1), link->image, picture, picture / NK_UI_TILE_ASPECT);
+                text_room -= picture + p->gap;
             } else {
                 ScrSymbol glyph = id == PLAYER_UI_ID_TITLE_SAVES ? SCR_SAVE :
                                   id == PLAYER_UI_ID_GAME_CONTROLS ? SCR_PAD :
@@ -1054,7 +1092,7 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
                                    (float)m->achievements_unlocked / m->achievement_total, 0);
             nk_ui_end_container(ui);
         }
-        scr_symbol(ui, nk_ui_child_id(id,5), SCR_NEXT, 20, theme->muted);
+        if (!bare) scr_symbol(ui, nk_ui_child_id(id,5), SCR_NEXT, 20, theme->muted);
         nk_ui_access_set(ui,id,link->label);
         if (link->value) nk_ui_access_add(ui,id,link->value);
         if (nk_ui_take_activation(ui,id)) result = link->go;
@@ -1067,17 +1105,33 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
 static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
     const PlayerUiTitle *game = m->title;
     float w = m->logical_width, h = m->logical_height;
-    const NkUiImage *scene = m->performance || nk_ui_high_contrast(ui) ? NULL : game->picture;
+    const NkUiImage *scene = nk_ui_high_contrast(ui) ? NULL : game->picture;
     NkUiTheme saved = *nk_ui_theme(ui);
     NkUiTheme theme = scene ? nk_ui_game_theme(scene) : saved;
     nk_ui_set_theme(ui, &theme);
     bool phone = p->portrait;
     float room = w - 2*p->inset;
     bool zoom = nk_ui_text_scale(ui) > 1.5f;
-    float left = phone ? room : w * (zoom ? .62f : scene ? .45f : .52f);
-    float top = phone ? h : h - p->shortcuts;
-    nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,top}, theme.surface,
-                          phone ? NULL : scene, false);
+    float left = phone ? room : w * (zoom ? .62f : .52f);
+    NkUiScrollState at = {0};
+    (void)nk_ui_scroll_state(ui, GAME_ID(3), &at);
+    /* Large type, and a text that scrolls, keep the links on a ground of their own. */
+    bool bare = scene && !phone && !p->large && at.max_offset < 1;
+    float foot = phone ? 0 : game_links_height(p, bare);
+    float lead = p->portrait ? roundf(w * 470 / 412) : 0;   /* the phone's picture */
+    nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,h}, theme.surface, NULL, false);
+    if (phone) {
+        /* It moves with the page, under the bar. */
+        nk_ui_page_scene(ui, GAME_ID(4), (NkUiRect){0, p->bar, w, h - p->bar},
+                         (NkUiRect){0, p->bar - at.offset, w, lead}, theme.surface, scene,
+                         NK_UI_SCENE_BELOW);
+    } else {
+        /* The corner's shade carries a few lines. A longer text gets the whole side. */
+        NkUiRect words, page = {0, 0, w, bare ? h : h - foot};
+        bool tall = zoom || (nk_ui_element_rect(ui, GAME_ID(10), &words) && words.y < .4f * h);
+        nk_ui_page_scene(ui, GAME_ID(4), page, page, theme.surface, scene,
+                         tall ? NK_UI_SCENE_TALL : NK_UI_SCENE_CORNER);
+    }
     PlayerUiAction result = {0};
     NkUiLayout page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
     if (nk_ui_begin_container(ui, GAME_ID(2), &page, NULL)) {
@@ -1092,20 +1146,27 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
                                       sizing_grow(), sizing_grow(), phone ? 18 : 0);
         if (!phone) {
             body.padding_left = body.padding_right = p->inset;
-            body.align_y = zoom ? NK_UI_ALIGN_START : NK_UI_ALIGN_CENTER;
+            body.align_y = zoom || scene ? NK_UI_ALIGN_START : NK_UI_ALIGN_CENTER;
         }
         body.scroll = body.scroll_bar = true;
         if (nk_ui_begin_container(ui, GAME_ID(3), &body, NULL)) {
-            if (phone && scene) game_picture(ui, GAME_ID(4), scene, w, roundf(w * 272 / 480));
+            bool message = m->stalled_game_notice_visible || m->startup_stop ||
+                           (game->older_save_detail && *game->older_save_detail);
+            float icon = game->icon && !message && !p->short_page && !zoom ? 144 : 0;
+            if (phone && scene)
+                nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1),
+                             sizing_fixed(lead - 168 - body.gap - (icon ? icon / NK_UI_TILE_ASPECT + 12 : 0)));
             NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(phone ? w : left),
-                                            sizing_fit(), 12);
+                                            scene && !phone ? sizing_grow() : sizing_fit(), 12);
             if (phone) column.padding_left = column.padding_right = p->inset;
             column.padding_bottom = phone ? 0 : p->gap;
             if (nk_ui_begin_container(ui, GAME_ID(5), &column, NULL)) {
-                if (phone && !scene && game->icon)
-                    game_picture(ui, GAME_ID(6), game->icon, 144, 80);
-                PlayerUiAction lead = game_intro(ui, m, p, left);
-                if (lead.kind) result = lead;
+                if (scene && !phone)
+                    nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1), sizing_grow());
+                if (icon && (phone || scene))
+                    game_picture(ui, GAME_ID(6), game->icon, icon, icon / NK_UI_TILE_ASPECT);
+                PlayerUiAction intro = game_intro(ui, m, p, left, scene && !phone && !zoom ? .42f * w : left);
+                if (intro.kind) result = intro;
                 nk_ui_end_container(ui);
             }
             if (!phone && !scene) {
@@ -1121,13 +1182,13 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
                 }
             }
             if (phone) {
-                PlayerUiAction link = game_links(ui, m, p, w);
+                PlayerUiAction link = game_links(ui, m, p, w, false);
                 if (link.kind) result = link;
             }
             nk_ui_end_container(ui);
         }
         if (!phone) {
-            PlayerUiAction link = game_links(ui, m, p, w);
+            PlayerUiAction link = game_links(ui, m, p, w, bare);
             if (link.kind) result = link;
         }
         nk_ui_end_container(ui);
@@ -1236,7 +1297,7 @@ static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const Nk
     bool devices = m->page == PLAYER_UI_GAME_DEVICES || m->page == PLAYER_UI_GAME_ANDROID_NOTE;
     nk_ui_page_background(ui, GAME_ID(30), (NkUiRect){0,0,m->logical_width,m->logical_height},
                           devices && !m->performance && !nk_ui_high_contrast(ui) ? NK_UI_DEVICE_BACKDROP : theme->surface,
-                          m->performance || gallery || devices ? NULL : game->picture, false);
+                          gallery || devices ? NULL : game->picture, false);
     NkUiLayout sheet = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_grow(), 0);
     NkUiStyle fill = {.fill_rgba = theme->surface};
     if (!nk_ui_begin_container(ui, GAME_ID(31), &sheet, &fill)) return result;

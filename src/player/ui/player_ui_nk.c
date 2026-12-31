@@ -9101,8 +9101,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.performance = app->settings.performance_mode;
             model.music = player_app_launcher_game_music_on(app);
             player_ui_note_shown(player, (size_t)index);
-            player_ui_title_art(player, app, (size_t)index,
-                                !model.performance || model.page == PLAYER_UI_GAME_PICTURES, true);
+            player_ui_title_art(player, app, (size_t)index, true, true);
             model.title = &player->titles[index];
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {
