@@ -2346,6 +2346,15 @@ static bool s_pad_select_held;
    card that is gone (#5531). */
 static uint64_t s_press_from_ns;
 
+/* What the player has seen. A confirm acts only on that: one made before the frame that shows
+   what the last confirm or Back did, or before a page's first frame, does nothing (#6276). */
+static struct {
+    uint64_t page;        /* player_ui_nk_page_key of the page the last frame drew */
+    uint64_t page_ns;     /* that page's first frame */
+    uint64_t confirm_ns;  /* the frame after the last confirm or Back */
+    bool undrawn;         /* a confirm or Back no frame has shown yet */
+} s_seen;
+
 /* Whether the event is a press, by a key, a button, a stick, the pointer or typed text. A
    release is none: what was held when the removal began is let go of as usual. */
 static bool player_event_is_press(const SDL_Event *event) {
@@ -2366,10 +2375,88 @@ static bool player_event_is_press(const SDL_Event *event) {
     }
 }
 
-/* Presses made while a game is removed do nothing, then or on the next page. */
-static bool player_press_is_dropped(const PlayerApp *app, const SDL_Event *event) {
-    return player_event_is_press(event) &&
-           (player_app_removal_running(app) || event->common.timestamp < s_press_from_ns);
+/* Whether the event confirms: Enter, a controller's confirm button, a click or a tap. */
+static bool player_event_confirms(const PlayerApp *app, const PlayerUiNk *next_ui, const SDL_Event *event) {
+    int face;
+    switch (event->type) {
+    case SDL_EVENT_KEY_DOWN:
+        return !event->key.repeat && (event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER) &&
+               (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        return event->button.button == SDL_BUTTON_LEFT;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        face = player_ui_nk_pad_face(next_ui, event);
+        /* Setup asks which of the two confirms: there both do. */
+        return face == SDL_GAMEPAD_BUTTON_SOUTH ||
+               (face == SDL_GAMEPAD_BUTTON_EAST && app->active_view == VIEW_SETUP_WIZARD &&
+                app->wizard.step == WIZARD_STEP_CONTROLS);
+    default:
+        return false;
+    }
+}
+
+/* Whether the event goes back: Esc, Backspace, the system's Back, a mouse's back button or a
+   controller's. */
+static bool player_event_goes_back(const PlayerUiNk *next_ui, const SDL_Event *event) {
+    switch (event->type) {
+    case SDL_EVENT_KEY_DOWN:
+        return event->key.key == SDLK_ESCAPE || event->key.key == SDLK_BACKSPACE ||
+               event->key.key == SDLK_AC_BACK;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        return event->button.button == SDL_BUTTON_X1;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        return player_ui_nk_pad_face(next_ui, event) == SDL_GAMEPAD_BUTTON_EAST;
+    default:
+        return false;
+    }
+}
+
+/* Whether a frame has shown the page as it is now. The keys of an open text box stay where they
+   are, so quick typing on them waits for none. */
+static bool player_page_seen(const PlayerApp *app, const PlayerUiNk *next_ui) {
+    return player_ui_nk_page_key(next_ui, app) == s_seen.page &&
+           (!s_seen.undrawn || player_ui_nk_find_open(next_ui) || player_ui_nk_nickname_open(next_ui));
+}
+
+/* Whether a confirm was made on something the player had not seen (s_seen). */
+static bool player_confirm_is_early(const PlayerApp *app, const PlayerUiNk *next_ui, const SDL_Event *event) {
+    if (!player_page_seen(app, next_ui) || event->common.timestamp < s_seen.page_ns) return true;
+    return event->common.timestamp < s_seen.confirm_ns && !player_ui_nk_find_open(next_ui) &&
+           !player_ui_nk_nickname_open(next_ui);
+}
+
+/* Presses made while a game is removed do nothing, then or on the next page, and neither does a
+   confirm made too early. */
+static bool player_press_is_dropped(const PlayerApp *app, const PlayerUiNk *next_ui, const SDL_Event *event) {
+    if (!player_event_is_press(event)) return false;
+    if (player_app_removal_running(app) || event->common.timestamp < s_press_from_ns) return true;
+    if (player_event_confirms(app, next_ui, event)) {
+        if (player_confirm_is_early(app, next_ui, event)) return true;
+        s_seen.undrawn = true;
+    } else if (player_event_goes_back(next_ui, event)) {
+        s_seen.undrawn = true;
+    }
+    return false;
+}
+
+/* Before a frame: the page it draws. A press that acts in this frame is shown by the next one. */
+static uint64_t player_frame_page(const PlayerApp *app, const PlayerUiNk *next_ui, bool *acts) {
+    *acts = player_ui_nk_press_waits(next_ui);
+    if (*acts) s_seen.undrawn = true;
+    return player_ui_nk_page_key(next_ui, app);
+}
+
+/* After it: a page the frame itself opened is also shown by the next one. */
+static void player_note_seen(const PlayerApp *app, const PlayerUiNk *next_ui, uint64_t page, bool acts) {
+    const uint64_t now = SDL_GetTicksNS();
+    if (page != s_seen.page) {
+        s_seen.page = page;
+        s_seen.page_ns = now;
+    }
+    if (s_seen.undrawn && !acts && page == player_ui_nk_page_key(next_ui, app)) {
+        s_seen.undrawn = false;
+        s_seen.confirm_ns = now;
+    }
 }
 /* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
 static NkPadHold s_pad_back_hold;
@@ -2513,7 +2600,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     SDL_Event escape;
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
-    if (player_press_is_dropped(app, event)) return true;
+    if (player_press_is_dropped(app, next_ui, event)) return true;
     /* SDL reports touch and pen presses as mouse presses too. Take only the mouse event. */
     if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
@@ -12900,7 +12987,8 @@ static void player_frame_begin(PlayerRun *run) {
                                  run->package_status_job ? run->package_status_job->round : 0u,
                                  run->package_status_round, s_count_job != NULL);
         player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
-                                   run->package_status_job != NULL || s_cheat_db_job != NULL);
+                                   run->package_status_job != NULL || s_cheat_db_job != NULL,
+                                   player_page_seen(app, run->next_ui));
     }
     uint64_t now_tick = SDL_GetTicks();
     uint32_t delta_ms = (uint32_t)(now_tick >= run->last_tick ? (now_tick - run->last_tick) : 0);
@@ -12967,8 +13055,11 @@ static void player_redraw_from_expose(PlayerRun *run) {
     memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
+        bool acts;
+        const uint64_t page = player_frame_page(app, run->next_ui, &acts);
         player_ui_nk_set_window_seen(run->next_ui, player_run_window_seen(run));
-        (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
+        if (player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action))
+            player_note_seen(app, run->next_ui, page, acts);
     }
     /* Rendering can fail after the UI commits its action. */
     if (action.kind != PLAYER_UI_ACTION_NONE) {
@@ -13046,10 +13137,10 @@ static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
 
 /* The next event that is already there. After a press it is never another press: the frame in
    which the first one acts comes before it, or what a key answers at once (Back, a shortcut, a
-   page turn) would put another control under that press. */
+   page turn) would put another control under that press. While it waits, SDL is not asked for
+   more: a device that always has something new would keep the frame away. */
 static bool player_next_event(PlayerRun *run, SDL_Event *event) {
     if (!player_ui_nk_press_waits(run->next_ui)) return SDL_PollEvent(event);
-    SDL_PumpEvents();
     if (SDL_PeepEvents(event, 1, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) != 1) return false;
     switch (event->type) {
     case SDL_EVENT_KEY_DOWN:
@@ -13083,6 +13174,7 @@ static void player_frame_events(PlayerRun *run) {
     /* A press can wait from the last frame, whose controls had no place yet: it acts in the next
        one. Once only, so that a launcher that draws nothing still hears everything. */
     run->press_drawn = !run->press_drawn && player_ui_nk_press_waits(run->next_ui);
+    if (run->press_drawn) SDL_PumpEvents();
     event_available = run->press_drawn
         ? player_next_event(run, &event)
         : SDL_WaitEventTimeout(&event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
@@ -13838,10 +13930,17 @@ static void player_frame_render(PlayerRun *run) {
         run->expose_action_pending = false;
         player_apply_expose_action(run);
     }
-    if (player_run_pace(run, 0u).draw)
+    if (player_run_pace(run, 0u).draw && !player_ui_test_window_undrawn(&run->ui_test)) {
+        bool acts;
+        const uint64_t page = player_frame_page(app, run->next_ui, &acts);
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
-    else
+        player_note_seen(app, run->next_ui, page, acts);
+    } else {
+        /* Nothing shows what a press would do now, so none is kept for the frame after the window
+           is back. */
+        player_ui_nk_drop_input(run->next_ui);
         player_ui_nk_request_present(run->next_ui);
+    }
     if (run->removal_result_undrawn) {
         run->removal_result_undrawn = false;
         s_press_from_ns = SDL_GetTicksNS();

@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -1586,6 +1587,21 @@ class CliTests(unittest.TestCase):
                 self.assertRegex(lines[0], r"^Report error: The report could not be written: [^\n]+\.$")
                 self.assertEqual(lines[1:], [f"An unfinished file was left in the reports folder: {path}"
                                              for path in left])
+
+    def test_the_next_report_takes_an_unfinished_one_away(self) -> None:
+        # #6191: only a report's own, and not one that can still be in the making.
+        names = {"20261231T120000Z-launcher.zip.partial": 3600, "20261231T120001Z-launcher.zip.partial": 0,
+                 "mine.zip.partial": 3600, "20261231T120000Z-launcher.zip": 3600}
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            reports = fx.data / "reports"
+            reports.mkdir()
+            for name, age in names.items():
+                (reports / name).write_bytes(b"x")
+                os.utime(reports / name, (time.time() - age,) * 2)
+            written = rb.write_bundle(fx.plan(), reports)
+            self.assertEqual({path.name for path in reports.iterdir()},
+                             {written.name, *list(names)[1:]})
 
     @unittest.skipUnless(os.path.exists("/dev/full"), "needs a full device")
     def test_answer_on_a_full_device(self) -> None:

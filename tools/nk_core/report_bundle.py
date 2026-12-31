@@ -21,6 +21,7 @@ because both read the same already-redacted bytes.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import getpass
 import json
@@ -31,6 +32,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -568,6 +570,7 @@ def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
 
 
 _ID_OK = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+_UNFINISHED = re.compile(r"\d{8}T\d{6}Z-[a-z0-9-]+\.zip\.partial")   # build_plan's archive_name
 #: The build commit the player's About page shows: a short or full hex object id.
 _COMMIT_OK = re.compile(r"^[0-9a-f]{4,64}$")
 
@@ -1176,6 +1179,15 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
     return plan
 
 
+def _remove_unfinished(output_dir: Path) -> None:
+    """Take away what earlier reports that failed had to leave (write_bundle). One written in the
+    last minutes can be another report's that is still being made."""
+    for path in output_dir.glob("*.zip.partial"):
+        with contextlib.suppress(OSError):
+            if _UNFINISHED.fullmatch(path.name) and time.time() - path.stat().st_mtime > 300:
+                path.unlink()
+
+
 def write_bundle(plan: BundlePlan, output_dir: Path, now: _dt.datetime | None = None,
                  answer: Callable[[Path], None] | None = None) -> Path:
     """Write the plan's files as one ZIP in ``output_dir`` (made if missing). The archive is
@@ -1187,6 +1199,7 @@ def write_bundle(plan: BundlePlan, output_dir: Path, now: _dt.datetime | None = 
         output_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ReportError(f"The reports folder could not be made: {exc.strerror or exc}.") from exc
+    _remove_unfinished(output_dir)
     final = output_dir / plan.archive_name
     partial = output_dir / (plan.archive_name + ".partial")
     try:
@@ -1204,7 +1217,8 @@ def write_bundle(plan: BundlePlan, output_dir: Path, now: _dt.datetime | None = 
         try:
             partial.unlink(missing_ok=True)
         except OSError:
-            # On a line of its own: the player shows the first one (player_report_error_line).
+            # On a line of its own: the player shows the first one (player_report_error_line). The
+            # next report takes the file away.
             reason += f"\nAn unfinished file was left in the reports folder: {partial.name}"
         raise ReportError(reason) from exc
     return final

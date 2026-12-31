@@ -841,6 +841,8 @@ void nk_ui_drop_input(NkUi *ui) {
     }
     ui->event_count = 0u;
     ui->held_count = 0u;
+    ui->tap_count = 0u;   /* a tapped prompt's, kept for the next frame */
+    ui->tapped_back = false;
     ui->input_held = false;
     ui->pointer_lifted = false;
     ui->stick_push = 0.0f;

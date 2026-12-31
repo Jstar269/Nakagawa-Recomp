@@ -199,7 +199,8 @@ typedef struct PlayerUiTest {
     uint64_t wait_view_mask;
     bool fake_game_running;
     bool modal_expose_before_render;
-    bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
+    bool window_minimized;   /* WINDOW_MINIMIZED or WINDOW_AWAY until WINDOW_RESTORED */
+    bool window_undrawn;     /* WINDOW_AWAY until WINDOW_RESTORED */
     char *drop_data;         /* a scripted file drop's data, until its event is handled */
     SDL_Texture *render_target;
     uint64_t first_frame_started_ns;
@@ -231,6 +232,8 @@ static inline bool player_ui_test_game_faked(const PlayerUiTest *t) {
 static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t) {
     return t->mode && t->window_minimized ? SDL_WINDOW_MINIMIZED : 0;
 }
+/* Whether the run draws nothing now, as the launcher with a minimised window. */
+static inline bool player_ui_test_window_undrawn(const PlayerUiTest *t) { return t->mode && t->window_undrawn; }
 /* Puts a synthetic state onto a loaded app: card images, a fake running game, a
    synthetic error. */
 void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app);
@@ -254,9 +257,10 @@ const char *player_ui_test_report_data_root(void);
 /* True when the script asked the Problem report worker thread to fail to start. */
 bool player_ui_test_fail_report_thread_create(void);
 bool player_ui_test_fail_remove_thread_create(void);
-/* One frame's scripted step: the waits, the assertions and the next event. */
+/* One frame's scripted step: the waits, the assertions and the next event. A script confirms as a
+   person does, once `seen` says that the page is on the screen; WITH_NEXT's second press doesn't wait. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
-                                bool background_pending);
+                                bool background_pending, bool seen);
 /* Every frame, before the script's step: the work that a WAIT_MS also waits for. */
 void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_check_round,
                               uint64_t package_status_round, bool player_count_runs);
@@ -399,6 +403,7 @@ static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t)
     (void)t;
     return 0;
 }
+static inline bool player_ui_test_window_undrawn(const PlayerUiTest *t) { (void)t; return false; }
 static inline void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     (void)t; (void)app;
 }
@@ -440,8 +445,8 @@ static inline void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_chec
 }
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
                                               SDL_Window *window, bool *running,
-                                              bool background_pending) {
-    (void)t; (void)app; (void)window; (void)running; (void)background_pending;
+                                              bool background_pending, bool seen) {
+    (void)t; (void)app; (void)window; (void)running; (void)background_pending; (void)seen;
 }
 static inline void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     (void)t; (void)event;

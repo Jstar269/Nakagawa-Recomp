@@ -2790,6 +2790,11 @@ bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
 /* nk_ui_press_waits: the next frame comes before the next press. */
 bool player_ui_nk_press_waits(const PlayerUiNk *player);
+/* nk_ui_drop_input, for a pass that draws nothing: no later frame answers its presses. */
+void player_ui_nk_drop_input(PlayerUiNk *player);
+/* What the player is on: a view, a wizard step, a page, a question or a text box. Another one has
+   another key, which is never 0. */
+uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app);
 /* How long the host's loop may wait for input, at most idle_ms, before it
    draws the next frame (nk_ui_wait_s): the rest of the display frame while something on
    screen still moves (a drag's momentum, a ring, rule or fill easing), until

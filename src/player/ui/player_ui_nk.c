@@ -1136,6 +1136,21 @@ bool player_ui_nk_press_waits(const PlayerUiNk *player) {
     return player != NULL && player->ready && nk_ui_press_waits(player->ui);
 }
 
+void player_ui_nk_drop_input(PlayerUiNk *player) {
+    if (player != NULL && player->ready) nk_ui_drop_input(player->ui);
+}
+
+uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app) {
+    uint64_t key = 1u | (uint64_t)(uint8_t)app->active_view << 8;
+    if (app->active_view == VIEW_SETUP_WIZARD) key |= (uint64_t)(uint8_t)app->wizard.step << 16;
+    if (player == NULL || !player->ready) return key;
+    key |= (uint64_t)player_ui_nk_nav_serial(player) << 32;
+    key |= (uint64_t)(uint8_t)nk_ui_router_current(player->router) << 24;
+    if (player_ui_nk_find_open(player)) key |= 2u;
+    if (player->nickname_open) key |= 4u;
+    return key | (uint64_t)((unsigned)player->opening.page & 7u) << 3;
+}
+
 void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s) {
     if (player == NULL || !isfinite(now_s)) return;
     player->clock_held = true;

@@ -4402,6 +4402,52 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
                 self.assertEqual((frames[-1]["view"], frames[-1]["next_route"]), ("library", "2"), run["stdout"])
 
+    def test_a_second_confirm_in_the_same_moment_acts_on_no_page_it_opened(self) -> None:
+        """#6276: two confirms before the next frame, on a playable game in the library. The first opens the
+        game's page. The player hasn't seen it yet, so the second starts nothing. The same with Back, then
+        Confirm, in Settings over that page. Failing before: the game started."""
+        opened = ("WAIT_PACKAGE_STATUS=OK,10000", "WAIT_LAID_OUT=5000")
+        settings = (*opened, "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_F1", "WAIT_MS=200",
+                    "WAIT_LAID_OUT=5000")
+        click = (f"MOUSE_ON={0x10000}", "MOUSE_DOWN", "WAIT_MS=60")
+        for before, press, then in ((opened, "KEY_RETURN", "KEY_RETURN"), (opened, "PAD_SOUTH", "PAD_SOUTH"),
+                                    ((*opened, *click), "MOUSE_UP", "KEY_RETURN"),
+                                    (settings, "KEY_ESCAPE", "KEY_RETURN"), (settings, "PAD_EAST", "PAD_SOUTH")):
+            with self.subTest(press=press, then=then):
+                run = self.run_player("ready", (*before, "WITH_NEXT", press, then, "WAIT_MS=500"),
+                                      post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertIn(frames[-1]["view"], ("library", "ready_library"))
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_press_while_nothing_is_drawn_does_nothing_later(self) -> None:
+        """#6276: the window is minimised over Settings, so nothing is drawn. Confirm, then Back: back in
+        view, the launcher shows the game's page and starts nothing. Failing before: the game started."""
+        for confirm, back in (("KEY_RETURN", "KEY_ESCAPE"), ("PAD_SOUTH", "PAD_EAST")):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "KEY_F1", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "WINDOW_AWAY", "WAIT_ONLY_MS=60",
+                              confirm, "WAIT_ONLY_MS=60", back, "WAIT_ONLY_MS=60", "WINDOW_RESTORED", "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("window minimized=1", run["stdout"])
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertIn(frames[-1]["view"], ("library", "ready_library"))
+                self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
+    def test_a_device_that_never_rests_keeps_no_press_from_its_frame(self) -> None:
+        """#6276: a joystick whose axis has moved each time SDL looks. Enter still opens the game. Failing
+        before: the launcher took its events for ever, and the frame never came."""
+        run = self.next_ui_run("library", ("WAIT_LAID_OUT=5000", "JOY_PLUG=2", "WAIT_MS=200", "KEY_RETURN",
+                                           "WAIT_MS=300"), library_titles=3, timeout=60.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_route"], "2", run["stdout"])
+
     def test_the_launcher_lets_the_display_sleep(self) -> None:
         """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
         stay open for hours, gives the system its screen saver and display sleep back."""
@@ -19148,13 +19194,14 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_NEXT)
 
     def test_queue_press_stays_with_the_game_whose_button_it_was(self) -> None:
-        """#6276: the next presses can come before the page has drawn the change. A second Enter on a
-        removed game's button does nothing, also when an arrow follows it; on Later it goes on with
-        the game that moved. Failing before: Enter and Left took the next game out too."""
+        """#6276: the next presses can come before the page has drawn the change. A second confirm does
+        nothing then, on Remove or on Later, also when an arrow follows it. Failing before: it took the
+        next game out too."""
         for name, titles, button, keys, order in (
                 ("remove, then Left", 2, 0x4A30, ("KEY_RETURN", "KEY_LEFT"), [1]),
                 ("remove twice", 3, 0x4A30, ("KEY_RETURN", "KEY_RETURN"), [1, 2]),
-                ("later twice", 3, 0x4A20, ("KEY_RETURN", "KEY_LEFT"), [1, 2, 0])):
+                ("remove twice, pad", 3, 0x4A30, ("PAD_SOUTH", "PAD_SOUTH"), [1, 2]),
+                ("later twice", 3, 0x4A20, ("KEY_RETURN", "KEY_LEFT"), [1, 0, 2])):
             with self.subTest(name):
                 _, texts = self.paused_queue_run(titles, button, together=keys)
                 self.assertEqual(self.queue_order(texts[-1]), order)
