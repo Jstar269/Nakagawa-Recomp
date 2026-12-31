@@ -543,8 +543,77 @@ static void dc_exact(DcTest *t) {
     }
 }
 
+/* PSP-3000, ge-depth-views (PSP-GE-DEPTHMAP-001), #6147. Each point writes its index plus one.
+ * Read the physical words, the CPU view and a 5650 texture drawn from that view. */
+static void dc_depth_views(DcTest *t) {
+    static const struct { int n, narrow, wide; } points[] = {
+        {0, 0x2040, 0x2040}, {1, 0x2042, 0x2042}, {16, 0x2060, 0x2000},
+        {32, 0x2000, 0x20c0}, {64, 0x20c0, 0x2140}, {128, 0x2140, 0x2240},
+        {256, 0x2240, 0x2060}, {512, 0x2440, 0x2440}, {4096, 0x0040, 0x0040},
+    };
+    enum { count = sizeof points / sizeof points[0], base = 0x04108000 };
+    for (int cell = 0; cell < 6; cell++) {
+        const int fmt = cell < 3 ? cell : 3;
+        const uint32_t zb = cell == 4 ? 0x04106000u : base;
+        dc_begin(t, "ge-depth-views", cell, 0, 240, -136, -32767.5f, 32767.5f, 0);
+        ge_zbuf_invalidate_guest_span(0x04104000u, 0x48000u);
+        memset(SR_HOST(0x04104000u), 0, 0x48000u);
+        dc_word(t, 0x9e, zb);
+        dc_word(t, 0xd2, fmt);
+        dc_word(t, 0x23, 1);
+        DcShort *v = (DcShort *)SR_HOST(DC_V);
+        for (int i = 0; i < count; i++) {
+            const int n = points[i].n;
+            v[i] = (DcShort){~0u, n % 512, n / 512, n + 1, 0};
+        }
+        dc_prim(t, 0x80011c, DC_V, 0, count);
+        if (cell == 5) {
+            /* Change only the picture format. 5650 pixel 32 shares 8888 pixel 16's word.
+             * Replace 17 by 16, then try to write 17 again with LEQUAL. */
+            v[count] = (DcShort){~0u, 32, 0, 16, 0};
+            dc_word(t, 0xd2, 0);
+            dc_word(t, 0xde, 5);
+            dc_prim(t, 0x80011c, DC_V + count * sizeof *v, 0, 1);
+            dc_word(t, 0xd2, 3);
+            dc_prim(t, 0x80011c, DC_V + 2 * sizeof *v, 0, 1);
+        }
+        if (cell == 3) {
+            const int16_t rect[] = {0,0,0,0,0, 480,9,480,9,0};
+            memcpy(SR_HOST(DC_TEX), rect, sizeof rect);
+            dc_word(t, 0x23, 0);
+            dc_word(t, 0x1e, 1);
+            dc_word(t, 0xa0, 0x04708000);
+            dc_word(t, 0xa8, 0x40200);
+            dc_word(t, 0xb8, 0x409);
+            dc_word(t, 0xc0, 0);
+            dc_word(t, 0xc2, 0);
+            dc_word(t, 0xc3, 0);
+            dc_word(t, 0xc6, 0);
+            dc_word(t, 0xc9, 3);
+            dc_word(t, 0xcb, 0);
+            dc_prim(t, 0x800102, DC_TEX, 6, 2);
+        }
+        dc_run(t, 0);
+        if (cell == 4) {
+            dc_check(t, MEM_R16(0x04104040u), 1);
+            continue;
+        }
+        for (int i = 0; i < count; i++) {
+            const int n = points[i].n;
+            const uint32_t z = cell == 5 && n == 16 ? 16 : n + 1;
+            dc_check(t, MEM_R16(base + (fmt == 3 ? points[i].wide : points[i].narrow)), z);
+            dc_check(t, MEM_R16((fmt == 3 ? 0x04708000u : 0x04308000u) + n * 2), z);
+            if (cell == 3) {
+                const uint32_t c = MEM_R32(DC_FB + n * 4);
+                dc_check(t, ((c >> 3) & 31) | ((c >> 5) & 0x7e0) | ((c >> 8) & 0xf800), z);
+            }
+        }
+    }
+}
+
 static int dc_recordings(void) {
     DcTest t = {0};
+    dc_depth_views(&t);
     dc_precision(&t);
     dc_indices(&t);
     dc_cull(&t);

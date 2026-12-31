@@ -1385,28 +1385,26 @@ static uint16_t s_zbuf[272 * 512];
 static uint32_t s_zbuf_guest_base;
 static uint32_t s_zbuf_guest_stride;
 static uint32_t s_zbuf_guest_rows;      /* ge_zbuf_rows of the two above, set where the span below is */
-/* The installed surface's guest span, [first, end): ge_zbuf_guest_span_bounds of the base and
- * stride above, stored by each path that sets s_zbuf_guest_valid and read only while it is set.
+/* The installed surface's guest span, [first, end): ge_zbuf_guest_span_bounds of the base,
+ * stride and layout, stored by each path that sets s_zbuf_guest_valid and read only while it is set.
  * Every colour pixel the rasteriser loads or stores and every CPU access to VRAM asks whether it
  * overlaps this span, so it is read here and not worked out again: that cut the software GE's
  * time per frame on a New 3DS by a fifth (#3492). */
 static uint32_t s_zbuf_guest_first, s_zbuf_guest_end;
 static int s_zbuf_guest_valid;
 static int s_zbuf_guest_dirty;
-static int s_zbuf_layout_accepted;   /* ge_zbuf_layout_valid() passed for the cached pair */
-/* The pair ge_zbuf_layout_valid() refused last (stride 0: none). A refused surface is never installed,
- * so every depth-tested pixel asks again. */
-static uint32_t s_zbuf_refused_base, s_zbuf_refused_stride;
+/* The saved flag was 1 for any valid surface when all used the 16-bit picture layout. */
+static int s_zbuf_guest_16bit;
+/* Last refused base and stride for each layout. A zero stride means none. */
+static uint32_t s_zbuf_refused_base[2], s_zbuf_refused_stride[2];
 static int s_zbuf_boundary_reported;
 
 static uint32_t zbuf_stride(void) { return ge.zbw ? ge.zbw : (ge.fbw ? ge.fbw : 512); }
 
-/* Extremes of (v ^ mask) over every integer v in [lo, hi]. The range is covered by aligned
- * power-of-two blocks: inside one block the XOR only permutes the low bits, so each block maps onto
- * one aligned interval. The maximum may be the odd byte above the highest even address a 16-bit
- * surface uses, which the caller rounds. */
-static void ge_xor_range_extremes(uint64_t lo, uint64_t hi, uint64_t mask,
-                                  uint64_t *min_out, uint64_t *max_out) {
+/* In an aligned power-of-two block the low bits vary freely. Permute their mask too:
+ * the lowest and highest images have all those bits clear and set, respectively. */
+static void ge_zbuf_range_extremes(uint64_t lo, uint64_t hi, int depth_8888,
+                                   uint64_t *min_out, uint64_t *max_out) {
     uint64_t mn = UINT64_MAX, mx = 0u;
     uint64_t v = lo;
     while (v <= hi) {
@@ -1415,9 +1413,10 @@ static void ge_xor_range_extremes(uint64_t lo, uint64_t hi, uint64_t mask,
                v + ((1ull << (k + 1u)) - 1u) <= hi)
             k++;
         uint64_t low_mask = (1ull << k) - 1u;
-        uint64_t image = v ^ mask;
-        uint64_t block_lo = image & ~low_mask;
-        uint64_t block_hi = image | low_mask;
+        uint32_t image = ge_zbuf_guest_address((uint32_t)v, depth_8888);
+        uint32_t varying = ge_zbuf_permute((uint32_t)low_mask, depth_8888);
+        uint32_t block_lo = image & ~varying;
+        uint32_t block_hi = image | varying;
         if (block_lo < mn) mn = block_lo;
         if (block_hi > mx) mx = block_hi;
         v += low_mask + 1u;
@@ -1438,11 +1437,10 @@ uint32_t ge_zbuf_rows(uint32_t base, uint32_t stride) {
     return fit < 272u ? fit : 272u;
 }
 
-/* The GE XORs bits 6 and 13 of the absolute address of each depth pixel (PSP-3000 6.6.1, measured
- * 2026-10-21 with zbp 0x0ce000). The span is therefore the XOR image of the surface's absolute range.
- * It walks the range's blocks each time, so whoever asks on every VRAM access keeps the answer:
+/* The span covers the physical addresses of the surface's words. Computing it
+ * walks the range's blocks each time, so whoever asks on every VRAM access keeps the answer:
  * s_zbuf_guest_first and s_zbuf_guest_end here, DepthEnt in ge_gpu.c (#1296, #4664). */
-int ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
+int ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride, int depth_8888,
                               uint32_t *first, uint32_t *end) {
     if (stride == 0u || stride > 512u || !first || !end) return 0;
     uint32_t pixels = stride * ge_zbuf_rows(base, stride);
@@ -1450,7 +1448,7 @@ int ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
     uint64_t lo = base;
     uint64_t hi = (uint64_t)base + 2u * ((uint64_t)pixels - 1u);
     uint64_t min_addr, max_addr;
-    ge_xor_range_extremes(lo, hi, 0x2040u, &min_addr, &max_addr);
+    ge_zbuf_range_extremes(lo, hi, depth_8888, &min_addr, &max_addr);
     /* Past the last word: max_addr is that word's address or its odd byte's. Exact, as a surface
      * may end where VRAM does (#5670). */
     uint64_t end64 = (max_addr | 1u) + 1u;
@@ -1467,7 +1465,7 @@ static void ge_zbuf_boundary(const char *code, const char *sentence) {
 }
 
 /* On success *first and *end hold the surface's span, for the caller that installs it. */
-static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride,
+static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride, int depth_8888,
                                 uint32_t *first, uint32_t *end) {
     if (stride == 0u || stride > 512u) {
         ge_zbuf_boundary("VRAM_DEPTH_STRIDE_UNSUPPORTED",
@@ -1482,7 +1480,7 @@ static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride,
     /* The surface's rows (ge_zbuf_rows) lie in the 2 MiB of physical VRAM through the linear 0x040
      * view: its accessors copy through SR_HOST_LINEAR, which does not translate the 0x042-0x046
      * mirrors, so a span past 0x04200000 or based in a mirror would miss VRAM. */
-    if (!ge_zbuf_guest_span_bounds(base, stride, first, end) ||
+    if (!ge_zbuf_guest_span_bounds(base, stride, depth_8888, first, end) ||
         *first < SR_VRAM_CPU_BASE || *end > SR_VRAM_CPU_BASE + 0x00200000u) {
         ge_zbuf_boundary("VRAM_DEPTH_SPAN_UNSUPPORTED",
                          "depth buffers without one whole row in VRAM's 0x04000000 view are not supported yet: draws that use depth are dropped.");
@@ -1491,20 +1489,13 @@ static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride,
     return 1;
 }
 
-static uint32_t ge_zbuf_guest_address(uint32_t x, uint32_t y,
-                                      uint32_t base, uint32_t stride) {
-    uint32_t linear = (y * stride + x) * 2u;
-    /* XOR of the absolute address, not of the offset within the buffer (see ge_zbuf_guest_span_bounds). */
-    return (base + linear) ^ 0x2040u;
-}
-
-/* Copy row y between s_zbuf and guest VRAM. The XOR changes nothing inside an aligned 64-byte block, so
- * the pixels that start in one lie side by side: a row goes in runs of up to 32, not pixel by pixel. */
-static int ge_zbuf_copy_row(uint32_t y, uint32_t base, uint32_t stride, int to_guest) {
+/* Copy up to the next address bit that changes place, even for a partial first run. */
+static int ge_zbuf_copy_row(uint32_t y, uint32_t base, uint32_t stride, int depth_8888, int to_guest) {
+    const uint32_t block = depth_8888 ? 32u : 64u;
     uint16_t *row = s_zbuf + y * stride;
     for (uint32_t x = 0, run; x < stride; x += run) {
-        const uint32_t addr = ge_zbuf_guest_address(x, y, base, stride);
-        run = (65u - (addr & 63u)) / 2u;
+        const uint32_t addr = ge_zbuf_guest_address(base + (y * stride + x) * 2u, depth_8888);
+        run = (block + 1u - (addr & (block - 1u))) / 2u;
         if (run > stride - x) run = stride - x;
         if (!sr_inrange_n(addr, run * 2u)) return 0;
         if (to_guest) memcpy(SR_HOST_LINEAR(addr), row + x, run * 2u);
@@ -1522,11 +1513,11 @@ static int ge_zbuf_range_overlaps(uint32_t addr, uint32_t width) {
 int ge_zbuf_materialize_current(void) {
     if (!s_zbuf_guest_valid || !s_zbuf_guest_dirty) return 1;
     for (uint32_t y = 0; y < s_zbuf_guest_rows; y++)
-        if (!ge_zbuf_copy_row(y, s_zbuf_guest_base, s_zbuf_guest_stride, 1)) return 0;
+        if (!ge_zbuf_copy_row(y, s_zbuf_guest_base, s_zbuf_guest_stride, !s_zbuf_guest_16bit, 1)) return 0;
     s_zbuf_guest_dirty = 0;
     if (s_gpu && s_gpu->depth_written)
-        s_gpu->depth_written(s_zbuf_guest_base, s_zbuf_guest_stride, s_zbuf_guest_first,
-                             s_zbuf_guest_end - s_zbuf_guest_first);
+        s_gpu->depth_written(s_zbuf_guest_base, s_zbuf_guest_stride, !s_zbuf_guest_16bit,
+                             s_zbuf_guest_first, s_zbuf_guest_end - s_zbuf_guest_first);
     return 1;
 }
 
@@ -1534,45 +1525,40 @@ int ge_zbuf_prepare_current(void) {
     uint32_t base = ge.zbp ? SR_PHYS(ge.zbp) : SR_VRAM_CPU_BASE;
     if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
     uint32_t stride = zbuf_stride();
-    /* Every depth-tested pixel asks; validity depends only on (base, stride), and a cached
-     * surface was accepted for exactly this pair when it was loaded. */
-    if (s_zbuf_layout_accepted && s_zbuf_guest_valid && s_zbuf_guest_base == base &&
-        s_zbuf_guest_stride == stride)
-        return 1;
-    if (s_zbuf_refused_stride == stride && s_zbuf_refused_base == base) return 0;
+    const int depth_8888 = ge.fbfmt == 3u;
+    if (s_zbuf_guest_valid && s_zbuf_guest_base == base && s_zbuf_guest_stride == stride &&
+        s_zbuf_guest_16bit == !depth_8888) return 1;
+    if (s_zbuf_refused_stride[depth_8888] == stride && s_zbuf_refused_base[depth_8888] == base) return 0;
     uint32_t first, end;
-    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) {
-        s_zbuf_refused_base = base;
-        s_zbuf_refused_stride = stride;
+    if (!ge_zbuf_layout_valid(base, stride, depth_8888, &first, &end)) {
+        s_zbuf_refused_base[depth_8888] = base;
+        s_zbuf_refused_stride[depth_8888] = stride;
         return 0;
     }
     const uint32_t rows = ge_zbuf_rows(base, stride);
 
-    if (!s_zbuf_guest_valid || s_zbuf_guest_base != base ||
-        s_zbuf_guest_stride != stride) {
-        if (!ge_zbuf_materialize_current()) {
-            ge_zbuf_boundary("VRAM_DEPTH_WRITEBACK_FAILED",
-                             "the previous depth surface could not be written to guest VRAM yet.");
-            return 0;
-        }
-        for (uint32_t y = 0; y < rows; y++) {
-            uint32_t row = y * stride;
-            if (!ge_zbuf_copy_row(y, base, stride, 0)) return 0;
-            if (stride < 512u)
-                memset(s_zbuf + row + stride, 0,
-                       (size_t)(512u - stride) * sizeof s_zbuf[0]);
-        }
-        if (rows < 272u)
-            memset(s_zbuf + rows * stride, 0, sizeof s_zbuf - (size_t)rows * stride * sizeof s_zbuf[0]);
-        s_zbuf_guest_base = base;
-        s_zbuf_guest_stride = stride;
-        s_zbuf_guest_dirty = 0;
+    if (!ge_zbuf_materialize_current()) {
+        ge_zbuf_boundary("VRAM_DEPTH_WRITEBACK_FAILED",
+                         "the previous depth surface could not be written to guest VRAM yet.");
+        return 0;
     }
+    for (uint32_t y = 0; y < rows; y++) {
+        uint32_t row = y * stride;
+        if (!ge_zbuf_copy_row(y, base, stride, depth_8888, 0)) return 0;
+        if (stride < 512u)
+            memset(s_zbuf + row + stride, 0,
+                   (size_t)(512u - stride) * sizeof s_zbuf[0]);
+    }
+    if (rows < 272u)
+        memset(s_zbuf + rows * stride, 0, sizeof s_zbuf - (size_t)rows * stride * sizeof s_zbuf[0]);
+    s_zbuf_guest_base = base;
+    s_zbuf_guest_stride = stride;
+    s_zbuf_guest_16bit = !depth_8888;
+    s_zbuf_guest_dirty = 0;
     s_zbuf_guest_rows = rows;
     s_zbuf_guest_first = first;
     s_zbuf_guest_end = end;
     s_zbuf_guest_valid = 1;
-    s_zbuf_layout_accepted = 1;
     return 1;
 }
 
@@ -1587,14 +1573,14 @@ void ge_zbuf_note_external_write(void) {
     if (base < 0x00200000u) base += SR_VRAM_CPU_BASE;
     uint32_t stride = zbuf_stride();
     uint32_t first, end;
-    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return;
+    if (!ge_zbuf_layout_valid(base, stride, ge.fbfmt == 3u, &first, &end)) return;
+    s_zbuf_guest_16bit = ge.fbfmt != 3u;
     s_zbuf_guest_base = base;
     s_zbuf_guest_stride = stride;
     s_zbuf_guest_rows = ge_zbuf_rows(base, stride);
     s_zbuf_guest_first = first;
     s_zbuf_guest_end = end;
     s_zbuf_guest_valid = 1;
-    s_zbuf_layout_accepted = 1;
     ge_zbuf_note_write();
 }
 
@@ -1764,7 +1750,6 @@ void ge_replay_restore(const GeState *state, const uint16_t *zbuf) {
      * this zbp and zbw, so the first depth access reloads from the captured VRAM, as the
      * live run would, instead of trusting the blob. */
     s_zbuf_guest_valid = 0;
-    s_zbuf_layout_accepted = 0;
     s_zbuf_guest_dirty = 0;
     if (s_tr_enabled > 0) ge_transition_trace_sync_written();
     s_ge_inited = 1;
@@ -1800,7 +1785,7 @@ static int zbuf_past_block_address(uint32_t idx, uint32_t *addr) {
     static int reported;
     if (idx < 273u * 512u) {
         /* s_zbuf_guest_base lies in VRAM and 2 * idx is below 0x44400: no overflow. */
-        const uint32_t a = ge_zbuf_guest_address(idx, 0u, s_zbuf_guest_base, s_zbuf_guest_stride);
+        const uint32_t a = ge_zbuf_guest_address(s_zbuf_guest_base + 2u * idx, !s_zbuf_guest_16bit);
         if (a >= SR_VRAM_CPU_BASE && a <= SR_VRAM_CPU_BASE + 0x00200000u - 2u) {
             *addr = a;
             return 1;
@@ -3560,17 +3545,12 @@ static uint32_t ge_depth16_gray(uint16_t z) {
     return gray | (gray << 8) | (gray << 16) | 0xFF000000u;
 }
 
-/* Where the GE stored the depth pixel whose linear address is `linear` (base + 2 * (y *
- * stride + x)): at that address XOR 0x2040 in VRAM, measured on a PSP-3000
- * (PSP-VRAM-MIRROR-001; ge_zbuf_guest_address), given here through the identity 0x040 view.
- * Any VRAM view of the window names the same surface; a VRAM offset below 2 MiB is a zbp. An
- * address outside VRAM is read as given. The XOR moves an address only inside its 16 KiB
- * block, so it never leaves the 2 MiB. */
-static uint32_t ge_depth16_pixel_address(uint32_t linear) {
+/* All views name the same depth window. Outside VRAM read the address as given. */
+static uint32_t ge_depth16_pixel_address(uint32_t linear, int depth_8888) {
     uint32_t phys = SR_PHYS(linear);
     if (phys < 0x00200000u) phys += SR_VRAM_CPU_BASE;
     if (!sr_vram_cpu_aperture(phys)) return linear;
-    return (SR_VRAM_CPU_BASE | (phys & 0x001FFFFFu)) ^ 0x2040u;
+    return ge_zbuf_guest_address(SR_VRAM_CPU_BASE | (phys & 0x001FFFFFu), depth_8888);
 }
 
 int ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height, uint32_t stride,
@@ -3596,7 +3576,7 @@ int ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height, uint3
             const uint64_t hi = lo + source.total_bytes - 1u;
             uint64_t min_addr, max_addr;
             if (hi >= SR_VRAM_CPU_BASE + 0x00200000u) return 0;   /* runs past the 2 MiB */
-            ge_xor_range_extremes(lo, hi, 0x2040u, &min_addr, &max_addr);
+            ge_zbuf_range_extremes(lo, hi, ge.fbfmt == 3u, &min_addr, &max_addr);
             span_first = (uint32_t)min_addr;
             span_bytes = (uint32_t)(max_addr - min_addr + 1u);
         }
@@ -3606,7 +3586,7 @@ int ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height, uint3
             for (uint32_t x = 0; x < width; x++) {
                 uint16_t z;
                 if (!sr_guest_copy_in(&z, ge_depth16_pixel_address(
-                                              source.first + y * source.row_pitch + x * 2u), 2u))
+                                              source.first + y * source.row_pitch + x * 2u, ge.fbfmt == 3u), 2u))
                     return 0;
                 dst[x] = ge_depth16_gray(z);
             }
@@ -11361,7 +11341,7 @@ static int ge_state_in_range(void) {
     if (s_prim_tail.type < -1 || s_prim_tail.type > 6 || s_prim_tail.n < 0 || s_prim_tail.n > 2) return 0;
     if (!s_zbuf_guest_valid) return !s_zbuf_guest_dirty;
     uint32_t first, end;
-    return ge_zbuf_layout_valid(s_zbuf_guest_base, s_zbuf_guest_stride, &first, &end) &&
+    return ge_zbuf_layout_valid(s_zbuf_guest_base, s_zbuf_guest_stride, !s_zbuf_guest_16bit, &first, &end) &&
            s_zbuf_guest_rows == ge_zbuf_rows(s_zbuf_guest_base, s_zbuf_guest_stride) &&
            s_zbuf_guest_first == first && s_zbuf_guest_end == end;
 }
@@ -11389,7 +11369,7 @@ void ge_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_zbuf_guest_end);
     SR_STATE_FIELD(io, s_zbuf_guest_valid);
     SR_STATE_FIELD(io, s_zbuf_guest_dirty);
-    SR_STATE_FIELD(io, s_zbuf_layout_accepted);
+    SR_STATE_FIELD(io, s_zbuf_guest_16bit);
     SR_STATE_FIELD(io, s_ge_proj_readback);
     if (io->loading) {
         if (!io->failed && !ge_state_in_range()) sr_state_fail(io, "a GE register is out of range");
@@ -11524,9 +11504,8 @@ static void ge_vramdump_surface(FILE *file, int *first, const char *name,
             ge_vramdump_format_name(format), format,
             (unsigned long long)ge_vramdump_surface_size(width, height, stride, format),
             swizzled ? "true" : "false");
-    /* The GE stores a depth pixel at its linear address XOR 0x2040 (ge_depth16_pixel_address),
-     * which is not the texture swizzle "swizzled" names; the decoders apply it. */
-    if (format == 11u) fputs(",\"address_xor\":\"0x2040\"", file);
+    if (format == 11u)
+        fprintf(file, ",\"address_xor\":\"0x2040\",\"depth_8888\":%s", ge.fbfmt == 3u ? "true" : "false");
     if (data) {
         fputs(",\"data_hex\":\"", file);
         for (size_t i = 0; i < data_size; i++) fprintf(file, "%02x", data[i]);
@@ -11543,6 +11522,7 @@ typedef struct {
     uint32_t vblank;
     uint64_t digest;
     GeVramSources sources;
+    int depth_8888;
     char image_path[1024];
 } GeVramCaptureRecord;
 static GeVramCaptureRecord s_vram_captures[GE_VRAM_CAPTURE_MAX];
@@ -11629,11 +11609,12 @@ int ge_vramdump_write(const char *directory, uint32_t vblank,
             "\"height\":272,\"stride\":%" PRIu32 ",\"format\":\"%s\",\"format_code\":%" PRIu32 ","
             "\"swizzled\":false},",
             ge.fbp, ge.fbw, ge_vramdump_format_name(ge.fbfmt & 3u), (uint32_t)(ge.fbfmt & 3u));
+    const uint32_t depth_addr = ge_vram_view_fold(ge.zbp);
     fprintf(sidecar,
             "\"depth_buffer\":{\"addr\":\"0x%08" PRIx32 "\",\"width\":480,"
             "\"height\":272,\"stride\":%" PRIu32 ",\"format\":\"DEPTH16\","
-            "\"format_code\":11,\"swizzled\":false,\"address_xor\":\"0x2040\"},",
-            ge.zbp, ge.zbw ? ge.zbw : (ge.fbw ? ge.fbw : 512u));
+            "\"format_code\":11,\"swizzled\":false,\"address_xor\":\"0x2040\",\"depth_8888\":%s},",
+            depth_addr, zbuf_stride(), ge.fbfmt == 3u ? "true" : "false");
     fprintf(sidecar, "\"texture_enabled\":%s,\"texture_levels\":[",
             ge.tex_enable ? "true" : "false");
     {
@@ -11679,11 +11660,9 @@ int ge_vramdump_write(const char *directory, uint32_t vblank,
     if (ge_vramdump_addr_in_vram(ge.fbp))
         ge_vramdump_surface(sidecar, &first_surface, "draw_framebuffer", "color",
                             ge.fbp, 480u, 272u, ge.fbw, ge.fbfmt & 3u, 0, NULL, 0);
-    if (ge.zbp && ge_vramdump_addr_in_vram(ge.zbp))
+    if (ge.zbp && ge_vramdump_addr_in_vram(depth_addr))
         ge_vramdump_surface(sidecar, &first_surface, "depth_buffer", "depth",
-                            ge.zbp, 480u, 272u,
-                            ge.zbw ? ge.zbw : (ge.fbw ? ge.fbw : 512u),
-                            11u, 0, NULL, 0);
+                            depth_addr, 480u, 272u, zbuf_stride(), 11u, 0, NULL, 0);
     for (uint32_t level = 0; level < 8u; level++) {
         uint32_t address_low = ge_get_cmd(GE_TEXADDR0 + level);
         uint32_t buffer_width = ge_get_cmd(GE_TEXBUFWIDTH0 + level);
@@ -11722,6 +11701,7 @@ int ge_vramdump_write(const char *directory, uint32_t vblank,
         GeVramCaptureRecord *record = &s_vram_captures[s_vram_capture_count];
         record->vblank = vblank;
         record->digest = digest;
+        record->depth_8888 = ge.fbfmt == 3u;
         ge_vram_view_sources(display_addr, display_stride, display_format, 1, &record->sources);
         snprintf(record->image_path, sizeof record->image_path, "%s", image_path);
         s_vram_capture_count++;
@@ -11795,9 +11775,8 @@ int ge_vram_capture_decode(unsigned index, int texture, const GeVramWindow *wind
         uint32_t *dst = out + (size_t)y * window->width;
         for (uint32_t x = 0; x < window->width; x++) {
             if (window->format == GE_VRAM_VIEW_DEPTH16) {
-                /* Where the GE stored the pixel: its offset XOR 0x2040, inside the same 16 KiB
-                 * block, so inside the image (ge_depth16_pixel_address). */
-                const uint32_t at = (offset + (y * window->stride + x) * 2u) ^ 0x2040u;
+                const uint32_t at = ge_zbuf_guest_address(offset + (y * window->stride + x) * 2u,
+                                                          s_vram_captures[index].depth_8888);
                 uint16_t z;
                 memcpy(&z, image + at, 2u);
                 dst[x] = ge_depth16_gray(z);
@@ -11819,7 +11798,7 @@ int ge_vram_capture_decode(unsigned index, int texture, const GeVramWindow *wind
 int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t stride,
                        uint32_t format, uint32_t swizzled, uint32_t clut_addr,
                        uint32_t clut_format, const uint8_t *clut_ram, const uint8_t *arena,
-                       uint32_t *pixels) {
+                       uint32_t *pixels, int depth_8888) {
     g_ge_capture_active = 0;
     ge.tex_addr = addr;
     ge.tex_w = (int)width;
@@ -11856,7 +11835,7 @@ int ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t 
         for (uint32_t y = 0; y < height; y++) {
             for (uint32_t x = 0; x < width; x++) {
                 pixels[y * width + x] = ge_depth16_gray(
-                    MEM_R16(ge_depth16_pixel_address(addr + (y * stride + x) * 2u)));
+                    MEM_R16(ge_depth16_pixel_address(addr + (y * stride + x) * 2u, depth_8888)));
             }
         }
     } else {

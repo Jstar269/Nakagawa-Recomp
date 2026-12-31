@@ -575,12 +575,13 @@ affect admission for each draw.
 ### Guest ownership and failure rules
 
 - Check complete guest spans, pitch and arithmetic. Preserve VRAM aliases and independent
-  colour/depth identities. GE depth uses the canonical ZBP and effective stride, and the
-  guest address XOR is applied after adding the byte offset. A hardware rectangle needs
+  colour/depth identities. GE depth uses the canonical ZBP, effective stride and whether the
+  picture is 8888. Add the byte offset to ZBP. For 8888 only, rotate bits 5 through 9 left
+  once. Then XOR with `0x2040` in both layouts (`PSP-GE-DEPTHMAP-001`). A hardware rectangle needs
   proof for a stride smaller than the draw extent. Only writes that can affect depth may
   give the renderer a newer depth surface. See `zbuf_stride`, `ge_zbuf_guest_span_bounds`,
-  `ge_zbuf_guest_address`, `ge_zbuf_prepare_current`, `ge_zbuf_materialize_current`,
-  `ge_zbuf_note_write`, `zbuf_write_px` and `ztest_compare_px` in `src/rt/ge.c`.
+  `ge_zbuf_prepare_current`, `ge_zbuf_materialize_current`, `ge_zbuf_note_write`, `zbuf_write_px`
+  and `ztest_compare_px` in `src/rt/ge.c`, and `ge_zbuf_guest_address` in `src/rt/ge_shared.h`.
 - Core owns the latest usable guest or device copy, dirty spans, generation and readback
   obligations. A CPU partial store cannot replace unrelated newer GPU pixels. A delayed
   completion may commit only to the original image/generation and may not overwrite the

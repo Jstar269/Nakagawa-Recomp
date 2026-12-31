@@ -216,7 +216,7 @@ def _build_vram_decoder(temp_dir: Path) -> Path:
 
 def _decode_vram_surface(
     decoder: Path, image: Path, output: Path, *, addr: int, width: int,
-    height: int, stride: int, format_code: int, swizzled: bool,
+    height: int, stride: int, format_code: int, swizzled: bool, depth_8888: bool = False,
     clut_addr: int = 0, clut_format: int = 0, clut_file: Path | None = None,
 ) -> None:
     raw_output = output.with_suffix(".rgba")
@@ -225,6 +225,8 @@ def _decode_vram_surface(
         str(format_code), "1" if swizzled else "0", hex(clut_addr), str(clut_format),
         str(clut_file) if clut_file else "-", str(raw_output),
     ]
+    if depth_8888:
+        command.append("--depth-8888")
     decoded = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
     if decoded.returncode:
         raw_output.unlink(missing_ok=True)
@@ -362,6 +364,7 @@ def _cmd_vram_sidecar(sidecar_path: Path, output_dir: Path) -> None:
                     decoder, image_for_surface, output, addr=addr, width=width,
                     height=height, stride=stride, format_code=format_code,
                     swizzled=bool(surface.get("swizzled", False)),
+                    depth_8888=format_code == 11 and surface.get("depth_8888") is True,
                     clut_addr=(_sidecar_integer(clut.get("addr", "0"), "clut.addr")
                                if clut_path is None else 0),
                     clut_format=_sidecar_integer(

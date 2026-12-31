@@ -1099,10 +1099,10 @@ typedef struct GeGpuHooks {
      * and invalidates nothing.
      * NULL: the caller asks vram_read for every read. */
     int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
-    /* ge.c wrote its depth buffer of the surface (base, stride) to the guest bytes [first,
+    /* ge.c wrote its depth buffer (base, stride, layout) to the guest bytes [first,
      * first + bytes): the backend's other depth surfaces over them hold older values. NULL: the
      * backend keeps none. */
-    void (*depth_written)(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes);
+    void (*depth_written)(uint32_t base, uint32_t stride, int depth_8888, uint32_t first, uint32_t bytes);
     /* Colour targets in main RAM (#3286). The guest's loads and stores of main RAM call no hook, so
      * a backend may hold such a target's pixels only while no guest code runs: inside one
      * ge_run_list. It names the span they lie in by g_ge_ram_lo and g_ge_ram_hi. ram_prepare writes
@@ -1599,7 +1599,18 @@ int       ge_zbuf_prepare_current(void);
 int       ge_zbuf_materialize_current(void);
 /* The rows of a depth buffer at `base` (0x04......): 272, or the whole ones before the end of VRAM. */
 uint32_t  ge_zbuf_rows(uint32_t base, uint32_t stride);
-int       ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
+/* PSP-GE-DEPTHMAP-001. An 8888 picture rotates bits 5..9 of the absolute depth address
+ * left once before the XOR. Both layouts stay in the same 16 KiB block. */
+static inline uint32_t ge_zbuf_permute(uint32_t a, int depth_8888) {
+    if (!depth_8888) return a;
+    return (a & ~0x3E0u) | ((a & 0x1E0u) << 1) | ((a & 0x200u) >> 4);
+}
+
+static inline uint32_t ge_zbuf_guest_address(uint32_t a, int depth_8888) {
+    return ge_zbuf_permute(a, depth_8888) ^ 0x2040u;
+}
+
+int       ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride, int depth_8888,
                                      uint32_t *first, uint32_t *end);
 void      ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes);
 void      ge_zbuf_note_external_write(void);
@@ -1668,7 +1679,7 @@ int       ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height,
 int       ge_vram_cli_decode(uint32_t addr, uint32_t width, uint32_t height, uint32_t stride,
                              uint32_t format, uint32_t swizzled, uint32_t clut_addr,
                              uint32_t clut_format, const uint8_t *clut_ram,
-                             const uint8_t *arena, uint32_t *pixels);
+                             const uint8_t *arena, uint32_t *pixels, int depth_8888);
 #endif
 /* Level 0 of the texture the GE state names now (tex_addr, tex_w x tex_h, any PSM, swizzle and
  * the loaded CLUT), decoded by ge_decode_tex_rgba for the viewer. Refused (0, nothing read)
