@@ -10959,9 +10959,10 @@ static size_t player_report_match_unc_host(const char *p) {
     return share != NULL ? (size_t)(share - p) : 0;
 }
 
-/* Whether p goes on with the word before it. After a JSON-escaped line break it does not. */
+/* Whether p goes on with the word before it. After a JSON-escaped line break or character it does
+   not (report_bundle._PATH_BOUNDARY). */
 static bool player_report_in_word(const char *start, const char *p) {
-    if (p == start) return false;
+    if (p == start || (p - start >= 6 && player_report_match_escaped_char(p - 6) > 0)) return false;
     char prev = p[-1];
     bool escaped_break = p - start >= 2 && p[-2] == '\\' && (prev == 'n' || prev == 'r' || prev == 't');
     return !escaped_break && (isalnum((unsigned char)prev) || (prev != '\0' && strchr("_.\\-", prev)));
@@ -11070,10 +11071,12 @@ static const char *player_report_outside_end(const char *p, const char *body) {
         }
         if (strchr("\r\n\t\"'<>|*,;", *end) && !player_report_is_apostrophe(end)) break;
         /* A question mark between backslashes is the next "\\?\", and a colon after a lone letter
-           and before a slash the next drive. */
+           (which can follow a JSON escape) and before a slash the next drive. */
         if (*end == '?' && (end[-1] != '\\' || end[1] != '\\')) break;
-        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && !isalnum((unsigned char)end[-2]) &&
-                             player_report_is_sep(end[1]))) break;
+        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && player_report_is_sep(end[1]) &&
+                             (!isalnum((unsigned char)end[-2]) ||
+                              (end - p >= 3 && end[-3] == '\\' && strchr("nrt", end[-2]) != NULL) ||
+                              (end - p >= 7 && player_report_match_escaped_char(end - 7) > 0)))) break;
         ++end;
     }
     const char *line_end = end + strcspn(end, "\r\n\"");
@@ -11314,10 +11317,12 @@ static bool player_report_redact(const char *in, const char *profile, const char
     player_report_redact_shared_storage(buf_b, buf_a, cap);
     player_report_redact_users_dir(buf_a, buf_b, cap);
     player_report_redact_posix_home(buf_b, buf_a, cap);
-    player_report_redact_outside_paths(buf_a, buf_b, cap);
-    player_report_redact_onedrive(buf_b, buf_a, cap);
-    (void)player_dev_log_redact(buf_a, NULL, user, buf_b, cap);
-    bool fits = player_redact_whole_word(buf_b, host, "<host>", out, out_size);
+    /* Again, as "~" ends the word that a profile folder's name was. */
+    player_report_redact_shared_storage(buf_a, buf_b, cap);
+    player_report_redact_outside_paths(buf_b, buf_a, cap);
+    player_report_redact_onedrive(buf_a, buf_b, cap);
+    (void)player_dev_log_redact(buf_b, NULL, user, buf_a, cap);
+    bool fits = player_redact_whole_word(buf_a, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
     return fits;

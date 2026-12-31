@@ -117,10 +117,13 @@ _POSIX_HOME = re.compile(
 # _outside_path_end says where it ends.
 _UNC_HOST = r"(?:\\\\){1,2}(?:[A-Za-z0-9_$]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")" \
             r"(?:[A-Za-z0-9._$-]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")*"
+# What a path can follow. In JSON quoted by a log that is also an escaped line break ("\\n"), whose last
+# character is a letter, or an escaped character outside ASCII ("\\u00a0").
+_PATH_BOUNDARY = r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt])|(?<=\\[uU][0-9a-fA-F]{4}))"
 # Where a path on Android's shared storage starts. This app's own folder there, by the two
 # application IDs of android/app/build.gradle.kts, stays readable.
 _SHARED_STORAGE = re.compile(
-    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
+    _PATH_BOUNDARY +
     r'/(?:sdcard|storage/(?:emulated/[0-9]+|(?!emulated/)[^/:"\r\n\t]+))/'
     r"(?!Android/data/io\.github\.jstar269\.nakagawa(?:\.nightly)?(?:/|\Z))")
 _LINE_OR_QUOTED = re.compile(r'[^"\r\n]+')
@@ -130,18 +133,17 @@ _OUTSIDE_PATH_START = re.compile(
     # are no UNC share (#5960). No folder name ends in a space, so after one a share can start.
     r"(?P<below>~(?:\\\\(?!\\)(?:(?:[^\\/\r\n\t\"'<>|:*?,;]|" + _ESCAPED_CHAR + r")*"
     r"(?:[^\\/\r\n\t\"'<>|:*?,; ]|" + _ESCAPED_CHAR + r")(?=\\\\(?!\\)))?)+)|"
-    # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
-    # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
-    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))(?:"
+    + _PATH_BOUNDARY + r"(?:"
     r"(?:(?:" + _DEVICE_PREFIX + r"|file:/+)?[A-Za-z]:|" + _DEVICE_PREFIX + r"[Uu][Nn][Cc]|"
     r"/mnt/[A-Za-z]|" + _UNC_HOST + r")[\\/]+"
     # A user folder directly on the server is "\\NAS~" by now.
     r"|" + _UNC_HOST + r"(?=~))"
 )
-# A colon after a lone letter and before a slash is the next drive in "one drive to another", and a
-# question mark between backslashes the next "\\?\".
+# A colon after a lone letter and before a slash is the next drive in "one drive to another" (the letter
+# can follow a JSON escape), and a question mark between backslashes the next "\\?\".
 _OUTSIDE_PATH_END = re.compile(r"(?!" + _APOSTROPHE + r")[\r\n\t\"'<>|*,;]|(?<!\\)\?|\?(?!\\)|"
-                               r"(?<![^A-Za-z0-9][A-Za-z]):|:(?![\\/])")
+                               r"(?<![^A-Za-z0-9][A-Za-z])(?<!\\[nrt][A-Za-z])"
+                               r"(?<!\\[uU][0-9a-fA-F]{4}[A-Za-z]):|:(?![\\/])")
 _BACKSLASHES = re.compile(r"\\+")
 # What a doubled separator follows; after a space, two backslashes start a share.
 _FOLDER_END = re.compile(r"[A-Za-z0-9_:)\]\x80-\U0010ffff]")
@@ -385,6 +387,8 @@ def redact_text(text: str, identity: Identity) -> str:
     text = _LINE_OR_QUOTED.sub(_shared_storage, text)
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
+    # Again, as "~" ends the word that a profile folder's name was.
+    text = _LINE_OR_QUOTED.sub(_shared_storage, text)
     text = _redact_outside_paths(text)
     text = _ONEDRIVE_COMPANY.sub(r"\1<path>", text)
     for name in _spellings(identity.user_names):
