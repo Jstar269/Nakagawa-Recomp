@@ -587,7 +587,7 @@ affect admission for each draw.
   later CPU write. Keep the only newer copy on failed readback, failed handover or eviction.
   Preserve the Vulkan rules across a stride or format change. Above 1x, authoritative guest
   colour and depth use the top-left device sample of the guest pixel. See `target_descriptor`,
-  `readback_discard_target`, `target_readback_span`, `target_submit_before_destroy`,
+  `readback_discard_target`, `target_readback_span`, `target_submit_before_rekey`,
   `target_rekey` and `hook_vram_read` in `src/rt/gpu_sdl3vk/ge_gpu.c`.
 - Submit preceding writes and synchronize destination colour and the current depth surface
   before handing a declined draw to software. Separate an admission decision from execution:

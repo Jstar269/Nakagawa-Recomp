@@ -3173,7 +3173,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
   was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
   (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
-  interrupted thread between them. Three things are this runtime's
+  interrupted thread between them (#6367). Three things are this runtime's
   choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
   VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
 
