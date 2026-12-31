@@ -5037,6 +5037,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MOVE_CONFIRM: player_move_start(app); break;
         case PLAYER_UI_SETTINGS_OPEN_PERFORMANCE: player_app_open_performance_page(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE: player_app_toggle_performance_mode(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_GPU_KILL_VARIANTS: player_app_toggle_gpu_kill_variants(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_GPU_PREWARM: player_app_toggle_gpu_prewarm(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_GPU_STARTUP_CHECK: player_app_toggle_gpu_startup_check(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY:
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;

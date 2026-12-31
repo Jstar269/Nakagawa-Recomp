@@ -2157,6 +2157,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.performance_mode = app->settings.performance_mode;
     model.resolution_native = app->settings.resolution_scale == 1;
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PERFORMANCE) {
+        model.gpu_kill_variants = app->settings.gpu_kill_variants;
+        model.gpu_prewarm = app->settings.gpu_prewarm;
+        model.gpu_startup_check = app->settings.gpu_startup_check;
         for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; ++s) {
             (void)player_performance_part_names((PlayerPerformanceSaving)s,
                                                 player->performance_parts[s],

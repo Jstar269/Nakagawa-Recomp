@@ -1027,6 +1027,9 @@ totals by reason and cause.
   pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
   its own line when it happens, with the pipeline's key (#4076). After 32 such lines the rest are only
   counted in the exit line.
+- In **Settings > Performance mode > Experimental**, Discard-free draws, Check graphics and Prepare pipelines
+  set the next three variables to `1` or `0` for each game. All start off. The launcher replaces inherited
+  values but leaves `SR_GPU_NO_PREWARM` alone. For `fail`, start the runtime directly.
 - `SR_GPU_KILL_VARIANTS=1` — discard-free pipelines (#2578), off by default; unset it to go back. A
   shader that may discard keeps many GPUs from finishing the depth test before it runs, so a batch
   whose PSP state can drop no pixel is drawn with a module that has no discard. `frag_may_kill` decides

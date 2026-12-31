@@ -2315,6 +2315,9 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->fullscreen = false;
     settings->launcher_fullscreen = false;
     settings->vsync = true;
+    settings->gpu_kill_variants = false;
+    settings->gpu_prewarm = false;
+    settings->gpu_startup_check = false;
     settings->pause_in_background = false;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
     settings->performance_mode = false;
@@ -3244,6 +3247,10 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         app->settings.vsync = vsync_val;
     }
 
+    nk_json_get_bool(nk_json_obj_get(root, "gpu_kill_variants"), &app->settings.gpu_kill_variants);
+    nk_json_get_bool(nk_json_obj_get(root, "gpu_prewarm"), &app->settings.gpu_prewarm);
+    nk_json_get_bool(nk_json_obj_get(root, "gpu_startup_check"), &app->settings.gpu_startup_check);
+
     bool background_val = false;
     if (nk_json_get_bool(nk_json_obj_get(root, "pause_in_background"), &background_val)) {
         app->settings.pause_in_background = background_val;
@@ -3895,6 +3902,9 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"performance_mode\": %s,\n", app->settings.performance_mode ? "true" : "false");
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
+    fprintf(f, "  \"gpu_kill_variants\": %s,\n", app->settings.gpu_kill_variants ? "true" : "false");
+    fprintf(f, "  \"gpu_prewarm\": %s,\n", app->settings.gpu_prewarm ? "true" : "false");
+    fprintf(f, "  \"gpu_startup_check\": %s,\n", app->settings.gpu_startup_check ? "true" : "false");
     fprintf(f, "  \"pause_in_background\": %s,\n",
             app->settings.pause_in_background ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
@@ -4893,6 +4903,24 @@ void player_app_toggle_vsync(PlayerApp *app) {
     if (!app) return;
     app->settings.vsync = !app->settings.vsync;
     graphics_preset_row_edited(app);
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_gpu_kill_variants(PlayerApp *app) {
+    if (!app) return;
+    app->settings.gpu_kill_variants = !app->settings.gpu_kill_variants;
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_gpu_prewarm(PlayerApp *app) {
+    if (!app) return;
+    app->settings.gpu_prewarm = !app->settings.gpu_prewarm;
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_gpu_startup_check(PlayerApp *app) {
+    if (!app) return;
+    app->settings.gpu_startup_check = !app->settings.gpu_startup_check;
     maybe_persist_settings(app);
 }
 
@@ -14643,6 +14671,9 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
+    config->gpu_kill_variants = settings->gpu_kill_variants;
+    config->gpu_prewarm = settings->gpu_prewarm;
+    config->gpu_startup_check = settings->gpu_startup_check;
     config->pause_in_background = settings->pause_in_background;
     config->fullscreen = settings->fullscreen;
     config->master_volume = settings->master_volume;

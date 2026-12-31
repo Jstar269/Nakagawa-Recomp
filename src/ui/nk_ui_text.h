@@ -1257,6 +1257,12 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_GAME_PAGE_MUSIC "Game page music"
 #define NK_UI_EN_SETTINGS_GAME_VOLUME "Game volume"
 #define NK_UI_EN_SETTINGS_GET_FONTS_FROM_MY_PSP "Get fonts from my PSP"
+#define NK_UI_EN_SETTINGS_GPU_KILL_VARIANTS "Discard-free draws"
+#define NK_UI_EN_SETTINGS_GPU_KILL_VARIANTS_SENTENCE "Leaves out the discard step when no pixel can be dropped."
+#define NK_UI_EN_SETTINGS_GPU_PREWARM "Prepare pipelines"
+#define NK_UI_EN_SETTINGS_GPU_PREWARM_SENTENCE "Builds pipelines used last time while the game loads."
+#define NK_UI_EN_SETTINGS_GPU_STARTUP_CHECK "Check graphics"
+#define NK_UI_EN_SETTINGS_GPU_STARTUP_CHECK_SENTENCE "Tests six pictures at startup. A mismatch switches drawing to software."
 #define NK_UI_EN_SETTINGS_GRAPHICS_PRESET "Graphics preset"
 /* One sentence for each row of the main Settings page, shown above the prompt bar. */
 #define NK_UI_EN_SETTINGS_HELP_ACCESSIBILITY "Makes the launcher's text larger, its selection clearer or its background still."

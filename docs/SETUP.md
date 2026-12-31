@@ -99,6 +99,12 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   with the reason in the panel. Frame pacing is on Motion. A game's Render scale, Texture pack folder and Remove
   texture pack rows are the last rows of Picture. Android has no folder picker for a pack, so of the two only Remove is
   there, once a pack is set.
+- **Experimental graphics options.** Under **Settings > Performance mode**, three switches work independently of
+  Performance mode in all play modes. All start off. Turn one off to undo it at the next game start.
+  **Discard-free draws** skips the discard step when no pixel can be dropped. **Prepare pipelines** saves a game's
+  pipeline keys and builds those pipelines during the next start. It needs the pipeline cache. **Check graphics**
+  compares six pictures at each start. If one differs, Nakagawa shows a notice and draws in software for that run.
+  These options can make startup or drawing slower.
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
   **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
   picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. The game keeps the

@@ -676,6 +676,9 @@ typedef struct {
     bool fullscreen;
     bool launcher_fullscreen;
     bool vsync;
+    bool gpu_kill_variants;
+    bool gpu_prewarm;
+    bool gpu_startup_check;
     /* A game pauses when the player goes to another window (#5865): "pause_in_background" in
        settings.json, off by default. Not on Android, where leaving the app pauses already. */
     bool pause_in_background;
@@ -4010,6 +4013,9 @@ bool player_window_fit_to_display(PlayerWindowRect requested,
                                   bool requested_position_valid,
                                   PlayerWindowRect *out);
 void player_app_toggle_vsync(PlayerApp *app);
+void player_app_toggle_gpu_kill_variants(PlayerApp *app);
+void player_app_toggle_gpu_prewarm(PlayerApp *app);
+void player_app_toggle_gpu_startup_check(PlayerApp *app);
 void player_app_toggle_pause_in_background(PlayerApp *app);
 /* Settings > Accessibility. Each choice cycles Automatic, On, Off; the interface
  * size cycles Automatic, 100, 125, 150 and 200%; the text size cycles Standard

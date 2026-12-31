@@ -51280,6 +51280,9 @@ static const struct { const char *name, *why; } k_authentic_settings[] = {
     {"SR_FULLSCREEN", "the window"},
     {"SR_PRESENT_SCALING", "how the finished picture is fitted to the window"},
     {"SR_VSYNC", "how the finished picture is shown"},
+    {"SR_GPU_KILL_VARIANTS", "the same pixels, by a shader without a discard"},
+    {"SR_GPU_PREWARM", "when pipelines are made"},
+    {"SR_GPU_STARTUP_CHECK", "a check that can select the software renderer"},
     {"SR_MASTER_VOLUME", "the volume, as on a PSP"},
     {"SR_GAME_LANGUAGE", "the PSP system language"},
     {"SR_NICKNAME", "the PSP's own setting"},
@@ -51328,9 +51331,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_GPU_DST_READ", "the same blends"}, {"SR_GPU_READBACK_FULL", "the same bytes"},
     {"SR_GPU_SUBMIT_BATCH", "how work is handed over"}, {"SR_GPU_SYNC_SUBMIT", "how work is handed over"},
     {"SR_GPU_XFER_RING_KB", "how work is handed over"}, {"SR_GPU_PIPELINE_CACHE", "a cache"},
-    {"SR_GPU_PREWARM", "when pipelines are made"}, {"SR_GPU_NO_PREWARM", "when pipelines are made"},
-    {"SR_GPU_KILL_VARIANTS", "the same pixels, by a shader without a discard"},
-    {"SR_GPU_STARTUP_CHECK", "a check: a graphics card that draws wrongly leaves the run to the software renderer"},
+    {"SR_GPU_NO_PREWARM", "when pipelines are made"},
     /* A developer's scripted run: it presses the buttons, or replays a run. */
     {"SR_*PAD*", "scripted buttons, and the touch buttons of Android"}, {"SR_NOINPUT", "a scripted run"},
     {"SR_OSK_*", "scripted answers"}, {"SR_DIALOG_UI", "scripted answers"},
@@ -51414,6 +51415,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
     {"rebuild_prompt_version", "\"0.1.0\""}, {"game_language", "7"}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
     {"master_volume", "35"}, {"pause_in_background", "true"}, {"confirm_button", "\"east\""},
+    {"gpu_kill_variants", "true"}, {"gpu_prewarm", "true"}, {"gpu_startup_check", "true"},
     {"steam_artwork", "true"}, {"online_play_update_question_asked", "true"},
     {"online_play_update_check", "true"}, {"multiplayer_cross_play", "false"}, {"cheat_db_downloaded", "true"},
     {"performance_mode", "true"},   /* in a start of its own: it would hide what it holds */
@@ -51620,7 +51622,34 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
        the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
     authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
+    authentic_expect(fresh, "SR_GPU_KILL_VARIANTS", "0");
+    authentic_expect(fresh, "SR_GPU_PREWARM", "0");
+    authentic_expect(fresh, "SR_GPU_STARTUP_CHECK", "0");
     authentic_stop(&w);
+    /* #2578, launcher policy only. The renderer cases are in ge_gpu_selftest.inc.
+       Save each switch alone and undo it against an inherited request to turn it on. */
+    static const struct { const char *name; void (*toggle)(PlayerApp *); } gpu[] = {
+        {"SR_GPU_KILL_VARIANTS", player_app_toggle_gpu_kill_variants},
+        {"SR_GPU_PREWARM", player_app_toggle_gpu_prewarm},
+        {"SR_GPU_STARTUP_CHECK", player_app_toggle_gpu_startup_check},
+    };
+    assert(player_app_load_settings(w.app, w.settings) == NK_OK);
+    for (size_t i = 0; i < sizeof(gpu) / sizeof(gpu[0]); i++) {
+        bool present = false;
+        char *old = capture_environment_value(gpu[i].name, &present);
+        for (int on = 1; on >= 0; on--) {
+            set_environment_value(gpu[i].name, on ? "0" : "1");
+            gpu[i].toggle(w.app);
+            assert(player_app_load_settings(w.app, w.settings) == NK_OK);
+            char *env = authentic_start(&w);
+            for (size_t j = 0; j < sizeof(gpu) / sizeof(gpu[0]); j++)
+                authentic_expect(env, gpu[j].name, on && i == j ? "1" : "0");
+            authentic_stop(&w);
+            free(env);
+        }
+        restore_environment_value(gpu[i].name, old, present);
+        free(old);
+    }
     for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
         authentic_changed_settings(&w, round != 0, round != 0, false, round == 2);
@@ -51631,6 +51660,9 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
         authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
         authentic_expect(env, "SR_ACE", "off");
         authentic_expect(env, "SR_GAME_LANGUAGE", "7");
+        authentic_expect(env, "SR_GPU_KILL_VARIANTS", "1");
+        authentic_expect(env, "SR_GPU_PREWARM", "1");
+        authentic_expect(env, "SR_GPU_STARTUP_CHECK", "1");
         authentic_expect(env, "SR_TEX_REPLACE", "");
         authentic_expect(env, "SR_CHEATS", "0");
         authentic_expect(env, "SR_FAST_FORWARD_SPEED", "3");

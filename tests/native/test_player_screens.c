@@ -6460,6 +6460,12 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_OPEN_PERFORMANCE, "Performance mode opens its page"},
         {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE,
          PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE, "the page's switch turns Performance mode on or off"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_GPU_KILL_VARIANTS,
+         PLAYER_UI_SETTINGS_TOGGLE_GPU_KILL_VARIANTS, "toggle discard-free pipelines"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_GPU_PREWARM,
+         PLAYER_UI_SETTINGS_TOGGLE_GPU_PREWARM, "toggle pipeline prewarm"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_GPU_STARTUP_CHECK,
+         PLAYER_UI_SETTINGS_TOGGLE_GPU_STARTUP_CHECK, "toggle the GPU start-up check"},
         {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves Performance mode"},
         {FLOW_SETTINGS_HELD, PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION,
@@ -6862,6 +6868,10 @@ static void test_settings_pages(void) {
               strstr(dump, "Launcher work") != NULL && strstr(dump, "cover art") != NULL &&
               strstr(dump, "Ace features, such as 60 FPS game logic") != NULL,
           "Performance mode lists what it turns off by what that saves, and names Ace's parts");
+    CHECK(flow_case_fits(FLOW_SETTINGS_PERFORMANCE, 1280, 1080, dump, sizeof(dump)) &&
+              dump_says(dump, "EXPERIMENTAL") && dump_says(dump, "DISCARD-FREE DRAWS: OFF") &&
+              dump_says(dump, "PREPARE PIPELINES: OFF") && dump_says(dump, "CHECK GRAPHICS: OFF"),
+          "the three experimental graphics switches start off even in Performance mode");
     /* With Performance mode on the page says so, and still says when a change applies. */
     {
         static const struct { int w; int h; int text; } views[] = {
