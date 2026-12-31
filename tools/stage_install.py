@@ -1561,6 +1561,9 @@ def _public_tables() -> dict[str, bytes]:
     return {
         "powers of ten, 1e0 to 1e22 (David M. Gay's dtoa.c, tens)":
             struct.pack("<23d", *(float(10 ** power) for power in range(23))),
+        "powers of ten in newlib's order (mprec.c, __mprec_tinytens, __mprec_bigtens and __mprec_tens)":
+            struct.pack("<35d", *(float(f"1e{power}") for power in (
+                -16, -32, -64, -128, -256, 16, 32, 64, 128, 256, *range(25)))),
         "the three constants of dtoa's first estimate, after 1.5 (David M. Gay's dtoa.c)":
             struct.pack("<4d", 1.5, 0.289529654602168, 0.1760912590558, 0.301029995663981),
         **{f"CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8), {count} zero byte(s) after each":
@@ -1585,6 +1588,8 @@ def _public_tables() -> dict[str, bytes]:
             struct.pack("<66I", *(two_over_pi >> (1600 - 24 * n) & 0xFFFFFF for n in range(1, 67))),
         "multiples of pi/2 as rounded floats (fdlibm's float port ef_rem_pio2.c, npio2_hw)":
             struct.pack("<32I", *(bits & 0xFFFFFF00 for bits in floats)),
+        "2/pi in 8-bit digits (fdlibm's float port ef_rem_pio2.c, two_over_pi)":
+            struct.pack("<198I", *(two_over_pi >> (1600 - 8 * n) & 0xFF for n in range(1, 199))),
         "multiples of pi/2, the high words of doubles (Sun fdlibm e_rem_pio2.c, npio2_hw)":
             struct.pack("<32I", *doubles[1::2]),
         "pi/2 in 24-bit pieces (Sun fdlibm k_rem_pio2.c, PIo2)":

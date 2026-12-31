@@ -3326,8 +3326,10 @@ class OriginalBytesTests(unittest.TestCase):
         words = {
             "dtoa.c, tens": ("<d", 1.0, 1e22),
             "MD5": ("<I", 0xD76AA478, 0xEB86D391),
-            "two_over_pi": ("<I", 0xA2F983, 0xC08C6B),
-            "ef_rem_pio2.c": ("<I", 0x3FC90F00, 0x42490F00),
+            "mprec.c": ("<d", 1e-16, 1e24),
+            "e_rem_pio2.c, two_over_pi": ("<I", 0xA2F983, 0xC08C6B),
+            "ef_rem_pio2.c, two_over_pi": ("<I", 0xA2, 0x6B),
+            "ef_rem_pio2.c, npio2_hw": ("<I", 0x3FC90F00, 0x42490F00),
             "e_rem_pio2.c, npio2_hw": ("<I", 0x3FF921FB, 0x404921FB),
             "PIo2": ("<d", 1.57079625129699707031e+00, 2.16741683877804819444e-51),
             "SHA-256": ("<I", 0x428A2F98, 0xC67178F2),
@@ -3362,15 +3364,15 @@ class OriginalBytesTests(unittest.TestCase):
         """Each table lets its bytes through the release scan, so a changed or a new one shows here: compare
         it with the public source its label names, byte for byte, before its digest is added."""
         reviewed = (  # the first 16 digits of each table's SHA-256, in the order of _public_tables
-            "54163634aebd5768", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35", "da23a731f5cb6c49",
-            "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54", "959a3233ba53857d",
-            "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa", "7543b37fa53fde2c",
-            "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b", "3389c80ad68d015d",
-            "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f", "906a3584938396dd",
-            "783fb0a44be7670e", "15a0e7628178b3fe", "e8058399671d1308", "09fdc69aa887ac8d", "00f9e0a8d0a09aee",
-            "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e", "a9bec6bc6dbfe7e4",
-            "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "555a5cf4dd430d6c", "ec3438eea867cafc",
-            "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+            "54163634aebd5768", "2409b5fe45e5ac1c", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35",
+            "da23a731f5cb6c49", "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54",
+            "959a3233ba53857d", "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa",
+            "7543b37fa53fde2c", "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b",
+            "3389c80ad68d015d", "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f",
+            "906a3584938396dd", "783fb0a44be7670e", "15a0e7628178b3fe", "e8058399671d1308", "09fdc69aa887ac8d",
+            "00f9e0a8d0a09aee", "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e",
+            "a9bec6bc6dbfe7e4", "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "a376766054f7ba10",
+            "555a5cf4dd430d6c", "ec3438eea867cafc", "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
         )
         found = {label: hashlib.sha256(table).hexdigest()[:16]
                  for label, table in stage_install._public_tables().items()}
