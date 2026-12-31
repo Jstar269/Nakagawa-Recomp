@@ -30427,12 +30427,16 @@ static void test_pad_columns(void) {
     const NkUiId keys[][2] = {{binding}, {PLAYER_UI_ID_CONTROLLER_SCOPE}};
     const NkUiId pad[][2] = {{PLAYER_UI_ID_CONTROLLER_CALIBRATE}, {PLAYER_UI_ID_CONTROLLER_SCOPE}};
     const NkUiId single[][2] = {{binding}, {PLAYER_UI_ID_CONTROLLER_BACK}};
+    const NkUiId global[][2] = {{PLAYER_UI_ID_CONTROLLER_BUTTON(6)}, {PLAYER_UI_ID_CONTROLLER_RESET}};
     test_settings_columns(false);
     test_settings_columns(true);
     g_flow_compact = true;
     g_flow_text_size_pct = 150;
     check_pad_column(FLOW_CONTROLLER_KEYS, 853, 480, keys, 2);
     check_pad_column(FLOW_CONTROLLER_GAME, 853, 480, pad, 2);
+    /* Reset alone on the first row stands under the bindings, not under the stick card. */
+    check_pad_column(FLOW_CONTROLLER_KEYS_AIM_ON, 800, 360, global, 2);
+    check_pad_column(FLOW_CONTROLLER_KEYS_AIM_ON, 960, 544, global, 2);
     g_flow_text_size_pct = 100;
     check_pad_column(FLOW_CONTROLLER_KEYS, 960, 544, single, 2);
     g_flow_compact = false;

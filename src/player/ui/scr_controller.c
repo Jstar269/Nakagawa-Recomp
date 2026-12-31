@@ -555,9 +555,10 @@ static void controller_actions(NkUi *ui, const PlayerUiControllerModel *model, b
             NkUiId above = model->keyboard
                 ? PLAYER_UI_ID_CONTROLLER_BUTTON(PLAYER_UI_CONTROLLER_STICK_KEY + PLAYER_UI_CONTROLLER_STICK_KEYS - 1)
                 : PLAYER_UI_ID_CONTROLLER_CALIBRATE;
-            /* When the actions wrap, the last button before the break
-               sits under the stick card. The second row goes Up by position. */
-            bool under_stick = two ? i + 1 < count && !list[i].end && list[i + 1].end : list[i].end;
+            /* When the actions wrap, the last button before the break sits
+               under the stick card, unless it is the only one there. The
+               second row goes Up by position. */
+            bool under_stick = two ? i > 0u && i + 1u < count && !list[i].end && list[i + 1u].end : list[i].end;
             if (nk_ui_button_between(ui, list[i].id, list[i].label, NK_UI_BUTTON_ROW,
                                      under_stick ? above : 0, 0)) {
                 *result = controller_op(list[i].op, 0u);
