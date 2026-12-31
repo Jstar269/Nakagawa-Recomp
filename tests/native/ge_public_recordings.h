@@ -392,6 +392,10 @@ static int dc_inputs(const char *name, uint32_t *words, int n, uint32_t crc) {
  * Both use the same clip intersections and screen positions. */
 static void dc_digest(DcTest *t, int group, uint32_t got, uint32_t psp) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
+    if (got == psp && !sdl3vk_uses_cpu()) {
+        dc_check(t, got, psp);
+        return;
+    }
     if (got != psp && !sdl3vk_uses_cpu()) {
         printf("DIFF %s[%d] on this card: got %08x, PSP %08x\n", t->name, t->cell, got, psp);
         t->checked++;
@@ -1080,11 +1084,7 @@ static void tr_exact(void) {
             crc = pr_crc(crc, (const uint8_t *)SR_HOST(TR_FB + y*512*bpp), 480*bpp);
         /* exp93 gives one CRC for twelve triangles. It cannot separate
          * corner rounding from the choice of mip level across a span. */
-#ifdef SR_GPU_COHERENCE_SELFTEST
-        uint32_t known = job == 8 ? 0x4413d502 : 0;
-#else
         uint32_t known = job == 8 ? 0x38860954 : 0;
-#endif
         if (known) printf("exact/texture row %u: known difference %08x, PSP %08x\n", job, ~crc, psp[job]);
         if (known && ~crc != known) {
             fprintf(stderr, "exact/texture row %u: expected %08x for the known difference\n", job, known);
