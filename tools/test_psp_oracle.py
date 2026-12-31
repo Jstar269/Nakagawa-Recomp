@@ -4187,7 +4187,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
-                         | {260, 261, 262, 263, 301, 304, 305}
+                         | {260, 261, 262, 263, 301, 304, 305, 311}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -17025,13 +17025,13 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases, the ge-exact, ge-region and ge-time cases, under their own guard; no other case's PRX imports sceDisplay.
+        # cases, the ge-exact, ge-region, ge-tall and ge-time cases, under their own guard.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -18125,6 +18125,54 @@ class GeRegionProbeTests(unittest.TestCase):
         self.assertNotIn("GQ_MENU", self.section)
 
 
+class GeTallProbeTests(unittest.TestCase):
+    """#6253. PSP-GE-REGION-001 and PSP-GE-DEPTHMAP-001 supply the setup. Tall rows are unmeasured."""
+
+    def test_tall_stream(self) -> None:
+        self.assertIn("ge-tall", CAMPAIGN_PROBE_CASES.keys())
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-tall"]
+        pairs = [(y, y) for y in (271, 272, 300, 479, 511, 1023)] + [(479, 271), (271, 479)]
+        expected = {}
+        for layout in ("565-480", "565-512", "8888-480", "8888-512"):
+            for kind in ("sprite", "tri", "line", "points"):
+                for r, s in pairs:
+                    expected[f"{layout}-{kind}-{r}-{s}"] = 6 + 1 + 19
+            expected[f"{layout}-clear"] = 26 + 1 + 15 + 15
+            if layout == "8888-512":
+                expected["shrink"] = 6 + 1 + 32
+            expected[f"{layout}-gequal"] = 6 + 2 + 14 * 3
+        expected["vram-restore"] = 2
+        self.assertEqual(spec.semantic_cases, tuple(expected))
+        self.assertEqual([counts[k] for k in expected], list(expected.values()))
+        stream = _campaign_stream("ge-tall")
+        self.assertTrue(parse_campaign_probe_output(stream, "ge-tall").complete)
+        shrink = next(line for line in stream.splitlines() if "case_id=shrink " in line)
+        with self.assertRaises(ProtocolError):
+            parse_campaign_probe_output(stream.replace(shrink, shrink.rsplit(" ", 1)[0]), "ge-tall")
+        self.assertEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-tall"], 60)
+
+    def test_tall_lists_and_vram_bounds(self) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle"
+        probe = _c_code(probe_source(fixture / "probe_ge_sample.c"))
+        bodies = _c_function_bodies(probe[probe.index("#define TALL_Z "):])
+        cells = bodies["tall_cells"]
+        self.assertEqual(tuple((int(r), int(s)) for r, s in re.findall(r"\{(\d+), (\d+)\}", cells)),
+                         parse_golden.GE_TALL_LIMITS)
+        self.assertEqual(re.findall(r'\{"(\w+)", (\d)\}', cells),
+                         [("sprite", "6"), ("tri", "3"), ("line", "1"), ("points", "0")])
+        offsets = {key: int(n, 0) for key, n in re.findall(r"#define TALL_(\w+) (0x[0-9a-f]+|\d+)u", probe)}
+        self.assertEqual(offsets["Z"] % 0x4000, 0)
+        self.assertLessEqual(offsets["Z"] + 512 * 480 * 2, offsets["SMALL"])
+        self.assertLessEqual(offsets["SMALL"] + 480 * 272 * 2, offsets["FB"])
+        self.assertEqual(offsets["ROWS"], 601)
+        self.assertLessEqual(offsets["FB"] + 512 * offsets["ROWS"] * 4, 0x200000)
+        run = bodies["tall_run"]
+        self.assertLess(run.index("!tall_idle()"), run.index("s_tall_save[i] = vram[i]"))
+        self.assertLess(run.index("s_tall_save[i] = vram[i]"), run.index("tall_cells()"))
+        self.assertLess(run.index("tall_cells()"), run.index("vram[i] = s_tall_save[i]"))
+        self.assertIn("sceGeRestoreContext", run)
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -18188,7 +18236,7 @@ class XmbVramRefusalTests(unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -26817,6 +26865,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "MEASURED"),
+            ("ge-tall", "PSP-GE-TALL-001", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),
