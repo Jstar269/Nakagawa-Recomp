@@ -19499,12 +19499,14 @@ static int coherence_run_twin_key(void) {
  * not require it, and 127.5 is a tie) gives the same edge.
  * The edge stays on a plateau across a Q device pixel's run of columns and climbs one Q device
  * pixel, 4 device rows, in a ramp of the 4 columns where the filter blends two Q device columns:
- * so every ramp rises exactly 4 rows at 1x, 2x and 4x. (At 3x a device texel is 16/3 sixteenths,
- * the ramps are uneven, and the recipe does not run this case there.) Decoded at 1x, a Q texel is
+ * so every ramp rises exactly 4 rows at 1x, 2x and 4x. At 3x a device texel is 16/3 sixteenths, so
+ * the snapped weights are uneven and some climbs split in two ramps: there no ramp rises more than
+ * 4 rows, and all of them together rise as far as at the other scales. Decoded at 1x, a Q texel is
  * 4S device pixels and the same climb is 4S rows (16 at 4x), here split in uneven ramps (1, 13
  * and 2 rows at 4x).
  * The case asserts that every ramp rises exactly 4 rows and that there are about 10 * S of them
- * (10 Q-guest rows, S device rows each, over the columns scanned); at scale 1 the two routes
+ * (10 Q-guest rows, S device rows each, over the columns scanned), at 3x that none rises more and
+ * that the rows they rise together are as many; at scale 1 the two routes
  * agree, and the same 4 rows are the 1x lattice. The picture is also checked against the
  * software renderer running the same list: guest VRAM of M holds the top-left device sample of
  * each guest pixel (as sprite-scaled) and equals the software picture within 2 per channel,
@@ -19712,7 +19714,10 @@ static int coherence_run_rtt_scale_at(int offset) {
         /* Q rises 10 rows over its 128 columns: over columns 4S..508S of M (Q columns 1..127 of 128)
          * that is 10 * 126 / 128 Q guest rows, each S Q device rows, each one step. */
         steps_want = (10u * 126u * s) / 128u;
-        if (e.bad || e.minjump != 4u || e.maxjump != 4u || e.steps + 1u < steps_want || e.steps > steps_want + 1u) {
+        const uint32_t rise = e.y_last - e.y_first;             /* the edge never moves up, or e.bad */
+        const int even = e.minjump == 4u && e.maxjump == 4u && e.steps + 1u >= steps_want && e.steps <= steps_want + 1u;
+        const int split = s == 3u && e.maxjump == 4u && rise + 4u >= 4u * steps_want && rise <= 4u * steps_want + 4u;
+        if (e.bad || !(even || split)) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL scale=%u: M's edge (first row per device "
                     "column with red at least 125, a weight of one half) %s: %u ramps rising %u..%u device rows "
                     "(rows %u to %u), want about "
@@ -24505,7 +24510,7 @@ static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float p
     const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
     pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
     pos[1] = form ? (136.0f - y) / 136.0f * w : y;
-    pos[2] = form ? w - 1.0f : 0.0f;
+    pos[2] = form ? w : 0.0f;
 }
 
 /* The list's state, over a cleared 512-wide 8888 target. Smooth shading, so that psp_tnl.vert may take it. */
@@ -24524,10 +24529,10 @@ static void corner_begin(TnlpList *L) {
     TNLP_W(L, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
 }
 
-/* Transform mode: w is 1 plus the model z. */
+/* Transform mode: w is the model z. A constant added to it would keep every draw on ge.c's T&L (translated_w). */
 static void corner_viewport(TnlpList *L, float sx, float sy, float cx, float cy, float half_w, float half_h) {
     static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
     tnlp_matrix(L, 0x3A, ident43, 12);
     tnlp_matrix(L, 0x3C, ident43, 12);
     tnlp_matrix(L, 0x3E, proj, 16);
@@ -24595,7 +24600,7 @@ static int coherence_run_corner_grid(void) {
                 }
                 static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
                 for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
-                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], through ? 0.0f : 1.0f);
             }
             const int drawn = corner_draw(&L, sprite ? 6u : 3u, n, route, &taken);
             for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
@@ -24605,6 +24610,9 @@ static int coherence_run_corner_grid(void) {
                 bad += (int)on != want;
             }
             tnl_cells += taken > 0;
+            /* Above 1x a readback takes the first device pixel of a PSP pixel, and its centre lies further from the
+             * PSP's than these edges do (#6360). A sprite covers whole PSP pixels at every scale. */
+            if (drawn && route && !sprite && s_scale != 1) continue;
             if (drawn && !bad && lit == k_corner_cells[c].lit) continue;
             fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, %u on a "
                     "PSP; %u differ%s\n", c, arg, routes[route], lit, (unsigned)k_corner_cells[c].lit, bad,
@@ -24673,10 +24681,13 @@ static int coherence_run_corner_grid(void) {
         fprintf(stderr, "gpu coherence selftest [corner-grid]: no cell was drawn with the GPU's own T&L\n");
         ok = 0;
     }
+    if (s_scale != 1)
+        printf("gpu coherence selftest: SKIP %-22s scale=%d (NOT_RUN): the GPU's triangles compare with a PSP at 1x alone\n",
+               "corner-grid triangles", s_scale);
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells on both renderers light the "
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: %s on both renderers light the "
                "PSP's pixels (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
-               "corner-grid", tnl_cells);
+               "corner-grid", s_scale == 1 ? "48 cells" : "the sprites", tnl_cells);
     return ok;
 }
 
