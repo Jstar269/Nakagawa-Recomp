@@ -810,6 +810,13 @@ static int module_code_is_capture(const SrModuleCode *code) {
     return code->name != NULL && strncmp(code->name, "code_capture_", 13u) == 0;
 }
 
+static void unbind_overlay(const SrModuleCode *code) {
+    sr_module_code_unbind(code);
+    fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
+            code->name, code->link_low, code->link_high);
+    NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, code->link_low, code->link_high - code->link_low, code->name);
+}
+
 /* tools/codegen.py registers a joint translation of several captures before the ones it keeps of
  * the captures that did not hold all of its code (translate_captures). Those give way to it. */
 static uint32_t unbind_later_captures(size_t first, const SrModuleCode *code) {
@@ -819,10 +826,7 @@ static uint32_t unbind_later_captures(size_t first, const SrModuleCode *code) {
         if (!module_code_is_capture(later) || module_binding_slot(later) < 0 ||
             later->link_high <= code->link_low || later->link_low >= code->link_high)
             continue;
-        sr_module_code_unbind(later);
-        fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
-                later->name, later->link_low, later->link_high);
-        NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, later->link_low, later->link_high - later->link_low, later->name);
+        unbind_overlay(later);
         changed++;
     }
     return changed;
@@ -849,10 +853,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
         const SrModuleCode *code = s_module_codes[i];
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
         if (module_binding_slot(code) >= 0 && !overlay_resident(code)) {
-            sr_module_code_unbind(code);
-            fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
-                    code->name, code->link_low, code->link_high);
-            NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, code->link_low, code->link_high - code->link_low, code->name);
+            unbind_overlay(code);
             changed++;
         }
     }

@@ -1174,6 +1174,7 @@ class EnvironmentContractTests(unittest.TestCase):
             mock.patch("builtins.print") as output,
         ):
             (Path(tmp) / "demo").write_bytes(_elf())
+            (Path(tmp) / "demo").chmod(0o755)
             for scope in ("run", "all"):
                 with self.subTest(scope=scope):
                     nk_doctor.main(["--root", tmp, "--game-name", "demo", "--scope", scope, "--json"])
