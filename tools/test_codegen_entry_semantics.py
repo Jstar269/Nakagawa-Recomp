@@ -252,6 +252,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define MEM_W32_PC(a, v, pc) test_mem_w32((uint32_t)(a), (uint32_t)(v))
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
+#define sr_note_stack_return(s) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
@@ -420,6 +421,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define MEM_W32_PC(a, v, pc) test_mem_w32((uint32_t)(a), (uint32_t)(v))
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
+#define sr_note_stack_return(s) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void sr_register(uint32_t addr, void (*fn)(CpuState *));
@@ -662,6 +664,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define MEM_W32_PC(a, v, pc) test_mem_w32((uint32_t)(a), (uint32_t)(v))
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
+#define sr_note_stack_return(s) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
@@ -810,6 +813,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define MEM_W32_PC(a, v, pc) test_mem_w32((uint32_t)(a), (uint32_t)(v))
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
+#define sr_note_stack_return(s) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void sr_register(uint32_t addr, void (*fn)(CpuState *));
@@ -1469,7 +1473,7 @@ class StackCensusWrapperTests(unittest.TestCase):
             codegen.GUEST_SP_ENTRIES.clear()
             codegen.GUEST_SP_ENTRIES.update(previous_guest_entries)
         digest = hashlib.sha256("\n".join(wrapped).encode("ascii")).hexdigest()
-        self.assertEqual(digest, "046e44e7f63eedbcf5a02aa0071e8f69475cf4ca3105e0c6723569285e7036ef")
+        self.assertEqual(digest, "87b8d258e217201ee93d23869ec1b33980d513ba7a0106ef820a57853fd02092")
 
 
 class SpExitWalkFanOutTests(unittest.TestCase):
@@ -3284,6 +3288,7 @@ void test_mem_w32(uint32_t addr, uint32_t value);
 #define MEM_W32_PC(a, v, pc) test_mem_w32((uint32_t)(a), (uint32_t)(v))
 #define SR_YIELD(s, pc) ((void)0)
 #define sr_begin(s, pc, op) ((void)0)
+#define sr_note_stack_return(s) ((void)0)
 #define sr_end(s, addr, size) ((void)0)
 void dispatch(CpuState *s, uint32_t target);
 void dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
