@@ -395,6 +395,15 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         fprintf(f, "      \"extracted_audio_count\": %u,\n", (unsigned)g->extracted_audio_count);
         fprintf(f, "      \"extracted_visual_count\": %u,\n", (unsigned)g->extracted_visual_count);
         fprintf(f, "      \"extracted_layout_count\": %u,\n", (unsigned)g->extracted_layout_count);
+        if (g->device_test.sha1[0]) {
+            write_json_string_field(f, "test_sha1", g->device_test.sha1);
+            write_json_string_field(f, "test_date", g->device_test.date);
+            write_json_string_field(f, "test_version", g->device_test.version);
+            write_json_string_field(f, "test_outcome", g->device_test.outcome);
+            write_json_string_field(f, "test_stop", g->device_test.stop);
+            write_json_string_field(f, "test_ran_version", g->device_test.ran_version);
+            write_json_string_field(f, "test_ran_date", g->device_test.ran_date);
+        }
         write_json_string_value(f, "last_played", g->last_played, true);
         fprintf(f, "    }%s\n", (persisted_index + 1 < persisted_total) ? "," : "");
         persisted_index++;
@@ -798,6 +807,29 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                                               sizeof(entry.selected_executable));
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
+                } else if (strncmp(key, "test_", 5) == 0 && *p == '"') {
+                    NkDeviceTest *test = &entry.device_test;
+                    char value[sizeof(test->stop) + 1];
+                    next_p = parse_string_val(p, value, sizeof(value));
+                    if (!next_p) { entry_failed = true; break; }
+                    p = next_p;
+                    /* A long value must never match by its prefix. */
+                    const struct { const char *key; char *text; size_t size; } fields[] = {
+                        {"test_sha1", test->sha1, sizeof(test->sha1)},
+                        {"test_date", test->date, sizeof(test->date)},
+                        {"test_version", test->version, sizeof(test->version)},
+                        {"test_outcome", test->outcome, sizeof(test->outcome)},
+                        {"test_stop", test->stop, sizeof(test->stop)},
+                        {"test_ran_version", test->ran_version, sizeof(test->ran_version)},
+                        {"test_ran_date", test->ran_date, sizeof(test->ran_date)},
+                    };
+                    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+                        if (strcmp(key, fields[i].key)) continue;
+                        size_t n = strlen(value);
+                        if (n < fields[i].size) memcpy(fields[i].text, value, n + 1);
+                        else fields[i].text[0] = '\0';
+                        break;
+                    }
                 } else if (strcmp(key, "last_played") == 0) {
                     next_p = parse_string_val(p, entry.last_played, sizeof(entry.last_played));
                     if (!next_p) { entry_failed = true; break; }

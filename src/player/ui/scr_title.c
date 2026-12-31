@@ -844,6 +844,7 @@ static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buff
         return NK_UI_STR(GAME_SETUP);
     }
     if (game->package_notice && *game->package_notice) return game->package_notice;
+    if (m->device_result && game->package_state == PLAYER_UI_PACKAGE_READY) return NULL;
     if (game->primary_action == PLAYER_UI_PRIMARY_PLAY && game->last_played &&
         game->package_state == PLAYER_UI_PACKAGE_READY &&
         scr_last_played(ui, game->last_played, buffer, cap)) {
@@ -913,6 +914,9 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
         game_text(ui, TITLE_ID_STATUS_PILL, game->library_status, room, p->caption, theme->muted);
     game_text(ui, GAME_ID(14), game_status(ui, m, status, sizeof(status)), room, p->body, theme->paper);
 
+    game_text(ui, GAME_ID(18), m->device_result ? m->device_result : NK_UI_STR(TITLE_NO_TEST),
+              room, p->caption, theme->muted);
+    game_text(ui, GAME_ID(19), m->earlier_run, room, p->caption, theme->muted);
     if (game->setting_up && game->setup_percent >= 0)
         nk_ui_progress_bar(ui, GAME_ID(16), room, game->setup_percent / 100.f, 0);
     if (m->startup_stop) {
@@ -973,6 +977,10 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
         if (scr_command(ui, PLAYER_UI_ID_GAME_DISC, p, SCR_NEXT, label, 0, NK_UI_BUTTON_NOT_DEFAULT, true))
             result = action(PLAYER_UI_ACTION_OPEN_TITLE, m->other_disc, PLAYER_UI_PRIMARY_NONE);
     }
+    if (m->earlier_run &&
+        scr_command(ui, PLAYER_UI_ID_TITLE_REPORT, p, SCR_NEXT, NK_UI_STR(TITLE_REPORT_PROBLEM),
+                    0, NK_UI_BUTTON_NOT_DEFAULT, true))
+        result = game_setting(m, PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT);
     /* An installed copy still needs a way to receive a newer export. */
     if (!pick && m->android_file_offered && !m->android_file_working &&
         scr_command(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, p, SCR_DEVICE, NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE),
@@ -1175,6 +1183,7 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
         body.scroll = body.scroll_bar = true;
         if (nk_ui_begin_container(ui, GAME_ID(3), &body, NULL)) {
             bool message = m->stalled_game_notice_visible || m->startup_stop ||
+                           (m->earlier_run && p->large) ||
                            (game->older_save_detail && *game->older_save_detail);
             float icon = game->icon && !message && !tight && !zoom ? 144 : 0;
             if (phone && scene)
@@ -1871,7 +1880,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* Nothing is known about this game (#4320): no What to expect card, and one plain
                line under PLAY says so, unless the game is running. */
-            if (!compat_known && title->package_state != PLAYER_UI_PACKAGE_RUNNING &&
+            if (model->device_result) {
+                nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, model->device_result,
+                                NK_UI_TYPE_BODY_S, theme->muted);
+            } else if (!compat_known && title->package_state != PLAYER_UI_PACKAGE_RUNNING &&
                 title->package_state != PLAYER_UI_PACKAGE_STOPPING) {
                 nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
                                 NK_UI_TYPE_BODY_S, theme->muted);

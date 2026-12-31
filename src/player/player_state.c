@@ -1064,6 +1064,10 @@ bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming)
        With the same checksum it is the same image, whatever its write time says. */
     const bool same_content = existing->content_sha1[0] &&
                               strcmp(existing->content_sha1, incoming->content_sha1) == 0;
+    if (same_content && existing->device_test.sha1[0] && !incoming->device_test.sha1[0]) {
+        incoming->device_test = existing->device_test;
+        merged = true;
+    }
     if (existing->learn_from_play && (same_content || !strcmp(existing->iso_path, incoming->iso_path))) {
         incoming->learn_from_play = true;
         merged = true;
@@ -13910,6 +13914,39 @@ bool player_app_can_finish_launch(const PlayerApp *app, const PlayerLaunchWork *
     return app->active_view != VIEW_ERROR || work->session.is_running;
 }
 
+static void player_save_run(PlayerApp *app, GameRecord *game) {
+    if (!app->library.library_path[0] || game->is_sample) return;
+    NkResult saved = nk_library_add_or_update(&app->library, game);
+    if (saved == NK_OK)
+        saved = nk_library_commit_entry(&app->library, game, app->library.library_path);
+    if (saved != NK_OK)
+        player_dev_log_add(app, "library", "%s: the last-played time could not be saved "
+                           "to the library file (%d)", game->disc_id, (int)saved);
+}
+
+/* Only the image we launched can inherit its result. A window alone proves no guest ran. */
+static void player_finish_test(PlayerApp *app, const char *stop, bool clean) {
+    int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
+    if (index < 0 || !app->running_sha1[0] || !app->player_version[0]) return;
+    GameRecord *game = &app->games[index];
+    if (strcmp(game->content_sha1, app->running_sha1)) return;
+    time_t now = time(NULL);
+    struct tm *date = localtime(&now);
+    NkDeviceTest *test = &game->device_test;
+    if (!date || !strftime(test->date, sizeof(test->date), "%Y-%m-%d", date)) return;
+    memcpy(test->sha1, app->running_sha1, sizeof(test->sha1));
+    snprintf(test->version, sizeof(test->version), "%s", app->player_version);
+    snprintf(test->stop, sizeof(test->stop), "%s", stop ? stop : "");
+    snprintf(test->outcome, sizeof(test->outcome), "%s",
+             test->stop[0] ? "stopped" : app->child_first_frame ? "frame" :
+             app->child_guest_started ? "started" : "");
+    if (clean && !test->stop[0] && app->child_first_frame) {
+        memcpy(test->ran_version, test->version, sizeof(test->ran_version));
+        memcpy(test->ran_date, test->date, sizeof(test->ran_date));
+    }
+    player_save_run(app, game);
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
     if (work->check_older_save) {
@@ -14112,6 +14149,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
        metadata, the play mode and the start time; nothing else about the game or the PC. */
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);
     snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", work->game.iso_path);
+    memcpy(app->running_sha1, work->game.content_sha1, sizeof(app->running_sha1));
+    app->child_guest_started = false;
     app->running_play_mode = work->play_mode;
     app->running_changes = work->run_changes;
     if (work->play_mode != PLAYER_PLAY_AUTHENTIC &&
@@ -14141,25 +14180,16 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (game_index >= 0) app->games[game_index].last_startup_stop[0] = '\0';
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
-    if (tm_info && game_index >= 0) {
+    if (tm_info && game_index >= 0 &&
+        !strcmp(app->games[game_index].content_sha1, app->running_sha1)) {
         strftime(app->games[game_index].last_played, sizeof(app->games[game_index].last_played),
                  "%Y-%m-%d %H:%M", tm_info);
-        /* A bundled demo or sample that ran is not a library title: its last-played
-         * time stays in memory and the library file is left as the user made it. */
-        if (app->library.library_path[0] && !app->games[game_index].is_sample) {
-            /* A last-played time the library file did not take is said in the
-               developer log, not dropped (audit 2026-11-17). */
-            NkResult saved = nk_library_add_or_update(&app->library, &app->games[game_index]);
-            if (saved == NK_OK) {
-                saved = nk_library_commit_entry(&app->library, &app->games[game_index],
-                                                app->library.library_path);
-            }
-            if (saved != NK_OK) {
-                player_dev_log_add(app, "library",
-                                   "%s: the last-played time could not be saved to the "
-                                   "library file (%d)", work->game.disc_id, (int)saved);
-            }
-        }
+        GameRecord *game = &app->games[game_index];
+        if (strcmp(game->device_test.sha1, app->running_sha1))
+            game->device_test = (NkDeviceTest){0};
+        /* A new attempt retires the last result, even if the launcher closes mid-run. */
+        game->device_test.outcome[0] = '\0';
+        player_save_run(app, game);
     }
     printf("[PLAYER] Game started successfully (PID: %d)!\n", app->launch_session.process.process_id);
     player_dev_log_add(app, "launch", "started %s (%s), %s", work->game.disc_id,
@@ -14566,6 +14596,11 @@ static void player_game_stop_finish(PlayerApp *app, char *log_path, size_t log_s
                      (app->startup_reason[0] ||
                       player_session_has_boot_event(app->boot_event_file_path));
     }
+    const char *card = why == PLAYER_GAME_STOP_START_TIMEOUT ? "RUNTIME_START_TIMEOUT"
+                       : why == PLAYER_GAME_STOP_NO_PICTURE  ? "RUNTIME_NO_PICTURE"
+                       : why == PLAYER_GAME_STOP_NO_NEW_FRAMES ? "RUNTIME_NO_NEW_FRAMES" : NULL;
+    player_finish_test(app, named ? boundary : app->relay_semantic_stop ? app->relay_stop_boundary :
+                       app->startup_stop[0] ? app->startup_stop : late_start ? NULL : card, code == 0);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -14588,9 +14623,6 @@ static void player_game_stop_finish(PlayerApp *app, char *log_path, size_t log_s
                                "game output could not be kept in the logs folder");
         }
     }
-    const char *card = why == PLAYER_GAME_STOP_START_TIMEOUT ? "RUNTIME_START_TIMEOUT"
-                       : why == PLAYER_GAME_STOP_NO_PICTURE  ? "RUNTIME_NO_PICTURE"
-                       : why == PLAYER_GAME_STOP_NO_NEW_FRAMES ? "RUNTIME_NO_NEW_FRAMES" : NULL;
     if (named) {
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", boundary, boundary_issue,
                                        code, app->game_stop_elapsed_ms, disc_id,
@@ -15768,6 +15800,20 @@ static void player_app_publish_save_refusals(PlayerApp *app) {
 /* One whole line of the running game's output that holds a boot event. */
 static void player_consume_boot_event_line(PlayerApp *app, const char *line, bool live) {
     unsigned int issue = 0u;
+    /* The first stop counts even after a picture, on file and relay runs alike. */
+    if (!app->relay_semantic_stop &&
+        player_semantic_stop_line(line, app->relay_stop_boundary,
+                                  sizeof(app->relay_stop_boundary), &app->relay_stop_issue))
+        app->relay_semantic_stop = true;
+    static const char start[] = "BOOT_EVENT phase=guest_start mode=scheduler entry=0x";
+    if (!strncmp(line, start, sizeof(start) - 1u)) {
+        const char *entry = line + sizeof(start) - 1u;
+        if (strspn(entry, "0123456789abcdef") == 8u) {
+            const char *end = entry + 8;
+            if (!*end || (player_event_decimal(&end, " t_ns=") && !*end))
+                app->child_guest_started = true;
+        }
+    }
     if (player_boot_event_is_first_frame(line)) {
         app->child_first_frame = true;
         app->startup_reason[0] = '\0';
@@ -15814,13 +15860,6 @@ static void player_take_relay_line(void *context, const char *line, size_t lengt
     (void)length;
     static const char prefix[] = "BOOT_EVENT ";
     if (strncmp(line, prefix, sizeof(prefix) - 1u) == 0) app->relay_boot_event_seen = true;
-    char boundary[sizeof(app->relay_stop_boundary)];
-    unsigned int issue = 0;
-    if (!app->relay_semantic_stop && player_semantic_stop_line(line, boundary, sizeof(boundary), &issue)) {
-        app->relay_semantic_stop = true;
-        snprintf(app->relay_stop_boundary, sizeof(app->relay_stop_boundary), "%s", boundary);
-        app->relay_stop_issue = issue;
-    }
     player_consume_boot_event_line(app, line, read->live);
 }
 
@@ -16134,7 +16173,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     player_drain_boot_events(app);
     char stopped_boundary[96] = "";
     unsigned int stopped_issue = 0;
-    /* A relayed run's named stop was read from the relay, wherever the file cut fell. */
+    /* A stop already seen in the stream survives a cut in the log file. */
     bool has_semantic_stop = app->relay_semantic_stop;
     if (has_semantic_stop) {
         snprintf(stopped_boundary, sizeof(stopped_boundary), "%s", app->relay_stop_boundary);
@@ -16169,6 +16208,10 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         memcpy(app->startup_stop, app->startup_reason, sizeof(app->startup_stop));
         player_keep_startup_stop(app);
     }
+    player_finish_test(app, has_semantic_stop ? stopped_boundary :
+                       app->startup_stop[0] ? app->startup_stop :
+                       premature_exit ? "RUNTIME_PREMATURE_EXIT" : code ? "RUNTIME_ERROR_EXIT" : NULL,
+                       !runtime_failed);
     if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];

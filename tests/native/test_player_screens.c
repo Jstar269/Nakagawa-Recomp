@@ -350,7 +350,7 @@ static const PlayerUiTitle k_titles[] = {
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
-     NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
+     "It doesn't start yet.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xFFDA87FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
@@ -18419,6 +18419,59 @@ static void test_player_page_edges(void) {
     nk_ui_destroy(ui);
 }
 
+/* #6312: a longer result can move the report below the fold. Navigate there
+   from Play, then use the focused control or its actual hit area. */
+static void test_device_report(PlayerUiTitleModel page) {
+    const int sizes[][2] = {{1280, 800}, {960, 544}, {412, 915}};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        page.logical_width = sizes[i][0];
+        page.logical_height = sizes[i][1];
+        for (int pct = 100; pct <= 150; pct += 50) {
+            for (int input = 0; input < 4; input++) {
+                NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER};
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui, "create the device report page");
+                if (!ui) return;
+                NkUiViewport viewport = {sizes[i][0], sizes[i][1], 1.f, 100, pct, 0, 0};
+                nk_ui_set_viewport(ui, &viewport);
+                nk_ui_set_prefs(ui, &(NkUiPrefs){.reduce_motion = true, .touch = input == 3,
+                    .prompt_style = input == 0 ? NK_UI_PROMPT_LETTERS_A_SOUTH : NK_UI_PROMPT_KEYCAPS});
+                nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+                NkUiEvent down = {.type = NK_UI_EV_NAV, .dir = NK_UI_DIR_DOWN};
+                for (int frame = 0; frame < 6; frame++) {
+                    if (frame == 2 || (frame == 3 && nk_ui_focused(ui) == PLAYER_UI_ID_GAME_OPTIONS))
+                        nk_ui_push_event(ui, &down);
+                    nk_ui_begin(ui, frame);
+                    (void)player_ui_screen_title(ui, &page);
+                    (void)end_frame(ui);
+                }
+                NkUiRect rect = {0};
+                CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_REPORT &&
+                      nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_REPORT, &rect) &&
+                      rect.y >= 0 && rect.y + rect.h <= page.logical_height,
+                      "Down brings the report into view");
+                NkUiEvent press = {.type = input < 2 ? NK_UI_EV_ACTIVATE : NK_UI_EV_POINTER,
+                    .down = true, .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2};
+                nk_ui_push_event(ui, &press);
+                nk_ui_begin(ui, 6);
+                PlayerUiAction a = player_ui_screen_title(ui, &page);
+                (void)end_frame(ui);
+                if (input >= 2) {
+                    press.down = false;
+                    nk_ui_push_event(ui, &press);
+                    nk_ui_begin(ui, 7);
+                    a = player_ui_screen_title(ui, &page);
+                    (void)end_frame(ui);
+                }
+                CHECK(a.kind == PLAYER_UI_ACTION_SETTINGS && a.title_index == page.title_index &&
+                      (int)a.primary == PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT,
+                      "pad, keyboard, mouse and touch open the local report");
+                nk_ui_destroy(ui);
+            }
+        }
+    }
+}
+
 static void test_game_home(void) {
     PlayerUiTitle game = k_titles[0];
     game.title = "Synthetic Rally";
@@ -18440,6 +18493,15 @@ static void test_game_home(void) {
               "change discs without launching either one");
     }
     m.disc_number = 0;
+    m.device_result = "On this device · December 30, 2026 · Nakagawa 0.2.0 · The game stopped at resume-fault.";
+    a = activate_title_button(PLAYER_UI_ID_TITLE_REPORT, &m);
+    CHECK(a.kind == PLAYER_UI_ACTION_NONE, "an ordinary stop has no update warning");
+    m.earlier_run = "It ran on Nakagawa 0.1.0 on December 29, 2026. Get that version from GitHub Releases.";
+    a = activate_title_button(PLAYER_UI_ID_TITLE_REPORT, &m);
+    CHECK(a.kind == PLAYER_UI_ACTION_SETTINGS && a.title_index == 7 &&
+          (int)a.primary == PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "the report opens locally");
+    test_device_report(m);
+    m.device_result = m.earlier_run = NULL;
     m.android_file_offered = true;
     a = activate_title_button(PLAYER_UI_ID_TITLE_ANDROID_FILE, &m);
     CHECK(a.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && a.title_index == 7,
@@ -18488,6 +18550,8 @@ static void test_game_home(void) {
         CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) &&
               strstr(dump, "North America") && strstr(dump, "Disc 2.03") &&
               !strstr(dump, game.compatibility_expect), "disc facts come from this copy");
+        CHECK(dump_says(dump, "No test for this copy on this version."),
+              "#6312: a title name and disc ID alone are no test");
         NkUiEvent key = {.type = NK_UI_EV_DETAILS, .down = true};
         nk_ui_push_event(ui, &key);
         nk_ui_begin(ui, 1);
@@ -22104,6 +22168,10 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
             .disc_version = setup ? NULL : "1.01", .performance = shot->performance,
             .logical_width = shot->w, .logical_height = shot->h, .cheats_shown = true};
         if (strstr(shot->name, "-discs")) page.disc_number = 1;
+        if (strstr(shot->name, "-result")) {
+            page.device_result = "On this device · December 30, 2026 · Nakagawa 0.2.0 · The game stopped at resume-fault.";
+            page.earlier_run = "It ran on Nakagawa 0.1.0 on December 29, 2026. Get that version from GitHub Releases.";
+        }
         if (strstr(shot->name, "-devices")) page.page = PLAYER_UI_GAME_DEVICES;
         if (strstr(shot->name, "-note")) page.page = PLAYER_UI_GAME_ANDROID_NOTE;
         page.remember_android = page.skip_android_note = strstr(shot->name, "-skip") != NULL;
@@ -22297,6 +22365,9 @@ static int capture_screens(const char *directory) {
         {"prefs-phone", 412, 915, 100, PLAYER_UI_SECTIONS, false, false},
         {"prefs-phone-games", 412, 915, 100, PLAYER_UI_GAMES, false, false},
         {"prefs-phone-large", 412, 915, 150, PLAYER_UI_SOUND, true, false},
+        {"game-result", 1280, 800, 100, 1, false, false},
+        {"game-result-hand", 960, 544, 150, 1, false, false},
+        {"game-result-phone", 412, 915, 150, 1, false, false},
         {"game-home", 1600, 900, 100, 1, false, false},
         {"game-new", 1600, 900, 100, 1, false, false},
         {"game-small", 960, 540, 100, 1, false, false},

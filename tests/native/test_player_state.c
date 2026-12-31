@@ -46492,6 +46492,84 @@ static void save_refused_run(PlayerApp *app, PlayerLaunchWork *work, const char 
     assert(app->is_game_running);
 }
 
+/* #6312: the launcher's own events (src/rt/driver.c and src/rt/gui.c).
+   A window, a guest start and a picture are different observations. */
+static void test_device_results(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    app->game_count = 1;
+    GameRecord *game = &app->games[0];
+    strcpy(game->disc_id, "TEST06312");
+    strcpy(game->title_name, "Test");
+    strcpy(game->iso_path, "test.iso");
+    strcpy(game->content_sha1, "0123456789abcdef0123456789abcdef01234567");
+    strcpy(game->content_crc32, "12345678");
+    strcpy(app->player_version, "0.1.0");
+    nk_library_init(&app->library);
+    char path[NK_MAX_PATH];
+    assert(snprintf(path, sizeof(path), "%s%cdevice-test.json", native_test_get_root(),
+                    nk_platform_path_separator()) < (int)sizeof(path));
+    strcpy(app->library.library_path, path);
+    const struct { const char *event; const char *outcome; } runs[] = {
+        {NULL, ""},
+        {"BOOT_EVENT phase=guest_start mode=scheduler entry=0x123\n", ""},
+        {"BOOT_EVENT phase=guest_start mode=scheduler entry=0x08800000 junk\n", ""},
+        {"BOOT_EVENT phase=guest_start mode=scheduler entry=0x08800000 t_ns=x\n", ""},
+        {"BOOT_EVENT phase=guest_start mode=scheduler entry=0x08800000 t_ns=12\n", "started"},
+        {"BOOT_EVENT phase=guest_start mode=scheduler entry=0x08800000\n", "started"},
+        {NULL, ""},
+        {"BOOT_EVENT phase=first_frame source=gpu presented=1\n", "frame"},
+        {"BOOT_EVENT phase=stop reason=semantic-boundary boundary=resume-fault\n", "stopped"},
+        {"BOOT_EVENT phase=first_frame source=gpu presented=1\n"
+         "BOOT_EVENT phase=stop reason=semantic-boundary boundary=resume-fault\n", "stopped"},
+    };
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        player_app_set_view(app, VIEW_LIBRARY);
+        if (!strcmp(runs[i].outcome, "stopped")) strcpy(app->player_version, "0.1.1");
+        save_refused_run(app, work, runs[i].event);
+        assert(!game->device_test.outcome[0]);
+        strcpy(app->launch_session.disc_id, game->disc_id);
+        player_app_stop_game(app);
+        assert(!strcmp(game->device_test.outcome, runs[i].outcome));
+    }
+    assert(nk_library_load(&app->library, path) == NK_OK);
+    assert(app->library.count == 1);
+    const NkDeviceTest *test = &app->library.entries[0].device_test;
+    assert(!strcmp(test->sha1, game->content_sha1) && !strcmp(test->stop, "resume-fault"));
+    assert(!strcmp(test->version, "0.1.1") && !strcmp(test->ran_version, "0.1.0"));
+    assert(strlen(test->date) == 10 && strlen(test->ran_date) == 10);
+
+    /* Re-adding the same image keeps the run. The same ID, size and path alone do not. */
+    GameRecord *incoming = &work->game;
+    *incoming = *game;
+    incoming->device_test = (NkDeviceTest){0};
+    assert(player_merge_readded_game(game, incoming));
+    assert(!strcmp(incoming->device_test.stop, "resume-fault"));
+    strcpy(incoming->device_test.stop, "newer-stop");
+    (void)player_merge_readded_game(game, incoming);
+    assert(!strcmp(incoming->device_test.stop, "newer-stop"));
+    incoming->device_test = (NkDeviceTest){0};
+    incoming->content_sha1[0] = 'b';
+    (void)player_merge_readded_game(game, incoming);
+    assert(!incoming->device_test.sha1[0]);
+    incoming->content_sha1[0] = game->content_sha1[0];
+    game->device_test = (NkDeviceTest){0};
+    game->last_played[0] = '\0';
+    assert(!player_merge_readded_game(game, incoming));
+
+    /* The library can change while a game runs. Its replacement has no result. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    save_refused_run(app, work, runs[7].event);
+    strcpy(app->launch_session.disc_id, game->disc_id);
+    game->content_sha1[0] = 'b';
+    player_app_stop_game(app);
+    assert(!game->device_test.sha1[0]);
+    free(work);
+    free(app);
+}
+
 static void save_refused_expect(const PlayerApp *app, const char *expected, const char *what) {
     if (strcmp(app->save_refused_notice, expected) != 0) {
         fprintf(stderr, "[PLAYER_STATE_TEST] FAIL %s\n  want: \"%s\"\n  got:  \"%s\"\n", what,
@@ -62738,6 +62816,12 @@ static int run_player_state_test(int argc, char **argv) {
     package_builder_msys_default_prefix = NULL;
 #endif
     nk_ps_set_env("MSYS_PATH", NULL);
+    if (argc == 2 && strcmp(argv[1], "--device-test") == 0) {
+        native_test_create_root("device-test");
+        native_test_isolate_user_data_roots();
+        test_device_results();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--collection") == 0) {
         native_test_create_root("collection");
         native_test_isolate_user_data_roots();
@@ -63399,6 +63483,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_shared_stick_room();
     test_saves_partial_restore_reports_unlisted();
 #endif
+    test_device_results();
     test_save_refused_notice_ends_when_settled();
     test_save_notices_end_without_a_stick_or_a_game();
     test_older_saves_after_move();
@@ -72041,18 +72126,34 @@ static int run_player_state_test(int argc, char **argv) {
            runs), no report, and a non-zero exit all stay RUNTIME_PREMATURE_EXIT.
            Every case starts from no error and the Library, so none can pass on
            what an earlier case left behind. */
+        /* #6312: src/rt/gui.c reports a first frame only after guest code ran.
+           A window and a failed exit are separate controls. */
+        GameRecord *copy = &rep->games[0];
+        strcpy(copy->content_sha1, "0123456789abcdef0123456789abcdef01234567");
+        strcpy(copy->content_crc32, "12345678");
+        strcpy(rep->player_version, "0.1.0");
         short_exit_run(rep, "0", "first_frame", 0, 7000u, NULL);
+        NkDeviceTest *test = &copy->device_test;
+        assert(!strcmp(test->outcome, "frame") && !strcmp(test->sha1, copy->content_sha1));
+        assert(!strcmp(test->ran_version, "0.1.0") && strlen(test->ran_date) == 10);
+        strcpy(rep->player_version, "0.1.1");
         assert(rep->last_error.error_code[0] == '\0');
         assert(rep->active_view != VIEW_ERROR);
         assert(!rep->child_first_frame);
         /* Right after the success above, so a flag left by it would show here. */
         short_exit_run(rep, "0", "", 0, 7200u, NULL);
+        assert(!strcmp(test->outcome, "stopped") && !strcmp(test->version, "0.1.1"));
+        assert(!strcmp(test->stop, "RUNTIME_PREMATURE_EXIT") && strlen(test->date) == 10);
+        assert(!strcmp(test->ran_version, "0.1.0"));
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
         assert(rep->active_view == VIEW_ERROR);
         short_exit_run(rep, "0", "window_ready", 0, 7400u, NULL);
+        assert(!strcmp(test->outcome, "stopped") && !strcmp(test->ran_version, "0.1.0"));
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
         assert(rep->active_view == VIEW_ERROR);
         short_exit_run(rep, "7", "first_frame", 7, 7600u, NULL);
+        assert(!strcmp(test->outcome, "stopped") && !strcmp(test->ran_version, "0.1.0"));
+        copy->content_sha1[0] = copy->content_crc32[0] = rep->player_version[0] = '\0';
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
         assert(rep->active_view == VIEW_ERROR);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)

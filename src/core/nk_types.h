@@ -69,6 +69,17 @@ typedef enum {
     NK_STATUS_VERIFIED
 } NkGameSupportStatus;
 
+/* A run on this device and the last version that showed a frame and exited cleanly. */
+typedef struct {
+    char sha1[41];
+    char date[11];
+    char version[32];
+    char outcome[16];
+    char stop[96];
+    char ran_version[32];
+    char ran_date[11];
+} NkDeviceTest;
+
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char title_name[NK_MAX_TITLE_LEN];
@@ -122,6 +133,7 @@ typedef struct {
     uint32_t extracted_visual_count;
     uint32_t extracted_layout_count;
     char last_played[32];
+    NkDeviceTest device_test;
     /* Player session only, like the package selection below. Never written to library.json. */
     char last_startup_stop[96];
     /* A bundled demo or UI fixture, shown as SAMPLE. It exists only in memory:

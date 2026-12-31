@@ -75,56 +75,6 @@ static size_t g_title_achievement_count;
 #define NK_PLAYER_BUILD_COMMIT ""
 #endif
 
-typedef struct {
-    const char *key;
-    const char *category;
-    /* The player tier when a player's own run says more (or less) than the
-       category's tier; NONE takes player_ui_tier_for_category(category). */
-    PlayerUiTier tier;
-    const char *expect;
-    const char *known_issues;
-} PlayerUiCompatibilityRecord;
-
-/* What a player can expect from each title in the public compatibility table,
-   in plain words, and its player tier (#1297). The category is the table's own
-   word, kept for the developer view: it describes the project's test route,
-   not this PC. Lookup is data driven so the screen never assigns a
-   compatibility claim from layout code. */
-static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
-    {"display-smoke-v1", "Works", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_DISPLAY_SMOKE), ""},
-    {"synthetic-allegrex-v1", "Works", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_SYNTHETIC_RUNS_AND_CLOSES), ""},
-    {"pspdev-phase5-v1", "Partially works", PLAYER_UI_TIER_WONT_BOOT,
-     NK_UI_STR(ADAPTER_COMPAT_PSPDEV_WONT_BOOT),
-     ""},
-    {"synthetic-title2-v1", "Works", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_SYNTHETIC_RUNS_AND_CLOSES), ""},
-    {"showcase-scene-v1", "Partially works", PLAYER_UI_TIER_PLAYABLE,
-     NK_UI_STR(ADAPTER_COMPAT_SHOWCASE_CUBE), ""},
-    {"showcase-breakout-v1", "Partially works", PLAYER_UI_TIER_PLAYABLE,
-     NK_UI_STR(ADAPTER_COMPAT_SHOWCASE_BREAKOUT), ""},
-    /* Playable: full matches and Story Mode were played through (#1297). */
-    {"UCUS98701", "Boots to a named boundary", PLAYER_UI_TIER_PLAYABLE,
-     NK_UI_STR(ADAPTER_COMPAT_HST_MATCHES_AND_STORY),
-     NK_UI_STR(ADAPTER_COMPAT_HST_LOAD_AUDIO)},
-    {"UCUS-98701", "Boots to a named boundary", PLAYER_UI_TIER_PLAYABLE,
-     NK_UI_STR(ADAPTER_COMPAT_HST_MATCHES_AND_STORY),
-     NK_UI_STR(ADAPTER_COMPAT_HST_LOAD_AUDIO)},
-    /* These reports describe specific runs without assigning a player tier. */
-    {"ULUS10390", "Experimental", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
-    {"ULUS-10390", "Experimental", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_ELITE_BESPIN), NK_UI_STR(ADAPTER_COMPAT_ELITE_LIMITS)},
-    {"UCUS98744", "Experimental", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
-    {"UCUS-98744", "Experimental", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_LBP_TUTORIAL), NK_UI_STR(ADAPTER_COMPAT_LBP_SAVE)},
-    {"PAC-MAN Championship Edition", "Partially works", PLAYER_UI_TIER_NONE,
-     NK_UI_STR(ADAPTER_COMPAT_PACMAN_FIRST_STAGE),
-     ""}
-};
-
 /* The backups the Saves dialog keeps (#1883), newest first. */
 #define PLAYER_UI_SAVES_LIST_CAP PLAYER_SAVES_PAGE_BACKUPS
 typedef char player_ui_saves_lines_match[PLAYER_UI_SAVES_UNIT_CAP == PLAYER_SAVES_PAGE_LINES ? 1 : -1];
@@ -1302,7 +1252,6 @@ static const char *player_ui_controller_label(const PlayerSettings *settings) {
                                         : NK_UI_STR(ADAPTER_CONTROLLER_CONNECTED);
 }
 
-static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
 /* The host whose words and controls a screen uses; a regression run can ask for Android's. */
 static NkHostKind player_ui_host(void) {
@@ -1391,7 +1340,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.extraction_complete = app->wizard.extraction_complete;
             model.extraction_failed = app->wizard.extraction_failed;
             model.experimental = game->is_experimental;
-            model.recorded = game->is_experimental && !player_ui_unrecorded_experimental(game);
+            model.recorded = false;
             model.supported = !game->is_experimental &&
                               (app->wizard.extraction_complete ||
                                game->status == NK_STATUS_VERIFIED);
@@ -1518,9 +1467,8 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
         case VIEW_EXPERIMENTAL_TITLE:
-            /* A disc with a recorded result is found even without a rating. */
             model.kind = blocking != NULL ? PLAYER_UI_DISC_BLOCKED
-                : player_ui_unrecorded_experimental(game) ? PLAYER_UI_DISC_UNTESTED
+                : game->is_experimental ? PLAYER_UI_DISC_UNTESTED
                 : PLAYER_UI_DISC_SUPPORTED;
             break;
         case VIEW_UNSUPPORTED_TITLE:
@@ -6619,118 +6567,49 @@ void player_ui_nk_note_host_press(PlayerUiNk *player, const SDL_Event *event) {
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &noted[i]);
 }
 
-static PlayerUiTier player_ui_record_tier(const PlayerUiCompatibilityRecord *record) {
-    return record->tier != PLAYER_UI_TIER_NONE ? record->tier
-                                               : player_ui_tier_for_category(record->category);
-}
+/* A disc ID can name several images. The date and version belong to this run,
+   not to the library entry's last-played time. */
+static bool player_ui_device_test(NkUi *ui, const GameRecord *game, const char *version,
+                                  PlayerUiTitleModel *model) {
+    const NkDeviceTest *test = &game->device_test;
+    NkSemver current, previous;
+    char date[96], earlier[96], line[512], stopped[160];
+    if (!test->outcome[0] || !game->content_sha1[0] || strcmp(test->sha1, game->content_sha1) ||
+        strcmp(test->version, version) || !nk_semver_parse(version, &current) ||
+        !scr_local_date(ui, test->date, date, sizeof(date), NULL)) return false;
 
-/* Compatibility categories are documentation keys used for tier mapping. Only
-   the developer view's display label is localized. */
-static const char *player_ui_compatibility_category_label(const char *category) {
-    static const struct {
-        const char *category;
-        const char *label;
-    } labels[] = {
-        {"Works", NK_UI_STR(ADAPTER_COMPAT_WORKS)},
-        {"Partially works", NK_UI_STR(ADAPTER_COMPAT_PARTIAL)},
-        {"Boots to a named boundary", NK_UI_STR(ADAPTER_COMPAT_NAMED_BOUNDARY)},
-        {"Experimental", NK_UI_STR(ADAPTER_COMPAT_EXPERIMENTAL)},
-        {"Untested", NK_UI_STR(ADAPTER_COMPAT_UNTESTED)},
-        {"Not started", NK_UI_STR(ADAPTER_COMPAT_NOT_STARTED)},
-    };
-    for (size_t i = 0u; i < sizeof(labels) / sizeof(labels[0]); ++i) {
-        if (strcmp(category, labels[i].category) == 0) return labels[i].label;
-    }
-    return category;
-}
-
-/* A measured Experimental result can have a record without a player tier. */
-static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const GameRecord *game) {
-    if (game == NULL) return NULL;
-    for (size_t i = 0u;
-         i < sizeof(s_compatibility_records) / sizeof(s_compatibility_records[0]);
-         ++i) {
-        if (!player_game_is_showcase(game) &&
-            strncmp(s_compatibility_records[i].key, "showcase-", 9) == 0) continue;
-        if ((game->title_id[0] != '\0' &&
-             strcmp(game->title_id, s_compatibility_records[i].key) == 0) ||
-            (game->disc_id[0] != '\0' &&
-             strcmp(game->disc_id, s_compatibility_records[i].key) == 0) ||
-            (game->title_name[0] != '\0' &&
-             strcmp(game->title_name, s_compatibility_records[i].key) == 0)) {
-            return &s_compatibility_records[i];
+    const char *result;
+    if (!strcmp(test->outcome, "stopped")) {
+        if (!test->stop[0]) return false;
+        for (const char *p = test->stop; *p; p++)
+            if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_') return false;
+        if (!model) return true;
+        snprintf(stopped, sizeof(stopped), NK_UI_STR(TITLE_LAST_STOP), test->stop);
+        result = stopped;
+        if (nk_semver_parse(test->ran_version, &previous) &&
+            nk_semver_compare(&previous, &current) < 0 && strcmp(test->ran_date, test->date) <= 0 &&
+            scr_local_date(ui, test->ran_date, earlier, sizeof(earlier), NULL)) {
+            snprintf(line, sizeof(line), NK_UI_STR(TITLE_RAN_BEFORE), test->ran_version, earlier);
+            model->earlier_run = nk_ui_frame_text(ui, line);
         }
+    } else if (test->stop[0]) {
+        return false;
+    } else if (!strcmp(test->outcome, "frame")) {
+        result = NK_UI_STR(TITLE_FIRST_FRAME);
+    } else if (!strcmp(test->outcome, "started")) {
+        result = NK_UI_STR(TITLE_GAME_STARTED);
+    } else {
+        return false;
     }
-    return NULL;
+    if (!model) return true;
+    snprintf(line, sizeof(line), NK_UI_STR(TITLE_DEVICE_TEST), date, version, result);
+    model->device_result = nk_ui_frame_text(ui, line);
+    return true;
 }
-
-/* Preserve the record for state, warnings and developer category.
-   The game page no longer prints the authored report. */
-static const char *player_ui_compatibility_words(const GameRecord *game,
-                                                 const PlayerUiCompatibilityRecord *record,
-                                                 const char **expect,
-                                                 const char **known_issues,
-                                                 PlayerUiTier *record_tier) {
-    *expect = NULL;
-    *known_issues = "";
-    *record_tier = PLAYER_UI_TIER_NONE;
-    if (game == NULL) return "Untested";
-    if (record != NULL) {
-        *expect = record->expect;
-        *known_issues = record->known_issues;
-        *record_tier = player_ui_record_tier(record);
-        return record->category;
-    }
-    if (game->is_experimental) {
-        if (game->status == NK_STATUS_BOOTS || game->status == NK_STATUS_PLAYABLE) {
-            *expect = NK_UI_STR(ADAPTER_COMPAT_STARTED_UNVERIFIED);
-            return "Experimental";
-        }
-        return "Untested";
-    }
-    switch (game->status) {
-        case NK_STATUS_BOOTS:
-            *expect = NK_UI_STR(ADAPTER_COMPAT_UNSUPPORTED_BOUNDARY);
-            return "Boots to a named boundary";
-        case NK_STATUS_PLAYABLE:
-            *expect = NK_UI_STR(ADAPTER_COMPAT_PARTS_UNVERIFIED);
-            return "Partially works";
-        case NK_STATUS_UNIDENTIFIED:
-        case NK_STATUS_IDENTIFIED: return "Untested";
-        case NK_STATUS_SUPPORTED_PREPARATION:
-        case NK_STATUS_PREPARED:
-        case NK_STATUS_VERIFIED:
-        default:
-            *expect = NK_UI_STR(ADAPTER_COMPAT_CANNOT_RUN);
-            return "Not started";
-    }
-}
-
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-void player_ui_nk_test_report_compatibility(void) {
-    for (size_t i = 0u;
-         i < sizeof(s_compatibility_records) / sizeof(s_compatibility_records[0]);
-         ++i) {
-        const PlayerUiCompatibilityRecord *record = &s_compatibility_records[i];
-        const char *tier = player_ui_tier_word(player_ui_record_tier(record));
-        const char *category_tier =
-            player_ui_tier_word(player_ui_tier_for_category(record->category));
-        char key[96];
-        snprintf(key, sizeof(key), "%s", record->key);
-        for (char *q = key; *q; q++) if (*q == ' ') *q = '_';
-        printf("[PLAYER_UI_TEST] compatibility key=%s category_tier=%s tier=%s\n", key,
-               category_tier ? category_tier : "none", tier ? tier : "none");
-    }
-}
-#endif
 
 static bool player_ui_has_seen_boot(const GameRecord *game) {
     return game != NULL && (game->status == NK_STATUS_BOOTS ||
                             game->status == NK_STATUS_PLAYABLE);
-}
-
-static bool player_ui_unrecorded_experimental(const GameRecord *game) {
-    return game != NULL && game->is_experimental && player_ui_compatibility_record(game) == NULL;
 }
 
 /* The project's own showcase demos carry project-drawn pictures. */
@@ -7161,7 +7040,8 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                                                    const PlayerApp *app,
                                                    int index, bool on_title_page,
-                                                   bool can_build, PlayerUiTitle *out) {
+                                                   bool can_build, PlayerUiTitle *out,
+                                                   PlayerUiTitleModel *page) {
     const GameRecord *game;
     NkRuntimePackageStatus package_status;
     const char *reason;
@@ -7171,8 +7051,6 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     bool starting;
     bool running;
     const PlayerPreflightCheck *build_blocker;
-    const char *compatibility_category;
-    PlayerUiTier record_tier;
     bool unrecorded;
     PlayerUiPrimaryAction primary = PLAYER_UI_PRIMARY_NONE;
     if (player == NULL || app == NULL || out == NULL || index < 0 ||
@@ -7180,12 +7058,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         return primary;
     }
     game = &app->games[index];
-    /* One compatibility lookup for the title: its words and tier, and whether it is
-       an experimental entry nobody has recorded (player_ui_unrecorded_experimental). */
-    const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
-    compatibility_category = player_ui_compatibility_words(
-        game, record, &out->compatibility_expect, &out->compatibility_known_issues, &record_tier);
-    unrecorded = game->is_experimental && record == NULL;
+    const bool tested = player_ui_device_test(player->ui, game, app->player_version, page);
+    unrecorded = game->is_experimental && !tested;
     package_status = player_app_cached_runtime_package_status(app, game);
     package_ready = player_app_cached_game_has_runtime(app, game);
     checking = player_app_runtime_package_check_pending(app, game);
@@ -7253,10 +7127,6 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         ? player_preflight_plain_message(build_blocker) : "";
     out->build_preflight_folder = build_blocker
         ? app->package_build_preflight.action_folder : "";
-    out->compatibility_category = app->settings.developer_mode
-        ? player_ui_compatibility_category_label(compatibility_category) : NULL;
-    out->compatibility_tier = record_tier != PLAYER_UI_TIER_NONE
-        ? record_tier : player_ui_tier_for_category(compatibility_category);
     /* The disc's executable is encrypted: the player decrypts it from the
        disc (#295). The title screen shows this only while the package still
        needs it. */
@@ -7343,7 +7213,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         }
     }
     if (on_title_page && out->package_state == PLAYER_UI_PACKAGE_READY &&
-        !older && game->last_startup_stop[0]) {
+        !older && game->last_startup_stop[0] && !tested) {
         out->library_status = NK_UI_STR(TITLE_STOPPED);
         out->status_rgba = PLAYER_UI_WARNING;
         out->status_marker = "▲";
@@ -7524,7 +7394,7 @@ static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
         player->titles[i].title = app->games[i].title_name;
         if (player->titles[i].is_demo || player->library_filter != PLAYER_UI_SHOW_ALL ||
             (int)i == app->selected_game_index)
-            (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
+            (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i], NULL);
     }
     player_app_image_labels(app, player->image_labels, (int)count);
 }
@@ -7709,7 +7579,7 @@ static void player_ui_library_page_art(PlayerUiNk *player, const PlayerApp *app,
         size_t index = model->grid[i];
         if (player->library_filter == PLAYER_UI_SHOW_ALL && (int)index != app->selected_game_index)
             (void)player_ui_fill_title(player, app, (int)index, false,
-                                       title_page_can_build_here(nk_platform_host_kind()), &player->titles[index]);
+                                       title_page_can_build_here(nk_platform_host_kind()), &player->titles[index], NULL);
         player_ui_title_art(player, app, index, false, false);
         /* Prefetch icons outside the viewport without scheduling disc checks there. */
         if (i >= model->first_visible && i - model->first_visible < model->page_size)
@@ -9094,7 +8964,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)player_app_build_package_preflight(app, index, false);
             }
             /* The page shows this title alone, so only it is filled. */
-            (void)player_ui_fill_title(player, app, index, true, can_build, &player->titles[index]);
+            (void)player_ui_fill_title(player, app, index, true, can_build, &player->titles[index], &model);
             player_ui_log_android_page(player, &player->titles[index], game->disc_id,
                                        player->titles[index].primary_action == PLAYER_UI_PRIMARY_PLAY &&
                                        player->titles[index].package_state == PLAYER_UI_PACKAGE_MISSING);
@@ -9138,11 +9008,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
             }
 #endif
-            {
-                const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
-                model.recorded_no_start =
-                    record != NULL && player_ui_record_tier(record) == PLAYER_UI_TIER_WONT_BOOT;
-            }
             if (!can_build &&
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)

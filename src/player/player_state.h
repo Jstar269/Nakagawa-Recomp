@@ -2058,10 +2058,9 @@ struct PlayerApp {
     /* The last SEMANTIC_BOUNDARY code before the first frame. The runtime writes such a line for
        an error it returns to the game too, so it names the stop only once the run has failed. */
     char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
-    /* What a relayed run's lines said (#3750), read as the relay hands them on rather than
-       from the file, whose middle may be left out: a line that starts "BOOT_EVENT ", and the
-       first named stop. Cleared by each launch. */
+    /* A relayed line started with "BOOT_EVENT " (#3750). */
     bool relay_boot_event_seen;
+    /* The first named stop read from the relay or the file. Cleared by each launch. */
     bool relay_semantic_stop;
     char relay_stop_boundary[96];
     unsigned int relay_stop_issue;
@@ -2474,6 +2473,8 @@ struct PlayerApp {
        running launch. Decides whether a short clean exit ran the game (#306);
        child_window_ready, set earlier by window_ready, drives the start watch. */
     bool child_first_frame;
+    bool child_guest_started;
+    char running_sha1[41];
     /* The renderer the latest launch named in its window_ready event, "" until then. The kept
        run log can have lost that line (#4179). Cleared by each launch. */
     char child_renderer[32];

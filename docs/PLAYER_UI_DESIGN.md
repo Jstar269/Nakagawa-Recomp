@@ -691,28 +691,23 @@ draws the whole card inside the page's visible area, with the page at rest and n
 it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
 refused to present does not use it up.
 
-A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
-right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
-untested one included, has no such line, and neither has a page whose build button is disabled (#5511). Building
-stays possible (#5355).
+The game page shows the last test on this device for this disc image and Nakagawa version (#6312).
+It gives the date and says what the player saw the game do. A first picture alone cannot show that
+someone reached play. A stop names the message. If an older version ran and the new one stops,
+the page names that version and date, says where to get it and offers Report a problem.
+The report opens locally. Without a matching result the page says "No test for this copy on this version."
 
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
 [Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK).
-The WHAT TO EXPECT card follows. A game with ad hoc play has PLAY ONLINE, 52 px
+A game with ad hoc play has PLAY ONLINE, 52 px
 and never the default focus, on its own line under the row, with a `BODY_S` `muted` line below it: "Plays the original
 game with people around the world.", or "Build this game once to play online." when only its Ace package is there
 ([what it starts](ONLINE_FEATURES.md#online-play), #5842). It goes while a game starts or runs and while this one
-builds. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
-line right under the action row says "No test results yet. This game may not start.", except while the game runs
-(#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
-and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
-one or two plain sentences on what to expect on this device in `BODY_S` `paper`, then the known issues in `muted`
-when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
-status word through the table in [Status words](COMPATIBILITY.md#status-words). The status word itself describes
-the project's test route and read as a claim about the user's game (#1297), so only developer mode names it, in a
-`FOOTNOTE` on the card. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
+builds. The details page shows the same dated result or says there are no test results yet.
+
+A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
 OPTIONAL for a package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
 section 9.10). Only a package found in the source tree's `assets/enhancements/` can read OPTIONAL, never one from
 the user's data folder, which is tagged EXPERIMENTAL whatever it declares. The card holds the switch 60 FPS GAME

@@ -1845,6 +1845,8 @@ typedef struct {
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
     bool recorded_no_start;
+    const char *device_result;
+    const char *earlier_run;
     const char *document_name;
     bool vulkan_missing;    /* PlayerApp.vulkan_missing: the page says no game runs here yet */
 } PlayerUiTitleModel;
@@ -3016,8 +3018,6 @@ size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 /* Test only: the last drawn frame's draw list as nk_ui_dump writes it, so a run can
    read the text the page showed (#4583). */
 size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
-/* Test only: print each compatibility record's category tier and tier. */
-void player_ui_nk_test_report_compatibility(void);
 /* Test only: SDL refuses to present the next `count` frames drawn; 0 ends the refusals. */
 void player_ui_nk_test_fail_presents(unsigned count);
 #endif

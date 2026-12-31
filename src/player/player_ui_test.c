@@ -2600,9 +2600,6 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
         /* Whether the launcher lets the display sleep (#3750), as SDL holds it. */
         printf("[PLAYER_UI_TEST] display_may_sleep=%d\n", SDL_ScreenSaverEnabled() ? 1 : 0);
     }
-    if (t->mode && getenv("NK_UI_TEST_REPORT_COMPATIBILITY") != NULL) {
-        player_ui_nk_test_report_compatibility();
-    }
     if (t->mode && getenv("NK_UI_TEST_REPORT_VIEWS") != NULL) {
         for (int view = (int)VIEW_LIBRARY; view <= (int)VIEW_ONLINE_CHECK; ++view) {
             printf("[PLAYER_UI_TEST] view_coverage value=%d name=%s nk=%d\n", view,

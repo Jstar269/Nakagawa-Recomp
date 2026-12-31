@@ -6140,33 +6140,23 @@ class NativePlayerUiTests(unittest.TestCase):
                 shown.append(screen)
         return shown
 
-    def test_the_title_page_warns_only_for_a_recorded_no_start(self) -> None:
-        """#5355: the line that the game may not start up shows for a game whose record says it
-        does not start, never for one rated Won't boot from its status alone or recorded as
-        playable."""
-        events = ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1000")
-        cases: tuple[tuple[str, dict[str, object], str, str, str], ...] = (
-            ("recorded", {}, "TEST00005", "1",
-             "A_small_test_program_from_the_Nakagawa_project."),
-            ("unrecorded",
-             {"library_titles": 1,
-              "library_first_fields": {"status": 6, "is_experimental": False}},
-             "SCAL00000", "0", "It_doesn't_start_yet."),
-            ("recorded as playable", {"library_titles": 1, "library_first_disc_id": "UCUS98701"},
-             "UCUS98701", "0", "Plays_full_matches_and_Story_Mode."),
-        )
-        for name, library, disc, note, line in cases:
-            with self.subTest(name=name):
-                run = self.next_ui_run("library", events, wait_background=True,
-                                       **library)
+    def test_title_build_has_no_prediction_from_a_name_or_status(self) -> None:
+        for disc, library in (
+            ("TEST00005", {}),
+            ("SCAL00000", {"library_titles": 1,
+                           "library_first_fields": {"status": 6, "is_experimental": False}}),
+            ("UCUS98701", {"library_titles": 1, "library_first_disc_id": "UCUS98701"}),
+        ):
+            with self.subTest(disc=disc):
+                run = self.next_ui_run("library", ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000"),
+                                       wait_background=True, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **library)
                 frames = run["frames"]
                 assert isinstance(frames, list)
                 last = frames[-1]
                 self.assertEqual((last["selected_disc"], last["next_route"]), (disc, "2"))
-                self.assertTrue(last["next_expect"].startswith(line), last["next_expect"])
-                # Both pages have the build button the line sits above, a rebuild on one.
                 self.assertRegex(last["next_primary_label"], "BUILD_GAME$", run["stdout"])
-                self.assertEqual(last["no_start_note"], note)
+                self.assertEqual(last["no_start_note"], "0")
+                self.assertIn(catalog_text("TITLE_NO_TEST"), self.page_texts(run, "2")[-1])
 
     def test_next_ui_about_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: About opens through Settings or a shortcut. Back restores the origin."""
@@ -22559,9 +22549,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertNotIn("Wider culling does nothing", enhanced)
 
-    def test_focus_disc_import_recognizes_results_without_a_tier(self) -> None:
-        """#4320: the Add game card uses the same recorded results as the library."""
-        for disc, kind in (("ULUS10390", "1"), ("UCUS98744", "1"), ("SCAL00000", "2")):
+    def test_focus_disc_import_needs_more_than_a_disc_id(self) -> None:
+        for disc in ("ULUS10390", "UCUS98744", "SCAL00000"):
             with self.subTest(disc=disc), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
                 iso = Path(tmp) / "synthetic.iso"
                 create_test_iso_with_executables(
@@ -22573,85 +22562,83 @@ class NativePlayerUiTests(unittest.TestCase):
                     drop_bytes=(iso.name, iso.read_bytes()),
                 )
                 card, _ = self.disc_card(run)
-                self.assertEqual((card.get("kind"), card.get("add")), (kind, "1"), card)
+                self.assertEqual((card.get("kind"), card.get("add")), ("2", "1"), card)
 
-    def test_focus_disc_reports_are_distinct_from_untested_games(self) -> None:
-        """#4320: use the real library and title models with synthetic, unbuilt discs. A game
-        nothing is known about has no words at all: its page shows no What to expect card."""
-        for disc, evidence in (
-            ("ULUS10390", "Bespin"), ("ULUS-10390", "Bespin"),
-            ("UCUS98744", "tutorial"), ("UCUS-98744", "tutorial"),
-            ("UCUS98701", "Story Mode"), ("UCUS-98701", "Story Mode"),
-            ("SCAL00000", None),
-        ):
+    def device_test_page(self, fields: dict[str, object], disc: str = "SCAL00000",
+                         android: bool = False) -> str:
+        env = {"NK_UI_TEST_PAGE_TEXT": "1"}
+        if android:
+            env["NK_UI_TEST_ANDROID_HOST"] = "1"
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000"),
+            library_titles=1, library_first_disc_id=disc, library_first_fields=fields,
+            wait_background=True, env_extra=env)
+        return self.page_texts(run, "2")[-1]
+
+    def test_title_never_guesses_a_result(self) -> None:
+        for disc in ("ULUS10390", "ULUS-10390", "UCUS98744", "UCUS-98744", "UCUS98701", "UCUS-98701"):
             with self.subTest(disc=disc):
-                run = self.run_player(
-                    "library", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=100"),
-                    library_titles=1, library_first_disc_id=disc, wait_background=True,
-                )
-                frames = run["frames"]
-                assert isinstance(frames, list)
-                expect = frames[-1]["next_expect"].replace("_", " ")
-                if evidence is None:
-                    self.assertEqual(expect, "none")
-                else:
-                    self.assertIn(evidence, expect)
-                statuses = re.findall(r"next_ui_library_status index=0 status=([^\r\n]+)",
-                                      str(run["stdout"]))
-                self.assertTrue(statuses)
-                self.assertEqual("Untested" in statuses, disc == "SCAL00000", statuses)
+                page = self.device_test_page({}, disc)
+                self.assertIn(catalog_text("TITLE_NO_TEST"), page)
+                self.assertNotRegex(page, "Story Mode|Bespin|tutorial")
+        for status, experimental in itertools.product((1, 4, 5), (True, False)):
+            with self.subTest(status=status, experimental=experimental):
+                page = self.device_test_page({"status": status, "is_experimental": experimental,
+                                              "title_name": "PAC-MAN Championship Edition"})
+                self.assertIn(catalog_text("TITLE_NO_TEST"), page)
+                self.assertNotIn("first stage", page)
 
-    def test_an_unrecorded_game_has_words_only_once_it_has_started(self) -> None:
-        """#4320: with no compatibility record, a game the player has seen start keeps its What to
-        expect words, and one it has not has none, imported as experimental or not."""
-        identified, boots = 1, 4  # NkGameSupportStatus (src/core/nk_types.h)
-        started = "This game starts, but no one has checked how far it plays. It may stop early."
-        boundary = "Starts, then stops at a part Nakagawa does not support yet."
-        for fields, expect in (
-            ({"status": boots}, started),
-            ({"status": identified}, "none"),
-            ({"status": boots, "is_experimental": False}, boundary),
-            ({"status": identified, "is_experimental": False}, "none"),
-        ):
-            with self.subTest(fields=fields):
-                run = self.run_player(
-                    "library", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=100"),
-                    library_titles=1, library_first_fields=fields, wait_background=True,
-                )
-                frames = run["frames"]
-                assert isinstance(frames, list)
-                self.assertEqual(frames[-1]["next_expect"].replace("_", " "), expect)
-
-    def test_compatibility_records_carry_a_player_tier(self) -> None:
-        """#1297, #4320: recorded Experimental results have no tier. Tennis is Playable.
-
-        The category -> tier table itself is pinned against docs/COMPATIBILITY.md
-        by test_player_screens.c; this checks the per-title records the
-        launcher really uses."""
-        run = self.run_player(
-            "library", ("WAIT_MS=100",),
-            env_extra={"NK_UI_TEST_REPORT_COMPATIBILITY": "1"},
-        )
-        records = {}
-        for line in str(run["stdout"]).splitlines():
-            match = re.match(
-                r"\[PLAYER_UI_TEST\] compatibility key=(\S+) category_tier=(.+?) tier=(.+)$",
-                line,
-            )
-            if match:
-                records[match.group(1)] = (match.group(2), match.group(3))
-        self.assertIn("UCUS98701", records, run["stdout"])
-        for key in ("ULUS10390", "ULUS-10390", "UCUS98744", "UCUS-98744"):
-            self.assertEqual(records.pop(key, None), ("none", "none"), key)
-        tiers = {"Perfect", "Playable", "In-game", "Menu", "Title screen", "Won't boot"}
-        for key, (category_tier, tier) in records.items():
-            with self.subTest(key=key):
-                self.assertIn(category_tier, tiers, "the record's docs category has a tier")
-                self.assertIn(tier, tiers)
-        self.assertEqual(records["UCUS98701"], ("Title screen", "Playable"))
-        self.assertEqual(records["UCUS-98701"], ("Title screen", "Playable"))
-        self.assertEqual(records["PAC-MAN_Championship_Edition"][1], "In-game")
-        self.assertEqual(records["pspdev-phase5-v1"][1], "Won't boot")
+    def test_device_result_requires_this_image_version_date_and_outcome(self) -> None:
+        # #6312. Synthetic library records from the player's guest_start, first_frame and stop events.
+        header = (ROOT / "src/player/ui/player_ui_nk.h").read_text(encoding="utf-8")
+        match = re.search(r'define NK_PLAYER_VERSION "([^"]+)"', header)
+        assert match
+        current = match.group(1)
+        record = {"content_sha1": "a" * 40, "content_crc32": "12345678", "test_sha1": "a" * 40,
+                  "test_version": current, "test_date": "2024-02-29", "test_outcome": "stopped",
+                  "test_stop": "resume-fault", "test_ran_version": "0.0.1", "test_ran_date": "2024-02-28"}
+        for android in (False, True):
+            page = self.device_test_page(record, android=android)
+            for word in ("On this device", "2024", current, "resume-fault", "0.0.1", "GitHub Releases",
+                         catalog_text("TITLE_REPORT_PROBLEM")):
+                self.assertIn(word.lower(), page.lower())
+            self.assertNotIn(catalog_text("TITLE_NO_TEST"), page)
+        details = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000", "KEY_RETURN", *self.news_click(0x2040),
+                        *self.news_click(0x2041), "WAIT_LAID_OUT=5000"),
+            library_titles=1, library_first_fields=record, wait_background=True,
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        words = self.page_texts(details, "2")[-1]
+        self.assertIn("resume-fault", words)
+        self.assertNotIn("untested", words.lower())
+        # The report opens on the device. The action must not visit GitHub.
+        report = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000", "KEY_RETURN", *self.news_click(0x2020),
+                        "WAIT_VIEW=problem_report,5000"),
+            library_titles=1, library_first_fields=record, wait_background=True,
+            env_extra={"NK_UI_TEST_ANDROID_HOST": "1"})
+        self.assertEqual(self.screens(report)[-1][0], "problem_report")
+        self.assertEqual(self.news_requests(report), [])
+        for key, value in (("test_sha1", "b" * 40), ("test_sha1", ""), ("test_sha1", "a" * 41),
+                           ("test_version", "0.0.1"), ("test_version", ""), ("test_date", ""),
+                           ("test_date", "2023-02-29"), ("test_date", "2024-02-29x"),
+                           ("test_outcome", "unknown"), ("test_outcome", "started"), ("test_outcome", "frame"),
+                           ("test_stop", ""), ("test_stop", "bad/path"), ("test_stop", "a" * 96)):
+            with self.subTest(field=key, value=value):
+                page = self.device_test_page({**record, key: value})
+                self.assertIn(catalog_text("TITLE_NO_TEST"), page)
+                self.assertNotRegex(page, "On this device|resume-fault|GitHub Releases")
+        for key, value in (("test_ran_version", current), ("test_ran_version", "99.0.0"),
+                           ("test_ran_version", ""), ("test_ran_date", ""), ("test_ran_date", "2024-03-01")):
+            with self.subTest(field=key, value=value):
+                page = self.device_test_page({**record, key: value})
+                self.assertIn("resume-fault", page)
+                self.assertNotIn("GitHub Releases", page)
+                self.assertNotIn(catalog_text("TITLE_REPORT_PROBLEM").lower(), page.lower())
+        for outcome, text in (("started", "TITLE_GAME_STARTED"), ("frame", "TITLE_FIRST_FRAME")):
+            page = self.device_test_page({**record, "test_outcome": outcome, "test_stop": ""})
+            self.assertIn(catalog_text(text), page)
+            self.assertNotIn("GitHub Releases", page)
 
     def test_title_page_while_the_game_runs(self) -> None:
         """#1297: the running game's title page follows the package, not the STOP GAME action.
