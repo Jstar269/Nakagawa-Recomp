@@ -2456,6 +2456,8 @@ class LiveManifestTests(unittest.TestCase):
                                "sceKernelExtendThreadStack's function, and the first stack coming back after it",
         "h_StartModule": "its library is registered by the instance uid=0x%x; %s "
                          "(uOFW-read, not PSP-measured)",
+        "h_NetAdhocctlDisconnect": "sceNetAdhocctlDisconnect with the WLAN switch off: PPSSPP-derived, not "
+                                   "PSP-measured",
     }
 
     def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:
