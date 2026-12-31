@@ -1230,6 +1230,7 @@ have_image:;
         /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
          * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
         if (nk_port_run_start() != 0) {
+            sched_host_thread_end();   /* as after the loop: the start above joined (#4275) */
             driver_run_teardown();
             return driver_run_end(2, "the port's own code refused to start");
         }

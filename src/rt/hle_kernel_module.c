@@ -2017,6 +2017,7 @@ static uint32_t h_ExitGame(CpuState *s) {
     /* Terminal on hardware in every context.  Do not park the calling thread to keep the
      * runtime observable; that legacy diagnostic path allowed execution after ExitGame. */
     sr_trace_close();
+    sched_host_thread_end();   /* as sr_run_end: the finalizers run outside the MMCSS task (#4275) */
 
     /* Write crash dump and exit flag for tools/mem_debug.py to trap and trace. They go
      * beside the executable that produced them, where tools/mem_debug.py

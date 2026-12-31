@@ -305,6 +305,12 @@ class TestFatalStopsFinishRecording(unittest.TestCase):
         self.assertLess(code.index("gui_shutdown();"), code.index("sr_perf_shutdown();"),
                         "the presenter writes the SR_PERF summary before the shutdown after it")
 
+    def test_a_games_own_exit_leaves_the_mmcss_task(self):
+        """#4275: sceKernelExitGame ends the process itself, on the scheduler's thread, which joined the task."""
+        body = _without_comments(function_body(hle_sources.text(), "static uint32_t h_ExitGame(CpuState *s) {"))
+        self.assertEqual(body.count("sched_host_thread_end();"), 1)
+        self.assertLess(body.index("sched_host_thread_end();"), body.index("exit(code);"))
+
     def test_every_stop_passes_a_named_reason_and_its_status(self):
         """Each call names its stop for the recording, with the status it exits with, and gives
         it a one-token label for the key=value report lines; the stops this covers today, and a

@@ -5147,14 +5147,16 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * the resume joins it again, unless the run is stopping; the end of the run leaves it on the same
  * thread (sched_host_thread_end). When the system refuses to take the thread out, the handle is
  * kept: the thread is still in the task, so nothing joins it a second time and the next leave
- * tries again. SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and
- * leaves it off). Linux is unchanged.
+ * tries again. A thread that was in the task and is refused later asks again five seconds after.
+ * SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and leaves it
+ * off). Linux is unchanged.
  *
  * The lowering costs a heavy game more than the task gives it. With a load on every core, frames of
  * 6 and 13 ms of work kept their length in the task, and frames of 15.5 ms took 19 ms instead of 15.
  * So the thread's own CPU time is read twice a second: a thread that used more than three quarters
  * of a core leaves the task, and it joins again no sooner than five seconds later, once it needs
  * less than two thirds. CPU time, not elapsed time: a thread that waits for its core is not busy.
+ * A half second counts only between two readings with no pause and no missing time in it.
  *
  * The selftests replace SCHED_MMCSS_SET, SCHED_MMCSS_REVERT and SCHED_MMCSS_CPU_NS before they
  * include this file. */
@@ -5221,8 +5223,9 @@ static uint64_t sched_mmcss_system_cpu_ns(void) {
 #define SCHED_MMCSS_LOOKS_OUT 10
 static void *s_mmcss_handle;
 static int s_mmcss_wanted = -1;   /* -1 until the scheduler's thread first asks */
-static int s_mmcss_heavy;         /* out because of its load; the looks left before it may join */
-static uint64_t s_mmcss_look_ns, s_mmcss_look_cpu_ns;
+static int s_mmcss_was_in;        /* it has been in the task in this run */
+static int s_mmcss_out;           /* out for its load or a later refusal; the looks left before it may join */
+static uint64_t s_mmcss_look_ns, s_mmcss_look_cpu_ns;   /* the last look; no CPU time: nothing to compare with */
 
 static void sched_mmcss_join(void) {
     if (s_mmcss_wanted < 0) {
@@ -5231,23 +5234,28 @@ static void sched_mmcss_join(void) {
         if (v && strcmp(v, "0") != 0 && !s_mmcss_wanted)
             fprintf(stderr, "sched: SR_MMCSS=%s is neither 0 nor 1; the scheduler's thread does not "
                             "join MMCSS\n", v);
-        else if (!s_mmcss_wanted)
-            fprintf(stderr, "sched: SR_MMCSS=0: the scheduler's thread does not join MMCSS\n");
         fflush(stderr);
     }
-    if (!s_mmcss_wanted || s_mmcss_handle || s_mmcss_heavy) return;
-    static int s_said;
+    if (!s_mmcss_wanted || s_mmcss_handle || s_mmcss_out) return;
+    static int s_said[2];
     unsigned long error = 0;
     s_mmcss_handle = SCHED_MMCSS_SET(&error);
-    if (s_said) return;
-    s_said = 1;
-    if (s_mmcss_handle)
+    const int in = s_mmcss_handle != NULL;
+    if (in) s_mmcss_was_in = 1;
+    else if (s_mmcss_was_in) s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
+    if (s_said[in]) return;
+    s_said[in] = 1;
+    if (in)
         fprintf(stderr, "sched: the scheduler's thread joined the MMCSS task Games (SR_MMCSS=0 turns "
                         "this off)\n");
     else
         fprintf(stderr, "sched: MMCSS refused the task Games for the scheduler's thread (error %lu); "
                         "it keeps the priority it has\n", error);
     fflush(stderr);
+}
+
+static int sched_mmcss_run_is_ending(void) {
+    return sr_sched_stop_requested && sr_sched_stop_requested();
 }
 
 static void sched_mmcss_leave(void) {
@@ -5269,39 +5277,40 @@ static void sched_mmcss_leave(void) {
  * and neither does one the player resumed in the same frame that asked for the stop. */
 static void sched_mmcss_rejoin(int pause_exit_reason) {
     if (s_mmcss_wanted <= 0 || pause_exit_reason != SR_PAUSE_EXIT_RESUME) return;
-    if (sr_sched_stop_requested && sr_sched_stop_requested()) return;
+    if (sched_mmcss_run_is_ending()) return;
     sched_mmcss_join();
 }
+
+/* An interval in which no guest ran says nothing about the game's load. */
+static void sched_mmcss_forget_look(void) { s_mmcss_look_cpu_ns = 0; }
 
 /* At every VBLANK, on the scheduler's thread. */
 static void sched_mmcss_look(uint64_t now) {
     if (s_mmcss_wanted <= 0 || now - s_mmcss_look_ns < SCHED_MMCSS_LOOK_NS) return;
-    const uint64_t cpu = SCHED_MMCSS_CPU_NS();
-    if (!cpu) return;
-    const uint64_t span = now - s_mmcss_look_ns, used = cpu - s_mmcss_look_cpu_ns;
+    const uint64_t before = s_mmcss_look_cpu_ns, cpu = SCHED_MMCSS_CPU_NS();
+    const uint64_t span = now - s_mmcss_look_ns, used = cpu - before;
     s_mmcss_look_ns = now;
     s_mmcss_look_cpu_ns = cpu;
-    /* The first look has nothing to compare with, and a long gap was a pause or a stop. */
-    if (span > 2u * SCHED_MMCSS_LOOK_NS) return;
+    if (!before || cpu < before || span > 2u * SCHED_MMCSS_LOOK_NS) return;
     if (s_mmcss_handle && used * 4u > span * 3u) {
-        static int s_said;
-        if (!s_said) {
-            fprintf(stderr, "sched: this game needs most of a core; the scheduler's thread is out of "
-                            "the MMCSS task Games while it does\n");
-            fflush(stderr);
-        }
-        s_said = 1;
-        s_mmcss_heavy = SCHED_MMCSS_LOOKS_OUT;
+        s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
         sched_mmcss_leave();
-    } else if (s_mmcss_heavy > 1) {
-        s_mmcss_heavy--;
-    } else if (s_mmcss_heavy && used * 3u < span * 2u) {
-        s_mmcss_heavy = 0;
+        static int s_said;
+        if (s_said || s_mmcss_handle) return;
+        s_said = 1;
+        fprintf(stderr, "sched: this game needs most of a core; the scheduler's thread is out of "
+                        "the MMCSS task Games while it does\n");
+        fflush(stderr);
+    } else if (s_mmcss_out > 1) {
+        s_mmcss_out--;
+    } else if (s_mmcss_out && used * 3u < span * 2u && !sched_mmcss_run_is_ending()) {
+        s_mmcss_out = 0;
         sched_mmcss_join();
     }
 }
 #else
 static void sched_mmcss_look(uint64_t now) { (void)now; }
+static inline void sched_mmcss_forget_look(void) {}
 static inline void sched_mmcss_join(void) {}
 static inline void sched_mmcss_leave(void) {}
 static inline void sched_mmcss_rejoin(int pause_exit_reason) { (void)pause_exit_reason; }
@@ -8270,6 +8279,7 @@ static void sched_pause_exclude(uint64_t host_delta_ns, uint64_t pace_delta_ns) 
         abort();
     }
     s_pause_total_ns += host_delta_ns;
+    sched_mmcss_forget_look();
 }
 
 static void sched_pause_end(uint64_t t0, int reason) {
