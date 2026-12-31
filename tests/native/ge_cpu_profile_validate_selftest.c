@@ -8307,15 +8307,149 @@ static void bench_workload(const char *name, uint32_t list, uint32_t prims, uint
     free(samples);
 }
 
-static void bench_frontend(uint32_t rounds, int wide);
+/* #3407. Compare whole targets and counters against the original software paths.
+ * PSP-GE-RASTER-001 covers pitch, masks, blending and dither. PSP-GE-EXACT-006
+ * covers both truncations of the filter. The pictures here are synthetic. */
+unsigned ge_test_2d_paths(int disable);
 
-static int bench_main(uint32_t rounds, int frontend) {
+static void draw_2d(unsigned fmt, unsigned flags, unsigned cmd, unsigned data) {
+    const int tri = flags & 1u, clear = fmt == 0, movie = fmt == 3;
+    const float w = (flags & 1024u) ? 48 : movie && (flags & 2u) ? 32 : 64;
+    const int unit = movie || (flags & 512u);
+    const float l = unit ? 0 : -3.25f, t = unit ? 0 : -5.125f;
+    const float r = unit ? w + !!(flags & 2048u) : 74.5f, b = unit ? 64 + !!(flags & 4096u) : 81.25f;
+    const float v[] = { l,t,0,0,0, r,b,w,64,0, r,t,w,0,0 };
+    memcpy(SR_HOST(SCIS_VERTS), v, sizeof v);
+    s_pc = SCIS_LIST;
+    W(0x10, 0x080000u); W(0x13, 0); W(0x15, 0); W(0x16, 0xFFFFFu);
+    W(0x9C, SCIS_FB & 0xFFFFFFu); W(0x9D, 80); W(0xD2, 3);
+    W(0xD4, (3u << 10) | 1u); W(0xD5, (62u << 10) | 62u);
+    for (unsigned c = 0x17; c <= 0x28; c++) W(c, 0);
+    W(0x20, (flags >> 6) & 1u); W(0x21, (flags >> 7) & 1u); W(0xDF, 0x32);
+    for (unsigned i = 0; i < 4; i++) W(0xE2 + i, 0xF203u ^ (i * 0x1111u));
+    W(0xE7, 1); W(0xE8, clear ? 0x500A51u : 0); W(0xE9, clear ? 0x5Au : 0);
+    W(0x55, 0x217EFDu); W(0x58, 0xA2u); W(0xD3, clear ? 0x301u : 0);
+    W(0x1E, !clear); W(0xC0, 0); W(0xC2, (flags & 256u) << 8 | (!movie && (flags & 2u))); W(0xC3, fmt);
+    W(0xB0, CLUT_SRC & 0xFFFFFFu); W(0xB1, 0x080000u);
+    W(0xC5, 0xFF00u | ((flags >> 2) & 3u)); W(0xC4, 32);
+    W(0xA0, BLX_TEX & 0xFFFFFFu); W(0xA8, 0x080000u | (movie ? 64u : 80u)); W(0xB8, 0x606u);
+    W(0xC6, ((flags >> 4) & 1u) | ((flags & 32u) << 3));
+    W(0xC7, ((flags >> 2) & 1u) | ((flags & 8u) << 5)); W(0xC8, 1); W(0xC9, 0x103u);
+    W(0x12, 0x800183u);
+    W(0xD8, 1); W(0xDB, 1); W(0xDC, 1); W(0xDE, 1);
+    W(cmd, data);
+    prim(tri ? 3 : 6, tri ? 3 : 2, SCIS_VERTS);
+    W(0xD3, 0); W(0x0C, 0);
+}
+
+static void check_2d(unsigned fmt, unsigned flags, unsigned cmd, unsigned data, unsigned want) {
+    uint32_t ref[80 * 64], *fb = (uint32_t *)SR_HOST(SCIS_FB);
+    draw_2d(fmt, flags, cmd, data);
+    unsigned long samples = 0, lit = 0, pixels = 0, nonblack = 0;
+    for (int leg = 0; leg < 2; leg++) {
+        ge_test_2d_paths(!leg);
+        for (unsigned k = 0; k < 80 * 64; k++) fb[k] = blx_hash(k + flags);
+        unsigned long s = g_tex_samples, l = g_tex_nonzero, p = g_ge_pixels;
+        run_list(SCIS_LIST, "2d");
+        if (!leg) {
+            memcpy(ref, fb, sizeof ref);
+            samples = g_tex_samples - s; lit = g_tex_nonzero - l;
+            pixels = g_ge_pixels - p; nonblack = g_list_nonblack;
+        } else {
+            unsigned paths = ge_test_2d_paths(0);
+            char msg[128];
+            snprintf(msg, sizeof msg, "format %u flags %u command %02x/%x paths %u want %u",
+                     fmt, flags, cmd, data, paths, want);
+            expect(pixels && !memcmp(ref, fb, sizeof ref) && g_tex_samples - s == samples &&
+                   g_tex_nonzero - l == lit && g_ge_pixels - p == pixels && g_list_nonblack == nonblack,
+                   "2d parity", msg);
+            expect(paths == want, "2d selection", msg);
+        }
+    }
+}
+
+static void test_2d(uint32_t rounds) {
+    enum { N = 80 * 64 };
+    uint32_t *fb = (uint32_t *)SR_HOST(SCIS_FB);
+    int twin = ge_twin_mode();
+    ge_twin_set_mode(0);
+    for (unsigned i = 0; i < 4096; i++) MEM_W32(BLX_TEX + 4u * i, blx_hash(i));
+    for (unsigned i = 0; i < 256; i++) MEM_W32(CLUT_SRC + 4u * i, i ? blx_hash(i + 1) : 0);
+    if (rounds) {
+        static const unsigned fmt[] = { 4, 5, 0, 3, 4 }, flags[] = { 60, 191, 64, 48, 560 };
+        for (unsigned i = 0; i < 5; i++) {
+            draw_2d(fmt[i], flags[i], i == 4 ? 0xC5 : 0, i == 4 ? 0x1FF07 : 0);
+            run_list(SCIS_LIST, "warmup");
+            for (unsigned j = 0; j < rounds; j++) {
+                memset(fb, 0x57, N * sizeof *fb);
+                uint64_t start = bench_now_ns();
+                for (unsigned k = 0; k < BENCH_RUNS_PER_ROUND; k++) run_list(SCIS_LIST, "2d");
+                uint64_t ns = bench_now_ns() - start, hash = 0xCBF29CE484222325ull;
+                for (unsigned k = 0; k < N; k++) hash = (hash ^ fb[k]) * 0x100000001B3ull;
+                printf("GE_2D case=%u hash=%016" PRIx64 " ns=%" PRIu64 "\n", i, hash, ns);
+            }
+        }
+    } else {
+        /* Bits select triangle, swizzle, wrap U/V, min/mag, dither and blend. */
+        for (unsigned fmt = 4; fmt <= 5; fmt++)
+            for (unsigned flags = 0; flags < 256; flags++)
+                check_2d(fmt, flags, 0, 0, flags & 64u ? 1 : 3);
+
+        /* Change one command at a time. Path bits are palette, direct writes,
+         * tiled clear, movie strip and the single bilinear tap, in that order. */
+        static const struct { unsigned fmt, flags, cmd, data, paths; } cases[] = {
+            {3, 48, 0, 0, 10}, {3, 50, 0, 0, 10},   /* 64 and 32 columns */
+            {3, 1024, 0, 0, 2}, {3, 2048, 0, 0, 2}, {3, 4096, 0, 0, 2}, /* width, du, dv */
+            {3, 48, 0x22, 1, 2}, {3, 48, 0x27, 1, 2}, {3, 48, 0xC9, 0, 2},
+            {3, 48, 0x1E, 0, 2}, {3, 48, 0xC3, 2, 2},
+            {4, 0, 0xD2, 1, 1}, {4, 0, 0x23, 1, 1}, {4, 0, 0x24, 1, 1},
+            {4, 0, 0x28, 1, 1}, {4, 0, 0xE8, 1, 1}, {4, 0, 0xE9, 1, 1},
+            {4, 128, 0xDF, 0, 1}, {4, 0, 0x15, 4, 1},
+            {4, 0, 0x1E, 0, 2}, {4, 0, 0xD5, 0x3C0F, 2},
+            {4, 0, 0xC2, 0x10000, 3}, {4, 0, 0xC6, 4, 3},
+            {4, 256, 0xC6, 4, 2},             /* both mip conditions */
+            {4, 560, 0, 0, 3}, {4, 48, 0xC5, 0x1FF07, 19},
+            {4, 560, 0xC5, 0x1FF07, 19},       /* start and shift, all colours lit */
+            {0, 0, 0, 0, 4}, {0, 64, 0, 0, 4}, {0, 64, 0xD3, 0x101, 4},
+            {0, 64, 0xD2, 0, 4}, {0, 64, 0xD2, 1, 4}, {0, 64, 0xD2, 2, 4},
+        };
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+            check_2d(cases[i].fmt, cases[i].flags, cases[i].cmd, cases[i].data, cases[i].paths);
+        /* Only the final byte of the linear CLUT8 source belongs to a RAM target. */
+        g_ge_ram_hi = BLX_TEX + 63 * 80 + 64;
+        g_ge_ram_lo = g_ge_ram_hi - 1;
+        check_2d(5, 0, 0, 0, 2);
+        g_ge_ram_lo = g_ge_ram_hi = 0;
+        s_clear_watch_addr = SCIS_FB;
+        s_clear_watch_writes = 0;
+        sr_set_last_writer_enabled(1);
+        check_2d(4, 0, 0xD5, (10u << 10) | 62, 0);
+        check_2d(0, 64, 0xD5, (10u << 10) | 62, 0);
+        sr_set_last_writer_enabled(0);
+        s_clear_watch_addr = 0;
+        expect(s_clear_watch_writes == 4 * 8 * 62, "2d watch", "a store bypassed the watch");
+        ge_twin_set_mode(1);
+        check_2d(4, 0, 0, 0, 1);
+        check_2d(0, 64, 0, 0, 0);
+    }
+    ge_twin_set_mode(twin);
+}
+
+static void bench_frontend(uint32_t rounds, unsigned stride);
+
+static int bench_main(uint32_t rounds, const char *mode) {
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
-    if (frontend) {
-        bench_frontend(rounds, 0);
-        bench_frontend(rounds, 1);
+    if (!strcmp(mode, "--2d")) {
+        test_2d(rounds);
+        free(arena);
+        return s_failures ? 1 : 0;
+    }
+    if (!strcmp(mode, "--frontend")) {
+        bench_frontend(rounds, 16);
+        bench_frontend(rounds, 256);
+        bench_frontend(rounds, 272);
         free(arena);
         return s_failures ? 1 : 0;
     }
@@ -9173,13 +9307,12 @@ static void lw_bones(unsigned k) {
 }
 
 /* The skinned case's list at LW_LIST, its sub-lists and indices. */
-static void lw_build_skinned(int wide) {
-    /* In the wide layout the same second row is 256 vertices from the first.
-     * Both grids have 64 KiB each. Even the larger copy ends at 496 * 88 bytes. */
-    if (wide) {
-        memcpy(SR_HOST(VC_PLAIN + 256u * VC_PLAIN_STRIDE), SR_HOST(VC_PLAIN + 16u * VC_PLAIN_STRIDE),
+static void lw_build_skinned(unsigned stride) {
+    /* Both grids have 64 KiB each. The widest copy ends at 512 * 88 bytes. */
+    if (stride > 16u) {
+        memcpy(SR_HOST(VC_PLAIN + stride * VC_PLAIN_STRIDE), SR_HOST(VC_PLAIN + 16u * VC_PLAIN_STRIDE),
                240u * VC_PLAIN_STRIDE);
-        memcpy(SR_HOST(VC_SKIN + 256u * 2u * VC_SKIN_ONE), SR_HOST(VC_SKIN + 16u * 2u * VC_SKIN_ONE),
+        memcpy(SR_HOST(VC_SKIN + stride * 2u * VC_SKIN_ONE), SR_HOST(VC_SKIN + 16u * 2u * VC_SKIN_ONE),
                240u * 2u * VC_SKIN_ONE);
     }
     s_pc = LW_VSUB;
@@ -9206,9 +9339,8 @@ static void lw_build_skinned(int wide) {
             uint16_t q[12];
             uint32_t ia = LW_INDICES + k * 32u;
             unsigned n = vc_quads(r, 1u, c, 2u, q);
-            if (wide)
-                for (unsigned i = 0; i < n; i++)
-                    if (q[i] >= (r + 1u) * 16u) q[i] += 240u;
+            for (unsigned i = 0; i < n; i++)
+                if (q[i] >= (r + 1u) * 16u) q[i] += stride - 16u;
             memcpy(SR_HOST(ia), q, n * 2u);
             W(0x12, (k % 2u ? VT_VC_SKIN : VT_VC_PLAIN) | VT_INDEX16);
             W(0x02, ia & 0xFFFFFFu);
@@ -9228,7 +9360,7 @@ static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, G
     env_set("SR_GE_LIST_WINDOW_DISABLE", window ? NULL : "1");
     ge_list_window_reload_env();
     vc_clear();
-    lw_build_skinned(0);   /* after the clear: its depth switch writes back the last surface */
+    lw_build_skinned(16);   /* after the clear: its depth switch writes back the last surface */
     if (hooked) ge_set_gpu_hooks(&hooks);
     unsigned long w0 = g_ge_list_vram_words, c0 = g_ge_list_vram_checks;
     expect(ge_run_list(LW_LIST, 0) == 0, "list_window[skinned]", "list did not reach END");
@@ -9286,18 +9418,20 @@ static void test_ge_list_window_skinned(int strip_cache) {
     expect(s_lw_reads > 0u, "list_window[skinned-backend]", "the backend stand-in was never asked");
     /* #6164. Each of 107 indexed draws has six distinct corners. With the rolling pair
      * off, the vertex cache also sees each of the 53 strips of eight vertices. */
-    vc_clear();
-    lw_build_skinned(1);
-    unsigned long before = g_ge_vertex_cache_misses;
-    run_list(LW_LIST, "vertex[rows]");
-    unsigned long misses = g_ge_vertex_cache_misses - before;
-    unsigned limit = 107u * 6u + (strip_cache ? 0u : 53u * 8u);
-    char what[96];
-    snprintf(what, sizeof what, "%lu transforms for %u distinct corners", misses, limit);
-    expect(misses == limit, "vertex[rows]", what);
-    vc_snap(fb + PIXELS, zb + PIXELS);
-    expect(!memcmp(fb, fb + PIXELS, PIXELS * sizeof *fb) && !memcmp(zb, zb + PIXELS, PIXELS * sizeof *zb),
-           "vertex[rows]", "moving the second row changed colour or depth");
+    for (unsigned stride = 256; stride <= 272; stride += 16) {
+        vc_clear();
+        lw_build_skinned(stride);
+        unsigned long before = g_ge_vertex_cache_misses;
+        run_list(LW_LIST, "vertex[rows]");
+        unsigned long misses = g_ge_vertex_cache_misses - before;
+        unsigned limit = 107u * 6u + (strip_cache ? 0u : 53u * 8u);
+        char what[96];
+        snprintf(what, sizeof what, "stride %u, %lu transforms for %u distinct corners", stride, misses, limit);
+        expect(misses == limit, "vertex[rows]", what);
+        vc_snap(fb + PIXELS, zb + PIXELS);
+        expect(!memcmp(fb, fb + PIXELS, PIXELS * sizeof *fb) && !memcmp(zb, zb + PIXELS, PIXELS * sizeof *zb),
+               "vertex[rows]", "moving the second row changed colour or depth");
+    }
     free(fb); free(zb); free(state);
 }
 
@@ -9571,12 +9705,19 @@ static void test_vertex_vram_reads(void) {
 }
 
 /* Time 6400 small draws per round. Stop at the triangle hook, before rasterization. */
-static void bench_frontend(uint32_t rounds, int wide) {
+static void bench_frontend(uint32_t rounds, unsigned stride) {
     GeGpuHooks hooks = { .tri = hook_tri };
     configure(NULL, NULL, NULL, NULL);
-    if (!wide) vc_fill();
+    if (stride == 16) vc_fill();
     vc_clear();
-    lw_build_skinned(wide);
+    lw_build_skinned(stride);
+    run_list(LW_LIST, "frontend");
+    uint32_t fb[128 * 128];
+    uint16_t zb[128 * 128];
+    vc_snap(fb, zb);
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (unsigned i = 0; i < 128 * 128; i++)
+        hash = (hash ^ fb[i] ^ ((uint64_t)zb[i] << 32)) * 0x100000001B3ull;
     ge_set_gpu_hooks(&hooks);
     s_hook_prims = 0;
     run_list(LW_LIST, "frontend");
@@ -9591,8 +9732,8 @@ static void bench_frontend(uint32_t rounds, int wide) {
         expect(s_hook_prims == triangles * BENCH_RUNS_PER_ROUND, "frontend", "triangle count changed");
         expect(g_ge_list_vram_checks - checks <= 200u * BENCH_RUNS_PER_ROUND,
                "frontend", "more than 200 list checks per 160 draws");
-        printf("GE_FRONTEND stride=%d draws=%u triangles=%u ns=%" PRIu64 "\n",
-               wide ? 256 : 16, 160u * BENCH_RUNS_PER_ROUND, s_hook_prims, elapsed);
+        printf("GE_FRONTEND stride=%u hash=%016" PRIx64 " draws=%u triangles=%u ns=%" PRIu64 "\n",
+               stride, hash, 160u * BENCH_RUNS_PER_ROUND, s_hook_prims, elapsed);
     }
     ge_set_gpu_hooks(NULL);
 }
@@ -9682,13 +9823,13 @@ static void test_w_with_an_x_term(void) {
 
 int main(int argc, char **argv) {
     int strip_cache = 1;
-    if (argc == 3 && (!strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
+    if (argc == 3 && (!strcmp(argv[1], "--2d") || !strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
         long rounds = strtol(argv[2], NULL, 10);
         if (rounds < 1 || rounds > 100000) {
-            fprintf(stderr, "usage: %s --bench|--frontend ROUNDS (1 to 100000)\n", argv[0]);
+            fprintf(stderr, "usage: %s --bench|--frontend|--2d ROUNDS (1 to 100000)\n", argv[0]);
             return 2;
         }
-        return bench_main((uint32_t)rounds, !strcmp(argv[1], "--frontend"));
+        return bench_main((uint32_t)rounds, argv[1]);
     }
     /* The scenes below run with the vertex cache as the arguments set it, never as the caller's
      * environment left it, so each Makefile run covers the leg it names (the third run passes
@@ -9919,6 +10060,7 @@ int main(int argc, char **argv) {
     test_ge_light_recording();
     test_ge_separate_highlight();
     test_ge_highlight_shapes();
+    test_2d(0);
     if (!dc_recordings()) s_failures++;
     if (!tr_recordings()) s_failures++;
     test_w_with_an_x_term();

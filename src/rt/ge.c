@@ -3301,6 +3301,86 @@ static int tex_detail16(int auto16, float q) {
     }
 }
 
+/* #3407, inspired by the Persona Switch port. These tables live for one
+ * software triangle or sprite. Only the offsets and palette are cached.
+ * Reading the index at each tap keeps writes to an overlapping target visible. */
+static struct {
+    const uint8_t *bytes;
+    uint32_t row[GE_TEX_FETCH_MAX], col[GE_TEX_FETCH_MAX], palette[256];
+    int all_lit;
+} s_draw_tex;
+
+/* Selftest bits for palette, direct writes, clear, strip and one tap. */
+static int s_2d_disabled;
+static unsigned s_2d_paths;
+
+/* Selftest A/B. Report which shortcuts ran since the last call. */
+unsigned ge_test_2d_paths(int disable) {
+    unsigned paths = s_2d_paths;
+    s_2d_paths = 0;
+    s_2d_disabled = disable;
+    return paths;
+}
+
+static void draw_texture_begin(int pixels, int strip) {
+    if (s_2d_disabled || pixels < 1024 || !ge.tex_enable || ge.clear || ge_tex_mip_active(&ge) ||
+        (!strip && ge.tex_fmt != 4 && ge.tex_fmt != 5)) return;
+    TexLevel t = tex_level_fetched(0);
+    if (t.w <= 0 || t.h <= 0 || t.w > GE_TEX_FETCH_MAX || t.h > GE_TEX_FETCH_MAX ||
+        t.bufw > 0xFFFFu) return;
+    const unsigned bits = strip ? 32 : ge.tex_fmt == 4 ? 4 : 8;
+    /* texel_offset is the sum of its two axes, even when swizzled.
+     * A narrow swizzled pitch can step backwards at a tile boundary. */
+    uint32_t last = 0;
+    for (int y = 0; y < t.h; y++) {
+        uint32_t row = texel_offset(t.bufw, 0, y, bits);
+        s_draw_tex.row[y] = row;
+        if (row > last) last = row;
+    }
+    for (int x = 0; x < t.w; x++) s_draw_tex.col[x] = texel_offset(t.bufw, x, 0, bits);
+    /* Columns never decrease. The pitch check bounds the sum below 128 MiB. */
+    s_draw_tex.bytes = ge_ram_span(t.addr, last + s_draw_tex.col[t.w - 1] + (strip ? 4u : 1u));
+    if (!s_draw_tex.bytes) return;
+    s_draw_tex.all_lit = !strip && s_stat_on <= 0;
+    if (strip) {
+        s_2d_paths |= 8;
+        return;
+    }
+    for (unsigned i = 0; i < (1u << bits); i++) {
+        int r, g, b, a;
+        clut_lookup(i, 0, &r, &g, &b, &a);
+        if (!(r | g | b)) s_draw_tex.all_lit = 0;
+        s_draw_tex.palette[i] = r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
+    }
+    s_2d_paths |= 1;
+}
+
+static inline uint32_t draw_tap(int x, int y) {
+    const int u = tex_coord(x, ge.tex_w, ge.tex_wrap & 1);
+    const int v = tex_coord(y, ge.tex_h, ge.tex_wrap & 0x100);
+    const unsigned off = s_draw_tex.row[v] + s_draw_tex.col[u];
+    uint32_t c;
+    if (ge.tex_fmt == 3) memcpy(&c, s_draw_tex.bytes + off, 4);
+    else {
+        unsigned i = s_draw_tex.bytes[off];
+        if (ge.tex_fmt == 4) i = (i >> (4 * (u & 1))) & 15;
+        c = s_draw_tex.palette[i];
+    }
+    g_tex_samples++;
+    g_tex_nonzero += (c & 0xFFFFFFu) != 0;
+    if (s_stat_on > 0 && !(c >> 24)) s_stat.texa0++;
+    return c;
+}
+
+/* Two independent 12-bit sums per word. Truncate after each axis
+ * just like ge_bilinear_mix (PSP-GE-EXACT-006). */
+static inline uint32_t draw_mix(uint32_t a, uint32_t b, unsigned f) {
+    const uint32_t m = 0x00FF00FFu;
+    uint32_t rb = (a & m) * (16 - f) + (b & m) * f;
+    uint32_t ga = ((a >> 8) & m) * (16 - f) + ((b >> 8) & m) * f;
+    return ((rb >> 4) & m) | (((ga >> 4) & m) << 8);
+}
+
 /* Filter one level at level-0 texel coordinates. The rule is measured on a PSP-3000
  * (PSP-GE-SAMPLE-001, issue #282; docs/HARDWARE_ORACLE.md) for through-mode triangles and
  * sprites at level 0: a pixel samples the coordinate interpolated at its centre, texel i
@@ -3320,6 +3400,10 @@ static void sample_level_f(uint32_t level, float fu, float fv_coord, int use_lin
         fv_coord *= (float)t.h / (float)ge.tex_h;
     }
     if (!use_linear) {
+        if (s_draw_tex.bytes) {
+            unpack_color(draw_tap((int)floorf(fu), (int)floorf(fv_coord)), 3, r, g, b, a);
+            return;
+        }
         sample_tex_level(&t, (int)floorf(fu), (int)floorf(fv_coord), r, g, b, a);
         return;
     }
@@ -3330,6 +3414,23 @@ static void sample_level_f(uint32_t level, float fu, float fv_coord, int use_lin
     if (fx > 15) fx = 15;
     if (fy < 0) fy = 0;
     if (fy > 15) fy = 15;
+    if (s_draw_tex.bytes) {
+        /* A zero weight still counts as a tap. Skip its load only when
+         * the palette proves the nonblack count without reading the index. */
+        uint32_t p = draw_tap(u0, v0);
+        if (!(fx | fy) && s_draw_tex.all_lit) {
+            g_tex_samples += 3;
+            g_tex_nonzero += 3;
+            s_2d_paths |= 16;
+            unpack_color(p, 3, r, g, b, a);
+            return;
+        }
+        uint32_t q = draw_tap(u0 + 1, v0);
+        uint32_t s = draw_tap(u0, v0 + 1), t1 = draw_tap(u0 + 1, v0 + 1);
+        if (fx | fy) p = draw_mix(draw_mix(p, q, fx), draw_mix(s, t1, fx), fy);
+        unpack_color(p, 3, r, g, b, a);
+        return;
+    }
     int r0,g0,b0,a0, r1,g1,b1,a1, r2,g2,b2,a2, r3,g3,b3,a3;
     sample_tex_level(&t, u0,   v0,   &r0,&g0,&b0,&a0);
     sample_tex_level(&t, u0+1, v0,   &r1,&g1,&b1,&a1);
@@ -3666,7 +3767,7 @@ static float clampf01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 static unsigned long long s_fb_direct_accesses, s_fb_accessor_accesses;
 
 /* Whether the guest bytes [phys, phys + width) may be read and written in place, by the rule
- * above. One pixel asks for its own bytes; the RGB-only clear asks once for its whole
+ * above. One pixel asks for its own bytes. A direct draw asks once for its whole
  * rectangle, row padding included, which holds for every pixel inside it when it holds for
  * the span. The span is bounded before the subtraction, so no width can wrap it. */
 static inline int ge_fb_direct_span(uint32_t phys, uint32_t width) {
@@ -3688,13 +3789,15 @@ static uint8_t *ge_fb_host(uint32_t addr, uint32_t width) {
     return NULL;
 #else
     uint32_t phys = SR_PHYS(addr);
-    if (!ge_fb_direct_span(phys, width)) {
-        s_fb_accessor_accesses++;
-        return NULL;
-    }
-    s_fb_direct_accesses++;
+    if (!ge_fb_direct_span(phys, width)) return NULL;
     return SR_HOST_LINEAR(phys);
 #endif
+}
+
+static uint8_t *ge_fb_pixel(uint32_t addr, uint32_t width) {
+    uint8_t *p = ge_fb_host(addr, width);
+    if (p) s_fb_direct_accesses++; else s_fb_accessor_accesses++;
+    return p;
 }
 
 void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accessor) {
@@ -3703,7 +3806,7 @@ void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accesso
 }
 
 static uint32_t ge_fb_load(uint32_t addr, int is32) {
-    uint8_t *host = ge_fb_host(addr, is32 ? 4u : 2u);
+    uint8_t *host = ge_fb_pixel(addr, is32 ? 4u : 2u);
     if (host) {
         if (is32) { uint32_t v; memcpy(&v, host, 4); return v; }
         uint16_t v; memcpy(&v, host, 2); return v;
@@ -3712,7 +3815,7 @@ static uint32_t ge_fb_load(uint32_t addr, int is32) {
 }
 
 static void ge_fb_store(uint32_t addr, int is32, uint32_t value) {
-    uint8_t *host = ge_fb_host(addr, is32 ? 4u : 2u);
+    uint8_t *host = ge_fb_pixel(addr, is32 ? 4u : 2u);
     if (host) {
         if (is32) memcpy(host, &value, 4);
         else { uint16_t v = (uint16_t)value; memcpy(host, &v, 2); }
@@ -4274,6 +4377,43 @@ static void clear_px(int x, int y, float z, int r, int g, int b, int a) {
         else zbuf_write_px(x, y, clamp_z(z));
     }
     if (ge.clear_mode & 0x300) compose_px_rgba(x, y, r, g, b, a, a);
+}
+
+/* A clipped rectangle in linear VRAM. With no region move each row stays
+ * inside the stride. At most 272 rows of a 16-bit stride fit in uint32_t. */
+static uint8_t *direct_rect(int x, int y, int w, int h, unsigned bpp) {
+    if (s_2d_disabled || s_wing || ge.region_start || s_stat_on > 0 || s_twin_mode != 0 ||
+        w <= 0 || h <= 0 || ge.fbw > 0xFFFFu) return NULL;
+    const uint32_t stride = ge.fbw ? ge.fbw : 512u;
+    return ge_fb_host(ge_fb_addr() + (y * stride + x) * bpp, ((h - 1) * stride + w) * bpp);
+}
+
+static uint8_t *direct_rgba(int x, int y, int w, int h, int use_z) {
+    if (ge.clear || (ge.fbfmt & 3) != 3 || use_z || ge.stencil_enable || ge.logic_op_enable ||
+        ge.dither_enable || ge.mask_rgb || ge.mask_alpha || (ge.blend_enable && ge.blend_mode != 0x32))
+        return NULL;
+    uint8_t *p = direct_rect(x, y, w, h, 4);
+    if (p) s_2d_paths |= 2;
+    return p;
+}
+
+/* shade has already applied the alpha and colour tests. Keep destination
+ * stencil and round the two blend products separately (PSP-GE-RASTER-001). */
+static inline void direct_pixel(uint8_t *p, int r, int g, int b, int a) {
+    uint32_t old;
+    memcpy(&old, p, 4);
+    if (ge.blend_enable) {
+        r = blend_chan(r, old & 255, a, 255 - a, 0);
+        g = blend_chan(g, (old >> 8) & 255, a, 255 - a, 0);
+        b = blend_chan(b, (old >> 16) & 255, a, 255 - a, 0);
+    }
+    const uint32_t c = pack8888(clamp8(r), clamp8(g), clamp8(b), old >> 24);
+    memcpy(p, &c, 4);
+    s_fb_direct_accesses += 3;   /* stencil read, composition read and write */
+    g_ge_pixels++;
+    if (s_in3d) s_stat.px3d++; else s_stat.px2d++;
+    g_list_writes++;
+    if (c & 0xFFFFFFu) g_list_nonblack++;
 }
 
 /* Ordered PSP stencil/depth commit. Alpha/color tests and fog have already run in shade(). */
@@ -5171,6 +5311,8 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     long long e1r = dx1*(py0-by)  - dy1*(px0-bx);
     long long e2r = dx2*(py0-cyy) - dy2*(px0-cxx);
 
+    uint8_t *dst = direct_rgba(minx, miny, maxx - minx + 1, maxy - miny + 1, use_z);
+    draw_texture_begin((maxx - minx + 1) * (maxy - miny + 1), 0);
     for (int y=miny; y<=maxy; y++, e0r+=dx0*16, e1r+=dx1*16, e2r+=dx2*16) {
         long long e0=e0r, e1=e1r, e2=e2r;
         int span_x = -1, span_ref = 0;   /* raster_tri_lod_span, per row */
@@ -5301,9 +5443,11 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                             A->x, A->y, A->z, B->x, B->y, B->z, C->x, C->y, C->z);
                 }
             }
-            put_px_rgba_tested(x,y,clamp_z(iz),use_z,sr,sg,sb,sa);
+            if (dst) direct_pixel(dst + 4u * ((y - miny) * (ge.fbw ? ge.fbw : 512u) + x - minx), sr,sg,sb,sa);
+            else put_px_rgba_tested(x,y,clamp_z(iz),use_z,sr,sg,sb,sa);
         }
     }
+    s_draw_tex.bytes = NULL;
 #undef AT_SETUP
 #undef AT_PIX
 }
@@ -6155,8 +6299,8 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
  * outside the miss's fetch/decode sample.
  *
  * The table is direct mapped and keyed by the vertex address alone: an entry hits only when its
- * full address matches and it was written in the current draw. Fold the next four index bits
- * into the slot so short runs 256 vertices apart do not evict one another.
+ * full address matches and it was written in the current draw. Shift successive blocks of
+ * 256 by 13 slots. Rows 256 and 272 apart then land 13 and 29 slots apart (#6164).
  * Each draw takes a new epoch, so no entry survives into the next draw, even at the
  * same address. SR_GE_VERTEX_CACHE_DISABLE (nonzero) turns the cache off.
  *
@@ -6254,7 +6398,7 @@ static void transform_vtx_clip_cached(uint32_t vbase, uint32_t ibase, int idxfmt
         transform_vtx_clip(addr, vf, o);
         return;
     }
-    uint32_t slot = vi ^ ((vi >> 8) << 4);
+    uint32_t slot = vi + 13u * (vi >> 8);
     GeVertexCacheEntry *e = &s_vertex_cache[slot & (GE_VERTEX_CACHE_ENTRIES - 1u)];
     if (e->epoch == s_vertex_cache_epoch
 #if SR_GE_VERTEX_CACHE_MUTANT != 2
@@ -6837,6 +6981,52 @@ static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *co
 #endif
 }
 
+/* A colour clear repeats the dither matrix every four pixels. Keep the
+ * masked bits of each destination, including stencil on RGB-only clears. */
+static int clear_tile(int x, int y, int w, int h, const Vtx *c) {
+    const unsigned bpp = (ge.fbfmt & 3) == 3 ? 4 : 2;
+    uint8_t *dst = direct_rect(x, y, w, h, bpp);
+    if (!dst) return 0;
+    uint32_t mask = fb_write_mask_native(), tile[4][4];
+    if (!(ge.clear_mode & 0x200)) mask |= pack_fb(0, 0, 0, 255);
+    unsigned lit[4][4];
+    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+        int d = ge.dither_enable ? ge.dith[(y + j) & 3][(x + i) & 3] : 0;
+        int r = clamp8(c->r + d), g = clamp8(c->g + d), b = clamp8(c->b + d);
+        tile[j][i] = pack_fb(r, g, b, clamp8(c->a)) & ~mask;
+        lit[j][i] = (r | g | b) != 0;
+    }
+    unsigned nonblack = 0;
+    for (int j = 0; j < h; j++) {
+        uint8_t *row = dst + j * (ge.fbw ? ge.fbw : 512u) * bpp;
+        for (int i = 0; i < w; i++) {
+            uint8_t *p = row + i * bpp;
+            uint32_t value = tile[j & 3][i & 3];
+            if (bpp == 4) {
+                uint32_t old;
+                memcpy(&old, p, 4);
+                value |= old & mask;
+                memcpy(p, &value, 4);
+            } else {
+                uint16_t old;
+                memcpy(&old, p, 2);
+                old = (uint16_t)(value | (old & mask));
+                memcpy(p, &old, 2);
+            }
+            nonblack += lit[j & 3][i & 3];
+        }
+    }
+    unsigned pixels = w * h;
+    s_fb_direct_accesses += 2ull * pixels;
+    g_ge_pixels += pixels;
+    if (s_in3d) s_stat.px3d += pixels; else s_stat.px2d += pixels;
+    g_list_writes += pixels;
+    g_list_nonblack += nonblack;
+    g_list_clearpx += pixels;
+    s_2d_paths |= 4;
+    return 1;
+}
+
 /* Rasterise a sprite (axis-aligned rect from two corner vertices). Used by both modes;
  * persp=1 recovers UV from the over-w storage and depth-tests with the second vertex's z.
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
@@ -6926,6 +7116,9 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
         int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
         int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
+        if (cxa >= cxb || cya >= cyb) return;
+        if (wc && s_raster_mutant != GE_RASTER_MUTANT_DITHER_SHIFTED &&
+            clear_tile(cxa, cya, cxb - cxa, cyb - cya, p1)) return;
         for (int y=cya; y<cyb; y++) for (int x=cxa; x<cxb; x++) {
             if (moved) clear_px(x, y, p1->z, p1->r, p1->g, p1->b, p1->a);
             else put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
@@ -6952,7 +7145,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     const double u_start = u_left + 0.5 * u_dir;
     const double v_start = v_top + 0.5 * v_dir;
     float rho2 = tex_footprint_rho2((float)u_dir, 0.0f, 0.0f, (float)v_dir);
-    int spr_auto16 = ge_lod_log16(sqrtf(rho2));
+    int spr_auto16 = ge_tex_mip_active(&ge) ? ge_lod_log16(sqrtf(rho2)) : 0;
     /* The slope mode's 1/w: 1 in through mode; a transform-mode sprite takes its second
      * vertex's, as it does for colour, depth and fog (unmeasured on a PSP). */
     float sq = persp ? p1->rw : 1.0f;
@@ -6986,16 +7179,28 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
     int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
     int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
+    if (cxa >= cxb || cya >= cyb) return;
+    uint8_t *dst = direct_rgba(cxa, cya, cxb - cxa, cyb - cya, use_z);
+    /* Movie strips replace RGBA. Use the same coordinates and tap weights
+     * even for a fractional origin or a clipped first column. */
+    int strip = dst && !persp && !turned && ge.tex_fmt == 3 && ge.tex_func == 0x103 &&
+                !ge.atest_enable && !ge.color_test_enable && !p1->highlight &&
+                (xb - xa == 32 || xb - xa == 64) && u_dir == 1 && v_dir == 1;
+    draw_texture_begin((cxb - cxa) * (cyb - cya), strip);
+    strip = strip && s_draw_tex.bytes;
     for (int y = cya; y < cyb; y++) {
         float fv = sprite_sample(vs, v_top, v_start, v_dir, y - ya);
-        s_sprite_shaded_px += cxb > cxa ? (uint64_t)(cxb - cxa) : 0u;
+        s_sprite_shaded_px += (uint64_t)(cxb - cxa);
         for (int x = cxa; x < cxb; x++) {
             float u = sprite_sample(us, u_left, u_start, u_dir, x - xa);
             int r, g, b, a;
-            if (!shade(turned ? fv : u, turned ? u : fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, p1->highlight, &r, &g, &b, &a)) continue;
-            put_px_rgba_tested(x, y, pz, use_z, r, g, b, a);
+            if (strip) sample_tex_f(u, fv, 0, 0, 0, &r, &g, &b, &a);
+            else if (!shade(turned ? fv : u, turned ? u : fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, p1->highlight, &r, &g, &b, &a)) continue;
+            if (dst) direct_pixel(dst + 4u * ((y - cya) * (ge.fbw ? ge.fbw : 512u) + x - cxa), r,g,b,a);
+            else put_px_rgba_tested(x, y, pz, use_z, r, g, b, a);
         }
     }
+    s_draw_tex.bytes = NULL;
 }
 
 static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp);
@@ -9325,7 +9530,10 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
         }
         /* Fill can still use geometry beyond a side of the PSP screen. Keep
          * that copy out of the guest framebuffer and the motion tap. */
-        unsigned planes = outside_xy(&cv[0]) & outside_xy(&cv[1]) & outside_xy(&cv[2]);
+        /* An inside corner rules out every shared plane. */
+        unsigned planes = outside_xy(&cv[0]);
+        if (planes) planes &= outside_xy(&cv[1]);
+        if (planes) planes &= outside_xy(&cv[2]);
         if (planes && (dec == D_DRAW || dec == D_CLIP)) {
             if (s_wide_d && !(planes & 12) && dec == D_DRAW) {
                 Vtx a, b, c;
@@ -10246,6 +10454,19 @@ static void matrix_cursor_advance(int *cursor) {
     if (*cursor < INT_MAX) ++*cursor;
 }
 
+/* Bone uploads dominate the synthetic list. Dispatch their data words directly. */
+static inline void ge_bone_data(uint32_t data) {
+    if (s_stat_on > 0) s_stat.bonew++;
+    if (ge.bone_num < 96) {
+        float bone_f = decode_float24(data);
+        ge.bone[ge.bone_num] = bone_f;
+        if (s_tr_enabled > 0) s_tr_bone_w[ge.bone_num] = bone_f;
+    } else if (s_tr_enabled > 0) {
+        s_tr_bone_drop++;
+    }
+    matrix_cursor_advance(&ge.bone_num);
+}
+
 /* Register-write commands: matrix uploads, viewport and offset. Returns 0 when `cmd` is not one of them. */
 static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
     switch (cmd) {
@@ -10257,17 +10478,6 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
          * (PPSSPP SoftGpu.cpp). The hangar aircraft is drawn part-by-part with one
          * rigid bone per part and single-weight vertices. */
         case 0x2A: ge.bone_num = (int)(data & 0x7F); break;    /* BONEMATRIXNUMBER */
-        case 0x2B:                                             /* BONEMATRIXDATA */
-            if (s_stat_on > 0) s_stat.bonew++;
-            if (ge.bone_num < 96) {
-                float bone_f = decode_float24(data);
-                ge.bone[ge.bone_num] = bone_f;
-                if (s_tr_enabled > 0) s_tr_bone_w[ge.bone_num] = bone_f;
-            } else if (s_tr_enabled > 0) {
-                s_tr_bone_drop++;
-            }
-            matrix_cursor_advance(&ge.bone_num);
-            break;
         case GE_MORPHWEIGHT0+0: case GE_MORPHWEIGHT0+1:
         case GE_MORPHWEIGHT0+2: case GE_MORPHWEIGHT0+3:
         case GE_MORPHWEIGHT0+4: case GE_MORPHWEIGHT0+5:
@@ -10992,7 +11202,8 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         switch (cmd) {
             case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
             /* Long runs of matrix words need only the matrix handler. */
-            case 0x2B: case GE_WORLDMATRIXDATA: case GE_VIEWMATRIXDATA: case GE_PROJMATRIXDATA:
+            case 0x2B: ge_bone_data(data); break;
+            case GE_WORLDMATRIXDATA: case GE_VIEWMATRIXDATA: case GE_PROJMATRIXDATA:
                 if (!ge_cmd_matrices_viewport(cmd, data)) ge_note_unhandled_cmd(cmd, op);
                 break;
             /* Immediate-mode vertex registers. Only VAP submits; the other nine
