@@ -172,6 +172,12 @@ const char *player_ui_tier_word(PlayerUiTier tier) {
 void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
                               bool import_ready, bool blocked) {
     title->primary_action = PLAYER_UI_PRIMARY_NONE;
+    if (!can_build && nk_android_disc_needs_picker(title->library_status_detail)) {
+        title->input_note = "";
+        title->primary_action_label = NK_UI_STR(WIZARD_CHOOSE_DISC);
+        title->primary_action_enabled = true;
+        return;
+    }
     if (status == NK_RUNTIME_PACKAGE_MISSING && import_ready) {
         title->input_note = "";
         title->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY);
@@ -225,6 +231,7 @@ NkInboxCopy player_ui_inbox_answer(NkAndroidInboxComparison compared, NkInboxCop
 /* Replace the generic transfer advice with the inbox diagnosis. Only
    player_ui_package_action decides whether the live check permits import. */
 void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
+    if (nk_android_disc_needs_picker(title->library_status_detail)) return;
     title->input_note = "";
     switch (copy) {
     case NK_INBOX_PENDING: title->library_status_detail = NK_UI_STR(TITLE_PACKAGE_CHECKING); break;
@@ -750,6 +757,79 @@ static void title_page_scroll(NkUi *ui) {
     }
 }
 
+/* Add succeeded but its check could not start. Only the installed build can play. */
+void player_ui_title_added_file(PlayerUiTitleModel *model, PlayerUiTitle *title, NkInboxCopy copy) {
+    if (copy != NK_INBOX_UNAVAILABLE || title->package_state != PLAYER_UI_PACKAGE_READY ||
+        title->primary_action != PLAYER_UI_PRIMARY_PLAY) return;
+    title->primary_action_label = NK_UI_STR(TITLE_PLAY_INSTALLED);
+    model->android_inbox_state = NK_UI_STR(TITLE_INBOX_UNKNOWN);
+    model->android_inbox_reason = NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
+}
+
+/* While Play or Build is off, remember where focus went. A move from that
+   fallback is the user's choice, including on the frame Play returns. */
+/* While the page opens, the focus is still the library's and a waiting press is this page's. */
+static void title_focus(NkUi *ui, NkUiId id) {
+    const NkUiId from = nk_ui_focused(ui);
+    if (from >= 0x2000u && from < 0x3000u) nk_ui_focus_on_page(ui, id);
+    else nk_ui_focus(ui, id);
+}
+
+/* `checking`: the launcher checks the game's build, and the first button says so. It has the focus
+   already, and a press on it counts once Play or Build is there: true on that frame. Moving the
+   focus or leaving the page takes the press back. */
+static bool title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool hidden, bool checking) {
+    PlayerUiTitleFocus *focus = model->primary_focus;
+    if (!focus) return false;
+    const PlayerUiTitle *title = model->title;
+    const bool enabled = title->primary_action_enabled && !hidden;
+    const NkUiId id = nk_ui_focused(ui);
+    bool pressed = false;
+    if (checking || (enabled && (title->primary_action == PLAYER_UI_PRIMARY_PLAY ||
+                                 title->primary_action == PLAYER_UI_PRIMARY_BUILD))) {
+        if (focus->pending && (!focus->fallback || id == focus->fallback)) {
+            title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
+        }
+        focus->pending = false;
+        if (nk_ui_focus_moved(ui)) focus->pressed = false;   /* also when it came back */
+        if (checking && nk_ui_take_activation(ui, PLAYER_UI_ID_TITLE_PRIMARY)) focus->pressed = true;
+        focus->pressed = focus->pressed && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY;
+        pressed = focus->pressed && !checking;
+    } else if (id == PLAYER_UI_ID_TITLE_PRIMARY || id == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
+        *focus = (PlayerUiTitleFocus){.pending = true};
+    } else if (focus->pending && !focus->fallback && !enabled) {
+        /* Ignore the library's focus while entering the page. */
+        if (id >= 0x2000u && id < 0x3000u) focus->fallback = id;
+    } else if (id != focus->fallback) {
+        focus->pending = false;
+    }
+    if (!checking) focus->pressed = false;
+    return pressed;
+}
+
+/* What a package that waits on this device, or a missing disc image, asks of the page. The first page and
+   Details follow the same answers. */
+typedef struct {
+    bool pick_disc, waiting, replace, installed, offer_old, hide_primary, checking;
+} TitleInbox;
+
+static TitleInbox title_inbox(const PlayerUiTitleModel *model) {
+    const PlayerUiTitle *title = model->title;
+    TitleInbox in = {0};
+    in.pick_disc = model->host == NK_HOST_ANDROID && title->primary_action == PLAYER_UI_PRIMARY_NONE &&
+                   nk_android_disc_needs_picker(title->library_status_detail);
+    in.waiting = model->android_inbox_checking || model->android_file_working;
+    in.replace = !in.pick_disc && !in.waiting && model->android_inbox_replace;
+    in.installed = title->package_state == PLAYER_UI_PACKAGE_READY &&
+                   title->primary_action == PLAYER_UI_PRIMARY_PLAY;
+    in.offer_old = in.installed && title->primary_action_enabled && model->android_inbox_plays;
+    /* Import and play also uses PLAY, even before a package is installed. */
+    in.hide_primary = in.replace || (in.waiting && title->primary_action == PLAYER_UI_PRIMARY_PLAY);
+    in.checking = title->package_state == PLAYER_UI_PACKAGE_CHECKING && !in.waiting && !in.pick_disc &&
+                  !title->primary_action_enabled;
+    return in;
+}
+
 /* All surfaces for a game share the resolved title and the launcher's
    existing actions. Keep the checks and recovery tools on the details sheet. */
 #define GAME_ID(n) TITLE_ID(0x500u + (n))
@@ -830,6 +910,10 @@ static const char *game_status(NkUi *ui, const PlayerUiTitleModel *m, char *buff
                                            : NK_UI_STR(TITLE_NO_NEW_FRAMES_STOP_DETAIL);
     if (m->vulkan_missing) return NK_UI_STR(ERROR_NO_VULKAN);
     if (m->android_file_working) return m->android_file_working;
+    const TitleInbox in = title_inbox(m);
+    if (in.waiting && in.installed) return NK_UI_STR(TITLE_PACKAGE_CHECKING);
+    if (in.pick_disc) return game->library_status_detail;
+    if (in.replace) return m->android_inbox_state;
     if (m->android_inbox_reason && *m->android_inbox_reason) return m->android_inbox_reason;
     if (game->saves_move_active) return NK_UI_STR(TITLE_SAVES_MOVE_HEADING);
     if (game->build_preflight_message && *game->build_preflight_message)
@@ -907,9 +991,16 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
                  (!game->primary_action_enabled && game->primary_action_label &&
                   strcmp(game->primary_action_label, NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)) == 0);
     bool stall = m->stalled_game_notice_visible;
-    bool pick = m->android_file_offered && !game->primary_action_enabled && !m->android_file_working;
-    const char *verb = stall ? (m->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT) : NK_UI_STR(TITLE_STOP_GAME)) :
-                       pick ? NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE) :
+    /* #6276: with a different build waiting, neither button reuses Play's id, so a pending press
+       cannot launch the old build. */
+    const TitleInbox in = title_inbox(m);
+    const bool pressed = title_primary_focus(ui, m, in.hide_primary, in.checking);
+    const bool replace = in.replace && !stall;
+    bool pick = m->android_file_offered && !game->primary_action_enabled && !m->android_file_working &&
+                !in.pick_disc && !in.checking;
+    const char *verb = replace ? NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON) : stall ? (m->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT) : NK_UI_STR(TITLE_STOP_GAME)) :
+                       pick ? NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE) : in.pick_disc || in.checking
+                           ? safe_text(game->primary_action_label, NK_UI_STR(TITLE_UNAVAILABLE)) :
                        play ? NK_UI_STR(WIZARD_PLAY) : build ? NK_UI_STR(LIBRARY_SET_UP) :
                        safe_text(game->primary_action_label, NK_UI_STR(TITLE_UNAVAILABLE));
     NkUiLayout intro = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), p->short_page ? 8 : 12);
@@ -971,17 +1062,26 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
         /* The pad's north button and P perform the normal action only.
            Stop and the file picker require their own explicit press. */
         bool shortcut = nk_ui_take_event(ui, NK_UI_EV_DETAILS, NULL);
-        if (stall) {
+        if (replace) {
+            if (scr_command(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE, p, SCR_DEVICE, verb, primary,
+                            NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL, false))
+                result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, m->title_index, PLAYER_UI_PRIMARY_NONE);
+            if (nk_ui_appeared(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE))
+                title_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
+        } else if (in.hide_primary && !stall && !pick) {
+            /* Play returns once this visit's check is done. */
+        } else if (stall) {
             if (scr_command(ui, PLAYER_UI_ID_TITLE_STALL_STOP_GAME, p, SCR_NONE, verb, primary,
                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | NK_UI_BUTTON_NOT_DEFAULT, false))
                 result = action(PLAYER_UI_ACTION_STALL_STOP_GAME, m->title_index, PLAYER_UI_PRIMARY_NONE);
         } else if (scr_command(ui, pick ? PLAYER_UI_ID_TITLE_ANDROID_FILE : PLAYER_UI_ID_TITLE_PRIMARY,
                         p, pick ? SCR_DEVICE :
                         play ? SCR_PLAY : build ? SCR_BOX : SCR_NONE, verb, primary,
-                        !enabled ? NK_UI_BUTTON_DISABLED : pick || game->primary_action == PLAYER_UI_PRIMARY_STOP_GAME
+                        !enabled ? (in.checking ? NK_UI_BUTTON_BUSY : NK_UI_BUTTON_DISABLED) : pick || game->primary_action == PLAYER_UI_PRIMARY_STOP_GAME
                             ? NK_UI_BUTTON_NOT_DEFAULT : NK_UI_BUTTON_PRIMARY, false) ||
-                   (shortcut && enabled && !pick && (play || build)))
-            result = action(pick ? PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE : PLAYER_UI_ACTION_PRIMARY,
+                   (shortcut && enabled && !pick && (play || build)) || (pressed && !pick))
+            result = action(pick ? PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE :
+                            in.pick_disc ? PLAYER_UI_ACTION_ADD_DISC : PLAYER_UI_ACTION_PRIMARY,
                             m->title_index, game->primary_action);
         if (scr_command(ui, PLAYER_UI_ID_GAME_OPTIONS, p, SCR_MORE, NK_UI_STR(GAME_OPTIONS),
                         option, pick ? NK_UI_BUTTON_NOT_DEFAULT : 0, false) || nk_ui_take_event(ui, NK_UI_EV_OPTIONS, NULL))
@@ -989,6 +1089,20 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
         nk_ui_end_container(ui);
     }
     if (low) game_result(ui, m, NULL, room, p);
+    if (replace && in.offer_old) {
+        if (scr_command(ui, PLAYER_UI_ID_TITLE_PLAY_INSTALLED, p, SCR_PLAY, NK_UI_STR(TITLE_PLAY_INSTALLED),
+                        0, NK_UI_BUTTON_NOT_DEFAULT, true))
+            result = action(PLAYER_UI_ACTION_PRIMARY, m->title_index, PLAYER_UI_PRIMARY_PLAY);
+    }
+    if (!in.pick_disc && !in.waiting && m->android_inbox_state) {
+        const char *notes[] = {
+            replace ? (in.offer_old ? NK_UI_STR(TITLE_PLAY_INSTALLED_NOTE) : NULL) : m->android_inbox_state,
+            replace ? m->android_inbox_replace : m->android_inbox_plays,
+            replace ? m->android_inbox_reason : NULL,
+        };
+        for (size_t i = 0; i < sizeof(notes) / sizeof(notes[0]); ++i)
+            game_text(ui, GAME_ID(71 + i), notes[i], room, p->caption, theme->muted);
+    }
     if (m->disc_number) {
         char label[64];
         snprintf(label, sizeof(label), NK_UI_STR(GAME_DISC), m->disc_number == 1 ? "2" : "1");
@@ -1000,7 +1114,7 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
                     0, NK_UI_BUTTON_NOT_DEFAULT, true))
         result = game_setting(m, PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT);
     /* An installed copy still needs a way to receive a newer export. */
-    if (!pick && m->android_file_offered && !m->android_file_working &&
+    if (!pick && !in.pick_disc && m->android_file_offered && !m->android_file_working &&
         scr_command(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, p, SCR_DEVICE, NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE),
                     0, m->android_file_busy ? NK_UI_BUTTON_DISABLED : NK_UI_BUTTON_NOT_DEFAULT, true))
         result = action(PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, m->title_index, PLAYER_UI_PRIMARY_NONE);
@@ -1518,6 +1632,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
         return model->page == PLAYER_UI_GAME_HOME ? game_home(ui, model, &p) : game_sheet(ui, model, &p);
     theme = nk_ui_theme(ui);
     title = model->title;
+    const TitleInbox in = title_inbox(model);
+    const bool pick_disc = in.pick_disc, waiting = in.waiting, replace = in.replace, installed = in.installed;
+    const bool offer_old = in.offer_old, hide_primary = in.hide_primary, checking = in.checking;
+    const bool pressed = title_primary_focus(ui, model, hide_primary, checking);
     compat_known = title_compatibility_known(title);
     const float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     const float pad = p.portrait ? p.inset : 32.0f;
@@ -1536,6 +1654,28 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                that can take focus. By position the tab strip can be nearer on a scrolled page. */
             NkUiId above = title->save_folder_enabled ? PLAYER_UI_ID_TITLE_SAVES
                                                       : PLAYER_UI_ID_TITLE_BACK;
+            /* #6276: put both builds before long titles, paths and notices. Neither
+               button reuses Play's id, so a pending press cannot launch the old build. */
+            if (replace) {
+                nk_ui_text_role(ui, TITLE_ID_INBOX_NOTICE, model->android_inbox_state,
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                                         NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON),
+                                         NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL,
+                                         0u, offer_old ? PLAYER_UI_ID_TITLE_PLAY_INSTALLED : 0u))
+                    result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
+                if (nk_ui_appeared(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE)) {
+                    nk_ui_scroll_to(ui, TITLE_ID_BODY, 0.0f);
+                    title_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
+                }
+                nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE, TITLE_ID_INBOX_NOTICE);
+                if (offer_old && nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PLAY_INSTALLED,
+                                                      NK_UI_STR(TITLE_PLAY_INSTALLED),
+                                                      NK_UI_BUTTON_NOT_DEFAULT,
+                                                      PLAYER_UI_ID_TITLE_INBOX_REPLACE, 0u))
+                    result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index, PLAYER_UI_PRIMARY_PLAY);
+            }
             {
                 /* The one place that shows the whole name, so it takes the lines it needs. */
                 const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE_XL, theme->paper);
@@ -1728,11 +1868,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     const char *primary = safe_text(title->primary_action_label, NK_UI_STR(TITLE_UNAVAILABLE));
                     uint32_t primary_flags = NK_UI_BUTTON_LARGE |
                         (title->primary_action_enabled ? NK_UI_BUTTON_PRIMARY
-                                                       : NK_UI_BUTTON_DISABLED);
+                         : checking ? NK_UI_BUTTON_BUSY : NK_UI_BUTTON_DISABLED);
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
                     /* An empty label means there is no action on this host. */
-                    const bool has_primary = !stop_in_stall_card &&
+                    const bool has_primary = !stop_in_stall_card && !hide_primary &&
                         (title->primary_action_label == NULL || title->primary_action_label[0]);
                     const bool has_mode = title->ace_shown && model->mode_by_play;
                     /* Play mode on a row of its own under the first button: a wide button's
@@ -1747,9 +1887,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary,
                                                  primary_flags,
                                                  model->offer_ace ? PLAYER_UI_ID_TITLE_TURN_ON_ACE : 0u,
-                                                 mode_under ? PLAYER_UI_ID_TITLE_ACE : 0u)) {
-                            result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
-                                            title->primary_action);
+                                                 mode_under ? PLAYER_UI_ID_TITLE_ACE : 0u) || pressed) {
+                            result = action(pick_disc ? PLAYER_UI_ACTION_ADD_DISC : PLAYER_UI_ACTION_PRIMARY,
+                                            model->title_index, title->primary_action);
                         }
                         if (title->primary_action_enabled) above = PLAYER_UI_ID_TITLE_PRIMARY;
                     }
@@ -1793,7 +1933,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                        one (#5524). While one is being added the line under the row says so
                        instead; on another game's page the button waits, since only one file is
                        added at a time (#5085). */
-                    if (!player_ui_host_is_pc(model->host) && model->android_file_offered &&
+                    if (!pick_disc && !player_ui_host_is_pc(model->host) && model->android_file_offered &&
                         model->android_file_working == NULL) {
                         const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
                         const uint32_t choose_flags = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT |
@@ -1845,7 +1985,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* Play online (#5842) under PLAY's row, whose first button is the default: Down reaches
                it, and focus on it shows its line too. */
-            if (model->play_online) {
+            if (model->play_online && !waiting && !replace) {
                 NkUiLayout online = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                                 NK_UI_SPACE_2);
                 if (nk_ui_begin_container(ui, TITLE_ID_PLAY_ONLINE, &online, NULL)) {
@@ -1885,7 +2025,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (!player_ui_host_is_pc(model->host)) {
                 /* The page asks for the exported file, not for this folder, so only Developer
                    mode shows its path (#5509). */
-                if (model->inbox_folder && model->inbox_folder[0] && model->inbox_folder_shown) {
+                if (!pick_disc && model->inbox_folder && model->inbox_folder[0] && model->inbox_folder_shown) {
                     NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                     path.wrap = true;
                     nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
@@ -1896,12 +2036,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                     NK_UI_TYPE_BODY_S, theme->paper);
                 }
             }
-            /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
-               screen at rest whatever the notice says; the notice scrolls with the page. */
-            if (model->android_inbox_state != NULL) {
+            /* Keep the longer explanation below the actions. */
+            if (!pick_disc && !waiting && model->android_inbox_state != NULL) {
                 const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
-                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
-                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_NOTICE, replace ? NULL : model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, replace
+                        ? (offer_old ? NK_UI_STR(TITLE_PLAY_INSTALLED_NOTE) : NULL)
+                        : model->android_inbox_plays, theme->muted},
                     {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
                     {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
                 };
@@ -1910,16 +2051,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
                                         lines[i].rgba);
                     }
-                }
-                /* Never the default focus: PLAY keeps it, and starts the installed build. */
-                if (model->android_inbox_replace != NULL) {
-                    if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
-                                             NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON),
-                                             NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT, above, 0u)) {
-                        result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, model->title_index,
-                                        PLAYER_UI_PRIMARY_NONE);
-                    }
-                    above = PLAYER_UI_ID_TITLE_INBOX_REPLACE;
                 }
             }
             scr_input_note(ui, model->input_note, room);
@@ -2324,7 +2455,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     bool live = title->package_state == PLAYER_UI_PACKAGE_STARTING ||
                                 title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
                                 title->package_state == PLAYER_UI_PACKAGE_STOPPING;
-                    const char *state_text = package_state_text(model);
+                    const char *state_text = waiting && installed
+                        ? NK_UI_STR(TITLE_PACKAGE_CHECKING) : package_state_text(model);
                     nk_ui_text_role(ui, TITLE_ID_STATUS_DETAIL,
                                     live ? state_text
                                          : safe_text(title->library_status_detail, state_text),

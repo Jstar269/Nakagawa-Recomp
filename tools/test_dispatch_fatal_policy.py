@@ -291,7 +291,8 @@ class TestFatalStopsFinishRecording(unittest.TestCase):
         self.assertIsNotNone(dump, "the run end does not finish a texture dump (sr_texdump_exit_finish)")
         self.assertLess(dump.start(), code.index("sr_videorec_finish_status"),
                         "the texture dump is finished before the recording")
-        for step in ("sr_trace_close();", "hle_exit_audio_stats();", "hle_exit_close_audio_dump();",
+        for step in ("sr_trace_close();", "sched_host_thread_end();",
+                     "hle_exit_audio_stats();", "hle_exit_close_audio_dump();",
                      "sr_dump_calls();", "psmf_av_final(label);", "ge_scene_dump_finish();",
                      "sr_compat_report();", "gui_shutdown();", "sr_perf_shutdown();",
                      "sr_profile_dump_final();", "SR_VERIFY_REPORT_NOW();",
@@ -303,6 +304,14 @@ class TestFatalStopsFinishRecording(unittest.TestCase):
                         "the audio statistics print before the SR_AUDIODUMP file is finalised")
         self.assertLess(code.index("gui_shutdown();"), code.index("sr_perf_shutdown();"),
                         "the presenter writes the SR_PERF summary before the shutdown after it")
+
+    def test_a_games_own_exit_leaves_the_mmcss_task(self):
+        """#4275: sceKernelExitGame ends the process itself, on the scheduler's thread, which joined the task."""
+        body = _without_comments(function_body(hle_sources.text(), "static uint32_t h_ExitGame(CpuState *s) {"))
+        self.assertEqual(body.count("sched_host_thread_end();"), 1)
+        self.assertLess(body.index("sched_host_thread_end();"), body.index("sr_cheats_run_end();"),
+                        "the finalizers, a recording's among them, run outside the task")
+        self.assertLess(body.index("sr_cheats_run_end();"), body.index("exit(code);"))
 
     def test_every_stop_passes_a_named_reason_and_its_status(self):
         """Each call names its stop for the recording, with the status it exits with, and gives

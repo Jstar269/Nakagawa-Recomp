@@ -346,14 +346,21 @@ static int player_ui_test_hex_digit(char c) {
 }
 
 /* A joystick SDL has no layout for (#2576): JOY_PLUG=1 plugs it in, JOY_PLUG=0 pulls it out,
-   JOY_DOWN=<button>, JOY_UP=<button>, JOY_HAT=<value> and JOY_AXIS=<axis>:<value> move it. Its
+   JOY_DOWN=<button>, JOY_UP=<button>, JOY_HAT=<value> and JOY_AXIS=<axis>:<value> move it.
+   JOY_PLUG=2 plugs in one whose axis has moved each time SDL looks. Its
    shape is an old USB pad's: 6 axes, 12 buttons, a hat. False for a bad step. */
+static void SDLCALL player_ui_test_joystick_trembles(void *userdata) {
+    static Sint16 at;
+    at = at == 0 ? 300 : 0;
+    (void)SDL_SetJoystickVirtualAxis(*(SDL_Joystick **)userdata, 0, at);
+}
+
 static bool player_ui_test_joystick_step(const char *step) {
     static SDL_JoystickID id;
     static SDL_Joystick *joystick;
     int index = 0;
     int value = 0;
-    if (strcmp(step, "PLUG=1") == 0) {
+    if (strcmp(step, "PLUG=1") == 0 || strcmp(step, "PLUG=2") == 0) {
         SDL_VirtualJoystickDesc desc;
         if (joystick) return false;
         /* A headless test window never has the focus. */
@@ -366,6 +373,10 @@ static bool player_ui_test_joystick_step(const char *step) {
         desc.nbuttons = 12;
         desc.nhats = 1;
         desc.name = "Player UI test joystick";
+        if (strcmp(step, "PLUG=2") == 0) {
+            desc.userdata = &joystick;
+            desc.Update = player_ui_test_joystick_trembles;
+        }
         id = SDL_AttachVirtualJoystick(&desc);
         joystick = id ? SDL_OpenJoystick(id) : NULL;
         return joystick != NULL;
@@ -822,11 +833,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         return 1;
     }
     /* The launcher window minimised, or shown again, as the player reads its flags
-       (player_ui_test_window_flags): the run keeps drawing, as a hidden test window does. */
-    if (strcmp(token, "WINDOW_MINIMIZED") == 0 || strcmp(token, "WINDOW_RESTORED") == 0) {
+       (player_ui_test_window_flags): the run keeps drawing, as a hidden test window does. With
+       WINDOW_AWAY it draws nothing either, as the launcher does then. */
+    if (strcmp(token, "WINDOW_MINIMIZED") == 0 || strcmp(token, "WINDOW_AWAY") == 0 ||
+        strcmp(token, "WINDOW_RESTORED") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED;
-        event->user.windowID = strcmp(token, "WINDOW_MINIMIZED") == 0 ? 1u : 0u;
+        event->user.windowID = strcmp(token, "WINDOW_MINIMIZED") == 0 ? 1u
+                               : strcmp(token, "WINDOW_AWAY") == 0    ? 2u : 0u;
         return 1;
     }
     if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
@@ -1121,6 +1135,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         event->user.windowID = with_input ? 1u : 0u;
+        return 1;
+    }
+    if (strcmp(token, "WITH_NEXT") == 0) {
+        /* The key or pad press, or the end of a click, after it and the input after that one come
+           together, before the next frame. */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WITH_NEXT;
         return 1;
     }
     if (strcmp(token, "PICK_HOLD") == 0) {
@@ -2837,8 +2858,24 @@ static const char *player_ui_test_cover_art_busy(const PlayerApp *app) {
     return NULL;
 }
 
+/* A key's or button's whole tap, now. */
+static bool player_ui_test_tap(const SDL_Event *press) {
+    SDL_Event event = *press;
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) return SDL_PushEvent(&event);   /* the end of a click */
+    if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN) return false;
+    if (!SDL_PushEvent(&event)) return false;
+    if (event.type == SDL_EVENT_KEY_DOWN) {
+        event.type = SDL_EVENT_KEY_UP;
+        event.key.down = false;
+    } else {
+        event.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        event.gbutton.down = false;
+    }
+    return SDL_PushEvent(&event);
+}
+
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
-                                bool background_pending) {
+                                bool background_pending, bool seen) {
     if (!t->mode) return;
     if (t->fake_game_running && app->is_game_running && !app->boot_event_file_path[0] &&
         (player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE ||
@@ -3150,6 +3187,16 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     size_t step_start = t->event_cursor;
     int next_event = player_ui_test_next_event(
         t->events, &t->event_cursor, &scripted_event);
+    if (next_event > 0 && !seen && !t->window_undrawn && !t->frames_refused &&
+        ((scripted_event.type == SDL_EVENT_KEY_DOWN && scripted_event.key.key == SDLK_RETURN) ||
+         (scripted_event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+          (scripted_event.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH ||
+           scripted_event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) ||
+         scripted_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)) {
+        t->event_cursor = step_start;   /* the same step again after the next frame */
+        s_ui_test_hold_key = false;
+        return;
+    }
     if (next_event > 0) {
         t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
@@ -3217,6 +3264,19 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) != 1 ||
                 scripted_event.type == SDL_EVENT_USER) {
                 fprintf(stderr, "[PLAYER_UI_TEST] PICK_WITH_INPUT needs an input event.\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WITH_NEXT) {
+            const bool ok = player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) == 1 &&
+                player_ui_test_tap(&scripted_event) &&
+                player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) == 1 &&
+                scripted_event.type != SDL_EVENT_USER;
+            if (!ok) {
+                fprintf(stderr, "[PLAYER_UI_TEST] WITH_NEXT needs a press and an input event.\n");
                 t->failed = true;
                 *running = false;
                 return;
@@ -3486,6 +3546,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
             player_ui_nk_test_fail_presents(scripted_event.user.windowID);
+            t->frames_refused = scripted_event.user.windowID != 0u;
             printf("[PLAYER_UI_TEST] present_fails count=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {
@@ -3560,6 +3621,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
             t->window_minimized = scripted_event.user.windowID != 0u;
+            t->window_undrawn = scripted_event.user.windowID == 2u;
             printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE) {

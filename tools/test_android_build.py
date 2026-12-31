@@ -4105,7 +4105,6 @@ static void *SDL_GetAndroidJNIEnv(void) { return s_env; }
 static void *SDL_GetAndroidActivity(void) { return (*s_env)->NewLocalRef(s_env, s_activity); }
 
 static PlayerApp *s_app;
-// STATUS_LEAD
 #define player_ui_saves_job_step NULL
 typedef struct {
     bool bring_in;
@@ -4126,8 +4125,8 @@ struct PlayerUiNk {
     PlayerSavesPlace saves_place;
     PlayerUiSavesJob *saves_job;
     bool saves_unsure, saves_list_due, saves_room_due;
-    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
-    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status_now[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
 };
 
@@ -4300,7 +4299,6 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             function(ui, "bool player_ui_nk_save_pick_waits("),
             function(ui, "void player_ui_nk_cancel_save_pick("),
             function(ui, "static int player_ui_saves_page_of("),
-            function(ui, "static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {"),
             function(ui, "static void player_ui_saves_done_line("),
             function(ui, "static void player_ui_saves_work_show("),
             # Run the real add and completion on this thread before Java takes its snapshot.
@@ -4319,9 +4317,7 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             function(main, "static void player_poll_save_tree("),
         ))
         code = _SAVE_ROUTE_C
-        code = _between(ui, "#define PLAYER_UI_SAVES_STATUS_LEAD_MAX", "\n") + "\n" + code
         for marker, text in {
-            "// STATUS_LEAD": _between(ui, "#define PLAYER_UI_SAVES_STATUS_LEAD_MAX ", "\n"),
             "// TYPES": _between(header, "typedef enum {\n    PLAYER_SAVE_POLL", "\n\n"),
             "// LAUNCHER": launcher,
             "// REQUESTS": _between(main, "    static unsigned s_test_save_serial;\n", "\n    player_poll_save_copy("),

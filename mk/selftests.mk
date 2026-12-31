@@ -921,7 +921,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 	$(CC) $(CFLAGS) $(FUZZ_SAN_FLAGS) -Isrc/rt -std=c11 -Werror -c src/rt/psmf_producer.c -o $(BUILD_DIR)/psmf_producer_media_selftest.o
 	$(CC) $(CFLAGS) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -ffunction-sections -fdata-sections -c tests/native/psmf_media_selftest.c -o $(BUILD_DIR)/psmf_media_selftest.o
 	$(file >$(BUILD_DIR)/psmf_media_selftest.rsp,$(BUILD_DIR)/psmf_producer_media_selftest.o $(BUILD_DIR)/psmf_media_selftest.o $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
 		-o $(BUILD_DIR)/psmf_media_selftest.exe \
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
@@ -935,7 +935,7 @@ psmf-media-selftest-csc-mutant: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_
 	$(NK_REQUIRE_POSIX_SHELL)
 	$(CC) $(CFLAGS) $(FUZZ_SAN_FLAGS) -Isrc/rt -std=c11 -Werror -c src/rt/psmf_producer.c -o $(BUILD_DIR)/psmf_producer_media_selftest_csc_mutant.o
 	$(CC) $(CFLAGS) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -ffunction-sections -fdata-sections -DSR_MPEG_CSC_NO_WRITE_MUTANT -c tests/native/psmf_media_selftest.c -o $(BUILD_DIR)/psmf_media_selftest_csc_mutant.o
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
 		-o $(BUILD_DIR)/psmf_media_selftest_csc_mutant.exe \
 		$(BUILD_DIR)/psmf_producer_media_selftest_csc_mutant.o $(BUILD_DIR)/psmf_media_selftest_csc_mutant.o \
 		$(HLE_SRCS) $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o \
@@ -972,9 +972,9 @@ PSMF_MEDIA_FOCUSED_OBJS := $(PSMF_MEDIA_FOCUSED_RT_OBJS) \
 psmf-media-focused-selftest: native-core-objects-core $(PSMF_MEDIA_FOCUSED_RT_OBJS) $(HLE_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o tests/native/hle_focus_media_stubs.c tools/hle_focus_check.py
 	$(CC) $(CFLAGS) $(FUZZ_SAN_FLAGS) -Isrc/rt -std=c11 -Werror -c src/rt/psmf_producer.c -o $(BUILD_DIR)/psmf_producer_media_selftest.o
 	$(CC) $(CFLAGS) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -ffunction-sections -fdata-sections -c tests/native/psmf_media_selftest.c -o $(BUILD_DIR)/psmf_media_selftest.o
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -c tests/native/hle_focus_media_stubs.c -o $(BUILD_DIR)/hle_focus_media_stubs.o
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -c tests/native/hle_focus_media_stubs.c -o $(BUILD_DIR)/hle_focus_media_stubs.o
 	$(file >$(BUILD_DIR)/psmf_media_focused_selftest.rsp,$(BUILD_DIR)/psmf_producer_media_selftest.o $(BUILD_DIR)/psmf_media_selftest.o $(PSMF_MEDIA_FOCUSED_OBJS) $(RT_GE_O) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
 		-o $(BUILD_DIR)/psmf_media_focused_selftest.exe \
 		$(HLE_MEDIA_FOCUS_SRCS) $(BUILD_DIR)/hle_focus_media_stubs.o @$(BUILD_DIR)/psmf_media_focused_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
@@ -1469,6 +1469,7 @@ HIDDEN_WINDOW_TARGETS := \
 	gpu-mips-selftest \
 	gpu-selftest-status \
 	gpu-snapsync-selftest \
+	gpu-special-mutants \
 	gpu-stencil-once-mutants \
 	gpu-texrepl-mutant \
 	gpu-texscale-mutant \
@@ -1581,6 +1582,20 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # data root, and pipeline-prewarm-exit ends its process by exit() while the worker makes a pipeline.
 # Over the same list kill-variants runs on the other destination-read path, where the interlock's keys must be left
 # out, and device-lost, live-scale and live-scale-lost run with the worker at work.
+# Every leg over a pipeline cache or a list, but for pipeline-clear-prewarm-cold and -warm and special-cache, draws with a pipeline for each
+# PSP state (`--dynamic-state 0`), as a device
+# without the extensions of #4076 does; the others take the shared pipelines on the drivers that have them on, and
+# pipe-shared compares the two ways, once more with them asked for. It and kill-variants run above 1x as well, where the measure is
+# the device's own picture with a pipeline for each state, or with the switch off, because ge.c draws at 1x.
+# Without `--special` every leg draws with the general pipelines. With `--special 2` each state gets a pipeline of psp.frag made for it
+# (src/rt/gpu_sdl3vk/README.md, Special pipelines): one whole suite runs so, and the cases whose pictures hang on what such a
+# pipeline leaves out, above 1x, with depth=32, with the host twin and with the discard-free pipelines.
+# special-mixed holds the keys of batches that mix kinds of primitives and plants a fault for most of what a key holds, on both
+# destination-read paths. special-worker and special-exit hold the worker that makes these pipelines beside a game, and device-lost
+# runs with it at work. special-first draws a new state on a device that keeps the blending in its pipelines (`--dynamic-state 0`, and
+# `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, and for a general one only while the worker
+# is at it. general-dear and general-dear-warm, two starts over one folder, hold how the renderer finds out on which drivers that is the
+# better way, and that the second start takes the general pipelines out of the cache.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1982,31 +1997,51 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
+	$(GPU_COHERENCE_RUN) --dynamic-state 1 --case pipe-shared
+	$(GPU_COHERENCE_RUN) --dynamic-state depth --case pipe-shared
+	$(GPU_COHERENCE_RUN) --scale 2 --case pipe-shared
+	$(GPU_COHERENCE_RUN) --special 2
+	$(GPU_COHERENCE_RUN) --special 2 --case special-mixed
+	$(GPU_COHERENCE_RUN) --special 2 --dst-read snapshot --case special-mixed
+	$(GPU_COHERENCE_RUN) --special 2 --case kill-variants
+	$(GPU_COHERENCE_RUN) --special 2 --scale 2 --case uv-edge-clamp
+	$(GPU_COHERENCE_RUN) --special 2 --depth 32 --case host-depth
+	$(GPU_COHERENCE_RUN) --special 2 --twin 1 --case twin-scene
+	$(GPU_COHERENCE_RUN) --special 1 --case special-worker
+	$(GPU_COHERENCE_RUN) --validation --special 1 --case special-worker
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --special 1 --case special-first
+	$(GPU_COHERENCE_RUN) --validation --dynamic-state depth --dst-read snapshot --special 1 --case special-first
+	$(GPU_COHERENCE_RUN) --case special-exit
+	$(GPU_COHERENCE_RUN) --validation --special 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
+	$(GPU_COHERENCE_RUN) --scale 2 --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
 	$(GPU_COHERENCE_RUN) --startup-check 1 --depth 32 --kill-variants 1 --case startup-check
 	$(GPU_COHERENCE_RUN) --validation --startup-check 1 --case startup-check
 	$(GPU_COHERENCE_RUN) --validation --startup-check fail
 	@"$(PYTHON)" -c "import shutil; shutil.rmtree('$(BUILD_DIR)/pipeline_cache_test', ignore_errors=True)"
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-warm
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-reject
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-reject
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
-	$(GPU_COHERENCE_RUN) --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
-	$(GPU_COHERENCE_RUN) --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
-	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
-	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case live-scale-lost
-	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
-	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
-	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
-	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
-	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --special 2 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/special --case special-cache
+	$(GPU_COHERENCE_RUN) --special 1 --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/dear --case general-dear
+	$(GPU_COHERENCE_RUN) --special 1 --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/dear --case general-dear-warm
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
@@ -2040,6 +2075,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	@$(MAKE) --no-print-directory gpu-stencil-once-mutants
 	@$(MAKE) --no-print-directory gpu-logic-op-mutants
 	@$(MAKE) --no-print-directory gpu-line-mutants
+	@$(MAKE) --no-print-directory gpu-special-mutants
 	@$(MAKE) --no-print-directory ge-first-bad-draw-selftest GE_FBD_SKIP_STATUS=0
 	@if [ -s "$(GPU_COHERENCE_SKIPS)" ]; then \
 		echo "SKIP gpu-coherence-selftest: $$(wc -l < "$(GPU_COHERENCE_SKIPS)" | tr -d ' ') SKIP lines from legs that exited 0 without running their path (not a PASS):"; \
@@ -2059,7 +2095,7 @@ gpu-coherence-pcache-mutant: shader-verify $(RT_GE_O)
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
-	$$bin --pipeline-cache $(BUILD_DIR)/pipeline_cache_mutant --case pipeline-cache-cold > $$bin.log 2>&1; result=$$?; \
+	$$bin --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_mutant --case pipeline-cache-cold > $$bin.log 2>&1; result=$$?; \
 	if test $$result -eq 77; then echo "pcache mutant: SKIP (no Vulkan device)"; exit 77; fi; \
 	if test $$result -eq 0; then cat $$bin.log; echo "pcache mutant unexpectedly passed" >&2; exit 1; fi; \
 	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "pcache mutant failed for another reason" >&2; exit 1; fi; \
@@ -2397,6 +2433,30 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 		echo "gpu-logic-op-mutants: mutant $$m killed ($$kill)"; \
 	done
 
+# gpu-special-mutants — the faults of a special pipeline's key (ge_gpu.c s_selftest_special_fault, special_key) that need another case than
+# special-mixed, which plants the other ones itself: 1 leaves out that a render target is bound, 3 the highlight, 4 the edge clamp, 15 the
+# render scale, 20 takes the authentic image's state in the host twin's pass, and 22 makes them without the title's cache, whose file would
+# then hold nothing. `--special-fault` plants each into the selftest's own
+# binary, and its case must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
+gpu-special-mutants: $(GPU_COHERENCE_BIN)
+	$(NK_REQUIRE_POSIX_SHELL)
+	@for m in 1 3 4 15 20 22; do \
+		case $$m in \
+			1) args="--case rtt-1x-reads"; kill="rtt-1x-reads\]: CLUT32 read: guest pixel";; \
+			3) args="--case lighting"; kill="lighting/highlight-separate\]: FAIL";; \
+			4) args="--scale 2 --case uv-edge-clamp"; kill="uv-edge-clamp/[a-z-]*\]: scale=2 device pixel";; \
+			15) args="--scale 2 --case rtt-edge"; kill="rtt-edge\]: clamp linear: guest pixel";; \
+			20) args="--twin 1 --case twin-scene"; kill="twin-scene\]: FAIL the shown gradient is not full colour";; \
+			22) args="--pipeline-cache $(BUILD_DIR)/pipeline_cache_mutant --case special-cache"; kill="0 of [0-9]* pipelines were made with the title's cache";; \
+		esac; \
+		log=$(BUILD_DIR)/gpu_coherence_special_mutant$$m.log; \
+		$(GPU_COHERENCE_BIN) --special 2 --special-fault $$m $$args > $$log 2>&1; result=$$?; \
+		if test $$result -eq 77; then echo "special mutant $$m: SKIP (no Vulkan device)"; exit 77; fi; \
+		if test $$result -eq 0; then cat $$log; echo "special mutant $$m unexpectedly passed" >&2; exit 1; fi; \
+		if ! grep -Eq "$$kill" $$log; then cat $$log; echo "special mutant $$m failed for another reason" >&2; exit 1; fi; \
+		echo "gpu-special-mutants: mutant $$m killed ($$kill)"; \
+	done
+
 # gpu-snapsync-selftest — production-path regression for the explicit guest-VRAM
 # snapshot boundary. It proves ordinary presentation remains async, then verifies
 # target-scoped synchronization closes the generation gap and rejects unsafe geometry. It runs
@@ -2404,8 +2464,10 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 # the image the present showed.
 # gpu-ace-selftest - Ace Mode's texture filtering (src/rt/ace.h) on a real device: SR_ACE asks for
 # 16x before the device is made; through-mode draws keep the measured PSP sample points and get
-# no anisotropic sampler, a transformed linear draw gets one, a nearest one does not. Exit 77
-# (SKIP) without Vulkan or without anisotropic filtering.
+# no anisotropic sampler, a transformed linear draw gets one, a nearest one does not. With it a
+# slanted surface has to come out smoother, at 1x and in a second run at 2x: Mesa's software driver
+# filters it only at 2x, where the shader leaves the footprint to the driver, and the run at 1x names
+# that as a SKIP. Exit 77 (SKIP) without Vulkan or without anisotropic filtering.
 gpu-ace-selftest: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_ACE_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
@@ -2413,9 +2475,9 @@ gpu-ace-selftest: shader-verify $(RT_GE_O)
 		-o $(BUILD_DIR)/gpu_ace_selftest.exe \
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
-	@rc=0; $(BUILD_DIR)/gpu_ace_selftest.exe || rc=$$?; \
-	if [ $$rc -eq 77 ]; then echo "SKIP gpu-ace-selftest (exit 77; the reason is printed above)"; \
-	elif [ $$rc -ne 0 ]; then echo "FAIL gpu-ace-selftest (exit $$rc)"; exit $$rc; fi
+	@for scale in 1 2; do rc=0; $(BUILD_DIR)/gpu_ace_selftest.exe --scale $$scale || rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP gpu-ace-selftest scale $$scale (exit 77; the reason is printed above)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL gpu-ace-selftest scale $$scale (exit $$rc)"; exit $$rc; fi; done
 
 # tex-scale-selftest - texture scaling's CPU side (src/rt/gpu_sdl3vk/tex_scale.h): the C port of
 # xBRZ 1.9 (third_party/xbrz) against goldens from the pinned upstream C++ (xbrz_golden.cpp), the

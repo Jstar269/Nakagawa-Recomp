@@ -709,6 +709,11 @@ someone reached play. A stop names the message. If an older version ran and the 
 the page names that version and date, says where to get it and offers Report a problem.
 The report opens locally. Without a matching result the page says "No test for this copy on this version."
 
+On Android, when a replacement is ready, the notice and two choices come before the title. REPLACE AND
+PLAY gets focus. Down reaches PLAY INSTALLED if the installed build can run. The usual PLAY button waits
+for the first inbox check and stays off the page while the choice is there. If the app loses access to a
+picked disc, the page shows the full reason and CHOOSE A DISC IMAGE in place of build instructions.
+
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
@@ -1798,6 +1803,8 @@ and common path shapes, not every private detail. The card previews a limited li
 entries and reminds the user that GitHub issues are public. Creating the ZIP does not upload it. Its result line is `ready` when the report is written and `warning` when it
 could not be written or Python is missing, and the warning names what to run instead. On Android the page has neither
 the list nor the ZIP: a sentence, the log's last eight lines in a box, and COPY DETAILS (primary) and BACK.
+If the drive fills before the PC can unpack the report tool, the same page explains why there is no file
+and offers COPY DETAILS. The previous problem stays in the copied text.
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later
