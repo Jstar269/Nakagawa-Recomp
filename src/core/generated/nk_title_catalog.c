@@ -301,7 +301,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         NULL,
         0,
-        0U
+        0U,
+        32U
     },
     {
         "hst-ucus98701-v1",
@@ -327,7 +328,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         s_modules_title_1,
         3,
-        64U
+        64U,
+        32U
     },
     {
         "pspdev-phase5-v1",
@@ -353,7 +355,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         NULL,
         0,
-        0U
+        0U,
+        32U
     },
     {
         "showcase-breakout-v1",
@@ -379,7 +382,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         NULL,
         0,
-        0U
+        0U,
+        32U
     },
     {
         "showcase-scene-v1",
@@ -405,7 +409,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         NULL,
         0,
-        0U
+        0U,
+        32U
     },
     {
         "synthetic-allegrex-v1",
@@ -431,7 +436,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         s_modules_title_5,
         1,
-        0U
+        0U,
+        32U
     },
     {
         "synthetic-title2-v1",
@@ -457,7 +463,8 @@ const NkTitleEntry nk_title_catalog_entries[] = {
         false,
         s_modules_title_6,
         1,
-        0U
+        0U,
+        32U
     },
 };
 
