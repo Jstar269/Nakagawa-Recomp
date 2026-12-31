@@ -10849,6 +10849,25 @@ static bool player_report_is_next_path(const char *start, const char *at) {
            (!isalnum((unsigned char)at[-1]) || player_redact_after_escape(start, at));
 }
 
+/* Where the profile name at `name` ends, in a match that began at p (report_bundle._profile_name). A
+   bracket ends it, unless it opens in the name and the folder goes on to its next slash: "Taylor
+   (Morgan)\Desktop". A POSIX name can hold a backslash, a Windows one only a JSON escape's. */
+static const char *player_report_profile_name_end(const char *p, const char *name, bool posix) {
+    for (int brackets = 1;; --brackets) {
+        const char *cur = name;
+        bool opened = false;
+        while (!player_report_is_next_path(p, cur)) {
+            size_t escaped = posix ? 0u : player_report_match_escaped_char(cur);
+            if (brackets && *cur != '\0' && strchr("({[", *cur)) opened = true;
+            if (escaped == 0 && !player_report_is_profile_name_char(*cur, posix) &&
+                !(opened && *cur != '\0' && strchr("(){}[]", *cur)) &&
+                !player_report_is_apostrophe(cur)) break;
+            cur += escaped > 0 ? escaped : 1u;
+        }
+        if (!brackets || (cur > name && (*cur == '/' || (!posix && *cur == '\\')))) return cur;
+    }
+}
+
 /* Matches report_bundle._USERS_DIR at p (case-insensitive). */
 static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
     const char *cur = p;
@@ -10889,12 +10908,7 @@ static size_t player_report_match_users_dir(const char *p, bool *is_generic_out)
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     const char *name_start = cur;
-    while (!player_report_is_next_path(p, cur)) {
-        size_t escaped = player_report_match_escaped_char(cur);
-        if (escaped == 0 && !player_report_is_profile_name_char(*cur, false) &&
-            !player_report_is_apostrophe(cur)) break;
-        cur += escaped > 0 ? escaped : 1u;
-    }
+    cur = player_report_profile_name_end(p, name_start, false);
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -10923,9 +10937,7 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
         return 0;
     }
     const char *name_start = cur;
-    while (!player_report_is_next_path(p, cur) &&
-           (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur)))
-        ++cur;
+    cur = player_report_profile_name_end(p, name_start, true);
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -11061,7 +11073,7 @@ static size_t player_report_match_file_suffix(const char *p) {
 
 /* Where the outside path at p ends, its drive or server ending at `body`; the rule and its
    reasons are report_bundle._outside_path_end's. */
-static const char *player_report_outside_end(const char *p, const char *body) {
+static const char *player_report_outside_end(const char *start, const char *p, const char *body) {
     const char *end = body;
     while (*end) {
         /* The log may already have replaced a folder's name with an identity marker. */
@@ -11095,9 +11107,17 @@ static const char *player_report_outside_end(const char *p, const char *body) {
             ++doubled;
             continue;
         }
-        if ((*q == '"' && doubled > 0) ||
-            ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u)) end = line_end = q - 1;
+        if (player_report_match_escaped_char(q - 1) > 0) continue; /* "\\u00fc" in a folder's name */
+        if ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u) end = line_end = q - 1;
         break;
+    }
+    if (*end == '"') {
+        size_t run = 0;
+        while (end - run > p && end[-1 - (ptrdiff_t)run] == '\\') ++run;
+        /* In "D:\" the backslash is the drive's own, unless the quote before it is escaped too. Then
+           this is a drive without a folder, which is no path, and the end is before `body`. */
+        if (run % 2u == 1u && (doubled > 0 || run > 1u || end[-2] != ':' ||
+                               (p - start >= 2 && p[-1] == '"' && p[-2] == '\\'))) line_end = --end;
     }
     const char *file_end = NULL;
     for (const char *q = body; q < end; ++q) {
@@ -11132,11 +11152,14 @@ static void player_report_redact_home(const char *in, const char *home, char *ou
 
 /* "~" for the user folder that ends at `end`, and the space or "=" its match ends in: no folder name
    does, so it parts the folder from the next path. Without it, a share there would touch the "~" and
-   look like a JSON-escaped folder below it (users_dir in report_bundle.redact_text). */
+   look like a JSON-escaped folder below it. A backslash at the end belongs to an escaped quote
+   (users_dir in report_bundle.redact_text). */
 static bool player_report_append_home(char *out, size_t out_size, size_t *used, const char *end) {
-    const char shown[2] = {'~', end[-1]};
-    return player_report_buf_append(out, out_size, used, shown,
-                                    end[-1] == ' ' || end[-1] == '=' ? 2u : 1u);
+    size_t kept = end[-1] == ' ' || end[-1] == '=' ? 1u : 0u;
+    if (kept == 0)
+        while (end[-1 - (ptrdiff_t)kept] == '\\') ++kept;
+    return player_report_buf_append(out, out_size, used, "~", 1u) &&
+           player_report_buf_append(out, out_size, used, end - kept, kept);
 }
 
 static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
@@ -11244,7 +11267,12 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
                 p += shape_len;
                 continue;
             }
-            const char *end = player_report_outside_end(p, p + start_len);
+            const char *end = player_report_outside_end(in, p, p + start_len);
+            if (end < p + start_len) {
+                if (!player_report_buf_append(out, out_size, &used, p, start_len)) break;
+                p += start_len;
+                continue;
+            }
             if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
             p = end;
             continue;
