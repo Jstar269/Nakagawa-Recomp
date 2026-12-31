@@ -734,6 +734,7 @@ int main(int argc, char **argv) {{
         elf[84]=0xAA; elf[85]=0xBB; elf[86]=0xCC; elf[87]=0xDD;
         uint32_t entry = load_elf(elf, sizeof(elf));
         if (entry != 0x08000010u) return 20;
+        if (sr_loaded_end() != 0x08000018u) return 22;  /* Include the zero-filled tail. */
         if (g_mock_ram[0x08000010] != 0xAA || g_mock_ram[0x08000011] != 0xBB ||
             g_mock_ram[0x08000012] != 0xCC || g_mock_ram[0x08000013] != 0xDD) return 21;
         return 0;

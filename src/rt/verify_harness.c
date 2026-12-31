@@ -59,7 +59,7 @@ void sr_yield(CpuState *s) {
     atomic_store(&sr_timeslice, (int_least32_t)s_slice);
 }
 
-#define ARENA_SIZE 0x0c000000u   /* the runtime arena: guest physical [0, 0x0c000000) */
+#define ARENA_SIZE SR_GUEST_ARENA_SIZE
 
 static const char *s_selftest_corrupt;
 

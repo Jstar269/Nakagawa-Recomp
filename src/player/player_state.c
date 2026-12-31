@@ -7222,6 +7222,21 @@ uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_m
     return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 
+uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work) {
+    const GameRecord *game = &work->game;
+    NkTitleEntrySnapshot title = {0};
+    char folder[NK_MAX_PATH];
+    const char *root = work->has_package_root ? work->package_root :
+        (nk_platform_get_app_data_dir(folder, sizeof folder) ? folder : NULL);
+    bool found = game->is_experimental
+        ? nk_title_manifest_read_package_title_for_display(root, game->disc_id,
+              game->enhancement_package_id, game->title_id, SR_CPUSTATE_ABI_VERSION, &title, NULL, 0)
+        : nk_title_catalog_find_by_disc_id(game->disc_id, &title);
+    uint32_t size = NK_GUEST_MEMORY_ARENA_SIZE(title.entry.ram_mib);
+    if (found) nk_title_catalog_snapshot_release(&title);
+    return size;
+}
+
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
     if (!work) return NULL;
     return achievements_block_reason(achievements_game_moved(&work->game),

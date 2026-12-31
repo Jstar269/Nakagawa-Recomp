@@ -628,12 +628,10 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
 #endif
         if (p_type == 1 && p_filesz) /* PT_LOAD */
             sr_load_segment(p_vaddr, elf + p_off, p_filesz);
-#ifdef SR_LITE_COMPACT_MEMORY
         /* A zero-filled tail occupies RAM even though no bytes were copied. */
         uint32_t memsz = rd32(ph + 20);
         if (p_type == 1 && memsz && p_vaddr + memsz > sr_loaded_end())
             sr_loaded_end_set(p_vaddr + memsz);
-#endif
     }
     return start;
 }
@@ -790,7 +788,8 @@ static int sr_driver_seed_boot_arguments(CpuState *state) {
     uint32_t argp = sp - rounded;
     /* sched_start_thread copies this temporary source block onto the entry
        thread's own stack before guest code runs; keep boot args off the heap. */
-    if (argp == 0u || !sr_guest_span_writable(argp, arglen)) {
+    if (argp == 0u || (SR_GAME_RAM_MIB > 32 && argp < sr_loaded_end()) ||
+        !sr_guest_span_writable(argp, arglen)) {
         fprintf(stderr, "SR_BOOT_PATH could not be placed in guest memory\n");
         return 0;
     }
@@ -805,12 +804,11 @@ static int sr_driver_seed_boot_arguments(CpuState *state) {
 static int sr_driver_seed_loadexec_arguments(CpuState *state,
                                             const SrLoadExecRequest *request,
                                             uint32_t entry, uint32_t gp) {
-    /* LoadExec arguments are copied into a bounded guest staging span above the
-     * modeled user partition. sched_run then applies the normal thread argument
-     * copy to the new root stack, keeping the host request buffer out of guest state. */
-    const uint32_t arg_base = 0x0bff0000u;
+    /* Extended games use the boot staging area below the initial stack. */
+    const uint32_t arg_base = SR_GAME_RAM_MIB == 32 ? 0x0bff0000u : SR_USER_RAM_END - 0x110000u;
     if (!state || !request || request->arglen > 0x10000u ||
         (request->arglen && (!request->args ||
+         (SR_GAME_RAM_MIB > 32 && arg_base < sr_loaded_end()) ||
          !sr_guest_span_writable(arg_base, request->arglen)))) {
         fprintf(stderr, "LOAD_EXEC_ARGUMENT_STAGE_REFUSED: argument block is outside the "
                         "bounded guest staging span\n");
@@ -820,7 +818,7 @@ static int sr_driver_seed_loadexec_arguments(CpuState *state,
         memcpy(SR_HOST(arg_base), request->args, request->arglen);
     state->pc = entry;
     state->r[28] = gp;
-    state->r[29] = 0x09f00000u;
+    state->r[29] = SR_USER_RAM_END - 0x100000u;
     state->r[4] = request->arglen;
     state->r[5] = request->arglen ? arg_base : 0u;
     return 1;
@@ -1065,7 +1063,7 @@ have_image:;
      * reference runner, src/ref/run_elf.cpp, starts the same way). */
     s.r[31] = SR_HOST_RETURN_PC;
     seed_from_init(ref_trace, &s);
-    if (s.r[29] == 0) s.r[29] = 0x09F00000;   /* default stack: top of user RAM (0x08000000..0x0BFFFFFF); was 0x00400000 (kernel driver region — wrong) */
+    if (s.r[29] == 0) s.r[29] = SR_USER_RAM_END - 0x100000u;
     s.pc = entry;
     if (!sr_driver_seed_boot_arguments(&s)) return 2;
 

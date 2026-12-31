@@ -487,6 +487,17 @@ static void test_refusals(void) {
     char detail[256];
     NkStateFile f;
 
+    /* The normal and extended PSP profiles have equal backing, but different stacks. */
+    NkStateExporter ram = {NKSTATE_PAGES_TAG, "guest memory", 64u, buf_save, never_load, g_seg_a};
+    NkStateBuf saved = make_image(&self, &ram, 1u);
+    NkStateExpect other = {&self, 1, &ram, 1u};
+    for (unsigned i = 0; i < 2; i++) {
+        ram.version = i ? 76u : 1u;
+        CHECK(nkstate_parse(saved.data, saved.len, &other, &f, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_VERSION && strstr(detail, "guest RAM size mismatch"),
+              "wrong RAM profile: %s", detail);
+    }
+    nkstate_buf_free(&saved);
     CHECK(NKSTATE_HEADER_SIZE == OFF_TABLE, "header size %u", NKSTATE_HEADER_SIZE);
     {
         NkStateStatus st = nkstate_parse(good.data, good.len, &expect, &f, detail, sizeof detail);

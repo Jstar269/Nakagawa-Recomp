@@ -189,14 +189,14 @@ static int sched_status_is_negative(int32_t status) {
     return status < 0;
 }
 
-/* Thread stacks come out of the PSP user partition [0x08800000, 0x0a000000), as on a PSP,
+/* Thread stacks come out of the user partition [0x08800000, SR_USER_RAM_END),
  * descending from its top. The runtime's own guest-visible stacks (the VBLANK interrupt
  * stack below and the nested host->guest frames, nested_frames.h) live in kernel RAM below
  * the volatile partition, so none of the user partition is withheld from the game: a
  * fixed 21 MB request that fits on a PSP fits here too; an arena ending 1.06 MiB early, at
  * 0x09ef0000, would refuse it. */
 #define SR_STACK_ARENA_FLOOR 0x08800000u
-#define SR_STACK_ARENA_CEIL  0x0a000000u
+#define SR_STACK_ARENA_CEIL  SR_USER_RAM_END
 /* Dedicated VBLANK interrupt stack reservation (Issue #98 / PORTING.md Section C-6).
  * 64 KiB region [0x082f0000, 0x08300000) in kernel RAM, directly below the nested
  * host->guest frame region and outside the thread-stack arena, so thread stack
@@ -910,7 +910,7 @@ static int stack_range_alloc(uint32_t size, uint32_t *base_out) {
         StackRange *range = &s_stack_free[i];
         if (range->size < size) continue;
         uint32_t base = range->base + range->size - size;
-#ifdef SR_LITE_COMPACT_MEMORY
+#if defined(SR_LITE_COMPACT_MEMORY) || SR_GAME_RAM_MIB > 32
         /* The ELF can fill the stack arena before the HLE partition exists. */
         if ((base & ~0xfffu) < sr_loaded_end()) return 0;
 #endif
@@ -1035,7 +1035,7 @@ int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t c
         if (end <= range->base || end - range->base < size) continue;
         uint32_t base = (end - size) & ~(align - 1u);
         if (base < range->base) continue;
-#ifdef SR_LITE_COMPACT_MEMORY
+#if defined(SR_LITE_COMPACT_MEMORY) || SR_GAME_RAM_MIB > 32
         if ((base & ~0xfffu) < sr_loaded_end()) return 0;
 #endif
         if (s_stack_range_refusal && s_stack_range_refusal(base, base + size)) return 0;
@@ -4641,24 +4641,13 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     if (arglen != 0u) {
         uint32_t rounded = (arglen + 15u) & ~15u;
         uint32_t stack_base = t->stack_base;
-#ifndef SR_LITE_COMPACT_MEMORY
-        uint32_t src_phys = SR_PHYS(argp);
-#endif
         /* The block sits directly under the k0 block: argv = stack + size - 0x100 - round16(len)
          * (the "Argument length" cells: stack+0x6f0 for 1..8 bytes on a 0x800 stack, +0x6b0 for 80,
          * +0x100 for 0x600). */
         uint32_t dst = t->k0_init - rounded;
-#ifdef SR_LITE_COMPACT_MEMORY
         int size_ok = rounded >= arglen && rounded <= t->sp_init;
         int src_ok = size_ok && sr_inrange_n(argp, arglen);
         int dst_ok = size_ok && dst >= stack_base && sr_inrange_n(dst, rounded);
-#else
-        uint32_t dst_phys = SR_PHYS(dst);
-        int size_ok = arglen <= 0x0c000000u && rounded >= arglen && rounded <= t->sp_init;
-        int src_ok = size_ok && src_phys < 0x0c000000u && arglen <= 0x0c000000u - src_phys;
-        int dst_ok = size_ok && dst >= stack_base && dst_phys < 0x0c000000u &&
-                     rounded <= 0x0c000000u - dst_phys;
-#endif
         /* sr_guest_memmove copies the bytes scalar loads at argp return, through a swizzled
          * VRAM view as well, after a pending GE write to VRAM lands, and handles the uncommon
          * case where a restarted thread passes an argument block already on its own stack. */

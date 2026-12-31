@@ -178,9 +178,27 @@ the game loads it by (`guest_path`), and its placement:
 - a fixed `load_address` (the default placement): the runtime reserves exactly
   that range and fails closed if it is occupied.
 
+The main image must fit in the package's user memory. The build checks the
+selected ELF's load spans and the disc. It counts zero-filled data, including
+sizes supplied by a PSP header when the loader uses one.
+
+| RAM | Exclusive end | Selection |
+| --- | --- | --- |
+| 32 MiB | `0x0a000000` | Default. The flat runtime keeps its 64 MiB backing. |
+| 64 MiB | `0x0c000000` | `MEMSIZE=1`, an image past the default end, NPJB40001 through NPJB40003, or ULJM05170 HD |
+| 76 MiB | `0x0cc00000` | ULJM05277 HD and ULJM05353 HD only |
+
+The three ULJM editions need the matching HD signature in `UMD_DATA.BIN`.
+That match takes priority over the image size and `MEMSIZE`. The HD list and
+the full extended limits follow [PPSSPP](https://github.com/hrydgard/ppsspp/blob/4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc/Core/HDRemaster.cpp).
+The amount a real PSP gives an extended game remains unmeasured. Lite requires 32 MiB.
+
+Extended packages record `executable.ram_mib`. The player sizes the shared arena
+from the package. Direct saves identify the partition in the `PAGE` version
+(1 for the default, 64 or 76 otherwise) and check the arena page count.
+
 No memory is reserved for modules at build time and no two modules need to fit
-at once. A main image must lie inside user memory (below `0x0a000000`); whatever
-it and the game's own allocations leave is what the guest allocator has to give,
+at once. Whatever the image and the game's own allocations leave is what the guest allocator has to give,
 and a module load that finds no room fails at run time with
 `SCE_KERNEL_ERROR_NO_MEMORY` and a `GUEST_MODULE_LOAD_NO_MEMORY` line. Thread stacks
 come out of the same user partition, from its top, as on a PSP, and the free
@@ -509,7 +527,7 @@ out of a statically reserved 1 MiB region, now `[0x08300000, 0x08400000)` at the
 kernel RAM, directly below the volatile partition. It first sat at `[0x09f00000, 0x0a000000)`,
 the top of the PSP user partition, which withheld that memory from the game: a title whose
 fixed-size block fits on a PSP was refused. Static assertions in `src/rt/sched.c` keep the
-region below the thread-stack arena (the user partition, `[0x08800000, 0x0a000000)`), and a
+region below the thread-stack arena (by default, `[0x08800000, 0x0a000000)`), and a
 partition based below kernel RAM ends at the runtime's stacks, so the exclusion is
 structural. Frames carry address-keyed guard bands, a deterministic
 maximum nesting depth, fail-closed refusal on exhaustion, and reclaim on both nonlocal
@@ -533,7 +551,7 @@ frame, which fell inside the active thread-stack allocator range `[SR_STACK_AREN
 This has been retired: a dedicated 64 KiB region `[0x082f0000, 0x08300000)` (`SR_VBLANK_STACK_BASE` to
 `SR_VBLANK_STACK_TOP`) in kernel RAM is now structurally reserved directly below the nested
 host->guest frame region (`SR_NESTED_FRAME_BASE`) and below the thread-stack arena, which is the PSP
-user partition `[0x08800000, 0x0a000000)`, so thread stacks allocated downwards cannot hand out,
+user partition (by default, `[0x08800000, 0x0a000000)`), so thread stacks allocated downwards cannot hand out,
 overlap, or collide with the VBLANK interrupt stack. (It first sat at `[0x09ef0000, 0x09f00000)`, inside
 the user partition, until that range was given back to the game.)
 `test_nested_frame_region_is_reserved_from_thread_stacks()` asserts the structural and empirical

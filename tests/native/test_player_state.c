@@ -10336,6 +10336,39 @@ static bool generic_import_count_other_entry(const char *name, bool is_dir, void
     return true;
 }
 
+/* #6282: the channel must follow the package even for two editions of one disc ID. */
+static void test_guest_arena_size(void) {
+    static PlayerLaunchWork work;
+    const char *disc = "ULJM05277", *title = "experimental-uljm05277";
+    char root[NK_MAX_PATH], manifest[1024];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(nk_shared_path_join(work.package_root, sizeof work.package_root, root, "ram",
+                               nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
+                               NK_SHARED_PATH_REQUIRE_FIT));
+    work.has_package_root = work.game.is_experimental = true;
+    snprintf(work.game.disc_id, sizeof work.game.disc_id, "%s", disc);
+    snprintf(work.game.title_id, sizeof work.game.title_id, "%s", title);
+    for (int hd = 0; hd <= 1; hd++) {
+        snprintf(manifest, sizeof manifest,
+            "{\"schema_version\":1,\"id\":\"%s\",\"display_name\":\"RAM\",\"kind\":\"retail\","
+            "\"disc\":{\"id\":\"%s\",\"region\":\"JP\",\"revision_policy\":\"exact-disc-id\"},"
+            "\"executable\":{%s\"base\":142622720,\"entry\":142622976,"
+            "\"bss_metadata_source\":\"none\",\"extra_executable_spans\":[]},\"modules\":[],"
+            "\"filesystem\":{\"data_root\":\"\",\"memory_stick_root\":\"savedata\","
+            "\"device_prefixes\":[\"disc0:\",\"ms0:\"]},\"hle_profile\":\"generic\","
+            "\"feature_requirements\":[],\"verification_profile\":\"experimental-unverified\"}",
+            title, disc, hd ? "\"ram_mib\":76," : "");
+        g_fixture_launch_manifest = manifest;
+        g_fixture_guest_entry = g_fixture_run_entry = 142622976u;
+        write_runtime_package_fixture(work.package_root, disc, title, SR_CPUSTATE_ABI_VERSION,
+                                      "experimental-uljm05277.exe", FIXTURE_SHA256, NULL);
+        g_fixture_launch_manifest = NULL;
+        g_fixture_guest_entry = g_fixture_run_entry = 0;
+        assert(player_launch_guest_arena_size(&work) == (hd ? 0x0cc00000u : 0x0c000000u));
+        assert(nk_platform_remove_tree(work.package_root, NULL));
+    }
+}
+
 static void test_android_generic_package_uses_its_build_manifest(void) {
     const char *disc = "ULUS99998", *title = "experimental-ulus99998";
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
@@ -62944,6 +62977,7 @@ static int run_player_state_test(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {
         native_test_create_root("android-generic-import");
         native_test_isolate_user_data_roots();
+        test_guest_arena_size();
         test_android_generic_package_uses_its_build_manifest();
         test_android_inbox_copy();
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
@@ -63305,6 +63339,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_android_exported_file_name_lengths();
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
+    test_guest_arena_size();
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();

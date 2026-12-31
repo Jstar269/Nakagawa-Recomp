@@ -4094,14 +4094,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         platform = (REPO_ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         recomp = (REPO_ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
         gui = (REPO_ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
-        platform_size = re.search(r"#define NK_GUEST_MEMORY_ARENA_SIZE (0x[0-9a-fA-F]+)u", platform)
-        runtime_size = re.search(r"#define SR_GUEST_ARENA_SIZE (0x[0-9a-fA-F]+)u", recomp)
-        self.assertIsNotNone(platform_size)
-        self.assertIsNotNone(runtime_size)
-        assert platform_size is not None and runtime_size is not None
-        self.assertEqual(int(platform_size.group(1), 16), int(runtime_size.group(1), 16))
-        self.assertIn("_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE,", gui)
-        self.assertIn("NK_GUEST_MEMORY_ARENA_SIZE)) {", main)
+        self.assertIn("NK_GUEST_MEMORY_ARENA_SIZE(mib) ((mib) == 76 ? 0x0cc00000u : 0x0c000000u)", platform)
+        self.assertIn("#define SR_GUEST_ARENA_SIZE SR_GUEST_RAM_END", recomp)
+        self.assertIn("_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE(SR_GAME_RAM_MIB),", gui)
+        self.assertIn("player_launch_guest_arena_size(work))) {", main)
+        self.assertIn("guest_memory_channel.arena_size - NK_ACH_PSP_MAP_GUEST_START", main)
         self.assertNotIn("0x0c000000u", main)
 
     def test_achievement_game_end_drops_and_wipes_in_the_player(self) -> None:

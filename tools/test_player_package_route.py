@@ -3620,7 +3620,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
             (
                 "outside-ram",
                 build_plain_mips_elf(
-                    e_type=2, vaddr=0x0A000000, memsz=4, entry=0x0A000000
+                    e_type=2, vaddr=0x0C000000, memsz=4, entry=0x0C000000
                 ),
                 "FIXED_ADDRESS_EXECUTABLE_OUTSIDE_GUEST_RAM",
                 "This fixed-address executable loads outside guest user RAM. "

@@ -209,7 +209,7 @@ class TestSpanHelperWiring(unittest.TestCase):
     def test_prefix_helper_is_present_and_overflow_safe(self):
         body = _body(RECOMP_H, "sr_guest_span_prefix")
         self.assertIn("SR_PHYS(addr)", body)
-        self.assertIn("0x0c000000u - phys", body)
+        self.assertIn("SR_GUEST_RAM_END - phys", body)
         self.assertNotRegex(body, r"addr\s*\+\s*size")
         self.assertIn("sr_guest_span_prefix(ARENA_END - 16u, 17u)", SELFTEST_C.read_text(encoding="utf-8"))
 
@@ -229,7 +229,9 @@ class TestSpanHelperWiring(unittest.TestCase):
         # sr_inrange_n is the source of truth for the arena end; the selftest's
         # ARENA_END must match it so the fuzz validates against the right bound.
         body = _body(RECOMP_H, "sr_inrange_n")
-        self.assertIn("0x0c000000", body)
+        self.assertIn("SR_GUEST_RAM_END - phys", body)
+        self.assertIn("#define SR_GUEST_RAM_END (SR_RAM_BASE + SR_GUEST_RAM_SIZE)", RECOMP_H)
+        self.assertIn("SR_GAME_RAM_MIB == 76 ? 0x04c00000u : 0x04000000u", RECOMP_H)
         selftest = SELFTEST_C.read_text(encoding="utf-8")
         self.assertIn("ARENA_END 0x0c000000", selftest)
 

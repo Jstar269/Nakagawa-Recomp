@@ -56,6 +56,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #define HLE_BUILD_ROOT SR_SELFTEST_BUILD_ROOT
 
 #include "ge_shared.h"
+#include "nkstate.h"
 #include "ge_thread.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
@@ -115763,6 +115764,59 @@ static void test_ge_suite_on_the_ge_thread(void) {
                 s_failures - before);
 }
 
+/* PSP-THREAD-K0-001 and PSP-KERNEL-PARTITION-001 give the placement rules.
+ * The extended limits are compatibility profiles (#6278, #6282), not PSP measurements. */
+static void test_memory_profile(uint32_t mib, uint32_t image_end) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t top = 0x08000000u + (mib << 20);
+    const uint32_t end = mib == 76 ? 0x0cc00000u : 0x0c000000u;
+    expect(NKSTATE_PAGES_VERSION == (mib == 32 ? 1u : mib), "save identifies the partition");
+    expect(SR_GUEST_ARENA_SIZE == end, "the flat arena holds the selected RAM");
+    expect(sr_inrange(end - 1) && !sr_inrange(end), "last byte only");
+    expect(sr_inrange_n(end - 4, 4) && !sr_inrange_n(end - 3, 4), "whole word only");
+    expect(sr_guest_span_prefix(end - 1, 4) == 1 && !sr_guest_span_prefix(end, 1), "span prefix");
+    if (s_failures) return;
+    MEM_W8(end - 1, 0x5a);
+    expect(MEM_R8(end - 1) == 0x5a, "the guest reads back its last byte");
+    NkStateBuf pages = {0};
+    char detail[192];
+    expect(nkstate_pages_save(g_mem_base, end, &pages, detail, sizeof detail) == NKSTATE_OK,
+           "save the selected arena");
+    MEM_W8(end - 1, 0x33);
+    const size_t other = mib == 76 ? 0x0c000000u : 0x0cc00000u;
+    expect(nkstate_pages_load(g_mem_base, other, pages.data, pages.len, detail, sizeof detail) ==
+           NKSTATE_SEGMENT_PAYLOAD && strstr(detail, "arena") && MEM_R8(end - 1) == 0x33,
+           "reject another arena size by name before restoring any bytes");
+    expect(nkstate_pages_load(g_mem_base, end, pages.data, pages.len, detail, sizeof detail) ==
+           NKSTATE_OK && MEM_R8(end - 1) == 0x5a, "restore the last byte");
+    nkstate_buf_free(&pages);
+
+    reset_fixture();
+    s_fixture_loaded_end = image_end;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t base = (image_end + 4095u) & ~4095u;
+    CpuState cpu = {0};
+    expect(sr_syscall(&cpu, 0xacbd88cau) == top - 0x08800000u, "partition size");
+    if (s_failures) return;
+    MEM_W8(image_end - 1, 0x55);
+    if (mib > 32) {
+        expect(!sched_create_thread(0x08804000u, 32, top - base + 4096), "image blocks a stack");
+        expect(pp_alloc(1, top - base + 4096, 0) == 0x800200d9u, "image blocks High");
+    }
+    expect(pp_head(pp_alloc(0, 256, 0)) == base, "Low starts above the image");
+    expect(pp_head(pp_alloc(1, 256, 0)) == top - 256, "High ends at the partition top");
+    MEM_W8(top - 1, 0x77);
+    uint32_t uid = sched_create_thread(0x08804000u, 32, 0x4000u);
+    expect(uid && sched_start_thread(uid, 1u, top - 1) == 0, "start with a high argument");
+    TCB *thread = tcb_by_uid(uid);
+    expect(thread && thread->argp < top - 256 && MEM_R8(thread->argp) == 0x77, "copy to the stack");
+    expect(sched_guest_stack_floor() == top - 0x4100u, "the stack sits below High");
+    expect(sr_syscall(&cpu, 0xa291f107u) == top - 0x4200u - base, "free space excludes both");
+    expect(!sched_create_thread(0x08804000u, 32, top - base), "a stack cannot cover the image");
+    expect(MEM_R8(image_end - 1) == 0x55, "the image survived");
+}
+
 static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--psp-oracle") == 0)
         return run_psp_oracle(argc, argv);
@@ -115803,6 +115857,12 @@ static int hle_selftest_main(int argc, char **argv) {
     expect(sr_coro_current() == s_sched_coro,
            "the adopted scheduler coroutine is the one currently running");
 
+    if (argc == 4 && strcmp(argv[1], "--memory-profile") == 0) {
+        test_memory_profile(atoi(argv[2]), strtoul(argv[3], NULL, 16));
+        fprintf(stderr, "memory-profile: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strncmp(argv[1], TEXDUMP_STOP_CHILD, strlen(TEXDUMP_STOP_CHILD)) == 0) {
         int rc = run_texdump_stop_child(argv[1] + strlen(TEXDUMP_STOP_CHILD));
         free(g_mem_base);

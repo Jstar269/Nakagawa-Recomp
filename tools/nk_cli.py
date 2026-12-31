@@ -113,6 +113,8 @@ from nk_core.iso_inspect import (  # noqa: E402
     decrypted_module_dir,
     encrypted_executable_message,
     inspect_compatibility_preflight,
+    disc_ram_mib,
+    package_ram_mib,
     plan_guest_module_layout,
     read_guest_module_interface,
     disc_module_host_names,
@@ -1210,7 +1212,7 @@ def _disc_module_name_ok(name: str) -> bool:
 
 def _declare_experimental_disc_modules(
     iso_path: Path, user_root: Path, disc_id: str, candidates: list[dict],
-    selected_elf: Path, module_report: dict,
+    selected_elf: Path, module_report: dict, *, minimum_mib: int | None = None,
 ) -> tuple[list[dict], list[dict], Path | None]:
     """Plan the guest modules an experimental title loads from its own disc (#308).
 
@@ -1316,7 +1318,9 @@ def _declare_experimental_disc_modules(
             )
             for candidate, _source, _folder_copy in module_sources
         ]
-        bindings, deferred = plan_guest_module_layout(selected_elf, module_inputs)
+        bindings, deferred = plan_guest_module_layout(
+            selected_elf, module_inputs, minimum_mib=minimum_mib or disc_ram_mib(iso_path),
+        )
         deferred = kernel_left_out + deferred
     except BaseException as exc:
         _remove_module_stage(module_dir)
@@ -1351,7 +1355,8 @@ _EXPERIMENTAL_MODULE_UNSUPPORTED_SENTENCE = (
 
 def _experimental_build_modules(
     iso_path: Path, user_root: Path, disc_id: str, selected: str,
-    selected_elf: Path, profile_path: Path, preflight: dict, *, keep_profile: bool = False,
+    selected_elf: Path, profile_path: Path, preflight: dict, *, minimum_mib: int | None = None,
+    keep_profile: bool = False,
 ) -> dict:
     """Declare an experimental title's own disc modules for the player's build.
 
@@ -1366,7 +1371,7 @@ def _experimental_build_modules(
         candidates = _discover_iso_module_candidates(iso_path, selected)
         bindings, deferred, staged = _declare_experimental_disc_modules(
             iso_path, user_root, disc_id, candidates, selected_elf,
-            preflight.get("module_decryption") or {},
+            preflight.get("module_decryption") or {}, minimum_mib=minimum_mib,
         )
     except ExperimentalModuleIntakeError as exc:
         raise ExperimentalProfileBuildError(
@@ -4348,21 +4353,6 @@ def _package_extract(st):
     )
     if expected_hash and actual_hash != expected_hash:
         raise PackageBuildError("Selected executable SHA-256 differs from the experimental profile; re-import the ISO before rebuilding.")
-    if entry.get("is_experimental") and not manifest.get("modules"):
-        # A profile that declares no guest modules gets the disc's own: the
-        # modules the game loads from its disc are translated like the main
-        # executable, so their module_start runs as guest code (#299, #308).
-        manifest = _experimental_build_modules(
-            iso_path, user_root, disc_id, manifest_selected, elf_path,
-            manifest_source, preflight, keep_profile=_android_export_build(args),
-        )
-
-    manifest_cache_path = cache_dir / "manifest.json"
-    if manifest_source == manifest_cache_path:
-        manifest_cache_path = cache_dir / "manifest-source.json"
-    canonical = title_manifest.canonical_json(manifest).encode("utf-8") + b"\n"
-    _write_private_file(manifest_cache_path, canonical)
-
     psp_header = args.psp_header.expanduser().resolve(strict=True) if args.psp_header else None
     cached_header = None
     if psp_header is not None:
@@ -4375,6 +4365,27 @@ def _package_extract(st):
         cached_header = _disc_psp_header(
             iso_path, manifest, manifest_selected, cache_dir / "selected.psp"
         )
+    ram_mib = package_ram_mib(iso_path, elf_path, manifest["executable"]["base"], cached_header)
+    if entry.get("is_experimental") and not manifest.get("modules"):
+        # A profile that declares no guest modules gets the disc's own: the
+        # modules the game loads from its disc are translated like the main
+        # executable, so their module_start runs as guest code (#299, #308).
+        manifest = _experimental_build_modules(
+            iso_path, user_root, disc_id, manifest_selected, elf_path,
+            manifest_source, preflight, minimum_mib=ram_mib, keep_profile=_android_export_build(args),
+        )
+
+    # An old profile or another edition with the same disc ID may name different RAM.
+    executable = manifest["executable"]
+    executable.pop("ram_mib", None)
+    if ram_mib > 32:
+        executable["ram_mib"] = ram_mib
+    manifest_cache_path = cache_dir / "manifest.json"
+    if manifest_source == manifest_cache_path:
+        manifest_cache_path = cache_dir / "manifest-source.json"
+    canonical = title_manifest.canonical_json(manifest).encode("utf-8") + b"\n"
+    _write_private_file(manifest_cache_path, canonical)
+
     module_dir = _copy_optional_modules(
         iso_path,
         manifest,
@@ -5900,7 +5911,7 @@ def _run_n3ds_export(st: Any) -> int:
     reporter, disc_id = st.reporter, st.disc_id
     names = plain_names.PlainNames(kept_for=n3ds_export.work_root(st.user_root, disc_id))
     toolchain = _n3ds_make_safe_toolchain(st.n3ds_toolchain, names)
-    n3ds_export.require_psp_ram(st.iso_path)
+    n3ds_export.require_psp_ram(st.iso_path, st.manifest.get("executable", {}).get("ram_mib", 32))
     # Asked before the long build, and again with the finished files.
     _n3ds_export_folder(st, Path(st.iso_path).stat().st_size)
     work = _n3ds_work_folder(st.user_root, disc_id, names)

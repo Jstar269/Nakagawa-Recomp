@@ -5971,6 +5971,7 @@ void player_app_close_achievements_sign_out(PlayerApp *app);
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work);
 /* The status line's two kinds (#5729): what the current start says (NULL: nothing any more), and
  * the line to show, which is the start's while it has one and the account's otherwise. */
 void player_app_set_achievements_start_status(PlayerApp *app, const char *text);

@@ -10738,7 +10738,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
                                  (unsigned long long)nonce);
     if (written <= 0 || (size_t)written >= sizeof channel_name ||
         !nk_platform_guest_memory_channel_create(&run->guest_memory_channel, channel_name,
-                                                  NK_GUEST_MEMORY_ARENA_SIZE)) {
+                                                  player_launch_guest_arena_size(work))) {
         player_app_set_achievements_start_status(
             &run->app, "The local guest-memory channel is unavailable; achievements are off for this run.");
         return;
@@ -10748,7 +10748,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     NkAchMemory memory = {
         run->guest_memory_channel.arena + NK_ACH_PSP_MAP_GUEST_START,
         NK_ACH_PSP_MAP_GUEST_START,
-        NK_ACH_PSP_MAP_GUEST_SIZE,
+        (uint32_t)run->guest_memory_channel.arena_size - NK_ACH_PSP_MAP_GUEST_START,
     };
     nk_ach_set_memory(run->achievements, &memory);
     if (!nk_ach_begin_load_game(run->achievements, hash)) {

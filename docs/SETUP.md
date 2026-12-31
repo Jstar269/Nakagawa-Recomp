@@ -2326,7 +2326,7 @@ The other cheats in the file still run.
 | A form above with digits set where it shows zeros, a value wider than the form holds, a count of 0 | the reference gives it no single meaning, so none is chosen |
 | The `0x6` pointer lines `0x1ooooooo` (copy) and `0x9ooooooo` (several addresses), and a `0x6` with a base offset | not supported |
 | A condition that guards no line, runs past the end of its cheat or ends inside a two-line code | half a code would run |
-| An address outside user memory (`0x08800000` up to `0x0C000000`), or a span that leaves it | cheats write the game's memory, never the kernel's, VRAM or anything past the end |
+| An address outside user memory, or a span that leaves it | The player checks `[0x08800000, 0x0C000000)`. The runtime extends this to `[0x08800000, 0x0CC00000)` for a 76 MiB package. |
 | In a game whose image is loaded at address 0: an address outside the game's image | where that memory is in such a run is not known ([where an address is](#cheats-cwcheat-files)) |
 | A cheat that could write more than 1 MiB in one VBLANK | it cannot be put back if it has to be held |
 | A cheat that does not fit what the file's cheats may do in one VBLANK together: 16,384 writes, 1 MiB written and 16,384 codes, handed out in file order | the cheats run between two frames of the game, so their time is the game's; a file that asked for more used to stall the game without a word. Turn another cheat off to use the refused one |

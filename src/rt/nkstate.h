@@ -239,7 +239,9 @@ NkStateStatus nkstate_mem_load(const NkStateMemRegion *regions, uint32_t count,
  * either miss a write or carry the arena whole. Layout: u32 page size, u32 pages in the arena, u32
  * pages held; then per held page, ascending, u32 page index and its bytes. */
 #define NKSTATE_PAGES_TAG "PAGE"
-#define NKSTATE_PAGES_VERSION 1u
+/* Keep legacy PAGE records. The two larger partitions cannot share stack
+ * or allocator state, even where the backing arena has the same size. */
+#define NKSTATE_PAGES_VERSION (SR_GAME_RAM_MIB == 32 ? 1u : SR_GAME_RAM_MIB)
 #define NKSTATE_PAGE_BYTES 4096u
 
 NkStateStatus nkstate_pages_save(const uint8_t *arena, size_t size, NkStateBuf *out,

@@ -154,7 +154,7 @@ def _run(argv: list[str]) -> str:
 class Runtime:
     """The runtime objects every fixture of this module links, built once."""
 
-    def __init__(self, work: Path):
+    def __init__(self, work: Path, *, ram_mib: int = 32):
         assert GCC is not None
         self.work = work
         _run([sys.executable, str(ROOT / "tools" / "title_runtime_config.py"),
@@ -162,6 +162,8 @@ class Runtime:
         (work / "pair_harness.c").write_text(HARNESS, encoding="ascii")
         self.flags = [GCC, "-std=gnu11", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-DSR_INSTRUCTION_TRACE",
                       "-I", str(ROOT / "src" / "rt"), "-I", str(work)]
+        if ram_mib != 32:
+            self.flags.append(f"-DSR_GAME_RAM_MIB={ram_mib}")
         sources = [ROOT / "src" / "rt" / name for name in RUNTIME_UNITS]
         sources += [ROOT / "src" / "core" / "nk_shared_helpers.c", work / "pair_harness.c"]
         self.objects = self.compile(sources, work, ["-O1", "-DSR_GATE_BUILD"])

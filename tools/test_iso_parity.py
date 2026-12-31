@@ -202,17 +202,18 @@ def create_test_iso(
 def create_test_iso_with_executables(
     path: Path, eboot: bytes, boot: bytes | None = None,
     disc_id: str = "TEST00001", title: str = "Test Game",
-    *, version: str = "1.00",
+    *, version: str = "1.00", sfo: bytes | None = None, umd: bytes = b"",
 ) -> None:
     """Add synthetic SYSDIR executables to the source-owned ISO fixture."""
-    create_test_iso(path, disc_id=disc_id, title=title, version=version)
+    sfo = sfo or build_param_sfo(disc_id, title, version)
+    create_test_iso(path, disc_id=disc_id, title=title, version=version, sfo_bytes=sfo)
     sector_size = 2048
     data = bytearray(path.read_bytes())
     game_lba, sysdir_lba, eboot_lba, boot_lba = 34, 35, 36, 37
     game_entries = (
         _dir_record(bytes([0]), game_lba, sector_size, True)
         + _dir_record(bytes([1]), 33, sector_size, True)
-        + _dir_record(b"PARAM.SFO;1", 32, len(build_param_sfo(disc_id, title, version)), False)
+        + _dir_record(b"PARAM.SFO;1", 32, len(sfo), False)
         + _dir_record(b"SYSDIR", sysdir_lba, sector_size, True)
     )
     sysdir_entries = (
@@ -227,6 +228,13 @@ def create_test_iso_with_executables(
     data[game_lba * sector_size : game_lba * sector_size + len(game_entries)] = game_entries
     data[sysdir_lba * sector_size : sysdir_lba * sector_size + len(sysdir_entries)] = sysdir_entries
     data[eboot_lba * sector_size : eboot_lba * sector_size + len(eboot)] = eboot
+    if umd:
+        offset = 33 * sector_size
+        while data[offset]:
+            offset += data[offset]
+        record = _dir_record(b"UMD_DATA.BIN;1", 38, len(umd), False)
+        data[offset:offset + len(record)] = record
+        data[38 * sector_size:38 * sector_size + len(umd)] = umd
     if boot is not None:
         data[boot_lba * sector_size : boot_lba * sector_size + len(boot)] = boot
     path.write_bytes(data)
@@ -4081,6 +4089,25 @@ int main(int argc, char **argv) {
             result = nk_cli.cmd_build_package(args)
         return result, user_root, captured, stderr.getvalue()
 
+    def test_build_rechecks_the_disc_for_old_or_stale_ram_profiles(self) -> None:
+        for disc, old, expected in (("NPJB40001", None, 64), ("ULJM05277", 76, None)):
+            def stale(root, disc=disc, old=old):
+                path = root / "experimental" / disc / "profile.json"
+                profile = json.loads(path.read_text(encoding="utf-8"))
+                exe = profile["manifest"]["executable"]
+                if old:
+                    exe["ram_mib"] = old
+                else:
+                    del exe["ram_mib"]
+                path.write_text(json.dumps(profile), encoding="utf-8")
+
+            with self.subTest(disc=disc):
+                _, root, _, stderr = self._experimental_module_build(disc, {}, before_build=stale)
+                self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+                path = root / "cache" / "packages" / disc / "manifest.json"
+                exe = json.loads(path.read_text(encoding="utf-8"))["executable"]
+                self.assertEqual(exe.get("ram_mib"), expected)
+
     def test_a_build_removes_what_stopped_builds_of_its_disc_left(self) -> None:
         """#5703: a build that a cancel or a power cut ends leaves its work folders, a few
         hundred MB each; the next build of the same disc removes every kind of them."""
@@ -4659,7 +4686,7 @@ int main(int argc, char **argv) {
             with self.subTest(e_type=e_type):
                 iso_file = self.temp_dir / f"relocatable_{e_type:04x}.iso"
                 create_test_iso_with_executables(
-                    iso_file, build_plain_mips_elf(e_type=e_type),
+                    iso_file, build_plain_mips_elf(e_type=e_type, vaddr=0),
                     disc_id="ULUS99997", title="Synthetic Relocatable Fixture",
                 )
                 user_root = self.temp_dir / f"relocatable-user-data-{e_type:04x}"
@@ -4675,6 +4702,12 @@ int main(int argc, char **argv) {
                     executable["load_address_evidence"], "documented-psp-default"
                 )
                 self.assertTrue(profile_path.is_relative_to(user_root))
+                # Rebasing an already absolute address puts it beyond even HD RAM.
+                create_test_iso_with_executables(
+                    iso_file, build_plain_mips_elf(e_type=e_type), disc_id="ULUS99997",
+                )
+                with self.assertRaisesRegex(IsoInspectionError, "user-memory ceiling"):
+                    write_experimental_profile(iso_file, user_root)
 
     def test_experimental_fixed_address_exec_uses_lowest_load_as_image_base(self) -> None:
         """A fixed-address ET_EXEC already carries its guest address in PT_LOAD."""
@@ -4698,8 +4731,60 @@ int main(int argc, char **argv) {
         self.assertNotIn("load_address", executable)
         self.assertNotIn("load_address_evidence", executable)
 
+    def test_extended_ram_profiles(self) -> None:
+        # PSPSDK build.mak (MEMSIZE), #6278's PT_LOAD end and PPSSPP's
+        # Core/HDRemaster.cpp (disc signatures, not a PSP measurement).
+        sc = b"ULJM-05277|0E8D71AFAA4F62D8|0001|G"
+        third = b"ULJM-05353|0061DA67EBD6B9C6|0001|G"
+        fc = b"ULJM-05170|55C069C631B22685|0001|G"
+        for i, (disc, umd, request, end, mib) in enumerate((
+            ("ULUS99991", b"", None, 0x08A00000, 32),
+            ("ULUS99991", b"", 0, 0x08A00000, 32),
+            ("ULUS99991", b"", 1, 0x08A00000, 64),
+            ("ULUS99991", b"", None, 0x0A000000, 32),
+            ("ULUS99991", b"", None, 0x0A000001, 64),
+            ("ULUS99991", b"", None, 0x0A285200, 64),
+            ("NPJB40001", b"", None, 0x08A00000, 64),
+            ("NPJB40002", b"", None, 0x08A00000, 64),
+            ("NPJB40003", b"", None, 0x08A00000, 64),
+            ("ULJM05170", fc, None, 0x08A00000, 64),
+            ("ULJM05277", sc, None, 0x08A00000, 76),
+            ("ULJM05353", third, None, 0x08A00000, 76),
+            ("ULJM05353", third, 1, 0x0C010000, 76),
+            ("ULJM05170", b"", None, 0x08A00000, 32),
+            ("ULJM05277", b"", None, 0x08A00000, 32),
+            ("ULJM05353", b"", None, 0x08A00000, 32),
+            ("ULJM05277", sc[:-1] + b"X", None, 0x08A00000, 32),
+            ("ULJM05353", sc, None, 0x08A00000, 32),
+            ("ULUS99991", third, None, 0x08A00000, 32),
+        )):
+            with self.subTest(disc=disc, request=request, end=end, umd=umd):
+                iso = self.temp_dir / f"ram{i}.iso"
+                entries = [("DISC_ID", 0x0204, disc.encode() + b"\0")]
+                if request is not None:
+                    entries.append(("MEMSIZE", 0x0404, struct.pack("<I", request)))
+                elf = build_plain_mips_elf(vaddr=0x08804000, memsz=end - 0x08804000)
+                create_test_iso_with_executables(iso, elf, sfo=build_custom_param_sfo(entries), umd=umd)
+                path = write_experimental_profile(iso, self.temp_dir / f"root{i}")
+                exe = json.loads(path.read_text(encoding="utf-8"))["manifest"]["executable"]
+                self.assertEqual(exe.get("ram_mib", 32), mib)
+                if mib == 32:
+                    self.assertNotIn("ram_mib", exe)
+
+        for address in (0x09FF0000, 0x0A000000):
+            # Both of the old 32 MiB refusal fixtures now fit.
+            create_test_iso_with_executables(
+                iso, build_plain_mips_elf(vaddr=address, memsz=0x20000), disc_id="ULUS99991")
+            path = write_experimental_profile(iso, self.temp_dir / "high")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["manifest"]["executable"]["ram_mib"], 64)
+        create_test_iso_with_executables(
+            iso, build_plain_mips_elf(vaddr=0x0CBFFFFC, memsz=5), disc_id="ULJM05277", umd=sc)
+        with self.assertRaises(IsoInspectionError) as caught:
+            write_experimental_profile(iso, self.temp_dir / "oversized")
+        self.assertEqual(caught.exception.boundary_code, "FIXED_ADDRESS_EXECUTABLE_OUTSIDE_GUEST_RAM")
+
     def test_experimental_fixed_address_exec_outside_user_ram_fails_closed(self) -> None:
-        address = iso_inspect.PSP_CONVENTIONAL_USER_MEMORY_TOP - 4
+        address = 0x0C000000 - 4
         iso_file = self.temp_dir / "fixed-address-outside-user-ram.iso"
         create_test_iso_with_executables(
             iso_file,
@@ -4720,6 +4805,56 @@ int main(int argc, char **argv) {
             "Building it there is not supported yet.",
         )
         self.assertFalse((user_root / "experimental").exists())
+
+    def test_ram_includes_the_bss_the_loader_reads_from_a_psp_header(self) -> None:
+        # prxload.read_psp_segment_sizes uses the declared sizes for stripped ELFs.
+        iso, elf, header = (self.temp_dir / name for name in ("disc.iso", "game.elf", "game.psp"))
+        elf.write_bytes(build_plain_mips_elf())
+        create_test_iso_with_executables(iso, elf.read_bytes(), disc_id="ULUS99991")
+        raw = bytearray(0x80)
+        raw[:4] = b"~PSP"
+        raw[0x27] = 1
+        for end, mib in ((0x0A000000, 32), (0x0A000001, 64)):
+            struct.pack_into("<I", raw, 0x54, end - 0x08800000)
+            header.write_bytes(raw)
+            self.assertEqual(iso_inspect.package_ram_mib(iso, elf, 0x08800000, header), mib)
+
+    def test_extended_ram_guest(self) -> None:
+        # Run translated sb/lbu at the last byte. Limits from #6278 and #6282.
+        import prxload
+        import title_codegen_plan
+        from test_codegen_pairs import BASE, Fixture, Runtime
+
+        for disc, request, image_end, mib, end in (
+            ("ULUS99991", True, 0x08A00000, 64, 0x0C000000),
+            ("ULUS99992", False, 0x0A285200, 64, 0x0C000000),
+            ("ULJM05277", False, 0x0C010000, 76, 0x0CC00000),
+        ):
+            with self.subTest(disc=disc):
+                work = self.temp_dir / disc
+                work.mkdir()
+                elf = work / "main.elf"
+                words = struct.pack("<4I", 0xA0850000, 0x90820000, 0x03E00008, 0)
+                elf.write_bytes(build_plain_mips_elf(
+                    vaddr=BASE, memsz=image_end - BASE, filesz=len(words))[:84] + words)
+                iso = work / "game.iso"
+                entries = [("DISC_ID", 0x0204, disc.encode() + b"\0")]
+                if request:
+                    entries.append(("MEMSIZE", 0x0404, struct.pack("<I", 1)))
+                umd = b"ULJM-05277|0E8D71AFAA4F62D8|0001|G" if mib == 76 else b""
+                create_test_iso_with_executables(iso, elf.read_bytes(), sfo=build_custom_param_sfo(entries), umd=umd)
+                path = write_experimental_profile(iso, work)
+                manifest = json.loads(path.read_text(encoding="utf-8"))["manifest"]
+                plan = title_codegen_plan.build_plan(manifest, game_name="ram", game_elf=elf, build_dir=work)
+                selected = int(plan["environment"]["GAME_RAM_MIB"])
+                self.assertEqual(selected, mib)
+                self.assertEqual(iso_inspect.package_ram_mib(iso, elf, BASE), mib)
+                guest = Fixture(Runtime(work, ram_mib=selected), "ram", [], linked=elf)
+                guest.image.write_bytes(prxload.Prx(elf, BASE).mem)
+                self.assertEqual(guest.image.stat().st_size, image_end - BASE)
+                for addr, expected in ((end - 1, 0x5A), (end, 0)):
+                    [(state, _)] = guest.lane("aot", [(BASE, 0, 0, addr, 0x5A, 0)])
+                    self.assertIn(f"rc=0 r1=a5a50001 r2={expected:08x}", state)
 
     def test_experimental_zero_based_exec_requires_a_load_binding(self) -> None:
         iso_file = self.temp_dir / "zero-based-exec.iso"
@@ -4793,8 +4928,8 @@ int main(int argc, char **argv) {
         module = self.temp_dir / "module.prx"
         cases = (
             ("a main image past user memory",
-             build_plain_mips_elf(e_type=2, vaddr=0x09FF0000, memsz=0x20000), None,
-             "exceeds the conventional user-memory ceiling",
+             build_plain_mips_elf(e_type=2, vaddr=0x0BFF0000, memsz=0x20000), None,
+             "exceeds the user-memory ceiling",
              "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE"),
             # Fixed-address modules carry a real SceModuleInfo: the planner reads every
             # module's export table first (#771), and a plain ELF whose p_paddr is a
@@ -4821,6 +4956,13 @@ int main(int argc, char **argv) {
                         main, [("module.prx", module, "disc0:/PSP_GAME/USRDIR/module.prx")])
                 self.assertEqual(ctx.exception.boundary_code, boundary)
         fixed = self.temp_dir / "fixed.prx"
+        for mib, address, smaller in ((64, 0x0A000000, 32), (76, 0x0C000000, 64)):
+            fixed.write_bytes(build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=address))
+            inputs = [("fixed.prx", fixed, "disc0:/PSP_GAME/USRDIR/fixed.prx")]
+            with self.assertRaisesRegex(IsoInspectionError, "fixed load address"):
+                iso_inspect.plan_guest_module_layout(main_elf, inputs, minimum_mib=smaller)
+            placed, left = iso_inspect.plan_guest_module_layout(main_elf, inputs, minimum_mib=mib)
+            self.assertEqual(([row["name"] for row in placed], left), (["fixed.prx"], []))
         fixed.write_bytes(build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=0x09000000))
         planned = plan_guest_module_bindings(
             main_elf, [("fixed.prx", fixed, "disc0:/PSP_GAME/USRDIR/fixed.prx")])
@@ -5103,13 +5245,15 @@ int main(int argc, char **argv) {
         )
         self.assertEqual([(m["name"], m["placement"]) for m in planned], [("a.prx", "runtime")])
         main_elf.write_bytes(build_plain_mips_elf(e_type=0xFFA0, vaddr=0, memsz=0x01800000))
+        self.assertEqual(plan_guest_module_layout(main_elf, []), ([], []))
+        main_elf.write_bytes(build_plain_mips_elf(e_type=0xFFA0, vaddr=0, memsz=0x03800000))
         with self.assertRaises(IsoInspectionError) as ctx:
             plan_guest_module_bindings(
                 main_elf,
                 [("a.prx", module_a, "disc0:/PSP_GAME/USRDIR/a.prx")],
             )
         self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE")
-        self.assertIn("exceeds the conventional user-memory ceiling", str(ctx.exception))
+        self.assertIn("exceeds the user-memory ceiling", str(ctx.exception))
 
     def test_provisional_guest_module_placement_encrypted_module_raises_decryption_required(self) -> None:
         main_elf = self.temp_dir / "placement-main-enc.elf"

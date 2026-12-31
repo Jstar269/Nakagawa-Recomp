@@ -586,6 +586,7 @@ typedef struct ManifestParse {
     NkTitleKind kind;
     uint32_t exe_base;
     uint32_t exe_entry;
+    uint32_t ram_mib;
     const char *bss_src;
     char loose_root_paths[MAX_LOOSE_CONTENT_ROOTS][241];
     char loose_root_mounts[MAX_LOOSE_CONTENT_ROOTS][241];
@@ -794,7 +795,7 @@ static bool manifest_parse_executable(ManifestParse *mp) {
     JsonNode *exe_node = obj_get(root, "executable");
     static const char * const allowed_exe_keys[] = {
         "base", "entry", "bss_metadata_source", "extra_executable_spans",
-        "load_address", "load_address_evidence", NULL
+        "load_address", "load_address_evidence", "ram_mib", NULL
     };
     static const char * const required_exe_keys[] = {
         "base", "entry", "bss_metadata_source", "extra_executable_spans", NULL
@@ -810,6 +811,17 @@ static bool manifest_parse_executable(ManifestParse *mp) {
     if (!parse_uint32(obj_get(exe_node, "entry"), &mp->exe_entry)) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.executable.entry: invalid entry address");
         return false;
+    }
+    JsonNode *ram = obj_get(exe_node, "ram_mib");
+    mp->ram_mib = 32;
+    if (ram) {
+        const char *disc = mp->disc_node ? nk_json_get_whole_string(obj_get(mp->disc_node, "id")) : NULL;
+        if (!parse_uint32(ram, &mp->ram_mib) ||
+            (mp->ram_mib != 64 && !(mp->ram_mib == 76 && disc &&
+              (!strcmp(disc, "ULJM05277") || !strcmp(disc, "ULJM05353"))))) {
+            if (error_buf) snprintf(error_buf, error_buf_len, "$.executable.ram_mib: unsupported RAM size for this disc");
+            return false;
+        }
     }
     JsonNode *load_address_node = obj_get(exe_node, "load_address");
     JsonNode *load_address_evidence_node = obj_get(exe_node, "load_address_evidence");
@@ -991,8 +1003,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             /* A guest module's code AND data live at load_address, so it must be real user RAM:
                a base outside it lets translated code run while every data write is dropped (the
                late-PRX bases once sat at 0x322xxxxx). The Python parser enforces the same window. */
-            if (mod_addr < GUEST_MODULE_RAM_LO || mod_addr >= GUEST_MODULE_RAM_HI) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address: guest module base must lie in user RAM [0x%08x, 0x%08x)", i, GUEST_MODULE_RAM_LO, GUEST_MODULE_RAM_HI);
+            uint32_t end = mp->ram_mib == 76 ? 0x0cc00000u : GUEST_MODULE_RAM_HI;
+            if (mod_addr < GUEST_MODULE_RAM_LO || mod_addr >= end) {
+                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address: guest module base must lie in user RAM [0x%08x, 0x%08x)", i, GUEST_MODULE_RAM_LO, end);
                 return false;
             }
         }
@@ -1571,6 +1584,7 @@ static void manifest_build_slot(const ManifestParse *mp, OverlayStorageSlot *out
         }
     }
 
+    out->entry.ram_mib = mp->ram_mib;
     out->executable_base = mp->exe_base;
     out->executable_entry = mp->exe_entry; /* Canonical projection: represents executable.entry */
     out->has_executable_base = true;

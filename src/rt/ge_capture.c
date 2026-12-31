@@ -13,7 +13,7 @@
 #define GE_CAPTURE_VERSION 3u
 #define GE_CAPTURE_VERSION_NO_RUNS 2u
 _Static_assert(sizeof(GeCaptureRun) == 16, "a run record is four 32-bit words in the file");
-#define GE_CAPTURE_ARENA_SIZE 0x0c000000u
+#define GE_CAPTURE_ARENA_SIZE SR_GUEST_RAM_END
 #define GE_CAPTURE_MAX_PAGES (GE_CAPTURE_ARENA_SIZE / GE_CAPTURE_PAGE_SIZE)
 
 typedef struct GeCaptureHeader {
