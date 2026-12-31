@@ -114,6 +114,19 @@ class TestAllegrexMaddDecoding(unittest.TestCase):
         with self.assertRaises(codegen.Unsupported):
             codegen.effect(0, word_generic)
 
+    def test_mfic_and_mtic_stay_a_named_stop(self):
+        """The interrupt-enable word is kernel code's and not modelled (#5476). The LLE lane names
+        it with its PSP record; the default lane's text, and so its output, is unchanged."""
+        for name, word in (("mfic", 0x70020024), ("mtic", 0x70000026)):
+            with self.subTest(name):
+                with self.assertRaisesRegex(codegen.Unsupported,
+                                            rf"^{name} .*PSP-CPU-EDGES-001.* at 0x00001000$"):
+                    codegen.effect(0x1000, word, lle_cpu=True)
+                with self.assertRaisesRegex(codegen.Unsupported, r"^opcode 0x1c at 0x00001000$"):
+                    codegen.effect(0x1000, word, lle_cpu=False)
+        with self.assertRaisesRegex(codegen.Unsupported, r"^opcode 0x1c at 0x00001000$"):
+            codegen.effect(0x1000, 0x70000000, lle_cpu=True)   # halt has no record
+
     def test_maddu_is_opcode0_funct1D(self):
         word = encode_special(4, 5, 0, 0x1D)
         stmt, _, _ = codegen.effect(0, word)
@@ -400,9 +413,12 @@ class TestDivDivuEmission(unittest.TestCase):
         ("divu", 0x1B, 0xFFFFFF9C, 0x00000007, 0x24924916, 0x00000002),
     )
 
-    # Boundary derived from the interpreter's inclusive 0xffff rule. The PSP
-    # rows above independently anchor the two outcomes on either side.
+    # Both sides of divu's zero-divisor boundary, and div's signs around it, measured on a
+    # PSP-3000 (PSP-CPU-EDGES-001, #3915).
     THRESHOLD = (
+        ("div", 0x1A, 0x00000007, 0, 0xFFFFFFFF, 0x00000007),
+        ("div", 0x1A, 0xFFFFFFF9, 0, 0x00000001, 0xFFFFFFF9),
+        ("divu", 0x1B, 0x00000000, 0, 0x0000FFFF, 0x00000000),
         ("divu", 0x1B, 0x0000FFFF, 0, 0x0000FFFF, 0x0000FFFF),
         ("divu", 0x1B, 0x00010000, 0, 0xFFFFFFFF, 0x00010000),
     )

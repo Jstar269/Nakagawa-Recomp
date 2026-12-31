@@ -17,13 +17,16 @@ because they change with every pull request.
 | `src/core/` | C | Code the player and the tools share: reading disc images, decryption, title manifests, starting a game. |
 | `tools/` | Python | Analysis and code generation, the `nk_cli.py` command line, and the test suite (`tools/test_*.py`). |
 | `src/rt/` | C | The runtime: everything linked into each built game, standing in for the PSP's system software and hardware. |
-| `src/ref/` | C++ | The reference interpreter ([`ARCHITECTURE.md`](ARCHITECTURE.md#srcref--reference-interpreter)). |
-| `src/psp_companion/` | C | Nakagawa Font Copy, the program that runs on a PSP. |
-| `src/platform/` | C | Host code of ports that have their own (`n3ds`, the New Nintendo 3DS build; [platforms](PLATFORMS.md#support-tiers)). |
-| `android/` | Gradle, Java | The Android app's project ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). |
+| `src/ref/` | C++ | The [reference interpreter](ARCHITECTURE.md#srcref--reference-interpreter). |
+| `src/platform/` | C | Code that only one platform needs. So far that is `n3ds`, for the [New Nintendo 3DS](PLATFORMS.md#support-tiers). |
+| `src/psp_companion/` | C | Nakagawa Font Copy, a small program that runs on a PSP. |
+| `android/` | Java, Gradle | The Android app ([how to build it](ANDROID_DEVELOPMENT.md)). |
 | `tests/native/`, `tests/fuzzers/` | C | The native self-tests and their shared helpers, built only by test targets such as `native-core-tests`, and the fuzz targets. |
 | `Makefile`, `mk/` | GNU Make | The build. The top-level `Makefile` includes one `mk/*.mk` file per concern, for example `mk/runtime_sources.mk` (what goes into a game's executable) and `mk/selftests.mk` (the native self-tests). |
 | `build/` | generated | Generated C and objects. Never committed, never edited by hand. |
+
+Some of these files can be used without the rest of the player or runtime:
+[Host-neutral parts and their seams](ARCHITECTURE.md#host-neutral-parts-and-their-seams) lists them.
 
 ## 1. The user adds a disc
 
@@ -63,10 +66,16 @@ file out of the image itself and decrypts it with the other `src/core/nk_psp_*.c
 (`src/core/nk_decrypt_main.c`). The firmware refusal (by tag, by form and, in a disc image, by path) runs before any decryption step,
 and decrypted output never leaves the user's machine.
 
+The Experimental **Get fonts from a game disc** action and `nk_decrypt psar-fonts` call
+`nk_psp_import_fonts()` in `src/core/nk_psp_psar_fonts.c` ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314)).
+This separate reader walks the updater's descriptions, finds the fonts by path or through the updater's file list,
+skips unrelated payloads by size, and passes the validated PGFs through `nk_font_import_folder()` in staging. The
+game reads the published cache through `src/rt/flash0_font.c`. [Your own firmware](SETUP.md#your-own-firmware) lists the limits.
+
 ## 3. Building the runtime package
 
 Each game becomes its own native program, called its runtime package. When the user presses
-BUILD PACKAGE, `src/player/package_builder.c` finds Python and the build tools and runs
+BUILD GAME, `src/player/package_builder.c` finds Python and the build tools and runs
 `tools/nk_cli.py build-package <disc id>` (`cmd_build_package()`), then shows the JSON progress
 lines that command prints as stages and a progress bar. A package that is still valid for the
 same inputs is reused, not rebuilt.
@@ -97,17 +106,19 @@ to a label in the same C function. A direct call (`jal`) to another translated f
 a plain C call to it. A call or jump whose target is only known at run time (`jalr`, `jr`), or
 whose target was not translated, goes through the runtime's dispatch instead.
 
-The output is split into several `build/<game>/<game>_recomp_<n>.c` files, sized from the
-number of functions, plus `sr_register_all()`, which registers every translated function at
-start-up. The default output must stay byte-identical when an opt-in flag such as `--lle-cpu` is
-off.
+The output is split into several `build/<game>/<game>_recomp_<n>.c` files, plus
+`sr_register_all()`, which registers every translated function at start-up. A package build cuts
+the files at a budget of generated C (`CHUNK_TARGET_BYTES`, 4,000,000 bytes) with at most
+`FUNCS_PER_CHUNK` functions (2000) in each; a plain `make` sets no byte budget and cuts by function
+count alone. The default output must stay byte-identical when an opt-in flag such as `--lle-cpu`
+is off.
 
 `title_codegen_plan.py` then compiles the generated C together with the runtime in `src/rt/`
 using `make`. The result is the game's executable.
 
 ## 6. Starting the game
 
-When the user presses Play, the player starts the game on another worker thread
+When the user presses PLAY, the player starts the game on another worker thread
 (`player_launch_job_start()` in `main.c`). `src/core/nk_launch.c` checks the staged executable
 and the runtime package once more, then `nk_launch_start()` starts the game as a separate process,
 normally with `--gui` (`nk_platform_spawn_process()` in `src/core/nk_platform_win32.c` or
@@ -143,9 +154,10 @@ is the exact contract.
 
 PSP games run several threads at once. The scheduler runs each guest thread on its own coroutine
 (`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android, macOS and the New 3DS) and switches between them: the
-highest-priority ready thread runs, and equal priorities take turns. Translated code calls
+highest-priority ready thread runs, and threads of equal priority run in the order they became
+ready, as recorded on a PSP. Translated code calls
 `SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
-and lets the scheduler switch. Threads that wait on a semaphore, an event flag or a delay block
+and lets the scheduler switch; the interpreter does the same at a taken backward jump. Threads that wait on a semaphore, an event flag or a delay block
 until the scheduler wakes them.
 
 ## 10. System calls: `src/rt/hle.c` and the subsystem files
@@ -153,18 +165,20 @@ until the scheduler wakes them.
 A game calls the PSP's system libraries through import stubs. Code generation turns each stub
 into a call to `sr_syscall()` with the function's NID, the number that identifies it.
 `sr_syscall()` at the end of `src/rt/hle.c` finds the NID's handler (`hle_find()`) and calls it.
-Handlers read arguments 1-4 from `$a0`-`$a3` and 5-8 from `$t0`-`$t3`, and return the result in
-`$v0`. Each handler is registered by name with `sr_hle_register()`, for example
+Handlers read 32-bit integer and pointer arguments 1-4 from `$a0`-`$a3` and 5-8 from `$t0`-`$t3`
+(a 64-bit argument takes an aligned register pair, a float argument `$f12` onward), and return an
+integer result in `$v0` (`$v1` holds the high word of a 64-bit result, `$f0` a floating-point
+result). Each handler is registered by name with `sr_hle_register()`, for example
 `sr_hle_register(0x289d82fe, "sceDisplaySetFrameBuf", h_DisplaySetFrameBuf)`.
 
 The handlers live in one file per subsystem, `src/rt/hle_<subsystem>.c` (`hle_display.c`,
-`hle_io.c`, `hle_kernel_thread.c` and so on; `tools/hle_registry_meta.py` says which library
-belongs to which subsystem). Each file registers its own NIDs, and `sr_hle_init()` in `hle.c`
-calls those registrations in a fixed order. `hle.c` keeps the handler table, the kernel object
-UIDs and the user-memory allocator, the code two or more subsystems share, and the dispatch;
+`hle_io.c`, `hle_kernel_thread.c` and so on; `tools/hle_registry_meta.py` says which subsystem owns
+each registered function, by name prefix). Each file registers its own NIDs, and `sr_hle_init()` in
+`hle.c` calls those registrations in a fixed order. `hle.c` keeps the handler table, the kernel
+object UIDs and the user-memory allocator, the code two or more subsystems share, and the dispatch;
 `hle_internal.h` is the files' private header. `python tools/hle_sources.py --defining-file
-h_DisplaySetFrameBuf` names the file that defines a handler. An unknown NID is never answered
-with a made-up value: it is reported by name and the run stops.
+h_DisplaySetFrameBuf` names the file that defines a handler. An unknown NID is never answered with a
+made-up value: it is reported by name and the run stops.
 
 ## 11. Drawing: `src/rt/ge.c`
 
@@ -177,11 +191,24 @@ primitive to the Vulkan backend in `src/rt/gpu_sdl3vk/ge_gpu.c` through the `GeG
 keeps for each PSP framebuffer, so drawing never copies pixels back to guest memory unless
 something on the PSP side reads them.
 
+For a draw without texture coordinates or normals, the GE uses the last ones it read, even
+across lists. It applies the new draw's texture scale and normal direction. In 3D a shape
+wholly past one side of the viewport is dropped. A corner on that plane counts as inside.
+Depth uses 16 significant bits at each step from clip Z to the viewport sum. Only the optional
+32-bit depth buffer (`depth=32`) keeps the rest.
+
+The display lists in `test_ge_shape_inputs_match_psp_recordings` check #5691 against
+[pspautotests](https://github.com/hrydgard/pspautotests/tree/master/tests/gpu). The depth
+recordings cover w of 1 and 3. The reciprocal for other values is an approximation.
+The initial UV and normal before any read, and the order of morphing and reversal for
+carried normals, are unmeasured. Older GE captures start with UV (0, 0) and normal (0, 0, 1).
+
 ## 12. A frame on screen
 
 When the game shows a finished frame it calls `sceDisplaySetFrameBuf` (`h_DisplaySetFrameBuf`
 in `hle_display.c`). The frame is presented at once or at the next vblank (`sr_vblank_tick()`); either
-way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate, then asks the
+way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate,
+or in an Enhanced or Ace run that follows a screen near 60 Hz to that screen's, then asks the
 Vulkan backend for the frame: `gegpu_present()` in `ge_gpu.c` finds the GPU image for that
 framebuffer and `sdl3vk_present_image_ex()` in `src/rt/gpu_sdl3vk/sdl3vk.c` copies it to the
 window's swapchain. A frame the CPU drew directly into memory takes the software path instead:

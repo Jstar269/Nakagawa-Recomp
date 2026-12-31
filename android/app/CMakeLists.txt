@@ -37,6 +37,17 @@ add_compile_options(
     "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=android-ndk"
 )
 
+# SDL3 and SDL3_ttf (with its vendored libraries) build optimized in the debug APK too (#4621):
+# the pause menu draws through SDL's software renderer and blitters, and their -O0 copies in a
+# debug APK left the menu far slower on a handheld than the -O2 game library around it. The
+# option comes after the Debug type's -O0, so the later -O2 wins; -g, the symbols and the APK's
+# debuggable flag stay as the build type sets them, and the release build keeps its own level.
+# The game library and the UI units already build at -O2 whatever the build type (CMakeLists.txt
+# at the repository root). Only these two subdirectories get it: the directory's options are
+# restored before the repository's own.
+get_directory_property(nk_android_compile_options COMPILE_OPTIONS)
+add_compile_options($<$<CONFIG:Debug>:-O2>)
+
 # SDL3: the shared library SDLActivity loads, with Vulkan.
 set(SDL_SHARED ON CACHE BOOL "" FORCE)
 set(SDL_STATIC OFF CACHE BOOL "" FORCE)
@@ -55,6 +66,7 @@ set(SDLTTF_INSTALL OFF CACHE BOOL "" FORCE)
 set(SDLTTF_STRICT ON CACHE BOOL "" FORCE)
 add_subdirectory("${NK_SDL3_TTF_DIR}" sdl3_ttf EXCLUDE_FROM_ALL)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set_directory_properties(PROPERTIES COMPILE_OPTIONS "${nk_android_compile_options}")
 
 # The repository's own build: nakagawa_core, the player (libmain.so on Android) and
 # nk_add_title_runtime(). EXCLUDE_FROM_ALL keeps its host tests out of the Android build.

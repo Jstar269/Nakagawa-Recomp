@@ -55,6 +55,10 @@ typedef struct {
 } PSP_Header;
 #pragma pack(pop)
 
+/* Decode one bounded type 0/1 block with a caller-supplied expanded recipe.
+ * No tag lookup. The updater reader verifies its own tag and extent first. */
+int nk_prx_decode_block(NkPspCtx *ctx, u8 *block, u32 size, const u8 key144[144], int code);
+
 /*
  * Decrypt an encrypted ~PSP/PRX container in place-ish fashion: reads
  * ``size`` bytes from inbuf, writes the decrypted payload (not the

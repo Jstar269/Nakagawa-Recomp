@@ -228,7 +228,8 @@ static char peek_char(JsonParser *p) {
 
 static NkJsonNode *parse_value(JsonParser *p, int depth);
 
-static char *parse_json_string(JsonParser *p, bool is_key) {
+static char *parse_json_string(JsonParser *p, bool is_key, bool *out_cut) {
+    if (out_cut) *out_cut = false;
     if (peek_char(p) != '"') {
         set_error(p, "Expected string quote");
         return NULL;
@@ -269,7 +270,10 @@ static char *parse_json_string(JsonParser *p, bool is_key) {
             /* A value holding \u0000 ends at the NUL. What follows it can never
              * be read back, so it is wiped now and strlen bounds the later wipe. */
             size_t visible = strlen(buf);
-            if (visible + 1 < out_len) json_wipe(buf + visible + 1, out_len - visible - 1);
+            if (visible + 1 < out_len) {
+                json_wipe(buf + visible + 1, out_len - visible - 1);
+                if (out_cut) *out_cut = true;
+            }
             return buf;
         }
         if ((unsigned char)c < 0x20) {
@@ -418,7 +422,7 @@ static NkJsonNode *parse_object_members(JsonParser *p, int depth, JsonKeySet *ke
             return NULL;
         }
 
-        char *key = parse_json_string(p, true);
+        char *key = parse_json_string(p, true, NULL);
         if (!key) {
             nk_json_free(node);
             return NULL;
@@ -561,7 +565,8 @@ static NkJsonNode *parse_value(JsonParser *p, int depth) {
     if (c == '{') return parse_object(p, depth);
     if (c == '[') return parse_array(p, depth);
     if (c == '"') {
-        char *str = parse_json_string(p, false);
+        bool cut = false;
+        char *str = parse_json_string(p, false, &cut);
         if (!str) return NULL;
         NkJsonNode *node = (NkJsonNode *)calloc(1, sizeof(NkJsonNode));
         if (!node) {
@@ -570,6 +575,7 @@ static NkJsonNode *parse_value(JsonParser *p, int depth) {
             return NULL;
         }
         node->type = NK_JSON_STRING;
+        node->str_cut = cut;
         node->u.str_val = str;
         return node;
     }
@@ -777,6 +783,11 @@ bool nk_json_is_object(const NkJsonNode *node) {
 
 const char *nk_json_get_string(const NkJsonNode *node) {
     if (!node || node->type != NK_JSON_STRING) return NULL;
+    return node->u.str_val;
+}
+
+const char *nk_json_get_whole_string(const NkJsonNode *node) {
+    if (!node || node->type != NK_JSON_STRING || node->str_cut) return NULL;
     return node->u.str_val;
 }
 

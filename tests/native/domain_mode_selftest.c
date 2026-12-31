@@ -97,7 +97,8 @@ int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
 atomic_int_least32_t sr_preempt_due;
 
-uint32_t sched_current_uid(void) { return 0u; }
+static uint32_t s_current_uid;
+uint32_t sched_current_uid(void) { return s_current_uid; }
 void sched_exit_current(int32_t status) { (void)status; }
 void sched_exit_current_delete(int32_t status) { (void)status; }
 uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) { (void)uid; (void)arglen; (void)argp; return 0; }
@@ -132,6 +133,22 @@ static uint32_t s_hle_write_addr;
 static uint8_t s_hle_write_value;
 static uint32_t s_hle_reenter_nid;
 static int s_hle_fail_flow;   /* the HLE stand-in's guest callback fails */
+static int s_hle_run_end;     /* the run ends while the HLE stand-in waits */
+static SrCosimResult s_run_end_result;
+static uint32_t s_run_end_n;
+
+/* The run ends while another thread than the call's runs. */
+static void run_end(void) {
+    const uint32_t caller = s_current_uid;
+    s_current_uid = caller + 1u;
+    sr_cosim_finish();   /* sr_run_end's call */
+    sr_cosim_finish();   /* the exit handler's */
+    s_current_uid = caller;
+    sr_domain_cosim_last_result(&s_run_end_result);
+    s_run_end_n = sr_domain_cosim_not_compared_count();
+}
+
+static uint32_t s_hle_wrong_v0;   /* bits a control flips in the HLE stand-in's return value */
 
 int sr_import_call(CpuState *s, uint32_t nid, uint32_t stub_pc);
 
@@ -149,11 +166,12 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         (void)sr_import_call(s, inner, 0x08813100u);
         s_syscall_last_nid = nid;
     }
+    if (s_hle_run_end) run_end();
     if (s_hle_fail_flow) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = nid;
     }
-    return s_syscall_canned;
+    return s_syscall_canned ^ s_hle_wrong_v0;
 }
 
 /* ---- harness ---------------------------------------------------------------------- */
@@ -188,6 +206,7 @@ static void fresh_state(CpuState *s) {
     s_hle_write_value = 0u;
     s_hle_reenter_nid = 0u;
     s_hle_fail_flow = 0;
+    s_hle_run_end = 0;
     g_sr_vram_read_pending = 0;
     s_vram_truth_addr = 0u;
     s_vram_readbacks = 0u;
@@ -401,19 +420,20 @@ static void test_cosim_lane(void) {
 #define EXP_MARK     (TEST_EXPORT + 0xC0u)
 #define EXP_VECTOR   (TEST_EXPORT + 0xD0u)
 #define EXP_LATE     (TEST_EXPORT + 0xE0u)
+#define EXP_RUN_END  (TEST_EXPORT + 0xF0u)
 #define LATE_TARGET  0x08830000u   /* a runtime-bound stub target: no body, no span */
 #define EXP_INTERP_JAL (TEST_EXPORT + 0x200u)  /* calls EXP_HELPER, then EXP_MARK, returns */
 #define EXP_INTERP_J   (TEST_EXPORT + 0x240u)  /* j EXP_HELPER; nop */
 #define COSIM_VRAM_A 0x04000100u   /* the renderer holds a newer byte here */
 #define COSIM_VRAM_B 0x04001000u   /* both lanes store here */
 
-/* Same effect as the HLE stand-in, plus a dead-stack frame and a clobbered
- * caller-saved register, neither of which the comparison may count. */
+/* Same effect as the HLE stand-in, plus a dead-stack frame. */
 static void exp_same(CpuState *s) {
     s_export_ran++;
     MEM_W8(COSIM_DATA, 0xA5u);
     MEM_W8(s->r[29] - 16u, 0x77u);
     s->r[4] = 0xDEADBEEFu;
+    s->fi[0] = s->r[3] = 0x80000000u;
     s->r[2] = s_syscall_canned;
 }
 
@@ -426,6 +446,13 @@ static void exp_byte(CpuState *s) {
 static void exp_v0(CpuState *s) {
     s_export_ran++;
     s->r[2] = 0x5EED0001u;
+}
+
+/* The run ends while the game's own copy waits. */
+static void exp_run_end(CpuState *s) {
+    s_export_ran++;
+    run_end();
+    s->r[2] = s_syscall_canned;
 }
 
 static void exp_reg(CpuState *s) {
@@ -578,6 +605,67 @@ static void cosim_fixture(CpuState *s, uint32_t export_addr) {
     s->r[4] = COSIM_A0;
 }
 
+static void setup_same(CpuState *s) { cosim_fixture(s, EXP_SAME); }
+
+static void setup_vram(CpuState *s) {
+    cosim_fixture(s, EXP_VRAM);
+    MEM_W8(COSIM_VRAM_A, 0x11u);
+    MEM_W8(COSIM_VRAM_B, 0x00u);
+    s_vram_page_commits = 0u;
+    s_vram_truth_addr = COSIM_VRAM_A;
+    s_vram_truth_value = 0x22u;
+    g_sr_vram_read_pending = 1;
+    s_hle_write_addr = COSIM_VRAM_B;
+    s_hle_write_value = 0x55u;
+}
+
+static void setup_reenter(CpuState *s) {
+    cosim_fixture(s, EXP_SAME);
+    CHECK(sr_domain_bind_nid(SR_DOMAIN_MEDIA, NID_PAIR2) == 0, "bind the inner pair");
+    CHECK(sr_import_register_export(NID_PAIR2, EXP_SAME) == 0, "register the inner export");
+    s_hle_reenter_nid = NID_PAIR2;
+}
+
+/* Run one pair that must MATCH. A comparison that cannot fail proves nothing (#3911), so the
+ * same case first runs with a wrong HLE return value and with a wrong HLE store, and each must
+ * be a DIFF that names it. This is the only place a MATCH is accepted:
+ * tools/test_domain_mode.py refuses one anywhere else. */
+static int cosim_expect_match(const char *name, void (*setup)(CpuState *s), CpuState *s,
+                              SrCosimResult *r) {
+    setup(s);
+    s_hle_wrong_v0 = 1u;
+    sr_import_call(s, NID_PAIR, STUB_PC);
+    s_hle_wrong_v0 = 0u;
+    sr_domain_cosim_last_result(r);
+    const int caught_v0 = r->outcome == SR_COSIM_OUTCOME_DIFF &&
+        r->first_kind == SR_COSIM_DIFF_V0 && r->guest_v0 == s_syscall_canned &&
+        r->hle_v0 == (s_syscall_canned ^ 1u);
+    CHECK(caught_v0, "cosim control %s: a wrong return value is not reported (outcome %d kind %d)",
+          name, (int)r->outcome, (int)r->first_kind);
+
+    setup(s);
+    const uint8_t right = s_hle_write_value;
+    s_hle_write_value ^= 1u;
+    sr_import_call(s, NID_PAIR, STUB_PC);
+    sr_domain_cosim_last_result(r);
+    const int caught_store = r->outcome == SR_COSIM_OUTCOME_DIFF &&
+        r->first_kind == SR_COSIM_DIFF_MEMORY && r->first_addr == SR_PHYS(s_hle_write_addr) &&
+        r->guest_byte == right && r->hle_byte == (uint8_t)(right ^ 1u) && r->diff_bytes == 1u;
+    CHECK(caught_store, "cosim control %s: a wrong store is not reported (outcome %d kind %d)",
+          name, (int)r->outcome, (int)r->first_kind);
+    if (caught_v0 && caught_store)
+        printf("cosim control %s: wrong return value caught, wrong store caught\n", name);
+
+    setup(s);
+    const int rc = sr_import_call(s, NID_PAIR, STUB_PC);
+    sr_domain_cosim_last_result(r);
+    CHECK(r->outcome == SR_COSIM_OUTCOME_MATCH && sr_domain_cosim_match_count() == 1u,
+          "%s: equal effects must MATCH (outcome %d, first 0x%08x g 0x%02x h 0x%02x, %u bytes)",
+          name, (int)r->outcome, r->first_addr, (unsigned)r->guest_byte, (unsigned)r->hle_byte,
+          r->diff_bytes);
+    return rc;
+}
+
 static void test_cosim_dual_run(void) {
     CpuState s;
     SrCosimResult r;
@@ -586,6 +674,7 @@ static void test_cosim_dual_run(void) {
     sr_register(EXP_SAME, exp_same);
     sr_register(EXP_BYTE, exp_byte);
     sr_register(EXP_V0, exp_v0);
+    sr_register(EXP_RUN_END, exp_run_end);
     sr_register(EXP_REG, exp_reg);
     sr_register(EXP_NESTED, exp_nested);
     sr_register(EXP_VRAM, exp_vram);
@@ -608,23 +697,33 @@ static void test_cosim_dual_run(void) {
     MEM_W32(EXP_INTERP_J + 4u, 0u);                          /* nop */
 
     /* MATCH: both lanes run from the same input, the HLE lane is kept. */
-    cosim_fixture(&s, EXP_SAME);
-    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
+    rc = cosim_expect_match("same-effects", setup_same, &s, &r);
     CHECK(s_export_ran == 1, "COSIM must run the guest export once (ran %d)", s_export_ran);
     CHECK(s_syscall_calls == 1u && rc == (int)s_syscall_canned,
           "COSIM must run the HLE lane once and return its value");
     CHECK(s_syscall_last_a0 == COSIM_A0,
           "the HLE lane must see the input a0, not the guest lane's (got 0x%08x)",
           s_syscall_last_a0);
-    CHECK(r.outcome == SR_COSIM_OUTCOME_MATCH && sr_domain_cosim_match_count() == 1u,
-          "equal effects must MATCH (outcome %d, kind %d, bytes %u)", (int)r.outcome,
-          (int)r.first_kind, r.diff_bytes);
     CHECK(MEM_R8(COSIM_DATA) == 0xA5u, "the HLE lane's write is what the guest keeps");
     CHECK(MEM_R8(COSIM_SP - 16u) == 0u,
           "the guest lane's dead-stack write is rolled back (0x%02x)", MEM_R8(COSIM_SP - 16u));
     CHECK(s.r[4] == COSIM_A0 && s.r[29] == COSIM_SP && s.flow_kind == SR_FLOW_NONE,
           "CpuState after COSIM is the HLE lane's, flow clear");
+
+    CHECK(r.scratch_gpr == ((1u << 4) | (1u << 3)) && r.scratch_fpr == 1u,
+          "the clobber and unused return registers are notes");
+    /* sceKernelUSec2SysClockWide and sceDisplayGetFramePerSec write v1 and f0 respectively. */
+    const uint32_t returns[] = {0xc8cd158cu, 0xdba6c4c4u};
+    for (unsigned i = 0; i < 2; i++) {
+        cosim_fixture(&s, EXP_SAME);
+        CHECK(sr_domain_bind_nid(SR_DOMAIN_MEDIA, returns[i]) == 0 &&
+              sr_import_register_export(returns[i], EXP_SAME) == 0, "bind a typed return");
+        sr_import_call(&s, returns[i], STUB_PC);
+        sr_domain_cosim_last_result(&r);
+        CHECK(r.outcome == SR_COSIM_OUTCOME_DIFF && r.guest_reg == 0x80000000u && r.hle_reg == 0 &&
+              r.first_kind == (i ? SR_COSIM_DIFF_FPR : SR_COSIM_DIFF_REGISTER) &&
+              r.diff_reg == (i ? 0u : 3u), "typed return %u must count", i);
+    }
 
     /* The dead-stack window is the only exclusion: with it off, the guest
      * lane's frame byte below $sp is a difference. */
@@ -658,22 +757,8 @@ static void test_cosim_dual_run(void) {
      * store pulls the renderer's byte into its kept page, the rollback puts the
      * stale byte back unseen, and the comparison reports a byte neither lane
      * wrote. */
-    cosim_fixture(&s, EXP_VRAM);
-    MEM_W8(COSIM_VRAM_A, 0x11u);
-    MEM_W8(COSIM_VRAM_B, 0x00u);
-    s_vram_page_commits = 0u;
-    s_vram_truth_addr = COSIM_VRAM_A;
-    s_vram_truth_value = 0x22u;
-    g_sr_vram_read_pending = 1;
-    s_hle_write_addr = COSIM_VRAM_B;
-    s_hle_write_value = 0x55u;
-    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
+    rc = cosim_expect_match("vram-stores", setup_vram, &s, &r);
     CHECK(s_export_ran == 1 && rc == (int)s_syscall_canned, "the VRAM pair runs both lanes");
-    CHECK(r.outcome == SR_COSIM_OUTCOME_MATCH,
-          "equal VRAM stores MATCH while the renderer holds newer bytes (outcome %d, first "
-          "0x%08x g 0x%02x h 0x%02x, %u bytes)", (int)r.outcome, r.first_addr,
-          (unsigned)r.guest_byte, (unsigned)r.hle_byte, r.diff_bytes);
     CHECK(MEM_R8(COSIM_VRAM_A) == 0x22u && MEM_R8(COSIM_VRAM_B) == 0x55u,
           "after COSIM the host VRAM holds the renderer's byte and the HLE lane's store "
           "(A 0x%02x B 0x%02x)", MEM_R8(COSIM_VRAM_A), MEM_R8(COSIM_VRAM_B));
@@ -691,6 +776,52 @@ static void test_cosim_dual_run(void) {
           "an HLE lane with a pending flow is NOT_COMPARED (outcome %d reason %d)",
           (int)r.outcome, (int)r.reason);
     CHECK(s.flow_kind == SR_FLOW_FATAL, "the HLE lane's flow is what the caller sees");
+
+    /* A run that ends while the host's handler waits names the open call, once, whichever thread is
+     * the current one then. */
+    s_current_uid = 7u;
+    cosim_fixture(&s, EXP_SAME);
+    s_hle_run_end = 1;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    CHECK(s_run_end_n == 1u && s_run_end_result.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
+              s_run_end_result.reason == SR_COSIM_REASON_HLE_FLOW && s_run_end_result.nid == NID_PAIR,
+          "a run that ends inside a compared handler names the call once (%u, outcome %d reason %d)",
+          s_run_end_n, (int)s_run_end_result.outcome, (int)s_run_end_result.reason);
+
+    /* The same inside the game's own copy names that lane: the host's handler has not started. */
+    cosim_fixture(&s, EXP_RUN_END);
+    s_run_end_n = 0u;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    CHECK(s_run_end_n == 1u && s_run_end_result.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
+              s_run_end_result.reason == SR_COSIM_REASON_GUEST_FLOW && s_run_end_result.nid == NID_PAIR,
+          "a run that ends inside the game's own copy names that lane (%u, outcome %d reason %d)",
+          s_run_end_n, (int)s_run_end_result.outcome, (int)s_run_end_result.reason);
+
+    /* Without guest memory there is nothing to compare. The call still gets its answer, and the
+     * next one is compared again. */
+    cosim_fixture(&s, EXP_V0);
+    s_hle_write_addr = 0u;
+    uint8_t *const arena = g_mem;
+    g_mem = NULL;
+    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
+    g_mem = arena;
+    sr_domain_cosim_last_result(&r);
+    CHECK(rc == (int)s_syscall_canned && r.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
+              r.reason == SR_COSIM_REASON_NO_ARENA,
+          "a call without guest memory is NOT_COMPARED (outcome %d reason %d)", (int)r.outcome, (int)r.reason);
+    s_hle_run_end = 1;   /* the end of the run doesn't name it again */
+    g_mem = NULL;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    g_mem = arena;
+    s_hle_run_end = 0;
+    CHECK(s_run_end_n == 2u && s_run_end_result.reason == SR_COSIM_REASON_NO_ARENA,
+          "a run that ends inside a call without guest memory names it once (%u, reason %d)",
+          s_run_end_n, (int)s_run_end_result.reason);
+    s_current_uid = 0u;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    sr_domain_cosim_last_result(&r);
+    CHECK(r.outcome == SR_COSIM_OUTCOME_DIFF && r.first_kind == SR_COSIM_DIFF_V0,
+          "the call after it is compared again (outcome %d reason %d)", (int)r.outcome, (int)r.reason);
 
     /* A v0 difference with equal memory. */
     cosim_fixture(&s, EXP_V0);
@@ -920,18 +1051,11 @@ static void test_cosim_dual_run(void) {
 
     /* A cosim call inside the HLE lane of another is counted, not compared,
      * and leaves the outer call's result alone. */
-    cosim_fixture(&s, EXP_SAME);
-    CHECK(sr_domain_bind_nid(SR_DOMAIN_MEDIA, NID_PAIR2) == 0, "bind the inner pair");
-    CHECK(sr_import_register_export(NID_PAIR2, EXP_SAME) == 0, "register the inner export");
-    s_hle_reenter_nid = NID_PAIR2;
-    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
+    rc = cosim_expect_match("inner-call", setup_reenter, &s, &r);
     CHECK(s_syscall_calls == 2u && sr_domain_cosim_not_compared_count() == 1u,
           "the inner cosim call runs HLE only and counts as not compared (%u calls)",
           s_syscall_calls);
-    CHECK(r.nid == NID_PAIR && r.outcome == SR_COSIM_OUTCOME_MATCH,
-          "the outer result survives the inner call (nid 0x%08x outcome %d)", r.nid,
-          (int)r.outcome);
+    CHECK(r.nid == NID_PAIR, "the outer result survives the inner call (nid 0x%08x)", r.nid);
     sr_domain_cosim_release();
 }
 

@@ -36,15 +36,16 @@
       "../../include/gpu"
     ],
     "release": {
-      "commit": "01b62ad47",
-      "linux_archive": "linux_dxc_2026_09_28.x86_x64.tar.gz",
-      "linux_sha256": "96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1",
-      "tag": "v1.9.2609",
-      "windows_archive": "dxc_2026_09_29.zip",
-      "windows_sha256": "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1"
+      "commit": "b6a4228f9",
+      "linux_archive": "linux_dxc_2026_11_25.x86_x64.tar.gz",
+      "linux_sha256": "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005",
+      "tag": "v1.10.2611",
+      "version": "1.10.2611.19",
+      "windows_archive": "dxc_2026_11_26.zip",
+      "windows_sha256": "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
     },
     "target_environment": "vulkan1.1",
-    "version": "dxcompiler.dll: 1.9(5512-01b62ad4)(1.9.2609.5) - 1.9.2609.5 (01b62ad47)"
+    "version": "dxcompiler.dll: 1.10(5607-b6a4228f)(1.10.2611.19) - 1.10.2611.19 (b6a4228f9)"
   },
   "schema_version": 2,
   "shaders": [
@@ -760,7 +761,7 @@
     },
     {
       "embedded": "src/rt/gpu_sdl3vk/fsr3fg_of_compute_optical_flow_advanced_v5_comp.inc",
-      "embedded_sha256": "8338fd2ed032c7217e956fee0872cf02636f1ac500947584a592f9243e759fd5",
+      "embedded_sha256": "44533d2f2112e562a2c15aefc469a6881afc35c7c2dde6f5e02ae5c66eeab9ae",
       "includes": [
         {
           "path": "third_party/fidelityfx_sdk/api/internal/gpu/ffx_common_types.h",
@@ -802,7 +803,7 @@
       "source": "third_party/fidelityfx_sdk/framegeneration/fsr3/internal/shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.hlsl",
       "source_sha256": "b7c96ac4f49ccac1019c07c16675ace639d16c5e09587060388a9f9ee60ef25b",
       "spirv_bytes": 19080,
-      "spirv_sha256": "f338fd46ac1d98968671f8c180c41e4e9fd4c4c8dde28fceb3b0ce615688dc43",
+      "spirv_sha256": "77fc5e24912e31bfe84f3c2de00ba3d1ba54fba1843fd977555c15521313ac08",
       "stage": "comp"
     },
     {
@@ -854,7 +855,7 @@
     },
     {
       "embedded": "src/rt/gpu_sdl3vk/fsr3fg_of_scale_optical_flow_advanced_v5_comp.inc",
-      "embedded_sha256": "62dc9e9734867a6a29ee994dfcdc6539d2ed4bfe8c8046cc69f89ba179653b90",
+      "embedded_sha256": "77eb7c85e5161da5d20588cdffae088a2986495db9d1b0930afd8187b31534e0",
       "includes": [
         {
           "path": "third_party/fidelityfx_sdk/api/internal/gpu/ffx_common_types.h",
@@ -896,7 +897,7 @@
       "source": "third_party/fidelityfx_sdk/framegeneration/fsr3/internal/shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.hlsl",
       "source_sha256": "35dde5a6a349b377f125a47fc8853b203ee01ca908cc8b5565e8a3984139d278",
       "spirv_bytes": 9516,
-      "spirv_sha256": "690e7d47740ff72912512fbf416cd8ac4dd4bcb1de9b1689633c184fbcc2f7f2",
+      "spirv_sha256": "e22483fdd79d7cbb89acec3197aacf81364d1216ae73aeec68bd11717a92527f",
       "stage": "comp"
     }
   ]

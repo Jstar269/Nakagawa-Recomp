@@ -56,6 +56,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import ttf2pgf  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from nk_core.fonts import validate_pgf_data  # noqa: E402
+from stage_runtime_dlls import player_asset_root  # noqa: E402
 from pgf_writer import Glyph  # noqa: E402
 from ttf2pgf import DEFAULT_FONT_NAME, TtfConvertError, convert, load_pin, manifest_bytes  # noqa: E402
 
@@ -76,9 +77,10 @@ KOREAN_FONT_DIR = ROOT / "tests" / "fixtures" / "fonts" / "gowundodum"
 KOREAN_FONT = KOREAN_FONT_DIR / "GowunDodum-Regular.ttf"
 KOREAN_PIN = KOREAN_FONT_DIR / "PIN.json"
 LIBERATION_DIR = ROOT / "tests" / "fixtures" / "fonts" / "liberation"
-GEIST_DIR = ROOT / "assets" / "fonts" / "ui" / "geist"
-UI_FONT_LIST = ROOT / "assets" / "fonts" / "ui" / "manifest.json"
-NOTO_JP_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+UI_ROOT = player_asset_root(ROOT)
+GEIST_DIR = UI_ROOT / "assets/fonts/ui/geist"
+UI_FONT_LIST = UI_ROOT / "assets/fonts/ui/manifest.json"
+NOTO_JP_FONT = UI_ROOT / "assets/fonts/ui/noto-sans-jp/NotoSansJP-Regular.ttf"
 NOTO_JP_PIN = ROOT / "tests" / "fixtures" / "fonts" / "notosansjp" / "PIN.json"
 #: The console's Latin index order within a size group (#2005): family, then style. The regular and
 #: bold sans-serif faces are Geist Regular and SemiBold (#1300), the player's interface font, with
@@ -699,21 +701,60 @@ class RefusalTests(CliRefusalMixin):
         )
 
     def test_failed_output_write_leaves_no_partial_pgf(self) -> None:
-        orig_write_bytes = Path.write_bytes
-
-        def fail_pgf_write(self_path: Path, data: bytes) -> int:
-            if self_path.name.startswith("out.pgf"):
-                self_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self_path, "wb") as handle:
-                    handle.write(data[:16])
-                raise OSError("disk full")
-            return orig_write_bytes(self_path, data)
-
-        with mock.patch.object(Path, "write_bytes", fail_pgf_write):
+        # The disk fills up while the staged file is written. An earlier font is not left either.
+        self.output.write_bytes(b"earlier font")
+        with mock.patch.object(ttf2pgf, "put_in_place", side_effect=OSError("disk full")):
             code = ttf2pgf._main([str(self.output), str(FONT), "--codes", "0x41-0x41"])
         self.assertEqual(code, 1)
         self.assertFalse(self.output.exists())
         self.assertEqual(list(self.tmp.glob("out.pgf*")), [])
+
+    def test_a_font_that_cannot_be_written_takes_its_companions_with_it(self) -> None:
+        manifest, licence, text = self.tmp / "out.json", self.tmp / "out-OFL.txt", self.tmp / "in.txt"
+        text.write_bytes(b"licence")
+        written: list[bool] = []
+
+        put_in_place = ttf2pgf.put_in_place
+
+        def fill_the_disk(path: Path, data: bytes) -> None:
+            written.append(manifest.exists() and licence.exists())
+            if len(written) == 3:
+                raise OSError("disk full")
+            put_in_place(path, data)
+
+        with mock.patch.object(ttf2pgf, "put_in_place", fill_the_disk):
+            code = ttf2pgf._main([
+                str(self.output), str(FONT), "--codes", "0x41-0x41", "--pin", str(PIN), "--manifest", str(manifest),
+                "--licence", str(text), "--licence-output", str(licence)])
+        self.assertEqual(code, 1)
+        self.assertEqual(written, [False, False, True], "both companions are there when the font is written")
+        self.assertEqual(list(self.tmp.glob("out*")), [])
+
+    def test_a_complete_font_stays_when_its_replacement_cannot_be_written(self) -> None:
+        """Another build may be reading it (#5697)."""
+        manifest, licence, text = self.tmp / "out.json", self.tmp / "out-OFL.txt", self.tmp / "in.txt"
+        text.write_bytes(b"licence")
+        arguments = [str(self.output), str(FONT), "--codes", "0x41-0x41", "--pin", str(PIN), "--manifest",
+                     str(manifest), "--licence", str(text), "--licence-output", str(licence)]
+        self.assertEqual(ttf2pgf._main(arguments), 0)
+        before = {path.name: path.read_bytes() for path in (self.output, manifest, licence)}
+        with mock.patch.object(ttf2pgf, "put_in_place", side_effect=OSError("disk full")):
+            self.assertEqual(ttf2pgf._main(arguments), 1)
+        self.assertEqual({path.name: path.read_bytes() for path in self.tmp.glob("out*")}, before)
+
+    def test_the_licence_text_of_a_font_drawn_from_two_sources(self) -> None:
+        """Each text under its own font's name, in order, as UTF-8 with LF line ends (OFL section 2)."""
+        first, second, licence = self.tmp / "first.txt", self.tmp / "second.txt", self.tmp / "out-OFL.txt"
+        first.write_bytes("© One\r\nline 2\r\n".encode())
+        second.write_bytes("© Two\nline 2\n".encode())
+        code = ttf2pgf._main([
+            str(self.output), str(FONT), "--codes", "0x41-0x41", "--licence", str(first),
+            "--fallback-licence", str(second), "--licence-names", "Font One", "Font Two",
+            "--licence-output", str(licence)])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            licence.read_bytes(),
+            "Font One:\n\n© One\nline 2\n\n\nFont Two (the characters Font One lacks):\n\n© Two\nline 2\n".encode())
 
 
 class CompositeRefusalTests(unittest.TestCase):
@@ -1699,7 +1740,7 @@ class ReaderRoundTripTests(unittest.TestCase):
         lines = self._read_back(conversion.image, probe)
         self.assertEqual(lines[0], "open ok")
         font = bytes.fromhex(lines[1].removeprefix("font "))
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], 0x7E - 0x41 + 1)
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(glyphs), "the letters, not the codes")
         records = lines[2:]
         for index, code in enumerate(probe):
             char_line = records[index * 2].split(" ")
@@ -1774,7 +1815,7 @@ class ReaderRoundTripTests(unittest.TestCase):
         font = bytes.fromhex(lines[1].removeprefix("font "))
         name = b"Nakagawa Open Korean"
         self.assertEqual(font[0x7C : 0x7C + len(name)], name)
-        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], last - first + 1)
+        self.assertEqual(struct.unpack_from("<I", font, 0x54)[0], len(codes), "the letters, not the codes")
         records = lines[2:]
         for index, code in enumerate(probes):
             char_line = records[index * 2].split(" ")
@@ -2190,13 +2231,14 @@ class LatinSourceCreditTests(unittest.TestCase):
                     revision = pin.source["commit"]
                     for path in ("CREDITS.md", "NOTICE.md", "docs/provenance/FONT_ORIGINS.md"):
                         self.assertIn(revision, texts[path], f"{path} gives the pinned revision")
-                relative = (_latin_dir(stem) / f"{stem}.ttf").relative_to(ROOT).as_posix()
+                root = UI_ROOT if _latin_dir(stem) == GEIST_DIR else ROOT
+                relative = (_latin_dir(stem) / f"{stem}.ttf").relative_to(root).as_posix()
                 component = components.get(relative)
                 self.assertIsNotNone(component, f"assets/release_manifest.json lists {relative}")
                 assert component is not None
                 self.assertEqual(component["disposition"], "approved_binary")
                 self.assertEqual(component["license"], pin.spdx)
-                self.assertEqual(component["notice_path"], (_latin_dir(stem) / "OFL.txt").relative_to(ROOT).as_posix())
+                self.assertEqual(component["notice_path"], (_latin_dir(stem) / "OFL.txt").relative_to(root).as_posix())
                 self.assertEqual(component["hashes"]["sha256"], hashlib.sha256(data).hexdigest())
 
 

@@ -9,22 +9,27 @@ claim.
 
 **Live GitHub Issues are the authority for work-item state.** This summary
 describes work areas and records what past closures established. It deliberately
-carries no frozen counts: verify current state on the
-linked live issue, and read counts from the generator cited beside each area.
+carries no frozen counts: verify current state on the linked live issue.
 
 ## Releases and the development version
 
-The latest release is v0.0.4, a pre-release ([notes](RELEASE_NOTES_v0.0.4.md)). `main` is the development line
-toward v0.1.0, and its builds call themselves `0.1.0-dev`. The
-[v0.1.0 milestone](https://github.com/Jstar269/nakagawa-recomp/milestone/3) lists the work planned for it; this
-summary names none of it.
+The latest release is [v0.1.0](RELEASE_NOTES_v0.1.0.md), the first full release. `main` is the development line
+toward v0.1.1, and its builds call themselves `0.1.1-dev`.
 
 ## Live work areas
 
+- **Save export to a PSP** ([#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511)) is open.
+  [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577) covers import. Export needs a PSP-readable
+  save, a check that the target is free and a load test on a PSP. Test that a name clash leaves both saves intact.
+- **Savedata LIST on a PSP** is unmeasured for overlapping game names. With a synthetic `SLOT0` save for
+  each of `NKOTHER` and `NKOTHERG`, run mode 11 with `*` for each game and record the result, count and names.
+  The host test in `test_saves_claims_record` gets `SLOT0` and `GSLOT0` for the shorter name and only `SLOT0`
+  for the longer one. [The PSP capture](HARDWARE_ORACLE.md#psp-hle-savedata-nodata-001-capture-2026-11-10)
+  did not try this pair.
 - Public-source safeguards: exact-tree, provenance, history, security, and
   export gates remain required for proposed changes and release candidates.
-- Unified PSP clocks, waits, and interrupt delivery remain source-owned
-  runtime work ([#325](https://github.com/Jstar269/nakagawa-recomp/issues/325)).
+- In Authentic mode, short waits still end earlier than on a PSP
+  ([#6101](https://github.com/Jstar269/nakagawa-recomp/issues/6101)).
 - Direct XB archive/VFS tooling is documented in
   [`docs/ARCHIVE_VFS.md`](ARCHIVE_VFS.md); title inputs
   remain local-only.
@@ -36,14 +41,13 @@ summary names none of it.
   does not establish compatibility with another title. Analyzer executable
   spans and manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
-- PGD-protected data stays unsupported: the runtime links
-  `src/rt/pgd_unavailable.c` and refuses it
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Of amctrl,
-  the public tree carries only a decrypt-only subset without the PGD functions,
-  `src/core/nk_psp_amctrl.c`, which turns the PSN release of a UMD game
-  (NPUMDIMG) into its disc image ([`docs/SETUP.md`](SETUP.md#encrypted-executables));
-  the rest of amctrl remains excluded pending qualified provenance and
-  distribution review. The derived PGF reader `src/rt/pgf.c` was retired on
+- PGD-protected files on a disc image you added are read in memory, automatically, with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
+  every runtime build links the disc PGD reader `src/rt/pgd.c`, which takes the per-file key from the
+  game at run time and writes no decrypted file. Game files locked to one PSP also need
+  [that PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id).
+  The decrypt-only subset of amctrl in `src/core/nk_psp_amctrl.c` checks the PGD MACs and
+  turns the PSN release of a UMD game (NPUMDIMG) into its disc image
+  ([`docs/SETUP.md`](SETUP.md#encrypted-executables)). The derived PGF reader `src/rt/pgf.c` was retired on
   2026-10-25; the public PGF reader is the project-authored
   `src/rt/pgf_public.c` ([#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)).
 
@@ -107,9 +111,10 @@ overstated. State it exactly this way:
   giving linked calls an explicit `resume_pc` through `dispatch_call()` instead of inferring
   the resume boundary from a live `$ra` the callee is allowed to rewrite.
 - Current evidence covers **both CALL and TAIL** tier crossings, for the **implemented
-  interpreter instruction subset only**. That subset is enumerated in
-  `src/rt/guest_interp.h` and is checked in both directions against the cells that execute
-  it ([`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md)).
+  interpreter instruction subset only**. That subset is what the production decoder in
+  `src/rt/guest_interp.c` accepts, and the cosimulation form census checks it in both
+  directions against the forms the cells execute
+  ([`tests/fixtures/cosim/README.md`](../tests/fixtures/cosim/README.md#the-form-census)).
 - Unsupported forms still **fail closed** rather than being decoded as some unrelated
   arithmetic form. The cosimulation fixtures cover a three-frame nested call chain run in
   the interpreter (`rs`) and an interpreted middle frame that calls a registered native body
@@ -126,8 +131,10 @@ Do not restate this as "arbitrary valid-input AOT to interpreter and back is pro
 The active public repository contains source-owned runtime/tooling, synthetic
 fixtures, public title manifests, and explicit provenance controls. It excludes decrypted
 modules, generated retail translation, title assets, saves, captures, private routes,
-private oracles, console-bound or user keys, unresolved PGF/PGD implementations, the
-extended ISO/audio backends, and historical private work products. Its source does carry
+private oracles, console-bound or user keys, the retired private PGF and PGD backends, the
+retired ISO/audio backends, and historical private work products. The public runtime's
+Joliet, Rock Ridge and multi-extent support is Experimental
+([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918)). Its source does carry
 the public game-decryption key tables that PPSSPP also ships, in
 `src/core/nk_psp_builtin_keys.c` ([`README.md`](../README.md),
 [`AGENTS.md` section 5](../AGENTS.md#5-private-and-public-boundaries)). A public-scope build therefore
@@ -144,8 +151,10 @@ external oracles remain unavailable rather than passing.
 
 The machine-readable policy in [`assets/public_source_profile.json`](../assets/public_source_profile.json)
 is authoritative. [`PUBLIC_EXPORT.json`](../PUBLIC_EXPORT.json), the provenance
-ledger, release manifest, SBOMs, and `tools/publish_audit.py` must describe the
-same exact bytes. A candidate or export cannot select a relaxed private audit
+ledger, release manifest, SBOMs, and `tools/publish_audit.py` must all pass for the
+same exact tree ([Required predicates](PUBLICATION_READINESS.md#required-predicates)).
+The committed export and ledger carry no content hashes of that tree; verification
+recomputes them from it. A candidate or export cannot select a relaxed private audit
 mode or self-authorize provenance.
 
 Do not treat this summary as a release announcement. Update it only when the

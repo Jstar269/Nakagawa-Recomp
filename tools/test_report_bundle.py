@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import datetime as dt
 import json
 import os
+import re
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,7 @@ def no_gpu() -> list[str]:
 
 
 def build(inputs: rb.ReportInputs, **kwargs: object) -> rb.BundlePlan:
+    kwargs = {"power": lambda: "plugged in", "refresh": lambda: ["60 Hz"], **kwargs}
     return rb.build_plan(inputs, IDENTITY, ROOT, now=NOW, doctor=no_doctor, gpu=no_gpu,
                          memory=lambda: 16 * 1024 ** 3, **kwargs)  # type: ignore[arg-type]
 
@@ -122,6 +126,70 @@ class RedactionTests(unittest.TestCase):
         short = rb.Identity(user_names=("ab",), host_names=("xy",))
         self.assertEqual(rb.redact_text("a cab ab; host xy", short), "a cab <user>; host <host>")
 
+    def test_sound_device_names_on_audio_lines(self) -> None:
+        """The game log names the sound device, which often carries its owner's name. Whatever the
+        name holds, only <device> is left of it, and the rest of the line stays."""
+        name = 'Headphones (Synth\'s "Best" [Pods] \u00e9\u3042)'
+        changed = "audio: the system's default output changed"
+        cases = {
+            f'audio: playing on "{name}" (the system\'s default output)\nsay "hi"':
+                'audio: playing on "<device>" (the system\'s default output)\nsay "hi"',
+            f'{changed}: now playing on "{name}" (was "Old {name}")\r\nnext':
+                f'{changed}: now playing on "<device>" (was "<device>")\r\nnext',
+            f'{changed}: now playing on "{name}"\n': f'{changed}: now playing on "<device>"\n',
+            f'{changed} to a device SDL does not name (was "{name}")':
+                f'{changed} to a device SDL does not name (was "<device>")',
+            'audio: playing on "Synth\'s Pods': 'audio: playing on "<device>"',
+            'my_audio: "kept"': 'my_audio: "kept"',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), expected)
+        self.assertEqual(rb.redact_text('audio: on "x"', rb.Identity(user_names=("device",))),
+                         'audio: on "<device>"')
+
+    def vectors(self, table_name: str, columns: int) -> list[list[str]]:
+        """The rows of a table of strings in tests/native/test_player_state.c."""
+        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        table = re.search(table_name + r"\[\] = \{\n(.*?)\n\};", source, re.S)
+        assert table is not None
+        body = re.sub(r"^ */\*.*\*/\n", "", table.group(1), flags=re.M)
+        literal = r'"(?:[^"\\]|\\.)*"'
+        row = r"\s*\{" + r",\s+".join([f"({literal})"] * columns) + r"\},"
+        rows = re.findall(row, body)
+        self.assertEqual(re.sub(row, "", body).strip(), "")
+        return [[ast.literal_eval(item) for item in found] for found in rows]
+
+    def test_shared_name_vectors(self) -> None:
+        """#5038, #4648: the vectors in tests/native/test_player_state.c (k_report_name_vectors),
+        which Copy details and the report link pass too: one name rule for both redactors, and
+        the redaction's own <path>, <user> and <host> kept whatever the names are."""
+        rows = self.vectors("k_report_name_vectors", 4)
+        self.assertGreaterEqual(len(rows), 9)
+        for user, host, text, expected in rows:
+            identity = rb.Identity(user_names=(user,) if user else (),
+                                   host_names=(host,) if host else ())
+            with self.subTest(user=user, host=host, text=text):
+                self.assertEqual(rb.redact_text(text, identity), expected)
+
+    def test_shared_path_vectors(self) -> None:
+        """#5960: k_report_path_vectors in the same file. The folders below ~ and the text after a
+        path stay, and no name does. As a value and as a log quotes it in JSON."""
+        rows = self.vectors("k_report_path_vectors", 5)
+        self.assertGreaterEqual(len(rows), 45)
+        for row in rows:
+            home, user, host, text, expected = (
+                item.replace("@U", USERS).replace("@H", HOMEDIR).replace("@D", "One" + "Drive").replace("@B", BS)
+                for item in row)
+            identity = rb.Identity(home_dirs=(home,) if home else (),
+                                   user_names=(user,) if user else (),
+                                   host_names=(host,) if host else ())
+            with self.subTest(home=home, text=text):
+                shown = rb.redact_text(text, identity)
+                self.assertEqual(shown, expected)
+                if text.startswith("{"):
+                    self.assertEqual(json.loads(shown), rb._redact_json(json.loads(text), identity))
+
     def test_sensitive_json_values_are_removed_regardless_of_container_shape(self) -> None:
         marker = "SYNTHETIC-" + "REDACTION-MARKER"
         scrubbed = rb._scrub_json({
@@ -172,6 +240,42 @@ class RedactionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False):
             identity = rb.Identity.from_environment()
         self.assertIn(f"Z:\\{USERS}\\DriveUser", identity.home_dirs)
+
+    def test_a_home_behind_a_link_is_hidden_in_both_spellings(self) -> None:
+        """Some Linux systems link /home to /var/home: HOME says one spelling, a resolved path in a
+        log another. The account name differs from the folder's, so only the folder rule can hide it."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            real = base / "behind" / "quillfern"
+            real.mkdir(parents=True)
+            try:
+                (base / "people").symlink_to(base / "behind", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"this host does not let a test make a link: {exc}")
+            home = base / "people" / "quillfern"
+            env = {"HOME": str(home), "USERPROFILE": str(home)}
+            with mock.patch.dict(os.environ, env):
+                identity = rb.Identity.from_environment()
+            for spelling in (home, real):
+                with self.subTest(spelling=spelling.parent.name):
+                    text = f"opened {spelling}{os.sep}x.log"
+                    self.assertEqual(rb.redact_text(text, identity), f"opened ~{os.sep}x.log")
+                    shown = json.dumps(rb._redact_json({"data": str(spelling / "data")}, identity))
+                    self.assertNotIn("quillfern", shown)
+                    # A neighbour whose name is longer is another folder: it never becomes "~anne".
+                    self.assertNotIn("~anne", rb.redact_text(f"{spelling}anne{os.sep}x", identity))
+
+    @unittest.skipIf(os.name == "nt", "a POSIX root as the home folder")
+    def test_no_home_or_a_root_home_leaves_other_paths_readable(self) -> None:
+        text = "opened /srv/games/x.log"
+        for home in (None, "", "/", "//", ".", "/srv/synthetic-missing-home"):
+            with self.subTest(home=home), mock.patch.dict(os.environ):
+                os.environ.pop("USERPROFILE", None)
+                os.environ.pop("HOME", None)
+                if home is not None:
+                    os.environ["HOME"] = home
+                homes = rb.Identity.from_environment().home_dirs
+                self.assertEqual(rb.redact_text(text, rb.Identity(home_dirs=homes)), text)
 
     def test_short_home_dir_is_not_redacted_and_windows_drive_is_case_insensitive(self) -> None:
         """Too-short paths must not corrupt logs, while custom Windows drives must match any case."""
@@ -247,6 +351,8 @@ class ExclusionTests(unittest.TestCase):
             "decrypted/boot.txt", "discs/x.txt", "titles/ULUS/log.txt", "savedata.sav",
             "idstorage.txt", "fuseid.txt", "license.rif", "private_key.txt", "x.pem",
             "console-secret.txt", "libs.dll", "tool.exe",
+            # The player's private console file (#5126), by its folder and by its name.
+            "keys/console_fuse_id.json", "console_fuse_id.json",
         ]
         for name in refused:
             with self.subTest(name=name):
@@ -304,6 +410,9 @@ class Fixture:
         (self.logs / "psp.key").write_text("KEY-MARKER\n", encoding="utf-8")
         (self.logs / "frame-0001.png").write_bytes(b"\x89PNG FRAME-MARKER")
         (self.config / "fuseid.json").write_text('{"fuse": "FUSE-MARKER"}', encoding="utf-8")
+        (self.data / "keys").mkdir()
+        (self.data / "keys" / "console_fuse_id.json").write_text(
+            '{"entries": {"console.fuse_id": "FUSE-MARKER"}}', encoding="utf-8")
         (self.config / "keys.json").write_text('{"k": "KEY-MARKER"}', encoding="utf-8")
         (self.config / "input_profiles").mkdir()
         (self.config / "input_profiles" / "TEST00001.json").write_text("{}", encoding="utf-8")
@@ -343,6 +452,39 @@ class BundleTests(unittest.TestCase):
     def written(self, plan: rb.BundlePlan) -> zipfile.ZipFile:
         path = rb.write_bundle(plan, self.base / "reports", now=NOW)
         return zipfile.ZipFile(path)
+
+    def test_build_log_keeps_raw_lines_and_report_routing_is_unchanged(self) -> None:
+        """#4530 item 3: the Build screen's marked sentences change no log. The build runs as
+        BUILD PACKAGE starts it (the command line test_package_builder.c pins: --progress-json
+        and --log-file in the logs folder), and its log keeps every progress event as the raw
+        "[stage] STATUS: message" line. The problem report collects that logs folder as it
+        always has: the runtime logs, player output and the developer log, not build logs, so
+        nothing here copies the build log into another file to make it appear there."""
+        logs = self.fx.logs
+        progress = logs / "build_TEST00001_progress.jsonl"
+        log = logs / "build_TEST00001.log"
+        cli_root = self.base / "cli-user-data"  # no library: the build stops in preflight
+        cli_root.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "TEST00001",
+             "--build-speed", "balanced", "--progress-json", str(progress), "--log-file", str(log),
+             "--user-data-root", str(cli_root)],
+            cwd=ROOT, capture_output=True, text=True, timeout=120, check=False)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        self.assertTrue(events, proc.stderr)
+        self.assertEqual(events[-1]["status"], "FAIL")
+        raw = [f"[{e['stage']}] {e['status']}: {e['message']}" for e in events]
+        logged = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("[")]
+        self.assertEqual(logged, raw)
+        with self.written(build(self.fx.inputs())) as archive:
+            names = archive.namelist()
+            self.assertNotIn("logs/" + log.name, names)
+            self.assertNotIn("logs/" + progress.name, names)
+            self.assertIn("logs/player-output.txt", names)
+            for name in names:
+                self.assertNotIn(raw[-1].encode("utf-8"), archive.read(name), name)
 
     def test_expected_files_are_present(self) -> None:
         plan = build(self.fx.inputs())
@@ -389,6 +531,89 @@ class BundleTests(unittest.TestCase):
             for info in archive.infolist():
                 self.assertNotIn(b"synthetic nickname 7", archive.read(info).lower(), info.filename)
 
+    def test_no_file_holds_a_name_that_is_not_plain_ascii(self) -> None:
+        """JSON escapes such a name, and the escaped text hid only a part of it. Every file is
+        checked as written and, when it is JSON, with its strings and keys decoded."""
+        for name in ("J\u00fcrgen", "Andr\u00e9", "\u00dcrsula", "\u674e", "\u674e\u660e",
+                     "\u0418\u0432\u0430\u043d", "O'Brien", "Ren\u00e9 O'Neil"):
+            for home in (f"C:{BS}{USERS}{BS}{name}", f"/{HOMEDIR}/{name}", f"D:{BS}Profiles{BS}{name}"):
+                with self.subTest(name=name, home=home), tempfile.TemporaryDirectory() as temporary:
+                    fx = Fixture(Path(temporary))
+                    sep = "/" if home.startswith("/") else BS
+                    below = f"{home}{sep}Games"
+                    said = {"detail": f"first line\n{name}: {below}", below: "key", name: [name, below]}
+                    for escaped in (True, False):
+                        # A log line can quote JSON; there it is text, not values.
+                        quoted = json.dumps({"by": name, below: [name, below]}, ensure_ascii=escaped)
+                        lines = f"user {name}, {below}\n{quoted}\n"
+                        for log in ("game-TEST00001-last.txt", "game-TEST00001-prev.txt",
+                                    "player-output.txt", "developer-log.txt"):
+                            (fx.logs / log).write_text(lines, encoding="utf-8")
+                        (fx.config / "settings.json").write_text(
+                            json.dumps(said, ensure_ascii=escaped), encoding="utf-8")
+                        (fx.logs / "flight-recorder.json").write_text(json.dumps(
+                            {"build": below, "by": f"line\n{name}", name: 1, below: 2},
+                            ensure_ascii=escaped), encoding="utf-8")
+                        for doctor in (json.dumps(said, indent=2, ensure_ascii=escaped),
+                                       f"no JSON: {name} {below} {quoted}"):
+                            plan = rb.build_plan(
+                                fx.inputs(title_name=f"Title for {name}", build_commit="abc123"),
+                                rb.Identity(home_dirs=(home,), user_names=(name,), host_names=(f"{name}-PC",)),
+                                ROOT, now=NOW, doctor=lambda _root, text=doctor: text,
+                                gpu=lambda who=name: [f"GPU of {who}"], memory=lambda: None)
+                            self.assertEqual(len(plan.entries), 8)
+                            for entry in plan.entries:
+                                self.assert_hides(name, entry)
+                    settings = json.loads(next(e.data for e in plan.entries if e.arcname == "settings/settings.json"))
+                    self.assertEqual(settings, {"detail": f"first line\n<user>: ~{sep}Games",
+                                                f"~{sep}Games": "key", "<user>": ["<user>", f"~{sep}Games"]})
+
+    def assert_hides(self, name: str, entry: rb.BundleEntry) -> None:
+        """Neither the name nor a part of it is in the file: a part is what an escape left over."""
+        text = entry.data.decode("utf-8")
+        shown = [text]
+        if entry.arcname.endswith(".json") or text.startswith("{"):
+            shown.append(json.dumps(json.loads(text), ensure_ascii=False))
+        parts = [name, json.dumps(name)[1:-1], *re.findall(r"[A-Za-z]{3,}", name)]
+        parts += [f"{BS}u{ord(char):04x}" for char in name if ord(char) > 127]
+        for form in shown:
+            for part in parts:
+                self.assertNotIn(part.lower(), form.lower(), msg=entry.arcname)
+
+    def test_a_sound_device_and_an_account_with_other_letters_in_one_json_text(self) -> None:
+        """The device rule reads a line's quotes and the name rules read JSON's escapes, both in the
+        same text: as a log quotes it, and as values."""
+        name, device = "J\u00fcrgen", "Zo\u00eb's B\u00f6xen"
+        who = rb.Identity(user_names=(name,))
+        said = {"by": name, "log": f'audio: playing on "{device}" (the system\'s default output)'}
+        for escaped in (True, False):
+            with self.subTest(escaped=escaped):
+                shown = rb.redact_text(json.dumps(said, ensure_ascii=escaped), who)
+                self.assertIn('"by": "<user>"', shown)
+                self.assertIn("<device>", shown)
+                for part in ("rgen", "Zo", "xen", "00fc", "00eb", "00f6", "\u00fc", "\u00eb", "\u00f6"):
+                    self.assertNotIn(part, shown)
+        self.assertEqual(rb._redact_json(said, who), {
+            "by": "<user>", "log": 'audio: playing on "<device>" (the system\'s default output)'})
+
+    def test_settings_and_a_log_that_quotes_them_stay_valid_json(self) -> None:
+        """#5960: a path right before a quote mark, an escaped line break and a folder below the
+        user folder. The settings are in the report, and the line in the log reads the same."""
+        said = {"last": f'cannot open "D:{BS}Morgan{BS}x"\n{USER} at {WIN_HOME}{BS}AppData{BS}Local'}
+        quoted = json.dumps(said)
+        (self.fx.config / "settings.json").write_text(quoted, encoding="utf-8")
+        (self.fx.logs / "player-output.txt").write_text(quoted + "\nlast line\n", encoding="utf-8")
+        plan = build(self.fx.inputs())
+        entries = {entry.arcname: entry.data.decode("utf-8") for entry in plan.entries}
+        shown = {"last": f'cannot open "<path>"\n<user> at ~{BS}AppData{BS}Local'}
+        self.assertEqual(json.loads(entries["settings/settings.json"]), shown)
+        line, last = entries["logs/player-output.txt"].splitlines()
+        self.assertEqual((json.loads(line), last), (shown, "last line"))
+
+    def test_keys_that_become_equal_are_all_kept(self) -> None:
+        self.assertEqual(rb._redact_json({"D:/one": 1, "E:/two": 2, "F:/three": [None, 2.5, True]}, IDENTITY),
+                         {"<path>": 1, "<path> (2)": 2, "<path> (3)": [None, 2.5, True]})
+
     def test_flight_recorder_summary_has_sizes_not_contents(self) -> None:
         plan = build(self.fx.inputs())
         with self.written(plan) as archive:
@@ -407,6 +632,35 @@ class BundleTests(unittest.TestCase):
                        "Title id: TEST00001", "Region: US", "package built; game staged",
                        "logs/game-TEST00001-last.txt", "Made: 2026-11-02 12:30:44Z"):
             self.assertIn(needle, about)
+
+    def test_about_keeps_its_own_words_whatever_the_account_is_called(self) -> None:
+        """#4648: about.txt's own words stay when the account or machine is named like one of
+        them; the values it quotes are still redacted."""
+        identity = rb.Identity(user_names=("game", "user"), host_names=("name",))
+        plan = rb.build_plan(self.fx.inputs(), identity, ROOT, now=NOW, doctor=no_doctor,
+                             gpu=lambda: ["game GPU"], memory=lambda: None)
+        about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
+        self.assertIn("your account name as <user> and this device's\n", about)
+        self.assertIn("name as <host>. Game files, saves, dumps, traces and keys", about)
+        self.assertIn("Title name: ", about)
+        self.assertIn("GPU and driver: <user> GPU\n", about)
+
+    def test_about_redacts_each_value_it_quotes(self) -> None:
+        """#4648: about.txt redacts value by value, so a name in any of them is masked."""
+        identity = rb.Identity(user_names=("alice",), host_names=())
+        given = self.fx.inputs()
+        inputs = rb.ReportInputs(given.user_data_root, given.logs_dir, given.config_dir,
+                                 title_id="alice", title_name="alice", region="alice")
+        entries = [rb.BundleEntry("logs/alice.txt", b"", note="kept by alice")]
+        with mock.patch.object(rb.platform, "platform", return_value="OS alice"), \
+                mock.patch.object(rb.platform, "processor", return_value="CPU alice"):
+            about = rb.build_about(inputs, entries, ROOT, NOW, lambda: ["GPU alice"], lambda: None,
+                                   lambda text: rb.redact_text(text, identity))
+        for line in ("OS: OS <user>\n", "CPU: CPU <user>\n", "GPU and driver: GPU <user>\n",
+                     "Title id: <user>\n", "Title name: <user>\n", "Region: <user>\n",
+                     "  logs/<user>.txt  (0 bytes)  kept by <user>\n"):
+            self.assertIn(line, about)
+        self.assertNotIn("alice", about)
 
     def test_preview_lists_exactly_what_is_written(self) -> None:
         plan = build(self.fx.inputs())
@@ -433,6 +687,58 @@ class BundleTests(unittest.TestCase):
                 self.assertRegex(about, r"player-output.txt .*last written 2026-11-02 12:29:24Z")
                 self.assertRegex(about, r"developer-log.txt .*last written 2026-11-02 12:29:14Z")
                 self.assertEqual(about.count("older than the package"), 2 if age < 10 else 1)
+
+    @staticmethod
+    def mark_line(problem: str, seconds: int, mode: str = "authentic") -> str:
+        """The line gui.c writes, from its own format, so the two sides cannot drift apart."""
+        source = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        found = re.search(r'#define PAUSE_MARK_FORMAT [^"]*"([^"]+)"', source)
+        assert found is not None, "gui.c's PAUSE_MARK_FORMAT was not found"
+        return str(found.group(1).removesuffix(chr(92) + "n").replace("%llu", "%u")
+                   % (problem, 2026, 11, 2, 12, 5, 9, seconds * 1000 + 7, seconds * 60, mode))
+
+    def test_about_lists_the_marked_problems_first(self) -> None:
+        """#3404: a moment the player marked from the pause menu leads the report, although the log
+        that holds it is too long to be kept whole."""
+        def about() -> str:
+            with self.written(build(self.fx.inputs())) as archive:
+                self.assertEqual(archive.namelist()[0], "about.txt")
+                return archive.read("about.txt").decode()
+
+        self.assertNotIn("marked", about())
+        last = self.fx.logs / "game-TEST00001-last.txt"
+        first = self.mark_line("audio", 20)
+        last.write_text("\n".join([
+            "boot", first, *["frame"] * (rb.MAX_LOG_BYTES // 6 + 40_000),
+            self.mark_line("video", 3723, "enhanced"), f"guest says {first}",
+            first.replace("audio", f"audio {USER}"), first + " tail", ""]), encoding="utf-8")
+        (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(
+            (self.mark_line("input", 61, "ace") + "\r\n" + self.mark_line("other", 62) + "\r\n").encode("utf-16"))
+        (self.fx.logs / "game-TEST00002-last.txt").write_text(first + "\n", encoding="utf-8")
+        with self.written(build(self.fx.inputs())) as archive:
+            text = archive.read("about.txt").decode()
+            self.assertNotIn(first.encode(), archive.read("logs/game-TEST00001-last.txt").splitlines(),
+                             "the log's tail no longer holds the first mark")
+        section = text[text.index("Problems marked in the game:"):text.index("Report format:")]
+        self.assertEqual(section.splitlines(), [
+            "Problems marked in the game:",
+            "  logs/game-TEST00001-last.txt",
+            "    2026-11-02 12:05:09Z  Sound  0:00:20 into the run, VBLANK 1200, Authentic",
+            "    2026-11-02 12:05:09Z  Picture  1:02:03 into the run, VBLANK 223380, Enhanced",
+            "  logs/game-TEST00001-prev.txt",
+            "    2026-11-02 12:05:09Z  Controls  0:01:01 into the run, VBLANK 3660, Ace",
+            "    2026-11-02 12:05:09Z  Something else  0:01:02 into the run, VBLANK 3720, Authentic",
+            "",
+        ])
+
+    def test_about_counts_the_marks_past_its_list(self) -> None:
+        (self.fx.logs / "game-TEST00001-last.txt").write_text(
+            "".join(self.mark_line("audio", n) + "\n" for n in range(rb.MAX_MARKS_LISTED + 3)), encoding="utf-8")
+        with self.written(build(self.fx.inputs())) as archive:
+            text = archive.read("about.txt").decode()
+        self.assertEqual(text.count("into the run"), rb.MAX_MARKS_LISTED)
+        self.assertIn("    3 earlier not listed\n", text)
+        self.assertIn(f"0:00:{rb.MAX_MARKS_LISTED + 2} into the run", text, "the newest marks are the ones listed")
 
     def test_about_does_not_infer_age_from_a_directory_or_another_title(self) -> None:
         self.fx.package.unlink()
@@ -518,6 +824,33 @@ class BundleTests(unittest.TestCase):
                 data = archive.read(info).lower()
                 self.assertNotIn(b"synthetic nickname 7", data, info.filename)
                 self.assertNotIn(b"secret-token-value", data, info.filename)
+
+    def test_a_session_recording_is_named_by_the_log_and_never_included(self) -> None:
+        # Session recording (#4969): the file holds what the player pressed and typed.
+        name = "TEST00001-20261223-120000.nkrec"
+        recordings = self.fx.logs / "recordings"
+        recordings.mkdir()
+        (recordings / name).write_text("NKREC v=1\nNKANSW typed-text\n", encoding="utf-8")
+        (self.fx.logs / "developer-log.txt").write_text(
+            f"runtime: session recording {name}: whole, 27 bytes\n", encoding="utf-8")
+        plan = build(self.fx.inputs())
+        with self.written(plan) as archive:
+            self.assertIn(name.encode(), archive.read("logs/developer-log.txt"))
+            self.assertIn(b"whole, 27 bytes", archive.read("logs/developer-log.txt"))
+            for info in archive.infolist():
+                self.assertNotIn(".nkrec", info.filename)
+                data = archive.read(info)
+                for private in (b"typed-text", b"SAVE-MARKER", WIN_HOME.encode(), POSIX_HOME.encode()):
+                    self.assertNotIn(private, data, info.filename)
+            self.assertIsNotNone(rb.exclusion_reason(name))
+        # Its lines are plain text: a log that holds one of any kind is left out, without the first line too.
+        for kind in ("NKREC", "NKPAD", "NKANSW", "NKDLG", "NKCLK", "NKCKPT", "NKREC_END"):
+            with self.subTest(kind):
+                (self.fx.logs / "game-TEST00001-prev.txt").write_text(
+                    f"a log line\n{kind} typed-text\n", encoding="utf-8")
+                with self.written(build(self.fx.inputs())) as archive:
+                    for info in archive.infolist():
+                        self.assertNotIn(b"typed-text", archive.read(info), info.filename)
 
     def test_a_binary_renamed_to_a_log_is_skipped(self) -> None:
         (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(b"~PSP\x00\x00" + bytes(range(256)))
@@ -790,6 +1123,105 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Secondary GPU | driver 2.0", about)
         self.assertIn("Package state: no title chosen", about)
 
+    def test_about_names_the_power_state_and_the_refresh_rates(self) -> None:
+        """#2809: a laptop on its battery and a mixed-rate desktop explain many speed reports."""
+        power_probe, refresh_probe = mock.Mock(return_value="plugged in"), mock.Mock(return_value=[])
+        plan = build(self.fx.inputs(), power=power_probe, refresh=refresh_probe)
+        text = next(e.data for e in plan.entries if e.arcname == "about.txt")
+        power_probe.assert_not_called()
+        refresh_probe.assert_not_called()
+        self.assertNotIn(b"Display refresh rate:", text)
+        self.assertNotIn(b"Power:", text)
+
+        def about(power: str, rates: list[str]) -> str:
+            plan = build(self.fx.inputs(include_power_and_refresh=True), power=lambda: power, refresh=lambda: rates)
+            return str(next(e for e in plan.entries if e.arcname == "about.txt").data, "utf-8")
+
+        text = about("on battery, 54% charged", ["144 Hz", "60 Hz"])
+        self.assertEqual(text.count("\nDisplay refresh rate:"), 1)
+        self.assertEqual(text.count("\nPower:"), 1)
+        self.assertIn("\nDisplay refresh rate: 144 Hz, 60 Hz\nPower: on battery, 54% charged\n", text)
+        self.assertIn("\nDisplay refresh rate: unknown\nPower: unknown\n", about("unknown", []))
+
+    def test_windows_power_status_fields(self) -> None:
+        def read(ac: int, flag: int, percent: int, answered: int = 1) -> str:
+            def fill(pointer: object) -> int:
+                ctypes.memmove(pointer, bytes([ac, flag, percent, 0]) + bytes(8), 12)  # type: ignore[arg-type]
+                return answered
+            return str(rb._windows_power(mock.Mock(GetSystemPowerStatus=fill)))
+
+        self.assertEqual(read(1, 8, 80), "plugged in, 80% charged")
+        self.assertEqual(read(0, 1, 54), "on battery, 54% charged")
+        self.assertEqual(read(1, 128, 255), "plugged in")       # a desktop has no battery
+        self.assertEqual(read(1, 128, 0), "plugged in")         # and its percentage says nothing
+        self.assertEqual(read(0, 255, 255), "on battery")
+        self.assertEqual(read(255, 255, 255), "unknown")
+        self.assertEqual(read(1, 8, 80, answered=0), "unknown")
+
+    def test_linux_power_supplies(self) -> None:
+        def read(**supplies: dict[str, str]) -> str:
+            with tempfile.TemporaryDirectory() as folder:
+                for name, values in supplies.items():
+                    (Path(folder) / name).mkdir()
+                    for key, value in values.items():
+                        (Path(folder) / name / key).write_text(value + "\n", encoding="ascii")
+                return str(rb._linux_power(Path(folder)))
+
+        battery = {"type": "Battery", "status": "Discharging", "capacity": "54"}
+        self.assertEqual(read(AC={"type": "Mains", "online": "0"}, BAT0=battery), "on battery, 54% charged")
+        self.assertEqual(read(AC={"type": "Mains", "online": "1"},
+                              BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
+        self.assertEqual(read(BAT0=battery), "on battery, 54% charged")
+        self.assertEqual(read(mouse={**battery, "scope": "Device"}), "unknown")
+        # A desktop's empty USB-C port is an offline supply, and that proves no battery.
+        port = {"type": "USB", "online": "0"}
+        self.assertEqual(read(ucsi=port), "unknown")
+        self.assertEqual(read(ucsi=port, mouse={**battery, "scope": "Device"}), "unknown")
+        self.assertEqual(read(ucsi=port, BAT0={**battery, "status": "Full"}), "unknown")
+        self.assertEqual(read(ucsi=port, BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
+        self.assertEqual(read(AC={"type": "Mains", "online": "1"}, ucsi=port, BAT0=battery),
+                         "plugged in, 54% charged")
+        self.assertEqual(read(BAT0={**battery, "status": "Full"}), "plugged in, 54% charged")
+        self.assertEqual(read(BAT0={**battery, "status": "Unknown"}), "unknown")
+        # Two batteries, used one after the other.
+        self.assertEqual(read(BAT0={**battery, "status": "Not charging"}, BAT1=battery),
+                         "on battery, 54% charged")
+        self.assertEqual(read(), "unknown")
+
+    def test_windows_refresh_rates_read_the_documented_structures(self) -> None:
+        """The fake writes at the byte offsets of DISPLAY_DEVICEW and DEVMODEW."""
+        displays = [(1, 60), (0, 75), (1 | 4, 144), (1, 1)]   # state (attached 1, primary 4), rate
+
+        def devices(_adapter: None, index: int, pointer: object, _flags: int) -> int:
+            if index >= len(displays):
+                return 0
+            raw = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint8 * 840)).contents  # type: ignore[arg-type]
+            self.assertEqual(struct.unpack_from("<I", raw, 0)[0], 840)
+            struct.pack_into("<H", raw, 4, index + 1)
+            struct.pack_into("<I", raw, 324, displays[index][0])
+            return 1
+
+        def settings(name: object, which: int, pointer: object) -> int:
+            self.assertEqual(which, 0xFFFFFFFF)
+            raw = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint8 * 220)).contents  # type: ignore[arg-type]
+            self.assertEqual(struct.unpack_from("<H", raw, 68)[0], 220)
+            struct.pack_into("<I", raw, 184, displays[name[0] - 1][1])  # type: ignore[index]
+            return 1
+
+        user32 = mock.Mock(EnumDisplayDevicesW=devices, EnumDisplaySettingsW=settings)
+        self.assertEqual(rb._windows_refresh_rates(user32), ["144 Hz", "60 Hz"])
+
+    def test_xrandr_refresh_rates(self) -> None:
+        text = ("Screen 0: minimum 16 x 16, current 4480 x 1440, maximum 32767 x 32767\n"
+                "HDMI-1 connected 1920x1080+2560+0 (normal left inverted) 520mm x 290mm\n"
+                "   1920x1080     60.00*+  50.00\n"
+                "   1280x720      59.94\n"
+                "DP-1 connected primary 2560x1440+0+0 (normal left inverted) 600mm x 340mm\n"
+                "   2560x1440    143.97 +  119.88*\n"
+                "DP-2 disconnected (normal left inverted)\n")
+        self.assertEqual(rb._xrandr_refresh_rates(text), ["119.88 Hz", "60.00 Hz"])
+        self.assertEqual(rb._xrandr_refresh_rates(""), [])
+
     def test_doctor_and_about_outputs_are_redacted(self) -> None:
         """Identity strings in nk_doctor.txt and about.txt must be redacted before entering the bundle."""
         plan = rb.build_plan(
@@ -971,11 +1403,56 @@ class InstalledCopyGapTests(unittest.TestCase):
         self.assertNotIn(private_path, doctor)
         self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
 
+    def gpu_report(self, stdout: bytes | None, platform: str = "win32") -> tuple[str, list[str]]:
+        """about.txt of a report whose video adapter query answered ``stdout``, and the command."""
+        answer = subprocess.CompletedProcess(["query"], 0, stdout, b"")
+        with (mock.patch.object(rb.sys, "platform", platform),
+              mock.patch.object(rb, "powershell_exe", return_value="powershell"),
+              mock.patch.object(rb, "powershell_env", return_value={}),
+              mock.patch.object(rb.subprocess, "run", return_value=answer) as launch):
+            adapters = rb._gpu_lines()
+        launch.assert_called_once()
+        # Bytes: a decoding inside subprocess leaves stdout None on Windows.
+        for keyword in ("text", "encoding", "errors", "universal_newlines"):
+            self.assertNotIn(keyword, launch.call_args.kwargs)
+        plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                             doctor=no_doctor, gpu=lambda: adapters, memory=lambda: None)
+        with zipfile.ZipFile(rb.write_bundle(plan, self.base / "reports", now=NOW)) as archive:
+            return archive.read("about.txt").decode("utf-8"), launch.call_args.args[0]
+
+    def test_a_graphics_card_name_with_an_accent_reaches_the_report(self) -> None:
+        """#5714: PowerShell is told to write UTF-8, and the name is shown as it is."""
+        names = ("Carte vid\u00e9o de base Microsoft", "Adaptador de pantalla b\u00e1sico de Microsoft")
+        answer = "".join(f"{name} | driver 10.0\r\n" for name in names).encode("utf-8")
+        about, command = self.gpu_report(answer)
+        self.assertIn(f"GPU and driver: {names[0]} | driver 10.0\n", about)
+        self.assertIn(f"                {names[1]} | driver 10.0\n", about)
+        self.assertTrue(command[-1].startswith("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "))
+
+    def test_a_graphics_card_name_in_a_code_page_still_makes_a_report(self) -> None:
+        """#5714: a console that keeps its code page costs the letter, never the report."""
+        for platform, suffix in (("win32", ""), ("linux", " VGA")):
+            for encoding in ("cp850", "cp1252"):
+                with self.subTest(platform=platform, encoding=encoding):
+                    about, _ = self.gpu_report(f"Carte vid\u00e9o{suffix}\r\n".encode(encoding), platform)
+                    self.assertIn(f"GPU and driver: Carte vid\ufffdo{suffix}\n", about)
+
+    def test_no_graphics_card_answer_is_left_out_of_the_report(self) -> None:
+        for answer in (None, b"", b" \r\n\r\n"):
+            with self.subTest(answer=answer):
+                self.assertIn("GPU and driver: unknown\n", self.gpu_report(answer)[0])
+
+    def test_a_control_character_in_a_graphics_card_name_stays_out(self) -> None:
+        about, _ = self.gpu_report("Test\x1b\x00\x85\u202eGPU\x07 | driver 1.0\r\n".encode("utf-8"))
+        self.assertIn("GPU and driver: Test    GPU  | driver 1.0\n", about)
+        self.assertEqual([ch for ch in about if not ch.isprintable() and ch != "\n"], [])
+
     def bundled_doctor_failure(self, error: Exception) -> str:
         (self.staged / "tools" / "nk_doctor.py").touch()
         with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
             plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
-                                 gpu=no_gpu, memory=lambda: None)
+                                 gpu=no_gpu, memory=lambda: None, power=lambda: "unknown",
+                                 refresh=lambda: [])
         launch.assert_called_once()
         written = rb.write_bundle(plan, self.base / "reports", now=NOW)
         with zipfile.ZipFile(written) as archive:
@@ -1050,6 +1527,15 @@ class CliTests(unittest.TestCase):
                     for marker in FORBIDDEN_MARKERS:
                         self.assertNotIn(marker, data)
                     self.assertNotIn(USER.lower().encode(), data.lower())
+
+    def test_report_power_and_refresh_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            done = self.run_cli(Path(tmp), "--include-power-and-refresh", fx=fx)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with zipfile.ZipFile(json.loads(done.stdout)["path"]) as archive:
+                self.assertIn(b"\nDisplay refresh rate:", archive.read("about.txt"))
+                self.assertIn(b"\nPower:", archive.read("about.txt"))
 
     def test_bad_title_id_exits_with_a_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

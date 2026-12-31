@@ -42,6 +42,11 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     return -1;
 }
 
+int iso_is_folder(const char *guest_path) {
+    warn_public_safe_iso("iso_is_folder", guest_path);
+    return 0;
+}
+
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     (void)lba;
     (void)offset;
@@ -50,9 +55,28 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     return -1;
 }
 
+void iso_set_overlay(IsoOverlay overlay) { (void)overlay; }
+
+void iso_mods_state(IsoModsState *out) { *out = (IsoModsState){0}; }
+
+int iso_mods_lost(char mod[256]) {
+    (void)mod;
+    return 0;
+}
+
+int iso_mods_keep_disc_file(const char *usrdir_path) {
+    (void)usrdir_path;
+    return 1;
+}
+
 uint32_t iso_physical_lba(uint32_t lba_or_token) {
     (void)lba_or_token;
     return 0;
+}
+
+int iso_digest(enum IsoDigestMode mode, uint8_t out[32]) {
+    (void)mode; (void)out;
+    return -1;
 }
 
 int iso_sector_count(uint32_t *out_sectors) {

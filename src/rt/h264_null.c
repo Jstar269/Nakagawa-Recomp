@@ -14,8 +14,10 @@
 
 typedef struct {
     uint64_t ps_offset;
-    int64_t pts;
+    int64_t pts, dts;
+    uint32_t size;
     int has_pts;
+    int pictureless;   /* the decoder can give no picture for it, so it was not given the unit */
 } SrH264AuMetadata;
 
 #define SR_H264_PARAM_SET_MAX 1024u   /* the largest SPS or PPS kept for sr_h264_reopen */
@@ -40,6 +42,7 @@ typedef struct {
      * parameter sets after a reopen. */
     SrH264ParamSet sps[SR_H264_SPS_IDS], pps[SR_H264_PPS_IDS];
     int drain_requested, resend_param_sets;
+    SrH264AuMetadata taken;   /* the unit sr_h264_au_take gave last */
 } SrH264Instance;
 
 static SrH264Instance s_instances[SR_H264_MAX_INSTANCES];
@@ -215,10 +218,10 @@ static void nal_span(const uint8_t *d, uint32_t len, uint32_t sc, uint32_t *from
     *to = *next < len && d[*next - 1u] == 0 ? *next - 1u : *next;
 }
 
-/* The id a parameter set NAL unit names: its first Exp-Golomb value (ue(v)) after `skip` bytes
- * of its payload (the byte after the NAL header), read past emulation prevention bytes
- * (00 00 03). -1 when the bytes end first or the value does not fit. */
-static int param_set_id(const uint8_t *nal, uint32_t len, uint32_t skip) {
+/* The Exp-Golomb value (ue(v)) that comes after `skip` bytes and `before` other such values in a NAL
+ * unit's payload (the byte after the NAL header on), read past emulation prevention bytes (00 00 03).
+ * -1 when the bytes end first or the value does not fit. */
+static int nal_ue(const uint8_t *nal, uint32_t len, uint32_t skip, int before) {
     uint8_t rbsp[16];
     uint32_t n = 0, zeros = 0;
     for (uint32_t i = 1; i < len && n < sizeof(rbsp); i++) {
@@ -226,14 +229,255 @@ static int param_set_id(const uint8_t *nal, uint32_t len, uint32_t skip) {
         zeros = nal[i] == 0 ? zeros + 1u : 0u;
         rbsp[n++] = nal[i];
     }
-    uint32_t bit = skip * 8u, lead = 0;
-    while (bit < n * 8u && !(rbsp[bit / 8u] & (0x80u >> (bit % 8u)))) { lead++; bit++; }
-    if (bit >= n * 8u || lead > 8u || bit + 1u + lead > n * 8u) return -1;
-    bit++;
-    uint32_t value = 0;
-    for (uint32_t i = 0; i < lead; i++, bit++)
-        value = (value << 1) | ((rbsp[bit / 8u] >> (7u - bit % 8u)) & 1u);
-    return (int)((1u << lead) - 1u + value);
+    uint32_t bit = skip * 8u, value = 0;
+    for (; before >= 0; before--) {
+        uint32_t lead = 0;
+        while (bit < n * 8u && !(rbsp[bit / 8u] & (0x80u >> (bit % 8u)))) { lead++; bit++; }
+        if (bit >= n * 8u || lead > 16u || bit + 1u + lead > n * 8u) return -1;
+        bit++;
+        value = 0;
+        for (uint32_t i = 0; i < lead; i++, bit++)
+            value = (value << 1) | ((rbsp[bit / 8u] >> (7u - bit % 8u)) & 1u);
+        value += (1u << lead) - 1u;
+    }
+    return (int)value;
+}
+
+/* ---- the order of a stream's pictures (SrH264Order) ---- */
+
+#define SPS_RBSP_MAX 256u
+typedef struct { const uint8_t *d; uint32_t bits, at; int over; } NalBits;
+
+static uint32_t bits_u(NalBits *b, uint32_t n) {
+    uint32_t v = 0;
+    for (; n; n--, b->at++) {
+        if (b->at >= b->bits) { b->over = 1; return 0; }
+        v = v << 1 | ((uint32_t)(b->d[b->at / 8u] >> (7u - b->at % 8u)) & 1u);
+    }
+    return v;
+}
+
+static uint32_t bits_ue(NalBits *b) {
+    uint32_t zeros = 0;
+    while (!b->over && !bits_u(b, 1u)) zeros++;
+    if (b->over || zeros > 31u) { b->over = 1; return 0; }
+    return (uint32_t)((UINT64_C(1) << zeros) - 1u) + bits_u(b, zeros);
+}
+
+/* The payload after the NAL header without its emulation prevention bytes, at most `cap` bytes of it. */
+static uint32_t nal_rbsp(const uint8_t *nal, uint32_t len, uint8_t *rbsp, uint32_t cap) {
+    uint32_t n = 0, zeros = 0;
+    for (uint32_t i = 1; i < len && n < cap; i++) {
+        if (zeros >= 2u && nal[i] == 3u) { zeros = 0; continue; }
+        zeros = nal[i] == 0 ? zeros + 1u : 0u;
+        rbsp[n++] = nal[i];
+    }
+    return n;
+}
+
+typedef struct {
+    uint32_t id, order_type, frame_num_bits, lsb_bits, refs;
+    int no_b, frames_only, named;
+    uint32_t vui_flag, restriction_flag;   /* bit offsets; restriction_flag 0 without a VUI */
+} SpsFacts;
+
+static void hrd_skip(NalBits *b) {
+    const uint32_t count = bits_ue(b) + 1u;
+    (void)bits_u(b, 8u);
+    for (uint32_t i = 0; i < count && !b->over; i++) { (void)bits_ue(b); (void)bits_ue(b); (void)bits_u(b, 1u); }
+    (void)bits_u(b, 20u);
+}
+
+/* An SPS of the baseline or main profile (7.3.2.1.1, E.1.1), the PSP's two. 0 for any other, or when its bytes end first. */
+static int sps_read(const uint8_t *rbsp, uint32_t n, SpsFacts *f) {
+    NalBits b = {rbsp, n * 8u, 0, 0};
+    memset(f, 0, sizeof(*f));
+    const uint32_t profile = bits_u(&b, 8u), flags = bits_u(&b, 8u);
+    (void)bits_u(&b, 8u);
+    if (profile != 66u && profile != 77u) return 0;
+    f->no_b = profile == 66u || (flags & 0x80u) != 0;   /* constraint_set0_flag: it keeps to the baseline profile */
+    f->id = bits_ue(&b);
+    f->frame_num_bits = bits_ue(&b) + 4u;
+    f->order_type = bits_ue(&b);
+    if (f->order_type == 0u) f->lsb_bits = bits_ue(&b) + 4u;
+    if (f->order_type == 1u) {
+        (void)bits_u(&b, 1u); (void)bits_ue(&b); (void)bits_ue(&b);
+        for (uint32_t i = bits_ue(&b); i && !b.over; i--) (void)bits_ue(&b);
+    }
+    f->refs = bits_ue(&b);
+    (void)bits_u(&b, 1u); (void)bits_ue(&b); (void)bits_ue(&b);
+    f->frames_only = (int)bits_u(&b, 1u);
+    if (!f->frames_only) (void)bits_u(&b, 1u);
+    (void)bits_u(&b, 1u);
+    if (bits_u(&b, 1u)) for (int i = 0; i < 4; i++) (void)bits_ue(&b);
+    f->vui_flag = b.at;
+    if (bits_u(&b, 1u)) {
+        if (bits_u(&b, 1u) && bits_u(&b, 8u) == 255u) (void)bits_u(&b, 32u);   /* the sample's shape */
+        if (bits_u(&b, 1u)) (void)bits_u(&b, 1u);
+        if (bits_u(&b, 1u)) { (void)bits_u(&b, 4u); if (bits_u(&b, 1u)) (void)bits_u(&b, 24u); }
+        if (bits_u(&b, 1u)) { (void)bits_ue(&b); (void)bits_ue(&b); }
+        if (bits_u(&b, 1u)) { (void)bits_u(&b, 32u); (void)bits_u(&b, 32u); (void)bits_u(&b, 1u); }
+        const uint32_t nal = bits_u(&b, 1u);
+        if (nal) hrd_skip(&b);
+        const uint32_t vcl = bits_u(&b, 1u);
+        if (vcl) hrd_skip(&b);
+        if (nal || vcl) (void)bits_u(&b, 1u);
+        (void)bits_u(&b, 1u);
+        f->restriction_flag = b.at;
+        f->named = (int)bits_u(&b, 1u);
+    }
+    return !b.over && f->id < SR_H264_SPS_IDS && f->order_type <= 2u && f->refs <= 16u &&
+           f->frame_num_bits <= 16u && f->lsb_bits <= 16u;
+}
+
+static void order_note_sps(SrH264Order *o, const uint8_t *nal, uint32_t len) {
+    uint8_t rbsp[SPS_RBSP_MAX];
+    SpsFacts f;
+    if (!sps_read(rbsp, nal_rbsp(nal, len, rbsp, sizeof(rbsp)), &f)) { o->unsure = 1; return; }
+    if (!f.frames_only && f.order_type != 2u) o->unsure = 1;
+    if (o->sps_seen && (o->sps_id != f.id || o->order_type != f.order_type || o->frame_num_bits != f.frame_num_bits ||
+                        o->lsb_bits != f.lsb_bits || o->named != f.named || o->no_b != f.no_b)) o->unsure = 1;
+    o->sps_seen = 1;
+    o->sps_id = f.id;
+    o->order_type = f.order_type;
+    o->frame_num_bits = f.frame_num_bits;
+    o->lsb_bits = f.lsb_bits;
+    o->named = f.named;
+    o->no_b = f.no_b;
+}
+
+static void order_note_slice(SrH264Order *o, const uint8_t *nal, uint32_t len) {
+    uint8_t rbsp[32];
+    NalBits b = {rbsp, nal_rbsp(nal, len, rbsp, sizeof(rbsp)) * 8u, 0, 0};
+    const int idr = (nal[0] & 0x1fu) == 5u;
+    const int first = bits_ue(&b) == 0u;
+    const uint32_t type = bits_ue(&b) % 5u;
+    if (b.over) return;                    /* cut off within its first bytes */
+    if (idr && first) {
+        if (o->pictures >= 3u) o->whole_group = 1;
+        o->pictures = 0;
+        o->highest = INT32_MIN;
+        o->ref_msb = o->ref_lsb = 0;
+    }
+    if (first) o->pictures++;
+    if (type == 1u) o->reorders = 1;
+    if (!o->sps_seen || o->unsure || o->order_type != 0u) return;
+    (void)bits_ue(&b);                     /* pic_parameter_set_id */
+    (void)bits_u(&b, o->frame_num_bits);
+    if (idr) (void)bits_ue(&b);
+    const int32_t lsb = (int32_t)bits_u(&b, o->lsb_bits), range = (int32_t)1 << o->lsb_bits;
+    if (b.over) return;
+    int32_t msb = o->ref_msb;              /* 8.2.1.1 */
+    if (msb > INT32_MAX / 2 || msb < INT32_MIN / 2) { o->unsure = 1; return; }   /* no real movie gets there */
+    if (lsb < o->ref_lsb && o->ref_lsb - lsb >= range / 2) msb += range;
+    else if (lsb > o->ref_lsb && lsb - o->ref_lsb > range / 2) msb -= range;
+    if (msb + lsb < o->highest) o->reorders = 1;
+    else o->highest = msb + lsb;
+    if (nal[0] & 0x60u) { o->ref_msb = msb; o->ref_lsb = lsb; }
+}
+
+void sr_h264_order_note(SrH264Order *order, const uint8_t *unit, uint32_t size) {
+    for (uint32_t sc = next_start_code(unit, size, 0); sc + 3u < size;) {
+        uint32_t from, to, next;
+        nal_span(unit, size, sc, &from, &to, &next);
+        const unsigned type = unit[sc + 3u] & 0x1fu;
+        if (type == 7u) order_note_sps(order, unit + sc + 3u, to - (sc + 3u));
+        else if (type == 1u || type == 5u) order_note_slice(order, unit + sc + 3u, to - (sc + 3u));
+        else if (type == 2u) order->unsure = 1;
+        sc = next;
+    }
+}
+
+int sr_h264_order_can_name(const SrH264Order *order) {
+    if (!order->sps_seen || order->unsure || order->named || order->order_type == 1u) return 0;
+    return order->order_type == 2u || (!order->reorders && (order->no_b || order->whole_group));
+}
+
+int sr_h264_unit_kinds(const uint8_t *unit, uint32_t size) {
+    int kinds = 0;
+    for (uint32_t sc = next_start_code(unit, size, 0); sc + 3u < size; sc = next_start_code(unit, size, sc + 3u)) {
+        const unsigned type = unit[sc + 3u] & 0x1fu;
+        kinds |= type == 7u ? SR_H264_UNIT_SPS : type == 5u ? SR_H264_UNIT_IDR : 0;
+    }
+    return kinds;
+}
+
+typedef struct { uint8_t d[SPS_RBSP_MAX + 32u]; uint32_t at; } SpsOut;
+static void out_u(SpsOut *o, uint32_t v, uint32_t n) {
+    for (; n; n--, o->at++) o->d[o->at / 8u] |= (uint8_t)(((v >> (n - 1u)) & 1u) << (7u - o->at % 8u));
+}
+static void out_ue(SpsOut *o, uint32_t v) {
+    uint32_t bits = 0;
+    while (((v + 1u) >> bits) > 1u) bits++;
+    out_u(o, 0u, bits);
+    out_u(o, v + 1u, bits + 1u);
+}
+
+/* One SPS NAL with a bitstream restriction behind what it has, into `out`; its size, or 0 when it can't be changed. */
+static uint32_t sps_name_no_reorder(const uint8_t *nal, uint32_t len, uint8_t *out) {
+    uint8_t rbsp[SPS_RBSP_MAX];
+    SpsFacts f;
+    SpsOut s;
+    const uint32_t n = nal_rbsp(nal, len, rbsp, sizeof(rbsp));
+    if (!sps_read(rbsp, n, &f) || f.named) return 0;
+    memset(&s, 0, sizeof(s));
+    NalBits b = {rbsp, n * 8u, 0, 0};
+    for (uint32_t keep = f.restriction_flag ? f.restriction_flag : f.vui_flag; b.at < keep;) out_u(&s, bits_u(&b, 1u), 1u);
+    if (!f.restriction_flag) out_u(&s, 0x100u, 9u);   /* a VUI, and nothing in it before the restriction */
+    out_u(&s, 3u, 2u);                                /* the restriction; vectors may cross the picture's edge */
+    out_ue(&s, 0u); out_ue(&s, 0u);                   /* no limit on the bytes of a picture or a macroblock */
+    out_ue(&s, 15u); out_ue(&s, 15u);                 /* nor on the vectors, beyond the level's */
+    out_ue(&s, 0u);                                   /* max_num_reorder_frames */
+    out_ue(&s, f.refs ? f.refs : 1u);                 /* max_dec_frame_buffering */
+    out_u(&s, 1u, 1u);                                /* the stop bit */
+    uint32_t put = 0, zeros = 0;
+    out[put++] = nal[0];
+    for (uint32_t i = 0; i < (s.at + 7u) / 8u; i++) {
+        if (zeros >= 2u && s.d[i] <= 3u) { out[put++] = 3u; zeros = 0; }
+        zeros = s.d[i] == 0 ? zeros + 1u : 0u;
+        out[put++] = s.d[i];
+    }
+    return put;
+}
+
+uint8_t *sr_h264_name_no_reorder(const uint8_t *unit, uint32_t size, uint32_t *size_out) {
+    uint32_t sets = 0, put = 0;
+    for (uint32_t sc = next_start_code(unit, size, 0); sc + 3u < size; sc = next_start_code(unit, size, sc + 3u))
+        sets += (unit[sc + 3u] & 0x1fu) == 7u;
+    const uint32_t most = 2u * (SPS_RBSP_MAX + 32u);
+    if (!sets || sets > (UINT32_MAX - size) / most) return NULL;
+    uint8_t *out = (uint8_t *)malloc((size_t)size + (size_t)sets * most);
+    if (!out) return NULL;
+    uint32_t done = 0;
+    for (uint32_t sc = next_start_code(unit, size, 0); sc + 3u < size;) {
+        uint32_t from, to, next;
+        nal_span(unit, size, sc, &from, &to, &next);
+        if ((unit[sc + 3u] & 0x1fu) == 7u) {
+            memcpy(out + put, unit + done, sc + 3u - done);
+            put += sc + 3u - done;
+            const uint32_t n = sps_name_no_reorder(unit + sc + 3u, to - (sc + 3u), out + put);
+            if (!n) { free(out); return NULL; }
+            put += n;
+            done = to;
+        }
+        sc = next;
+    }
+    memcpy(out + put, unit + done, size - done);
+    *size_out = put + (size - done);
+    return out;
+}
+
+/* Whether an access unit's picture needs no other: every slice of it is an IDR or an I slice. */
+static int unit_stands_alone(const uint8_t *d, uint32_t len) {
+    int slices = 0;
+    for (uint32_t sc = next_start_code(d, len, 0); sc + 3u < len; sc = next_start_code(d, len, sc + 3u)) {
+        const unsigned type = d[sc + 3u] & 0x1fu;
+        if (type < 1u || type > 5u) continue;
+        slices++;
+        /* slice_type follows first_mb_in_slice; I is 2 and 7 */
+        if (type != 5u && (type != 1u || nal_ue(d + sc + 3u, len - (sc + 3u), 0u, 1) % 5 != 2)) return 0;
+    }
+    return slices != 0;
 }
 
 /* Keep the access unit's SPS and PPS (NAL types 7 and 8) for sr_h264_reopen, the last of each
@@ -249,10 +493,10 @@ static void keep_param_sets(SrH264Instance *instance, const uint8_t *d, uint32_t
         nal_span(d, len, sc, &from, &to, &next);
         SrH264ParamSet *set = NULL;
         if (type == 7u) {   /* seq_parameter_set_id follows profile, flags and level */
-            const int id = param_set_id(d + sc + 3u, to - (sc + 3u), 3u);
+            const int id = nal_ue(d + sc + 3u, to - (sc + 3u), 3u, 0);
             if (id >= 0 && (uint32_t)id < SR_H264_SPS_IDS) set = &instance->sps[id];
         } else if (type == 8u) {
-            const int id = param_set_id(d + sc + 3u, to - (sc + 3u), 0u);
+            const int id = nal_ue(d + sc + 3u, to - (sc + 3u), 0u, 0);
             if (id >= 0 && (uint32_t)id < SR_H264_PPS_IDS) set = &instance->pps[id];
         }
         if (set && to - from <= SR_H264_PARAM_SET_MAX) {
@@ -331,12 +575,29 @@ static int pump_program_stream(SrH264Instance *instance) {
                 instance->ps_failed = 1;
                 return -1;
             }
+            const uint32_t at = instance->au_metadata_head + instance->au_metadata_count;
+            instance->au_metadata[at].ps_offset = au.ps_offset;
+            instance->au_metadata[at].pts = au.pts;
+            instance->au_metadata[at].dts = au.has_dts ? au.dts : -1;
+            instance->au_metadata[at].size = au.size;
+            instance->au_metadata[at].has_pts = au.has_pts != 0;
+            /* A decoder that started over has none of the pictures a unit refers to, so it gives no
+             * picture for one: such units are handed out without being decoded. */
+            instance->au_metadata[at].pictureless =
+                instance->resend_param_sets && !unit_stands_alone(au.data, au.size);
+            instance->au_metadata_count++;
+            if (instance->au_metadata[at].pictureless) {
+                keep_param_sets(instance, au.data, au.size);
+                sr_psmf_au_release(&au);
+                continue;
+            }
             SrH264AccessUnit backend_au;
             backend_au.data = au.data;
             backend_au.size = au.size;
             backend_au.pts = au.pts;
             backend_au.has_pts = au.has_pts != 0;
-            /* The first unit after sr_h264_reopen takes the stream's SPS and PPS of every id. */
+            backend_au.closed_by_end = instance->ps_eos;
+            /* The first unit decoded after sr_h264_reopen takes the stream's SPS and PPS of every id. */
             uint8_t *with_sets = NULL;
             if (instance->resend_param_sets) {
                 uint32_t size = 0;
@@ -358,10 +619,6 @@ static int pump_program_stream(SrH264Instance *instance) {
             }
             instance->resend_param_sets = 0;
             keep_param_sets(instance, au.data, au.size);
-            uint32_t at = instance->au_metadata_head + instance->au_metadata_count++;
-            instance->au_metadata[at].ps_offset = au.ps_offset;
-            instance->au_metadata[at].pts = au.pts;
-            instance->au_metadata[at].has_pts = au.has_pts != 0;
             sr_psmf_au_release(&au);
         }
         uint64_t cursor_after = sr_psmf_producer_stream_cursor(instance->ps_demux);
@@ -458,10 +715,11 @@ int sr_h264_reopen(int id) {
     if (!sr_h264_can_reopen(id)) return -1;
     if (instance->drain_requested) {
         if (sr_h264_reset(id) < 0) return -1;
+        sr_psmf_producer_restart(instance->ps_demux);
         instance->resend_param_sets = 1;
         return 1;
     }
-    sr_psmf_producer_reset(instance->ps_demux);
+    sr_psmf_producer_restart(instance->ps_demux);
     instance->au_metadata_head = 0;
     instance->au_metadata_count = 0;
     instance->ps_eos = 0;
@@ -493,6 +751,7 @@ int sr_h264_submit_au_timed(int id, const uint8_t *au, uint32_t len,
     access_unit.size = len;
     access_unit.pts = has_pts ? pts : -1;
     access_unit.has_pts = has_pts;
+    access_unit.closed_by_end = 0;
     return instance->backend->submit_au(instance->backend_id, &access_unit);
 }
 
@@ -528,17 +787,6 @@ int sr_h264_frame(int id, int eos, uint32_t buffer, int frameWidth, int pixelMod
 }
 #endif
 
-int sr_h264_frame_host(int id, int eos, uint8_t *dst, int maxW, int maxH, int strideBytes) {
-    SrH264FrameTarget target;
-    memset(&target, 0, sizeof(target));
-    target.kind = SR_H264_TARGET_HOST;
-    target.host_buffer = dst;
-    target.host_width = maxW;
-    target.host_height = maxH;
-    target.host_stride = strideBytes;
-    return sr_h264_frame_ex(id, eos, &target, NULL);
-}
-
 int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts) {
     SrH264Instance *instance = instance_for(id);
     if (!instance || !instance->ps_demux || instance->ps_failed) return -1;
@@ -561,7 +809,32 @@ int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts) {
             sr_psmf_producer_unit_offset(instance->ps_demux, SR_PSMF_AU_VIDEO);
     }
     if (pts) *pts = current.has_pts ? current.pts : -1;
+    instance->taken = current;
     return 1;
+}
+
+int sr_h264_taken_unit_has_picture(int id) {
+    const SrH264Instance *instance = instance_for(id);
+    return instance && !instance->taken.pictureless;
+}
+
+uint32_t sr_h264_taken_unit_size(int id, int64_t *dts) {
+    const SrH264Instance *instance = instance_for(id);
+    if (dts) *dts = instance ? instance->taken.dts : -1;
+    return instance ? instance->taken.size : 0u;
+}
+
+SrPsmfOpenUnit sr_h264_open_unit(int id) {
+    SrH264Instance *instance = instance_for(id);
+    if (!instance || !instance->ps_demux || instance->ps_failed || instance->ps_eos) return SR_PSMF_UNIT_UNKNOWN;
+    return sr_psmf_producer_open_unit(instance->ps_demux);
+}
+
+int sr_h264_au_take_whole(int id, uint64_t *psConsumed, int64_t *pts) {
+    SrH264Instance *instance = instance_for(id);
+    if (!instance || !instance->ps_demux || instance->ps_failed || instance->ps_eos) return -1;
+    if (sr_psmf_producer_close_whole_unit(instance->ps_demux) && pump_program_stream(instance) < 0) return -1;
+    return sr_h264_au_take(id, 0, psConsumed, pts);
 }
 
 int sr_h264_au_peek_pts(int id, int64_t *pts) {

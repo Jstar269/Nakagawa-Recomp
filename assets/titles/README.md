@@ -57,8 +57,7 @@ names the key to add.
   and points its source/build binding at `tests/fixtures/profile_zero`. All seven
   acceptance cases are implemented with the proving gate named as
   `profile-zero-e2e`; the manifest is runnable after the route passed for both
-  source-owned fixtures. Broader title intake is tracked by
-  [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+  source-owned fixtures.
 - `pspdev-phase5.json` is a second wholly source-owned fixture whose sources live
   in `tests/fixtures/pspdev_phase5` (a standard PSPDEV/PSPSDK `BUILD_PRX=1` module). It
   is deliberately configured *differently* from `synthetic.json` — the canonical
@@ -186,7 +185,7 @@ executable locally and writes the result to `build.json` in the title's private 
 
 The same check runs where the build happens and where the user looks:
 
-- `build-package` (and the player's BUILD PACKAGE) hashes the disc's executable again. A `known-bad`
+- `build-package` (and the player's BUILD GAME) hashes the disc's executable again. A `known-bad`
   build stops the build with its reason. An unlisted build is built without the manifest's
   `runtime_bindings` and `required_runtime_bindings` (`tools/nk_cli.py` `_apply_executable_build`),
   with a warning that names the supported

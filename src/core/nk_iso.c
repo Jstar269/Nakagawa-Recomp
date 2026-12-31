@@ -25,6 +25,7 @@
 #ifndef NK_ISO_NO_PLAYER_EXTRAS
 #include "nk_platform.h"
 #include "nk_xb.h"
+#include "../rt/asset_index.h"   /* sr_vfs_host_name_from_disc: how a disc name is stored */
 #endif
 #include <ctype.h>
 #include <errno.h>
@@ -89,6 +90,12 @@ static inline uint16_t read_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+/* ECMA-119 7.2.3. Zero cannot identify a volume in a set. */
+static uint16_t nk_iso_volume_sequence(const uint8_t *p) {
+    uint16_t sequence = read_le16(p);
+    return sequence == ((uint16_t)p[2] << 8 | p[3]) ? sequence : 0;
+}
+
 /* Safe helper to read uint32 big-endian */
 static inline uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -115,6 +122,7 @@ struct NkIsoReader {
     uint64_t file_size;
     uint32_t root_lba;
     uint32_t root_size;
+    uint16_t volume_sequence;
     char volume_id[33];
     uint64_t directory_bytes_read;
 };
@@ -199,6 +207,8 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
     reader->file_size = file_size;
     reader->root_lba = root_lba_le;
     reader->root_size = root_sz_le;
+    /* Only split files require a usable volume sequence. */
+    reader->volume_sequence = nk_iso_volume_sequence(pvd + 124);
 
     memcpy(reader->volume_id, &pvd[40], 32);
     reader->volume_id[32] = '\0';
@@ -240,7 +250,9 @@ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void 
         return -1;
     }
 
+    clearerr(reader->f);
     size_t got = fread(dst, 1, bytes, reader->f);
+    if (got < bytes && ferror(reader->f)) return -1;
     return (int)got;
 }
 
@@ -254,6 +266,256 @@ static size_t nk_iso_name_without_version(const char *name, size_t length) {
     if (digits < length && digits > 0 && name[digits - 1] == ';') return digits - 1;
     return length;
 }
+
+#ifdef NK_ISO_NO_PLAYER_EXTRAS
+/* Runtime directory extensions. Inspection, module discovery and extraction keep
+ * their primary-volume contract and never use these names as host paths. */
+typedef struct {
+    uint32_t lba, size;
+} NkIsoExtent;
+
+static bool nk_iso_refuse(const char *reason) {
+    fprintf(stderr, "%s: disc operation refused\n", reason);
+    return false;
+}
+
+static bool nk_iso_span(const NkIsoReader *reader, NkIsoExtent extent) {
+    uint64_t start = (uint64_t)extent.lba * SECTOR_SIZE;
+    return start <= reader->file_size && extent.size <= reader->file_size - start;
+}
+
+/* A damaged list of long names (Joliet) hides no file: every file has its plain name in the
+ * primary list too, so the image is read without the long names (#5901). */
+static bool nk_iso_without_joliet(NkIsoExtent *root, const char *reason) {
+    fprintf(stderr, "%s: the disc's list of long file names is damaged; its plain names are used\n",
+            reason);
+    *root = (NkIsoExtent){0, 0};
+    return true;
+}
+
+/* ECMA-119 volume descriptor sequence. Old primary-only images need not have
+ * a terminator. Once Joliet is advertised require a complete descriptor set: a damaged one gives
+ * no Joliet root. False only when the image cannot be read. */
+static bool nk_iso_joliet_root(NkIsoReader *reader, NkIsoExtent *root) {
+    uint8_t vd[SECTOR_SIZE];
+    unsigned level = 0;
+    for (uint64_t pos = (PVD_SECTOR + 1u) * SECTOR_SIZE; pos < reader->file_size; pos += SECTOR_SIZE) {
+        size_t n = reader->file_size - pos < SECTOR_SIZE ? (size_t)(reader->file_size - pos) : SECTOR_SIZE;
+        if (nk_iso_fseek64(reader->f, (int64_t)pos, SEEK_SET) || fread(vd, 1, n, reader->f) != n)
+            return nk_iso_refuse("ISO_DESCRIPTOR_READ");
+        if (n < 6 || memcmp(vd + 1, "CD001", 5)) {
+            if (vd[0] == 2 && (n < 6 || (n >= 91 && vd[88] == '%' && vd[89] == '/')))
+                return nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
+            break;
+        }
+        if (n < SECTOR_SIZE) return nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
+        if (vd[0] == 255)
+            return !level || vd[6] == 1 || nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
+        /* An enhanced ISO 9660 descriptor can also have type 2. Only
+         * apply the Joliet version check after identifying its escapes. */
+        if (vd[0] != 2 || vd[88] != '%' || vd[89] != '/') continue;
+        unsigned rank = vd[90] == '@' ? 1 : vd[90] == 'C' ? 2 : vd[90] == 'E' ? 3 : 0;
+        if (!rank || vd[6] != 1 || (vd[7] & 1))
+            return nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
+        NkIsoExtent extent;
+        if (vd[156] != 34 || vd[157] || vd[181] != 2 || vd[188] != 1 || vd[189] ||
+            !nk_iso_pvd_root_extent(vd, reader->file_size, &extent.lba, &extent.size))
+            return nk_iso_without_joliet(root, "ISO_JOLIET_ROOT");
+        if (rank > level) {
+            level = rank;
+            *root = extent;
+        }
+    }
+    return !level || nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
+}
+
+static bool nk_iso_component(const char *name, size_t len) {
+    if (!len || (len == 1 && name[0] == '.') || (len == 2 && !memcmp(name, "..", 2))) return false;
+    for (size_t i = 0; i < len;) {
+        const unsigned char *p = (const unsigned char *)name + i;
+        size_t n = nk_utf8_char_len(p, len - i, NK_UTF8_REJECT_C1);
+        if (!n || *p < 32 || *p == 127 || *p == '/' || *p == '\\' || *p == ':') return false;
+        i += n;
+    }
+    return true;
+}
+
+static bool nk_iso_joliet_name(const uint8_t *p, size_t bytes, char *out, size_t cap) {
+    size_t len = 0;
+    if (bytes % 2) return false;
+    for (size_t i = 0; i < bytes; i += 2) {
+        uint32_t c = ((uint32_t)p[i] << 8) | p[i + 1];
+        if (c >= 0xd800 && c <= 0xdbff) {
+            i += 2;
+            if (i == bytes) return false;
+            uint32_t low = ((uint32_t)p[i] << 8) | p[i + 1];
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+            return false;
+        }
+        if (c == 0xfffe || c == 0xffff || c == '*' || c == '?') return false;
+        size_t n = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (n >= cap - len) return false;
+        for (size_t j = n - 1; j; j--) {
+            out[len + j] = (char)(0x80 | (c & 63));
+            c >>= 6;
+        }
+        out[len] = (char)(c | (n == 1 ? 0 : n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0));
+        len += n;
+    }
+    len = nk_iso_name_without_version(out, len);
+    if (len && out[len - 1] == '.') len--;
+    out[len] = '\0';
+    return nk_iso_component(out, len);
+}
+
+typedef struct {
+    char name[256];
+    size_t len;
+    bool more_name, link, more_link, more_component;
+    bool bad_name; /* the long name can't be used: len is 0 and the plain name stands */
+} NkIsoRockRidge;
+
+/* RRIP SL describes a link, never a string to resolve. Validate both the
+ * continuation of a component and the continuation of the field itself. */
+static bool nk_iso_sl(const uint8_t *p, size_t len, NkIsoRockRidge *rr) {
+    if (len < 7 || p[4] > 1 || (rr->link && !rr->more_link)) return false;
+    rr->link = true;
+    rr->more_link = p[4] != 0;
+    for (size_t i = 5; i < len;) {
+        if (len - i < 2) return false;
+        unsigned flag = p[i], n = p[i + 1];
+        i += 2;
+        if (n > len - i) return false;
+        if (flag <= 1) {
+            if (!n || memchr(p + i, 0, n) || memchr(p + i, '/', n)) return false;
+        } else if (rr->more_component || n || (flag & (flag - 1)) || flag > 32) {
+            return false;
+        }
+        rr->more_component = flag == 1;
+        i += n;
+    }
+    return !rr->more_component || rr->more_link;
+}
+
+typedef struct {
+    uint64_t start;
+    uint32_t size;
+} NkIsoContinuation;
+
+static bool nk_iso_susp_indicator(const uint8_t *p, size_t size) {
+    return size >= 7 && !memcmp(p, "SP\x07\x01\xbe\xef", 6);
+}
+
+/* Charge each SUSP continuation at least one sector of the directory budget.
+ * This bounds both seeks and total bytes, even for many tiny, disjoint areas
+ * in a single sector. The sorted ranges retain byte-granular cycle detection. */
+static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
+                        bool dot, NkIsoRockRidge *rr) {
+    NkIsoContinuation seen[NK_ISO_MAX_DIR_BYTES / SECTOR_SIZE];
+    uint64_t remaining = reader->file_size < NK_ISO_MAX_DIR_BYTES ? reader->file_size : NK_ISO_MAX_DIR_BYTES;
+    uint8_t *area = NULL;
+    uint32_t capacity = 0;
+    size_t count = 0;
+    const char *error = "ISO_MALFORMED_SUSP";
+    for (;;) {
+        NkIsoContinuation next = {0};
+        for (uint32_t pos = 0; pos < size;) {
+            const uint8_t *p = data + pos;
+            uint32_t left = size - pos;
+            if (left == 1 && !p[0]) break; /* alignment byte */
+            if (left < 4 || p[2] < 4 || p[2] > left) goto fail;
+            unsigned n = p[2];
+            pos += n;
+            if (!memcmp(p, "ST", 2)) {
+                if (p[3] != 1 || n != 4) goto fail;
+                break;
+            } else if (!memcmp(p, "SP", 2)) {
+                if (!dot || !nk_iso_susp_indicator(p, n)) goto fail;
+            } else if (!memcmp(p, "ER", 2)) {
+                if (n < 8 || p[3] != 1 || 8u + p[4] + p[5] + p[6] != n) goto fail;
+            } else if (!memcmp(p, "CE", 2)) {
+                if (next.size || n != 28 || p[3] != 1) goto fail;
+                for (int j = 4; j < 28; j += 8)
+                    if (read_le32(p + j) != read_be32(p + j + 4)) goto fail;
+                uint32_t offset = read_le32(p + 12);
+                next.start = (uint64_t)read_le32(p + 4) * SECTOR_SIZE + offset;
+                next.size = read_le32(p + 20);
+                if (offset >= SECTOR_SIZE || !next.size || next.start > reader->file_size ||
+                    next.size > reader->file_size - next.start) {
+                    error = "ISO_CE_RANGE";
+                    goto fail;
+                }
+            } else if (!memcmp(p, "NM", 2)) {
+                if (n < 5 || p[3] != 1) goto fail;
+                if (dot && (p[4] == 2 || p[4] == 4) && n == 5) continue;
+                if (p[4] > 1 || n == 5 || ((rr->len || rr->bad_name) && !rr->more_name)) goto fail;
+                rr->more_name = p[4] != 0;
+                /* A name that is too long is dropped, never cut. The walk goes on, because an SL
+                 * field that makes the entry a link can still follow. */
+                if (n - 5 >= sizeof(rr->name) - rr->len) rr->bad_name = true;
+                if (rr->bad_name) {
+                    rr->len = 0;
+                    continue;
+                }
+                memcpy(rr->name + rr->len, p + 5, n - 5);
+                rr->len += n - 5;
+            } else if (!memcmp(p, "SL", 2)) {
+                if (dot || p[3] != 1 || !nk_iso_sl(p, n, rr)) goto fail;
+            }
+        }
+        if (!next.size) break;
+        size_t lo = 0, hi = count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (seen[mid].start < next.start) lo = mid + 1;
+            else hi = mid;
+        }
+        if ((lo && seen[lo - 1].start + seen[lo - 1].size > next.start) ||
+            (lo < count && next.start + next.size > seen[lo].start)) {
+            error = "ISO_CE_CYCLE";
+            goto fail;
+        }
+        uint32_t charge = next.size < SECTOR_SIZE ? SECTOR_SIZE : next.size;
+        if (charge > remaining) {
+            error = "ISO_SUSP_CHAIN_TOO_LONG";
+            goto fail;
+        }
+        remaining -= charge;
+        if (lo < count) memmove(seen + lo + 1, seen + lo, (count - lo) * sizeof(*seen));
+        seen[lo] = next;
+        count++;
+        if (next.size > capacity) {
+            free(area);
+            capacity = charge;
+            area = malloc(capacity);
+            if (!area) {
+                error = "ISO_NO_MEMORY";
+                goto fail;
+            }
+        }
+        if (nk_iso_fseek64(reader->f, (int64_t)next.start, SEEK_SET) ||
+            fread(area, 1, next.size, reader->f) != next.size) {
+            error = "ISO_CE_READ";
+            goto fail;
+        }
+        data = area;
+        size = next.size;
+    }
+    if (rr->more_name || rr->more_link) goto fail;
+    /* A name no path may hold (a separator, a zero byte, "..") is dropped whole, never cleaned. */
+    if (rr->len && !nk_iso_component(rr->name, rr->len)) {
+        rr->bad_name = true;
+        rr->len = 0;
+    }
+    free(area);
+    return true;
+fail:
+    free(area);
+    return nk_iso_refuse(error);
+}
+#endif
 
 static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, uint8_t name_len) {
     if (!token || !name_bytes || name_len == 0) return false;
@@ -1153,8 +1415,8 @@ static NkResult nk_iso_inspect_pbp(FILE *f, uint64_t file_size,
     if (header_len < PBP_HEADER_SIZE) {
         snprintf(meta->boundary_code, sizeof(meta->boundary_code), "PBP_HEADER_TRUNCATED");
         snprintf(meta->error_message, sizeof(meta->error_message),
-                 "This file starts like a PlayStation Store package (PBP) but ends "
-                 "before the 40-byte package header is complete.");
+                 "This PlayStation Store package (PBP) is not complete. Use a complete copy "
+                 "of the file.");
         return NK_ERROR_INVALID_ISO;
     }
 
@@ -1343,11 +1605,13 @@ NkResult nk_iso_inspect(const char *iso_path, NkIsoMetadata *out_meta) {
                        "the device-path code fits the boundary code field");
         memcpy(out_meta->boundary_code, code, sizeof(code));
         int written = snprintf(out_meta->error_message, sizeof(out_meta->error_message),
-                               "This path names a Windows device, not a disc image file: %s",
+                               "This path names a Windows device, not a disc image file. Choose "
+                               "a disc image file instead. Path: %s",
                                iso_path);
         if (written < 0 || (size_t)written >= sizeof(out_meta->error_message)) {
             static const char shorter[] =
-                "This path names a Windows device, not a disc image file.";
+                "This path names a Windows device, not a disc image file. Choose a disc image "
+                "file instead.";
             _Static_assert(sizeof(shorter) <= sizeof(out_meta->error_message),
                            "the short device-path message fits the message field");
             memcpy(out_meta->error_message, shorter, sizeof(shorter));
@@ -2206,6 +2470,14 @@ NkResult nk_iso_extract_file(const char *iso_path, const char *disc_rel_path, co
 
 #define NK_ISO_STAGE_MAX_VISITED_DIRS 1024u
 #define NK_ISO_STAGE_MAX_PATH 4096u
+#define NK_ISO_STAGE_COPY_BYTES (64u * 1024u)
+/* The walk's functions with path buffers of their own: inlined into it, as clang does at -O2,
+   their frames would count once per folder level. */
+#if defined(_MSC_VER)
+#define NK_ISO_STAGE_NOINLINE __declspec(noinline)
+#else
+#define NK_ISO_STAGE_NOINLINE __attribute__((noinline))
+#endif
 #define NK_ISO_STAGE_MAX_CONTENT_ROOTS 16u
 #define NK_ISO_STAGE_MAX_FILES 100000u
 #define NK_ISO_STAGE_MAX_BYTES (1ull * 1024ull * 1024ull * 1024ull)
@@ -2243,6 +2515,14 @@ typedef struct {
        Nested directory walks share this context, so the reason reaches
        nk_iso_extract_game from any depth. */
     NkResult write_failure;
+    /* One buffer and one path for the whole stage: the walk calls itself once per folder
+       level, and what each level adds must fit a small worker thread's stack. A level needs
+       under 1 KB while NK_ISO_STAGE_NOINLINE keeps the large frames out of it. The buffer
+       (NK_ISO_STAGE_COPY_BYTES, on the heap) copies a file; nk_iso_stage_finish frees it. */
+    uint8_t *copy_buffer;
+    /* The member being staged, '/'-separated below the host root, each name as it is stored.
+       While a directory is checked and between its members, the directory itself. */
+    char path[NK_ISO_STAGE_MAX_PATH];
 } NkIsoStageContext;
 
 typedef struct {
@@ -2302,6 +2582,12 @@ static bool nk_iso_stage_component_valid(const uint8_t *name, size_t name_size) 
     if (kept == 0) return false;
     for (size_t i = 0; i < name_size; i++) {
         uint8_t value = name[i];
+        /* The second byte of a Shift-JIS pair is part of the character, a 0x5c no separator,
+         * and is stored escaped (sr_vfs_host_name_from_disc). */
+        if (i + 1u < name_size && sr_vfs_sjis_pair((const char *)name + i)) {
+            i++;
+            continue;
+        }
         if (value == 0 || value < 0x20u || value == 0x7fu ||
             value == '/' || value == '\\' || value == '<' || value == '>' ||
             value == ':' || value == '"' || value == '|' || value == '?' ||
@@ -2576,7 +2862,8 @@ static int nk_iso_stage_name_compare(const void *left, const void *right) {
 }
 
 typedef struct {
-    char name[NK_ISO_STAGE_NAME_BYTES];
+    char name[NK_ISO_STAGE_NAME_BYTES];   /* as the disc spells it */
+    char host[SR_VFS_HOST_NAME_CAP];      /* as it is stored; empty when no host can store it */
     uint32_t lba;
     uint32_t size;
     bool is_directory;
@@ -2605,6 +2892,7 @@ static bool nk_iso_stage_member_add(const NkIsoDirectoryEntry *entry, void *user
     }
     NkIsoStageMember *member = &list->members[list->count];
     snprintf(member->name, sizeof(member->name), "%s", entry->name);
+    if (!sr_vfs_host_name_from_disc(entry->name, member->host)) member->host[0] = '\0';
     member->lba = entry->lba;
     member->size = entry->size;
     member->is_directory = entry->is_directory;
@@ -2618,7 +2906,7 @@ static bool nk_iso_stage_member_add(const NkIsoDirectoryEntry *entry, void *user
 static int nk_iso_stage_member_compare(const void *left, const void *right) {
     const NkIsoStageMember *a = (const NkIsoStageMember *)left;
     const NkIsoStageMember *b = (const NkIsoStageMember *)right;
-    int order = nk_iso_stage_name_compare(a->name, b->name);
+    int order = nk_iso_stage_name_compare(a->host, b->host);
     if (order != 0) return order;
     return a->ordinal < b->ordinal ? -1 : (a->ordinal > b->ordinal ? 1 : 0);
 }
@@ -2690,13 +2978,17 @@ static const char *nk_iso_stage_collision_kind(const char *a, const char *b) {
 }
 
 /* A member's path below the staging root, for a diagnostic: "<prefix>/<name>", or the name alone
- * under the "." root. Bytes outside printable ASCII are written as \xHH, so a name prints as
- * the disc spells it and never as terminal control. */
+ * under the "." root. The prefix is a stored path, the name the disc's own. Bytes outside
+ * printable ASCII are written as \xHH, so a name prints as the disc spells it and never as
+ * terminal control. */
 static void nk_iso_stage_member_label(const char *relative_prefix, const char *name, char *out,
                                       size_t out_size) {
     size_t used = 0;
     out[0] = '\0';
-    const char *parts[3] = { relative_prefix, relative_prefix[0] ? "/" : "", name };
+    char prefix[NK_ISO_STAGE_MAX_PATH];
+    snprintf(prefix, sizeof(prefix), "%s", relative_prefix);
+    sr_vfs_disc_path_from_host(prefix);
+    const char *parts[3] = { prefix, prefix[0] ? "/" : "", name };
     for (size_t p = 0; p < 3; p++) {
         for (const unsigned char *c = (const unsigned char *)parts[p]; *c; c++) {
             int written = *c >= 0x20u && *c < 0x7fu
@@ -2708,24 +3000,17 @@ static void nk_iso_stage_member_label(const char *relative_prefix, const char *n
     }
 }
 
-static bool nk_iso_stage_name_is_ascii(const char *name) {
-    for (const unsigned char *c = (const unsigned char *)name; *c; c++) {
-        if (*c >= 0x80u) return false;
-    }
-    return true;
-}
-
 /* bsearch over members sorted by nk_iso_stage_member_compare: any member whose host name equals
  * the key. */
 static int nk_iso_stage_member_find(const void *key, const void *member) {
-    return nk_iso_stage_name_compare(key, ((const NkIsoStageMember *)member)->name);
+    return nk_iso_stage_name_compare(key, ((const NkIsoStageMember *)member)->host);
 }
 
-/* Two rules that keep every member its own host file, on every host:
- * - A member name holds only ASCII bytes, as a content root does. Hosts fold or normalize the
- *   rest by rules of their own (NTFS upper-cases through its volume table, APFS treats NFC and
- *   NFD spellings alike), so two such members can be one host file where the ASCII comparison
- *   above sees two (#3421).
+/* Two rules that keep every member its own host file, on every host. The names compared are the
+ * stored ones (sr_vfs_host_name_from_disc): a disc name outside ASCII is stored under an ASCII
+ * name made from its bytes, so no host folds or normalizes two of them into one (#3572).
+ * - A stored name fits a host file name, with room for the ".d" of an archive's folder. A
+ *   longer one is refused, never cut.
  * - An XB archive unpacks into "<archive>.d" beside it (nk_xb_is_archive_name), a folder this
  *   check would never see. A member of that host name is refused, or the folder would hold the
  *   archive's members and the disc's own, each able to replace the other (#3422).
@@ -2733,33 +3018,23 @@ static int nk_iso_stage_member_find(const void *key, const void *member) {
 static NkResult nk_iso_stage_check_staged_names(const char *relative_prefix,
                                                 const NkIsoStageMemberList *list) {
     char first[2 * NK_ISO_STAGE_MAX_PATH], second[2 * NK_ISO_STAGE_MAX_PATH];
-    const NkIsoStageMember *non_ascii = NULL;
     for (size_t i = 0; i < list->count; i++) {
         const NkIsoStageMember *member = &list->members[i];
-        if (nk_iso_stage_name_is_ascii(member->name)) continue;
-        if (!non_ascii) {
-            non_ascii = member;
+        const size_t folder_suffix =
+            !member->is_directory && nk_xb_is_archive_name(member->name) ? 2u : 0u;
+        if (member->host[0] && strlen(member->host) + folder_suffix <= SR_VFS_HOST_NAME_LEN)
             continue;
-        }
-        nk_iso_stage_member_label(relative_prefix, non_ascii->name, first, sizeof(first));
-        nk_iso_stage_member_label(relative_prefix, member->name, second, sizeof(second));
-        fprintf(stderr, "[STAGE_NAME_NOT_ASCII] %s and %s: staged member names hold bytes "
-                "outside ASCII, and a host may store such names as one file. Nothing was "
-                "written.\n", first, second);
-        return NK_ERROR_INVALID_ISO;
-    }
-    if (non_ascii) {
-        nk_iso_stage_member_label(relative_prefix, non_ascii->name, first, sizeof(first));
-        fprintf(stderr, "[STAGE_NAME_NOT_ASCII] %s: a staged member name holds bytes outside "
-                "ASCII, and a host may store it as another member's file. Nothing was "
-                "written.\n", first);
+        nk_iso_stage_member_label(relative_prefix, member->name, first, sizeof(first));
+        fprintf(stderr, "[STAGE_NAME_TOO_LONG] %s: this name holds bytes outside ASCII, and the "
+                "ASCII name it would be stored under is longer than a file name can be (%d "
+                "characters). Nothing was written.\n", first, SR_VFS_HOST_NAME_LEN);
         return NK_ERROR_INVALID_ISO;
     }
     for (size_t i = 0; i < list->count; i++) {
         const NkIsoStageMember *archive = &list->members[i];
         if (archive->is_directory || !nk_xb_is_archive_name(archive->name)) continue;
         char folder[NK_ISO_STAGE_NAME_BYTES + 2u];
-        snprintf(folder, sizeof(folder), "%s.d", archive->name);
+        snprintf(folder, sizeof(folder), "%s.d", archive->host);
         const NkIsoStageMember *other = (const NkIsoStageMember *)bsearch(
             folder, list->members, list->count, sizeof(list->members[0]),
             nk_iso_stage_member_find);
@@ -2787,7 +3062,7 @@ typedef struct {
  * of its members is written and runs for every directory the walk enters, at every depth; how much
  * it may read, and where a cancel reaches it, is nk_iso_stage_extents_match's rule.
  * Diagnostics name the kind of collision only, never the members. */
-static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
+static NK_ISO_STAGE_NOINLINE NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
                                               const char *relative_prefix, uint32_t lba,
                                               uint32_t size, NkIsoStageDrops *out) {
     out->drop = NULL;
@@ -2815,14 +3090,14 @@ static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
     for (size_t i = 0; result == NK_OK && list.count > 1 && i < list.count;) {
         size_t end = i + 1;
         while (end < list.count &&
-               nk_iso_stage_name_compare(list.members[i].name, list.members[end].name) == 0) {
+               nk_iso_stage_name_compare(list.members[i].host, list.members[end].host) == 0) {
             end++;
         }
         const NkIsoStageMember *first = &list.members[i];
         char kept_path[NK_ISO_STAGE_MAX_PATH];
         int kept_written = relative_prefix[0]
-            ? snprintf(kept_path, sizeof(kept_path), "%s/%s", relative_prefix, first->name)
-            : snprintf(kept_path, sizeof(kept_path), "%s", first->name);
+            ? snprintf(kept_path, sizeof(kept_path), "%s/%s", relative_prefix, first->host)
+            : snprintf(kept_path, sizeof(kept_path), "%s", first->host);
         /* The walk refuses a member whose path does not fit; until then it is reported under
          * its directory. */
         const char *kept = kept_written < 0 || (size_t)kept_written >= sizeof(kept_path)
@@ -2863,7 +3138,7 @@ typedef struct {
     NkIsoStageContext *stage;
     bool count_only;
     unsigned depth;
-    char relative_prefix[NK_ISO_STAGE_MAX_PATH];
+    size_t path_length;   /* this directory's part of stage->path */
     /* The directory being walked: byte-identical duplicates to skip, and the record count so far. */
     const bool *drop;
     size_t drop_count;
@@ -2880,11 +3155,13 @@ static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
  * local path). */
 static void nk_iso_stage_report_alias(const char *child_path, const char *host_path) {
     char label[2 * NK_ISO_STAGE_MAX_PATH];
-    nk_iso_stage_member_label("", child_path, label, sizeof(label));
     const char *own = strrchr(child_path, '/');
     char prefix[NK_ISO_STAGE_MAX_PATH];
     snprintf(prefix, sizeof(prefix), "%.*s", own ? (int)(own - child_path) : 0, child_path);
     own = own ? own + 1 : child_path;
+    char own_disc[SR_VFS_HOST_NAME_CAP];
+    nk_iso_stage_member_label(prefix, sr_vfs_disc_name_from_host(own, own_disc), label,
+                              sizeof(label));
     char existing[NK_ISO_STAGE_MAX_PATH];
     const char *kept = NULL;
     if (nk_platform_real_path(host_path, existing, sizeof(existing))) {
@@ -2893,53 +3170,32 @@ static void nk_iso_stage_report_alias(const char *child_path, const char *host_p
         if (!kept[0] || strcmp(kept, own) == 0) kept = NULL;
     }
     char kept_label[2 * NK_ISO_STAGE_MAX_PATH];
-    if (kept) nk_iso_stage_member_label(prefix, kept, kept_label, sizeof(kept_label));
+    char kept_disc[SR_VFS_HOST_NAME_CAP];
+    if (kept) nk_iso_stage_member_label(prefix, sr_vfs_disc_name_from_host(kept, kept_disc),
+                                        kept_label, sizeof(kept_label));
     fprintf(stderr, "[STAGE_HOST_NAME_ALIAS] %s and %s: this host stores both names as one file "
             "(an 8.3 short name or another host alias), so the earlier member was kept and "
             "staging stopped.\n", label, kept ? kept_label : "an earlier member of its directory");
 }
 
-static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
-                                       void *userdata) {
-    NkIsoWalkContext *walk = (NkIsoWalkContext *)userdata;
-    if (!walk || !walk->stage || !entry) return false;
-    size_t ordinal = walk->ordinal++;
-    /* Every staged member becomes a host file or directory under its disc name. The counting
-     * pass walks the same records first, so a device-named member refuses the disc before
-     * anything is written. */
-    if (nk_iso_stage_device_name((const uint8_t *)entry->name, strlen(entry->name))) return false;
-    char child_path[NK_ISO_STAGE_MAX_PATH];
-    int written = walk->relative_prefix[0]
-        ? snprintf(child_path, sizeof(child_path), "%s/%s",
-                   walk->relative_prefix, entry->name)
-        : snprintf(child_path, sizeof(child_path), "%s", entry->name);
-    if (written < 0 || (size_t)written >= sizeof(child_path)) return false;
-    /* Under the "." root a top-level member lands beside the staged EBOOT.BIN and setup's own
-     * EXTRACTED folder. Win32 drops trailing dots and spaces, so "EBOOT.BIN." and "extracted "
-     * name them too; refuse them in the counting pass, before anything is written (#3621). */
-    if (!walk->relative_prefix[0]) {
-        const char *reserved = nk_iso_stage_reserved_name(entry->name, strlen(entry->name));
-        if (reserved) {
-            if (walk->count_only)
-                fprintf(stderr, "[STAGE_RESERVED_NAME] A disc member would be staged as %s, "
-                        "which setup keeps for its own files. Nothing was written.\n", reserved);
+/* Counts one file member, or writes it: stage->path under the host root. */
+static NK_ISO_STAGE_NOINLINE bool nk_iso_stage_file(NkIsoStageContext *stage,
+                                                    const NkIsoDirectoryEntry *entry,
+                                                    bool count_only) {
+    const char *child_path = stage->path;
+    char host_path[NK_ISO_STAGE_MAX_PATH];
+    int host_written = snprintf(host_path, sizeof(host_path), "%s%c%s",
+                                stage->host_root, nk_platform_path_separator(),
+                                child_path);
+    const bool host_fits = host_written >= 0 && (size_t)host_written < sizeof(host_path);
+    if (count_only) {
+        /* An escaped name is up to three times as long as the disc's, so a path that holds one
+         * is measured here, before anything is written. */
+        if (strchr(child_path, '%') &&
+            (!host_fits || nk_platform_path_exceeds_limit(host_path, false))) {
+            stage->write_failure = NK_ERROR_PATH_TOO_LONG;
             return false;
         }
-    }
-    /* A byte-identical duplicate of an earlier member is staged once, through that member, so it
-     * is neither counted nor written here. The directory check already compared its bytes. */
-    if (walk->drop && ordinal < walk->drop_count && walk->drop[ordinal]) return true;
-
-    if (entry->is_directory) {
-        NkIsoWalkContext child = *walk;
-        snprintf(child.relative_prefix, sizeof(child.relative_prefix), "%s", child_path);
-        child.depth = walk->depth + 1u;
-        return nk_iso_stage_walk_directory(&child, entry->lba, entry->size,
-                                            child.depth) == NK_OK;
-    }
-
-    NkIsoStageContext *stage = walk->stage;
-    if (walk->count_only) {
         if (stage->total_files >= NK_ISO_STAGE_MAX_FILES ||
             stage->total_files == SIZE_MAX ||
             stage->bytes_total > NK_ISO_STAGE_MAX_BYTES ||
@@ -2949,11 +3205,7 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
         return true;
     }
 
-    char host_path[NK_ISO_STAGE_MAX_PATH];
-    int host_written = snprintf(host_path, sizeof(host_path), "%s%c%s",
-                                stage->host_root, nk_platform_path_separator(),
-                                child_path);
-    if (host_written < 0 || (size_t)host_written >= sizeof(host_path)) return false;
+    if (!host_fits) return false;
     char parent[NK_ISO_STAGE_MAX_PATH];
     snprintf(parent, sizeof(parent), "%s", host_path);
     char *last_slash = strrchr(parent, '/');
@@ -2988,7 +3240,6 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
         stage->write_failure = NK_ERROR_IO;
         return false;
     }
-    uint8_t buffer[64 * 1024];
     uint32_t remaining = entry->size;
     /* Why the copy stopped, when it did: a read, write or close failure is
        NK_ERROR_IO (the extent was validated, so the disc is not at fault) and
@@ -2996,13 +3247,14 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
        EBOOT.BIN (nk_iso.h). */
     NkResult failure = NK_OK;
     while (remaining > 0) {
-        size_t requested = remaining < sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
-        size_t read_count = fread(buffer, 1, requested, stage->iso);
+        size_t requested = remaining < NK_ISO_STAGE_COPY_BYTES
+            ? (size_t)remaining : NK_ISO_STAGE_COPY_BYTES;
+        size_t read_count = fread(stage->copy_buffer, 1, requested, stage->iso);
         if (read_count == 0) {
             failure = NK_ERROR_IO;
             break;
         }
-        size_t write_count = fwrite(buffer, 1, read_count, out);
+        size_t write_count = fwrite(stage->copy_buffer, 1, read_count, out);
         if (write_count != read_count) {
             failure = NK_ERROR_IO;
             break;
@@ -3035,6 +3287,58 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
     return true;
 }
 
+/* Puts a member's stored name after the first `length` bytes of stage->path. Returns how many
+ * bytes that added, 0 when the name or the path is too long. */
+static NK_ISO_STAGE_NOINLINE size_t nk_iso_stage_append_name(NkIsoStageContext *stage,
+                                                             size_t length, const char *name) {
+    char host_name[SR_VFS_HOST_NAME_CAP];
+    if (!sr_vfs_host_name_from_disc(name, host_name)) return 0;
+    const size_t room = sizeof(stage->path) - length;
+    int written = snprintf(stage->path + length, room, "%s%s", length ? "/" : "", host_name);
+    return written < 0 || (size_t)written >= room ? 0 : (size_t)written;
+}
+
+static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
+                                       void *userdata) {
+    NkIsoWalkContext *walk = (NkIsoWalkContext *)userdata;
+    if (!walk || !walk->stage || !entry) return false;
+    NkIsoStageContext *stage = walk->stage;
+    size_t ordinal = walk->ordinal++;
+    /* Every staged member becomes a host file or directory under its stored name. The counting
+     * pass walks the same records first, so a device-named member refuses the disc before
+     * anything is written. */
+    if (nk_iso_stage_device_name((const uint8_t *)entry->name, strlen(entry->name))) return false;
+    const size_t written = nk_iso_stage_append_name(stage, walk->path_length, entry->name);
+    if (written == 0) return false;
+    /* Under the "." root a top-level member lands beside the staged EBOOT.BIN and setup's own
+     * EXTRACTED folder. Win32 drops trailing dots and spaces, so "EBOOT.BIN." and "extracted "
+     * name them too; refuse them in the counting pass, before anything is written (#3621). */
+    if (walk->path_length == 0) {
+        const char *reserved = nk_iso_stage_reserved_name(entry->name, strlen(entry->name));
+        if (reserved) {
+            if (walk->count_only)
+                fprintf(stderr, "[STAGE_RESERVED_NAME] A disc member would be staged as %s, "
+                        "which setup keeps for its own files. Nothing was written.\n", reserved);
+            return false;
+        }
+    }
+    bool okay;
+    if (walk->drop && ordinal < walk->drop_count && walk->drop[ordinal]) {
+        /* A byte-identical duplicate of an earlier member is staged once, through that member, so
+         * it is neither counted nor written here. The directory check already compared its bytes. */
+        okay = true;
+    } else if (entry->is_directory) {
+        NkIsoWalkContext child = *walk;
+        child.path_length = walk->path_length + written;
+        child.depth = walk->depth + 1u;
+        okay = nk_iso_stage_walk_directory(&child, entry->lba, entry->size, child.depth) == NK_OK;
+    } else {
+        okay = nk_iso_stage_file(stage, entry, walk->count_only);
+    }
+    stage->path[walk->path_length] = '\0';
+    return okay;
+}
+
 static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
                                             uint32_t directory_lba,
                                             uint32_t directory_size,
@@ -3049,7 +3353,7 @@ static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
     if (stage->visited_count >= NK_ISO_STAGE_MAX_VISITED_DIRS) return NK_ERROR_INVALID_ISO;
     stage->visited_lbas[stage->visited_count++] = directory_lba;
     NkIsoStageDrops drops;
-    NkResult names = nk_iso_stage_check_host_names(stage, walk->relative_prefix,
+    NkResult names = nk_iso_stage_check_host_names(stage, stage->path,
                                                    directory_lba, directory_size, &drops);
     if (names != NK_OK) return names;
     walk->drop = drops.drop;
@@ -3063,6 +3367,22 @@ static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
     free(drops.drop);
     if (okay) return NK_OK;
     return stage->write_failure != NK_OK ? stage->write_failure : NK_ERROR_INVALID_ISO;
+}
+
+/* Starts a walk at a content root ("." is the host root itself) and returns the length of its
+ * path. nk_iso_stage_root_path_valid holds a root well under the path's size. */
+static size_t nk_iso_stage_start_path(NkIsoStageContext *stage, const char *root) {
+    (void)snprintf(stage->path, sizeof(stage->path), "%s", strcmp(root, ".") == 0 ? "" : root);
+    return strlen(stage->path);
+}
+
+/* Ends a stage: closes the disc, frees the copy buffer and passes the result on. */
+static NkResult nk_iso_stage_finish(NkIsoStageContext *stage, NkResult result) {
+    fclose(stage->iso);
+    free(stage->copy_buffer);
+    stage->iso = NULL;
+    stage->copy_buffer = NULL;
+    return result;
 }
 
 NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
@@ -3164,6 +3484,8 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
     stage.progress_userdata = userdata;
     stage.total_files = 1;
     stage.bytes_total = eboot.size;
+    stage.copy_buffer = (uint8_t *)malloc(NK_ISO_STAGE_COPY_BYTES);
+    if (!stage.copy_buffer) return nk_iso_stage_finish(&stage, NK_ERROR_OUT_OF_MEMORY);
 
     for (size_t i = 0; i < loose_content_root_count && result == NK_OK; i++) {
         if (!has_usrdir) break;
@@ -3180,67 +3502,55 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
         count_walk.stage = &stage;
         count_walk.count_only = true;
         count_walk.depth = 1;
-        if (strcmp(loose_content_roots[i], ".") != 0) {
-            snprintf(count_walk.relative_prefix, sizeof(count_walk.relative_prefix),
-                     "%s", loose_content_roots[i]);
-        }
+        count_walk.path_length = nk_iso_stage_start_path(&stage, loose_content_roots[i]);
         stage.visited_count = 0;
         result = nk_iso_stage_walk_directory(&count_walk, content_dirs[i].lba,
                                              content_dirs[i].size, 1);
     }
     if (result != NK_OK) {
-        fclose(iso);
-        return result;
+        return nk_iso_stage_finish(&stage, result);
     }
 
     if (!nk_platform_mkdir_p_private(host_root)) {
-        fclose(iso);
-        return nk_platform_path_exceeds_limit(host_root, true) ? NK_ERROR_PATH_TOO_LONG
-                                                                : NK_ERROR_IO;
+        return nk_iso_stage_finish(&stage, nk_platform_path_exceeds_limit(host_root, true)
+            ? NK_ERROR_PATH_TOO_LONG : NK_ERROR_IO);
     }
     for (size_t i = 0; i < loose_content_root_count; i++) {
         if (strcmp(loose_content_roots[i], ".") == 0) continue;
         char content_root[NK_ISO_STAGE_MAX_PATH];
         if (!nk_iso_stage_host_root(host_root, loose_content_roots[i],
                                     content_root, sizeof(content_root))) {
-            fclose(iso);
-            return NK_ERROR_IO;
+            return nk_iso_stage_finish(&stage, NK_ERROR_IO);
         }
         if (!nk_platform_mkdir_p_private(content_root)) {
-            fclose(iso);
-            return nk_platform_path_exceeds_limit(content_root, true) ? NK_ERROR_PATH_TOO_LONG
-                                                                       : NK_ERROR_IO;
+            return nk_iso_stage_finish(&stage, nk_platform_path_exceeds_limit(content_root, true)
+                ? NK_ERROR_PATH_TOO_LONG : NK_ERROR_IO);
         }
     }
     char eboot_path[NK_ISO_STAGE_MAX_PATH];
     int eboot_written = snprintf(eboot_path, sizeof(eboot_path), "%s%cEBOOT.BIN",
                                  host_root, nk_platform_path_separator());
     if (eboot_written < 0 || (size_t)eboot_written >= sizeof(eboot_path)) {
-        fclose(iso);
-        return NK_ERROR_IO;
+        return nk_iso_stage_finish(&stage, NK_ERROR_IO);
     }
     FILE *eboot_out = nk_platform_fopen_private(eboot_path, "wb");
     if (!eboot_out) {
-        fclose(iso);
-        return nk_platform_path_exceeds_limit(eboot_path, false) ? NK_ERROR_PATH_TOO_LONG
-                                                                  : NK_ERROR_IO;
+        return nk_iso_stage_finish(&stage, nk_platform_path_exceeds_limit(eboot_path, false)
+            ? NK_ERROR_PATH_TOO_LONG : NK_ERROR_IO);
     }
     if (nk_fseek64(iso, (int64_t)eboot.lba * SECTOR_SIZE, SEEK_SET) != 0) {
         fclose(eboot_out);
-        fclose(iso);
-        return NK_ERROR_IO;
+        return nk_iso_stage_finish(&stage, NK_ERROR_IO);
     }
-    uint8_t eboot_buffer[64 * 1024];
     uint32_t eboot_remaining = eboot.size;
     while (eboot_remaining > 0) {
-        size_t requested = eboot_remaining < sizeof(eboot_buffer)
-            ? (size_t)eboot_remaining : sizeof(eboot_buffer);
-        size_t read_count = fread(eboot_buffer, 1, requested, iso);
-        if (read_count == 0 || fwrite(eboot_buffer, 1, read_count, eboot_out) != read_count) {
+        size_t requested = eboot_remaining < NK_ISO_STAGE_COPY_BYTES
+            ? (size_t)eboot_remaining : NK_ISO_STAGE_COPY_BYTES;
+        size_t read_count = fread(stage.copy_buffer, 1, requested, iso);
+        if (read_count == 0 || fwrite(stage.copy_buffer, 1, read_count, eboot_out) != read_count) {
             fclose(eboot_out);
             nk_remove_utf8(eboot_path);
-            fclose(iso);
-            return NK_ERROR_IO;
+            return nk_iso_stage_finish(&stage, NK_ERROR_IO);
         }
         eboot_remaining -= (uint32_t)read_count;
         stage.bytes_complete += read_count;
@@ -3249,22 +3559,19 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
                                                stage.progress_userdata)) {
             fclose(eboot_out);
             nk_remove_utf8(eboot_path);
-            fclose(iso);
-            return NK_ERROR_CANCELLED;
+            return nk_iso_stage_finish(&stage, NK_ERROR_CANCELLED);
         }
     }
     int eboot_close_failed = fclose(eboot_out) != 0;
     if (eboot_close_failed) {
         nk_remove_utf8(eboot_path);
-        fclose(iso);
-        return NK_ERROR_IO;
+        return nk_iso_stage_finish(&stage, NK_ERROR_IO);
     }
     stage.files_complete = 1;
     if (stage.progress && !stage.progress("EBOOT.BIN", stage.bytes_complete,
                                            stage.bytes_total, stage.files_complete,
                                            stage.total_files, stage.progress_userdata)) {
-        fclose(iso);
-        return NK_ERROR_CANCELLED;
+        return nk_iso_stage_finish(&stage, NK_ERROR_CANCELLED);
     }
 
     /* The extract pass compares the same duplicates again, under the same bound. */
@@ -3276,15 +3583,11 @@ NkResult nk_iso_extract_game(const char *iso_path, const char *host_root,
         extract_walk.stage = &stage;
         extract_walk.count_only = false;
         extract_walk.depth = 1;
-        if (strcmp(loose_content_roots[i], ".") != 0) {
-            snprintf(extract_walk.relative_prefix, sizeof(extract_walk.relative_prefix),
-                     "%s", loose_content_roots[i]);
-        }
+        extract_walk.path_length = nk_iso_stage_start_path(&stage, loose_content_roots[i]);
         stage.visited_count = 0;
         result = nk_iso_stage_walk_directory(&extract_walk, content_dirs[i].lba,
                                              content_dirs[i].size, 1);
     }
-    fclose(iso);
-    return result;
+    return nk_iso_stage_finish(&stage, result);
 }
 #endif /* NK_ISO_NO_PLAYER_EXTRAS */

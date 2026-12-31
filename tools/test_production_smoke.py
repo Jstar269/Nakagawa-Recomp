@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import dataclasses
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -58,6 +59,12 @@ from nk_core import package_cache  # noqa: E402
 from nk_core.iso_inspect import PBP_BOUNDARY_CODES, runtime_registered_nids  # noqa: E402
 from nk_core.types import TitleProfile  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+
+
+# The name the Makefile gives a title executable on this host: $(GAME_NAME)$(EXE_EXT), and EXE_EXT
+# is ".exe" on Windows and empty elsewhere (mk/runtime_sources.mk, #5263). Spelled out here, not
+# read from the generator, so a generator that asks for the wrong name fails.
+HOST_EXE = ".exe" if os.name == "nt" else ""
 
 
 SPEC = importlib.util.spec_from_file_location("production_smoke_generator", GENERATOR_PATH)
@@ -320,6 +327,72 @@ class TestProductionSmoke(unittest.TestCase):
              generator.STUB_GET: (generator.LIBRARY, generator.NID_GET)},
         )
 
+    def test_the_display_generator_defines_no_dataclass(self):
+        # This module, test_player_package_route and picture_gate load the generator by path and do not
+        # register it in sys.modules. A dataclass there ends the import before Python 3.15.
+        self.assertNotIn(display_generator.__name__, sys.modules)
+        self.assertNotRegex(DISPLAY_GENERATOR_PATH.read_text(encoding="utf-8"), r"(?m)^\s*@(dataclasses\.)?dataclass")
+
+    def test_direct_damage_always_changes_bytes_and_requires_an_outcome(self):
+        for seed in range(240):
+            _, changed, _ = display_generator.direct_changed_segments([("TEST", bytes(4))], seed)
+            self.assertNotEqual(changed, bytes(4), seed)
+        check = display_generator._direct_changed_load
+        with self.assertRaisesRegex(RuntimeError, "seed 17"):
+            check("seed 17", mock.Mock(side_effect=subprocess.TimeoutExpired("load", 30)))
+        for code, out in ((0, ""), (7, "DIRECTSTATE_LOADED frame=1"), (1, "unrelated")):
+            with self.assertRaises(RuntimeError):
+                check("seed", lambda code=code, out=out: (code, out))
+        self.assertTrue(check("seed", lambda: (0, "DIRECTSTATE_LOADED frame=1")))
+        self.assertFalse(check("seed", lambda: (1, "DIRECTSTATE_LOAD_REFUSED reason=segment-payload")))
+
+    def test_the_shells_own_settings_do_not_reach_a_save_state_run(self):
+        ask = "import os; print(*sorted(name for name in os.environ if name.startswith('SR_')))"
+        with mock.patch.dict(os.environ, {"SR_STALE_DETECT": "1", "SR_NOT_KNOWN_HERE": "1"}):
+            code, output = display_generator._offscreen_run([sys.executable, "-c", ask], {"SR_DISC_ID": "NKTEST"})
+        self.assertEqual((code, output.split()), (0, ["SR_DISC_ID", "SR_VIDEO"]))
+
+    def test_the_direct_state_guest_declares_the_imports_it_has(self):
+        prx, psp_header, settings = display_generator.build_direct_prx()
+        with tempfile.TemporaryDirectory(prefix="display-smoke-direct-fixture-") as temp_dir:
+            path = Path(temp_dir) / "guest.prx"
+            path.write_bytes(prx)
+            found = {nid for _, nid in imports_tool.parse_imports(
+                analyze.Elf(path, base=display_generator.BASE)).values()}
+        # The runtime's functions, and those of the modules it loads while it runs.
+        declared = display_generator.DIRECT_IMPORTS + display_generator.DIRECT_MODULE_IMPORTS
+        self.assertEqual(found, {nid for _, functions in declared for _, nid in functions})
+        self.assertEqual(psp_header[:4], b"~PSP")
+        self.assertEqual(sorted(settings), ["frames", "mode"])
+
+    def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
+        """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32
+        bytes whose last 8 are the host's, that number, a counter and an address."""
+        symbols = [(0, 128 * 32, "sched.c:s_tcb"), (4096, 4, "sched_state_thread_host_bytes"),
+                   (4104, 8, "hle.c:counter"), (4112, 8, "hle.c:pointer")]
+
+        def image(counter=7, pointer=0x7F0000001000, thread=(1, 5, 9)):
+            uid, register, host = thread
+            data = bytearray(4120)
+            struct.pack_into("<I4xQ8xQ", data, 32, uid, register, host)
+            struct.pack_into("<I", data, 4096, 8)
+            struct.pack_into("<2Q", data, 4104, counter, pointer)
+            return bytes(data)
+
+        def found(loaded, same=None, gone=()):
+            same = image(pointer=0x7F0000002000) if same is None else same
+            return display_generator.direct_image_differences(symbols, image(), same, loaded, lambda uid: uid in gone)
+
+        self.assertEqual(found(image(pointer=0x7F0000003000, thread=(1, 5, 0))), [])
+        self.assertEqual(found(image(counter=8, pointer=0x7F0000003000)), ["hle.c:counter+0"])
+        self.assertEqual(found(image(counter=8), same=image(counter=6)), [])    # a clock
+        self.assertEqual(found(image(pointer=0)), ["hle.c:pointer+0"])          # an address that is not there
+        self.assertEqual(found(image(thread=(1, 6, 9))), ["sched.c:s_tcb+40"])
+        self.assertEqual(found(image(thread=(1, 6, 9)), gone=(1,)), [])
+        for reason, names in display_generator.DIRECT_HOST_ONLY.items():
+            with self.subTest(reason=reason):
+                self.assertTrue(reason and names.split())
+
     def test_plain_elf_without_section_names_keeps_imports_as_hle_stubs(self):
         image = bytearray(build_synthetic_original_elf())
         entry = 0x08804000
@@ -507,7 +580,7 @@ class TestProductionSmoke(unittest.TestCase):
         helper_bytes = generator.expected_helper_bytes("aot")
         image[generator.HELPER - generator.BASE:generator.HELPER - generator.BASE + len(helper_bytes)] = helper_bytes
         (build_dir / "production_smoke_image.bin").write_bytes(bytes(image))
-        (build_dir / "production_smoke.exe").write_bytes(b"MZ-fake")
+        (build_dir / f"production_smoke{HOST_EXE}").write_bytes(b"MZ-fake")
 
         (build_dir / "production_smoke_recomp.c").write_text(
             f"sr_exec_span_register(0x{generator.BASE:08x}u, "
@@ -551,7 +624,7 @@ class TestProductionSmoke(unittest.TestCase):
             "ge.o", "flight_recorder.o", "recomp.o", "guest_interp.o", "title_config.o", "vfpu_tables.o", "debug.o",
             "watchpoints_file.o", "guest_printf.o", "perf.o", "fbcap_policy.o", "fbcap.o",
             "ge_capture.o", "vfpu_interp.o", "hle.o", "sched.o", "sr_coro.o",
-            "iso_public.o", "pgd_unavailable.o", "mpeg.o", "pgf_public.o",
+            "iso_public.o", "iso_dir_walk.o", "iso_mods.o", "pgd.o", "mpeg.o", "pgf_public.o",
             "gui.o", "audio_sdl3.o", "h264_mf.o", "h264_null.o", "savedata.o",
             "osk_win.o", "driver.o", "sdl3vk.o", "ge_gpu.o",
             "atrac3p_atrac3p_api.o",
@@ -673,6 +746,28 @@ class TestProductionSmoke(unittest.TestCase):
         for group in link_objects:
             self.assertNotIn(group, recipe, f"{group} is still passed on the link command line")
 
+    def test_the_refusal_links_stay_short_below_a_long_build_folder(self):
+        """Failing-before (#5963): both links spelled every runtime object on the command line, over
+        20000 characters below a 60-letter folder, more than cmd.exe takes."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
+        for name in ("twin", "display"):
+            with self.subTest(route=name), tempfile.TemporaryDirectory() as scratch:
+                build_root = f"{Path(scratch).as_posix()}/{'l' * 60}"
+                objects = f"{build_root}/display_smoke/{name}-refusal-title.rsp"
+                printed = subprocess.run(
+                    [make, "-n", "GAME_NAME=display_smoke", f"BUILD_ROOT={build_root}",
+                     f"BUILD_DIR={build_root}/display_smoke", "CC=gcc", f"display-smoke-{name}-refusal-link"],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(printed.returncode, 0, printed.stderr)
+                lines = printed.stdout.replace("\\\n", " ").splitlines()
+                link = [line for line in lines if f"/{name}-refusal-title.c" in line]
+                self.assertEqual(len(link), 1, link)
+                self.assertIn(f"@{objects}", link[0])
+                self.assertLess(len(link[0]), 8191)   # the longest line cmd.exe runs
+                self.assertFalse(Path(objects).exists(), "a dry run wrote the response file")
+
     def test_build_and_ci_route_use_the_production_targets(self):
         makefile = read_makefile(ROOT)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -712,6 +807,45 @@ class TestProductionSmoke(unittest.TestCase):
         )
 
 
+class TestExecutableName(unittest.TestCase):
+    """#5263: every step names the executable the build writes on this host, so a Linux build's
+    production_smoke is not reported missing as production_smoke.exe."""
+
+    def test_verify_finds_the_executable_the_build_writes(self):
+        for mode in ("aot", "aot-gap"):
+            stem = "production_smoke" if mode == "aot" else "production_smoke_gap"
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                build_dir = Path(tmp)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(generator.generate(build_dir / "fixture", mode), 0)
+                for name in (f"{stem}{HOST_EXE}", f"{stem}_image.bin", f"{stem}.map",
+                             f"{stem}_recomp.c", f"{stem}_recomp_funcs.h", f"{stem}_imports.toml"):
+                    (build_dir / name).write_bytes(b"")
+                # Every file the build writes is there, so verify goes past its missing-file
+                # check and stops at the first check of their contents.
+                with self.assertRaisesRegex(
+                    RuntimeError, r"^expected \d+ generated chunk sources and objects"
+                ):
+                    generator.verify(build_dir, mode)
+
+    def test_runs_spawn_the_executable_the_build_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp)
+            want = (build_dir / f"production_smoke{HOST_EXE}").resolve()
+            spawned = []
+
+            def fake_run(command, **kwargs):
+                spawned.append(Path(command[0]))
+                return subprocess.CompletedProcess(list(command), 1, stdout="", stderr="")
+
+            with mock.patch.object(generator.subprocess, "run", side_effect=fake_run), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                for step in (generator.run, generator.refuse_channel):
+                    with self.assertRaises(RuntimeError):
+                        step(build_dir, mode="aot")
+            self.assertEqual(spawned, [want, want])
+
+
 class TestStagedRunFailClosed(unittest.TestCase):
     """A broken staging path must fail closed with a named error."""
 
@@ -720,7 +854,7 @@ class TestStagedRunFailClosed(unittest.TestCase):
     def _dummy_build_dir(self, root: Path) -> Path:
         build_dir = root / "build"
         build_dir.mkdir()
-        (build_dir / "production_smoke.exe").write_bytes(b"MZ-stub-not-executed")
+        (build_dir / f"production_smoke{HOST_EXE}").write_bytes(b"MZ-stub-not-executed")
         return build_dir
 
     def test_staging_helper_fails_closed_on_impossible_stage_dir(self):
@@ -731,7 +865,7 @@ class TestStagedRunFailClosed(unittest.TestCase):
             blocker.write_text("a file, not a directory", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, self.STAGING_ERROR):
                 generator.stage_executable(
-                    build_dir / "production_smoke.exe", blocker / "stage"
+                    build_dir / f"production_smoke{HOST_EXE}", blocker / "stage"
                 )
 
     def test_run_staged_cli_fails_closed_on_impossible_stage_dir(self):
@@ -768,13 +902,13 @@ class TestStagedRunFailClosed(unittest.TestCase):
             with mock.patch.object(generator.subprocess, "run", side_effect=fake_run):
                 with self.assertRaises(RuntimeError):
                     generator.run_staged(build_dir, mode="aot", stage_dir=stage_dir)
-            staged = stage_dir / "production_smoke.exe"
+            staged = stage_dir / f"production_smoke{HOST_EXE}"
             self.assertTrue(staged.is_file())
             self.assertTrue(os.path.isabs(captured["command"][0]))
             self.assertEqual(Path(captured["command"][0]).resolve(), staged.resolve())
             self.assertNotEqual(
                 Path(captured["command"][0]).resolve(),
-                (build_dir / "production_smoke.exe").resolve(),
+                (build_dir / f"production_smoke{HOST_EXE}").resolve(),
             )
 
 
@@ -924,7 +1058,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         )
         self.assertEqual(regions[0]["boundary"], f"AOT function at 0x{generator.HELPER:08x}")
         self.assertEqual(regions[0]["status"], "in the works")
-        self.assertEqual(regions[0]["tracking_issue"], 118)
+        self.assertIsNone(regions[0]["tracking_issue"])
         self.assertEqual(instructions[0]["address"], f"0x{instruction_address:08x}")
         self.assertTrue(instructions[0]["word"].startswith("0x"))
         self.assertEqual(instructions[0]["status"], "in the works")
@@ -942,10 +1076,99 @@ class TestProductionSmokePackage(unittest.TestCase):
         safe = self.fixture_dir / "guest.prx"
         self.assertEqual(title_codegen_plan._stage_for_make(safe, stage, "x"), safe)
 
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_make_gets_only_plain_names(self):
+        """#5618: Make itself, the folder it runs in and every path it is given, below such a folder."""
+        for folder in ("Łukasz", "Иван", "O'Brien", "R&D", "Zoë"):
+            with self.subTest(folder=folder):
+                # GCC would put the folder's own name in a dependency file, for Make to read.
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertIn("DEPFLAGS=", command)
+        # Make reads these names. The second gets a new workspace too, for its space.
+        for folder in ("Lukas", "Jane Doe"):
+            with self.subTest(folder=folder):
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertNotIn("DEPFLAGS=", command)
+
+    def assert_make_gets_only_plain_names(self, folder):
+        import _winapi
+        from nk_core import plain_names
+
+        base = self.root / folder
+        (base / "tools").mkdir(parents=True)
+        for name in ("make.exe", "gcc.exe"):
+            (base / "tools" / name).write_bytes(b"")
+        _winapi.CreateJunction(str(title_codegen_plan.ROOT), str(base / "source"))
+        names = plain_names.PlainNames()
+        self.addCleanup(names.close)
+        real_which, real_run, calls = shutil.which, subprocess.run, []
+
+        def record_make(command, *args, **kwargs):
+            if Path(command[0]).name == "make.exe":
+                calls.append((command, str(kwargs["cwd"]), dict(kwargs["env"])))
+                self.assertTrue(os.path.samefile(command[0], base / "tools" / "make.exe"))
+                self.assertTrue(os.path.samefile(kwargs["cwd"], title_codegen_plan.ROOT))
+                return subprocess.CompletedProcess(command, 0, stdout="")
+            return real_run(command, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"CC": "gcc"}),
+            mock.patch.object(plain_names, "NAMES", names),
+            mock.patch.object(title_codegen_plan, "ROOT", base / "source"),
+            mock.patch.object(title_codegen_plan.shutil, "which", side_effect=lambda name, **kw: (
+                str(base / "tools" / f"{name}.exe") if name in {"make", "gcc"} else real_which(name, **kw))),
+            mock.patch.object(title_codegen_plan, "_version_identity", return_value=("synthetic", "synthetic")),
+            mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=record_make),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(title_codegen_plan.PackageRouteError) as caught,
+        ):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            title_codegen_plan.build_package(
+                self.manifest, manifest_path=self.manifest_path, game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp", output_dir=base / "packages" / "pkg",
+                make_command="make",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_BUILD_INCOMPLETE", caught.exception)
+        self.assertTrue(calls)
+        for command, cwd, environment in calls:
+            for text in (*command, cwd, *(environment[key] for key in ("BUILD_DIR", "GAME_ELF", "PYTHON"))):
+                self.assertTrue(text.isascii(), text)
+                self.assertFalse(plain_names.needs_plain_name(text.replace("DEPFLAGS=", "")), text)
+        return [command for command, _cwd, _environment in calls]
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_cleanup_does_not_follow_a_link_in_place_of_the_workspace(self):
+        import _winapi
+
+        build_root, kept = self.root / "build-root", self.root / "kept"
+        build_root.mkdir()
+        kept.mkdir()
+        (kept / "save.bin").write_bytes(b"kept")
+
+        def swap(_path, stage, _label):
+            workspace = stage.parent
+            workspace.rename(self.root / "moved")
+            _winapi.CreateJunction(str(kept), str(workspace))
+            raise title_codegen_plan.PackageRouteError("PACKAGE_TEST", "stopped")
+
+        with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(build_root)}), \
+                mock.patch.object(title_codegen_plan, "_stage_for_make", side_effect=swap), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.root / "out dir",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_TEST")
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
+
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
-            with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+            with mock.patch("title_codegen_plan._windows_short_path", return_value=None), \
+                    mock.patch("title_codegen_plan._new_work_folder", return_value=None):
                 with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
                     title_codegen_plan.build_package(
                         self.manifest,
@@ -955,9 +1178,8 @@ class TestProductionSmokePackage(unittest.TestCase):
                         output_dir=self.root / "out dir",
                     )
                 self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                self.assertIn("contains spaces", str(caught.exception))
-                self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                self.assertIn("its path has a space", str(caught.exception))
+                self.assertIn("to a folder without spaces in its path", str(caught.exception))
 
     def test_make_unsafe_characters_output_directory_is_refused(self):
         with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
@@ -1186,6 +1408,43 @@ class TestProductionSmokePackage(unittest.TestCase):
         scratch_dirs = list(safe_build_root.glob(".build-*"))
         self.assertEqual(len(scratch_dirs), 0)
 
+    def test_a_data_folder_with_a_space_and_no_short_names_builds_twice(self):
+        """#5707: the build finds a plain folder itself, leaves nothing there, and the next
+        build of the same game compiles nothing."""
+        make = "mingw32-make" if os.name == "nt" else "make"
+        required = (make, "gcc", "pwsh") if os.name == "nt" else (make, "gcc")
+        if not all(shutil.which(name) for name in required):
+            self.skipTest("TOOLCHAIN_MISSING: the package route requires " + ", ".join(required))
+        self.skip_if_sdl3_toolchain_unavailable()
+        data_root = self.root / "Nakagawa data"
+        output_dir = data_root / "cache" / "package"
+        for build in range(2):
+            log = io.StringIO()
+            with shared_object_cache(), contextlib.redirect_stdout(log), \
+                    mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+                os.environ.pop("NK_BUILD_ROOT", None)
+                title_codegen_plan.build_package(
+                    self.manifest,
+                    manifest_path=self.manifest_path,
+                    game_elf=self.fixture_dir / "guest.prx",
+                    psp_header=self.fixture_dir / "guest.psp",
+                    output_dir=output_dir,
+                    data_root=data_root,
+                    python_command=sys.executable if os.name != "nt" else "python",
+                )
+            valid, reason = package_cache.validate_package_cache(output_dir)
+            self.assertTrue(valid, reason)
+            for name in ("package.json", "build-report.json"):
+                self.assertNotIn("nakagawa-work-", (output_dir / name).read_text(encoding="utf-8"))
+            self.assertEqual(list(self.root.glob("nakagawa-work-*")), [])
+            self.assertEqual(list((data_root / "cache" / "work-folders").iterdir()), [])
+            if build:
+                reused = re.search(r"OBJECT_CACHE: reused (\d+) of (\d+) objects", log.getvalue())
+                self.assertIsNotNone(reused, log.getvalue()[-2000:])
+                assert reused is not None
+                self.assertEqual(reused[1], reused[2])
+            shutil.rmtree(output_dir)
+
     def test_a_title_scale_import_list_still_gets_a_package(self):
         # #3362: Ape Escape Academy lists 139,476 per-module import rows (59 modules of
         # 2,364 NIDs), a 26 MB build report that the planner refused after the build with
@@ -1204,7 +1463,7 @@ class TestProductionSmokePackage(unittest.TestCase):
                 "name": None,
                 "classification": "missing",
                 "status": "in the works",
-                "tracking_issue": 308,
+                "tracking_issue": None,
             }
             for module in range(59)
             for nid in range(0x200000, 0x200000 + 2364)
@@ -1429,6 +1688,7 @@ class TestProductionSmokePackage(unittest.TestCase):
             "aot_entries",
             "fallback_entries",
             "unsupported_import_count",
+            "ad_hoc_play_import_count",
         ):
             self.assertIsInstance(report["coverage"][field], int)
         self.assertEqual(
@@ -1550,13 +1810,20 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotRegex(result.stderr, r"#[0-9]+")
         self.assertNotIn("key file", result.stderr)
         self.assertNotIn("automatic decryption is in the works", result.stderr.lower())
-        self.assertFalse((user_root / "cache").exists())
+        # Nothing of the game is cached: at most the decryption tool the disc check built (#5697), with
+        # the record of its folder (package_cache.make_folder_once).
+        cached = {path.relative_to(user_root / "cache").parts[:2] + (path.stem,)
+                  for path in (user_root / "cache").rglob("*") if path.is_file()}
+        self.assertLessEqual(cached, {("build-shared", "tools", name) for name in ("nk_decrypt", ".complete")})
 
     def test_library_cli_extracts_plaintext_elf_before_named_build_boundary(self):
         required = ("mingw32-make", "gcc", "pwsh")
         if not all(shutil.which(name) for name in required):
             self.skipTest("WINDOWS_ONLY: the production package route requires mingw32-make, gcc, and pwsh")
-        if os.name == "nt" and not Path("C:/msys64/ucrt64/bin/SDL3.dll").is_file():
+        # The package route takes the DLL from the toolchain on PATH, then from the default folder, which a
+        # hosted runner's MSYS2 does not use (#5734).
+        toolchains = [Path(shutil.which("gcc") or "").resolve().parent, Path("C:/msys64/ucrt64/bin")]
+        if os.name == "nt" and not any((folder / "SDL3.dll").is_file() for folder in toolchains):
             self.skipTest("the player package route requires the SDL3 runtime DLL")
 
         user_root = self.root / "cli-user-data"
@@ -1633,8 +1900,9 @@ class TestProductionSmokePackage(unittest.TestCase):
         # #1730: the package level, and no unit holds a body over the fallback budget.
         self.assertEqual(report.get("optimization"),
                          {"recomp_opt": package_cache.PACKAGE_RECOMP_OPT, "fallback_units": []})
-        self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)", report.get("limits", []))
-        self.assertIn("PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)", report.get("limits", []))
+        self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs", report.get("limits", []))
+        # #5096: the runtime reads PGD-protected files of the disc by itself, so nothing about them is a limit.
+        self.assertNotIn("PGD", " ".join(report.get("limits", [])))
 
     def test_bad_executable_is_rejected_with_a_named_reason(self):
         bad_elf = self.root / "bad.elf"
@@ -2050,38 +2318,72 @@ class TestFlightSmokeProjection(unittest.TestCase):
                 "terminal": {"sequence": len(events)}}
 
     @staticmethod
-    def _count_bundle(frames, host_presents):
+    def _count_bundle(frames, host_presents, extra_ticks=0):
         events = [
             {"class": "ge", "kind": kind}
             for kind in (20, 25, 26, 27)
         ]
-        events.extend(
-            {"class": "present", "kind": 28,
-             "arg0": 0x04000000, "arg1": 3, "arg2": 512, "arg3": frame}
-            for frame in range(frames)
-        )
-        events.extend(
-            {"class": "present", "kind": 29}
-            for _ in range(host_presents)
-        )
+        tick = 2
+        for frame in range(frames):
+            events.append({"class": "present", "kind": 28,
+                           "arg0": 0x04000000, "arg1": 3, "arg2": 512, "arg3": tick})
+            # The next fill can span extra VBLANKs before the second SetFrameBuf.
+            for _ in range(1 + (extra_ticks if frame == 0 else 0)):
+                tick += 1
+                if host_presents:
+                    events.append({"class": "present", "kind": 29, "arg3": tick})
+                    host_presents -= 1
+        for _ in range(host_presents):
+            tick += 1
+            events.append({"class": "present", "kind": 29, "arg3": tick})
         return {"events": events}
 
-    def test_host_present_count_allows_measured_windows_timing_range(self):
-        for count in (30, 31, 60):
-            with self.subTest(count=count):
+    def test_host_present_count_allows_changed_scanout_on_extra_vblanks(self):
+        for count, extra in ((30, 0), (31, 0), (60, 0), (61, 1), (62, 2)):
+            with self.subTest(count=count, extra=extra):
                 self.assertEqual(
                     display_generator._require_flight_event_counts(
-                        self._count_bundle(60, count), 60, "measured"
+                        self._count_bundle(60, count, extra), 60, "measured"
                     ),
                     count,
                 )
-        for count in (29, 61):
-            with self.subTest(count=count), self.assertRaisesRegex(
-                RuntimeError, "outside measured range 30..60"
+        for count, extra in ((29, 0), (61, 0), (62, 1)):
+            with self.subTest(count=count, extra=extra), self.assertRaisesRegex(
+                RuntimeError, rf"outside VBLANK range 30\.\.{60 + extra}$"
             ):
                 display_generator._require_flight_event_counts(
-                    self._count_bundle(60, count), 60, "out-of-range"
+                    self._count_bundle(60, count, extra), 60, "out-of-range"
                 )
+
+    def test_spare_vblanks_cannot_cover_a_duplicate_or_an_exit_present(self):
+        bundle = self._count_bundle(60, 61, extra_ticks=2)
+        presents = [e for e in bundle["events"] if e["kind"] == 29]
+        presents[1]["arg3"] = presents[0]["arg3"]
+        with self.assertRaisesRegex(RuntimeError, "host present at VBLANK"):
+            display_generator._require_flight_event_counts(bundle, 60, "duplicate")
+
+        bundle = self._count_bundle(60, 62, extra_ticks=2)
+        events = bundle["events"]
+        # Move the first present to a new tick after the final flip.
+        first = next(e for e in events if e["kind"] == 29)
+        events.remove(first)
+        first["arg3"] = events[-1]["arg3"] + 1
+        events.append(first)
+        with self.assertRaisesRegex(RuntimeError, "after the final SetFrameBuf"):
+            display_generator._require_flight_event_counts(bundle, 60, "exit")
+
+    def test_a_host_present_before_the_first_set_framebuf_is_refused(self):
+        """#4889: a present ahead of the first flip is refused, though the count is in range."""
+        bundle = self._count_bundle(60, 31)
+        events = bundle["events"]
+        first_flip = next(index for index, event in enumerate(events)
+                          if event["class"] == "present" and event["kind"] == 28)
+        early = next(e for e in events if e["class"] == "present" and e["kind"] == 29)
+        events.remove(early)
+        early["arg3"] = events[first_flip]["arg3"] - 1
+        events.insert(first_flip, early)
+        with self.assertRaisesRegex(RuntimeError, "host present before the first SetFrameBuf$"):
+            display_generator._require_flight_event_counts(bundle, 60, "startup")
 
     def test_guest_event_counts_and_set_framebuf_arguments_stay_exact(self):
         bundle = self._count_bundle(60, 31)
@@ -2287,12 +2589,15 @@ class TestPresenterContract(unittest.TestCase):
         self.assertLess(present.index("wide_compose(t, fbaddr"), present.index("sdl3vk_present_image_ex("))
         self.assertLess(present.index("sdl3vk_present_image_ex("), present.index("ge_wide_shown(fbaddr)"))
         self.assertIn("    if (pr == -1) return GEGPU_PRESENT_TARGET_FAILED;\n    return pr;\n}", present)
-        # Only the three intended returns carry the code: the unprepared target, the failed present,
+        # Only the four intended returns carry the code: the unprepared target, the failed present,
+        # a target at another address whose pixels of the shown bytes could not be written back (#5936),
         # and a display buffer near the end of VRAM whose GPU-valid target could not be written back
         # (#3693). That buffer is presented by the CPU from guest VRAM, so a failed write-back leaves
         # the newest pixels only in the image: the gui.c branch above then declines the frame, since
         # its guest sync refuses rows past the end of VRAM (coherence case near-end-present).
-        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 3)
+        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 4)
+        self.assertIn("!vram_box_settle(&screen, target_find_by_fba(fba)))\n        return GEGPU_PRESENT_TARGET_FAILED;",
+                      present)
         self.assertIn("if (!target_prepare_present(t)) return GEGPU_PRESENT_TARGET_FAILED;", present)
         self.assertIn(
             "if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;",
@@ -2500,15 +2805,18 @@ class TestPresenterContract(unittest.TestCase):
                 "cheats-base0.ini"),
         )
 
-    def test_cheats_base0_runs_the_base_zero_image_with_and_without_cheats(self):
+    def test_cheats_base0_runs_the_base_zero_image_with_applied_off_and_refused_cheats(self):
         gen = display_generator
         calls = []
 
         def fake_run(command, **kwargs):
             env = dict(kwargs["env"])
             calls.append((list(command), env, kwargs["cwd"]))
-            return subprocess.CompletedProcess(
-                command, 0, "", self._cheats_base0_output(env["SR_CHEATS"] == "1"))
+            refused = Path(env["SR_CHEATS_FILE"]).stem.endswith("-refused")
+            output = self._cheats_base0_output(env["SR_CHEATS"] == "1" and not refused)
+            if refused:
+                output += "CHEATS: cheats-base0-refused.ini: 0 on, 2 refused, 0 off, 0 for other discs\n"
+            return subprocess.CompletedProcess(command, 0, "", output)
 
         ambient = {
             "SR_DISC_ID": "ULUS-12345", "SR_RECORD": "run.nkrec", "SR_REPLAY": "run.nkrec",
@@ -2524,8 +2832,10 @@ class TestPresenterContract(unittest.TestCase):
             (build_dir / f"{gen.BASE0_ARTIFACT_STEM}_image.bin").write_bytes(b"image")
             with mock.patch.dict(os.environ, ambient), mock.patch.object(
                 gen.subprocess, "run", side_effect=fake_run
-            ), contextlib.redirect_stdout(io.StringIO()) as out:
+            ), mock.patch.object(gen, "_check_cheats_stamps") as stamps, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(gen.cheats_base0(build_dir), 0)
+            self.assertEqual([call.args[2] for call in stamps.call_args_list], [True, False, False])
             cheat_file = build_dir / "cheats-base0.ini"
             self.assertEqual(cheat_file.read_text(encoding="ascii"), gen.cheats_base0_file())
             logs = sorted(path.name for path in build_dir.glob("*.log"))
@@ -2539,19 +2849,24 @@ class TestPresenterContract(unittest.TestCase):
                 gen.subprocess, "run",
                 side_effect=lambda command, **kwargs: subprocess.CompletedProcess(
                     command, 0, "", self._cheats_base0_output(False)),
-            ), contextlib.redirect_stderr(io.StringIO()) as err:
+            ), mock.patch.object(gen, "_check_cheats_stamps"), contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(gen.main(["cheats-base0", "--build-dir", str(build_dir)]), 1)
             self.assertIn("DISPLAY_SMOKE_CHEATS-BASE0 status=FAIL: base-0 cheats evidence cheats on: omits",
                           err.getvalue())
         self.assertIn("DISPLAY_SMOKE_CHEATS-BASE0 status=PASS frames=1 on=1 refused=2", out.getvalue())
-        self.assertEqual([env["SR_CHEATS"] for _, env, _ in calls], ["1", "0"])
+        self.assertEqual([env["SR_CHEATS"] for _, env, _ in calls], ["1", "0", "1"])
         self.assertEqual(logs, [
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-off.stderr.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-off.stdout.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-on.stderr.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-on.stdout.log",
+            f"{gen.BASE0_ARTIFACT_STEM}.cheats-refused.stderr.log",
+            f"{gen.BASE0_ARTIFACT_STEM}.cheats-refused.stdout.log",
         ])
-        for cheats, (command, env, cwd) in zip((True, False), calls, strict=True):
+        for (cheats, fixture), (command, env, cwd) in zip(
+            ((True, cheat_file), (False, cheat_file), (False, build_dir / "cheats-base0-refused.ini")),
+            calls, strict=True,
+        ):
             self.assertEqual(command[1:9], [
                 "--image", str((build_dir / f"{gen.BASE0_ARTIFACT_STEM}_image.bin").resolve()),
                 "0x00000000", "0x00000000", "none", "none", "--sched", "--gui",
@@ -2560,7 +2875,8 @@ class TestPresenterContract(unittest.TestCase):
                 f"--expect-u32=0x{address:08x}:0x{value:08x}"
                 for address, value in gen.cheats_base0_expectations(1, cheats)
             ])
-            self.assertEqual(Path(env["SR_CHEATS_FILE"]), cheat_file.resolve())
+            self.assertEqual(Path(env["SR_CHEATS_FILE"]), fixture.resolve())
+            self.assertEqual(env["SR_FLIGHT"], "ge,present;128")
             self.assertEqual(env["SR_VIDEO"], "offscreen")
             for selector in ("SDL_VIDEO_DRIVER", "SDL_VIDEODRIVER", "SDL_AUDIO_DRIVER", "SDL_AUDIODRIVER"):
                 self.assertEqual(env[selector], "dummy")
@@ -2843,7 +3159,8 @@ class TestPresenterContract(unittest.TestCase):
             f"DISPLAY_SMOKE_BASE0_NAME    := {display_generator.BASE0_ARTIFACT_STEM}\n", makefile)
         run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
         self.assertTrue(run_recipe.rstrip().endswith(
-            "\t$(MAKE) display-smoke-cheats-base0\n\t$(MAKE) display-smoke-twin-refusal-run"), run_recipe)
+            "\t$(MAKE) display-smoke-cheats-base0\n\t$(MAKE) display-smoke-twin-refusal-run"
+            "\n\t$(MAKE) display-smoke-display-refusal-run\n\t$(MAKE) display-smoke-glyphs-run"), run_recipe)
         recipe = makefile.split("\ndisplay-smoke-cheats-base0:\n", 1)[1].split("\n\n", 1)[0]
         for part in (
             "generate --out-dir $(DISPLAY_SMOKE_BASE0_FIXTURE)",
@@ -2928,6 +3245,320 @@ class TestPresenterContract(unittest.TestCase):
                 self.assertEqual(envs[0]["SR_ACE"], display_generator.TWIN_REFUSAL_ACE_LINE)
                 self.assertNotIn("SR_GPU_TWIN_COLOR", envs[0])
 
+    def test_display_refusal_route_links_the_display_smoke_runtime_with_the_format_query_wrapped(self):
+        """#4545: the route's link is the display-smoke title's runtime, driver.o (its main) included,
+        with only vkGetPhysicalDeviceSurfaceFormatsKHR wrapped, and it starts the title in a window."""
+        makefile = read_makefile(ROOT)
+        run = makefile.split("\ndisplay-smoke-display-refusal-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("display-refusal-title --out $(DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE).c",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-display-refusal-link",
+                     "display-refusal --build-dir $(DISPLAY_SMOKE_DIR)",
+                     "DISPLAY_SMOKE_DISPLAY_REFUSAL status=SKIP reason=no_link_wrap"):
+            self.assertIn(part, run)
+        link = makefile.split("\ndisplay-smoke-display-refusal-link:", 1)[1].split("\n\n", 1)[0]
+        # The wrap is a host-conditional option (no --wrap in Apple's ld64), and the only one.
+        self.assertIn("$(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) ", link)
+        self.assertNotIn("--wrap", link)
+        self.assertIn("DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS := "
+                      "-Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR\n", makefile)
+        self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
+        self.assertNotIn("filter-out", link)
+        source = display_generator.display_refusal_title_source()
+        self.assertIn(f"sr_register(0x{display_generator.ENTRY:08x}u, display_refusal_entry);", source)
+        self.assertIn("VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(", source)
+        self.assertIn("formats[0].format = VK_FORMAT_B8G8R8A8_SRGB;", source)
+        self.assertIn("return VK_INCOMPLETE;", source)
+
+    def test_glyph_scene_route_links_the_display_smoke_runtime_and_runs_both_clocks(self):
+        """#2110: the scene title is the display-smoke title's runtime, driver.o (its main) included, and
+        the route runs it on the turbo and the deterministic clock, Authentic, with no glyphs key,
+        with glyphs=off and, where it does something, with glyphs=on."""
+        makefile = read_makefile(ROOT)
+        run = makefile.split("\ndisplay-smoke-glyphs-run: display-smoke-scene-title\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(DISPLAY_SMOKE_GENERATOR) glyph-scene --build-dir $(DISPLAY_SMOKE_DIR)", run)
+        title = makefile.split("\ndisplay-smoke-scene-title:\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("ge-scene-title --out $(DISPLAY_SMOKE_SCENE_TITLE).c",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-link"):
+            self.assertIn(part, title)
+        link = makefile.split("\ndisplay-smoke-scene-link:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
+        self.assertNotIn("filter-out", link)
+        self.assertNotIn("--wrap", link)
+        source = display_generator.ge_scene_title_source()
+        self.assertIn(f"sr_register(0x{display_generator.ENTRY:08x}u, ge_scene_entry);", source)
+        self.assertIn("fold(s, sizeof *s);", source)
+
+        groups: dict[str, dict[str, dict[str, str]]] = {}
+
+        def no_device(build_dir, scene, temp, group, env_sets):
+            groups[group] = env_sets
+            raise display_generator._NoVulkanGe("no_vulkan_device_or_window")
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(display_generator, "_ge_scene_runs", no_device):
+            self.assertEqual(display_generator.glyph_scene(Path(temp)), 0)
+        self.assertEqual(out.getvalue(),
+                         "DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason=no_vulkan_device_or_window\n")
+        line = display_generator.GE_SCENE_ACE_LINE
+        self.assertEqual(groups, {"turbo-1x": {
+            name: {"SR_ACE": ace, "SR_NOVBPACE": "1", "SR_RESOLUTION_SCALE": "1"} for name, ace in (
+                ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"))}})
+
+    @staticmethod
+    def _ge_scene_run(**changes):
+        """What one run of the scene title leaves, with these parts of it changed."""
+        digests = {"frame": "8", "n": "4", "cpu.00000110": "a", "sched": "b", "ram.08800000": "c",
+                   "vram.04000000": "d", **changes.get("digests", {})}
+        events = [{"sequence": 1, "class": "hle", "kind": 1, "arg0": 7, "arg1": 0, "arg2": 0, "arg3": 0},
+                  {"sequence": 2, "class": "present", "kind": 28, "arg0": 1, "arg1": 3, "arg2": 512,
+                   "arg3": changes.get("vcount", 5)}]
+        return display_generator._GeSceneRun(
+            guest=changes.get("guest", "scene=glyphs calls=144 clock_us=5 cpu=0"),
+            picture=changes.get("picture", "11"), readbacks=changes.get("readbacks", 24),
+            checkpoints=[digests] * changes.get("vblanks", 1),
+            flight={"events": events, "recorder": {"recorded": 2, "dropped": 0}, "terminal": {"sequence": 2}},
+            log=changes.get("log", ""))
+
+    def test_glyph_scene_lets_authentic_differ_in_vram_alone_and_above_1x_alone(self):
+        """Enhanced filters finer than Authentic above 1x (#6099), which a game can read back. One pixel at 1x is a
+        fault, and one between the two Enhanced lines at any scale; so is a register, main memory or the clock."""
+        finer = {"picture": "22", "digests": {"vram.04000000": "x"}}
+        drawn = {"picture": "33", "digests": {"vram.04000000": "y"},
+                 "log": "GLYPHS: draws (bound=576, tiles_built=4, scale=4)\n"}
+        usual = {("4x", "authentic"): finer, ("4x", "key-on"): drawn}
+
+        def judged(planted):
+            def runs(_build_dir, _scene, _temp, group, env_sets):
+                scale = group.rsplit("-", 1)[1]
+                return {name: self._ge_scene_run(**{**usual, **planted}.get((scale, name), {})) for name in env_sets}
+
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(display_generator, "_ge_scene_runs", runs):
+                self.assertEqual(display_generator.glyph_scene(Path(temp)), 0)
+            return out.getvalue()
+
+        self.assertIn("DISPLAY_SMOKE_GLYPHS status=PASS turbo-1x[", judged({}))
+        self.assertIn("status=PASS", judged({("4x", "authentic"): {}}))   # it may differ, and need not
+        pixel = {"digests": {"vram.04000000": "x"}}
+        for where, planted, failure in (
+            (("1x", "authentic"), pixel, r"Authentic on the turbo clock at 1x .*vram\.04000000"),
+            (("1x", "authentic"), {"picture": "22"}, "at 1x changed the picture"),
+            (("1x", "key-off"), pixel, r"at 1x .*vram\.04000000"),
+            (("4x", "key-off"), pixel, r"glyphs=off on the turbo clock at 4x .*vram\.04000000"),
+            (("4x", "authentic"), {**finer, "digests": {"cpu.00000110": "x"}}, r"at 4x .*cpu\.00000110"),
+            (("4x", "authentic"), {**finer, "digests": {"ram.08800000": "x"}}, r"at 4x .*ram\.08800000"),
+            (("4x", "authentic"), {**finer, "guest": "scene=glyphs calls=144 clock_us=6 cpu=0"}, "what the guest saw"),
+            (("4x", "key-on"), {**drawn, "picture": "11"}, "did not change the picture"),
+            (("4x", "key-on"), {**drawn, "log": ""}, "drew no glyph"),
+        ):
+            with self.subTest(where=where, planted=planted), self.assertRaisesRegex(RuntimeError, failure):
+                judged({where: planted})
+
+    def test_movie_scene_route_builds_the_guest_and_a_renderer_without_the_match(self):
+        """#2111: the movie route runs the scene title, then the same objects with ge_gpu.c built without the
+        provenance match, which must fail each way a movie reaches the GE."""
+        makefile = read_makefile(ROOT)
+        recipe = makefile.split("\ndisplay-smoke-movie: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("$(MAKE) display-smoke-scene-title",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-mutant-link",
+                     "movie-scene --build-dir $(DISPLAY_SMOKE_DIR)",
+                     "movie-scene-mutant --build-dir $(DISPLAY_SMOKE_DIR)"):
+            self.assertIn(part, recipe)
+        link = makefile.split("\ndisplay-smoke-scene-mutant-link:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("-DNK_MOVIE_MUTANT_NO_MATCH -c src/rt/gpu_sdl3vk/ge_gpu.c", link)
+        self.assertIn(f"/{display_generator.GE_SCENE_TITLE_STEM}{display_generator.MOVIE_MUTANT_SUFFIX}$(EXE_EXT)", link)
+        self.assertIn("$(filter-out $(BUILD_DIR)/ge_gpu.o,$(RT_OBJS))", link)
+
+        def scene(result, calls):
+            def run(build_dir, title, scenes):
+                calls.append((title, scenes))
+                if result is not None:
+                    raise result
+                return 0
+            return run
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out:
+            build = Path(temp)
+            calls: list[tuple[str, tuple[str, ...]]] = []
+            killed = RuntimeError("no GE movie frame: the window's fsr1 upscaler took 0")
+            with mock.patch.object(display_generator, "movie_scene", scene(killed, calls)):
+                self.assertEqual(display_generator.movie_scene_mutant(build), 0)
+            self.assertEqual(calls, [("-no-movie-match", ("movie-texture",)), ("-no-movie-match", ("movie-target",))])
+            self.assertEqual(out.getvalue().count("DISPLAY_SMOKE_MOVIE_MUTANT status=PASS"), 2)
+            for result, failure in ((None, "passed without the provenance match"),
+                                    (RuntimeError("the runtime exited 1"), "the runtime exited 1")):
+                with self.subTest(failure=failure), self.assertRaisesRegex(RuntimeError, failure), \
+                        mock.patch.object(display_generator, "movie_scene", scene(result, calls)):
+                    display_generator.movie_scene_mutant(build)
+            missing = display_generator._NoVulkanGe("no_vulkan_device_or_window")
+            with mock.patch.object(display_generator, "movie_scene", scene(missing, calls)):
+                self.assertEqual(display_generator.movie_scene_mutant(build), 0)
+            self.assertIn("DISPLAY_SMOKE_MOVIE_MUTANT status=NOT_RUN", out.getvalue())
+
+    def test_the_display_generator_loads_without_a_sys_modules_entry(self):
+        """Its loaders run it unregistered. Python 3.14's dataclass looks its class's module up in
+        sys.modules and stops when it is not there; 3.15's does not, so the lookup is made here."""
+        real = dataclasses.dataclass
+
+        def strict(cls=None, /, **options):
+            if cls is None:
+                return lambda wrapped: strict(wrapped, **options)
+            self.assertTrue(cls.__module__ in sys.modules,
+                            f"{cls.__qualname__} is a dataclass of an unregistered module")
+            return real(cls, **options)
+
+        spec = importlib.util.spec_from_file_location("display_smoke_unregistered", DISPLAY_GENERATOR_PATH)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(dataclasses, "dataclass", strict):
+            spec.loader.exec_module(module)
+        self.assertNotIn("display_smoke_unregistered", sys.modules)
+        self.assertEqual(module.ARTIFACT_STEM, display_generator.ARTIFACT_STEM)
+
+    def test_ge_scene_judgement_names_each_thing_a_feature_may_not_change(self):
+        """What the guest saw, the readbacks, a register or RAM digest, the VBLANK count, a flight event:
+        each difference fails by name. VRAM may differ only where the picture may, and there it must."""
+        scene_run = self._ge_scene_run
+        judge = display_generator._ge_scene_same_guest
+        base = scene_run()
+        judge("same", base, scene_run(), True)
+        judge("picture", base, scene_run(picture="22", digests={"vram.04000000": "x"}), False)
+        for name, changes, picture_same, failure in (
+            ("clock", {"guest": "scene=glyphs calls=144 clock_us=6 cpu=0"}, True, "what the guest saw"),
+            ("readback", {"readbacks": 25}, True, "readbacks: 24 against 25"),
+            ("vblanks", {"vblanks": 2}, True, "the VBLANK count"),
+            ("register", {"digests": {"cpu.00000110": "x"}, "picture": "22"}, False, r"cpu\.00000110"),
+            ("memory", {"digests": {"ram.08800000": "x"}, "picture": "22"}, False, r"ram\.08800000"),
+            ("thread", {"digests": {"cpu.00000111": "x"}}, True, r"cpu\.00000111"),
+            ("vram", {"digests": {"vram.04000000": "x"}}, True, r"vram\.04000000"),
+            ("event", {"vcount": 6}, True, "flight events"),
+            ("picture changed", {"picture": "22"}, True, "changed the picture"),
+            ("picture the same", {}, False, "did not change the picture"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, failure):
+                judge(name, base, scene_run(**changes), picture_same)
+
+    def test_display_refusal_judgement_needs_a_named_stop_before_the_game(self):
+        """#4545: a window launch whose surface format list never settles passes only with status 2,
+        the DISPLAY_UNSUPPORTED line, one display-unsupported stop event and no start of the game
+        or of a window; a run that never read the list (no Vulkan window) is NOT_RUN, not a pass.
+        NOT_RUN needs the line saying the Vulkan presenter did not start, a window event of
+        another presenter and a clean exit (#4724)."""
+        stop = display_generator.DISPLAY_REFUSAL_STOP
+        reads = "DISPLAY_REFUSAL_TITLE surface_formats=count\nDISPLAY_REFUSAL_TITLE surface_formats=read\n" * 8
+        refused = (reads + "sdl3vk: no swapchain: ...; the list was still incomplete after 8 reads; "
+                   "the game window does not open\n"
+                   "DISPLAY_UNSUPPORTED: display-unsupported: the display's list of picture modes kept "
+                   "changing while it was read, so ...; the game is not started\n")
+        cases = {
+            "pass": (2, [stop], "", refused, None),
+            "no window on this host": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                           "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                       "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                       "gui_init: SDL3/Vulkan init failed\n", "NOT_RUN"),
+            # #4724: NOT_RUN only with the presenter's named line, another presenter's window
+            # event and a clean exit.
+            "a GDI window instead": (0, ["BOOT_EVENT phase=window_ready backend=gdi",
+                                         "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                     "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                     "gui_init: SDL3/Vulkan init failed; falling back to GDI\n",
+                                     "NOT_RUN"),
+            "no image beside the title": (2, [], "", "cannot open display-smoke-v1_image.bin\n",
+                                          "exited 2 without reading"),
+            "a crash before the presenter": (-11, [], "", "", "exited -11 without reading"),
+            "no window event": (0, ["BOOT_EVENT phase=guest_start mode=scheduler"],
+                                "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                "gui_init: SDL3/Vulkan init failed\n", "exited 0 without reading"),
+            "no named presenter line": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                            "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                        "DISPLAY_REFUSAL_TITLE guest_started=1\n", "",
+                                        "exited 0 without reading"),
+            "no window, then a failed run": (1, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                                 "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                             "", "gui_init: SDL3/Vulkan init failed\n",
+                                             "without a Vulkan window and then exited 1, not 0"),
+            "no window, then a crash": (-11, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                              "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                          "", "gui_init: SDL3/Vulkan init failed\n",
+                                          "without a Vulkan window and then exited -11, not 0"),
+            "game ran without a window": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                              "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                          "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                          reads + "gui_init: ... running without a window\n",
+                                          "exited 0, not 2"),
+            "no stop event": (2, [], "", refused, "not exactly one"),
+            "a lost device instead": (2, [stop.replace("display-unsupported", "graphics-device-lost")],
+                                      "", refused, "not exactly one"),
+            "window ready first": (2, ["BOOT_EVENT phase=window_ready backend=vulkan", stop], "",
+                                   refused, "and no start"),
+            "no named line": (2, [stop], "", reads + "the list was still incomplete after 8 reads\n",
+                              "omits"),
+            "wrap never reached": (0, ["BOOT_EVENT phase=window_ready backend=vulkan",
+                                       "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                   "DISPLAY_REFUSAL_TITLE guest_started=1\n", "", "tested nothing"),
+        }
+        for name, (code, events, stdout, stderr, failure) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                envs: list[dict[str, str]] = []
+                commands: list[list[str]] = []
+
+                def fake_run(command, *, envs=envs, commands=commands, events=events, code=code,
+                             stdout=stdout, stderr=stderr, **kwargs):
+                    envs.append(kwargs["env"])
+                    commands.append(command)
+                    lines = ["BOOT_EVENT phase=init public_safe=1", *events]
+                    Path(kwargs["env"]["SR_BOOT_EVENT_FILE"]).write_text(
+                        "".join(line + "\n" for line in lines), encoding="utf-8")
+                    return subprocess.CompletedProcess(command, code, stdout, stderr)
+
+                printed = io.StringIO()
+                with mock.patch.object(display_generator.subprocess, "run", fake_run), \
+                        contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+                    if failure in (None, "NOT_RUN"):
+                        self.assertEqual(display_generator.display_refusal(Path(temp)), 0)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            display_generator.display_refusal(Path(temp))
+                if failure is None:
+                    self.assertIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS", printed.getvalue())
+                if failure == "NOT_RUN":
+                    self.assertIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN", printed.getvalue())
+                    self.assertNotIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS", printed.getvalue())
+                self.assertEqual(commands[0][-2:], ["--sched", "--gui"])
+                self.assertNotIn("SR_VIDEO", envs[0])
+                self.assertNotIn("SR_OFFSCREEN", envs[0])
+
+    def test_the_sandboxed_player_finds_each_ui_font_beside_itself(self):
+        """#4878: the player's sandbox holds every UI font the release player reads beside itself."""
+        theme = (ROOT / "src" / "ui" / "nk_ui_theme.c").read_text(encoding="utf-8")
+        table = theme[theme.index("g_font_paths[NK_UI_FONT_COUNT] = {"):]
+        fonts = re.findall(r'"(assets/fonts/ui/[^"]+)"', table[:table.index("};")])
+        self.assertEqual(len(fonts), 9)
+        seen: dict[str, list[str]] = {}
+
+        class Exited:
+            pid = 4878
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+        def fake_popen(command, **kwargs):
+            player_dir = Path(command[0]).parent
+            seen["missing"] = [font for font in fonts if not (player_dir / font).is_file()]
+            return Exited()
+
+        with tempfile.TemporaryDirectory() as temp:
+            player = Path(temp) / "nakagawa_player"
+            player.write_bytes(b"")
+            build_dir = Path(temp) / "build"
+            build_dir.mkdir()
+            with mock.patch.object(display_generator, "_native_player_build", return_value=player), \
+                    mock.patch.object(display_generator.subprocess, "Popen", fake_popen), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "no child boot evidence"):
+                    display_generator.run_player(build_dir)
+        self.assertEqual(seen.get("missing"), [])
+
     def test_display_smoke_run_includes_the_timing_package_route(self):
         # #3946: hosted CI runs display-smoke-run, so the timing-package route is part of it.
         gen = display_generator
@@ -2959,6 +3590,27 @@ class TestPresenterContract(unittest.TestCase):
         recomp_h = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
         self.assertIn("#define SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE "
                       f"{gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE}\n", recomp_h)
+
+    def test_display_smoke_run_includes_the_direct_state_route(self):
+        # #2146: hosted CI runs display-smoke-run, so the direct save state route is part of it, on a
+        # guest with resume points and against the display-smoke build, which has none.
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"DISPLAY_SMOKE_DIRECT_NAME    := {display_generator.DIRECT_BUILD_STEM}\n", makefile)
+        run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\t$(MAKE) display-smoke-direct-state-run\n", run_recipe)
+        recipe = makefile.split("\ndisplay-smoke-direct-state-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in (
+            "generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)",
+            "GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx",
+            "BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR)",
+            "CODEGEN_USER_ARGS=--state-resume",
+            "direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR)",
+            "--plain-build-dir $(DISPLAY_SMOKE_DIR)",
+        ):
+            self.assertIn(part, recipe)
+        self.assertIn("\tdisplay-smoke-direct-state \\\n", makefile)
+        clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean", clean)
 
     def test_timing_package_fixture_is_a_valid_timing_package_for_the_guest(self):
         gen = display_generator
@@ -3346,8 +3998,9 @@ class TestSanitizedBringup(unittest.TestCase):
                 broken_iso.parent.mkdir(parents=True, exist_ok=True)
                 broken_iso.write_bytes(b"invalid synthetic image")
                 args.iso = str(broken_iso)
-            with mock.patch("builtins.print"):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
                 status = nk_cli.cmd_bringup(args)
+            self.last_stdout = stdout.getvalue()
         self.last_launch_command = launch_commands[-1] if launch_commands else None
         self.last_launch_env = launch_envs[-1] if launch_envs else None
         return status, json.loads(report_path.read_text(encoding="utf-8"))
@@ -3455,7 +4108,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["reached_stage"], "inspect")
                 self.assertEqual(report["stages"]["inspect"]["status"], "FAIL")
                 self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
 
     def test_pbp_package_keeps_its_named_boundary_in_the_report(self):
         from test_iso_parity import build_pbp_package
@@ -3600,7 +4253,7 @@ class TestSanitizedBringup(unittest.TestCase):
             "backend": "unknown",
         })
         self.assertEqual(report["failure_class"], "NO_FRAME_SUBMISSIONS")
-        self.assertIn(308, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertIn("no validated framebuffer was submitted",
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
@@ -3615,8 +4268,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["runtime_output_kind"], "UNSUPPORTED_INSTRUCTION")
         self.assertEqual(report["failure_class"], "UNSUPPORTED_INSTRUCTION")
-        self.assertIn(118, report["issue_numbers"])
-        self.assertEqual(sorted(report["issue_numbers"]), [118, 308])
+        self.assertEqual(report["issue_numbers"], [])
 
     def test_dummy_video_driver_message_remains_headless_fallback(self):
         output = "Vulkan support is not available in current SDL video driver (dummy)\n"
@@ -3647,17 +4299,17 @@ class TestSanitizedBringup(unittest.TestCase):
 
         self.assertEqual(env["TRACE"], "1")
 
-    def test_zero_exit_before_first_hle_is_a_named_in_works_boundary(self):
+    def test_zero_exit_before_first_hle_is_a_named_boundary(self):
         status, report = self._run_case(flight_events=[])
 
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "EXITED_ZERO_BEFORE_HLE")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("before its first PSP kernel import", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -3683,7 +4335,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["failure_class"], "RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP")
         self.assertEqual(report["exit_classification"], "RUN_BUDGET_ENDED")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("run budget ended", summary)
         self.assertNotIn("exited zero", summary.casefold())
@@ -3753,7 +4405,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "GUEST_ACTIVITY_UNVERIFIED")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertIn("telemetry did not verify a PSP kernel import",
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
@@ -3784,7 +4436,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["exit_classification"], "EXITED_ZERO")
                 self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
                 self.assertEqual(report["presentation"]["status"], "FRAME_SUBMITTED")
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
                 summary = nk_cli._bringup_human_summary(report)
                 self.assertIn(words, summary)
                 self.assertNotRegex(summary, r"#[0-9]+")
@@ -3845,7 +4497,7 @@ class TestSanitizedBringup(unittest.TestCase):
                           text)
             rendered.setdefault(tag, []).append(text)
         self.assertEqual({tag: len(lines) for tag, lines in rendered.items()},
-                         {"GUEST_DEADLOCK": 2, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
+                         {"GUEST_DEADLOCK": 3, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
         for text in rendered["GUEST_DEADLOCK"]:
             self.assertEqual(nk_cli.runtime_stop(text), ("BOUNDARY", "GUEST_DEADLOCK"), text)
         self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ENDED"][0]), "ended")
@@ -3863,10 +4515,10 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["failure_class"], "EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("before PSP display framebuffer setup", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -3878,11 +4530,10 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
-        self.assertIn(280, report["issue_numbers"])
-        self.assertEqual(sorted(report["issue_numbers"]), [280, 308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("unloaded itself before PSP display framebuffer setup", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertIn("still needs investigation", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
@@ -3896,7 +4547,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "DISPLAY_PROGRESS_UNVERIFIED")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertIn("did not verify PSP display framebuffer setup",
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
@@ -3914,6 +4565,7 @@ class TestSanitizedBringup(unittest.TestCase):
         package_build=None,
         data_root: Path | None = None,
         decrypt_with_disc_check: bool = False,
+        no_decrypt: bool = False,
         printed: list[str] | None = None,
     ):
         work_dir = work_root / "work"
@@ -3944,6 +4596,8 @@ class TestSanitizedBringup(unittest.TestCase):
             args.user_data_root = str(data_root)
         if decrypt_with_disc_check:
             args.decrypt_with_disc_check = True
+        if no_decrypt:
+            args.no_decrypt = True
 
         class FakeProcess:
             returncode = 0
@@ -3968,6 +4622,7 @@ class TestSanitizedBringup(unittest.TestCase):
             return completed
 
         def fake_package_build(build_args, stage_observer=None):
+            self.last_build_args = build_args
             self.last_build_module_dir = build_args.module_dir
             # The bring-up removes its staged module copies when it ends: keep what
             # the package build was given.
@@ -4029,14 +4684,10 @@ class TestSanitizedBringup(unittest.TestCase):
                     nk_cli, "_find_public_manifest",
                     return_value=(self.root / "synthetic-manifest.json", catalog_manifest),
                 ))
-            if decrypt_with_disc_check:
-                stack.enter_context(mock.patch.object(
-                    nk_cli.subprocess, "run", side_effect=run_only_the_decryption_boundary
-                ))
-            else:
-                stack.enter_context(mock.patch.object(
-                    nk_cli.subprocess, "run", return_value=completed
-                ))
+            # Every bring-up runs the disc check (#5127): its engine is the real one.
+            stack.enter_context(mock.patch.object(
+                nk_cli.subprocess, "run", side_effect=run_only_the_decryption_boundary
+            ))
             stack.enter_context(mock.patch.object(
                 nk_cli.subprocess, "Popen", side_effect=fake_popen
             ))
@@ -4113,14 +4764,23 @@ class TestSanitizedBringup(unittest.TestCase):
             disc_id="ULUS99998",
             title="Synthetic Module Layout Failure",
         )
-        with mock.patch.object(nk_cli, "plan_guest_module_layout",
-                               side_effect=OSError("synthetic layout failure")):
-            status, report = self._run_module_fixture(iso_path, work_root)
-        self.assertEqual(status, 1, report)
-        self.assertEqual(report["failure_class"],
-                         "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE")
         profile_dir = work_root / "work" / "user-data" / "experimental" / "ULUS99998"
-        self.assertEqual(list(profile_dir.glob("module-stage-*")), [])
+        full = OSError(28, "No space left on device", str(profile_dir / "profile.json"))
+        for step, error, failure in (
+                ("plan_guest_module_layout", OSError("synthetic layout failure"),
+                 "GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE"),
+                ("_write_experimental_module_bindings", full, "GUEST_MODULE_STAGE_FAILED")):
+            with self.subTest(step=step), mock.patch.object(nk_cli, step, side_effect=error):
+                printed: list[str] = []
+                status, report = self._run_module_fixture(iso_path, work_root, printed=printed)
+                self.assertEqual(status, 1, report)
+                self.assertEqual(report["failure_class"], failure)
+                self.assertEqual(list(profile_dir.glob("module-stage-*")), [])
+                if error is full:  # its reason, without the path, and nothing after what stopped (#6165)
+                    self.assertEqual(printed[-2:], [
+                        "No space left on device",
+                        "Bring-up stopped at prepare_import: GUEST_MODULE_STAGE_FAILED. "
+                        "Nakagawa couldn't set up the game's program files."])
 
     def test_disc_whose_modules_the_runtime_serves_translates_no_guest_module(self):
         """A disc module the runtime replaces completely is left out of translation.
@@ -4181,7 +4841,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["reached_stage"], "inspect")
         self.assertEqual(report["failure_class"], "MODIFIED_DUMP_CFW_LOADER")
-        self.assertIn(308, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertEqual(report["stages"]["prepare_import"]["status"], "NOT_RUN")
         self.assertIn(
             "MODIFIED_DUMP_CFW_LOADER",
@@ -4214,6 +4874,19 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertIn("does not provide decrypted executables", summary)
         self.assertIn("unmodified copy of your disc", summary)
         nk_cli.validate_bringup_report(report)
+
+    def test_invalid_program_stays_invalid_without_an_issue(self):
+        for name, program, decrypted in (("empty", bytes(512), None),
+                                    ("invalid-copy", build_psp_container(), b"not an ELF")):
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                iso = root / "invalid.iso"
+                create_test_iso_with_executables(iso, program, disc_id="ULUS99998", title="Invalid")
+                status, report = self._run_module_fixture(iso, root, user_decrypted_eboot=decrypted)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["failure_class"], "INVALID_ISO")
+                self.assertEqual(report["issue_numbers"], [])
 
     def test_encrypted_disc_bringup_advice_works_with_the_players_data_folder(self):
         """The advice for an encrypted program is true: --user-data-root finds the decrypted file.
@@ -4278,25 +4951,17 @@ class TestSanitizedBringup(unittest.TestCase):
         return iso_path, program, module
 
     def test_bringup_disc_check_decrypts_the_disc_and_continues(self):
-        """--decrypt-with-disc-check runs the player's disc check, then the bring-up goes on.
+        """Every bring-up runs the player's disc check, then goes on, with no switch (#5127).
 
-        Failing before: bring-up had no disc check, so an encrypted disc stopped at inspect
-        with advice to open it in the player first, which a launcher driving nk_cli had to
-        reimplement. The engine here is the real nk_decrypt; only the package build and the
-        launch are synthetic."""
+        Failing before: the disc check ran only with --decrypt-with-disc-check, so an
+        encrypted disc stopped at inspect as EXECUTABLE_UNSUPPORTED. The engine here is the
+        real nk_decrypt; only the package build and the launch are synthetic."""
         iso_path, program, module = self._sealed_disc(self.root / "disc-check-case")
         disc_folder = sorted(path.name for path in iso_path.parent.iterdir())
 
-        status, report = self._run_module_fixture(iso_path, self.root / "disc-check-off")
-        self.assertEqual(status, 1)
-        self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
-        self.assertIn("--decrypt-with-disc-check", nk_cli._bringup_human_summary(report))
-
         printed: list[str] = []
-        work_root = self.root / "disc-check-on"
-        status, report = self._run_module_fixture(
-            iso_path, work_root, decrypt_with_disc_check=True, printed=printed,
-        )
+        work_root = self.root / "disc-check-default"
+        status, report = self._run_module_fixture(iso_path, work_root, printed=printed)
         self.assertEqual(status, 0, (report, printed))
         self.assertEqual(report["reached_stage"], "launch")
         self.assertEqual(report["failure_class"], "NONE")
@@ -4306,19 +4971,162 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program)
         self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
         self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
-                         ["EBOOT.elf", "sealed.prx"])
+                         ["EBOOT.elf", "EBOOT.elf.source", "sealed.prx", "sealed.prx.source"])
         self.assertEqual(self.last_build_module_files["sealed.prx"], module)
         self.assertEqual(sorted(path.name for path in iso_path.parent.iterdir()), disc_folder)
         self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.", printed)
         nk_cli.validate_bringup_report(report)
-        # The command line reaches that route by the documented flag, and only by it.
+
+        # build-package runs the same check: with the decrypted folder gone, its preflight
+        # decrypts the library's disc again before it reads the program.
+        shutil.rmtree(decrypted)
+        user_data = work_root / "work" / "user-data"
+        st = nk_cli._PackageBuild(
+            args=argparse.Namespace(user_data_root=user_data, iso_path=None),
+            stage_observer=None, reporter=nk_cli._BuildProgressReporter(None, None))
+        st.disc_id, st.register_local_identity = "ULUS99998", False
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            try:
+                nk_cli._package_preflight(st)
+            except nk_cli.PackageBuildError:
+                pass  # a later step of the preflight; the check has already run
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program, stderr.getvalue())
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.",
+                      stderr.getvalue())
+
+        # The old switch is still accepted, and changes nothing.
+        printed = []
+        status, report = self._run_module_fixture(
+            iso_path, self.root / "disc-check-switch", decrypt_with_disc_check=True,
+            printed=printed,
+        )
+        self.assertEqual((status, report["failure_class"]), (0, "NONE"), (report, printed))
         command = ["nk_cli.py", "bringup", str(iso_path), "--work-dir", str(work_root),
-                   "--report", str(work_root / "bringup.json")]
-        for extra, expected in ((["--decrypt-with-disc-check"], True), ([], False)):
-            with mock.patch.object(sys, "argv", command + extra), \
-                    mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
-                self.assertEqual(nk_cli.main(), 0)
-            self.assertIs(bringup.call_args.args[0].decrypt_with_disc_check, expected)
+                   "--report", str(work_root / "bringup.json"), "--decrypt-with-disc-check"]
+        with mock.patch.object(sys, "argv", command), \
+                mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
+            self.assertEqual(nk_cli.main(), 0)
+        bringup.assert_called_once()
+
+    def test_no_decrypt_reaches_the_package_step_and_the_module_stop(self):
+        """--no-decrypt decrypts nothing at any step, and the stop names no check (#5957).
+
+        A disc with a plain program goes on past the inspection, so its package build has a
+        disc check of its own to leave out."""
+        from test_psp_decrypt import CC, seal_with_builtin_table
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        case = self.root / "no-decrypt-package-case"
+        case.mkdir()
+        program = bytes(build_synthetic_iso_elf())
+        iso_path = case / "plain-boot.iso"
+        create_test_iso_with_executables(
+            iso_path, seal_with_builtin_table(program), program,
+            disc_id="ULUS99998", title="Synthetic Plain Boot")
+        work_root = self.root / "no-decrypt-package"
+        printed: list[str] = []
+        status, report = self._run_module_fixture(
+            iso_path, work_root, no_decrypt=True, printed=printed)
+        self.assertEqual((status, report["failure_class"]), (0, "NONE"), (report, printed))
+        self.assertIs(self.last_build_args.no_decrypt, True)
+        user_data = work_root / "work" / "user-data"
+        program_file = user_data / "titles" / "ULUS99998" / "decrypted" / "EBOOT.elf"
+
+        def preflight(no_decrypt: bool) -> None:
+            st = nk_cli._PackageBuild(
+                args=argparse.Namespace(user_data_root=user_data, iso_path=None,
+                                        no_decrypt=no_decrypt),
+                stage_observer=None, reporter=nk_cli._BuildProgressReporter(None, None))
+            st.disc_id, st.register_local_identity = "ULUS99998", False
+            with mock.patch.object(sys, "stderr", io.StringIO()), \
+                    contextlib.suppress(nk_cli.PackageBuildError):
+                nk_cli._package_preflight(st)
+
+        preflight(no_decrypt=True)
+        self.assertFalse(program_file.exists())
+        preflight(no_decrypt=False)  # the same disc, checked: there was something to decrypt
+        self.assertEqual(program_file.read_bytes(), program)
+
+        module_iso = case / "sealed-module.iso"
+        create_test_iso_with_modules(
+            module_iso, program,
+            sysdir_modules={"sealed.prx": seal_with_builtin_table(
+                bytes(build_synthetic_decrypted_prx()))},
+            usrdir_modules={}, disc_id="ULUS99998", title="Synthetic Sealed Module")
+        printed = []
+        status, report = self._run_module_fixture(
+            module_iso, self.root / "no-decrypt-module", no_decrypt=True, printed=printed)
+        self.assertEqual((status, report["failure_class"]),
+                         (1, "GUEST_MODULE_DECRYPTION_REQUIRED"))
+        self.assertIn("this run decrypted nothing (--no-decrypt)", printed[-1])
+        self.assertNotIn("named above", "\n".join(printed))
+
+    def test_a_plain_copy_already_there_is_used_and_kept(self):
+        """A plain program the user placed in the title's folder is not replaced (#5127)."""
+        iso_path, program, module = self._sealed_disc(self.root / "placed-copy-case")
+        placed = program + b"\0" * 16  # still a plain ELF, but not the disc's own bytes
+        printed: list[str] = []
+        work_root = self.root / "placed-copy"
+        status, report = self._run_module_fixture(
+            iso_path, work_root, user_decrypted_eboot=placed, printed=printed,
+        )
+        self.assertEqual(status, 0, (report, printed))
+        decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), placed)
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        # The closing line counts the kept program apart from the module decrypted now,
+        # not as two files decrypted (#5127 review).
+        closing = [line for line in printed if line.startswith("The disc check decrypted")]
+        self.assertEqual(len(closing), 1, printed)
+        self.assertIn("decrypted 1 of 2 ", closing[0])
+        self.assertIn("kept 1 ", closing[0])
+
+    def test_inspect_runs_the_disc_check_and_keeps_its_json_clean(self):
+        """nk_cli inspect decrypts the disc's program by default, its lines on stderr (#5127)."""
+        iso_path, program, module = self._sealed_disc(self.root / "inspect-case")
+        user_root = self.root / "inspect-data"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(iso=str(iso_path), json=True, root=str(user_root))
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            nk_cli.cmd_inspect(args)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["compatibility_preflight"]["selected_executable"], "EBOOT.elf",
+                         stderr.getvalue())
+        decrypted = user_root / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program)
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.",
+                      stderr.getvalue())
+
+    def test_a_disc_check_that_cannot_build_its_tool_is_named_and_inspect_goes_on(self):
+        """A failed nk_decrypt build is "could not run", not a traceback (#5127 review).
+
+        Every route that reads the disc's program now runs the disc check, so the tool's
+        build failing (no C compiler, say) must end the check with a named line and leave the
+        route to its own boundary. The tool function raises the RuntimeError that
+        find_or_build_tool raises when the build fails; the disc check reaches it because the
+        disc's program is sealed and no decrypted copy is there."""
+        iso_path, _program, _module = self._sealed_disc(self.root / "no-tool-case")
+        user_root = self.root / "no-tool-data"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(iso=str(iso_path), json=True, root=str(user_root))
+        with mock.patch.object(nk_cli.decrypt_tool, "find_or_build_tool",
+                               side_effect=RuntimeError("nk_decrypt build failed")) as build, \
+                mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            nk_cli.cmd_inspect(args)
+        build.assert_called_once()
+        lines = stderr.getvalue().splitlines()
+        named = [line for line in lines if "could not run" in line]
+        self.assertEqual(len(named), 1, stderr.getvalue())
+        self.assertIn("nk_decrypt build failed", named[0])
+        self.assertFalse(any(line.startswith("The disc check decrypted") for line in lines))
+        # The JSON still comes, and the program is still the sealed one: nothing was written.
+        payload = json.loads(stdout.getvalue())
+        self.assertNotEqual(payload["compatibility_preflight"]["selected_executable"], "EBOOT.elf")
+        decrypted = user_root / "titles" / "ULUS99998" / "decrypted"
+        self.assertFalse((decrypted / "EBOOT.elf").exists())
 
     def test_bringup_disc_check_names_a_refusal_and_stops_at_the_boundary(self):
         """A file the decryption boundary refuses stays encrypted and is named.
@@ -4339,9 +5147,11 @@ class TestSanitizedBringup(unittest.TestCase):
         refusals = [line for line in printed if line.startswith("The disc check did not decrypt")]
         self.assertEqual(len(refusals), 1, printed)
         self.assertIn("EBOOT.elf [FIRMWARE_OUT_OF_SCOPE]", refusals[0])
+        self.assertIn("the disc's program file is not usable yet", "\n".join(printed))
         self.assertIn("The disc check decrypted 1 of 2 encrypted file(s) on this disc.", printed)
         decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
-        self.assertEqual(sorted(path.name for path in decrypted.iterdir()), ["sealed.prx"])
+        self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
+                         ["sealed.prx", "sealed.prx.source"])
         self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
         nk_cli.validate_bringup_report(report)
 
@@ -4547,7 +5357,7 @@ class TestSanitizedBringup(unittest.TestCase):
             "the fixed main image is refused before disc-module discovery",
         )
         self.assertEqual(report["stages"]["analyze"]["status"], "NOT_RUN")
-        self.assertIn(308, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         nk_cli.validate_bringup_report(report)
 
     def test_encrypted_iso_module_is_counted_at_crypto_boundary(self):
@@ -4566,7 +5376,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["reached_stage"], "prepare_import")
         self.assertEqual(report["failure_class"], "GUEST_MODULE_DECRYPTION_REQUIRED")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertEqual(report["counts"]["modules"], 2)
         self.assertEqual(report["counts"]["encrypted_modules"], 1)
         nk_cli.validate_bringup_report(report)
@@ -4630,7 +5440,7 @@ class TestSanitizedBringup(unittest.TestCase):
         # A still-encrypted "decrypted" copy is not a usable module, and
         # and the command-line build decrypts nothing (#308).
         self.assertEqual(report["failure_class"], "GUEST_MODULE_DECRYPTION_REQUIRED")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         nk_cli.validate_bringup_report(report)
 
     def test_catalog_bringup_stages_user_decrypted_prx(self):
@@ -4860,15 +5670,16 @@ class TestSanitizedBringup(unittest.TestCase):
 
     def test_each_stage_failure_is_named_in_the_report(self):
         expected = {
-            "inspect": "INVALID_ISO",
-            "prepare_import": "EXPERIMENTAL_IMPORT_FAILED",
-            "analyze": "ANALYZER_INTERNAL_ERROR",
-            "codegen": "CODEGEN_FAILED",
-            "compile": "COMPILE_FAILED",
-            "build_package": "BUILD_PACKAGE_FAILED",
-            "launch": "UNSUPPORTED_INSTRUCTION",
+            "inspect": ("INVALID_ISO", "Nakagawa couldn't read this PSP disc image."),
+            "prepare_import": ("EXPERIMENTAL_IMPORT_FAILED", "Nakagawa couldn't import this game."),
+            "analyze": ("ANALYZER_INTERNAL_ERROR", "The analyzer stopped on an internal error."),
+            "codegen": ("CODEGEN_FAILED", "Nakagawa couldn't translate the game into C."),
+            "compile": ("COMPILE_FAILED", "The game's code didn't compile."),
+            "build_package": ("BUILD_PACKAGE_FAILED", "Nakagawa couldn't put the game package together."),
+            "launch": ("UNSUPPORTED_INSTRUCTION", "The game used an instruction Nakagawa can't run."),
         }
-        for stage, failure_class in expected.items():
+        self.assertEqual(tuple(expected), nk_cli.BRINGUP_STAGES)
+        for stage, (failure_class, sentence) in expected.items():
             with self.subTest(stage=stage):
                 output, report = self._run_case(
                     stage,
@@ -4879,6 +5690,8 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["reached_stage"], stage)
                 self.assertEqual(report["failure_class"], failure_class)
                 self.assertEqual(report["stages"][stage]["status"], "FAIL")
+                self.assertIn(f"Bring-up stopped at {stage}: {failure_class}", self.last_stdout)
+                self.assertIn(sentence, self.last_stdout)
                 if stage == "analyze":
                     summary = nk_cli._bringup_human_summary(report)
                     self.assertIn("ANALYZER_INTERNAL_ERROR", summary)
@@ -4950,14 +5763,15 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotIn("08800000", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("UNSUPPORTED_IMPORT (sceSynthetic, NID 0x12345678)", summary)
-        self.assertIn("related support is in the works", summary)
-        self.assertIn(308, report["issue_numbers"])
+        self.assertNotIn("related support is in the works", summary)
+        self.assertEqual(report["issue_numbers"], [])
         self.assertNotRegex(summary, r"#[0-9]+")
         self.assertNotIn("#71", summary)
         nk_cli.validate_bringup_report(report)
 
     def test_saved_import_issues_follow_public_names_and_nids(self):
-        http_nid = int.from_bytes(hashlib.sha1(b"sceHttpInitCache").digest()[:4], "little")
+        # Use a name from tools/nid_corpus.json with no registered HLE handler.
+        http_nid = int.from_bytes(hashlib.sha1(b"sceHttpAbortRequest").digest()[:4], "little")
         http_imports = [("sceHttp", [http_nid])]
         other_imports = [("sceSynthetic", [0x12345678])]
         missing_http = f"HLE: unimplemented nid 0x{http_nid:08x} (unknown) (thread uid 0x1)\n"
@@ -4970,16 +5784,17 @@ class TestSanitizedBringup(unittest.TestCase):
         cases = (
             ("named-stop", [], refusal("sceNetInetInit", 4323), "sceNetInetInit", [4323]),
             ("known-nid", [], missing_http, None, [4323]),
-            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", [1139]),
+            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", []),
             ("unrelated", [], refusal("sceKernelAllocMemoryBlock", 4323),
-             "sceKernelAllocMemoryBlock", [308]),
+             "sceKernelAllocMemoryBlock", []),
             ("network-analysis", http_imports, refusal("sceSslInit", 308), "sceSslInit", [4323]),
             ("mixed-analysis", http_imports + other_imports, refusal("sceNetAdhocctlInit", 9999),
-             "sceNetAdhocctlInit", [308, 1139, 4323]),
+             "sceNetAdhocctlInit", [4323]),
             ("mixed-runtime", [], missing_http * 2 + missing_other + refusal("sceNetAdhocctlInit", 4323),
-             "sceNetAdhocctlInit", [308, 1139, 4323]),
-            ("legacy-nid", [], "HLE: unknown nid\n", None, [308]),
-            ("legacy-import", [], "HLE: unimplemented import\n", None, [308]),
+             "sceNetAdhocctlInit", [4323]),
+            ("untracked", [], "UNSUPPORTED_IMPORT: sceExample unsupported; the run stops here\n", "sceExample", []),
+            ("legacy-nid", [], "HLE: unknown nid\n", None, []),
+            ("legacy-import", [], "HLE: unimplemented import\n", None, []),
         )
         for case, imports, output, boundary, issues in cases:
             with self.subTest(case=case):
@@ -4994,16 +5809,18 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["stages"]["launch"]["status"], "FAIL", report["failure_class"])
                 self.assertEqual(report["failure_class"], "UNSUPPORTED_IMPORT")
                 self.assertEqual(report["runtime_boundary"], boundary)
-                self.assertIn({"code": "EXPERIMENTAL", "status": "IN_PROGRESS", "issue_numbers": [308]},
+                self.assertIn({"code": "EXPERIMENTAL", "status": "IN_PROGRESS", "issue_numbers": []},
                               report["preflight_checks"])
                 self.assertEqual(
                     report["unsupported_imports"],
-                    ([{"library": "sceHttp", "nid_name": "sceHttpInitCache"}] if imports else [])
+                    ([{"library": "sceHttp", "nid_name": "sceHttpAbortRequest"}] if imports else [])
                     + ([{"library": "sceSynthetic", "nid_name": None}] if case == "mixed-analysis" else []),
                 )
                 self.assertNotIn("08800000", json.dumps(report))
                 nk_cli.validate_bringup_report(report)
                 self.assertEqual(report["issue_numbers"], issues)
+                self.assertEqual("related support is in the works" in nk_cli._bringup_human_summary(report),
+                                 bool(issues))
 
     def test_missing_runtime_entry_is_named_without_reporting_address(self):
         status, report = self._run_case(
@@ -5020,7 +5837,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["process_exit_code"], 2)
         self.assertNotIn("08800000", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5043,7 +5860,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["runtime_output_kind"], "DRIVER_INPUT_READ_FAILURE")
         self.assertNotIn("synthetic/private-title", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5058,7 +5875,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["runtime_output_kind"], "DRIVER_TRACE_INPUT_FAILURE")
         self.assertNotIn("reference.trace", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5077,7 +5894,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotIn("08800000", json.dumps(report))
         self.assertNotIn("private retail detail", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5096,11 +5913,11 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertEqual(report["failure_class"], "UNRESOLVED_DISPATCH_TARGET")
         self.assertEqual(report["runtime_output_kind"], "DISPATCH_MISS")
-        self.assertIn(118, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertNotIn("08800000", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("unresolved dispatch target", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5939,7 +6756,7 @@ class TestSanitizedBringup(unittest.TestCase):
              "synthesize readiness, so the run stops at libfont-startup-unavailable\n",
              "RUNTIME_SEMANTIC_BOUNDARY", "LIBFONT_STARTUP_UNAVAILABLE"),
             ("UNSUPPORTED_IMPORT: sceKernelAllocMemoryBlock placement kind 1 is not supported "
-             "yet; the run stops here (#308)\n", "UNSUPPORTED_IMPORT", "sceKernelAllocMemoryBlock"),
+             "yet; the run stops here\n", "UNSUPPORTED_IMPORT", "sceKernelAllocMemoryBlock"),
         )
         for index, (output, failure, boundary) in enumerate(cases):
             with self.subTest(boundary=boundary):
@@ -5951,7 +6768,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["failure_class"], failure)
                 self.assertEqual(report["runtime_output_kind"], "SEMANTIC_BOUNDARY")
                 self.assertEqual(report["runtime_boundary"], boundary)
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
                 self.assertNotIn("08800000", json.dumps(report))
                 summary = nk_cli._bringup_human_summary(report)
                 self.assertIn(boundary, summary)
@@ -5981,7 +6798,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(nk_cli.runtime_stop(
             "SEMANTIC_BOUNDARY: VRAM_DEPTH_STRIDE_UNSUPPORTED; depth stride is not supported yet.\n"
             "VTIMER_HANDLER: fn=0x08800000 uid=0x10 has no nested guest-call frame; "
-            "the run stops here (#308)\n"),
+            "the run stops here\n"),
             ("BOUNDARY", "VTIMER_HANDLER"))
 
     def test_an_adhocctl_handler_fault_is_a_named_boundary(self):
@@ -6083,7 +6900,9 @@ class TestBringupCaptureRounds(unittest.TestCase):
                                        reporter=argparse.Namespace(log=lambda _text: None))
             captures = nk_cli._package_code_captures(build, build_args.user_data_root)
             with nk_cli._code_captures_in_codegen_args(captures):
-                self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
+                args = os.environ.get("CODEGEN_USER_ARGS")
+                listing = Path(args.removeprefix("--code-capture-list=")) if args else None
+                self.build_user_args.append(listing.read_text(encoding="utf-8").splitlines() if listing else None)
             stage_observer("codegen", "START", 0)
             stage_observer("codegen", "PASS", 3)
             build_args.aot_stage_result = {"status": "REUSED", "reason": "NONE"}
@@ -6094,6 +6913,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
             (package_dir / "runtime_image.bin").write_bytes(b"synthetic runtime image")
             (package_dir / "package.json").write_text(json.dumps({
                 "executable": {"path": "runtime.exe"},
+                "cache": {"codegen_options": {"code_captures": len(captures)}},
                 "runtime": {"run_entry": "0x08800100"},
             }), encoding="utf-8")
             stage_observer("build_package", "PASS", 2)
@@ -6160,9 +6980,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
         return status, report
 
     def _translated(self, build_index):
-        user_args = self.build_user_args[build_index] or ""
-        return sorted(token.removeprefix("--code-capture=") for token in user_args.split()
-                      if token.startswith("--code-capture="))
+        return self.build_user_args[build_index] or []
 
     def test_a_run_without_a_capture_takes_one_round_unchanged(self):
         status, report = self._run([None])
@@ -6170,6 +6988,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["failure_class"], "NONE")
         self.assertEqual(len(self.launch_envs), 1)
         self.assertEqual(self.build_user_args, [None])
+        self.assertFalse(report["seeded"])
         self.assertNotIn("code_capture", report)
         self.assertNotIn("Code capture rounds", self.printed)
         # The run is told the title's capture folder, beside its bring-up cache.
@@ -6178,6 +6997,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
 
     def test_a_new_capture_is_translated_by_a_second_round(self):
         status, report = self._run([("wrote", self.CAPTURE_A), None])
+        self.assertTrue(report["seeded"])
         self.assertEqual(status, 0, report)
         self.assertEqual(len(self.launch_envs), 2)
         self.assertEqual(self._translated(0), [])
@@ -6245,34 +7065,12 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["code_capture"]["stop"], "BRINGUP_CAPTURE_MISSING")
         self.assertIn("BRINGUP_CAPTURE_MISSING: round 1 stopped at", self.printed)
 
-    def test_a_capture_folder_with_a_space_is_named_by_its_short_form(self):
-        """CODEGEN_USER_ARGS reaches the codegen recipe unquoted, so a capture under a data
-        folder with a space is named by its 8.3 short form, never word-split."""
-        case_root = self.root / "data root" / "case"
-        capture_dir = (case_root / "work" / "user-data" / "cache" / "bringup" / "ULUS99998"
-                       / "captures")
-        short_dir = self.root / "DATARO~1" / "captures"
-
-        def short_form(path):
-            self.assertEqual(Path(path).resolve(), capture_dir.resolve())
-            return short_dir
-
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", side_effect=short_form):
+    def test_a_capture_folder_needs_no_short_name(self):
+        case_root = self.root / "data $x & # 雪" / "case"
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
             status, report = self._run([("wrote", self.CAPTURE_A), None], case_root=case_root)
         self.assertEqual(status, 0, report)
-        self.assertEqual(self.build_user_args[1], f"--code-capture={(short_dir / self.CAPTURE_A).as_posix()}")
-        self.assertEqual(self._translated(1), [(short_dir / self.CAPTURE_A).as_posix()])
-
-    def test_a_capture_folder_with_no_safe_name_is_a_named_codegen_failure(self):
-        case_root = self.root / "data root" / "case"
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
-            status, report = self._run([("wrote", self.CAPTURE_A)], case_root=case_root)
-        self.assertEqual(status, 1)
-        # Round 2 never built with a split argument: only round 1's build ran.
-        self.assertEqual(self.build_user_args, [None])
-        self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
-        self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
-        self.assertIn("PACKAGE_UNSUPPORTED_PATH: code-capture folder", self.printed)
+        self.assertEqual(self._translated(1), [(self.capture_dir / self.CAPTURE_A).as_posix()])
 
     def test_a_damaged_capture_is_a_named_codegen_failure_not_a_build(self):
         """Bring-up checks its captures with the player's build rule (#4010): a file that does
@@ -6406,7 +7204,7 @@ class TestBringupReportOpcodeNames(unittest.TestCase):
         report = nk_cli._new_bringup_report()
         report["counts"]["functions"] = 4
         report["counts"]["unsupported_opcodes"] = {"REGIMM-OTHER": 1}
-        nk_cli._fail_bringup(report, "codegen", "CODEGEN_FAILED", [308], 12)
+        nk_cli._fail_bringup(report, "codegen", "CODEGEN_FAILED", [4323], 12)
         report_path = self.root / "schema-invalid.json"
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -6421,7 +7219,65 @@ class TestBringupReportOpcodeNames(unittest.TestCase):
         self.assertEqual(payload["reached_stage"], "codegen")
         self.assertEqual(payload["stages"]["codegen"], {"status": "FAIL", "duration_ms": 12})
         self.assertEqual(payload["failure_class"], "CODEGEN_FAILED")
-        self.assertEqual(payload["issue_numbers"], [308])
+        self.assertEqual(payload["issue_numbers"], [4323])
+
+    def test_each_stage_has_its_own_fallback(self):
+        expected = {
+            "inspect": "INVALID_ISO",
+            "prepare_import": "EXPERIMENTAL_IMPORT_FAILED",
+            "analyze": "ANALYZER_INTERNAL_ERROR",
+            "codegen": "CODEGEN_FAILED",
+            "compile": "COMPILE_FAILED",
+            "build_package": "BUILD_PACKAGE_FAILED",
+            "launch": "LAUNCH_FAILED",
+        }
+        self.assertEqual(set(expected), set(nk_cli.BRINGUP_STAGES))
+        self.assertEqual(nk_cli._STAGE_FAILURE_CLASS, expected)
+        for stage, failure in expected.items():
+            with self.subTest(stage=stage):
+                report = nk_cli.new_bringup_report()
+                nk_cli._fail_bringup(report, stage, "SYNTHETIC_UNREPRESENTABLE_CLASS")
+                minimal = nk_cli._minimal_valid_bringup_report(report)
+                nk_cli.validate_bringup_report(minimal)
+                self.assertEqual(minimal["failure_class"], failure)
+
+    def test_every_report_failure_has_an_explanation(self):
+        schema = json.loads(nk_cli.BRINGUP_SCHEMA_PATH.read_text(encoding="utf-8"))
+        codes = json.loads((ROOT / "assets/failure_codes.json").read_text(encoding="utf-8"))
+        for failure in schema["properties"]["failure_class"]["enum"]:
+            if failure == "NONE":
+                continue
+            with self.subTest(failure=failure):
+                stage = codes["report_stages"][codes["codes"][failure]["stage"]]
+                report = nk_cli.new_bringup_report()
+                nk_cli._fail_bringup(report, stage, failure)
+                if stage == "launch":
+                    report["process_exit_code"] = 1
+                if failure == "RUNTIME_SEMANTIC_BOUNDARY":
+                    report["runtime_boundary"] = "LIBFONT_STARTUP_UNAVAILABLE"
+                summary = nk_cli._bringup_human_summary(report)
+                prefix = f"Bring-up stopped at {stage}: "
+                self.assertTrue(summary.startswith(prefix), summary)
+                words = summary.removeprefix(prefix).removeprefix(failure)
+                self.assertRegex(words, r"[a-z]+ [a-z]+ [a-z]+.*\.$", summary)
+
+    def test_specific_stop_keeps_its_own_explanation(self):
+        for failure, fields, detail in (
+            ("UNSUPPORTED_IMPORT", {"runtime_boundary": "sceExample"}, "sceExample was called"),
+            ("UNSUPPORTED_IMPORT", {"runtime_imports": [
+                {"library": "sceExample", "nid": "0x12345678", "nid_name": None}
+            ]}, "sceExample, NID 0x12345678"),
+            ("LAUNCH_FAILED", {"runtime_output_kind": "EMPTY"}, "runtime emitted no diagnostic"),
+            ("LAUNCH_FAILED", {"runtime_output_kind": "OTHER"}, "runtime output did not match"),
+        ):
+            with self.subTest(detail=detail):
+                report = nk_cli.new_bringup_report()
+                nk_cli._fail_bringup(report, "launch", failure)
+                report["process_exit_code"] = 3
+                report.update(fields)
+                summary = nk_cli._bringup_human_summary(report)
+                self.assertIn(detail, summary)
+                self.assertTrue(summary.endswith(")."), summary)
 
     def test_unknown_failure_class_is_named_and_replaced_by_a_stage_class(self):
         report = nk_cli._new_bringup_report()
@@ -6447,9 +7303,9 @@ class TestProductStatusCopy(unittest.TestCase):
     The player builds runtime packages from the library (#465/#469) and the
     clean-room public PGF reader landed in #474, closing #349, so wizard,
     checklist and completion-manifest text that still described those as
-    missing was a false product claim. Boundaries that really are unavailable
-    stay named with their tracking issue: PGD-protected data, and encrypted
-    executables the built-in tables cannot decrypt (#308).
+    missing was a false product claim. A boundary that really is unavailable
+    stays named with its tracking issue: encrypted executables the built-in
+    tables cannot decrypt (#308).
     """
 
     def _source(self, relative: str) -> str:
@@ -6477,8 +7333,7 @@ class TestProductStatusCopy(unittest.TestCase):
         about = launcher_c_source(ROOT / "src/player/ui/scr_about.c")
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LEAD,", "ABOUT_INTRO",
-            "A PSP static recompiler: your own game, recompiled to run natively. Your games "
-            "stay on this PC, and Nakagawa only goes online when you say yes.", english,
+            "A new, recompiled life for your PSP games.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
@@ -6486,9 +7341,8 @@ class TestProductStatusCopy(unittest.TestCase):
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000202u,", "ABOUT_LICENCE_SUMMARY",
-            "Free software. Nakagawa's own code also allows later GPL versions; two "
-            "included parts are version 3 only. Third-party parts keep their own licences.",
-            english,
+            "Free and open source. Third-party parts keep their own licenses. "
+            "Read the license, notices and credits in Third-party notices.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_NOTICE,", "ABOUT_TRADEMARK_NOTICE",
@@ -6496,30 +7350,25 @@ class TestProductStatusCopy(unittest.TestCase):
             "PSP is a trademark of its owner. No game data is included.", english,
         )
 
+    def test_first_start_choices(self):
+        english = launcher_english_catalog(ROOT)
+        self.assertEqual(english.get("WELCOME_HEADING"), '"Welcome to Nakagawa"')
+        welcome = launcher_c_source(ROOT / "src/player/ui/scr_welcome.c")
+        for key in ("WELCOME_HEADING", "ABOUT_INTRO", "WELCOME_ADD", "WELCOME_DEMO", "WELCOME_LOOK"):
+            self.assertIn(f"NK_UI_STR({key})", welcome)
+
     def test_wizard_states_the_open_boundaries(self):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         english = launcher_english_catalog(ROOT)
-        # The note names the host: "this PC" on a desktop, "this device" on Android.
-        self.assertEqual(
-            english["WIZARD_PRIVACY_NOTE"],
-            '"Your games stay on this PC. Nakagawa only goes online when you say yes, and it '
-            'tells you first what it will send or download. Your disc is decrypted right '
-            'here, and firmware is refused."',
-        )
-        self._assert_ui_copy(
-            wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
-            "WIZARD_PRIVACY_NOTE_DEVICE",
-            "Your games stay on this device. Nakagawa only goes online when you say yes, "
-            "and it tells you first what it will send or download. Your disc is decrypted "
-            "right here, and firmware is refused.", english,
-        )
-        # The opt-in network features upload and download more than build tools (docs/SETUP.md,
-        # "Network use"), so the privacy promise names what holds in every configuration (#4089).
-        for key in ("ABOUT_INTRO", "WIZARD_PRIVACY_NOTE", "WIZARD_PRIVACY_NOTE_DEVICE"):
+        # The disc card explains what happens to a picked file and a local disc.
+        disc = launcher_c_source(ROOT / "src/player/ui/scr_disc.c")
+        for key in ("DISC_PRIVACY_NOTE", "DISC_COPY_NOTE", "DISC_COPY_NOTE_FORMAT"):
+            self.assertIn(f"NK_UI_STR({key})", disc)
+            self.assertIn("Nothing is uploaded.", english[key])
+        for key in ("ABOUT_INTRO", "WIZARD_CHOOSE_DISC_INTRO"):
             with self.subTest(key=key):
                 self.assertNotIn("never uploads", english[key])
                 self.assertNotIn("only the build tools", english[key])
-                self.assertIn("only goes online when you say yes", english[key])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)
         self.assertNotIn("or create runtime packages", wizard_copy)
@@ -6536,28 +7385,22 @@ class TestProductStatusCopy(unittest.TestCase):
             "available for supported inputs.",
             cli_source,
         )
-        self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
-            cli_source,
-        )
+        self.assertNotIn("PGD-protected data: unavailable", cli_source)
         report_source = self._source("tools/title_codegen_plan.py")
         self.assertIn(
             "fonts: import your own PSP fonts; the public PGF reader is "
-            "available for supported inputs (#474)",
+            "available for supported inputs",
             report_source,
         )
-        self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
-            report_source,
-        )
+        self.assertNotIn("PGD-protected data: unavailable", report_source)
         self.assertNotIn("public font reader in the works (#349)", report_source)
 
 
 # The display-smoke VRAM capture check judges the capture run on its own trace (#2200).
 # generate.py vramdump runs the fixture twice: once for a reference first frame and once with
-# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first moves with
-# machine load, so the second run cannot be required to present the vblank the first one did;
-# it must still prove that what it dumped was a presented frame.
+# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first is not pinned
+# (on the host clock it moved with machine load), so the second run is not required to present the
+# vblank the first one did; it must still prove that what it dumped was a presented frame.
 
 
 def _vramdump_output(presented, passed=(), failed=(), extra=""):
@@ -6699,11 +7542,84 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "VBLANK 3 does not match"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
             captured.write_bytes(hdr + previous)
-            with self.assertRaisesRegex(RuntimeError, "not an exact partial draw"):
+            with self.assertRaisesRegex(RuntimeError, "no submitted picture is a partial draw"):
+                g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+            captured.write_bytes(hdr + partial[:-3] + upcoming[-3:])
+            with self.assertRaisesRegex(RuntimeError, "VBLANK 3 capture is not an exact partial draw"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+
+    def test_offscreen_smoke_compares_a_second_recording(self):
+        """#6109: the raw run changes one sample without changing the length of the sound."""
+        g = display_generator
+        pixels = [g._expected_present_pixels(i) for i in range(2)]
+        video = b"".join(map(self._bgrx, pixels))
+        audio = bytes(44 + 4 * (2 * 44144100 // 60000))
+        bundle = flight_bundle_fixture([
+            flight_event_fixture(i, "present", g.FLIGHT_KIND_PRESENT_SET_FRAMEBUF,
+                                 arg0=buffer, arg3=i, version=4)
+            for i, buffer in enumerate((g.FRAMEBUFFER, g.BACK_BUFFER), 1)
+        ], version=4)
+
+        def run(build, *, flight_output, extra_env, **kwargs):
+            flight_output.write_text(json.dumps(bundle), encoding="utf-8")
+            (flight_output.parent / "frame_first.ppm").write_bytes(b"P6\n480 272\n255\n" + pixels[0])
+            if "SR_VIDEOREC_DIR" not in extra_env:
+                return
+            out = Path(extra_env["SR_VIDEOREC_DIR"])
+            out.mkdir()
+            (out / "frames.csv").write_bytes(b"frame,vblank,time,kind,flips\n0,1,0,new,1\n1,2,1,new,1\n")
+            if extra_env["SR_VIDEOREC_CODEC"] == "raw":
+                (out / "video.bgr0").write_bytes(video)
+                (out / "audio.wav").write_bytes(audio[:-1] + b"\1")
+                return
+            (out / "audio.wav").write_bytes(audio)
+            (out / "video.mkv").write_bytes(video)
+            (out / "recording.mkv").write_bytes(video)
+            (out / "record.json").write_text(json.dumps({
+                "status": "PASS", "encoder": "ffv1", "muxed": True, "clock": "deterministic",
+                "run_end": "the run returned to the driver", "exit_status": 0, "width": 480,
+                "height": 272, "frames": 2, "encoder_write_ms": 80, "new_frames": 2, "guest_flips": 2,
+            }), encoding="utf-8")
+            (build / f"{g.ARTIFACT_STEM}.gui-offscreen.stderr.log").write_text("VIDEOREC: PASS", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(g, "run", run), \
+                mock.patch.object(g, "_videorec_stalls", return_value=(2, 2, 80)):
+            build = Path(temporary)
+            (build / "fixture").mkdir()
+            (build / "fixture/manifest.json").write_text('{"frames":2,"back_buffer":1}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, r"two recordings of one run differ .* \(audio.wav\)"):
+                g.videorec_smoke(build, Path(__file__))
+
+    def test_two_recordings_of_one_run_must_hold_the_same_bytes(self):
+        """#6109: a picture written one VBLANK late in one of two recordings is named by its frame."""
+        g = display_generator
+        size = 480 * 272 * 4
+        with tempfile.TemporaryDirectory() as temporary:
+            stalled, unstalled = Path(temporary) / "stalled", Path(temporary) / "unstalled"
+            pictures = bytes(size) + b"\1" * size + b"\2" * size
+
+            def write(folder, video, content, rows=b"frame\n0,1\n", sound=b"RIFF"):
+                folder.mkdir(exist_ok=True)
+                (folder / video).write_bytes(content)
+                (folder / "frames.csv").write_bytes(rows)
+                (folder / "audio.wav").write_bytes(sound)
+
+            write(stalled, "video.mkv", pictures)
+            write(unstalled, "video.bgr0", pictures)
+            g._require_same_recording(stalled, unstalled)
+            late = bytes(size) * 2 + b"\2" * size
+            for changed, message in (
+                    ({"content": late}, "recorded frame 1 (video.bgr0)"),
+                    ({"content": pictures[:-size]}, "recorded frame 2 (video.bgr0)"),
+                    ({"content": pictures, "rows": b"frame\n0,2\n"}, "their content (frames.csv)"),
+                    ({"content": pictures, "sound": b"RIFX"}, "their content (audio.wav)")):
+                with self.subTest(message=message):
+                    write(unstalled, "video.bgr0", **changed)
+                    with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                        g._require_same_recording(stalled, unstalled)
 
     def test_the_stall_is_the_encoders_own_count_not_the_recorders_write_time(self):
         """#3481: the videorec step proves its encoder stalled from the encoder's report.
@@ -6819,17 +7735,22 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         self.assertIn(" first_present_vblank=2 ", line)
         self.assertTrue(line.startswith("DISPLAY_SMOKE_VRAMDUMP status=PASS "))
 
-    def _run_vramdump(self, baseline_presents, capture_presents, captured):
+    def _run_vramdump(self, baseline_presents, capture_presents, captured, *, capture_frame=0,
+                      launches=None):
         """run_vramdump on a stand-in runtime whose baseline and capture runs present differently.
 
         ``captured`` lists the vblanks the capture run dumps (one matching sidecar each). The
-        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``; both
-        publish frame 0 of the stripe pattern, as every measured run did. Returns what
+        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``. The
+        baseline publishes frame 0 of the stripe pattern and the capture run ``capture_frame``
+        (0 unless a test says otherwise; the guest runs two frames). When ``launches`` is a list,
+        the environment of each runtime launch with --gui is appended to it. Returns what
         run_vramdump printed. The Vulkan presenter is absent, so its cache step says SKIP.
         """
         gen = display_generator
         rgb = gen._expected_present_pixels(0)
-        ppm = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii") + rgb
+        header = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii")
+        ppm = header + rgb
+        capture_ppm = header + gen._expected_present_pixels(capture_frame)
         trace = "".join(f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
                         for v in capture_presents)
 
@@ -6860,7 +7781,9 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
                     "BOOT_EVENT phase=exit_at_vblank\n", "")
             if "--gui" not in command:  # no presenter: nothing presented, nothing captured
                 return subprocess.CompletedProcess(command, 0, "", "")
-            (cwd / "frame_first.ppm").write_bytes(ppm)
+            if launches is not None:
+                launches.append(dict(env))
+            (cwd / "frame_first.ppm").write_bytes(capture_ppm if "SR_VRAMDUMP" in env else ppm)
             if "SR_VRAMDUMP" not in env:
                 return subprocess.CompletedProcess(command, 0, "".join(
                     f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
@@ -6886,7 +7809,7 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
             build_dir = Path(temp_dir)
             fixture = build_dir / "fixture"
             fixture.mkdir()
-            (fixture / "manifest.json").write_text('{"frames": 1}\n', encoding="ascii")
+            (fixture / "manifest.json").write_text('{"frames": 2}\n', encoding="ascii")
             (build_dir / gen.ARTIFACT_STEM).write_bytes(b"runtime")
             (build_dir / f"{gen.ARTIFACT_STEM}_image.bin").write_bytes(b"image")
             printed = io.StringIO()
@@ -6911,6 +7834,28 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         # refuses its extra PASS at vblank 12, which nobody requested.
         with self.assertRaisesRegex(RuntimeError, "PASS for vblank 12, which was not requested"):
             self._run_vramdump([2, 4], [3, 12], captured=[3, 12])
+
+    def test_both_runs_use_the_deterministic_clock_whatever_the_caller_set(self):
+        # #3650: the baseline and the capture run both run on the deterministic clock, unpaced,
+        # even when the caller's environment asks for turbo or turns the deterministic one off.
+        launches: list[dict[str, str]] = []
+        caller = {"SR_NOVBPACE": "1", "SR_DETERMINISTIC_CLOCK": "0"}
+        with mock.patch.dict(os.environ, caller):
+            self._run_vramdump([2, 4], [3, 5], captured=[3, 5], launches=launches)
+        self.assertEqual(len(launches), 2)
+        self.assertNotIn("SR_VRAMDUMP", launches[0])
+        self.assertIn("SR_VRAMDUMP", launches[1])
+        for env in launches:
+            self.assertEqual(env.get("SR_DETERMINISTIC_CLOCK"), "1")
+            self.assertNotIn("SR_NOVBPACE", env)
+
+    def test_a_capture_run_that_presents_another_first_frame_is_refused(self):
+        # #3650: on the deterministic clock both runs present the same first guest frame. A
+        # capture run whose first picture is another frame is refused by name, though each
+        # picture is a whole frame of the pattern and the capture itself passed.
+        with self.assertRaisesRegex(RuntimeError, "capture run's first presented picture is guest "
+                                                  "frame 1, but the baseline run's is guest frame 0"):
+            self._run_vramdump([2, 4], [3, 5], captured=[3, 5], capture_frame=1)
 
     def test_a_vblank_that_passes_twice_is_refused(self):
         self.assertIn("twice", self.failure(_vramdump_output([3], passed=[3, 3])))

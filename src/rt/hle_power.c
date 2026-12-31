@@ -9,6 +9,8 @@
 
 #include "hle_internal.h"
 #include "hle_power.h"
+#include "cpu_lle.h"
+#include "state_direct.h" /* direct save states: clocks and callbacks (#2146) */
 
 #define A0 (s->r[4])
 #define A1 (s->r[5])
@@ -67,6 +69,27 @@ static uint32_t s_pll_freq = SR_POWER_BOOT_PLL_MHZ, s_cpu_freq = SR_POWER_BOOT_C
                 s_bus_freq = SR_POWER_BOOT_BUS_MHZ;
 
 uint32_t sr_power_bus_clock_mhz(void) { return s_bus_freq; }
+uint32_t sr_power_cpu_clock_mhz(void) { return s_cpu_freq; }
+
+/* The CPU clock cycles that have gone by, as 32 bits that wrap: guest time in microseconds times
+ * the CPU clock in MHz, plus what the clock's changes left. COP0 Count follows it
+ * (sr_cpu_set_cycle_source). PSP-CPU-EDGES-001 read 220.8 to 221.1 counts per microsecond at 222
+ * MHz and 331.2 to 331.6 at 333 MHz, half a percent under the clock the getters report; the cause
+ * is not measured, so the reported clock is used. Guest time comes from the scheduler, so under
+ * the deterministic clock the cycles are deterministic too. */
+static uint32_t s_cpu_cycle_offset;
+
+static uint32_t power_cpu_cycles(void) {
+    /* The COSIM guest lane's effects are rolled back, so it takes no new clock sample. */
+    if (!sr_guest_lane_hold.held) sched_vtime_refresh();
+    return (uint32_t)now_usec() * s_cpu_freq + s_cpu_cycle_offset;
+}
+
+/* The cycles go on from their value at the moment of the change, at the new rate. */
+static void power_set_cpu_clock(uint32_t mhz) {
+    s_cpu_cycle_offset += (uint32_t)now_usec() * (s_cpu_freq - mhz);
+    s_cpu_freq = mhz;
+}
 
 uint32_t h_PowerGetPllClockFrequencyInt(CpuState *s) { (void)s; return s_pll_freq; }
 uint32_t h_PowerGetCpuClockFrequencyInt(CpuState *s) { (void)s; return s_cpu_freq; }
@@ -95,7 +118,7 @@ uint32_t h_PowerSetClockFrequency(CpuState *s) {
     if (A1 == 0u || A1 > 333u) return SCE_ERROR_INVALID_VALUE;
     if (A2 == 0u || A2 > 166u) return SCE_ERROR_INVALID_VALUE;
     s_pll_freq = A0;
-    s_cpu_freq = A1;
+    power_set_cpu_clock(A1);
     s_bus_freq = A2;
     return 0;
 }
@@ -108,7 +131,7 @@ uint32_t h_PowerSetClockFrequency(CpuState *s) {
  * retained verbatim, as h_PowerSetClockFrequency retains its arguments. */
 uint32_t h_PowerSetCpuClockFrequency(CpuState *s) {
     if (A0 < 1u || A0 > s_pll_freq) return SCE_ERROR_INVALID_VALUE;
-    s_cpu_freq = A0;
+    power_set_cpu_clock(A0);
     return 0;
 }
 
@@ -134,6 +157,7 @@ uint32_t h_PowerSetBusClockFrequency(CpuState *s) {
  * clock fixtures from one another. Adds no production behaviour. */
 void sr_hle_test_power_reset(void) {
     s_pll_freq = SR_POWER_BOOT_PLL_MHZ; s_cpu_freq = SR_POWER_BOOT_CPU_MHZ; s_bus_freq = SR_POWER_BOOT_BUS_MHZ;
+    s_cpu_cycle_offset = 0u;
 }
 #endif
 
@@ -205,6 +229,8 @@ uint32_t h_PowerUnlock(CpuState *s) {
     return 0;
 }
 
+/* sceKernelPowerTick(type) and scePowerTick(type) reset the idle timer. scePowerTick is MEASURED on
+ * a PSP-3000 (PSP-HLE-HPRM-002, 2026-12-23): 0 for types 0, 1, 2 and 6. */
 uint32_t h_PowerTick(CpuState *s) {
     (void)s;
     s_power_tick_count++;
@@ -216,6 +242,17 @@ uint32_t sr_hle_test_power_lock_count(void) { return s_power_lock_count; }
 uint32_t sr_hle_test_power_tick_count(void) { return s_power_tick_count; }
 void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_count = 0u; }
 #endif
+
+/* PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8,
+ * scePower.cpp, scePower maps the old spelling to scePowerUnregisterCallback. */
+static uint32_t h_PowerUnregitserCallback(CpuState *s) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: scePowerUnregitserCallback uses scePowerUnregisterCallback\n");
+    }
+    return h_PowerUnregisterCallback(s);
+}
 
 /* Registration of the scePower and sceKernelPower NIDs above (issue #307). Each function holds the
  * sr_hle_register() calls for its group. sr_hle_init() calls each one where a direct registration
@@ -233,6 +270,7 @@ void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_
  * 2026-10-15, record PSP-HLE-POWER-001 (cases pll-clock-float, cpu-clock-float, cpu-clock-alias,
  * bus-clock-float). */
 void sr_hle_power_register_clock(void) {
+    sr_cpu_set_cycle_source(power_cpu_cycles);
     sr_hle_register(0x34f9c463, "scePowerGetPllClockFrequencyInt", h_PowerGetPllClockFrequencyInt);
     sr_hle_register(0xfdb5bfe9, "scePowerGetCpuClockFrequencyInt", h_PowerGetCpuClockFrequencyInt);
     sr_hle_register(0xfee03a2f, "scePowerGetCpuClockFrequency", h_PowerGetCpuClockFrequencyInt);
@@ -253,9 +291,12 @@ void sr_hle_power_register_clock(void) {
 /* TD-24 batch 4: sceKernelPowerLock, sceKernelPowerUnlock and sceKernelPowerTick. One definition
  * reached by both sr_hle_init() branches, so the executable harness pins the production mapping. */
 void sr_hle_power_register_lock(void) {
+    sr_hle_register(0xd6d016efu, "scePowerLock", h_PowerLock);
+    sr_hle_register(0xca3d34c1u, "scePowerUnlock", h_PowerUnlock);
     sr_hle_register(0xeadb1bd7, "sceKernelPowerLock", h_PowerLock);
     sr_hle_register(0x3aee7261, "sceKernelPowerUnlock", h_PowerUnlock);
     sr_hle_register(0x090ccb3f, "sceKernelPowerTick", h_PowerTick);
+    sr_hle_register(0xefd3c963, "scePowerTick", h_PowerTick);
     /* The scePower aliases of the sceKernel volatile-memory lock answer the same cells
      * (pspautotests tests/power/volatile/unlock, lock and trylock.expected, "(scePower)"). */
     sr_hle_register(0x23c31ffe, "scePowerVolatileMemLock", h_VolatileMemLock);
@@ -266,6 +307,7 @@ void sr_hle_power_register_lock(void) {
 /* scePowerRegisterCallback and scePowerUnregisterCallback. Both sr_hle_init() branches call this. */
 void sr_hle_power_register_callback(void) {
     sr_hle_register(0x04b7766e, "scePowerRegisterCallback", h_PowerRegisterCallback);
+    sr_hle_register(0xdb9d28ddu, "scePowerUnregitserCallback", h_PowerUnregitserCallback);
     sr_hle_register(0xdfa8baf8, "scePowerUnregisterCallback", h_PowerUnregisterCallback);
 }
 
@@ -282,6 +324,17 @@ void sr_hle_power_register_battery(void) {
     sr_hle_register(0x8efb3fa2, "scePowerGetBatteryLifeTime", h_PowerGetBatteryLifeTime);
 }
 
+/* Direct save states (state_direct.h). The battery's two values above are constants of the runtime. */
+void hle_power_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_pll_freq);
+    SR_STATE_FIELD(io, s_cpu_freq);
+    SR_STATE_FIELD(io, s_bus_freq);
+    SR_STATE_FIELD(io, s_cpu_cycle_offset);
+    SR_STATE_FIELD(io, s_power_cb_slots);
+    SR_STATE_FIELD(io, s_power_lock_count);
+    SR_STATE_FIELD(io, s_power_tick_count);
+}
+
 void sr_hle_power_loadexec_reset(void) {
     for (unsigned i = 0; i < sizeof(s_power_cb_slots) / sizeof(s_power_cb_slots[0]); i++)
         s_power_cb_slots[i] = 0u;
@@ -289,11 +342,15 @@ void sr_hle_power_loadexec_reset(void) {
     s_power_tick_count = 0u;
 }
 
-/* PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 models this as a
- * model capability.  Use its PSP-1000 value until model selection exists. */
+/* PPSSPP-derived, not PSP-measured (7fab97c05f9568b17ac79c235b945f568eaf6384,
+ * scePowerCheckWlanCoexistenceClock). PSPSDK sys::power::WlanCoexistenceClock
+ * documents both values. Games retain the PSP-1000 limit. */
 static uint32_t h_PowerCheckWlanCoexistenceClock(CpuState *s) {
+    static atomic_uint noted;
     (void)s;
-    return 0u;
+    if (!atomic_exchange(&noted, 1u))
+        fprintf(stderr, "scePowerCheckWlanCoexistenceClock: PPSSPP-derived, not PSP-measured\n");
+    return sr_vsh_model == SR_VSH_PSP_2000 ? 1u : 0u;
 }
 
 void hle_register_power_coexistence_handlers(void) {

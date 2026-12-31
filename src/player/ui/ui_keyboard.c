@@ -86,10 +86,14 @@ bool ui_keyboard_can_type(const UiKeyboard *keyboard, uint32_t codepoint) {
     return keyboard->accept == NULL || keyboard->accept(codepoint, keyboard->user);
 }
 
-bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
+/* Types `utf8` a character at a time (ui_keyboard_type's rules); *left_out is set when any
+   of it was not typed: a byte that is not a character, a character the filter refuses, or
+   the first character that does not fit and everything after it. */
+static bool type_run(UiKeyboard *keyboard, const char *utf8, bool *left_out) {
     bool typed = false;
     size_t length;
     const char *end;
+    *left_out = false;
     if (keyboard == NULL || keyboard->text == NULL || utf8 == NULL) return false;
     length = strlen(keyboard->text);
     end = utf8 + strlen(utf8);
@@ -98,13 +102,18 @@ bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
         size_t n = utf8_read(utf8 + i, end, &cp);
         if (n == 0u) {
             ++i; /* not a character: left out */
+            *left_out = true;
             continue;
         }
         if (keyboard->accept != NULL && !keyboard->accept(cp, keyboard->user)) {
             i += n; /* refused by the filter: left out */
+            *left_out = true;
             continue;
         }
-        if (length + n > keyboard->cap) break;
+        if (length + n > keyboard->cap) {
+            *left_out = true; /* no room: never half a character */
+            break;
+        }
         memcpy(keyboard->text + length, utf8 + i, n);
         length += n;
         keyboard->text[length] = '\0';
@@ -112,6 +121,17 @@ bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
         i += n;
     }
     return typed;
+}
+
+bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
+    bool left_out;
+    return type_run(keyboard, utf8, &left_out);
+}
+
+UiKeyboardPaste ui_keyboard_paste(UiKeyboard *keyboard, const char *utf8) {
+    bool left_out;
+    if (!type_run(keyboard, utf8, &left_out)) return UI_KEYBOARD_PASTE_NOTHING;
+    return left_out ? UI_KEYBOARD_PASTE_PART : UI_KEYBOARD_PASTE_WHOLE;
 }
 
 bool ui_keyboard_delete(UiKeyboard *keyboard) {
@@ -166,6 +186,8 @@ static bool draw_key(NkUi *ui, NkUiId id, uint32_t flags, const NkUiLayout *layo
     bool focused;
     bool activated;
     nk_ui_register_button(ui, id, flags);
+    if (!usable) nk_ui_access_dim(ui, id);
+    nk_ui_focus_changes(ui, id);   /* it types: focus never falls on it by itself (#5914) */
     memset(&style, 0, sizeof(style));
     /* A key that cannot type now (the cap, or the filter) loses its outline as well as
        its label colour, so colour is not the only cue: its shape changes too. The
@@ -199,7 +221,8 @@ static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
     memset(&layout, 0, sizeof(layout));
     layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
     layout.height = (NkUiSizing){NK_UI_SIZE_FIXED,
-                                 nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
+                                 nk_ui_bar_status(ui)->compact ? NK_UI_CONTROL_HEIGHT_SMALL :
+                                     nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
                                  0.0f};
     layout.direction = NK_UI_LAYOUT_ROW;
     layout.padding_left = NK_UI_SPACE_2;
@@ -215,10 +238,14 @@ static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
 static bool space_key(NkUi *ui, NkUiId id, uint32_t flags, bool usable) {
     NkUiLayout layout;
     NkUiStyle resting;
+    bool pressed;
     if (usable) return nk_ui_button(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE), flags);
     nk_ui_button_configuration(ui, flags, &layout, &resting);
-    return draw_key(ui, id, flags, &layout, nk_ui_caps(ui, NK_UI_STR(SHARED_KEYBOARD_SPACE)),
-                    nk_ui_type(nk_ui_button_role(flags), 0u), false);
+    pressed = draw_key(ui, id, flags, &layout, nk_ui_caps(ui, NK_UI_STR(SHARED_KEYBOARD_SPACE)),
+                       nk_ui_type(nk_ui_button_role(flags), 0u), false);
+    /* A screen reader can spell out capitals, so it gets the word nk_ui_button gives it. */
+    nk_ui_access_set(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE));
+    return pressed;
 }
 
 static NkUiLayout keyboard_row(float gap) {
@@ -303,6 +330,16 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
                 ui_keyboard_delete(keyboard)) {
                 result = UI_KEYBOARD_EDITED;
             }
+            /* The keyboard never reads the clipboard: the caller does, and types it
+               with ui_keyboard_paste. */
+            if (nk_ui_button(ui, view->key_base + UI_KEYBOARD_KEY_PASTE,
+                             NK_UI_STR(SHARED_KEYBOARD_PASTE), flags)) {
+                result = UI_KEYBOARD_PASTE;
+            }
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_SHIFT);
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_SPACE);
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_DELETE);
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_PASTE);
             if (nk_ui_button(ui, view->cancel_id,
                              view->cancel_label != NULL ? view->cancel_label
                                                         : NK_UI_STR(SHARED_KEYBOARD_CANCEL),

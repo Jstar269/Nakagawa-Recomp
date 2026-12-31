@@ -286,6 +286,88 @@ def _block(items: list[str]) -> str:
     return f"census: {' '.join(items)}"
 
 
+class ProvenanceClaimTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import test_contrib_refresh as fixture
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.repo = fixture.ClaimsRepository(tmp.name)
+        self.root = self.repo.root
+        self.repo.stage_claim("generated_from_public_source", "topic")
+        self.repo._commit("topic claim")
+        _git(self.root, "checkout", "-q", "main")
+
+    def _run(self, *args: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with mock.patch.object(regen_all, "ROOT", self.root), mock.patch.object(regen_all, "STEPS", ()), \
+                contextlib.redirect_stdout(output):
+            rc = regen_all.main(list(args))
+        return rc, output.getvalue()
+
+    def test_quick_check_accepts_a_branch_claim_against_the_tip(self) -> None:
+        _git(self.root, "commit", "-q", "--allow-empty", "-m", "main advanced")
+        tip = _git(self.root, "rev-parse", "HEAD").stdout.strip()
+        _git(self.root, "checkout", "-q", "topic")
+        before = self.repo.controls()
+        rc, output = self._run("--check", "--base", tip)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("tools/beta.py", output)
+        self.assertIn("hosted attestation", output)
+        self.assertNotIn("SKIP", output)
+        self.assertEqual(self.repo.controls(), before)
+
+    def test_pending_merge_refuses_competing_claims_before_staging(self) -> None:
+        self.repo.stage_claim("upstream_derived", "main")
+        tip = self.repo._commit("main claim")
+        _git(self.root, "checkout", "-q", "topic")
+        self.assertEqual(_git(self.root, "merge", "--no-edit", "main", check=False).returncode, 1)
+        conflicts = _git(self.root, "ls-files", "-u").stdout
+        self.assertIn("public_provenance_ledger.json", conflicts)
+        rc, output = self._run("--resolve-merge", "--base", tip)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("CLAIM_CONFLICT", output)
+        self.assertIn("tools/beta.py", output)
+        self.assertEqual(_git(self.root, "ls-files", "-u").stdout, conflicts)
+
+    def test_clean_text_merge_cannot_combine_two_edits_to_one_claim(self) -> None:
+        ledger = self.root / "assets/public_provenance_ledger.json"
+        document = json.loads(ledger.read_bytes())
+        beta = next(row for row in document["entries"] if row["path"] == "tools/beta.py")
+        beta["classification"] = "upstream_derived"
+        ledger.write_bytes((json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode())
+        self.repo._commit("change only the class")
+        _git(self.root, "checkout", "-q", "-b", "evidence", self.repo.base)
+        self.repo.stage_claim("project_authored_attested", "other evidence")
+        self.repo._commit("change only the evidence")
+        _git(self.root, "merge", "--no-commit", "main")
+        rc, output = self._run("--resolve-merge")
+        self.assertEqual(rc, 1, output)
+        self.assertIn("CLAIM_CONFLICT", output)
+        self.assertIn("tools/beta.py", output)
+
+    def test_pending_merge_keeps_both_sides_independent_claims(self) -> None:
+        # Put both rows on one line to force a text conflict between independent edits.
+        ledger = self.root / "assets/public_provenance_ledger.json"
+        self.repo.stage_claim("reviewed_documentation", "main", "docs/alpha.md")
+        ledger.write_text(json.dumps(json.loads(ledger.read_bytes())), encoding="utf-8")
+        tip = self.repo._commit("main claim")
+        _git(self.root, "checkout", "-q", "topic")
+        ledger.write_text(json.dumps(json.loads(ledger.read_bytes())), encoding="utf-8")
+        self.repo._commit("compact ledger")
+        self.assertEqual(_git(self.root, "merge", "--no-edit", "main", check=False).returncode, 1)
+        rc, output = self._run("--resolve-merge", "--base", tip)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("NOT_RUN provenance controls", output)
+        _git(self.root, "commit", "-q", "-m", "merge main")
+        rc, output = self._run("--check", "--base", tip)
+        self.assertEqual(rc, 0, output)
+        entries = {row["path"]: row["evidence"] for row in json.loads(self.repo.controls()[0])["entries"]}
+        self.assertEqual(entries["docs/alpha.md"], {"source": "main"})
+        self.assertEqual(entries["tools/beta.py"], {"source": "topic"})
+
+
 class ResolveMergeTests(unittest.TestCase):
     """`--resolve-merge` on a real Git merge whose only conflicts are in regenerated files.
 
@@ -482,14 +564,14 @@ class ResolveMergeTests(unittest.TestCase):
     def test_conflicted_controls_that_cannot_be_refreshed_refuse_to_finish(self) -> None:
         ledger = "assets/public_provenance_ledger.json"
         (self.repo / "assets").mkdir()
-        (self.repo / ledger).write_text("{}\n", encoding="utf-8")
+        (self.repo / ledger).write_text('{"entries": []}\n', encoding="utf-8")
         _git(self.repo, "add", "-A")
         _git(self.repo, "commit", "-q", "-m", "ledger")
         _git(self.repo, "checkout", "-q", "-b", "pr-a", "main")
-        (self.repo / ledger).write_text('{"a": 1}\n', encoding="utf-8")
+        (self.repo / ledger).write_text('{"entries": [], "a": 1}\n', encoding="utf-8")
         _git(self.repo, "commit", "-q", "-am", "a")
         _git(self.repo, "checkout", "-q", "-b", "pr-b", "main")
-        (self.repo / ledger).write_text('{"b": 1}\n', encoding="utf-8")
+        (self.repo / ledger).write_text('{"entries": [], "b": 1}\n', encoding="utf-8")
         _git(self.repo, "commit", "-q", "-am", "b")
         _git(self.repo, "checkout", "-q", "main")
         _git(self.repo, "merge", "-q", "--ff-only", "pr-b")

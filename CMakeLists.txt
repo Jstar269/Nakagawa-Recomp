@@ -15,6 +15,13 @@ else()
     add_compile_options(-Wall -Wextra -Werror)
 endif()
 
+if(APPLE)
+    # Files define _POSIX_C_SOURCE / _XOPEN_SOURCE for Linux; on macOS those macros
+    # hide BSD/Darwin declarations (flock, O_NOFOLLOW, st_mtimespec, MAP_ANONYMOUS,
+    # pthread_get_stackaddr_np, etc.) unless _DARWIN_C_SOURCE is also defined.
+    add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name"), as in the
 # Makefile: APP_NAME (the display name) and APP_ID (the application ID, such as Example.Port)
 # rename the build, so it installs and runs beside a Nakagawa Recomp install. With neither set
@@ -68,6 +75,7 @@ set(CORE_SOURCES
     src/core/nk_pgf_host.c
     src/rt/pgf_public.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_iso.c
     src/core/nk_library.c
     src/core/nk_launch.c
@@ -90,6 +98,7 @@ set(CORE_SOURCES
     src/core/nk_psp_amctrl.c
     src/core/nk_psp_lzrc.c
     src/core/nk_psp_npumdimg.c
+    src/core/nk_psp_psar_fonts.c
     src/core/nk_pbp_homebrew.c
     src/core/nk_disc_expand.c
     src/core/nk_disc_verify.c
@@ -255,6 +264,15 @@ add_executable(test_launch_resolution
     tests/native/native_test_isolation.c
 )
 target_link_libraries(test_launch_resolution PRIVATE nakagawa_core)
+# The stop seam (nk_platform.h: a child the host does not end) is in the platform file, so this
+# test builds its own copy of that file with it, as the Makefile's native-core-tests does; the
+# static nakagawa_core's seam-free copy is then never pulled in.
+target_compile_definitions(test_launch_resolution PRIVATE NK_PLATFORM_STOP_TEST_SEAM)
+if(WIN32)
+    target_sources(test_launch_resolution PRIVATE src/core/nk_platform_win32.c)
+else()
+    target_sources(test_launch_resolution PRIVATE src/core/nk_platform_posix.c)
+endif()
 add_test(NAME launch_resolution_test COMMAND test_launch_resolution)
 # On Android the two subtests that spawn the runtime need the app's TitleActivity; the test
 # runs the rest and exits 77.
@@ -292,6 +310,10 @@ if(NOT MSVC AND NOT APPLE)
     # to look at the file at that moment.
     target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)
     target_link_options(test_disc_expand PRIVATE "-Wl,--wrap=nk_platform_file_lock_release")
+    # An import whose flush to the disk fails: the two flushes are wrapped to fail one of them.
+    target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_SYNC)
+    target_link_options(test_disc_expand PRIVATE
+        "-Wl,--wrap=nk_platform_sync_file" "-Wl,--wrap=nk_platform_sync_dir")
     target_compile_definitions(test_shared_helpers PRIVATE NK_TEST_WRAP_MALLOC)
     target_link_options(test_shared_helpers PRIVATE "-Wl,--wrap=malloc")
 endif()
@@ -305,13 +327,17 @@ add_executable(test_disc_verify
 )
 target_link_libraries(test_disc_verify PRIVATE nakagawa_core)
 add_test(NAME disc_verify_test COMMAND test_disc_verify)
-# It reads the bundled Redump list at assets/redump/redump-psp.zip, relative to the checkout.
+# The test locates the Redump list from the checkout or the installed source folder.
 set_tests_properties(disc_verify_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_nk_zip
     tests/native/test_nk_zip.c
     tests/native/native_test_isolation.c
+    # Its own copy, with the seam that counts the folder listings: the static nakagawa_core's
+    # seam-free one is then never pulled in.
+    src/core/nk_zip.c
 )
+target_compile_definitions(test_nk_zip PRIVATE NK_SAVES_TEST_SEAMS)
 target_link_libraries(test_nk_zip PRIVATE nakagawa_core)
 # The nested-header case counts reads by wrapping fread; MSVC's and Apple's linkers have no
 # --wrap, so there the test prints a SKIP for that count and runs the rest.
@@ -348,18 +374,20 @@ add_executable(test_player_state
     tests/native/test_player_state.c
     tests/native/native_test_isolation.c
     src/player/player_state.c
+    src/player/cheat_db.c
     src/player/discord_presence.c
     src/player/cover_art.c
     src/player/input_settings.c
     src/player/iso_reader.c
     src/player/package_builder.c
     src/player/setup_staging.c
+    src/core/nk_adhoc_lan_host.c
     # The white-box seams (subtest 19b, the member-path and whole-backup tests, the platform
     # that cannot hand the stick lock to the title, a set-aside stopped part way, the font
     # manifest failure) are compiled into this test's own copies of the five core files that
     # hold them, as the Makefile's PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here
     # first, so the static nakagawa_core never contributes its seam-free copies of these five
-    # objects.
+    # objects. The platform file is added the same way below.
     src/core/nk_title_manifest.c
     src/core/nk_zip.c
     src/core/nk_launch.c
@@ -376,11 +404,23 @@ target_compile_definitions(test_player_state PRIVATE
     NK_TITLE_MANIFEST_TEST_SEAMS
     NK_SAVES_TEST_SEAMS
     NK_PLAYER_STATE_TEST_SEAMS
+    PYTHON_VERSION_PROBE_TIMEOUT_MS=120000
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
 target_link_libraries(test_player_state PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_player_state PRIVATE winhttp bcrypt)
+    target_link_libraries(test_player_state PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_player_state PRIVATE ${CMAKE_DL_LIBS})
+endif()
+# The placeholder-program spawn guard (#4854) is a seam in the platform file, so this test
+# builds its own copy of that file too, as PLAYER_STATE_TEST_BIN_CMD does with
+# $(PLAYER_PLAT_SOURCES); the static nakagawa_core's seam-free copy is then never pulled in.
+if(WIN32)
+    target_sources(test_player_state PRIVATE src/core/nk_platform_win32.c)
+else()
+    target_sources(test_player_state PRIVATE src/core/nk_platform_posix.c)
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
 # The sample player state uses a source-relative fixture path, so this CTest
@@ -454,6 +494,8 @@ set(NK_UI_PLAYER_TITLE_SOURCES
     src/player/ui/scr_prereq.c
     src/player/ui/scr_error.c
     src/player/ui/scr_about.c
+    src/player/ui/scr_news.c
+    src/player/ui/scr_welcome.c
     src/player/ui/scr_wizard.c
     src/player/ui/scr_disc.c
     src/player/ui/scr_settings.c
@@ -467,6 +509,7 @@ set(NK_UI_PLAYER_TITLE_SOURCES
 )
 set(NK_UI_PLAYER_C5_SOURCES
     src/player/ui/player_ui_nk.c
+    src/player/ui/player_ui_access.c
     src/player/ui/ui_router.c
     src/player/ui/scr_library.c
     ${NK_UI_PLAYER_TITLE_SOURCES}
@@ -544,6 +587,7 @@ set_tests_properties(nk_ui_core_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE
 add_executable(test_player_screens
     tests/native/test_player_screens.c
     ${NK_UI_CORE_SOURCES}
+    src/player/ui/player_ui_access.c
     src/player/ui/ui_router.c
     src/player/ui/scr_library.c
     ${NK_UI_PLAYER_TITLE_SOURCES}
@@ -631,7 +675,9 @@ target_compile_definitions(test_nk_ui_sdlr PRIVATE
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
 if(TARGET SDL3::SDL3 AND TARGET SDL3_ttf::SDL3_ttf)
-    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF)
+    # As in mk/native_ui_tests.mk: the test hands nk_ui_ttf.c SDL3_ttf calls that it can make fail.
+    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF
+        SDL_LoadFunction=nk_test_load_function)
     target_link_libraries(test_nk_ui_sdlr PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 endif()
 if(NOT WIN32)
@@ -700,11 +746,26 @@ target_link_libraries(test_package_builder PRIVATE nakagawa_core)
 # keeps find_python_pass off the host's own interpreters (#3924).
 target_compile_definitions(test_package_builder PRIVATE
     NK_PLAYER_UI_REGRESSION_TEST
+    NK_PLATFORM_STOP_TEST_SEAM
     PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
+# NK_PLATFORM_STOP_TEST_SEAM is the stop seam in the platform file (nk_platform.h: a child the
+# host does not end), so this test builds its own copy of that file too, as the Makefile's
+# recipe does; the static nakagawa_core's seam-free copy is then never pulled in.
 if(WIN32)
+    target_sources(test_package_builder PRIVATE src/core/nk_platform_win32.c)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
+else()
+    target_sources(test_package_builder PRIVATE src/core/nk_platform_posix.c)
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_package_builder PRIVATE ${CMAKE_DL_LIBS})
+endif()
+# The refused-stop case wraps kill (#4613), as the Makefile's PACKAGE_BUILDER_WRAP_KILL does;
+# MSVC's and Apple's linkers have no --wrap, so there the test prints a SKIP for that case.
+if(NOT MSVC AND NOT APPLE)
+    target_compile_definitions(test_package_builder PRIVATE NK_TEST_WRAP_KILL)
+    target_link_options(test_package_builder PRIVATE "-Wl,--wrap=kill")
 endif()
 # The test resolves the CLI relative to the working directory, so it must run
 # from the repository root (where tools/nk_cli.py lives), not from the build dir.
@@ -811,28 +872,92 @@ if(NK_UPDATE_KEY_DEFINITIONS)
 endif()
 if(WIN32)
     target_link_libraries(test_update_check PRIVATE winhttp bcrypt)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_update_check PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
-set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# Exit 77: every other case passed, but one could not run here: the undeletable download as root on
+# Linux, or the link case where Windows makes no junction.
+set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} SKIP_RETURN_CODE 77)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(test_update_check PRIVATE NK_TEST_CURL_ORIGIN)
+    target_link_options(test_update_check PRIVATE
+        -Wl,--wrap=nk_platform_real_path -Wl,--wrap=dlopen)
+    foreach(origin IN ITEMS outside system)
+        add_test(NAME update_check_test_curl_origin_${origin}
+            COMMAND test_update_check --curl-origin ${origin})
+    endforeach()
+    # Match the release player's RUNPATH. A constructor makes any load of the
+    # synthetic sidecar fail immediately, before a request can leave the process.
+    set_target_properties(test_update_check PROPERTIES BUILD_RPATH "$ORIGIN")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/update_check_curl_sidecar.c" [=[
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void unexpected_curl_load(void) {
+    fputs("UPDATE_CHECK_TEST: executable-adjacent libcurl was loaded\n", stderr);
+    _Exit(86);
+}
+]=])
+    add_library(update_check_curl_sidecar MODULE "${CMAKE_CURRENT_BINARY_DIR}/update_check_curl_sidecar.c")
+    add_dependencies(test_update_check update_check_curl_sidecar)
+    foreach(curl_name IN ITEMS libcurl.so.4 libcurl-gnutls.so.4)
+        set(sidecar_dir "${CMAKE_CURRENT_BINARY_DIR}/update-check-sidecar/${curl_name}")
+        add_custom_command(TARGET test_update_check POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${sidecar_dir}"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:test_update_check>" "${sidecar_dir}/"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:update_check_curl_sidecar>" "${sidecar_dir}/${curl_name}"
+            VERBATIM)
+        add_test(NAME update_check_test_sidecar_${curl_name}
+            COMMAND "${sidecar_dir}/$<TARGET_FILE_NAME:test_update_check>" --refuse-local-curl)
+    endforeach()
+endif()
 
 # Opt-in cover art (#2632) on a fake transport and synthetic DAT/PNG inputs;
-# it never touches the internet.
+# it never touches the internet. Its route test decodes the installed cover with
+# the library page's own PNG decoder (src/ui/nk_ui_image.c).
 add_executable(test_cover_art
     tests/native/test_cover_art.c
     tests/native/native_test_isolation.c
     src/player/package_builder.c
     src/player/cover_art.c
+    src/player/steam_art.c
+    src/ui/nk_ui_image.c
 )
 target_include_directories(test_cover_art PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
 )
 target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_cover_art PRIVATE winhttp bcrypt)
+    target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Opt-in About news. Its HTTP tests use loopback only.
+add_executable(test_news
+    tests/native/test_news.c
+    tests/native/native_test_isolation.c
+    src/player/package_builder.c
+    src/player/news.c
+)
+target_include_directories(test_news PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/player
+)
+target_link_libraries(test_news PRIVATE nakagawa_core)
+if(WIN32)
+    target_link_libraries(test_news PRIVATE winhttp bcrypt ws2_32)
+else()
+    target_link_libraries(test_news PRIVATE ${CMAKE_DL_LIBS})
+endif()
+add_test(NAME news_test COMMAND test_news)
+set_tests_properties(news_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # The Online play server list (#1139) on a fake transport; it never touches the internet.
 add_executable(test_adhoc_servers
@@ -847,11 +972,15 @@ target_include_directories(test_adhoc_servers PRIVATE
 )
 target_link_libraries(test_adhoc_servers PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt)
+    target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_adhoc_servers PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME adhoc_servers_test COMMAND test_adhoc_servers)
 
-# Download and local import use synthetic files and a fake transport.
+# Download and local import use synthetic files and a fake transport; the route test
+# (#4757) talks to a server of its own on 127.0.0.1 and never touches the internet.
 add_executable(test_cheat_db
     tests/native/test_cheat_db.c
     tests/native/native_test_isolation.c
@@ -864,7 +993,10 @@ target_include_directories(test_cheat_db PRIVATE
 )
 target_link_libraries(test_cheat_db PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt)
+    target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_cheat_db PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cheat_db_test COMMAND test_cheat_db)
 set_tests_properties(cheat_db_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -902,6 +1034,8 @@ add_executable(test_portable_mode
 target_include_directories(test_portable_mode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_link_libraries(test_portable_mode PRIVATE nakagawa_core)
 add_test(NAME portable_mode_test COMMAND test_portable_mode)
+# Exit 77: every other case passed, but Windows could not make the too-long folder.
+set_tests_properties(portable_mode_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(test_data_migrate
     tests/native/test_data_migrate.c
@@ -935,20 +1069,16 @@ endif()
 # runs them on its target too: on Android the coroutine test exercises the stack-switch backend
 # bionic needs and the FP test the AArch64 FPCR window, on the device's own CPU.
 set(NK_RUNTIME_SELFTEST_C_OPTIONS $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fno-strict-aliasing>)
-# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext) and Android (stack switch), not
-# on macOS: its stack-switch assembly is ELF-only, and its ucontext route lacks the
-# _XOPEN_SOURCE that Apple's <ucontext.h> requires. The macOS port is #329.
-if(NOT APPLE)
-    add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
-    target_include_directories(test_sr_coro PRIVATE src/rt src/core)
-    target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
-    if(WIN32)
-        target_link_libraries(test_sr_coro PRIVATE psapi)
-    else()
-        target_link_libraries(test_sr_coro PRIVATE m)
-    endif()
-    add_test(NAME sr_coro_test COMMAND test_sr_coro)
+# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext), Android and macOS (stack switch).
+add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
+target_include_directories(test_sr_coro PRIVATE src/rt src/core)
+target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
+if(WIN32)
+    target_link_libraries(test_sr_coro PRIVATE psapi)
+else()
+    target_link_libraries(test_sr_coro PRIVATE m)
 endif()
+add_test(NAME sr_coro_test COMMAND test_sr_coro)
 if(NOT WIN32 AND NOT ANDROID AND NOT APPLE
         AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
     # x86-64 and AArch64 System V (ELF) hosts, as in mk/selftests.mk. Android builds the
@@ -1051,8 +1181,12 @@ if(BUILD_PLAYER)
         src/core/nk_achievements.c
         ${NK_RCHEEVOS_PLAYER_SOURCES}
         src/player/cover_art.c
+        src/player/steam_art.c
         src/player/adhoc_servers.c
+        src/core/nk_adhoc_lan_host.c
+        src/core/nk_adhoc_relay_client.c
         src/player/cheat_db.c
+        src/player/news.c
         ${NK_UI_CORE_SOURCES}
         ${NK_UI_EDGE_SOURCES}
         src/ui/backend/nk_ui_sdlr.c
@@ -1120,31 +1254,39 @@ if(BUILD_PLAYER)
     if(NK_UPDATE_KEY_DEFINITIONS)
         target_compile_definitions(nakagawa_player PRIVATE ${NK_UPDATE_KEY_DEFINITIONS})
     endif()
+    # A release package holds the fonts, the music and the disc list once, in bin/assets beside its source/ (#5987).
+    set(NK_PLAYER_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+    if(CMAKE_CURRENT_SOURCE_DIR MATCHES "/source$" AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../bin/assets")
+        set(NK_PLAYER_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/../bin/assets")
+    endif()
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/ui"
+            "${NK_PLAYER_ASSETS}/fonts/ui"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/fonts/ui"
         COMMENT "Staging the bundled UI font assets beside nakagawa_player"
         VERBATIM
     )
     add_custom_command(TARGET nakagawa_player POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/music/launcher/ChillLofi.ogg"
-            "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher/ChillLofi.ogg"
+            "${NK_PLAYER_ASSETS}/music/launcher/ChillLofi.ogg"
+            "${NK_PLAYER_ASSETS}/music/launcher/PROVENANCE.md"
+            "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher"
         COMMENT "Staging the launcher music's track beside nakagawa_player"
         VERBATIM
     )
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/redump"
+            "${NK_PLAYER_ASSETS}/redump"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/redump"
         COMMENT "Staging the bundled Redump PSP list beside nakagawa_player"
         VERBATIM
     )
     if(WIN32)
-        target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt)
+        target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt ws2_32)
     else()
-        target_link_libraries(nakagawa_player PRIVATE m)
+        # dl: package_builder.c looks for the system's libcurl at run time (dlopen).
+        target_link_libraries(nakagawa_player PRIVATE m ${CMAKE_DL_LIBS})
     endif()
 
     if(TARGET SDL3::SDL3)
@@ -1306,9 +1448,11 @@ set(NK_RUNTIME_SOURCES
     src/rt/videorec.c
     src/rt/replay_checkpoint.c
     src/rt/nkstate.c
+    src/rt/state_direct.c
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
+    src/rt/ge_thread.c
     src/rt/vfpu_interp.c
     src/rt/hle.c
     src/rt/hle_audio.c
@@ -1341,15 +1485,27 @@ set(NK_RUNTIME_SOURCES
     src/rt/audio_resample.c
     src/rt/flash0_font.c
     src/rt/mp3_bridge.c
+    src/rt/nk_jpeg.c
     src/core/nk_xb.c
     src/core/nk_adhoc_relay.c
     src/core/nk_adhoc_net.c
     src/core/nk_adhoc_relay_client.c
+    src/core/nk_adhoc_lan_host.c
     src/rt/prx_loader.c
     src/rt/sched.c
     src/rt/sr_coro.c
     src/rt/iso_public.c
-    src/rt/pgd_unavailable.c
+    src/rt/iso_dir_walk.c
+    src/rt/iso_mods.c
+    src/rt/pgd.c
+    src/core/nk_psp_crypto.c
+    src/core/nk_psp_keystore.c
+    src/core/nk_psp_builtin_keys.c
+    src/core/nk_psp_aes.c
+    src/core/nk_psp_sha1.c
+    src/core/nk_psp_ec.c
+    src/core/nk_psp_kirk.c
+    src/core/nk_psp_amctrl.c
     src/rt/mpeg.c
     src/rt/psmf_producer.c
     src/rt/pgf_public.c
@@ -1371,6 +1527,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/tex_scale.c
     src/rt/gpu_sdl3vk/glyph_recon.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_zip.c
     src/core/nk_psp_inflate.c
     third_party/xbrz/xbrz.c
@@ -1378,6 +1535,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/ace_smooth.c
     src/rt/gpu_sdl3vk/ace_hud.c
     src/rt/gpu_sdl3vk/fsr1_pass.c
+    src/rt/gpu_sdl3vk/hdr_pass.c
     src/rt/gpu_sdl3vk/anime4k_pass.c
     src/core/nk_input_profile.c
     src/core/nk_font.c
@@ -1575,7 +1733,16 @@ function(nk_add_title_runtime target package_dir title_id)
     set(elf_visibility "")
     if(NOT WIN32 AND NOT APPLE)
         set(elf_visibility -fvisibility=hidden)
+        # Every object takes this list, and so the Makefile's third Android flag: atomic operations
+        # inline instead of a helper call each (#4665). An x86-64 Clang has no such option.
+        if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+            list(APPEND elf_visibility -mno-outline-atomics)
+        endif()
     endif()
+
+    # The Makefile's FP_CONTRACT_FLAG, for every object of the title (#5863): arm64 has a joined
+    # multiply-add, and it rounds once where x86-64 rounds twice.
+    set(fp_contract -ffp-contract=off)
 
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add
     # only include paths and the NK_UI_WITH_* switches the UI files read. The top-level -Werror
@@ -1588,7 +1755,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/third_party/clay" "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil" "${package_dir}")
     target_compile_options(${target}_rt PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_rt PRIVATE ${rt_defs} NK_UI_WITH_SDL NK_UI_WITH_SDL3
         NK_UI_WITH_SDL_TTF NK_UI_WITH_VULKAN)
     target_link_libraries(${target}_rt PRIVATE SDL3::SDL3)
@@ -1600,7 +1767,8 @@ function(nk_add_title_runtime target package_dir title_id)
     # RT_GE_O: GE_CFLAGS.
     add_library(${target}_ge OBJECT "${root}/${NK_RUNTIME_GE_SOURCE}")
     target_include_directories(${target}_ge PRIVATE "${root}/src/rt")
-    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${elf_visibility})
+    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_ge PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
 
     # The ATRAC3+ import and its bridge: CFLAGS plus the import's include paths.
@@ -1609,7 +1777,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil")
     target_compile_options(${target}_atrac PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_atrac PRIVATE ${rt_defs})
     target_link_libraries(${target}_atrac PRIVATE SDL3::SDL3)
 
@@ -1626,20 +1794,21 @@ function(nk_add_title_runtime target package_dir title_id)
     target_include_directories(${target}_h264 PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264 PRIVATE ${runtime_opt} -fno-strict-aliasing -w -std=c11
-        ${h264_symbols} ${elf_visibility})
+        ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264 PRIVATE ${h264_defs})
     add_library(${target}_h264_api OBJECT ${h264api})
     target_include_directories(${target}_h264_api PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264_api PRIVATE ${runtime_opt} -fno-strict-aliasing -Wall
-        -Wextra -Wno-error -std=c11 ${h264_symbols} ${elf_visibility})
+        -Wextra -Wno-error -std=c11 ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264_api PRIVATE ${h264_defs})
 
     # Generated C: PACKAGE_RECOMP_OPT with RECOMP_FLAGS, and the package directory on the include
     # path. A unit codegen gave a lower level takes it last, so it wins, as RECOMP_UNIT_OPT does.
     add_library(${target}_gen OBJECT ${generated})
     target_include_directories(${target}_gen PRIVATE "${package_dir}" "${root}/src/rt")
-    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${elf_visibility})
+    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_gen PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
     foreach(pair IN LISTS unit_fallbacks)
         string(REGEX MATCH "^(.*)=(-O[0-3sgz]?)$" _ "${pair}")
@@ -1650,6 +1819,8 @@ function(nk_add_title_runtime target package_dir title_id)
         $<TARGET_OBJECTS:${target}_rt> $<TARGET_OBJECTS:${target}_ge>
         $<TARGET_OBJECTS:${target}_atrac> $<TARGET_OBJECTS:${target}_h264>
         $<TARGET_OBJECTS:${target}_h264_api> $<TARGET_OBJECTS:${target}_gen>)
+    # The caller's own sources (android/app adds nk_android_title.c) take the same rule.
+    target_compile_options(${target} PRIVATE ${fp_contract})
     target_link_libraries(${target} PRIVATE SDL3::SDL3 vulkan m)
     if(elf_visibility)
         # The caller's own sources (android/app adds nk_android_title.c) take the same visibility.

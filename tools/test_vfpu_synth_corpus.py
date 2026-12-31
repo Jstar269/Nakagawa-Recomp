@@ -72,9 +72,9 @@ def _jump(word: int) -> int:
 # Derived from spec + iterator parameter sets in vfpu_synth_gen.py, NOT by
 # measuring generate_synthetic_corpus().  This is the denominator guard.
 
-INTENDED_TOTAL = 2742
-INTENDED_FAMILY_COUNTS = {0x18: 144, 0x19: 204, 0x1B: 60, 0x34: 2020, 0x37: 182, 0x3C: 132}
-INTENDED_SIZE_COUNTS = {1: 718, 2: 714, 3: 661, 4: 649}
+INTENDED_TOTAL = 2743
+INTENDED_FAMILY_COUNTS = {0x18: 144, 0x19: 204, 0x1B: 60, 0x34: 2021, 0x37: 182, 0x3C: 132}
+INTENDED_SIZE_COUNTS = {1: 718, 2: 714, 3: 662, 4: 649}
 
 # Family -> sub (3-bit for 0x18/0x19/0x1B/0x3C) -> count
 INTENDED_FAMILY_SUB_COUNTS = {
@@ -85,7 +85,7 @@ INTENDED_FAMILY_SUB_COUNTS = {
 }
 
 # VFPU4 jump (5-bit at 25:21) -> count  (family 0x34)
-INTENDED_VFPU4_JUMP_COUNTS = {0: 480, 1: 100, 2: 20, 3: 240, 16: 180, 17: 180, 18: 180, 19: 180, 20: 180, 21: 280}
+INTENDED_VFPU4_JUMP_COUNTS = {0: 480, 1: 101, 2: 20, 3: 240, 16: 180, 17: 180, 18: 180, 19: 180, 20: 180, 21: 280}
 # VFPU4 jump -> size -> count
 INTENDED_VFPU4_JUMP_SIZE_COUNTS = {
     (0, 1): 120, (0, 2): 120, (0, 3): 120, (0, 4): 120,
@@ -96,7 +96,7 @@ INTENDED_VFPU4_JUMP_SIZE_COUNTS = {
     (18, 1): 45, (18, 2): 45, (18, 3): 45, (18, 4): 45,
     (19, 1): 45, (19, 2): 45, (19, 3): 45, (19, 4): 45,
     (20, 1): 45, (20, 2): 45, (20, 3): 45, (20, 4): 45,
-    (1, 1): 25, (1, 2): 25, (1, 3): 25, (1, 4): 25,
+    (1, 1): 25, (1, 2): 25, (1, 3): 26, (1, 4): 25,
     (2, 1): 5, (2, 2): 5, (2, 3): 5, (2, 4): 5,
 }
 # Family -> size -> count
@@ -104,7 +104,7 @@ INTENDED_FAMILY_SIZE_COUNTS = {
     0x18: {1: 36, 2: 36, 3: 36, 4: 36},
     0x19: {1: 48, 2: 48, 3: 60, 4: 48},
     0x1B: {1: 15, 2: 15, 3: 15, 4: 15},
-    0x34: {1: 505, 2: 505, 3: 505, 4: 505},
+    0x34: {1: 505, 2: 505, 3: 506, 4: 505},
     0x37: {1: 114, 2: 68, 3: 0, 4: 0},
     0x3C: {1: 0, 2: 42, 3: 45, 4: 45},
 }
@@ -185,7 +185,7 @@ class SyntheticCorpusTests(unittest.TestCase):
         # production helpers are poisoned BEFORE vfpu_synth_gen is imported, so it
         # kills both late-bound `import codegen; codegen.vfpu_effect(...)` and
         # early-bound `from codegen import vfpu_effect as _prod_effect; _prod_effect(...)`
-        # even when the filter is currently a semantic no-op because all 2742 words
+        # even when the filter is currently a semantic no-op because all 2743 words
         # are production-emittable.  The invariant is behavioral, not source-text.
         import hashlib
         import subprocess
@@ -193,7 +193,7 @@ class SyntheticCorpusTests(unittest.TestCase):
         import textwrap
         expected = self._corpus
         expected_sha = hashlib.sha256(','.join(f'{w:08x}' for w in expected).encode()).hexdigest()
-        self.assertEqual(len(expected), INTENDED_TOTAL, "total must be spec-derived 2742 (2738+4 for vcrsp fix)")
+        self.assertEqual(len(expected), INTENDED_TOTAL, "total must be spec-derived 2743 (2738, 4 for the vcrsp fix and vus2i.t)")
         fam=Counter(_op6(w) for w in expected)
         for op,exp in INTENDED_FAMILY_COUNTS.items():
             self.assertEqual(fam.get(op,0),exp, f"family 0x{op:02x} must be {exp}")
@@ -350,11 +350,11 @@ class IndependentPrefixImmediateIteratorTests(unittest.TestCase):
     # The canonical anchor + per-category count tests are the protected boundary.
 
 class RawYieldUniquenessTests(unittest.TestCase):
-    """F3: prove raw yields before dedup are collision-free and match 2742.
+    """F3: prove raw yields before dedup are collision-free and match 2743.
 
     generate_synthetic_corpus() does sorted(set(...)), so len(corpus)==len(set(corpus))
     is tautological.  This test counts raw iterator yields before deduplication
-    and asserts raw == unique == 2742.  A mutation where two independent
+    and asserts raw == unique == 2743.  A mutation where two independent
     generator paths collapse onto the same word must fail explicitly as a
     collision, not merely indirectly because final total falls.  No production
     filtering is introduced to implement the census.
@@ -365,8 +365,8 @@ class RawYieldUniquenessTests(unittest.TestCase):
             generate_synthetic_corpus,
         )
         raw = list(iter_synthetic_corpus_raw())
-        self.assertEqual(len(raw), INTENDED_TOTAL, "raw intended positive yields must be 2742")
-        self.assertEqual(len(set(raw)), INTENDED_TOTAL, "unique intended positive words must be 2742")
+        self.assertEqual(len(raw), INTENDED_TOTAL, "raw intended positive yields must be 2743")
+        self.assertEqual(len(set(raw)), INTENDED_TOTAL, "unique intended positive words must be 2743")
         self.assertEqual(len(raw), len(set(raw)), "raw == unique, no collision")
         # Final deterministic sorted output must match sorted(set(raw))
         corpus = generate_synthetic_corpus()
@@ -376,7 +376,7 @@ class RawYieldUniquenessTests(unittest.TestCase):
 class ExhaustiveClassificationTests(unittest.TestCase):
     """F1: exhaustive positive-vs-malformed classification.
 
-    All 2742 intentional positive words must NEVER be classified as malformed.
+    All 2743 intentional positive words must NEVER be classified as malformed.
     All 16 unique malformed corpus words must remain disjoint and in their
     correct historical/illegal buckets.  Specifically pin the three former
     false positives as legitimate positives.  Historical-shape classification
@@ -391,7 +391,7 @@ class ExhaustiveClassificationTests(unittest.TestCase):
             cls = classify_word_production(w)
             if cls.startswith("malformed"):
                 bad.append(f"0x{w:08x} -> {cls}")
-        self.assertEqual(bad, [], "all 2742 positives must not be malformed:\n" + "\n".join(bad[:10]))
+        self.assertEqual(bad, [], "all 2743 positives must not be malformed:\n" + "\n".join(bad[:10]))
         # Pin three former false positives as legitimate positives
         for w in (0xf0a420a8, 0xf0a4a028, 0xf0a4a0a8):
             self.assertIn(w, set(corpus), f"0x{w:08x} must be in positive corpus")
@@ -543,7 +543,7 @@ class FamilySubOpCoverageInvariantsTests(unittest.TestCase):
         for jump, exp in INTENDED_VFPU4_JUMP_COUNTS.items():
             self.assertEqual(cnt_jump.get(jump,0), exp, f"VFPU4 jump {jump} must be {exp}, got {cnt_jump.get(jump,0)}")
         self.assertEqual(sum(cnt_jump.values()), INTENDED_FAMILY_COUNTS[0x34])
-        # Kill VFPU4 denominator inflation: total 2020 exact, each jump exact
+        # Kill VFPU4 denominator inflation: total 2021 exact, each jump exact
 
 class IntendedCoverageContractTests(unittest.TestCase):
     """Explicit independent intended-coverage specification contract.
@@ -604,7 +604,7 @@ class IntendedCoverageContractTests(unittest.TestCase):
         self.assertEqual(cnt1B.get(0,0), 12, "0x1B sub0 must be 12 (balanced substitution would make 24)")
     def test_balanced_vfpu4_redistribution_killed(self):
         cnt_jump=Counter(_jump(w) for w in self.corpus if _op6(w)==0x34)
-        # If vcst (jump3) words were moved to vocp (jump2) preserving total 2020,
+        # If vcst (jump3) words were moved to vocp (jump2) preserving total 2021,
         # jump counts would differ: vcst 240->230, vocp 20->30, but total same.
         self.assertEqual(cnt_jump[3], 240, "vcst jump3 must be 240")
         self.assertEqual(cnt_jump[2], 20, "vocp jump2 must be 20")
@@ -642,11 +642,11 @@ class IntendedCoverageContractTests(unittest.TestCase):
         self.assertIn(EXPECTED_VPFXS, self.cset)
         self.assertIn(EXPECTED_VFIM, self.cset)
     def test_vfpu4_denominator_inflation_killed(self):
-        self.assertEqual(len(self.corpus), INTENDED_TOTAL, "denominator inflation 2020->2220 would make total 2742->2942")
+        self.assertEqual(len(self.corpus), INTENDED_TOTAL, "denominator inflation 2021->2221 would make total 2743->2943")
         fam=Counter(_op6(w) for w in self.corpus)
-        self.assertEqual(fam[0x34], 2020, "VFPU4 inflation would make 0x34 2020->2220")
+        self.assertEqual(fam[0x34], 2021, "VFPU4 inflation would make 0x34 2021->2221")
         cnt_jump=Counter(_jump(w) for w in self.corpus if _op6(w)==0x34)
-        self.assertEqual(sum(cnt_jump.values()), 2020)
+        self.assertEqual(sum(cnt_jump.values()), 2021)
     def test_malformed_injection_killed(self):
         from vfpu_synth_gen import generate_malformed_corpus
         mal=set(generate_malformed_corpus())
@@ -696,7 +696,7 @@ class MalformedNegativeCoverageTests(unittest.TestCase):
             self.assertNotIn(w,self.pos)
     def test_malformed_not_inflating_denominator(self):
         self.assertLess(len(self.neg),100)
-        self.assertEqual(len(self.pos),2742)
+        self.assertEqual(len(self.pos),2743)
     def test_malformed_old_5bit_and_sizebit_separate(self):
         # Keep separate: old 5<<21 subfield bug vs wrong vector-size-bit placement
         from vfpu_synth_gen import _malformed_vfpu12_5bit_field, _malformed_vcrsp_old_size_bit, _encode

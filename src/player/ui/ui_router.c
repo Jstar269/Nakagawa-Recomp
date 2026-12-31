@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "player_ui_nk.h"
+#include "../player_state.h"
 #include "nk_ui_widgets.h"
 #include "nk_ui_text.h"
 
@@ -14,12 +15,14 @@
 typedef struct {
     PlayerUiRoute route;
     NkUiId focus;
+    bool page;  /* the player went to it: opening and leaving it are moves (nk_ui_router_generation) */
 } PlayerUiRouteEntry;
 
 struct NkUiRouter {
     PlayerUiRouteEntry entries[PLAYER_UI_ROUTE_DEPTH_MAX];
     size_t depth;
     NkUiId focus_restore; /* 0: nothing to restore */
+    unsigned generation;  /* moves when the player goes to another page: what a pick's reply must still match */
 };
 
 NkUiRouter *nk_ui_router_create(void) {
@@ -35,21 +38,60 @@ void nk_ui_router_destroy(NkUiRouter *router) {
     free(router);
 }
 
-/* Every route the player draws. A route missing here is refused by replace and
-   push, and its screen can never open (#1281: About was missing). */
+typedef enum {
+    NK_UI_ROUTE_NOT_DRAWN,
+    NK_UI_ROUTE_PAGE,
+    NK_UI_ROUTE_QUESTION  /* lies over the page it is asked on */
+} NkUiRouteKind;
+
+/* What each route is. A route that is not drawn is refused by replace and push, and its screen can
+   never open (#1281: About was missing). A question taken for a page cancels an open file window
+   (#5909: "Tell me when a newer version is out?" was missing). There is no default, so a new route
+   that is not named here stops the build with -Werror. */
+static NkUiRouteKind nk_ui_route_kind(PlayerUiRoute route) {
+    switch (route) {
+        case PLAYER_UI_ROUTE_LIBRARY:
+        case PLAYER_UI_ROUTE_TITLE:
+        case PLAYER_UI_ROUTE_ABOUT:
+        case PLAYER_UI_ROUTE_REMOVE:
+        case PLAYER_UI_ROUTE_SAVES:
+        case PLAYER_UI_ROUTE_STEAM:
+        case PLAYER_UI_ROUTE_STEAM_ART:
+        case PLAYER_UI_ROUTE_QUEUE:
+        case PLAYER_UI_ROUTE_LOVE_ALL:
+        case PLAYER_UI_ROUTE_CHEATS:
+        case PLAYER_UI_ROUTE_ANDROID:
+        case PLAYER_UI_ROUTE_ONLINE_UPDATE:
+            return NK_UI_ROUTE_PAGE;
+        case PLAYER_UI_ROUTE_STOP:
+        case PLAYER_UI_ROUTE_REBUILD:
+        case PLAYER_UI_ROUTE_LEAVE:
+        case PLAYER_UI_ROUTE_ADD_BUILD:
+        case PLAYER_UI_ROUTE_UPDATE_QUESTION:
+            return NK_UI_ROUTE_QUESTION;
+        case PLAYER_UI_ROUTE_SETTINGS:
+            break;
+    }
+    return NK_UI_ROUTE_NOT_DRAWN;
+}
+
 static bool nk_ui_router_known(PlayerUiRoute route) {
-    return route == PLAYER_UI_ROUTE_LIBRARY || route == PLAYER_UI_ROUTE_TITLE ||
-           route == PLAYER_UI_ROUTE_ABOUT || route == PLAYER_UI_ROUTE_REMOVE ||
-           route == PLAYER_UI_ROUTE_STOP || route == PLAYER_UI_ROUTE_REBUILD ||
-           route == PLAYER_UI_ROUTE_SAVES || route == PLAYER_UI_ROUTE_STEAM ||
-           route == PLAYER_UI_ROUTE_QUEUE || route == PLAYER_UI_ROUTE_LOVE_ALL ||
-           route == PLAYER_UI_ROUTE_CHEATS || route == PLAYER_UI_ROUTE_ANDROID;
+    return nk_ui_route_kind(route) != NK_UI_ROUTE_NOT_DRAWN;
+}
+
+/* Neither a question nor its answer goes to another page. */
+bool nk_ui_route_is_question(PlayerUiRoute route) {
+    return nk_ui_route_kind(route) == NK_UI_ROUTE_QUESTION;
 }
 
 bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     if (router == NULL || !nk_ui_router_known(route)) {
         return false;
     }
+    while (nk_ui_router_pop(router)) {
+        /* Each page it leaves counts, a question does not. */
+    }
+    if (router->entries[0].route != route) router->generation++;
     router->entries[0].route = route;
     router->entries[0].focus = 0u;
     router->depth = 1u;
@@ -57,17 +99,27 @@ bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     return true;
 }
 
-bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
+static bool nk_ui_router_open(NkUiRouter *router, PlayerUiRoute route, bool page) {
     PlayerUiRouteEntry *entry;
     if (router == NULL || !nk_ui_router_known(route) || router->depth == 0u ||
         router->depth >= PLAYER_UI_ROUTE_DEPTH_MAX) {
         return false;
     }
     entry = &router->entries[router->depth++];
+    if (page) router->generation++;
     entry->route = route;
     entry->focus = 0u;
+    entry->page = page;
     router->focus_restore = 0u;
     return true;
+}
+
+bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
+    return nk_ui_router_open(router, route, !nk_ui_route_is_question(route));
+}
+
+bool nk_ui_router_push_by_launcher(NkUiRouter *router, PlayerUiRoute route) {
+    return nk_ui_router_open(router, route, false);
 }
 
 bool nk_ui_router_pop(NkUiRouter *router) {
@@ -75,6 +127,7 @@ bool nk_ui_router_pop(NkUiRouter *router) {
         return false;
     }
     --router->depth;
+    if (router->entries[router->depth].page) router->generation++;
     router->focus_restore = router->entries[router->depth - 1u].focus;
     return true;
 }
@@ -90,6 +143,10 @@ bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event) {
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router) {
     return router != NULL && router->depth > 0u
         ? router->entries[router->depth - 1u].route : 0;
+}
+
+unsigned nk_ui_router_generation(const NkUiRouter *router) {
+    return router != NULL ? router->generation : 0u;
 }
 
 size_t nk_ui_router_depth(const NkUiRouter *router) {
@@ -173,12 +230,17 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
     prefs.reduce_motion = display->reduce_motion;
     prefs.high_contrast_focus = display->high_contrast_focus;
     prefs.prompt_style = prompt_style;
+    prefs.confirm_east = display->confirm_east;
     prefs.touch = display->touch;
     nk_ui_set_prefs(ui, &prefs);
 }
 
 bool player_ui_host_is_pc(NkHostKind host) {
     return host != NK_HOST_ANDROID;
+}
+
+bool player_ui_host_offers_recording(NkHostKind host, const char *disc_id) {
+    return player_ui_host_is_pc(host) && disc_id != NULL && disc_id[0] != '\0';
 }
 
 /* One edge in output pixels: a window-point edge times pixel / window, rounded up for a
@@ -204,6 +266,30 @@ NkUiPixelRect player_ui_safe_pixel_rect(int window_w, int window_h, int pixel_w,
     safe.y1 = player_ui_safe_edge(safe_points.y1, window_h, pixel_h, false);
     if (safe.x1 <= safe.x0 || safe.y1 <= safe.y0) return whole;
     return safe;
+}
+
+/* A Deck reports the same form in its dock. Treat a wider workspace as a monitor. */
+bool player_ui_compact(int form, float width_dp, float height_dp) {
+    bool small = width_dp < PLAYER_UI_DESIGN_WIDTH || height_dp < PLAYER_UI_DESIGN_HEIGHT;
+    return form == NK_DEVICE_TV || (form == NK_DEVICE_PHONE_OR_TABLET && small) ||
+           (form == NK_DEVICE_HANDHELD && (small || width_dp <= PLAYER_UI_DESIGN_WIDTH));
+}
+
+/* player_apply_launcher_fullscreen forces compact landscape on and portrait off. */
+bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact) {
+    return w > h && !compact;
+}
+
+int player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+    int system_scale_pct = (int)(viewport->display_scale * 100.0f + 0.5f);
+    viewport->min_logical_w = compact ? 960 : PLAYER_UI_DESIGN_WIDTH;
+    viewport->min_logical_h = compact ? 540 : PLAYER_UI_DESIGN_HEIGHT;
+    if (compact) {
+        float x = viewport->pixel_w / viewport->min_logical_w;
+        float y = viewport->pixel_h / viewport->min_logical_h;
+        viewport->display_scale = x < y ? x : y;
+    }
+    return system_scale_pct;
 }
 
 PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active) {

@@ -23,9 +23,12 @@ Each image gets one tier:
 - ``MODIFIED``: no match, but its disc ID is a known retail disc ID: one the list names (a
   datafile with ``<serial>`` entries), or the disc ID of a verified image in the same
   library. So the image's hashes differ from every listed dump of its disc: a damaged or
-  incomplete dump does that as well as a changed copy (a fan translation, a patch, a trimmed
-  image), and the check can't tell which. Dumping the disc again and checking that is how a
-  user tells.
+  incomplete dump and a changed copy (a fan translation, a patch, a trimmed image) do that, and
+  so does an untouched PlayStation Store copy, which was mastered separately and which the list
+  does not cover. The check can't tell which, so people read "Unlisted copy" (``TIER_LABELS``);
+  ``MODIFIED`` is the name ``library.json``, ``library-build.json`` and the player's
+  ``DISC_CHECK`` output line carry, kept so that saved libraries still read. For a UMD dump,
+  dumping the disc again and checking that is how a user tells.
 - ``UNKNOWN``: neither. The image is not in the list, which means "not shown to be retail",
   never "bad".
 - ``NOT_CHECKED``: no list was found, or the image was not hashed.
@@ -151,6 +154,13 @@ MODIFIED = "MODIFIED"
 UNKNOWN = "UNKNOWN"
 NOT_CHECKED = "NOT_CHECKED"
 TIERS = (VERIFIED_RETAIL, MODIFIED, UNKNOWN, NOT_CHECKED)
+# What the reports print for each tier (docs/COMPATIBILITY.md explains them).
+TIER_LABELS = {
+    VERIFIED_RETAIL: "Verified retail",
+    MODIFIED: "Unlisted copy",
+    UNKNOWN: "Unknown",
+    NOT_CHECKED: "Not checked",
+}
 
 # The format's limits (the module documentation, rules 1 and 5-9; nk_disc_verify.h has the
 # same values). Redump's PSP list of 2026-11-12 is 1,475,779 bytes for 3,546 discs (about 416
@@ -171,6 +181,8 @@ DAT_RELATIVE_PATH = Path("verification") / "redump.dat"
 # tools/stage_runtime_dlls.py; nk_disc_verify.h has the same path).
 BUNDLED_DAT_RELATIVE_PATH = Path("assets") / "redump" / "redump-psp.zip"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# The console a list of PSP discs names in its header (nk_disc_dat_import has the same rule).
+PSP_DAT_NAME = "Sony - PlayStation Portable"
 # Which list a check used.
 LIST_IMPORTED = "imported"
 LIST_BUNDLED = "bundled"
@@ -853,8 +865,12 @@ def imported_dat_path(user_data_root: Path | str) -> Path:
 
 
 def bundled_dat_path(project_root: Path | str = PROJECT_ROOT) -> Path:
-    """The list bundled with the project, in a checkout or a player folder."""
-    return Path(project_root) / BUNDLED_DAT_RELATIVE_PATH
+    """The list bundled with the project, in a checkout or a player folder. A release package holds it once,
+    in its player's folder ``bin/`` beside ``source/`` (#5987)."""
+    root = Path(project_root).absolute()
+    if root.name == "source" and (root.parent / "bin/assets").is_dir():
+        root = root.parent / "bin"
+    return root / BUNDLED_DAT_RELATIVE_PATH
 
 
 def import_dat(source: Path | str, user_data_root: Path | str) -> RedumpDat:
@@ -869,6 +885,9 @@ def import_dat(source: Path | str, user_data_root: Path | str) -> RedumpDat:
     """
     data = _dat_text(_read_file(source))
     dat = parse_dat_bytes(data)
+    if dat.name != PSP_DAT_NAME:   # another console's list has the same form
+        raise DiscVerifyError("This list isn't for the PSP. Choose the Redump list for PSP.",
+                              boundary_code="DISC_DAT_NOT_DATAFILE")
     dat.source = LIST_IMPORTED
     target = imported_dat_path(user_data_root)
     temporary: Path | None = None

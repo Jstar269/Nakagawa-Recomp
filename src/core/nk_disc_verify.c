@@ -7,10 +7,11 @@
 
 #include "nk_disc_verify.h"
 
+#include "nk_shared_helpers.h"
+#ifndef NK_DISC_HASH_ONLY
 #include "nk_json.h"
 #include "nk_platform.h"
 #include "nk_psp_inflate.h"
-#include "nk_shared_helpers.h"
 #include "nk_types.h"
 
 #include <stdarg.h>
@@ -37,6 +38,8 @@ static void verify_status_clear(NkDiscExpandStatus *status) {
         status->message[0] = '\0';
     }
 }
+
+#endif
 
 /* ---- SHA-1 ------------------------------------------------------------- */
 
@@ -176,6 +179,7 @@ uint32_t nk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     return crc32_with_tables(table, crc, data, len);
 }
 
+#ifndef NK_DISC_HASH_ONLY
 /* ---- whole-image hash -------------------------------------------------- */
 
 bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
@@ -209,6 +213,8 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
         fclose(f);
         return verify_fail(status, NK_DISC_INTERNAL, "No memory was free to hash the disc image.");
     }
+    char before[65], after[65];
+    bool stamped = nk_shared_file_stamp(f, before);
     NkSha1 sha1;
     nk_sha1_init(&sha1);
     NkCrc32Tables crc_table;
@@ -238,6 +244,8 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
             break;
         }
     }
+    if (ok && stamped && nk_shared_file_stamp(f, after) && !strcmp(before, after) && (uint64_t)total == done)
+        memcpy(out->stamp, before, sizeof before);
     fclose(f);
     free(buffer);
     /* The file changed size while it was read: the hash is of no one image. */
@@ -391,6 +399,8 @@ static int serial_compare(const void *a, const void *b) {
 void nk_disc_dat_free(NkDiscDat *dat) {
     if (!dat) return;
     free(dat->roms);
+    free(dat->rows);
+    free(dat->row_serials);
     free(dat->serials);
     free(dat->names);
     memset(dat, 0, sizeof(*dat));
@@ -664,6 +674,7 @@ typedef enum {
     KIND_VERSION,
     KIND_DATE,
     KIND_SERIAL,
+    KIND_CATEGORY,
     KIND_ROM
 } DatKind;
 
@@ -695,6 +706,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
     char ids[NK_DISC_DAT_MAX_GAME_SERIALS + 1u][10];
     size_t id_count = 0;
     size_t rom_capacity = 0, serial_capacity = 0, names_capacity = 0;
+    size_t row_capacity = 0, first_rom = 0;
+    char category[64] = "";
     char current_game_name[NK_DISC_DAT_MAX_GAME_NAME + 1] = "";
     uint32_t current_game_offset = 0u;
     bool current_game_pushed = false;
@@ -869,6 +882,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
                 kind = KIND_GAME;
                 game_seen = true;
                 game_serial = false;
+                first_rom = out->rom_count;
+                category[0] = '\0';
                 id_count = 0;
                 current_game_name[0] = '\0';
                 current_game_offset = 0u;
@@ -885,6 +900,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
                 size_t field = (size_t)(kind - KIND_NAME);
                 if (header_fields[field]) return scan_fail_at(status, NK_DISC_DAT_NOT_DATAFILE, k_repeated_field, s, lt);
                 header_fields[field] = true;
+            } else if (parent == KIND_GAME && span_is(name, name_length, "category")) {
+                kind = KIND_CATEGORY;
             } else if (parent == KIND_GAME && span_is(name, name_length, "serial")) {
                 if (game_serial) return scan_fail_at(status, NK_DISC_DAT_NOT_DATAFILE, k_repeated_field, s, lt);
                 kind = KIND_SERIAL;
@@ -942,7 +959,11 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
         }
         /* An element closes: its end tag, or a start tag that ends in "/>". */
         const char *raw = is_end ? field_start : lt;
-        if (kind == KIND_SERIAL) {
+        if (kind == KIND_CATEGORY) {
+            /* Optional metadata never changes which files the reader accepts. */
+            s->examined += (uint64_t)(lt - raw);
+            if (!copy_header_field(raw, lt, category)) category[0] = '\0';
+        } else if (kind == KIND_SERIAL) {
             size_t length = (size_t)(lt - raw);
             if (length > NK_DISC_DAT_MAX_SERIAL_BYTES) {
                 return verify_fail(status, NK_DISC_DAT_NOT_DATAFILE,
@@ -968,6 +989,19 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
             }
         } else if (kind == KIND_GAME) {
             out->games++;
+            if (out->rom_count > first_rom) {
+                if (out->row_count == row_capacity) {
+                    row_capacity = row_capacity ? row_capacity * 2u : 256u;
+                    NkDiscDatGame *rows = realloc(out->rows, row_capacity * sizeof(*rows));
+                    if (!rows) return no_memory(status);
+                    out->rows = rows;
+                }
+                NkDiscDatGame *row = &out->rows[out->row_count++];
+                row->name_offset = current_game_offset;
+                row->first_serial = (uint32_t)out->serial_count;
+                row->serial_count = (uint32_t)id_count;
+                snprintf(row->category, sizeof(row->category), "%s", category);
+            }
             current_game_name[0] = '\0';
             current_game_offset = 0u;
             current_game_pushed = false;
@@ -1046,6 +1080,13 @@ bool nk_disc_dat_parse_counted(const char *text, size_t length, NkDiscDat *out,
     }
     out->rom_count = kept;
     if (out->serial_count > 0) {
+        size_t bytes = out->serial_count * sizeof(out->serials[0]);
+        out->row_serials = malloc(bytes);
+        if (!out->row_serials) {
+            nk_disc_dat_free(out);
+            return no_memory(status);
+        }
+        memcpy(out->row_serials, out->serials, bytes);
         qsort(out->serials, out->serial_count, sizeof(out->serials[0]), serial_compare);
         size_t unique = 0;
         for (size_t i = 0; i < out->serial_count; i++) {
@@ -1397,7 +1438,7 @@ bool nk_disc_dat_import(const char *source, const char *data_root, NkDiscDat *ou
     char *owned = NULL;
     char target[NK_MAX_PATH];
     char dir[NK_MAX_PATH];
-    char tmp[NK_MAX_PATH + 8];
+    char tmp[NK_MAX_PATH + 24];
     NkDiscDat parsed;
     verify_status_clear(status);
     if (out) memset(out, 0, sizeof(*out));
@@ -1412,20 +1453,30 @@ bool nk_disc_dat_import(const char *source, const char *data_root, NkDiscDat *ou
         free(bytes);
         return false;
     }
+    /* A Logiqx file for another console has the same shape as the PSP list. */
+    if (strcmp(parsed.name, "Sony - PlayStation Portable") != 0) {
+        nk_disc_dat_free(&parsed);
+        free(owned);
+        free(bytes);
+        return verify_fail(status, NK_DISC_DAT_NOT_DATAFILE,
+                           "This list isn't for the PSP. Choose the Redump list for PSP.");
+    }
     int n = snprintf(dir, sizeof(dir), "%s%c%s", data_root, nk_platform_path_separator(),
                      NK_DISC_DAT_DIR);
-    int m = snprintf(tmp, sizeof(tmp), "%s.tmp", target);
-    bool ok = n > 0 && (size_t)n < sizeof(dir) && m > 0 && (size_t)m < sizeof(tmp) &&
-              nk_platform_mkdir_p_private(dir);
+    /* Never reuse a partial file or share a writer with another import. */
+    uint64_t nonce;
+    bool ok = n > 0 && (size_t)n < sizeof(dir) && nk_platform_mkdir_p_private(dir) &&
+              nk_platform_random_bytes(&nonce, sizeof(nonce));
     if (ok) {
-        FILE *f = nk_platform_fopen_private(tmp, "wb");
+        snprintf(tmp, sizeof(tmp), "%s.%016llx.tmp", target, (unsigned long long)nonce);
+        FILE *f = nk_platform_fopen_private(tmp, "wbx");
         ok = f != NULL;
         if (ok) {
-            ok = fwrite(text, 1, text_length, f) == text_length;
+            ok = fwrite(text, 1, text_length, f) == text_length && nk_platform_sync_file(f);
             ok = (fclose(f) == 0) && ok;
+            if (ok) ok = nk_rename_utf8(tmp, target) == 0;
+            if (!ok) (void)nk_remove_utf8(tmp);
         }
-        if (ok) ok = nk_rename_utf8(tmp, target) == 0;
-        if (!ok) (void)nk_remove_utf8(tmp);
     }
     free(owned);
     free(bytes);
@@ -1476,6 +1527,24 @@ NkDiscTier nk_disc_classify(const NkDiscDat *dat, const char *disc_id,
     return NK_DISC_TIER_UNKNOWN;
 }
 
+bool nk_disc_dat_has_hash(const NkDiscDat *dat, const char *sha1_hex, const char *crc32_hex) {
+    if (!dat || !sha1_hex) return false;
+    NkDiscDatRom key = {0};
+    Span sha1 = {sha1_hex, sha1_hex + strlen(sha1_hex)};
+    if (parse_hex_bytes(&sha1, key.sha1, 20u) &&
+        bsearch(&key, dat->roms, dat->rom_count, sizeof(*dat->roms), rom_compare)) return true;
+    if (!crc32_hex || !*crc32_hex) return false;
+    Span crc = {crc32_hex, crc32_hex + strlen(crc32_hex)};
+    uint8_t bytes[4];
+    if (!parse_hex_bytes(&crc, bytes, 4u)) return false;
+    uint32_t value = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+                     ((uint32_t)bytes[2] << 8) | bytes[3];
+    for (size_t i = 0; i < dat->rom_count; i++) {
+        if (dat->roms[i].crc32 == value) return true;
+    }
+    return false;
+}
+
 const char *nk_disc_dat_find_game_name(const NkDiscDat *dat, const char *sha1_hex,
                                        const char *crc32_hex, uint64_t size_bytes) {
     if (!dat || !dat->roms || !dat->names || !sha1_hex || !sha1_hex[0]) return NULL;
@@ -1510,9 +1579,10 @@ static void tier_reason(NkDiscTier tier, const char *list, char *out, size_t out
         break;
     case NK_DISC_TIER_MODIFIED:
         snprintf(out, out_size,
-                 "Modified: its disc ID is a retail disc's, but its hashes differ from every "
-                 "dump of it in %s. A damaged dump does that as well as a changed copy (a "
-                 "patch or a fan translation); dump the disc again and check it to tell which.",
+                 "Unlisted copy: its disc ID is a retail disc's, but its hashes differ from every "
+                 "dump of it in %s. The list covers UMDs, not PlayStation Store copies. If this "
+                 "was dumped from a UMD, the dump may be damaged or changed (a patch or a fan "
+                 "translation); dump the disc again and check it.",
                  list);
         break;
     case NK_DISC_TIER_UNKNOWN:
@@ -1593,5 +1663,7 @@ void nk_disc_verification_to_entry(const NkDiscVerification *check, NkGameEntry 
     }
     memcpy(entry->content_sha1, check->digest.sha1, sizeof(entry->content_sha1));
     memcpy(entry->content_crc32, check->digest.crc32, sizeof(entry->content_crc32));
+    memcpy(entry->disc_stamp, check->digest.stamp, sizeof(entry->disc_stamp));
     entry->disc_verification = (uint32_t)check->tier;
 }
+#endif /* !NK_DISC_HASH_ONLY */

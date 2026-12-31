@@ -17,9 +17,8 @@ the maintainer's agents in a landing the maintainer authorized.
 
 Nakagawa Recomp plays PSP games as native programs: a static recompiler translates a game's code to C ahead of time, a
 runtime re-creates the PSP's system software, an interpreter floor runs analyzer-owned code that was not translated,
-and a native player runs the result ([platforms](docs/PLATFORMS.md#support-tiers)). Users bring their own game: the
-repository holds no retail game data and never will. The only games in it are the
-[showcase demos](docs/SHOWCASE.md) the project wrote.
+and a native player runs the result ([platforms](docs/PLATFORMS.md#support-tiers)). Users bring their own game; this
+repository contains no retail game data and never will.
 
 1. Read the contracts for the area you change: [`docs/README.md`](docs/README.md) maps them, and
    [The pieces](docs/CODE_TOUR.md#the-pieces) maps the code. Before changing provenance or publication controls, CI,
@@ -76,7 +75,7 @@ cited section has the rest of the rule.
 - **No lost player data.** No change deletes, overwrites or resets a player's saves, settings or library except by the
   player's own explicit action. A run that can write them uses a disposable data folder or a copy
   (`tools/isolated_run.py`), never a person's real profile, and an agent uninstalls the app or clears its data only on
-  an installation it created for the task ([why](docs/ANDROID_DEVELOPMENT.md#test-on-a-phone)).
+  an installation it created for the task ([why](docs/ANDROID_DEVELOPMENT.md#test-on-a-device)).
 - **No invented identity or origin** (Section 3): no agent-written `Signed-off-by:`, false authorship or hidden origin.
 - **No tags, releases, repository settings or rewritten history** (Section 3): never by a contributor's agent, and by
   one of the maintainer's agents only on the maintainer's explicit approval in the current turn.
@@ -102,9 +101,12 @@ cited section has the rest of the rule.
 - One branch per pull request, named for its topic (`docs/...`, `fix/...`, `lle/...`, `oracle/...`) with a date or issue
   suffix. Leave other people's unmerged work alone.
 - By default, stop and report after a bounded implementation, its tests, or its pull request.
-- Honor existing claims. Open `good first issue` tasks are reserved for contributors. A maintainer's agent takes an
-  unclaimed one only when the maintainer names that specific task in the current turn. For a tracker with several
-  tasks, the maintainer names the individual line.
+- Honor existing claims: an issue with a comment taking it, an assignee or a linked pull request is never taken. Open
+  `good first issue` tasks are reserved for contributors. A maintainer's agent takes an unclaimed one only when the
+  maintainer names that specific task in the current turn. For a tracker with several tasks, the maintainer names the
+  individual line. Exception: from 7 days before a milestone's release date, which is the milestone's due date on
+  GitHub, the maintainer's agents may take an unclaimed one on that milestone without the maintainer naming it. A
+  milestone with no due date has no such window.
 - **Approval.** An approval covers an action only when the maintainer names it, or says yes to a list in the message
   being answered that named it. It covers the actions the maintainer accepted and nothing else. Generic requests to
   finish, ship, publish, integrate or do everything approve nothing and expand no mission authority.
@@ -161,7 +163,8 @@ Only the maintainer's admission adds or removes a public path; you cannot add a 
 that you wrote it (with which AI tool, if any), or give its source project, exact upstream revision and
 GPL-3.0-or-later compatible licence. **Trusted provenance attestation** and **Hygiene and security** stay red until
 admission, which is expected. A new test the [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no
-admission. Before adding or removing a path, or changing a byte-identical import, read
+admission, nor does a new page the [documentation class rule](CONTRIBUTING.md#new-documentation-pages) covers. Before
+adding or removing a path, or changing a byte-identical import, read
 [admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request) and
 [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows).
 
@@ -270,8 +273,7 @@ Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
   and lands on its own. Never rebase or force-push a pushed branch.
 - An author merges `main` only for a real conflict in content that is not generated, or when the maintainer or the
   integrator asks. GitHub's `BEHIND` state, a `CI_DEFINITION_BEHIND` verdict and a conflict confined to generated
-  content (the three provenance controls of Section 4 and what `python tools/regen_all.py --list` names) are no reason
-  to.
+  content (Section 4's three controls and what `python tools/regen_all.py --list` names) are no reason to.
 - Before merging `main`, or resolving a conflict in generated content, read
   [Merging regenerated files](docs/CI.md#merging-regenerated-files): it holds the rules for the merge, and
   [After a merge of `main`](docs/CI.md#after-a-merge-of-main) those for a CI-change approval. Every merge of `main`

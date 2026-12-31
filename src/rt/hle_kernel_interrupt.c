@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the VBLANK handlers (#2146) */
 
 static int hle_debug_thread_log_on(void) {
     static int enabled = -1;
@@ -151,10 +152,7 @@ static uint32_t h_RegisterSubIntr(CpuState *s) {
     /* a0=intno, a1=no, a2=handler, a3=arg. The handler is later called as handler(no, arg)
      * (PSPSDK pspintrman.h and its vsync sample: `void on_vblank(int sub, void *data)`), so
      * the sub-interrupt number is kept with the handler and its arg. */
-    if (A0 == SUBINTR_LINE_GE)
-        return hle_unmodelled_stop("sceKernelRegisterSubIntrHandler",
-                                   "on the GE interrupt (line 25, sub-interrupt %u) is not "
-                                   "delivered by this runtime", A1);
+    if (A0 == SUBINTR_LINE_GE) return ge_subintr(s, 0);
     if (A0 != 30u) return subintr_other_line_result(A0, s_subintr_register_notfound_lines);
     if (A1 >= SR_VBLANK_SUBINTR_COUNT) {
         return A1 < VBLANK_SUBINTR_SYSTEM_END && vblank_subintr_system_held(A1)
@@ -180,7 +178,7 @@ static uint32_t h_RegisterSubIntr(CpuState *s) {
 }
 /* Enable/Disable on a line other than VBLANK: line 70 answers ILLEGAL_INTRCODE (enablesub at
  * f573fe8c), as every line past 66 does for Register and Release. The lines 0 to 66 other than
- * 30 have no delivery state here and their answers are not measured, so the run stops by name. */
+ * 30 have no measured toggle result here, so the run stops by name. */
 static uint32_t subintr_toggle_other_line(const char *api, uint32_t intno, uint32_t no) {
     if (intno >= SUBINTR_LINE_COUNT) return SCE_KERNEL_ERROR_ILLEGAL_INTRCODE;
     return hle_unmodelled_stop(api, "on interrupt line %u (sub-interrupt %u) is not measured",
@@ -220,10 +218,7 @@ static uint32_t h_DisableSubIntr(CpuState *s) {
  * and Release clears the enable state too, so a handler registered again after a Release of
  * an enabled number is not delivered until a fresh Enable ("Released while enabled"). */
 static uint32_t h_ReleaseSubIntr(CpuState *s) {
-    if (A0 == SUBINTR_LINE_GE)
-        return hle_unmodelled_stop("sceKernelReleaseSubIntrHandler",
-                                   "on the GE interrupt (line 25, sub-interrupt %u) is not "
-                                   "delivered by this runtime", A1);
+    if (A0 == SUBINTR_LINE_GE) return ge_subintr(s, 1);
     if (A0 != 30u) return subintr_other_line_result(A0, s_subintr_release_notfound_lines);
     if (A1 >= SR_VBLANK_SUBINTR_COUNT)
         return A1 < VBLANK_SUBINTR_SYSTEM_END ? SCE_KERNEL_ERROR_NOTFOUND_HANDLER
@@ -241,6 +236,9 @@ int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg) {
     *arg = g_vbl[no].arg;
     return 1;
 }
+
+/* Direct save states (state_direct.h): the VBLANK handlers. What is pending is the scheduler's. */
+void hle_interrupt_state_walk(SrStateIo *io) { SR_STATE_FIELD(io, g_vbl); }
 
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's
  * registrations, in their order, and is called from the helper where the run stood. */

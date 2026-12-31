@@ -59,7 +59,19 @@ DEFAULT_CORE_SRCS = [
     "src/rt/perf.c",
     "src/rt/vfpu_interp.c",
     "src/rt/iso_public.c",
-    "src/rt/pgd_unavailable.c",
+    "src/rt/iso_dir_walk.c",
+    "src/rt/iso_mods.c",
+    "src/rt/pgd.c",
+    # The PGD backend's crypto sources (PGD_CRYPTO_SRCS in the Makefile): every runtime links
+    # them, the 32-bit newlib New 3DS build included.
+    "src/core/nk_psp_crypto.c",
+    "src/core/nk_psp_keystore.c",
+    "src/core/nk_psp_builtin_keys.c",
+    "src/core/nk_psp_aes.c",
+    "src/core/nk_psp_sha1.c",
+    "src/core/nk_psp_ec.c",
+    "src/core/nk_psp_kirk.c",
+    "src/core/nk_psp_amctrl.c",
     "src/rt/mpeg.c",
     "src/rt/pgf_public.c",
     "src/rt/savedata.c",
@@ -455,7 +467,7 @@ def verify_narrow_long(compiler: str, flags: list[str], scratch_dir: Path) -> No
 
 
 def get_core_sources(repo_root: Path) -> list[str]:
-    """Return the default 23 portable core files (always the public backends)."""
+    """Return the default 33 portable core files (always the public backends)."""
     del repo_root  # The private-backend alternatives were retired on 2026-10-25.
     return list(DEFAULT_CORE_SRCS)
 
@@ -556,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "files",
         nargs="*",
-        help="Optional specific C files to check (default: all 23 portable core files)",
+        help="Optional specific C files to check (default: all 33 portable core files)",
     )
     parser.add_argument(
         "--shim-dir",

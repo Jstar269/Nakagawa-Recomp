@@ -25,6 +25,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1301,6 +1302,7 @@ static void test_hostile_pbp_package(const char *test_dir) {
     memset(&meta, 0, sizeof(meta));
     assert(nk_iso_inspect(path, &meta) == NK_ERROR_INVALID_ISO);
     assert(strcmp(meta.boundary_code, "PBP_HEADER_TRUNCATED") == 0);
+    assert(strstr(meta.error_message, "Use a complete copy of the file.") != NULL); /* #4886 */
 
     printf("[HOSTILE_TEST] PBP subtest 4: descending section offsets\n"); fflush(stdout);
     snprintf(path, sizeof(path), "%s%cpbp-descending.iso", test_dir, nk_platform_path_separator());
@@ -2509,7 +2511,8 @@ static void test_invalid_utf8_path_is_refused(const char *test_dir) {
     assert(nk_library_load(&lib, valid_path) == NK_OK);
     assert(nk_library_count(&lib) == 1);
     snprintf(bad_path, sizeof(bad_path), "%s%c\xff.json", test_dir, nk_platform_path_separator());
-    assert(nk_library_load(&lib, bad_path) == NK_OK);
+    /* A name the system can't answer for is no empty library: what it holds is unknown. */
+    assert(nk_library_load(&lib, bad_path) == NK_ERROR_IO);
     assert(nk_library_count(&lib) == 0);
     assert(nk_library_save(&lib, bad_path) == NK_ERROR_IO);
     assert(nk_library_save(&lib, NULL) == NK_ERROR_IO);
@@ -2762,6 +2765,7 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
         assert(nk_iso_inspect(device, &meta) == NK_ERROR_INVALID_ISO);
         assert(strcmp(meta.boundary_code, "DISC_PATH_IS_DEVICE") == 0);
         assert(strstr(meta.error_message, "names a Windows device") != NULL);
+        assert(strstr(meta.error_message, "Choose a disc image file instead.") != NULL);
 
         NkIsoExecutableReport report;
         assert(nk_iso_classify_executables(device, &report) == NK_ERROR_INVALID_ISO);
@@ -3096,7 +3100,7 @@ static bool host_file_holds(const char *path, const char *bytes) {
     size_t length = strlen(bytes);
     char buf[64];
     if (length > sizeof(buf) || nk_platform_get_file_size(path) != (int64_t)length) return false;
-    FILE *f = fopen(path, "rb");
+    FILE *f = nk_fopen_utf8(path, "rb");   /* Windows' own fopen ends at 259 characters */
     if (!f) return false;
     size_t got = fread(buf, 1, sizeof(buf), f);
     fclose(f);
@@ -3208,6 +3212,112 @@ static bool stage_stderr_end(int saved, const char *path, const char *needle) {
  * replace them or be replaced by them, so the stager refuses a top-level member stored as
  * EXTRACTED (any case, trailing dots or spaces), and a content root named so, before anything
  * is written. Below the top level the name is an ordinary member. */
+/* An image whose USRDIR holds `below` nested folders "D" ending in the file "F.BIN". */
+static void build_nested_stage_iso_test(const char *path, unsigned below) {
+    const size_t sector_size = 2048;
+    const uint32_t dir = (uint32_t)sector_size;
+    const uint8_t dot[] = { 0 }, dotdot[] = { 1 };
+    const uint32_t file_lba = 22u + below;
+    const size_t image_size = (file_lba + 1u) * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    uint8_t *pvd = image + 16u * sector_size;
+    pvd[0] = 1;
+    memcpy(pvd + 1, "CD001", 5);
+    pvd[6] = 1;
+    write_both_endian_test(pvd + 158, 17);
+    write_both_endian_test(pvd + 166, dir);
+    pvd[181] = 0x02;
+    append_iso_record_test(image + 17u * sector_size, 0, (const uint8_t *)"PSP_GAME", 8, 18, dir, true);
+    size_t used = append_iso_record_test(image + 18u * sector_size, 0, (const uint8_t *)"SYSDIR", 6,
+                                         19, dir, true);
+    append_iso_record_test(image + 18u * sector_size, used, (const uint8_t *)"USRDIR", 6, 21, dir, true);
+    append_iso_record_test(image + 19u * sector_size, 0, (const uint8_t *)"EBOOT.BIN;1", 11, 20, 5, false);
+    memcpy(image + 20u * sector_size, "EBOOT", 5);
+    for (uint32_t level = 0; level <= below; level++) {
+        uint8_t *folder = image + (21u + level) * sector_size;
+        used = append_iso_record_test(folder, 0, dot, 1, 21u + level, dir, true);
+        used = append_iso_record_test(folder, used, dotdot, 1, level ? 20u + level : 18u, dir, true);
+        if (level < below)
+            append_iso_record_test(folder, used, (const uint8_t *)"D", 1, 22u + level, dir, true);
+        else
+            append_iso_record_test(folder, used, (const uint8_t *)"F.BIN;1", 7, file_lba, 4, false);
+    }
+    memcpy(image + file_lba * sector_size, "deep", 4);
+    write_test_file(path, image, image_size);
+    free(image);
+}
+
+typedef struct {
+    const char *iso_path;
+    const char *host_root;
+    NkResult result;
+} NestedStageRun;
+
+static void nested_stage_run(NestedStageRun *run) {
+    static const char *const roots[] = { "." };
+    run->result = nk_iso_extract_game(run->iso_path, run->host_root, roots, 1, NULL, NULL);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI nested_stage_thread(LPVOID data) {
+    nested_stage_run((NestedStageRun *)data);
+    return 0;
+}
+#else
+static void *nested_stage_thread(void *data) {
+    nested_stage_run((NestedStageRun *)data);
+    return NULL;
+}
+#endif
+
+/* The whole-disc copy runs on a worker thread, whose stack is about 1 MB on some hosts. A disc
+ * nested to the walk's limit (16 folders, the root included) stages on half of that; each level
+ * once needed about 80 KB, more than twice this stack in all. One folder more is refused. */
+static void test_iso_stage_deepest_folders_fit_a_small_stack(const char *test_dir) {
+    enum { STACK_BYTES = 512 * 1024 };
+    const char sep = nk_platform_path_separator();
+    char iso_path[700], host_root[700], probe[900];
+    printf("[HOSTILE_TEST] Testing staging of the deepest folders on a small stack...\n");
+    fflush(stdout);
+    for (unsigned below = 15u; below <= 16u; below++) {
+        snprintf(iso_path, sizeof(iso_path), "%s%cstage_nested_%u.iso", test_dir, sep, below);
+        snprintf(host_root, sizeof(host_root), "%s%cstage_nested_%u", test_dir, sep, below);
+        build_nested_stage_iso_test(iso_path, below);
+        NestedStageRun run = { iso_path, host_root, NK_ERROR_GENERIC };
+#if defined(_WIN32) || defined(_WIN64)
+        HANDLE worker = CreateThread(NULL, STACK_BYTES, nested_stage_thread, &run,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        assert(worker != NULL);
+        assert(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(worker);
+#else
+        pthread_attr_t attributes;
+        pthread_t worker;
+        assert(pthread_attr_init(&attributes) == 0);
+        assert(pthread_attr_setstacksize(&attributes, STACK_BYTES) == 0);
+        assert(pthread_create(&worker, &attributes, nested_stage_thread, &run) == 0);
+        assert(pthread_join(worker, NULL) == 0);
+        assert(pthread_attr_destroy(&attributes) == 0);
+#endif
+        remove(iso_path);
+        if (below == 16u) {
+            assert(run.result == NK_ERROR_INVALID_ISO);
+            assert(!nk_platform_dir_exists(host_root));
+            break;
+        }
+        assert(run.result == NK_OK);
+        char below_root[2u * 15u + 1u];
+        for (unsigned level = 0; level < below; level++) {
+            below_root[2u * level] = sep;
+            below_root[2u * level + 1u] = 'D';
+        }
+        below_root[2u * below] = '\0';
+        snprintf(probe, sizeof(probe), "%s%s%cF.BIN", host_root, below_root, sep);
+        assert(host_file_holds(probe, "deep"));
+    }
+}
+
 static void test_iso_stage_refuses_the_extracted_folder(const char *test_dir) {
     printf("[HOSTILE_TEST] ISO staging keeps EXTRACTED for setup's own files (#3621)...\n");
     fflush(stdout);
@@ -3493,37 +3603,128 @@ static void build_stage_data_dir_iso_test(const char *path, const StageDataFile 
     free(image);
 }
 
-/* #3421: the comparison above folds ASCII letter case only. Hosts fold or normalize other
- * bytes by rules of their own (NTFS upper-cases "é" to "É"), so two members that differ there
- * could be written to one host file, the later replacing the earlier. A member name outside
- * ASCII is refused by name before anything is written. */
-static void test_iso_stage_refuses_non_ascii_names(const char *test_dir) {
+/* #3572: hosts fold or normalize bytes outside ASCII by rules of their own (NTFS upper-cases "é"
+ * to "É", APFS treats NFC and NFD alike), so a member with such a name is stored under an ASCII
+ * name made from the disc's bytes, and no two members become one host file. */
+static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
     const char sep = nk_platform_path_separator();
     const char *roots[] = { "DATA" };
-    char host_root[700], probe[800];
+    char host_root[700], probe[1100], iso_path[700], log_path[700];
 
-    /* "É.DAT" and "é.DAT" in UTF-8: one host file on NTFS. Refused, nothing written. */
-    StageDataFile pair[2] = { { "\xC3\x89.DAT;1", "AAAA" }, { "\xC3\xA9.DAT;1", "BBBB" } };
-    stage_data_files(test_dir, "non_ascii_pair", pair, 2, roots, NK_ERROR_INVALID_ISO,
-                     host_root, sizeof(host_root), NULL);
+    static const struct { const char *name, *bytes, *stored; } cases[] = {
+        { "\xC3\x89.DAT;1", "NFC", "%C3%89.DAT" },
+        { "\xC3\xA9.DAT;1", "small", "%C3%A9.DAT" },
+        { "E\xCC\x81.DAT;1", "NFD", "E%CC%81.DAT" },
+        { "\x83" "A.DAT;1", "pair A", "%83%41.DAT" },
+        { "\x83" "a.DAT;1", "pair a", "%83%61.DAT" },   /* not the name above in another case */
+        { "\x95\\.DAT;1", "pair 5c", "%95%5C.DAT" },
+        { "%C3%89.DAT;1", "looks escaped", "%25C3%2589.DAT" },
+        { "%c3%a9.DAT;1", "looks escaped too", "%25c3%25a9.DAT" },
+        { "100%.DAT;1", "plain percent", "100%.DAT" },
+        { "A%41.BIN;1", "plain hex", "A%41.BIN" },
+        { "\x83" "B.XB;1", "archive", "%83%42.XB" },
+        { "PLAIN.DAT;1", "plain", "PLAIN.DAT" },
+    };
+    enum { CASES = sizeof(cases) / sizeof(cases[0]) };
+    StageDataFile files[CASES];
+    for (size_t i = 0; i < CASES; i++) {
+        files[i].name = cases[i].name;
+        files[i].bytes = cases[i].bytes;
+    }
+    size_t planned = 0;
+    stage_data_files(test_dir, "non_ascii", files, CASES, roots, NK_OK, host_root,
+                     sizeof(host_root), &planned);
+    assert(planned == CASES + 1u);
+    for (size_t i = 0; i < CASES; i++) {
+        snprintf(probe, sizeof(probe), "%s%cDATA%c%s", host_root, sep, sep, cases[i].stored);
+        assert(host_file_holds(probe, cases[i].bytes));
+    }
+
+    /* A folder's name is stored by the same rule. */
+    StageDataFile beside = { "PLAIN.DAT;1", "plain" };
+    snprintf(iso_path, sizeof(iso_path), "%s%cnon_ascii_dir.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_non_ascii_dir", test_dir, sep);
+    build_stage_data_dir_iso_test(iso_path, &beside, 1, "\x83\x5C", "inner");
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_OK);
+    snprintf(probe, sizeof(probe), "%s%cDATA%c%%83%%5C%cM.BIN", host_root, sep, sep, sep);
+    assert(host_file_holds(probe, "inner"));
+
+    /* The two rules on a stored name still see it: ASCII letters around the bytes fold, and an
+     * archive's unpack folder is its own. */
+    static const StageDataFile refused[][2] = {
+        { { "a\xC3\x89.DAT;1", "AAAA" }, { "A\xC3\x89.DAT;1", "BBBB" } },
+        { { "\xB1.XB;1", "archive" }, { "\xB1.XB.D;1", "loose" } },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        char tag[40];
+        snprintf(tag, sizeof(tag), "non_ascii_refused_%u", (unsigned)i);
+        stage_data_files(test_dir, tag, refused[i], 2, roots, NK_ERROR_INVALID_ISO, host_root,
+                         sizeof(host_root), NULL);
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* The search for an archive's unpack folder needs the members in the order of their stored
+     * names: these five sort before FOO.XB as stored ("%B1.DAT") and after it as the disc
+     * spells them, which puts them in the middle of the search. */
+    static const StageDataFile sorted[] = {
+        { "FOO.XB;1", "archive" }, { "FOO.XB.D;1", "loose" }, { "\xB1.DAT;1", "1" },
+        { "\xB2.DAT;1", "2" }, { "\xB3.DAT;1", "3" }, { "\xB4.DAT;1", "4" },
+        { "\xB5.DAT;1", "5" },
+    };
+    snprintf(log_path, sizeof(log_path), "%s%cnon_ascii_sorted.log", test_dir, sep);
+    int saved = stage_stderr_begin(log_path);
+    stage_data_files(test_dir, "non_ascii_sorted", sorted, sizeof(sorted) / sizeof(sorted[0]),
+                     roots, NK_ERROR_INVALID_ISO, host_root, sizeof(host_root), NULL);
+    assert(stage_stderr_end(saved, log_path, "[STAGE_XB_FOLDER_COLLISION] DATA/FOO.XB and "
+                            "DATA/FOO.XB.D"));
     assert(!nk_platform_dir_exists(host_root));
 
-    /* One such name alone: whether a host keeps it apart from its ASCII-named siblings is the
-     * host's rule, so it is refused too. */
-    StageDataFile single[2] = { { "CAF\xC3\x89.DAT;1", "AAAA" }, { "CAFE.DAT;1", "BBBB" } };
-    stage_data_files(test_dir, "non_ascii_single", single, 2, roots, NK_ERROR_INVALID_ISO,
-                     host_root, sizeof(host_root), NULL);
-    assert(!nk_platform_dir_exists(host_root));
-
-    /* Control: the same shape in ASCII stages both members. */
-    StageDataFile control[2] = { { "E1.DAT;1", "AAAA" }, { "E2.DAT;1", "BBBB" } };
-    stage_data_files(test_dir, "non_ascii_control", control, 2, roots, NK_OK, host_root,
+    /* 85 such bytes fill a host's 255 characters. One more, or an archive whose ".d" folder no
+     * longer fits, is refused by name with nothing written; a name is never cut. */
+    char most[96], over[96], archive[96];
+    memset(most, 0xB1, 85);
+    memcpy(most + 85, ";1", 3);
+    memset(over, 0xB1, 86);
+    memcpy(over + 86, ";1", 3);
+    memset(archive, 0xB1, 84);   /* 252 stored characters and ".XB" are 255 */
+    memcpy(archive + 84, ".XB;1", 6);
+    StageDataFile longest = { most, "longest" };
+    /* The name fits every host, and the whole path too: over 259 characters it goes to Windows in
+     * the extended form (#6040). */
+    char stored[85 * 3 + 1];
+    for (size_t i = 0; i < 85; i++) memcpy(stored + i * 3u, "%B1", 3);
+    stored[85 * 3] = '\0';
+    snprintf(probe, sizeof(probe), "%s%cstage_non_ascii_longest%cDATA%c%s", test_dir, sep, sep,
+             sep, stored);
+    stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots, NK_OK, host_root,
                      sizeof(host_root), NULL);
-    snprintf(probe, sizeof(probe), "%s%cDATA%cE1.DAT", host_root, sep, sep);
-    assert(host_file_holds(probe, "AAAA"));
-    snprintf(probe, sizeof(probe), "%s%cDATA%cE2.DAT", host_root, sep, sep);
-    assert(host_file_holds(probe, "BBBB"));
-    printf("[HOSTILE_TEST] ISO staging refuses member names outside ASCII by name.\n");
+    assert(host_file_holds(probe, "longest"));
+    const char *const too_long[] = { over, archive };
+    for (size_t i = 0; i < 2; i++) {
+        StageDataFile pair[2] = { { "PLAIN.DAT;1", "plain" }, { too_long[i], "long" } };
+        snprintf(log_path, sizeof(log_path), "%s%cnon_ascii_long.log", test_dir, sep);
+        saved = stage_stderr_begin(log_path);
+        stage_data_files(test_dir, "non_ascii_too_long", pair, 2, roots, NK_ERROR_INVALID_ISO,
+                         host_root, sizeof(host_root), NULL);
+        assert(stage_stderr_end(saved, log_path, "[STAGE_NAME_TOO_LONG] DATA/\\xB1\\xB1"));
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* A path that is too long only because its name is escaped is measured before the first
+     * write, not met halfway. */
+    char deep_root[4000];
+    build_stage_data_iso_test(iso_path, &longest, 1);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_deep", test_dir, sep);
+    size_t used = (size_t)snprintf(deep_root, sizeof(deep_root), "%s", host_root);
+    while (used < 3850u) {
+        used += (size_t)snprintf(deep_root + used, sizeof(deep_root) - used, "%cdddddddddddddddd",
+                                 sep);
+    }
+    assert(nk_iso_extract_game(iso_path, deep_root, roots, 1, NULL, NULL) ==
+           NK_ERROR_PATH_TOO_LONG);
+    assert(!nk_platform_dir_exists(host_root));
+    remove(iso_path);
+    printf("[HOSTILE_TEST] ISO staging stores names outside ASCII under their escaped names.\n");
 }
 
 /* #3422: the player unpacks a staged XB archive "FOO.XB" into the folder "FOO.XB.d" beside it.
@@ -4544,8 +4745,9 @@ int main(void) {
     test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_refuses_the_extracted_folder(hostile_dir);
+    test_iso_stage_deepest_folders_fit_a_small_stack(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
-    test_iso_stage_refuses_non_ascii_names(hostile_dir);
+    test_iso_stage_escapes_non_ascii_names(hostile_dir);
     test_iso_stage_refuses_xb_folder_names(hostile_dir);
     test_iso_stage_never_replaces_an_existing_file(hostile_dir);
 #if defined(_WIN32) || defined(_WIN64)

@@ -25,7 +25,10 @@ body:
     id: commit
     attributes:
       label: Version
-      description: The release you tested (for example `v1.2.3`), or the commit SHA of a source build (`git rev-parse HEAD`).
+      description: |
+        Give the release, such as `v1.2.3`.
+        If you built Nakagawa yourself, give the commit SHA (`git rev-parse HEAD`) and test `main` without changes of your own.
+        If someone asked you to test a pull request, test its newest commit and give its number too.
       placeholder: e.g. v1.2.3 or abc1234
     validations:
       required: true
@@ -61,7 +64,7 @@ body:
         - label: "Step 5: Controller settings open (button mapping and calibration)"
         - label: "Step 6: Add a disc image (PARAM.SFO read in C)"
         - label: "Step 7: Encrypted executables are refused by name (or NOT RUN)"
-        - label: "Step 8: BUILD PACKAGE and prerequisite consent, with a cancel"
+        - label: "Step 8: BUILD GAME and prerequisite consent, with a cancel (or NOT RUN)"
         - label: "Step 9: Play the generated package"
         - label: "Step 10: Error card wording"
         - label: "Step 11: F3 overlay and pause in a running package"

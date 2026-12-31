@@ -1,6 +1,89 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
+#ifdef SR_NULL_HOST
+#include "recomp.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+/* No device or acceptance evidence. A requested window is refused. */
+void gui_init(const char *title) { (void)title; fputs("WINDOW_UNAVAILABLE: no presenter\n", stderr); }
+void gui_shutdown(void) {}
+int gui_on(void) { return 0; }
+int gui_interactive(void) { return 0; }
+int gui_display_refused(void) { return 0; }
+int gui_window_refused(void) { return 1; }
+int gui_dialog_host(void) { return 0; }
+void gui_toast(const char *head, const char *text) {
+    fprintf(stderr, "%s %s\n", head ? head : "", text ? text : "");
+}
+int gui_guest_memory_channel_install(void) { return 0; }
+void gui_pump(void) {}
+int gui_present(uint32_t addr, int fmt, uint32_t stride) {
+    (void)addr; (void)fmt; (void)stride;
+    return 0;
+}
+int gui_present_again(uint32_t addr, int fmt, uint32_t stride) {
+    (void)addr; (void)fmt; (void)stride;
+    return 0;
+}
+void gui_ace_vblank(uint32_t vcount) { (void)vcount; }
+int gui_quit_requested(void) { return 0; }
+int gui_stop_requested(void) { return 0; }
+int gui_pad_present(void) { return 0; }
+uint32_t gui_buttons(void) { return 0; }
+uint32_t gui_consume_button_pulses(void) { return 0; }
+uint32_t gui_pad_pulses_take(void) { return 0; }
+uint64_t gui_input_poll_ns(void) { return 0; }
+int gui_stick_dead_zone(void) { return 0; }
+void gui_analog(uint8_t *x, uint8_t *y) { *x = *y = 128; }
+int gui_headless_acceptance_requested(void) {
+    const char *value = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
+    return value && *value;
+}
+int gui_headless_acceptance_ready(void) { return 0; }
+int gui_headless_acceptance_complete(void) { return 0; }
+uint32_t gui_headless_acceptance_presented_frames(void) { return 0; }
+int gui_pause_presenter(void) { return 0; }
+int gui_pause_busy_reason(void) { return SR_PAUSE_REFUSED_NO_PRESENTER; }
+void gui_pause_enter(void) {}
+SrPauseFrame gui_pause_frame(void) { return SR_PAUSE_FRAME_RESUME; }
+void gui_pause_leave(void) {}
+int gui_running_menu_open(SrPauseSource source) { (void)source; return 0; }
+void gui_running_menu_frame(void) {}
+
+/* The HLE paces a virtual queue when the device reports -1. */
+int sr_audio_init(void) { fputs("audio: no host device\n", stderr); return -1; }
+int sr_audio_is_active(void) { return 0; }
+int sr_audio_queued(int ch) { (void)ch; return -1; }
+int sr_audio_host_pull_frames(void) { return 0; }
+int sr_audio_played_dry(int ch) { (void)ch; return 0; }
+void sr_audio_push(int ch, const int16_t *lr, int n, int l, int r) {
+    (void)ch; (void)lr; (void)n; (void)l; (void)r;
+}
+void sr_audio_push_wide(int ch, const int16_t *lr, const int32_t *wide, int n, int l, int r) {
+    (void)wide; sr_audio_push(ch, lr, n, l, r);
+}
+void sr_audio_push_silence(int ch, int n) { (void)ch; (void)n; }
+int sr_audio_load_silent(void) { return 1; }
+int sr_audio_load_pending_sound(int ch) { (void)ch; return 0; }
+void sr_audio_replace_silent_queue(int ch, int n, int hold) { (void)ch; (void)n; (void)hold; }
+int sr_audio_set_true_peak_limiter(int on) { (void)on; return 0; }
+int sr_audio_true_peak_stats(uint64_t *p, uint64_t *f, uint64_t *l, double *gain) {
+    (void)p; (void)f; (void)l; (void)gain;
+    return 0;
+}
+void sr_audio_set_rate(double rate) { (void)rate; }
+void sr_audio_pause_enter(void) {}
+void sr_audio_pause_leave(void) {}
+int sr_audio_pause_script_ready(void) { return 1; }
+int sr_audio_host_hold(void) { return 0; }
+int sr_audio_host_release(void) { return 0; }
+void sr_audio_dump_stats(void) {}
+void sr_audio_dump_finish(void) {}
+void sr_audio_cleanup(void) {}
+
+#else
 /*
  * The runtime symbols a module and recomp.c reference, for an isolated run, and the input
  * helpers of the harnesses that make one (see harness_stubs.h). Moved here from
@@ -26,6 +109,9 @@ volatile int g_sr_vram_read_pending;
 void sr_ge_vram_read_prepare(uint32_t addr, uint32_t width) { (void)addr; (void)width; }
 void sr_ge_vram_write_prepare(uint32_t addr, uint32_t width) { (void)addr; (void)width; }
 void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)width; }
+/* A translated data-cache writeback tells the GPU renderer; no harness links one. */
+void sr_dcache_line_notify_gpu(uint32_t addr) { (void)addr; }
+void sr_dcache_all_notify_gpu(void) {}
 
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
@@ -98,3 +184,4 @@ int sr_harness_parse_hex32(const char *text, uint32_t *out) {
     *out = (uint32_t)v;
     return 1;
 }
+#endif /* SR_NULL_HOST */

@@ -47,7 +47,8 @@ typedef struct GeSceneRecord {
     uint32_t list_addr;        /* the display list the PRIM belongs to */
     uint32_t cmd_addr;         /* the PRIM command's own address */
     uint64_t prim_index;       /* PRIM commands executed before this one, in list order */
-    uint32_t type;             /* 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites */
+    uint32_t type;             /* 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites,
+                                * 7 goes on with the PRIM before it (this record's vertices only) */
     uint32_t count;            /* vertex references */
     uint32_t vtype;            /* VERTEXTYPE as set */
     uint32_t through;          /* 1: through mode (screen coordinates, no transform) */
@@ -57,7 +58,7 @@ typedef struct GeSceneRecord {
     uint32_t vertex_addr;      /* guest address of vertex 0 (BASE applied) */
     uint32_t vertex_stride;    /* bytes per vertex, morph targets included */
     uint32_t vertex_span;      /* vertices from vertex_addr the PRIM reads: count, or the largest
-                                * index + 1 (0xFFFFFFFF for index 0xFFFFFFFF, which saturates) */
+                                * index + 1 */
     uint32_t index_addr;       /* guest address of the first index; 0 without indices */
     uint32_t index_bytes;      /* bytes of indices the PRIM reads; 0 without indices */
     const GeState *ge;         /* the state the PRIM draws with; valid only during the callback */

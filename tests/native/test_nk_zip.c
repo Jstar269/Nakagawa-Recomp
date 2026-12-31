@@ -7,6 +7,10 @@
  * written. The hostile archives are built here byte by byte, since the writer
  * refuses to make them. */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1     /* symlink(), which -std=c99 leaves out */
+#endif
+
 #include "nk_platform.h"
 #include "nk_zip.h"
 #include "native_test_isolation.h"
@@ -15,6 +19,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -257,6 +267,27 @@ static bool folder_is_empty(const char *path) {
     return nk_platform_list_dir(path, folder_is_empty_cb, &empty) && empty;
 }
 
+static bool stop_at_confirmation(void *ctx, uint64_t bytes) {
+    unsigned *calls = (unsigned *)ctx;
+    (void)bytes;
+    return ++*calls < 2u;
+}
+
+static void test_empty_entry_can_stop_confirmation(const char *root) {
+    char folder[1024], zip[1024], empty[1024];
+    NkZipError err;
+    unsigned calls = 0u;
+    const NkZipWatch watch = {stop_at_confirmation, &calls};
+    path_join(folder, sizeof(folder), root, "confirm-empty");
+    path_join(empty, sizeof(empty), folder, "empty");
+    path_join(zip, sizeof(zip), root, "confirm-empty.zip");
+    CHECK(nk_platform_mkdir_p(empty), "make an empty confirmation entry");
+    CHECK(nk_zip_write_watched(folder, NULL, 0u, zip, 0x5964u, 0x7a00u, NULL,
+                               NULL, NULL, &watch, &err) == NK_ZIP_ERR_STOPPED && calls == 2u,
+          "cancel is seen before confirming an empty folder");
+    CHECK(!nk_platform_file_exists(zip), "stopped confirmation leaves no archive");
+}
+
 /* ---- Tests ---- */
 
 static void test_round_trip(const char *root) {
@@ -344,6 +375,199 @@ static void test_round_trip(const char *root) {
     printf("PASS: nk_zip round trip keeps every name, byte and folder\n");
 }
 
+static void set_time(const char *path, NkFileWriteTime when) {
+    FILE *f = nk_fopen_utf8(path, "rb+");
+    CHECK(f && nk_platform_set_file_write_time(f, when) && fclose(f) == 0, "a file gets a time");
+}
+
+static bool time_is(const char *path, NkFileWriteTime when) {
+    NkFileWriteTime got = {0};
+    FILE *f = nk_platform_open_regular_file(path);
+    bool ok = f && nk_platform_file_write_time(f, &got);
+    if (f) fclose(f);
+    return ok && got.seconds == when.seconds && got.nanoseconds == when.nanoseconds;
+}
+
+/* #5626: every restored save got the time of the restore, so a game's list showed the wrong
+   dates and could open on an old save. */
+static void test_write_times(const char *root) {
+    static uint8_t zip_bytes[4096];
+    static const uint8_t ntfs[4] = {0x0Au, 0x00u, 0x20u, 0x00u};
+    const NkFileWriteTime older = {1600000000, 0u}, newer = {1700000501, 123456700u};
+    const char *const names[] = {"PSP/SAVEDATA/A/PARAM.SFO", "PSP/SAVEDATA/B/PARAM.SFO"};
+    char tree[1024], zip[1024], out[1024], path[1024];
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    size_t size, blocks = 0;
+    path_join(tree, sizeof(tree), root, "times");
+    path_join(zip, sizeof(zip), root, "times.zip");
+    path_join(out, sizeof(out), root, "times-out");
+    for (size_t i = 0; i < 2u; ++i) {
+        path_join(path, sizeof(path), tree, names[i]);
+        write_file(path, "PSF", 3);
+        set_time(path, i == 0u ? older : newer);
+    }
+    CHECK(nk_zip_write_folder(tree, zip, 0x5964u, 0u, NULL, NULL, &err) == NK_ZIP_OK,
+          "two saves with their own times are written");
+    CHECK(nk_platform_mkdir_p(out), "an output folder");
+    CHECK(nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              nk_zip_reader_extract(reader, out, &err) == NK_ZIP_OK, "they extract");
+    nk_zip_reader_close(reader);
+    path_join(path, sizeof(path), out, names[0]);
+    CHECK(time_is(path, older), "the older save keeps its time");
+    path_join(path, sizeof(path), out, names[1]);
+    CHECK(time_is(path, newer), "the newer save keeps its time");
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Setting the time flushes the file, and a flush that fails (a full disk) drops the bytes. The
+       extraction must still fail, not leave a cut-off save. */
+    {
+        struct rlimit before = {0}, none;
+        NkZipStatus status;
+        path_join(path, sizeof(path), root, "times-full");
+        reader = NULL;
+        const bool ready = nk_platform_mkdir_p(path) &&
+            nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+            getrlimit(RLIMIT_FSIZE, &before) == 0;
+        CHECK(ready, "the archive opens again and the file size limit is read");
+        if (!ready) {   /* without the old limit, setting one would cut every later write for good */
+            nk_zip_reader_close(reader);
+            return;
+        }
+        void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        none = before;
+        none.rlim_cur = 0;
+        (void)setrlimit(RLIMIT_FSIZE, &none);
+        status = nk_zip_reader_extract(reader, path, &err);
+        (void)setrlimit(RLIMIT_FSIZE, &before);
+        (void)signal(SIGXFSZ, handler);
+        CHECK(status == NK_ZIP_ERR_IO, "a write lost while the time is set fails the extraction");
+        nk_zip_reader_close(reader);
+    }
+#endif
+
+    /* The times are read as untrusted input: a time block that claims more than its field holds
+       and a field cut to nothing leave the file without a kept time, and it still extracts. */
+    size = read_file(zip, zip_bytes, sizeof(zip_bytes));
+    CHECK(size != (size_t)-1 && size > 4u, "the archive is read");
+    for (size_t at = 0; size != (size_t)-1 && at + 36u <= size; ++at) {
+        if (memcmp(zip_bytes + at, ntfs, sizeof(ntfs)) != 0) continue;
+        if (blocks++ == 0u) zip_bytes[at + 10] = 0xFFu;           /* longer than the field */
+        else memset(zip_bytes + at + 12, 0, 24);                   /* no time */
+    }
+    CHECK(blocks == 2u, "each file has one time block");
+    path_join(zip, sizeof(zip), root, "times-bad.zip");
+    path_join(out, sizeof(out), root, "times-bad-out");
+    write_file(zip, zip_bytes, size);
+    CHECK(nk_platform_mkdir_p(out), "an output folder");
+    reader = NULL;
+    CHECK(nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              nk_zip_reader_extract(reader, out, &err) == NK_ZIP_OK,
+          "an archive without usable times extracts");
+    nk_zip_reader_close(reader);
+    for (size_t i = 0; i < 2u; ++i) {
+        path_join(path, sizeof(path), out, names[i]);
+        CHECK(file_equals(path, "PSF", 3) && !time_is(path, i == 0u ? older : newer),
+              "a file without a kept time has the time of the restore");
+    }
+    printf("PASS: nk_zip keeps each file's own write time\n");
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* The archive's list of files has their times in it (#5626). A write of it that fails is still told as
+   the archive's own failure, which a removal asks about (#5807), not as one of a save's. */
+static void test_a_failed_file_list_is_the_archives(const char *root) {
+    char save[1024], zip[1024], name[32];
+    NkZipWriter *w = NULL;
+    NkZipError err;
+    struct rlimit before, less;
+    path_join(save, sizeof(save), root, "list-save.bin");
+    path_join(zip, sizeof(zip), root, "list.zip");
+    write_file(save, "S", 1);
+    CHECK(nk_zip_writer_open(&w, zip, 0x5964u, 0u, &err) == NK_ZIP_OK, "the writer opens");
+    for (unsigned i = 0; i < 400u; ++i) {
+        snprintf(name, sizeof(name), "F%05u", i);
+        CHECK(nk_zip_writer_add_file(w, name, save, &err) == NK_ZIP_OK, "a save goes in");
+    }
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    CHECK(getrlimit(RLIMIT_FSIZE, &before) == 0, "the limit is read");
+    less = before;
+    /* Room for what the stream still holds of the saves, and for a part of the list. */
+    less.rlim_cur = (rlim_t)nk_platform_get_file_size(zip) + 16384u;
+    (void)setrlimit(RLIMIT_FSIZE, &less);
+    const NkZipStatus status = nk_zip_writer_finish(w, &err);
+    (void)setrlimit(RLIMIT_FSIZE, &before);
+    (void)signal(SIGXFSZ, handler);
+    CHECK(status == NK_ZIP_ERR_IO && err.output != NK_ZIP_OUTPUT_OK && err.entry[0] == 'F',
+          "a list that can't be written is the archive's own failure");
+}
+#endif
+
+/* A write that failed before the sync leaves only the stream's error flag, which the sync must not
+   pass over, on Windows too (#5626 review). Reading a file opened for writing sets that flag. */
+static void test_sync_reports_an_earlier_error(const char *root) {
+    char path[1024];
+    path_join(path, sizeof(path), root, "sync-error.bin");
+    FILE *f = nk_fopen_utf8(path, "wb");
+    CHECK(f && fputc('x', f) == 'x' && nk_platform_sync_file(f), "a written file syncs");
+    CHECK(f && fgetc(f) == EOF && ferror(f), "the stream has an error");
+    CHECK(f && !nk_platform_sync_file(f), "a stream with an error does not sync");
+    if (f) fclose(f);
+}
+
+/* An archive's comment comes back as it was written, and changes neither its entries nor the digest
+   of them. One that is too long is not written, and one that isn't text reads as none. */
+static void test_comment(const char *root) {
+    char tree[1024], zip[1024], path[1024], *longest;
+    const char *const units[] = {"SAVE/A.BIN"};
+    uint8_t before[32], after[32];
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    size_t entries = 0;
+    path_join(tree, sizeof(tree), root, "comment");
+    path_join(zip, sizeof(zip), root, "comment.zip");
+    path_join(path, sizeof(path), tree, "SAVE/A.BIN");
+    write_file(path, "a save", 6);
+    CHECK(nk_zip_write_paths(tree, units, 1u, zip, 0u, 0u, &entries, NULL, &err) == NK_ZIP_OK &&
+              nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK, "an archive without a comment");
+    CHECK(strcmp(nk_zip_reader_comment(reader), "") == 0, "no comment reads as \"\"");
+    CHECK(reader && nk_zip_reader_digest(reader, before, &err) == NK_ZIP_OK, "its digest");
+    nk_zip_reader_close(reader);
+    reader = NULL;
+    CHECK(nk_zip_write_watched(tree, units, 1u, zip, 0u, 0u, "what this is\n", &entries, NULL, NULL,
+                               &err) == NK_ZIP_OK && entries == 2u &&
+              nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK, "an archive with a comment");
+    CHECK(strcmp(nk_zip_reader_comment(reader), "what this is\n") == 0, "the comment comes back");
+    CHECK(reader && nk_zip_reader_verify(reader, &err) == NK_ZIP_OK &&
+              nk_zip_reader_digest(reader, after, &err) == NK_ZIP_OK &&
+              memcmp(before, after, sizeof(before)) == 0, "the digest is of the entries alone");
+    nk_zip_reader_close(reader);
+    reader = NULL;
+
+    longest = (char *)calloc(NK_ZIP_MAX_COMMENT + 2u, 1u);
+    if (!longest) exit(1);
+    memset(longest, 'c', NK_ZIP_MAX_COMMENT);
+    CHECK(nk_zip_write_watched(tree, units, 1u, zip, 0u, 0u, longest, NULL, NULL, NULL, &err) ==
+              NK_ZIP_OK && nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              strcmp(nk_zip_reader_comment(reader), longest) == 0, "the longest comment");
+    nk_zip_reader_close(reader);
+    reader = NULL;
+    longest[NK_ZIP_MAX_COMMENT] = 'c';
+    CHECK(remove(zip) == 0 &&
+              nk_zip_write_watched(tree, units, 1u, zip, 0u, 0u, longest, NULL, NULL, NULL, &err) ==
+                  NK_ZIP_ERR_ARGUMENT && nk_platform_path_missing(zip), "a longer one is refused");
+    free(longest);
+    {
+        TItem items[] = {{"A.BIN", 0u, "a save", 6u, NULL, 0u, NULL, 0u}};
+        static TZip z;
+        tzip_build_ex(&z, items, 1u, "ab", false);
+        z.buf[z.size - 2u] = 0u;
+        CHECK(nk_zip_reader_open_memory(&reader, z.buf, z.size, &err) == NK_ZIP_OK &&
+                  strcmp(nk_zip_reader_comment(reader), "") == 0, "a comment that isn't text");
+        nk_zip_reader_close(reader);
+    }
+}
+
 static void test_writer_refusals(const char *root) {
     char zip[1024];
     NkZipWriter *w = NULL;
@@ -377,6 +601,29 @@ static void test_writer_refusals(const char *root) {
     }
     nk_zip_writer_discard(w);
     CHECK(!nk_platform_file_exists(zip), "discard deletes the partial file");
+
+    /* A ZIP_IO about the archive's own file is told from one about a file that goes into it
+       (#5807), also by the calls after it. */
+    {
+        char missing[1024];
+        char inside[1100];
+        path_join(missing, sizeof(missing), root, "not-there");
+        path_join(inside, sizeof(inside), missing, "out.zip");
+        CHECK(nk_zip_writer_open(&w, inside, 0u, 0u, &err) == NK_ZIP_ERR_IO && w == NULL &&
+                  err.output == NK_ZIP_OUTPUT_FAILED,
+              "an archive that cannot be made is the writer's own failure");
+        CHECK(nk_zip_writer_open(&w, zip, 0u, 0u, &err) == NK_ZIP_OK &&
+                  err.output == NK_ZIP_OUTPUT_OK, "writer opens a fourth time");
+        CHECK(nk_zip_writer_add_file(w, "SAVE.BIN", missing, &err) == NK_ZIP_ERR_IO &&
+                  err.output == NK_ZIP_OUTPUT_OK,
+              "a file that cannot be read is not");
+        CHECK(err.os_error != 0, "a refused input carries the host error");
+        const int first_os_error = err.os_error;
+        err.output = NK_ZIP_OUTPUT_FULL;
+        CHECK(nk_zip_writer_finish(w, &err) == NK_ZIP_ERR_IO && err.output == NK_ZIP_OUTPUT_OK &&
+                  err.os_error == first_os_error,
+              "finish repeats whose failure it was");
+    }
     printf("PASS: nk_zip writer refuses what the reader would refuse\n");
 }
 
@@ -1053,18 +1300,221 @@ static void test_nested_local_headers(const char *root) {
     }
 }
 
+/* ---- Chosen paths: one listing for the paths of a folder ---- */
+
+#define MANY_FILES 300u
+
+typedef struct {
+    char names[MANY_FILES + 2u][40];
+    const char *paths[MANY_FILES + 2u];
+    size_t count;
+} ManyPaths;
+
+static void many_add(ManyPaths *many, const char *tree, const char *name) {
+    char path[1024];
+    snprintf(many->names[many->count], sizeof(many->names[0]), "%s", name);
+    many->paths[many->count] = many->names[many->count];
+    path_join(path, sizeof(path), tree, name);
+    write_file(path, name, strlen(name));
+    ++many->count;
+}
+
+typedef struct {
+    const char *path;       /* written at the first question, after the first listing */
+    bool written;
+} LateFile;
+
+static bool write_late_file(void *ctx, uint64_t bytes) {
+    LateFile *late = (LateFile *)ctx;
+    (void)bytes;
+    if (!late->written) write_file(late->path, "late", 4);
+    late->written = true;
+    return true;
+}
+
+typedef struct {
+    const char *from, *to;
+    unsigned chunks;        /* reads of the writing walk still to come */
+    bool renamed;
+} Respell;
+
+static bool respell_after_writing(void *ctx, uint64_t bytes) {
+    Respell *respell = (Respell *)ctx;
+    if (bytes != 0u && respell->chunks > 0u && --respell->chunks == 0u) {
+        respell->renamed = nk_rename_utf8(respell->from, respell->to) == 0;
+    }
+    return true;
+}
+
+/* A backup of a program that writes many files into its own folder chooses each of them. The
+   folder is listed once for the walk, not once for each, and the archive and digest are those of
+   the walk of the whole folder, which this listing has no part in. */
+static void test_many_paths_of_one_folder(const char *root) {
+    static ManyPaths many;
+    static uint8_t chosen[1u << 20], whole[1u << 20];
+    char tree[1024], zip[1024], all[1024], late[1024], name[40];
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    uint8_t digest[32], want[32], read_back[32];
+    size_t entries = 0, measured = 0, a, b;
+    uint64_t bytes = 0;
+
+    many.count = 0u;
+    path_join(tree, sizeof(tree), root, "many");
+    path_join(zip, sizeof(zip), root, "many.zip");
+    path_join(all, sizeof(all), root, "many-whole.zip");
+    for (unsigned i = 0; i < MANY_FILES; ++i) {
+        snprintf(name, sizeof(name), "PSP/GAME/COOL/f%03u.sav", i);
+        many_add(&many, tree, name);
+    }
+    path_join(late, sizeof(late), tree, "PSP/GAME/COOL/sub/x.sav");
+    write_file(late, "x", 1);
+    many.paths[many.count++] = "PSP/GAME/COOL/sub";
+
+    CHECK(nk_zip_write_paths(tree, many.paths, many.count, zip, 0u, 0u, &entries, NULL, &err) ==
+                  NK_ZIP_OK &&
+              nk_zip_write_folder(tree, all, 0u, 0u, NULL, NULL, &err) == NK_ZIP_OK,
+          "the chosen paths and the whole folder are written");
+    CHECK(entries == MANY_FILES + 5u, "each file, the folders above them and the folder below");
+    a = read_file(zip, chosen, sizeof(chosen));
+    b = read_file(all, whole, sizeof(whole));
+    CHECK(a == b && a != (size_t)-1 && a < sizeof(chosen) && memcmp(chosen, whole, a) == 0,
+          "the archive of the chosen paths has the bytes of the folder's");
+    CHECK(nk_zip_paths_digest(tree, many.paths, many.count, digest, &err) == NK_ZIP_OK &&
+              nk_zip_folder_digest(tree, want, &err) == NK_ZIP_OK &&
+              nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              nk_zip_reader_digest(reader, read_back, &err) == NK_ZIP_OK &&
+              memcmp(digest, want, sizeof(want)) == 0 && memcmp(digest, read_back, sizeof(want)) == 0,
+          "and its digest");
+    nk_zip_reader_close(reader);
+    CHECK(nk_zip_measure_paths(tree, many.paths, many.count, &measured, &bytes, NULL, &err) ==
+                  NK_ZIP_OK && measured == entries,
+          "the measure counts the same entries");
+
+    /* A file that appears after the folder was listed is not in the listing the walk holds: one
+       listing for each path would find it. The next walk lists the folder again. */
+    path_join(late, sizeof(late), tree, "PSP/GAME/COOL/late.sav");
+    many.paths[many.count] = "PSP/GAME/COOL/late.sav";
+    {
+        LateFile file = {late, false};
+        const NkZipWatch watch = {write_late_file, &file};
+        CHECK(nk_zip_measure_paths(tree, many.paths, many.count + 1u, NULL, NULL, &watch, &err) ==
+                      NK_ZIP_ERR_ARGUMENT && strcmp(err.entry, "PSP/GAME/COOL/late.sav") == 0,
+              "one listing serves the paths of a folder");
+    }
+    CHECK(nk_zip_measure_paths(tree, many.paths, many.count + 1u, NULL, NULL, NULL, &err) ==
+              NK_ZIP_OK, "the next walk lists it again");
+
+    /* The second look after writing has its own listing: a name spelled another way since the
+       first one is not the chosen path, though a case-insensitive disk still opens it. */
+    {
+        char from[1024], to[1024];
+        path_join(from, sizeof(from), tree, "PSP/GAME/COOL/f000.sav");
+        path_join(to, sizeof(to), tree, "PSP/GAME/COOL/F000.SAV");
+        Respell respell = {from, to, 2u, false};
+        const NkZipWatch watch = {respell_after_writing, &respell};
+        CHECK(nk_zip_write_watched(tree, many.paths, 2u, zip, 0u, 0u, NULL, NULL, NULL, &watch,
+                                   &err) == NK_ZIP_ERR_ARGUMENT && respell.renamed &&
+                  strcmp(err.entry, "PSP/GAME/COOL/f000.sav") == 0,
+              "the second look lists the folder again");
+    }
+    printf("PASS: nk_zip holds one folder listing for one walk of its chosen paths\n");
+}
+
+/* A held listing answers only for its own folder, never for one above, below or beside it. */
+static void test_each_folder_has_its_own_listing(const char *root) {
+    char tree[1024], zip[1024], all[1024], path[1024];
+    static uint8_t chosen[4096], whole[4096];
+    const char *const files[] = {"A/Save.bin", "A/sub/Save.bin", "A/z.bin", "B/save.bin", "top.bin"};
+    const char *const wrong[][2] = {{"A/Save.bin", "B/Save.bin"},        /* beside */
+                                    {"A/sub/Save.bin", "A/z.bin/x"},     /* below a file */
+                                    {"A/z.bin", "A/sub/z.bin"},          /* below */
+                                    {"A/sub/Save.bin", "A/sub/z.bin"},   /* same folder */
+                                    {"A/z.bin", "z.bin"}};               /* above */
+    NkZipError err;
+    size_t a, b;
+    path_join(tree, sizeof(tree), root, "folders");
+    path_join(zip, sizeof(zip), root, "folders.zip");
+    path_join(all, sizeof(all), root, "folders-whole.zip");
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        path_join(path, sizeof(path), tree, files[i]);
+        write_file(path, files[i], strlen(files[i]));
+    }
+    CHECK(nk_zip_write_paths(tree, files, 5u, zip, 0u, 0u, NULL, NULL, &err) == NK_ZIP_OK &&
+              nk_zip_write_folder(tree, all, 0u, 0u, NULL, NULL, &err) == NK_ZIP_OK,
+          "paths that leave a folder and come back to it");
+    a = read_file(zip, chosen, sizeof(chosen));
+    b = read_file(all, whole, sizeof(whole));
+    CHECK(a == b && a != (size_t)-1 && a < sizeof(chosen) && memcmp(chosen, whole, a) == 0,
+          "they have the bytes of the folder's archive");
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); ++i) {
+        const NkZipStatus status = nk_zip_measure_paths(tree, wrong[i], 2u, NULL, NULL, NULL, &err);
+        /* "A/z.bin/x": its folder is a file, which no listing reads. */
+        CHECK(status == (i == 1u ? NK_ZIP_ERR_IO : NK_ZIP_ERR_ARGUMENT) &&
+                  strcmp(err.entry, wrong[i][1]) == 0, wrong[i][1]);
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        const char *const linked[] = {"A/Save.bin", "A/link.bin"};
+        path_join(path, sizeof(path), tree, "A/link.bin");
+        CHECK(symlink("Save.bin", path) == 0, "a link beside a file");
+        CHECK(nk_zip_measure_paths(tree, linked, 2u, NULL, NULL, NULL, &err) ==
+                  NK_ZIP_ERR_LEFT_OUT && strcmp(err.entry, "A/link.bin") == 0,
+              "a held listing has no link in it");
+    }
+#endif
+    printf("PASS: nk_zip asks each folder's own listing for its chosen paths\n");
+}
+
+/* The count itself, from the listing seam. */
+static void test_listings_are_counted(const char *root) {
+    static ManyPaths many;
+    char tree[1024], zip[1024], name[40];
+    NkZipError err;
+    uint8_t digest[32];
+    many.count = 0u;
+    path_join(tree, sizeof(tree), root, "counted");
+    path_join(zip, sizeof(zip), root, "counted.zip");
+    for (unsigned i = 0; i < MANY_FILES; ++i) {
+        snprintf(name, sizeof(name), "PSP/GAME/COOL/f%03u.sav", i);
+        many_add(&many, tree, name);
+    }
+    nk_zip_test_fail(NK_ZIP_SEAM_LIST_FAIL, 0u);
+    CHECK(nk_zip_measure_paths(tree, many.paths, many.count, NULL, NULL, NULL, &err) == NK_ZIP_OK &&
+              nk_zip_test_calls(NK_ZIP_SEAM_LIST_FAIL) == 1u, "the measure lists the folder once");
+    nk_zip_test_fail(NK_ZIP_SEAM_LIST_FAIL, 0u);
+    CHECK(nk_zip_paths_digest(tree, many.paths, many.count, digest, &err) == NK_ZIP_OK &&
+              nk_zip_test_calls(NK_ZIP_SEAM_LIST_FAIL) == 1u, "the digest lists it once");
+    nk_zip_test_fail(NK_ZIP_SEAM_LIST_FAIL, 0u);
+    CHECK(nk_zip_write_paths(tree, many.paths, many.count, zip, 0u, 0u, NULL, NULL, &err) ==
+                  NK_ZIP_OK && nk_zip_test_calls(NK_ZIP_SEAM_LIST_FAIL) == 2u,
+          "a backup lists it once to write and once to look again");
+    nk_zip_test_reset();
+    printf("PASS: nk_zip lists a folder of %u chosen files once for each walk\n", MANY_FILES);
+}
+
 int main(void) {
     char root[1024];
     native_test_create_root("nk_zip");
     snprintf(root, sizeof(root), "%s", native_test_get_root());
     test_status_words();
     test_round_trip(root);
+    test_write_times(root);
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_a_failed_file_list_is_the_archives(root);
+#endif
+    test_sync_reports_an_earlier_error(root);
+    test_empty_entry_can_stop_confirmation(root);
+    test_comment(root);
     test_writer_refusals(root);
     test_name_refusals();
     test_duplicate_refusals();
     test_structure_refusals(root);
     test_read_options();
     test_folder_state(root);
+    test_many_paths_of_one_folder(root);
+    test_each_folder_has_its_own_listing(root);
+    test_listings_are_counted(root);
     test_nested_local_headers(root);
     if (g_failures) {
         fprintf(stderr, "%d of %d nk_zip checks failed\n", g_failures, g_checks);

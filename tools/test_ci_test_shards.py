@@ -173,6 +173,28 @@ def _loader_drift(module: str, units: Sequence[str], folder: Path) -> list[str]:
     return problems
 
 
+#: The slowest planned shard over the fastest. The suite has hundreds of small units, so a plan
+#: from current weights is even to well under 1 %; it is uneven only when one unit outweighs a shard.
+MAX_PLANNED_SPREAD = 1.05
+#: The longest shard the job may plan, in seconds of a hosted runner.
+MAX_PLANNED_SHARD_SECONDS = 900.0
+
+
+def _plan_problems(units: Sequence[str], data: ci_test_shards.WeightData, num_shards: int) -> list[str]:
+    """Why ``num_shards`` shards of ``units`` would leave runners idle or take too long."""
+    loads = ci_test_shards.plan_shards(units, data, num_shards).loads
+    problems = []
+    if max(loads) > min(loads) * MAX_PLANNED_SPREAD:
+        heaviest = max(units, key=lambda unit: data.weights.get(unit, data.default_seconds))
+        problems.append(f"{num_shards} shards plan from {min(loads):.0f} to {max(loads):.0f} s; the heaviest unit is "
+                        f"{heaviest}: refresh tools/ci_test_weights.json (docs/CI.md, 'Python test sharding'), "
+                        "and split that module or drop a shard if its weight is right")
+    if max(loads) > MAX_PLANNED_SHARD_SECONDS:
+        problems.append(f"{num_shards} shards plan up to {max(loads):.0f} s, over {MAX_PLANNED_SHARD_SECONDS:.0f} s: "
+                        "refresh tools/ci_test_weights.json, and add a shard if the weights are right")
+    return problems
+
+
 class LiveRepositoryPlanTests(unittest.TestCase):
     """The committed data and the tracked test modules, exactly as CI consumes them."""
 
@@ -256,27 +278,15 @@ class LiveRepositoryPlanTests(unittest.TestCase):
         bound = sum(plan.loads) / self.num_shards + max(cost(name) for name in self.units)
         self.assertLessEqual(max(plan.loads), bound + 1e-6)
 
-    def test_each_shard_count_is_the_fewest_at_which_the_heaviest_unit_sets_the_job(self) -> None:
-        """A shard cannot finish before its heaviest unit (a module, or a class of a split
-        module), so the classifier's counts are the fewest shards whose slowest shard is
-        within 5% of that unit's weight: one shard fewer must leave a slower shard, and
-        more would only add runners."""
+    def _live_plans(self) -> Iterator[tuple[str, list[str], int]]:
+        yield "all", self.units, ci_paths.PYTHON_SHARDS_FULL
+        coupled = ci_test_shards.makefile_coupled_modules(self.modules)
+        yield "makefile", ci_test_shards.expand_units(coupled, self.data), ci_paths.PYTHON_SHARDS_MAKEFILE
 
-        def slowest(units: list[str], num_shards: int) -> float:
-            loads: tuple[float, ...] = ci_test_shards.plan_shards(units, self.data, num_shards).loads
-            return max(loads)
-
-        for select, modules, count in (
-            ("all", self.modules, ci_paths.PYTHON_SHARDS_FULL),
-            ("makefile", ci_test_shards.makefile_coupled_modules(self.modules), ci_paths.PYTHON_SHARDS_MAKEFILE),
-        ):
+    def test_the_planned_shards_are_even_and_short(self) -> None:
+        for select, units, count in self._live_plans():
             with self.subTest(select=select):
-                units = ci_test_shards.expand_units(modules, self.data)
-                floor = max(cast(float, self.data.weights.get(name, self.data.default_seconds)) for name in units)
-                self.assertLessEqual(slowest(units, count), floor * 1.05,
-                                     f"{count} shards leave the slowest shard well above its heaviest unit")
-                self.assertGreater(slowest(units, count - 1), floor * 1.05,
-                                   f"{count - 1} shards already reach the heaviest unit; {count} wastes a runner")
+                self.assertEqual(_plan_problems(units, self.data, count), [])
         self.assertEqual(ci_test_shards.DEFAULT_NUM_SHARDS, ci_paths.PYTHON_SHARDS_FULL)
 
     def test_split_modules_run_exactly_the_tests_unittests_loader_finds(self) -> None:
@@ -358,8 +368,8 @@ class LiveRepositoryPlanTests(unittest.TestCase):
                     "    " + planner + "\n"
                     "    exit 0\n"
                     "    ;;\n"
-                    '  *" -m unittest -v "*)\n'
-                    '    modules="${all##*-m unittest -v }"\n'
+                    '  *" -m ci_test_shards --run python_tools "*)\n'
+                    '    modules="${all##*--run python_tools }"\n'
                     '    printf \'%s\\n\' "$modules" > "' + _bash_path(ran) + '"\n'
                     "    ;;\n"
                     "esac\n"
@@ -414,6 +424,36 @@ class LiveRepositoryPlanTests(unittest.TestCase):
                 self.assertIn(result["python_scope"], ci_test_shards.SELECTIONS)
                 self.assertEqual(json.loads(result["python_shards"]),
                                  list(range(int(result["python_num_shards"]))))
+
+
+class PlanRuleTests(unittest.TestCase):
+    """``_plan_problems`` on data of its own, so a refresh of the committed weights cannot break these."""
+
+    SHARDS = 6
+    HEAVY = "test_heavy"
+
+    def problems(self, heavy: float, small: float = 6.0) -> list[str]:
+        """The rule on one heavy unit beside 600 small ones: 3600 s of small units by default."""
+        weights = {self.HEAVY: heavy} | {f"test_small{index:03d}": small for index in range(600)}
+        return _plan_problems(sorted(weights), _data(weights), self.SHARDS)
+
+    def test_a_weight_that_fits_in_a_shard_is_accepted(self) -> None:
+        for heavy in (40.0, 250.0, 500.0):
+            with self.subTest(heavy=heavy):
+                self.assertEqual(self.problems(heavy), [])
+
+    def test_a_weight_that_outgrows_a_shard_is_named_as_stale(self) -> None:
+        """The weights of 2026-11-30 gave test_production_smoke.TestSanitizedBringup 824 s, and so a
+        shard of its own, long after it had come down to about 40 s: that runner idled while three
+        others took the job's time. The other five shards plan to 720 s here."""
+        problems = self.problems(824.0)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"plan from 720 to 824 s; the heaviest unit is {self.HEAVY}: refresh", problems[0])
+
+    def test_a_suite_that_outgrows_its_shards_is_named(self) -> None:
+        problems = self.problems(40.0, small=12.0)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("add a shard", problems[0])
 
 
 class PlannerTests(unittest.TestCase):
@@ -738,6 +778,24 @@ def gcc_skip_problems(source: str, filename: str) -> list[str]:
     return [problem for _line, problem in sorted(problems)]
 
 
+def misnamed_toolchain_skips(source: str, filename: str) -> list[str]:
+    """Every skip whose literal ``TOOLCHAIN_MISSING:`` reason names no host C compiler and no make.
+
+    A hosted runner has gcc and make, so the prefix fails the shard. A tool the runner does not
+    install (a cross compiler, a Python package) takes another reason.
+    """
+    host_tool = re.compile(r"(?i)(?<![\w-])(?:gcc|clang|make)\b|\bcompiler\b")
+    problems = []
+    for node in ast.walk(ast.parse(source, filename)):
+        if not isinstance(node, ast.Call) or _call_name(node) not in ("skipIf", "skipUnless", "skipTest", "SkipTest"):
+            continue
+        for reason in node.args[-1:]:
+            text = _reason_text(reason, [])
+            if text and text.startswith("TOOLCHAIN_MISSING:") and not host_tool.search(ast.unparse(reason)):
+                problems.append(f"{filename}:{node.lineno}: {text}")
+    return problems
+
+
 class ToolchainMissingSkipTests(unittest.TestCase):
     """A test that skips because gcc is missing says so with TOOLCHAIN_MISSING: (F-6a8c715a, F-a65c02d8)."""
 
@@ -751,6 +809,17 @@ class ToolchainMissingSkipTests(unittest.TestCase):
         problems = [problem for path in sorted((ROOT / "tools").glob("test_*.py"))
                     for problem in gcc_skip_problems(path.read_text(encoding="utf-8"), path.name)]
         self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_prefix_is_kept_for_the_tools_a_hosted_runner_has(self) -> None:
+        problems = [problem for path in sorted((ROOT / "tools").glob("test_*.py"))
+                    for problem in misnamed_toolchain_skips(path.read_text(encoding="utf-8"), path.name)]
+        self.assertEqual(problems, [], "\n".join(problems))
+        source = ('@unittest.skipUnless(X, "TOOLCHAIN_MISSING: mipsel-linux-gnu-gcc is required")\n'
+                  'class A: pass\n'
+                  'self.skipTest("TOOLCHAIN_MISSING: the unicorn package")\n'
+                  'self.skipTest("TOOLCHAIN_MISSING: gcc required")\n')
+        self.assertEqual([problem.split(": ")[0] for problem in misnamed_toolchain_skips(source, "t.py")],
+                         ["t.py:1", "t.py:3"])
 
     def test_the_check_finds_each_skip_form(self) -> None:
         source = textwrap.dedent("""\
@@ -943,6 +1012,157 @@ class WindowsOnlySelectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertIn("Windows-only selection is empty", result.stderr)
+
+
+class AllowedSkipTests(unittest.TestCase):
+    """--run fails on a skip nothing allows, by the test's name (#5731)."""
+
+    MODULE = textwrap.dedent("""\
+        import os, unittest
+
+        class Known(unittest.TestCase):
+            def test_listed(self):
+                self.skipTest("no frob on this host")
+            def test_passes(self): pass
+
+        class Subtests(unittest.TestCase):
+            def test_parts(self):
+                for part in ("a", "b"):
+                    with self.subTest(part=part):
+                        if part == "b":
+                            print("text that would split a log line", end="")
+                            self.skipTest("no frob on this host")
+
+        class Fixture(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                raise unittest.SkipTest("no frob on this host")
+            def test_never_runs(self): pass
+
+        class Slow(unittest.TestCase):
+            def test_nightly(self):
+                if os.environ.get("NK_TEST_TIER") != "full" or os.environ.get("STILL_SKIPS"):
+                    self.skipTest("NIGHTLY_TIER: slow")
+
+        class Windows(unittest.TestCase):
+            @unittest.skipUnless(os.name == "nt", "only there")
+            def test_windows(self): pass
+
+        class Red(unittest.TestCase):
+            def test_red(self): self.fail("red")
+        """)
+
+    def run_job(self, *units: str, allowed: list[dict[str, object]] | None = None, job: str = "python_tools",
+                **env: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "test_probe.py").write_text(self.MODULE, encoding="utf-8")
+            weights = folder / "weights.json"
+            weights.write_text(json.dumps({"default_seconds": 1, "weights": {"test_probe": 1},
+                                           "allowed_skips": allowed or []}), encoding="utf-8")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in ("NK_TEST_TIER", "RUNNER_ENVIRONMENT", "STILL_SKIPS")} | env
+            environment["PYTHONPATH"] = os.pathsep.join((str(TOOLS), scratch))
+            return subprocess.run(
+                [sys.executable, "-m", "ci_test_shards", "--run", job, "--weights", str(weights),
+                 "--tools-dir", scratch, *units],
+                cwd=scratch, env=environment, capture_output=True, text=True, check=False)
+
+    @staticmethod
+    def reported(result: subprocess.CompletedProcess[str]) -> list[str]:
+        return re.findall(r"^::error::SKIP_NOT_ALLOWED: (\S+) skipped in", result.stdout, re.M)
+
+    def test_an_unlisted_skip_fails_with_the_tests_name(self) -> None:
+        # Failing-before: unittest exits 0 with "OK (skipped=N)", and the job's summary counted only the
+        # skips of four known prefixes, so none of these was seen.
+        result = self.run_job("test_probe.Known", "test_probe.Subtests", "test_probe.Fixture")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(result.stderr, r"OK \(skipped=3\)")
+        self.assertEqual(self.reported(result), [
+            "test_probe.Known.test_listed", "test_probe.Subtests.test_parts", "test_probe.Fixture"])
+        self.assertIn("no frob on this host", result.stdout)
+
+    def test_a_listed_skip_passes_and_only_for_its_reason_job_and_runner(self) -> None:
+        def entry(**fields: object) -> dict[str, object]:
+            return {"tests": ["test_probe.Known"], "reason": "no frob", "why": "no frob here", **fields}
+
+        for label, fields, env, passes in (
+            ("class listed", {}, {}, True),
+            ("test listed", {"tests": ["test_probe.Known.test_listed"]}, {}, True),
+            ("module listed", {"tests": ["test_probe"]}, {}, True),
+            ("another test", {"tests": ["test_probe.Know"]}, {}, False),
+            ("another reason", {"reason": "no compiler"}, {}, False),
+            ("this job", {"job": "python_tools"}, {}, True),
+            ("another job", {"job": "quick_python"}, {}, False),
+            ("this runner", {"runner": "self-hosted"}, {"RUNNER_ENVIRONMENT": "self-hosted"}, True),
+            ("another runner", {"runner": "self-hosted"}, {"RUNNER_ENVIRONMENT": "github-hosted"}, False),
+        ):
+            with self.subTest(label):
+                result = self.run_job("test_probe.Known", allowed=[entry(**fields)], **env)
+                self.assertEqual(result.returncode, 0 if passes else 1, result.stdout + result.stderr)
+                self.assertEqual(self.reported(result), [] if passes else ["test_probe.Known.test_listed"])
+
+    def test_a_steps_own_listed_tests_run_and_may_not_skip_there(self) -> None:
+        step = "native_tools: Run them"
+        entries: list[dict[str, object]] = [
+            {"tests": ["test_probe.Known"], "reason": "no frob", "runs_in": step},
+            {"tests": ["test_probe.Fixture"], "reason": "no frob", "why": "no frob anywhere"},
+        ]
+        self.assertEqual(self.run_job("test_probe.Known", allowed=entries).returncode, 0)
+        result = self.run_job("test_probe.Fixture", "--step", step, allowed=entries)
+        self.assertRegex(result.stderr, r"Ran 2 tests")
+        self.assertEqual((result.returncode, self.reported(result)), (1, ["test_probe.Known.test_listed"]))
+        self.assertEqual(self.run_job("--step", "native_tools: Gone", allowed=entries).returncode, 2)
+
+    def test_nightly_and_windows_skips_need_no_entry_where_another_run_has_them(self) -> None:
+        self.assertEqual(self.run_job("test_probe.Slow").returncode, 0)
+        self.assertEqual(self.run_job("test_probe.Slow", NK_TEST_TIER="full").returncode, 0)
+        # At the full tier the nightly itself skipped it, so it ran nowhere.
+        result = self.run_job("test_probe.Slow", NK_TEST_TIER="full", STILL_SKIPS="1")
+        self.assertEqual((result.returncode, self.reported(result)), (1, ["test_probe.Slow.test_nightly"]))
+        self.assertEqual(self.run_job("test_probe.Windows").returncode, 0)
+        skips = [("test_probe.Windows.test_windows", "TOOLCHAIN_MISSING: no gcc")]
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            skips, (), job="python_tools", windows_only=["test_probe.Windows.test_windows"]), skips)
+
+    def test_the_exit_status_is_unittests_own_otherwise(self) -> None:
+        self.assertEqual(self.run_job("test_probe.Known.test_passes").returncode, 0)
+        self.assertEqual(self.run_job("test_probe.Red").returncode, 1)
+        self.assertNotEqual(self.run_job("test_absent").returncode, 0)
+        # unittest given no name would discover tests, so no name is a usage error.
+        self.assertEqual(self.run_job().returncode, 2)
+
+    def test_malformed_entries_are_data_errors(self) -> None:
+        good: dict[str, object] = {"tests": ["test_a.B"], "reason": "r", "why": "w"}
+        self.assertEqual(ci_test_shards.parse_weight_data(
+            {"default_seconds": 1, "weights": {"test_a": 1}, "allowed_skips": [good]}).allowed_skips[0].why, "w")
+        bad: tuple[object, ...] = (
+            {"tests": ["test_a"]}, [["test_a"]], [{**good, "tests": []}], [{**good, "tests": ["a.b"]}],
+            [{**good, "tests": ["test_a.B.c.d"]}], [{**good, "extra": "x"}], [{**good, "reason": ""}],
+            [{"tests": ["test_a"], "why": "w"}], [{"tests": ["test_a"], "reason": "r"}], [{**good, "why": " "}],
+            [{**good, "reason": "TOOLCHAIN_MISSING: gcc"}], [{**good, "runs_in": "a step"}],
+            [{**good, "job": "native_tools"}], [{**good, "runner": "mine"}],
+        )
+        for raw in bad:
+            with self.subTest(raw=raw), self.assertRaises(ci_test_shards.ShardDataError):
+                ci_test_shards.parse_weight_data({"default_seconds": 1, "weights": {"test_a": 1}, "allowed_skips": raw})
+
+    def test_the_live_list_names_existing_tests_and_the_check_reports_a_missing_one(self) -> None:
+        allowed = ci_test_shards.load_weight_data().allowed_skips
+        self.assertEqual(ci_test_shards.missing_listed_tests(allowed), [])
+        gone = ci_test_shards.AllowedSkip(
+            ("test_ci_test_shards.AllowedSkipTests", "test_ci_test_shards.Gone", "test_never_written",
+             "test_ci_test_shards.AllowedSkipTests.test_gone"), "r", why="w")
+        self.assertEqual(ci_test_shards.missing_listed_tests([gone]), [
+            "test_ci_test_shards.AllowedSkipTests.test_gone", "test_ci_test_shards.Gone", "test_never_written"])
+
+    def test_the_listed_tests_of_a_step_are_printed_and_none_is_an_error(self) -> None:
+        step = next(entry.runs_in for entry in ci_test_shards.load_weight_data().allowed_skips if entry.runs_in)
+        result = _run_cli("--runs-in", step)
+        self.assertEqual((result.returncode, result.stdout.split()),
+                         (0, ci_test_shards.tests_run_in(step, ci_test_shards.load_weight_data())))
+        result = _run_cli("--runs-in", "native_tools: No such step")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
 
 
 class CheckPlanTests(unittest.TestCase):
@@ -1308,6 +1528,99 @@ class PosixShEnvTests(unittest.TestCase):
     def test_no_sh_on_path_or_in_any_git_install_is_none(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(_posix_sh_env({"PATH": tmp}, roots=[Path(tmp) / "Git"]))
+
+
+class QuickSelectionTests(unittest.TestCase):
+    """``--quick``: the quick tier's selected tests (docs/CI.md, "Quick and full checks")."""
+
+    LIMIT = ci_test_shards.QUICK_UNIT_LIMIT_SECONDS
+    BUDGET = ci_test_shards.QUICK_LANE_BUDGET_SECONDS
+
+    def select(self, entries: list[str]):
+        return lambda _paths: list(entries)
+
+    def test_every_selected_unit_runs_once_with_the_tools_prefix_dropped(self) -> None:
+        data = _data({"test_a": 10.0, "test_b": 20.0, "test_c.Only": 5.0})
+        quick = ci_test_shards.quick_selection(
+            ["tools/a.py"], data, TOOLS, select=self.select(["tools.test_a", "tools.test_b", "tools.test_c.Only"]))
+        planned = sorted(unit for lane in quick.plan.shards for unit in lane)
+        self.assertEqual(planned, ["test_a", "test_b", "test_c.Only"])
+        self.assertEqual(len(quick.plan.shards), ci_test_shards.QUICK_LANES)
+        self.assertEqual(quick.left, ())
+
+    def test_a_unit_over_the_limit_is_left_to_the_full_tier(self) -> None:
+        data = _data({"test_slow": self.LIMIT + 1, "test_fast": 3.0})
+        quick = ci_test_shards.quick_selection(
+            [], data, TOOLS, select=self.select(["tools.test_slow", "tools.test_fast"]))
+        self.assertEqual(quick.left, ("test_slow",))
+        self.assertEqual([unit for lane in quick.plan.shards for unit in lane], ["test_fast"])
+
+    def test_the_heaviest_units_beyond_the_lane_budget_are_left_out(self) -> None:
+        # Twelve units at the limit: four lanes can take only BUDGET // LIMIT each.
+        weights = {f"test_m{index:02d}": self.LIMIT for index in range(12)}
+        weights["test_small"] = 1.0
+        quick = ci_test_shards.quick_selection(
+            [], _data(weights), TOOLS, select=self.select([f"tools.{name}" for name in weights]))
+        self.assertLessEqual(max(quick.plan.loads), self.BUDGET)
+        planned = {unit for lane in quick.plan.shards for unit in lane}
+        self.assertIn("test_small", planned)
+        self.assertEqual(planned | set(quick.left), set(weights))
+        self.assertFalse(planned & set(quick.left))
+        # Deterministic: the same input leaves the same units out.
+        again = ci_test_shards.quick_selection(
+            [], _data(weights), TOOLS, select=self.select([f"tools.{name}" for name in weights]))
+        self.assertEqual(again, quick)
+
+    def test_a_split_module_is_planned_by_class(self) -> None:
+        data = _data({"test_production_smoke.TestSanitizedBringup": self.LIMIT + 1}, split=["test_production_smoke"])
+        quick = ci_test_shards.quick_selection(
+            [], data, TOOLS, select=self.select(["tools.test_production_smoke"]))
+        units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
+        self.assertNotIn("test_production_smoke", units)
+        self.assertIn("test_production_smoke.TestSanitizedBringup", quick.left)
+        self.assertTrue(all(unit.startswith("test_production_smoke.") for unit in units))
+
+    def test_the_live_selection_reaches_the_gate_driver_tests(self) -> None:
+        """Through contrib_check: a change to the gate's C stub selects the modules that link it (#4071)."""
+        quick = ci_test_shards.quick_selection(["tools/gate_stub.c"], ci_test_shards.load_weight_data())
+        units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
+        self.assertIn("test_native_gate_stub_link", units)
+
+    def test_a_module_left_out_for_its_time_takes_no_other_modules_place(self) -> None:
+        """The three paths of 155e3a43b0d6, where the quick checks failed in test_provenance_mode. Failing before:
+        the whole of test_production_smoke, which contrib-check only names, was planned in its place."""
+        quick = ci_test_shards.quick_selection(
+            ["src/player/package_builder.c", "src/player/setup_staging.c", "tests/native/test_package_builder.c"],
+            ci_test_shards.load_weight_data())
+        planned = {unit for lane in quick.plan.shards for unit in lane}
+        self.assertIn("test_provenance_mode", planned)
+        self.assertNotIn("test_production_smoke.TestSanitizedBringup", planned | set(quick.left))
+
+    def test_the_cli_prints_lanes_and_names_what_it_leaves_out(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            changed = Path(scratch) / "changed.txt"
+            changed.write_text("tools/test_production_smoke.py\n", encoding="utf-8")
+            weights = Path(scratch) / "weights.json"
+            weights.write_text(json.dumps({
+                "default_seconds": 0.5, "separate": [], "split": ["test_production_smoke"],
+                "weights": {"test_production_smoke.TestSanitizedBringup": self.LIMIT + 1},
+            }), encoding="utf-8")
+            done = _run_cli("--quick", str(changed), "--weights", str(weights))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = done.stdout.splitlines()
+            self.assertTrue(lines)
+            for line in lines:
+                lane, unit = line.split("\t")
+                self.assertIn(int(lane), range(ci_test_shards.QUICK_LANES))
+                self.assertTrue(unit.startswith("test_"), unit)
+            self.assertIn("left to the full tier", done.stderr)
+            self.assertIn("test_production_smoke.TestSanitizedBringup", done.stderr)
+            empty = Path(scratch) / "empty.txt"
+            empty.write_text("docs/UNROUTED_DOCUMENT" + ".md\n", encoding="utf-8")
+            done = _run_cli("--quick", str(empty))
+            self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+            missing = _run_cli("--quick", str(Path(scratch) / "absent.txt"))
+            self.assertEqual((missing.returncode, missing.stdout), (2, ""))
 
 
 if __name__ == "__main__":

@@ -547,8 +547,9 @@ each font's own `H` and `x`; it runs no hint program.
 ## 8. Project UI fonts
 
 The UI font assets are pinned to one `google/fonts` revision:
-[`45e3d5269e4a17d823f6d84470bc084dc5ae46f6`](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6).
-Each shipped TTF is static at its declared weight. The machine-readable record
+[`45e3d5269e4a17d823f6d84470bc084dc5ae46f6`](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6),
+except Noto Sans KR, which comes from the Noto CJK project's own release (below).
+Each shipped font file is static at its declared weight. The machine-readable record
 is [`assets/fonts/ui/manifest.json`](../../assets/fonts/ui/manifest.json).
 
 | Output file | Upstream path at pinned commit | Source SHA-256 | Output SHA-256 | Weight | License |
@@ -572,6 +573,30 @@ The full Noto Sans JP regular instance is 5,766,828 bytes. It is retained at
 full coverage so Japanese user title metadata is not narrowed to a test subset.
 The upstream metadata declares the Reserved Font Name `Source`; the shipped
 family name remains `Noto Sans JP`.
+
+**Noto Sans KR.** `assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf` is the second
+fallback, for the Hangul no other UI font has (the maintainer approved the file on
+2026-12-27). `google/fonts` carries Noto Sans KR only as a variable font whose
+default weight is not Regular, so the static Regular file is taken byte for byte
+from the Noto CJK project's release instead, with no instancing, subsetting or
+conversion:
+
+| Field | Value |
+| --- | --- |
+| Repository | [`notofonts/noto-cjk`](https://github.com/notofonts/noto-cjk) |
+| Tag and commit | `Sans2.004`, `523d033d6cb47f4a80c58a35753646f5c3608a78` |
+| Path | `Sans/SubsetOTF/KR/NotoSansKR-Regular.otf` |
+| Address | `https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/SubsetOTF/KR/NotoSansKR-Regular.otf` |
+| Size | 4,644,748 bytes |
+| SHA-256, upstream and local | `69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68` |
+| Form | static OpenType, CFF outlines, weight 400, name table version 2.004 |
+| License | OFL-1.1; `assets/fonts/ui/noto-sans-kr/OFL.txt` is the repository's `LICENSE` at that commit, byte for byte, SHA-256 `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
+
+It is that project's Korean subset: all 11,172 Hangul syllables, the jamo, and the
+hanja, kana, Latin and symbols of the Korean set. Its line metrics are Noto Sans
+JP's (ascender 1160, descender -288 on 1000 units per em). The font's name table
+carries the copyright `© 2014-2021 Adobe (http://www.adobe.com/).`; the Reserved
+Font Name `Source` is not used.
 
 Each family has its OFL text beside the TTF files. Text hygiene removed trailing
 whitespace and added a final newline where needed; copyright, license wording,

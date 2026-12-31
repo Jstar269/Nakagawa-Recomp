@@ -160,7 +160,7 @@ Those operations require separate, transactional workflows with their own proven
 
 ## Commands the doctor sits beneath
 
-Importing a disc, building a package and starting a game are done in the player (**BUILD PACKAGE**,
+Importing a disc, building a package and starting a game are done in the player (**BUILD GAME**,
 **PLAY**) and with `tools/nk_cli.py` (`prepare`, `build-package`, `launch`); the doctor is their
 preflight. These questions about the workspace stay open:
 
@@ -275,6 +275,8 @@ need a presenter, stop while `SR_FBDUMP` is nonzero, and stay off when `SR_FBSNA
 | `vram_first.bin` | `SR_FIRST_FRAME_DUMP` | written | The first presented frame's VRAM, raw. Gitignored (`*.bin`). |
 | `frame_first.ppm` | `SR_FIRST_FRAME_DUMP` | written | The first presented frame as an image. Gitignored (`*.ppm`). |
 | `logs/ge_capture.ngef` | on: `SR_GE_CAPTURE_FRAME`; moved by `SR_GE_CAPTURE_PATH` | written | A GE command capture; under the run folder's `logs/`, gitignored. |
+| `logs/debug_commands.txt` | on: `SR_DEBUG_COMMANDS` | written | What the debug commands found; it can hold guest memory. Under `logs/`, gitignored. |
+| `logs/debug-%s.bin` | on: `SR_DEBUG_COMMANDS` | written | Guest memory a `dump` command wrote; under `logs/`, gitignored. |
 | `logs/trace_window.txt` | on: `SR_TRACE_PC`; moved by `SR_TRACE` | written | The PC trace window; under `logs/`, gitignored. |
 | `logs/ge_transition_trace.jsonl` | `SR_GE_TRANSITION_TRACE` | written | The GE transition trace when the switch is `1`; under `logs/`, gitignored. |
 | `ge_replay.ppm` | none | written | The `ge_replay` tool's image when no output is named on its command line. Gitignored (`*.ppm`). |
@@ -410,8 +412,8 @@ The state of each build and workspace ergonomics item:
    build, configured input, or configured output path, as an advisory `WARN` naming the path at risk;
 5. [DONE - #368] define bounded artifact accumulation and a safe, scoped `clean-all` workflow:
 6. [PARTIAL - #368] stop root-level artifact pollution and document the intended output roots: the
-   `build` lifecycle tests no longer take their `BUILD_DIR` from the repository root, so they cannot
-   make Make write `spaces/` litter into a checkout, and a whitespace-bearing `BUILD_DIR` is refused
+   `build` lifecycle tests no longer take their `BUILD_DIR` from the repository root, so their Make
+   runs cannot write `spaces/` litter into a checkout, and a whitespace-bearing `BUILD_DIR` is refused
    outright; `clean-preview` still selects only its bounded allowlist (the disposable roots in the
    table), and linked-worktree build output is now surfaced by `WORKTREES_BUILD_SIZE`. The fixed
    paths a run or a tool reads or writes outside `BUILD_ROOT` and `LOG_DIR` are one inventory,

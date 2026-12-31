@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+/* struct stat's st_mtim and st_ctim (nk_shared_posix_stat_times_ns): a strict -std=c99 build has
+   them only with POSIX.1-2008 asked for; so have lstat and clock_gettime (Go offline). */
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "nk_shared_helpers.h"
 #include "nk_platform.h"
 
@@ -9,7 +18,15 @@
 #include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include <io.h>      /* _get_osfhandle */
+#include "nk_win32_path.h"
+#else
+#include <signal.h>
+#include <sys/stat.h>
+#if !defined(__3DS__)
+#include <errno.h>
+#include <time.h>
+#endif
 #endif
 
 typedef struct NkSharedPathJoinPlan {
@@ -278,14 +295,17 @@ FILE *nk_fopen_utf8(const char *path, const char *mode) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide_path[32768];
     WCHAR wide_mode[32];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                            wide_path, (int)(sizeof(wide_path) / sizeof(wide_path[0]))) <= 0 ||
+    if (!nk_win32_path(path, wide_path, 32768) ||
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, mode, -1,
                             wide_mode, (int)(sizeof(wide_mode) / sizeof(wide_mode[0]))) <= 0) {
         return NULL;
     }
     return _wfopen(wide_path, wide_mode);
 #else
+#if defined(__ANDROID__)
+    if (nk_disc_document(path))
+        return strcmp(mode, "rb") == 0 ? nk_platform_open_regular_file(path) : NULL;
+#endif
     return fopen(path, mode);
 #endif
 }
@@ -400,6 +420,70 @@ size_t nk_utf8_char_len(const unsigned char *s, size_t len, unsigned int flags) 
     return extra + 1u;
 }
 
+/* The surrogate a three-byte sequence at s stands for (ED A0 80 to ED BF BF), or 0. */
+static uint32_t utf8_surrogate(const unsigned char *s, size_t len) {
+    if (len < 3u || s[0] != 0xEDu || (s[1] & 0xE0u) != 0xA0u || (s[2] & 0xC0u) != 0x80u) return 0u;
+    return 0xD000u | ((uint32_t)(s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
+}
+
+bool nk_utf8_to_utf16(const char *text, bool surrogate_pairs, uint16_t *out, size_t capacity,
+                      size_t *count) {
+    const unsigned char *s = (const unsigned char *)text;
+    size_t used = 0u;
+    if (count) *count = 0u;
+    if (!text || !out || !count) return false;
+    for (size_t left = strlen(text); left > 0u;) {
+        size_t length = nk_utf8_char_len(s, left, 0u);
+        uint32_t code = s[0];
+        if (length > 1u) {
+            code &= 0x7Fu >> length;
+            for (size_t k = 1u; k < length; k++) code = (code << 6) | (s[k] & 0x3Fu);
+        } else if (length == 0u) {
+            const uint32_t high = surrogate_pairs ? utf8_surrogate(s, left) : 0u;
+            const uint32_t low = high ? utf8_surrogate(s + 3, left - 3u) : 0u;
+            if (high < 0xD800u || high > 0xDBFFu || low < 0xDC00u) return false;
+            code = 0x10000u + ((high - 0xD800u) << 10) + (low - 0xDC00u);
+            length = 6u;
+        }
+        if (capacity - used < (code > 0xFFFFu ? 2u : 1u)) return false;
+        if (code > 0xFFFFu) {
+            code -= 0x10000u;
+            out[used++] = (uint16_t)(0xD800u | (code >> 10));
+            code = 0xDC00u | (code & 0x3FFu);
+        }
+        out[used++] = (uint16_t)code;
+        s += length;
+        left -= length;
+    }
+    *count = used;
+    return true;
+}
+
+bool nk_utf16_to_utf8(const uint16_t *units, size_t count, char *out, size_t capacity) {
+    size_t used = 0u;
+    if (!out || capacity == 0u) return false;
+    out[0] = '\0';
+    if (!units && count > 0u) return false;
+    for (size_t i = 0u; i < count; i++) {
+        uint32_t code = units[i];
+        if (code >= 0xD800u && code <= 0xDFFFu) {
+            if (code > 0xDBFFu || i + 1u == count || (units[i + 1u] & 0xFC00u) != 0xDC00u) code = 0u;
+            else code = 0x10000u + ((code - 0xD800u) << 10) + (units[++i] - 0xDC00u);
+        }
+        const size_t length = code < 0x80u ? 1u : code < 0x800u ? 2u : code < 0x10000u ? 3u : 4u;
+        if (code == 0u || capacity - used <= length) {
+            out[0] = '\0';
+            return false;
+        }
+        static const unsigned char leads[] = { 0x00u, 0xC0u, 0xE0u, 0xF0u };
+        for (size_t k = length; k-- > 1u; code >>= 6) out[used + k] = (char)(0x80u | (code & 0x3Fu));
+        out[used] = (char)(leads[length - 1u] | code);
+        used += length;
+    }
+    out[used] = '\0';
+    return true;
+}
+
 void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes) {
     if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
         snprintf(out, out_capacity, "%.2f GB",
@@ -411,26 +495,39 @@ void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes) {
     }
 }
 
-static void boot_event_write_line(FILE *stream, const char *format, uint64_t timestamp_ns,
-                                  va_list args) {
-    va_list copy;
-    va_copy(copy, args);
-    vfprintf(stream, format, copy);
-    va_end(copy);
-    if (timestamp_ns != 0u) {
-        fprintf(stream, " t_ns=%llu\n", (unsigned long long)timestamp_ns);
-    } else {
-        fputc('\n', stream);
-    }
+/* The version text is the capability a launcher looks for in the runtime's executable, so it
+   is kept in the data as a whole: read through a volatile pointer, no compiler can fold the
+   comparison into instructions and drop the text. */
+static const char k_output_relay_version[] = NK_OUTPUT_RELAY_VERSION;
+
+bool nk_shared_output_relayed(void) {
+    const char *volatile expected = k_output_relay_version;
+    const char *value = getenv("SR_OUTPUT_RELAY"); /* NK_OUTPUT_RELAY_ENV */
+    return value && strcmp(value, expected) == 0;
 }
 
+bool nk_run_log_line_is_mark(const char *line) {
+    return line && (strncmp(line, "SR_MARK:", 8u) == 0 || strncmp(line, "SR_MARK ", 8u) == 0);
+}
+
+void nk_shared_output_relay_prepare(void) {
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (nk_shared_output_relayed()) (void)signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
+/* The event file, opened for appending, when the output is not relayed. */
 static FILE *open_boot_event_file(void) {
+    if (nk_shared_output_relayed()) return NULL;
 #if defined(_WIN32) || defined(_WIN64)
     /* The player hands this per-user cache path over in a Unicode environment; the narrow
        getenv/fopen pair would re-read it in the ANSI code page and lose any character outside
        it, so the variable is read and opened wide. */
     const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
-    return path && *path ? _wfopen(path, L"ab") : NULL;
+    WCHAR wide[32768];
+    if (!path || !*path || wcslen(path) >= 32768u) return NULL;
+    wcscpy(wide, path);
+    return nk_win32_extend(wide, 32768, false) ? _wfopen(wide, L"ab") : NULL;
 #else
     const char *path = getenv("SR_BOOT_EVENT_FILE");
     return path && *path ? fopen(path, "ab") : NULL;
@@ -440,28 +537,29 @@ static FILE *open_boot_event_file(void) {
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args) {
-    if (!stderr_stream) stderr_stream = stderr;
-    boot_event_write_line(stderr_stream, format, timestamp_ns, args);
-    fflush(stderr_stream);
+    char line[NK_EVENT_LINE_BUFFER_BYTES];
+    size_t length = nk_shared_event_line_format(line, sizeof(line), nk_shared_output_relayed(),
+                                                timestamp_ns, format, args);
+    if (length == 0u) return;
+    nk_shared_event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
     FILE *file = open_boot_event_file();
     if (!file) return;
-    boot_event_write_line(file, format, timestamp_ns, args);
+    nk_shared_event_line_put(file, line, length);
     fclose(file);
 }
 
 void nk_shared_timing_run_observed(bool timing, const char *disc_id, const char *disc_version,
                                    const char *executable_sha256, const char *declaration_id,
                                    const char *declaration_sha256, const char *symbol_map_sha256) {
-    /* The player already routes stderr to the boot file. Write this record once
+    /* The player routes stderr to the boot file (relayed or not). Write this record once
        so it remains distinguishable from multiple launches in the same file. */
     FILE *file = open_boot_event_file();
-    FILE *stream = file ? file : stderr;
-    fprintf(stream, "BOOT_EVENT phase=timing_package mode=%s disc_id=%s disc_version=%s "
-                    "executable_sha256=%s declaration_id=%s declaration_sha256=%s symbol_map_sha256=%s\n",
-            timing ? "timing" : "stock", disc_id, disc_version, executable_sha256,
-            declaration_id, declaration_sha256, symbol_map_sha256);
+    nk_shared_event_write(file ? file : stderr, nk_shared_output_relayed(),
+        "BOOT_EVENT phase=timing_package mode=%s disc_id=%s disc_version=%s "
+        "executable_sha256=%s declaration_id=%s declaration_sha256=%s symbol_map_sha256=%s",
+        timing ? "timing" : "stock", disc_id, disc_version, executable_sha256,
+        declaration_id, declaration_sha256, symbol_map_sha256);
     if (file) fclose(file);
-    else fflush(stream);
 }
 
 static const char *const k_render_fallback_names[NK_RENDER_FALLBACK_COUNT] = {
@@ -664,9 +762,193 @@ NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
 }
 #undef NK_TWIN_REFUSAL_PREFIX
 
+#define NK_SAVEDATA_REFUSED_PREFIX "BOOT_EVENT phase=savedata_recovery_refused save="
+#define NK_SAVEDATA_RECOVERED_PREFIX "BOOT_EVENT phase=savedata_recovered save="
+#define NK_SAVEDATA_COUNT_KEY " refused="
+/* A byte a save name carries in an event as it is: printable ASCII, not a space, not the escape
+ * '%' and not a separator. Every other byte is written %XX. */
+static bool savedata_event_name_byte(unsigned char c) {
+    return c > ' ' && c < 0x7fu && c != '%' && c != '=' && c != '/' && c != '\\';
+}
+
+static int savedata_event_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Whether `rest` ends an event line: nothing, or the time suffix alone. */
+static bool event_line_ends(const char *rest) {
+    if (!*rest) return true;
+    if (strncmp(rest, " t_ns=", 6u) != 0) return false;
+    rest += 6u;
+    const size_t digits = strspn(rest, "0123456789");
+    return digits > 0u && !rest[digits];
+}
+
+/* Whether line is this fixed event, with or without nk_shared_boot_event_vwrite's time suffix. */
+static bool fixed_event_is(const char *line, const char *event) {
+    const size_t n = strlen(event);
+    return strncmp(line, event, n) == 0 && event_line_ends(line + n);
+}
+
+int nk_local_play_room_event_parse(const char *line) {
+    if (!line) return -1;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    return -1;
+}
+
+const char *nk_display_option_event(NkDisplayOption option, bool available) {
+    static const char *const events[NK_DISPLAY_OPTION_COUNT][2] = {
+        [NK_DISPLAY_OPTION_LOW_LATENCY] = {
+            "BOOT_EVENT phase=display_option option=low_latency state=unavailable",
+            "BOOT_EVENT phase=display_option option=low_latency state=on"},
+        [NK_DISPLAY_OPTION_HDR] = {
+            "BOOT_EVENT phase=display_option option=hdr state=unavailable",
+            "BOOT_EVENT phase=display_option option=hdr state=on"},
+    };
+    return (unsigned)option < NK_DISPLAY_OPTION_COUNT ? events[option][available ? 1 : 0] : NULL;
+}
+
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option) {
+    if (!line || !option) return -1;
+    for (int i = 0; i < NK_DISPLAY_OPTION_COUNT; ++i) {
+        for (int on = 0; on < 2; ++on) {
+            if (!fixed_event_is(line, nk_display_option_event((NkDisplayOption)i, on != 0))) continue;
+            *option = (NkDisplayOption)i;
+            return on;
+        }
+    }
+    return -1;
+}
+
+#define NK_RENDER_SCALE_PREFIX "BOOT_EVENT phase=render_scale scale="
+size_t nk_render_scale_event_format(int scale, char *out, size_t out_size) {
+    if (!out || !out_size) return 0u;
+    out[0] = '\0';
+    if (scale < 1 || scale > NK_RENDER_SCALE_MAX) return 0u;
+    const int n = snprintf(out, out_size, NK_RENDER_SCALE_PREFIX "%d", scale);
+    if (n > 0 && (size_t)n < out_size) return (size_t)n;
+    out[0] = '\0';
+    return 0u;
+}
+
+int nk_render_scale_event_parse(const char *line) {
+    const size_t prefix = sizeof(NK_RENDER_SCALE_PREFIX) - 1u;
+    if (!line || strncmp(line, NK_RENDER_SCALE_PREFIX, prefix) != 0) return 0;
+    const char scale = line[prefix];
+    if (scale < '1' || scale > '0' + NK_RENDER_SCALE_MAX || !event_line_ends(line + prefix + 1u)) return 0;
+    return scale - '0';
+}
+#undef NK_RENDER_SCALE_PREFIX
+
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
+                                char *out, size_t out_size) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (!out || out_size == 0u) return 0u;
+    out[0] = '\0';
+    const char *prefix = kind == NK_SAVEDATA_EVENT_REFUSED ? NK_SAVEDATA_REFUSED_PREFIX
+                       : kind == NK_SAVEDATA_EVENT_RECOVERED ? NK_SAVEDATA_RECOVERED_PREFIX : NULL;
+    if (!prefix || !name || !name[0] || strlen(name) >= NK_SAVEDATA_EVENT_NAME_MAX) return 0u;
+    size_t used = strlen(prefix);
+    if (used >= out_size) return 0u;
+    memcpy(out, prefix, used);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        const size_t need = savedata_event_name_byte(*p) ? 1u : 3u;
+        if (used + need >= out_size) {
+            out[0] = '\0';
+            return 0u;
+        }
+        if (need == 1u) {
+            out[used++] = (char)*p;
+        } else {
+            out[used++] = '%';
+            out[used++] = hex[*p >> 4];
+            out[used++] = hex[*p & 0x0fu];
+        }
+    }
+    const int n = snprintf(out + used, out_size - used, NK_SAVEDATA_COUNT_KEY "%lu", refused);
+    if (n < 0 || (size_t)n >= out_size - used) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return used + (size_t)n;
+}
+
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size,
+                                        unsigned long *refused) {
+    if (name && name_size) name[0] = '\0';
+    if (refused) *refused = 0ul;
+    if (!line || !name || name_size == 0u || !refused) return NK_SAVEDATA_EVENT_NONE;
+    NkSavedataEvent kind = NK_SAVEDATA_EVENT_NONE;
+    size_t prefix = 0u;
+    if (strncmp(line, NK_SAVEDATA_REFUSED_PREFIX, sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_REFUSED;
+        prefix = sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u;
+    } else if (strncmp(line, NK_SAVEDATA_RECOVERED_PREFIX,
+                       sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_RECOVERED;
+        prefix = sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u;
+    } else {
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    const char *at = line + prefix;
+    size_t length = 0u;
+    bool bad = false;
+    while (*at && *at != ' ' && *at != '\r' && *at != '\n') {
+        unsigned char c = (unsigned char)*at;
+        size_t step = 1u;
+        if (c == '%') {
+            const int hi = savedata_event_hex(at[1]);
+            const int lo = hi < 0 ? -1 : savedata_event_hex(at[2]);
+            if (lo < 0) {
+                bad = true;
+                break;
+            }
+            c = (unsigned char)((hi << 4) | lo);
+            step = 3u;
+        } else if (!savedata_event_name_byte(c)) {
+            bad = true;
+            break;
+        }
+        if (c == '\0' || length + 1u >= name_size || length + 1u >= NK_SAVEDATA_EVENT_NAME_MAX) {
+            bad = true;
+            break;
+        }
+        name[length++] = (char)c;
+        at += step;
+    }
+    unsigned long count = 0ul;
+    bool digits = false;
+    if (!bad && length > 0u &&
+        strncmp(at, NK_SAVEDATA_COUNT_KEY, sizeof(NK_SAVEDATA_COUNT_KEY) - 1u) == 0) {
+        at += sizeof(NK_SAVEDATA_COUNT_KEY) - 1u;
+        for (; *at >= '0' && *at <= '9'; ++at) {
+            const unsigned long digit = (unsigned long)(*at - '0');
+            if (count > (ULONG_MAX - digit) / 10ul) {
+                digits = false;
+                break;
+            }
+            count = count * 10ul + digit;
+            digits = true;
+        }
+    }
+    if (!digits || (*at && *at != ' ' && *at != '\r' && *at != '\n')) {
+        name[0] = '\0';
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    name[length] = '\0';
+    *refused = count;
+    return kind;
+}
+#undef NK_SAVEDATA_REFUSED_PREFIX
+#undef NK_SAVEDATA_RECOVERED_PREFIX
+#undef NK_SAVEDATA_COUNT_KEY
+
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",
-    "point"
+    "point", "texture"
 };
 
 const char *nk_render_effect_name(NkRenderEffect effect) {
@@ -850,3 +1132,200 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
     }
     return written;
 }
+
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino) {
+#if defined(_WIN32) || defined(_WIN64)
+    (void)path;
+    (void)require_regular;
+    (void)out_size;
+    (void)out_mtime_ns;
+    (void)out_ctime_ns;
+    (void)out_dev;
+    (void)out_ino;
+    return false;
+#else
+    struct stat data;
+    if (!path || !*path) return false;
+#if defined(__ANDROID__)
+    /* A picked disc image is its provider's descriptor: there is no file of that name to look up. */
+    if (nk_disc_document(path)) {
+        if (nk_android_disc_stat(path, &data) != 0) return false;
+    } else
+#endif
+    if (stat(path, &data) != 0 || (require_regular && !S_ISREG(data.st_mode))) return false;
+    if (out_size) *out_size = (uint64_t)data.st_size;
+#if defined(__APPLE__)
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtimespec.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctimespec.tv_nsec;
+    }
+#else
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtim.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctim.tv_nsec;
+    }
+#endif
+    if (out_dev) *out_dev = (uint64_t)data.st_dev;
+    if (out_ino) *out_ino = (uint64_t)data.st_ino;
+    return true;
+#endif
+}
+
+bool nk_shared_file_stamp(FILE *file, char out[65]) {
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE handle = (HANDLE)_get_osfhandle(_fileno(file));
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO times;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        !GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times)))
+        return false;
+    const uint64_t fields[] = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                               info.nFileSizeHigh, info.nFileSizeLow, (uint64_t)times.LastWriteTime.QuadPart,
+                               (uint64_t)times.ChangeTime.QuadPart};
+#elif defined(__linux__)
+    struct stat data;
+    if (fstat(fileno(file), &data) != 0 || !S_ISREG(data.st_mode)) return false;
+    const uint64_t fields[] = {(uint64_t)data.st_dev, (uint64_t)data.st_ino, (uint64_t)data.st_size,
+                               (uint64_t)data.st_mtim.tv_sec, (uint64_t)data.st_mtim.tv_nsec,
+                               (uint64_t)data.st_ctim.tv_sec, (uint64_t)data.st_ctim.tv_nsec};
+#else
+    (void)file;
+    (void)out;
+    return false;
+#endif
+#if defined(_WIN32) || defined(_WIN64) || defined(__linux__)
+    NkSha256 hash;
+    uint8_t bytes[32];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)fields, sizeof(fields));
+    nk_sha256_finish(&hash, bytes);
+    for (unsigned i = 0; i < 32u; i++) snprintf(out + 2u * i, 3u, "%02x", bytes[i]);
+    return true;
+#endif
+}
+
+/* ---- Go offline (#4959) --------------------------------------------------------------------- */
+#ifdef __3DS__
+/* The 3DS build has no network code. */
+bool nk_offline(void) { return false; }
+bool nk_offline_use_file(const char *path) { (void)path; return false; }
+const char *nk_offline_file(void) { return ""; }
+bool nk_offline_look_now(void) { return false; }
+void nk_offline_force_for_test(bool offline) { (void)offline; }
+#else
+/* This source is linked without a host backend too (nk_fopen_utf8 above), so it looks by itself. */
+static char     s_offline_file[NK_OFFLINE_FILE_MAX];
+static int      s_offline_named;      /* s_offline_file was set or read from the environment */
+static int      s_offline_keep;       /* a game: once offline, offline until it ends */
+static int      s_offline_busy;       /* one thread looks at a time; the others take its last answer */
+static int      s_offline_answer;
+static int      s_offline_forced;
+static uint64_t s_offline_next_ms;    /* 0: look at the next question */
+
+static uint64_t offline_clock_ms(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return GetTickCount64();
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0u;
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
+}
+
+/* False only when the system says that there is no such name. */
+static bool offline_file_there(void) {
+    if (!s_offline_file[0]) return false;
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[32768];
+    if (!nk_win32_path(s_offline_file, wide, 32768)) return true;
+    if (GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES) return true;
+    const DWORD why = GetLastError();
+    return why != ERROR_FILE_NOT_FOUND && why != ERROR_PATH_NOT_FOUND;
+#else
+    struct stat info;
+    return lstat(s_offline_file, &info) == 0 || (errno != ENOENT && errno != ENOTDIR);
+#endif
+}
+
+static void offline_read_environment(void) {
+    s_offline_named = 1;
+    s_offline_keep = 1;
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[sizeof(s_offline_file)];
+    const DWORD got = GetEnvironmentVariableW(L"SR_OFFLINE_FILE", wide,
+                                              (DWORD)(sizeof(wide) / sizeof(wide[0])));
+    if (got == 0u || got >= sizeof(wide) / sizeof(wide[0]) ||
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, s_offline_file,
+                            (int)sizeof(s_offline_file), NULL, NULL) <= 0) s_offline_file[0] = '\0';
+#else
+    const char *name = getenv("SR_OFFLINE_FILE");
+    if (name && strlen(name) < sizeof(s_offline_file)) memcpy(s_offline_file, name, strlen(name) + 1u);
+#endif
+}
+
+static bool offline_claim(void) {
+    return __atomic_exchange_n(&s_offline_busy, 1, __ATOMIC_ACQUIRE) == 0;
+}
+static void offline_release(void) { __atomic_store_n(&s_offline_busy, 0, __ATOMIC_RELEASE); }
+/* A look takes microseconds, so the few callers that must have the turn wait for it. */
+static void offline_claim_wait(void) { while (!offline_claim()) { } }
+
+/* With the turn claimed. */
+static bool offline_look(void) {
+    if (!s_offline_named) offline_read_environment();
+    const bool on = offline_file_there() ||
+                    (s_offline_keep && __atomic_load_n(&s_offline_answer, __ATOMIC_ACQUIRE) != 0);
+    __atomic_store_n(&s_offline_answer, on ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_offline_next_ms, offline_clock_ms() + NK_OFFLINE_LOOK_MS, __ATOMIC_RELEASE);
+    return on;
+}
+
+bool nk_offline(void) {
+    if (__atomic_load_n(&s_offline_forced, __ATOMIC_ACQUIRE) != 0) return true;
+    const uint64_t next = __atomic_load_n(&s_offline_next_ms, __ATOMIC_ACQUIRE);
+    if (next != 0u && offline_clock_ms() < next)
+        return __atomic_load_n(&s_offline_answer, __ATOMIC_ACQUIRE) != 0;
+    if (next == 0u) offline_claim_wait();   /* there is no answer yet to take */
+    else if (!offline_claim()) return __atomic_load_n(&s_offline_answer, __ATOMIC_ACQUIRE) != 0;
+    const bool on = offline_look();
+    offline_release();
+    return on;
+}
+
+bool nk_offline_look_now(void) {
+    offline_claim_wait();
+    const bool on = offline_look();
+    offline_release();
+    return on;
+}
+
+bool nk_offline_use_file(const char *path) {
+    const size_t length = path ? strlen(path) : 0u;
+    const bool fits = length < sizeof(s_offline_file);
+    offline_claim_wait();
+    s_offline_named = 1;
+    s_offline_keep = 0;
+    if (fits && length) memcpy(s_offline_file, path, length + 1u);
+    else s_offline_file[0] = '\0';
+    (void)offline_look();
+    offline_release();
+    return fits;
+}
+
+const char *nk_offline_file(void) { return s_offline_file; }
+
+void nk_offline_force_for_test(bool offline) {
+    __atomic_store_n(&s_offline_forced, offline ? 1 : 0, __ATOMIC_RELEASE);
+}
+#endif

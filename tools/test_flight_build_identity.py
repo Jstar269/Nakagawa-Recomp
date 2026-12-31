@@ -424,6 +424,59 @@ class RecorderBundleTests(unittest.TestCase):
         self.assertEqual(exit_bundle["refusals"]["count"], 1)
         flight_diff.validate_bundle(exit_bundle)
 
+    def test_an_enhanced_line_keeps_its_fixed_shape_and_passes_the_checker(self):
+        """#5913: wideshape=21:9 was stored as 21?9, which the bundle's own checker refuses.
+
+        The line is the longest one ace.c's key table can format, so every key and character the
+        runtime writes goes through the recorder. A character outside them never reaches the file."""
+        ace_c = (SRC_RT / "ace.c").read_text(encoding="utf-8")
+        table = re.search(r"\} k_ace_keys\[\] = \{(.*?)\n\};", ace_c, re.S)
+        assert table is not None
+        rows = re.findall(r'\{"([a-z0-9]+)", ACE_KEY_\w+, [01], "([^"]+)"\}', table.group(1))
+        self.assertIn(("wideshape", "21:9"), rows)
+        line = "v1" + "".join(f";{name}={value}" for name, value in rows)
+
+        def dump(tmp: str, name: str, text: str) -> tuple[dict, str]:
+            source = (
+                '#include "flight_recorder.h"\n'
+                "int main(void) {\n"
+                "    sr_flight_init();\n"
+                f"    sr_flight_set_enhancements({json.dumps(text)});\n"
+                "    sr_flight_exit(0u);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            bundle, raw, _ = self._build_and_dump(
+                Path(tmp), name, [f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source)
+            return bundle, raw
+
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _ = dump(tmp, "shape", line)
+            odd, raw = dump(tmp, "odd", 'v1;wideshape=2"1\t9\n')
+        self.assertEqual(bundle["runtime"]["enhancements"], {"ace": line})
+        flight_diff.validate_bundle(bundle)
+        self.assertEqual(odd["runtime"]["enhancements"], {"ace": "v1;wideshape=2?1?9?"})
+        self.assertNotIn("\\", raw)
+
+    def test_the_first_fatal_record_stays_the_reason(self):
+        """#5913: a stop that is recorded again on its way out keeps its first record."""
+        source = (
+            '#include "flight_recorder.h"\n'
+            "int main(void) {\n"
+            "    sr_flight_init();\n"
+            "    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x08900100u, 0x08a00500u, 0x08900108u);\n"
+            "    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_HOST, 0x08900200u, 0x08900208u, 0u);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _, _ = self._build_and_dump(
+                Path(tmp), "first_fatal", [f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source,
+                classes="fatal", limit=8)
+        self.assertEqual([event["arg1"] for event in bundle["events"]], [0x08A00500])
+        self.assertEqual((bundle["terminal"]["kind"], bundle["terminal"]["arg0"]), (13, 0x08A00500))
+        flight_diff.validate_bundle(bundle)
+
     def test_source_date_epoch_and_build_id_are_recorded(self):
         with scratch_dir.TemporaryDirectory() as tmp:
             bundle, raw, _ = self._build_and_dump(
@@ -877,6 +930,12 @@ int main(int argc, char **argv) {
         draw(0x08900000u, 5u);
         sr_flight_record(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF,
                          0x04000000u, 3u, 512u, 1u);
+    } else if (strcmp(scenario, "repoint") == 0) {
+        /* While the watch class records, the watch stays where it was. */
+        int moved = sr_watch_repoint(0x08a00100u, 8u);
+        watch(0x08800100u, 0x08a00000u, 0x11u, 1u, 0u, 1);
+        watch(0x08800104u, 0x08a00100u, 0x22u, 1u, 0u, 1);
+        printf("moved=%d\n", moved);
     } else if (strcmp(scenario, "watch") == 0) {
         watch(0x08800100u, 0x08a00000u, 0x11223344u, 4u, 0u, 1); /* first write */
         watch(0x08800104u, 0x08a00000u, 0x11223344u, 4u, 0x11223344u, 1); /* same bytes: nothing */
@@ -893,6 +952,15 @@ int main(int argc, char **argv) {
         pick(2u);
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_RAW_SYSCALL, 0x08800200u, 0x0cu, 0u);
         pick(3u);
+    } else if (strcmp(scenario, "problem-mark") == 0) {
+        pick(1u);
+        sr_flight_record(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PROBLEM_MARK, SR_FLIGHT_MARK_VIDEO,
+                         1234u, 20500u, 1u);
+        SrFlightMark newest;
+        if (sr_flight_class_enabled(SR_FLIGHT_CLASS_PRESENT) &&
+            (!sr_flight_mark(&newest) || newest.kind != SR_FLIGHT_KIND_PROBLEM_MARK ||
+             newest.occurrence != 1u)) return 3;
+        pick(2u);
     } else if (strcmp(scenario, "refusal") == 0) {
         pick(1u);
         sr_flight_unsupported(0x1579a159u, 0x80110001u, 0u, 0x08900100u);
@@ -939,7 +1007,7 @@ class RecorderTriggerModeTests(unittest.TestCase):
         cls._scratch.cleanup()
 
     def _run(self, scenario, flight, trigger=None, watch=None, *, name="baseline",
-             tag=None):
+             tag=None, output=None):
         bundle_path = self.tmp / f"{tag or scenario}-{name}.json"
         if bundle_path.exists():
             bundle_path.unlink()
@@ -953,6 +1021,8 @@ class RecorderTriggerModeTests(unittest.TestCase):
         result = subprocess.run([str(self.executables[name]), scenario], cwd=self.tmp, env=env,
                                 capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        if output is not None:
+            self.assertEqual(result.stdout, output)
         bundle = (json.loads(bundle_path.read_text(encoding="utf-8"))
                   if bundle_path.exists() else None)
         return bundle, bundle_path, result.stderr
@@ -991,6 +1061,21 @@ class RecorderTriggerModeTests(unittest.TestCase):
         self._assert_trigger(bundle, kind=25, arg0=2, sequence=3, recorded=3)
         self.assertEqual(bundle["events"][-1]["arg3"], 4)
 
+    def test_a_problem_mark_is_a_present_event_a_checkpoint_can_stop_at(self):
+        """#3404: the pause menu's mark is recorded with the present class, and a run can keep the
+        events around it."""
+        bundle, _, _ = self._run("problem-mark", "sched,present;16")
+        flight_diff.validate_bundle(bundle)
+        mark = bundle["events"][1]
+        self.assertEqual((mark["class"], mark["kind"]), ("present", 38))
+        self.assertEqual([mark[f"arg{i}"] for i in range(4)], [2, 1234, 20500, 1])
+        bundle, _, _ = self._run("problem-mark", "sched,present;16", "checkpoint:38:1:1",
+                                 tag="problem-mark-checkpoint")
+        self._assert_trigger(bundle, kind=38, arg0=1, sequence=2, recorded=3)
+        bundle, _, _ = self._run("problem-mark", "sched;16", tag="problem-mark-off")
+        self.assertEqual([event["kind"] for event in bundle["events"]], [3, 3],
+                         "a recorder without the present class takes no mark")
+
     def test_watch_class_records_value_changes_only(self):
         bundle, _, stderr = self._run("watch", "watch;16", watch="0x08a00000:8")
         flight_diff.validate_bundle(bundle)
@@ -1015,6 +1100,14 @@ class RecorderTriggerModeTests(unittest.TestCase):
         self.assertEqual(lines[3],
                          "SR_WATCH: pc=0x08800110 addr=0x08a00006 val=0xaabbccdd width=4 vblank=0"
                          " ra=none sp=none thread=0x00000000 old=0x00000000")
+
+    def test_a_recorded_watch_does_not_move(self):
+        """A bundle names one range for all its watch events (#2809)."""
+        bundle, _, _ = self._run("repoint", "watch;16", watch="0x08a00000:8", output="moved=-2\n")
+        flight_diff.validate_bundle(bundle)
+        self.assertEqual(bundle["recorder"]["watch_range"], {"address": 0x08A00000, "length": 8})
+        self.assertEqual([event["arg0"] for event in bundle["events"]], [0x08800100])
+        self._run("repoint", "hle;16", watch="0x08a00000:8", output="moved=1\n")
 
     def test_watch_mode_fires_at_the_first_change_and_checkpoint_at_a_later_one(self):
         first, _, _ = self._run("watch", "watch;16", "watch", "0x08a00000:8", tag="watch-first")
@@ -1174,6 +1267,95 @@ class RecorderTriggerHotPathTests(unittest.TestCase):
                                  "recording or checking a trigger must not touch I/O or the heap")
 
 
+class IncrementalIdentityTests(unittest.TestCase):
+    """#4889: an incremental build with a newly supplied identity rebuilds the recorder.
+
+    The identity stamp used to be a plain prerequisite of flight_recorder.o. With the
+    Makefile's catch-all ``.SECONDARY:``, a missing prerequisite with no prerequisites of
+    its own counts as made, so a build that first had no identity kept the
+    ``.flight-identity-none-none`` stamp, and an object recording none, after a later build
+    with ``SR_SOURCE_COMMIT`` and ``SOURCE_DATE_EPOCH``.
+    """
+
+    RECORDERS = ("flight_recorder.o", "portable-core/flight_recorder.o")
+
+    def _make_recorder(
+        self, build_root: Path, *overrides: str, targets: tuple[str, ...] = RECORDERS,
+    ) -> subprocess.CompletedProcess[str]:
+        make = _find_make()
+        environment = dict(os.environ)
+        environment.pop("SOURCE_DATE_EPOCH", None)
+        environment.pop("SR_SOURCE_COMMIT", None)
+        build_dir = (build_root / "identity").as_posix()
+        return subprocess.run(
+            [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
+             f"BUILD_DIR={build_dir}", *overrides, *(f"{build_dir}/{target}" for target in targets)],
+            cwd=ROOT, capture_output=True, text=True, timeout=600, env=environment, check=False,
+        )
+
+    @requires_compiler
+    def test_a_new_identity_rebuilds_the_recorder_incrementally(self):
+        if not _find_make():
+            self.skipTest("GNU Make is not on PATH")
+        build_root = _scratch_build_root(self, "identity-incremental")
+        build_dir = build_root / "identity"
+        recorders = [build_dir / target for target in self.RECORDERS]
+        identity = (f"SR_SOURCE_COMMIT={FAKE_COMMIT}", f"SOURCE_DATE_EPOCH={FAKE_EPOCH}")
+
+        result = self._make_recorder(build_root, "SR_SOURCE_COMMIT=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(path.name for path in build_dir.glob(".flight-identity-*")),
+                         [".flight-identity-none-none"])
+        for recorder in recorders:
+            self.assertNotIn(FAKE_COMMIT.encode("ascii"), recorder.read_bytes())
+            # Make must rebuild even when the new stamp is older than the existing object.
+            stat = recorder.stat()
+            os.utime(recorder, ns=(stat.st_atime_ns, stat.st_mtime_ns + 3600 * 10**9))
+
+        result = self._make_recorder(build_root, *identity)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(path.name for path in build_dir.glob(".flight-identity-*")),
+                         [f".flight-identity-{FAKE_COMMIT}-{FAKE_EPOCH}"])
+        for target, recorder in zip(self.RECORDERS, recorders, strict=True):
+            with self.subTest(target=target):
+                self.assertTrue(FAKE_COMMIT.encode("ascii") in recorder.read_bytes(),
+                                f"{target} still records the earlier identity")
+
+        # The same identity again rebuilds nothing.
+        before = [recorder.stat().st_mtime_ns for recorder in recorders]
+        result = self._make_recorder(build_root, *identity)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([recorder.stat().st_mtime_ns for recorder in recorders], before)
+
+    @requires_compiler
+    def test_a_failed_identity_stamp_fails_each_recorder_build(self):
+        if not _find_make():
+            self.skipTest("GNU Make is not on PATH")
+        build_root = _scratch_build_root(self, "identity-stamp-failure")
+        profile_tool = build_root.parent / "refuse_flight_stamp.py"
+        profile_tool.write_text(
+            "import runpy\n"
+            "import sys\n"
+            "if sys.argv[1:2] == ['stamp'] and '.flight-identity-*' in sys.argv:\n"
+            "    sys.exit('test refusal to write the flight identity stamp')\n"
+            "runpy.run_path('tools/build_profile.py', run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        result = self._make_recorder(build_root, "SR_SOURCE_COMMIT=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        for target in self.RECORDERS:
+            with self.subTest(target=target):
+                result = self._make_recorder(
+                    build_root, f"SR_SOURCE_COMMIT={FAKE_COMMIT}", f"SOURCE_DATE_EPOCH={FAKE_EPOCH}",
+                    f"BUILD_PROFILE_TOOL={profile_tool.as_posix()}", targets=(target,),
+                )
+                output = result.stdout + result.stderr
+                self.assertIn("test refusal to write the flight identity stamp", output)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("Could not record the flight recorder build identity", output)
+
+
 class MakeIdentityResolutionTests(unittest.TestCase):
     """How the Makefile resolves the commit that becomes ``build.build_id``.
 
@@ -1317,7 +1499,7 @@ class ReproducibleFlagsMakefileTests(unittest.TestCase):
     def test_makefile_wires_reproducible_flags_for_windows_and_clang_only(self):
         makefile = read_makefile(ROOT)
         clang_detect = (
-            'RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell "$(CC)" --version 2>&1))'
+            "RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell $(CC) --version 2>&1))"
         )
         self.assertEqual(makefile.count(clang_detect), 1)
         win_start = makefile.index("ifeq ($(NK_TARGET_OS),windows)\nVULKAN_LIB_NAME")

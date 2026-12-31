@@ -39,18 +39,22 @@ retail title and from tests/fixtures/production_smoke:
                       fit together are loaded, started, stopped and unloaded
                       in sequence through ModuleMgrForUser, each wherever the
                       user-partition allocator puts it.
+    ladder-twins      one guest-placed module with several live instances (#3974):
+                      loaded twice, a thread of each instance taking turns with the
+                      other, one instance unloaded under the other, and a third
+                      loaded from guest memory (#2640).
 
 Every workload differs from every other tracked workload in base address,
 entry placement, segment/BSS layout, import identity, or data placement.  None
 requires SR_DATAROOT, an exact hook, or any compatibility override, and only
-ladder-overlay carries a title manifest -- its own generated title.json, which
-declares its overlays runtime-placed.
+ladder-overlay and ladder-twins carry a title manifest -- their own generated
+title.json, which declares their modules runtime-placed.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -65,6 +69,15 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+#: The suffix the Makefile gives a title executable (EXE_EXT in mk/runtime_sources.mk): ".exe" on
+#: Windows and none elsewhere, so a Linux build writes pl_zero, not pl_zero.exe (#5243).
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def executable_path(build_dir: Path, stem: str) -> Path:
+    """The title executable the build writes for *stem* in *build_dir*."""
+    return build_dir / f"{stem}{EXE_SUFFIX}"
 
 R_MIPS_32 = 2
 R_MIPS_26 = 4
@@ -759,6 +772,7 @@ def build_l4(plan: Plan) -> Asm:
     put_f(5, f32_bits(1.5))
     put_f(6, f32_bits(2.0))
     fp(0x10, 6, 5, 0, 0x3C)
+    a.nop()  # a branch right after a compare reads the old condition
     a.bc1t("lt_taken")
     a.nop()
     a.i(0x09, 0, 9, 0)
@@ -768,11 +782,15 @@ def build_l4(plan: Plan) -> Asm:
     a.i(0x0D, 0, 9, 0x0001)
     a.label("fold")
     fp(0x10, 5, 6, 0, 0x3C)
+    a.nop()
     a.bc1f("nt_taken")
     a.nop()
     a.i(0x09, 0, 10, 0)
+    a.beq(0, 0, "fold2")
+    a.nop()
     a.label("nt_taken")
     a.i(0x0D, 0, 10, 0x0020)
+    a.label("fold2")
     a.rr(9, 10, 9, 0, 0x25)
     store_word(3, 9)
 
@@ -1563,7 +1581,20 @@ OVERLAY_IMPORT_NID = 0x79D1C3FA      # sceKernelDcacheWritebackAll
 class OverlaySpec:
     """One source-owned overlay module identity."""
 
-    def __init__(self, ident: int, export_nid: int, seed: int) -> None:
+    library = OVERLAY_LIBRARY
+    library_attribute = 0x0001             # exported when the module starts
+    import_library = OVERLAY_IMPORT_LIBRARY
+    import_nid = OVERLAY_IMPORT_NID
+    data_mem_size = OVERLAY_DATA_MEM_SIZE
+    # Where the assembled text must hold each label, and the label its data points to.
+    labels = (("module_start", OVERLAY_START_OFF), ("module_stop", OVERLAY_STOP_OFF),
+              ("query", OVERLAY_QUERY_OFF), ("mix", OVERLAY_MIX_OFF),
+              ("table_target", OVERLAY_TABLE_TARGET_OFF))
+    fnptr_target = OVERLAY_TABLE_TARGET_OFF
+    translated_entries = (OVERLAY_START_OFF, OVERLAY_STOP_OFF, OVERLAY_QUERY_OFF)
+
+    def __init__(self, ident: int, export_nid: int, seed: int,
+                 stub_section: str = ".sceStub.text") -> None:
         self.ident = ident
         self.letter = "abc"[ident - 1]
         self.file_name = f"overlay_{self.letter}.prx"
@@ -1571,6 +1602,7 @@ class OverlaySpec:
         self.guest_path = f"disc0:/PSP_GAME/USRDIR/{self.file_name}"
         self.export_nid = export_nid
         self.seed = seed
+        self.stub_section = stub_section
 
     def mix(self) -> int:
         x = (2 * self.seed) & 0xFFFFFFFF
@@ -1590,7 +1622,8 @@ class OverlaySpec:
 OVERLAYS = (
     OverlaySpec(1, 0x0E4E0A01, 0x00012345),
     OverlaySpec(2, 0x0E4E0B02, 0x00023456),
-    OverlaySpec(3, 0x0E4E0C03, 0x00034567),
+    # One retail toolchain gives each imported library a stub section of its own (#6071).
+    OverlaySpec(3, 0x0E4E0C03, 0x00034567, stub_section=".sceStub.text.UtilsForUser"),
 )
 
 
@@ -1606,6 +1639,8 @@ def _overlay_hi_lo(asm: Asm, op_lo: int, reg: int, data_offset: int, dest: int |
 
 
 def build_overlay_asm(spec: OverlaySpec) -> Asm:
+    if spec is TWIN:
+        return build_twin_asm()
     a = Asm()
     a.label("module_start")
     a.i(0x09, 29, 29, -32)                 # addiu sp, sp, -32
@@ -1687,9 +1722,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     asm = build_overlay_asm(spec)
     words = asm.resolve()
     labels = {name: index * 4 for name, index in asm._labels.items()}
-    for name, offset in (("module_start", OVERLAY_START_OFF), ("module_stop", OVERLAY_STOP_OFF),
-                         ("query", OVERLAY_QUERY_OFF), ("mix", OVERLAY_MIX_OFF),
-                         ("table_target", OVERLAY_TABLE_TARGET_OFF)):
+    for name, offset in spec.labels:
         if labels.get(name) != offset:
             raise RuntimeError(f"{spec.file_name}: {name} assembled at {labels.get(name)!r}")
     text = bytearray(OVERLAY_TEXT_SIZE)
@@ -1706,20 +1739,20 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     struct.pack_into("<IHHBBHI", text, OVERLAY_LIBENT_OFF, 0, 0x0000, 0x8000, 4, 1, 2,
                      OVERLAY_SYSLIB_TABLE_OFF)
     struct.pack_into("<IHHBBHI", text, OVERLAY_LIBENT_OFF + 16, OVERLAY_LIBNAME_OFF, 0x0011,
-                     0x0001, 4, 0, 1, OVERLAY_LIB_TABLE_OFF)
+                     spec.library_attribute, 4, 0, 1, OVERLAY_LIB_TABLE_OFF)
     struct.pack_into("<6I", text, OVERLAY_SYSLIB_TABLE_OFF,
                      NID_MODULE_START, NID_MODULE_STOP, NID_MODULE_INFO,
                      OVERLAY_START_OFF, OVERLAY_STOP_OFF, OVERLAY_MODINFO_OFF)
     struct.pack_into("<2I", text, OVERLAY_LIB_TABLE_OFF, spec.export_nid, OVERLAY_QUERY_OFF)
     struct.pack_into("<IHHBBHII", text, OVERLAY_LIBSTUB_OFF, OVERLAY_IMPORT_LIBNAME_OFF, 0x4001,
                      0x0009, 5, 0, 1, OVERLAY_STUB_NID_OFF, OVERLAY_STUB_OFF)
-    struct.pack_into("<I", text, OVERLAY_STUB_NID_OFF, OVERLAY_IMPORT_NID)
-    for offset, name in ((OVERLAY_LIBNAME_OFF, OVERLAY_LIBRARY),
-                         (OVERLAY_IMPORT_LIBNAME_OFF, OVERLAY_IMPORT_LIBRARY)):
+    struct.pack_into("<I", text, OVERLAY_STUB_NID_OFF, spec.import_nid)
+    for offset, name in ((OVERLAY_LIBNAME_OFF, spec.library),
+                         (OVERLAY_IMPORT_LIBNAME_OFF, spec.import_library)):
         raw = name.encode("ascii") + b"\0"
         text[offset:offset + len(raw)] = raw
     data = bytearray(OVERLAY_DATA_FILE_SIZE)
-    struct.pack_into("<2I", data, 0, spec.seed, OVERLAY_TABLE_TARGET_OFF)
+    struct.pack_into("<2I", data, 0, spec.seed, spec.fnptr_target)
 
     records = [(index * 4, relocation_info(rtype, 0, segment))
                for index, rtype, segment in asm.reloc_sites]
@@ -1737,7 +1770,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     records.append((OVERLAY_FNPTR_OFF, relocation_info(R_MIPS_32, 1, 0)))
     relocation_bytes = b"".join(struct.pack("<II", *record) for record in records)
 
-    tokens = ["", ".text", ".sceStub.text", ".rodata.sceModuleInfo", ".lib.ent",
+    tokens = ["", ".text", spec.stub_section, ".rodata.sceModuleInfo", ".lib.ent",
               ".lib.stub", ".rodata.sceNid", ".data", ".bss", ".rel.sceModule", ".shstrtab"]
     name_offsets: dict[str, int] = {}
     cursor = 0
@@ -1757,7 +1790,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     sections = [
         bytes(40),
         section(".text", 1, 6, 0, OVERLAY_TEXT_FILE_OFFSET, OVERLAY_STUB_OFF),
-        section(".sceStub.text", 1, 6, OVERLAY_STUB_OFF,
+        section(spec.stub_section, 1, 6, OVERLAY_STUB_OFF,
                 OVERLAY_TEXT_FILE_OFFSET + OVERLAY_STUB_OFF, 8),
         section(".rodata.sceModuleInfo", 1, 2, OVERLAY_MODINFO_OFF,
                 OVERLAY_TEXT_FILE_OFFSET + OVERLAY_MODINFO_OFF, 52),
@@ -1769,7 +1802,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
                 OVERLAY_TEXT_FILE_OFFSET + OVERLAY_STUB_NID_OFF, 4),
         section(".data", 1, 3, OVERLAY_DATA_VADDR, data_file_offset, len(data)),
         section(".bss", 8, 3, OVERLAY_DATA_VADDR + len(data), data_file_offset + len(data),
-                OVERLAY_DATA_MEM_SIZE - len(data), 16),
+                spec.data_mem_size - len(data), 16),
         section(".rel.sceModule", SHT_PRX_RELOC, 0, 0, reloc_offset, len(relocation_bytes), 4, 8),
         section(".shstrtab", 3, 0, 0, shstr_offset, len(section_names), 1),
     ]
@@ -1778,7 +1811,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
                     OVERLAY_TEXT_FILE_OFFSET + OVERLAY_MODINFO_OFF,
                     OVERLAY_TEXT_SIZE, OVERLAY_TEXT_SIZE, 5, 0x40),
         struct.pack("<8I", 1, data_file_offset, OVERLAY_DATA_VADDR, 0,
-                    len(data), OVERLAY_DATA_MEM_SIZE, 6, 0x40),
+                    len(data), spec.data_mem_size, 6, 0x40),
     ])
     ident = b"\x7fELF" + bytes([1, 1, 1, 0]) + b"\0" * 8
     elf_header = ident + struct.pack(
@@ -2023,13 +2056,345 @@ def build_overlay_main(plan: Plan) -> Asm:
     return a
 
 
+# --- one module with several live instances (ladder-twins) --------------------
+#
+# The module is an overlay's shape with other code: everything it does goes through its own
+# data, so a body that ran in the wrong image would read or count in the other instance's.
+#
+#   module_start(argsize, argp)  store argp[1], the instance's mark, in its own BSS; report
+#                                where that word lies and its worker's address, as the loader
+#                                relocated it, into the area argp[0] names
+#   module_stop(argsize, argp)   report the mark through the pointer in argp[0]
+#   query(a0)                    the named export: a0 + the mark
+#   worker()                     a thread's body: TWIN_ROUNDS times, sleep 100 us (its import)
+#                                and count in its own BSS; the thread's exit status is the mark
+#
+# Its library is a weak one, so the kernel starts a second instance beside a started one and leaves
+# the library with the instance that registered it first (uOFW-read; a library that is not weak
+# would refuse the second start).
+#
+# The main guest loads it, starts it and leaves its worker asleep; loads it again beside itself
+# and starts a second worker, so the two take turns; asks each instance; loads the module once
+# more from a copy in its own data (sceKernelLoadModuleBufferUsbWlan); stops and unloads the first
+# under the other two, and starts the third, which takes the library over; and unloads the rest.
+# Every answer is a result word. The last one is the completion marker XOR whatever a call
+# answered that it should not have.
+TWIN_ROUNDS = 8
+TWIN_WORKER_OFF = 0x140
+TWIN_DATA_MEM_SIZE = 0x9000
+TWIN_COUNT_OFF = TWIN_DATA_MEM_SIZE - 0x10
+TWIN_MARKS = (0x11110000, 0x22220000, 0x33330000)
+NID_DELAY_THREAD = 0xCEADEB47
+
+
+class TwinSpec(OverlaySpec):
+    library = "LadderTwin"
+    library_attribute = 0x0003             # and weak
+    import_library = LIB_THREADMAN
+    import_nid = NID_DELAY_THREAD
+    data_mem_size = TWIN_DATA_MEM_SIZE
+    labels = (("module_start", OVERLAY_START_OFF), ("module_stop", OVERLAY_STOP_OFF),
+              ("query", OVERLAY_QUERY_OFF), ("worker", TWIN_WORKER_OFF))
+    fnptr_target = TWIN_WORKER_OFF
+    translated_entries = (OVERLAY_START_OFF, OVERLAY_STOP_OFF, OVERLAY_QUERY_OFF, TWIN_WORKER_OFF)
+
+    def __init__(self) -> None:
+        super().__init__(1, 0x0E4E0D04, 0)
+        self.file_name = "twin.prx"
+        self.module_name = "ladder_twin"
+        self.guest_path = f"disc0:/PSP_GAME/USRDIR/{self.file_name}"
+
+
+TWIN = TwinSpec()
+
+
+def build_twin_asm() -> Asm:
+    a = Asm()
+    a.label("module_start")
+    a.i(0x23, 5, 8, 0)                     # t0 = argp[0]: the caller's report area
+    a.i(0x23, 5, 9, 4)                     # t1 = argp[1]: the mark
+    _overlay_hi_lo(a, 0x09, 11, OVERLAY_SLOT_OFF)                    # t3 = &slot
+    a.i(0x2B, 11, 9, 0)                    # sw t1, 0(t3)
+    a.i(0x2B, 8, 11, 0)                    # sw t3, 0(t0): where the slot landed
+    _overlay_hi_lo(a, 0x23, 12, OVERLAY_FNPTR_OFF, dest=13)          # t5 = &worker
+    a.i(0x2B, 8, 13, 4)                    # sw t5, 4(t0)
+    a.rr(31, 0, 0, 0, 0x08)                # jr ra
+    a.i(0x09, 0, 2, 0)                     # (delay) v0 = 0: stay resident
+    a.pad_to(OVERLAY_STOP_OFF)
+    a.label("module_stop")
+    _overlay_hi_lo(a, 0x23, 11, OVERLAY_SLOT_OFF, dest=2)            # v0 = slot
+    a.i(0x23, 5, 8, 0)                     # t0 = argp[0]: the caller's report word
+    a.i(0x2B, 8, 2, 0)                     # sw v0, 0(t0)
+    a.rr(31, 0, 0, 0, 0x08)
+    a.rr(0, 0, 2, 0, 0x21)                 # (delay) v0 = 0: stopped
+    a.pad_to(OVERLAY_QUERY_OFF)
+    a.label("query")
+    _overlay_hi_lo(a, 0x23, 11, OVERLAY_SLOT_OFF, dest=8)            # t0 = slot
+    a.rr(4, 8, 2, 0, 0x21)                 # v0 = a0 + t0
+    a.rr(31, 0, 0, 0, 0x08)
+    a.nop()
+    a.pad_to(TWIN_WORKER_OFF)
+    a.label("worker")
+    a.i(0x09, 29, 29, -16)                 # addiu sp, sp, -16
+    a.i(0x2B, 29, 31, 12)                  # sw ra, 12(sp)
+    a.i(0x2B, 29, 16, 8)                   # sw s0, 8(sp)
+    a.i(0x09, 0, 16, TWIN_ROUNDS)          # s0 = rounds
+    a.label("round")
+    a.i(0x09, 0, 4, 100)                   # a0 = 100 us
+    a.call_relocated(OVERLAY_STUB_OFF)     # jal sceKernelDelayThread's stub: the other worker runs
+    _overlay_hi_lo(a, 0x09, 11, TWIN_COUNT_OFF)                      # t3 = &count
+    a.i(0x23, 11, 8, 0)
+    a.i(0x09, 8, 8, 1)
+    a.i(0x2B, 11, 8, 0)                    # count += 1
+    a.i(0x09, 16, 16, -1)
+    a.bne(16, 0, "round")
+    a.nop()
+    _overlay_hi_lo(a, 0x23, 11, OVERLAY_SLOT_OFF, dest=2)            # v0 = slot
+    a.i(0x23, 29, 16, 8)
+    a.i(0x23, 29, 31, 12)
+    a.rr(31, 0, 0, 0, 0x08)
+    a.i(0x09, 29, 29, 16)                  # (delay)
+    a.pad_to(OVERLAY_STUB_OFF)
+    a.raw(0x03E00008)                      # import stub: jr ra
+    a.nop()
+    return a
+
+
+TWINS_MAIN_BASE = 0x08B00000
+TWINS_MAIN_ENTRY_OFF = 0x10
+TWINS_PATH_OFF = 0x300
+TWINS_THREAD_NAME_OFF = 0x330
+TWINS_REPORT_OFF = 0x340             # per instance: the slot's and the worker's addresses
+TWINS_BLOCK_OFF = 0x360              # an entry's argument block
+TWINS_STATUS_OFF = 0x370
+TWINS_STOP_WORD_OFF = 0x374
+TWINS_RESULTS_OFF = 0x400
+TWINS_RESULT_COUNT = 16
+TWINS_FILE_OFF = 0x480               # a copy of twin.prx, 64-byte aligned (PSPSDK pspmodulemgr.h)
+TWINS_COMPLETE = 0x0E4E0D7E
+NID_LOAD_MODULE_BUFFER_USB_WLAN = 0xF9275D98
+NID_WAIT_THREAD_END = 0x278C0DF5
+(TWINS_LOAD, TWINS_START, TWINS_STOP, TWINS_UNLOAD, TWINS_LOAD_BUFFER, TWINS_CREATE_THREAD,
+ TWINS_START_THREAD, TWINS_WAIT_THREAD, TWINS_QUERY) = range(9)
+
+
+def twins_image_span() -> int:
+    """What one instance takes from the partition, which hands out 256-byte slots."""
+    return (OVERLAY_DATA_VADDR + TWIN_DATA_MEM_SIZE + 0xFF) & ~0xFF
+
+
+def twins_result_expectations(plan: Plan) -> tuple[tuple[int, int], ...]:
+    one, two, three = TWIN_MARKS
+    values = (
+        1,                                   # the second load answered another UID
+        twins_image_span(),                  # its image lies right above the first one
+        TWIN_ROUNDS, TWIN_ROUNDS,            # each worker counted in its own image
+        one + 0x10, two + 0x20,              # each instance's query, by address
+        one + 0x30,                          # the import: the first instance keeps the library
+        one,                                 # the first instance stops,
+        two + 0x40,                          #   and the second still answers
+        2 * twins_image_span(),              # the one from memory lies above the first two
+        three + 0x50, three + 0x60,          #   and, once started, has the library
+        two,                                 # the second instance stops,
+        three + 0x70,                        #   and the import still goes to the last one
+        three,                               # which stops too
+        TWINS_COMPLETE,                      # XOR the OR of every unexpected answer (0)
+    )
+    assert len(values) == TWINS_RESULT_COUNT
+    results = plan.base + plan.data_seg_vaddr + TWINS_RESULTS_OFF
+    return tuple((results + 4 * index, value & 0xFFFFFFFF) for index, value in enumerate(values))
+
+
+def build_twins_main(plan: Plan) -> Asm:
+    a = Asm()
+    uids = (16, 17, 18)                      # s0..s2: one UID per instance
+    results, wrong, workers = 20, 21, (19, 22)
+    saved = (16, 17, 18, 19, 20, 21, 22)
+    next_result = iter(range(TWINS_RESULT_COUNT - 1))
+
+    def ref(reg: int, off: int) -> None:
+        plan.addr_ref(a, reg, off)
+
+    def call(stub: int) -> None:
+        a.call_literal(plan.stub_address(stub))
+
+    def store_result(reg: int) -> None:
+        a.i(0x2B, results, reg, 4 * next(next_result))
+
+    def load_word(reg: int, off: int) -> None:
+        ref(reg, off)
+        a.i(0x23, reg, reg, 0)
+
+    def must_be(reg: int, want: int) -> None:
+        """wrong |= reg ^ want, register against register."""
+        a.rr(reg, want, 9, 0, 0x26)
+        a.rr(wrong, 9, wrong, 0, 0x25)
+
+    def loaded(instance: int) -> None:
+        a.rr(2, 0, uids[instance], 0, 0x25)  # uid = v0
+        a.bltz(uids[instance], "failed")
+        a.nop()
+
+    def load(instance: int) -> None:
+        ref(4, TWINS_PATH_OFF)
+        a.i(0x09, 0, 5, 0)
+        a.i(0x09, 0, 6, 0)
+        call(TWINS_LOAD)
+        loaded(instance)
+
+    def entry_call(stub: int, instance: int, words: int) -> None:
+        """StartModule or StopModule with the argument block, and a status word that must be 0."""
+        ref(9, TWINS_STATUS_OFF)
+        a.li(10, OVERLAY_STATUS_SENTINEL)
+        a.i(0x2B, 9, 10, 0)
+        a.rr(uids[instance], 0, 4, 0, 0x25)
+        a.i(0x09, 0, 5, 4 * words)
+        ref(6, TWINS_BLOCK_OFF)
+        ref(7, TWINS_STATUS_OFF)
+        a.i(0x09, 0, 8, 0)
+        call(stub)
+        must_be(2, uids[instance] if stub == TWINS_START else 0)
+        load_word(10, TWINS_STATUS_OFF)
+        must_be(10, 0)
+
+    def start(instance: int) -> None:
+        ref(9, TWINS_REPORT_OFF + 8 * instance)
+        ref(10, TWINS_BLOCK_OFF)
+        a.i(0x2B, 10, 9, 0)
+        a.li(9, TWIN_MARKS[instance])
+        a.i(0x2B, 10, 9, 4)
+        entry_call(TWINS_START, instance, 2)
+
+    def stop_and_unload(instance: int) -> None:
+        ref(9, TWINS_STOP_WORD_OFF)
+        a.i(0x2B, 9, 0, 0)
+        ref(10, TWINS_BLOCK_OFF)
+        a.i(0x2B, 10, 9, 0)
+        entry_call(TWINS_STOP, instance, 1)
+        load_word(9, TWINS_STOP_WORD_OFF)
+        store_result(9)
+        a.rr(uids[instance], 0, 4, 0, 0x25)
+        call(TWINS_UNLOAD)
+        must_be(2, uids[instance])
+
+    def worker(instance: int) -> None:
+        ref(4, TWINS_THREAD_NAME_OFF)
+        load_word(5, TWINS_REPORT_OFF + 8 * instance + 4)
+        a.i(0x09, 0, 6, 0x18)                # stronger than this thread, so it runs to its sleep
+        a.i(0x09, 0, 7, 0x1000)
+        a.i(0x09, 0, 8, 0)
+        a.i(0x09, 0, 9, 0)
+        call(TWINS_CREATE_THREAD)
+        a.rr(2, 0, workers[instance], 0, 0x25)
+        a.rr(2, 0, 4, 0, 0x25)
+        a.i(0x09, 0, 5, 0)
+        a.i(0x09, 0, 6, 0)
+        call(TWINS_START_THREAD)
+        must_be(2, 0)
+
+    def query(instance: int, argument: int) -> None:
+        load_word(25, TWINS_REPORT_OFF + 8 * instance + 4)
+        a.i(0x09, 25, 25, OVERLAY_QUERY_OFF - TWIN_WORKER_OFF)
+        a.i(0x09, 0, 4, argument)
+        a.rr(25, 0, 31, 0, 0x09)             # jalr t9
+        a.nop()
+        store_result(2)
+
+    def imported_query(argument: int) -> None:
+        a.i(0x09, 0, 4, argument)
+        call(TWINS_QUERY)
+        store_result(2)
+
+    def slot_distance(instance: int) -> None:
+        """How far the instance's slot lies above the first one's."""
+        load_word(9, TWINS_REPORT_OFF + 8 * instance)
+        load_word(10, TWINS_REPORT_OFF)
+        a.rr(9, 10, 9, 0, 0x23)
+        store_result(9)
+
+    a.pad_to(TWINS_MAIN_ENTRY_OFF)
+    a.label("entry")
+    a.i(0x09, 29, 29, -48)
+    a.i(0x2B, 29, 31, 44)
+    for slot, reg in enumerate(saved):
+        a.i(0x2B, 29, reg, 40 - 4 * slot)
+    ref(results, TWINS_RESULTS_OFF)
+    a.rr(0, 0, wrong, 0, 0x25)
+    load(0)
+    start(0)
+    worker(0)                                # asleep inside its image during the next load
+    load(1)
+    a.rr(uids[0], uids[1], 9, 0, 0x26)
+    a.rr(0, 9, 9, 0, 0x2B)                   # sltu t1, zero, t1
+    store_result(9)
+    start(1)
+    slot_distance(1)
+    worker(1)
+    for instance in range(2):
+        a.rr(workers[instance], 0, 4, 0, 0x25)
+        a.i(0x09, 0, 5, 0)
+        call(TWINS_WAIT_THREAD)
+        a.li(10, TWIN_MARKS[instance])
+        must_be(2, 10)
+    for instance in range(2):
+        load_word(9, TWINS_REPORT_OFF + 8 * instance)
+        a.i(0x23, 9, 9, TWIN_COUNT_OFF - OVERLAY_SLOT_OFF)
+        store_result(9)
+    query(0, 0x10)
+    query(1, 0x20)
+    imported_query(0x30)
+    a.li(4, len(build_overlay_prx(TWIN)))
+    ref(5, TWINS_FILE_OFF)
+    a.i(0x09, 0, 6, 0)
+    a.i(0x09, 0, 7, 0)
+    call(TWINS_LOAD_BUFFER)
+    loaded(2)
+    stop_and_unload(0)
+    query(1, 0x40)
+    start(2)
+    slot_distance(2)
+    imported_query(0x50)
+    query(2, 0x60)
+    stop_and_unload(1)
+    imported_query(0x70)
+    stop_and_unload(2)
+    a.li(9, TWINS_COMPLETE)
+    a.rr(9, wrong, 9, 0, 0x26)
+    a.i(0x2B, results, 9, 4 * (TWINS_RESULT_COUNT - 1))
+    a.beq(0, 0, "epilogue")
+    a.nop()
+    a.label("failed")
+    a.li(9, OVERLAY_FAIL)
+    a.i(0x2B, results, 9, 4 * (TWINS_RESULT_COUNT - 1))
+    a.label("epilogue")
+    for slot, reg in enumerate(saved):
+        a.i(0x23, 29, reg, 40 - 4 * slot)
+    a.i(0x23, 29, 31, 44)
+    a.rr(31, 0, 0, 0, 0x08)
+    a.i(0x09, 29, 29, 48)                    # (delay)
+    if next(next_result, None) is not None:
+        raise RuntimeError("ladder-twins: a result word is never written")
+    return a
+
+
+# The workloads whose modules the runtime places, with those modules.
+MODULE_WORKLOADS: dict[str, tuple[OverlaySpec, ...]] = {
+    "ladder-overlay": OVERLAYS,
+    "ladder-twins": (TWIN,),
+}
+MODULE_WORKLOAD_TITLES = {
+    "ladder-overlay": "Platform ladder overlay modules",
+    "ladder-twins": "Platform ladder module instances",
+}
+
+
 def overlay_title_manifest(plan: Plan) -> bytes:
-    """The title manifest that maps each overlay's guest path to a runtime-placed
+    """The title manifest that maps each module's guest path to a runtime-placed
     module: the runtime half of where the game's sceKernelLoadModule paths lead."""
     manifest = {
         "schema_version": 1,
-        "id": "platform-ladder-overlay",
-        "display_name": "Platform ladder overlay modules",
+        "id": f"platform-{plan.name}",
+        "display_name": MODULE_WORKLOAD_TITLES[plan.name],
         "kind": "synthetic",
         "game_name": plan.game_name,
         "executable": {
@@ -2041,17 +2406,17 @@ def overlay_title_manifest(plan: Plan) -> bytes:
         "modules": [
             {"name": spec.file_name, "required": True, "role": "guest-prx",
              "placement": "runtime", "guest_path": spec.guest_path}
-            for spec in OVERLAYS
+            for spec in MODULE_WORKLOADS[plan.name]
         ],
         "filesystem": {
             "data_root": "",
-            "memory_stick_root": "build/platform-ladder/ladder-overlay/memstick",
+            "memory_stick_root": f"build/platform-ladder/{plan.name}/memstick",
             "device_prefixes": ["host0:", "ms0:"],
         },
         "hle_profile": "generic",
         "feature_requirements": ["allegrex-core"],
         "verification_profile": "platform-ladder",
-        "notes": "Source-owned ladder-overlay fixture; no retail bytes.",
+        "notes": f"Source-owned {plan.name} fixture; no retail bytes.",
     }
     return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("ascii")
 
@@ -2283,6 +2648,34 @@ def _register_plans() -> None:
         expected_value_fn=lambda p: OVERLAY_COMPLETE,
         label_contract={"entry": OVERLAY_MAIN_ENTRY_OFF},
     )
+    twin_file = build_overlay_prx(TWIN)
+    PLANS["ladder-twins"] = Plan(
+        name="ladder-twins",
+        game_name="pl_twins",
+        base=TWINS_MAIN_BASE,
+        entry_offset=TWINS_MAIN_ENTRY_OFF,
+        build_asm=build_twins_main,
+        imports=[
+            (LIB_MODULEMGR, [NID_LOAD_MODULE, NID_START_MODULE, NID_STOP_MODULE,
+                             NID_UNLOAD_MODULE, NID_LOAD_MODULE_BUFFER_USB_WLAN]),
+            (LIB_THREADMAN, [NID_CREATE_THREAD, NID_START_THREAD, NID_WAIT_THREAD_END]),
+            (TWIN.library, [TWIN.export_nid]),
+        ],
+        data_words={},
+        data_strings={
+            TWINS_PATH_OFF: TWIN.guest_path.encode("ascii") + b"\0",
+            TWINS_THREAD_NAME_OFF: b"twin_worker\0",
+            TWINS_FILE_OFF: twin_file,
+        },
+        data_file_size=TWINS_FILE_OFF + len(twin_file),
+        data_mem_size=TWINS_FILE_OFF + len(twin_file),
+        relocate_calls=False,
+        relocate_data=False,
+        result_addr_fn=lambda p: (p.base + p.data_seg_vaddr + TWINS_RESULTS_OFF
+                                  + 4 * (TWINS_RESULT_COUNT - 1)),
+        expected_value_fn=lambda p: TWINS_COMPLETE,
+        label_contract={"entry": TWINS_MAIN_ENTRY_OFF},
+    )
 
 
 _register_plans()
@@ -2467,7 +2860,9 @@ def build_prx(plan: Plan) -> tuple[bytes, bytes]:
         cursor += len(token.encode("ascii")) + 1
     section_names = b"".join(token.encode("ascii") + b"\0" for token in SECTION_TOKENS)
 
-    shstr_offset = RELOC_FILE_OFFSET + len(relocation_bytes)
+    # Only a data segment longer than the gap before it moves the relocation section.
+    reloc_offset = max(RELOC_FILE_OFFSET, (DATA_FILE_OFFSET + len(data) + 0xF) & ~0xF)
+    shstr_offset = reloc_offset + len(relocation_bytes)
     section_table_offset = (shstr_offset + len(section_names) + 3) & ~3
 
     ident = b"\x7fELF" + bytes([1, 1, 1, 0]) + b"\0" * 8
@@ -2540,7 +2935,7 @@ def build_prx(plan: Plan) -> tuple[bytes, bytes]:
         )
     sections.append(
         section(".reloc.sceModuleInfo", SHT_PRX_RELOC, 0, 0,
-                RELOC_FILE_OFFSET, len(relocation_bytes), 4, 8)
+                reloc_offset, len(relocation_bytes), 4, 8)
     )
     sections.append(section(".shstrtab", 3, 0, 0, shstr_offset, len(section_names), 1))
 
@@ -2566,7 +2961,7 @@ def build_prx(plan: Plan) -> tuple[bytes, bytes]:
     blob[52 : 52 + len(program_headers)] = program_headers
     blob[TEXT_FILE_OFFSET : TEXT_FILE_OFFSET + len(text)] = text
     blob[DATA_FILE_OFFSET : DATA_FILE_OFFSET + len(data)] = data
-    blob[RELOC_FILE_OFFSET : RELOC_FILE_OFFSET + len(relocation_bytes)] = relocation_bytes
+    blob[reloc_offset : reloc_offset + len(relocation_bytes)] = relocation_bytes
     blob[shstr_offset : shstr_offset + len(section_names)] = section_names
     packed_sections = b"".join(sections)
     blob[section_table_offset : section_table_offset + len(packed_sections)] = packed_sections
@@ -2624,10 +3019,10 @@ def generate(out_dir: Path, workload: str) -> int:
         out_dir / "guest.psp": psp_header,
         out_dir / "manifest.json": manifest_bytes(plan, prx, psp_header, workload),
     }
-    if plan.name == "ladder-overlay":
-        # The overlays are the runtime-placed modules; title.json maps their guest
+    if plan.name in MODULE_WORKLOADS:
+        # These are the runtime-placed modules; title.json maps their guest
         # paths for the runtime (TITLE_MANIFEST) and they are staged as SR_MODULE_DIR.
-        for spec in OVERLAYS:
+        for spec in MODULE_WORKLOADS[plan.name]:
             outputs[out_dir / spec.file_name] = build_overlay_prx(spec)
         outputs[out_dir / "title.json"] = overlay_title_manifest(plan)
     changed = [str(path) for path, data in outputs.items() if write_if_changed(path, data)]
@@ -2666,11 +3061,11 @@ def required_symbols(workload: str) -> tuple[int, ...]:
     return tuple(symbols)
 
 
-def _verify_overlay_translation(fixture_dir: Path, main_c: str, chunks: str) -> None:
-    """Each overlay is a runtime-placed descriptor, never a fixed registration."""
-    if (fixture_dir / "title.json").read_bytes() != overlay_title_manifest(PLANS["ladder-overlay"]):
+def _verify_overlay_translation(plan: Plan, fixture_dir: Path, main_c: str, chunks: str) -> None:
+    """Each module is a runtime-placed descriptor, never a fixed registration."""
+    if (fixture_dir / "title.json").read_bytes() != overlay_title_manifest(plan):
         raise RuntimeError("overlay title manifest does not match the recipe")
-    for index, spec in enumerate(OVERLAYS):
+    for index, spec in enumerate(MODULE_WORKLOADS[plan.name]):
         data = (fixture_dir / spec.file_name).read_bytes()
         if data != build_overlay_prx(spec):
             raise RuntimeError(f"{spec.file_name} does not match the recipe")
@@ -2688,7 +3083,7 @@ def _verify_overlay_translation(fixture_dir: Path, main_c: str, chunks: str) -> 
         if base is None:
             raise RuntimeError(f"{spec.file_name} descriptor names no base symbol")
         prefix = base.group(1)
-        for offset in (OVERLAY_START_OFF, OVERLAY_STOP_OFF, OVERLAY_QUERY_OFF):
+        for offset in spec.translated_entries:
             if f"void {prefix}_{offset:08x}(CpuState *s)" not in chunks:
                 raise RuntimeError(f"{spec.file_name}: entry 0x{offset:x} was not translated")
         if f"MEM_R16((sr_{prefix}_base + " not in chunks:
@@ -2761,7 +3156,7 @@ def verify(build_dir: Path, workload: str) -> int:
             raise RuntimeError("title2 memory-cell address contract drifted")
 
     image_path = build_dir / f"{stem}_image.bin"
-    executable = build_dir / f"{stem}.exe"
+    executable = executable_path(build_dir, stem)
     main_c = build_dir / f"{stem}_recomp.c"
     funcs_h = build_dir / f"{stem}_recomp_funcs.h"
     imports_toml = build_dir / f"{stem}_imports.toml"
@@ -2818,11 +3213,11 @@ def verify(build_dir: Path, workload: str) -> int:
                 f"for crossing(s): {', '.join(missing)}"
             )
 
-    if plan.name == "ladder-overlay":
+    if plan.name in MODULE_WORKLOADS:
         library_text = "\n".join(
             path.read_text(encoding="ascii") for path in sorted(build_dir.glob("nk_lib_*.c"))
         )
-        _verify_overlay_translation(fixture_dir, main_c.read_text(encoding="ascii"),
+        _verify_overlay_translation(plan, fixture_dir, main_c.read_text(encoding="ascii"),
                                     generated_text + "\n" + library_text)
 
     image = image_path.read_bytes()
@@ -2849,25 +3244,66 @@ def multi_word_expectations(workload: str) -> tuple[tuple[int, int], ...] | None
         return title2_result_expectations(PLANS[workload])
     if workload == "ladder-overlay":
         return overlay_result_expectations(PLANS[workload])
+    if workload == "ladder-twins":
+        return twins_result_expectations(PLANS[workload])
     return None
+
+
+def module_records(combined: str, event: str) -> list[tuple[str, str, str, str]]:
+    return re.findall(
+        rf"GUEST_MODULE_{event}: (\S+) uid=(0x[0-9a-f]+) "
+        r"image=\[(0x[0-9a-f]{8}),(0x[0-9a-f]{8})\)", combined)
 
 
 def overlay_runtime_evidence_gaps(combined: str) -> list[str]:
     """The loader's own account of the run: four placements (A, B, C, A again), one
     load refused for lack of memory, and four unloads, each naming its module."""
     gaps = []
-    placed = re.findall(r"GUEST_MODULE_PLACED: (\S+) uid=0x[0-9a-f]+ image=\[(0x[0-9a-f]{8}),", combined)
+    placed = module_records(combined, "PLACED")
     expected_order = [OVERLAYS[0].file_name, OVERLAYS[1].file_name, OVERLAYS[2].file_name,
                       OVERLAYS[0].file_name]
-    if [name for name, _start in placed] != expected_order:
-        gaps.append(f"GUEST_MODULE_PLACED order {expected_order} (saw {[n for n, _ in placed]})")
-    elif placed[2][1] != placed[0][1] or placed[3][1] == placed[0][1]:
+    if [row[0] for row in placed] != expected_order or len({row[1] for row in placed}) != 4:
+        gaps.append(f"GUEST_MODULE_PLACED order {expected_order} under four UIDs (saw {placed})")
+    elif placed[2][2] != placed[0][2] or placed[3][2] == placed[0][2]:
         gaps.append("GUEST_MODULE_PLACED addresses: C at A's first base, A reloaded elsewhere")
     if combined.count(f"GUEST_MODULE_LOAD_NO_MEMORY: {OVERLAYS[2].file_name}") != 1:
         gaps.append("one GUEST_MODULE_LOAD_NO_MEMORY for the overlay that cannot fit")
-    if len(re.findall(r"GUEST_MODULE_UNLOADED: \S+ uid=", combined)) != 4:
-        gaps.append("four GUEST_MODULE_UNLOADED records")
+    if sorted(module_records(combined, "UNLOADED")) != sorted(placed):
+        gaps.append("one matching unload for each placement")
     return gaps
+
+
+def twins_runtime_evidence_gaps(combined: str) -> list[str]:
+    """The loader's own account of the run: three instances of twin.prx under three UIDs, each
+    above the one before, the third loaded from memory; the second started without the library
+    the first had registered; three unloads, and nothing refused."""
+    gaps = []
+    placed = module_records(combined, "PLACED")
+    if [row[0] for row in placed] != [TWIN.file_name] * 3 or len({row[1] for row in placed}) != 3:
+        gaps.append(f"three GUEST_MODULE_PLACED records under three UIDs (saw {placed})")
+    else:
+        one, two, three = placed
+        if two[2] != one[3] or three[2] != two[3]:
+            gaps.append("the second instance above the first, the third above the second")
+        calls = re.findall(rf'sceKernelLoadModuleBufferUsbWlan\("{re.escape(TWIN.guest_path)}"\) '
+                           r'-> uid=(0x[0-9a-f]+)', combined)
+        if calls != [three[1]]:
+            gaps.append("the third instance loaded from memory")
+        weak = re.findall(r"sceKernelStartModule\(uid=(0x[0-9a-f]+), path='[^']*'\) -> its library "
+                          r"is registered by the instance uid=(0x[0-9a-f]+); it is weak and stays there", combined)
+        if weak != [(two[1], one[1])]:
+            gaps.append("the second instance started beside the first library holder")
+    if sorted(module_records(combined, "UNLOADED")) != sorted(placed):
+        gaps.append("one matching unload for each placement")
+    if "GUEST_MODULE_BOUNDARY" in combined:
+        gaps.append("no GUEST_MODULE_BOUNDARY refusal")
+    return gaps
+
+
+MODULE_WORKLOAD_EVIDENCE = {
+    "ladder-overlay": overlay_runtime_evidence_gaps,
+    "ladder-twins": twins_runtime_evidence_gaps,
+}
 
 
 def validate_title2_negative_output(completed) -> None:
@@ -2879,7 +3315,8 @@ def validate_title2_negative_output(completed) -> None:
         )
     required = (
         "HLE: unimplemented nid 0xdead2f02 (unknown) (thread uid 0x",
-        '-> add a handler in src/rt/hle.c: sr_hle_register(0xdead2f02u, "sceUnknown", h_...);',
+        '-> add a handler in its subsystem\'s src/rt/hle_<subsystem>.c: '
+        'sr_hle_register(0xdead2f02u, "sceUnknown", h_...);',
     )
     missing = [marker for marker in required if marker not in combined]
     if missing:
@@ -2924,13 +3361,14 @@ def hermetic_host_roots(workload: str) -> Iterator[tuple[dict[str, str], Path | 
         yield environment, fs_root
 
 
-def run(build_dir: Path, workload: str, negative: bool = False) -> int:
+def run(build_dir: Path, workload: str, negative: bool = False, *,
+        run_child: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> int:
     plan = effective_plan(workload)
     stem = game_name_of(workload)
     # The runtime is spawned with cwd=ROOT, so every path handed to the child is
     # absolute: a relative program path is resolved by CreateProcess against THIS
     # process's cwd, which is not the frame the child runs in.
-    executable = (build_dir / f"{stem}.exe").resolve()
+    executable = executable_path(build_dir, stem).resolve()
     image_path = (build_dir / f"{stem}_image.bin").resolve()
 
     if workload == "ladder-title2-negative":
@@ -2967,8 +3405,8 @@ def run(build_dir: Path, workload: str, negative: bool = False) -> int:
         environment.update(root_environment)
         for key, value in plan.env.items():
             environment[key] = value
-        if workload == "ladder-overlay":
-            # The staged module directory: where the runtime finds the overlay files
+        if workload in MODULE_WORKLOADS:
+            # The staged module directory: where the runtime finds the module files
             # the title manifest names (the source-owned fixture, never a title tree).
             environment["SR_MODULE_DIR"] = str((build_dir / "fixture").resolve())
 
@@ -2991,7 +3429,7 @@ def run(build_dir: Path, workload: str, negative: bool = False) -> int:
             )
         else:
             command.append(f"--expect-u32=0x{plan.result_addr():08x}:0x{expected:08x}")
-        completed = subprocess.run(
+        completed = (run_child or subprocess.run)(
             command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=120
         )
     log_suffix = "" if not negative else ".negative"
@@ -3024,8 +3462,8 @@ def run(build_dir: Path, workload: str, negative: bool = False) -> int:
         )
     )
     missing = [marker for marker in (*markers, *expectation_markers) if marker not in combined]
-    if workload == "ladder-overlay":
-        missing += overlay_runtime_evidence_gaps(combined)
+    if workload in MODULE_WORKLOAD_EVIDENCE:
+        missing += MODULE_WORKLOAD_EVIDENCE[workload](combined)
     if missing:
         sys.stderr.write(combined)
         raise RuntimeError("runtime evidence omits: " + ", ".join(missing))

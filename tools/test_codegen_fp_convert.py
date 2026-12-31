@@ -663,9 +663,9 @@ int main(void) {
         fprintf(stderr, "FAIL cell3 fcc0 after false compare: %08x\\n", s.r[10]);
         failures++;
     }
-    /* bc1t taken over both skip markers */
-    if (s.r[12] == 0x0000deadu) {
-        fprintf(stderr, "FAIL cell3 branch-on-true-compare not taken\\n");
+    /* fpu_branch_hazard.expected: the adjacent branch still reads false. */
+    if (s.r[12] != 0x0000deadu) {
+        fprintf(stderr, "FAIL cell3 branch saw compare too soon\\n");
         failures++;
     }
     /* Second bc1t follows a GUEST ctc1 of bit 23 only: the branch must honor
@@ -1081,7 +1081,7 @@ class GeneratedScalarFcr31Tests(unittest.TestCase):
             _ccond(21, 20, 0xC),
             _bc1(1, 2),                                 # bc1t over nop+ori
             0x00000000,                                 # delay slot
-            _ori(12, 0xDEAD),                           # skipped when taken
+            _ori(12, 0xDEAD),                           # old FCC0 is clear
             _lui(8, 0x0080),                            # t0 = 0x00800000
             _ctc1(8),                                   # guest writes FCC0 only
             _bc1(1, 2),

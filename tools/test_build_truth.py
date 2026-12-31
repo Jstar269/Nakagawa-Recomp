@@ -49,6 +49,25 @@ PROFILE_TOOL_LAUNCH = (
 )
 
 
+#: The build fixture's clock (#6053). A run of make compares file times, and the computer's clock can be set
+#: back by a second or two between two of them: a file is then "in the future" or older than what it was made
+#: from, and make rightly builds it again. So each recipe of the fixture gives what it made the next time
+#: of a counter, all of them long past. The times then follow the order the work was done in, whatever
+#: the clock does. A file that something touches out of turn has the computer's time, newer than all of
+#: these, and still causes the rebuild that the tests refuse.
+TICK_TOOL = "tick.py"
+TICK_START = 1_000_000_000   # 2001-09-09, before any computer's clock today
+TICK_SECONDS = 10            # coarser than any file system's times
+TICK_SOURCE = f"""\
+import os, sys
+with open("ticks", "ab") as count:
+    count.write(b".")
+    tick = {TICK_START} + {TICK_SECONDS} * count.tell()
+for name in sys.argv[1:]:
+    os.utime(name, (tick, tick))
+"""
+
+
 def _set_mtime_after(path: Path, *references: Path) -> None:
     """Set ``path`` newer than the references without waiting for the clock."""
     latest = path.stat().st_mtime_ns
@@ -274,10 +293,12 @@ class BuildTruthTests(unittest.TestCase):
 
                 $(PROFILE_STAMP):
                 \t"$(PYTHON)" $(PROFILE_RUN) record --output $(PROFILE_MANIFEST) --section runtime --compiler "$(CC)" --entry "PROFILE_FLAGS=$(PROFILE_FLAGS)" --stamp "$@" --stale-glob ".profile-*" $(foreach obj,$(OBJS),--invalidate "$(obj)")
+                \t@"$(PYTHON)" {TICK_TOOL} "$@"
 
                 $(BUILD)/%.o: %.c $(PROFILE_STAMP)
                 \t@echo COMPILE $<
                 \t"$(CC)" $(PROFILE_FLAGS) $(DEPFLAGS) -c $< -o $@
+                \t@"$(PYTHON)" {TICK_TOOL} "$@" "$(@:.o=.d)"
 
                 -include $(PROFILE_STAMP)
                 -include $(OBJS:.o=.d)
@@ -286,11 +307,30 @@ class BuildTruthTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
+        (self.root / TICK_TOOL).write_text(TICK_SOURCE, encoding="ascii")
+        self.tick(*(path.name for path in self.root.iterdir() if path.is_file()))
 
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def tick(self, *names: str) -> None:
+        """Give files of the fixture the next time of its clock, as its recipes do."""
+        subprocess.run([sys.executable, TICK_TOOL, *names], cwd=self.root, check=True)
+
+    def edit(self, name: str, text: str) -> None:
+        """Change a source of the fixture after everything built so far."""
+        (self.root / name).write_text(text, encoding="ascii")
+        self.tick(name)
+
+    def not_yet(self) -> set[str]:
+        """The fixture's files whose time has not come yet. Make warns of them too, but MSYS2's
+        mingw32-make does not. The margin is for a file that was touched a moment ago."""
+        now = time.time() + 0.5
+        return {path.name for path in self.root.rglob("*") if path.is_file() and path.stat().st_mtime > now}
+
     def run_make(self, flags: str) -> str:
+        # Before make runs: a second or two ahead is over by the time it is done.
+        self.ahead = self.not_yet()
         env = dict(os.environ)
         env[PROFILE_TOOL_ENV] = str(PROFILE_TOOL)
         proc = subprocess.run(
@@ -311,21 +351,19 @@ class BuildTruthTests(unittest.TestCase):
             for line in output.splitlines()
             if line.startswith("COMPILE ")
         }
-        self.assertEqual(compiled, set(sources), output)
+        early = sorted(self.ahead | self.not_yet())
+        self.assertEqual(
+            compiled, set(sources),
+            f"a file's time has not come yet, so look at the computer's clock first: {', '.join(early)}\n{output}"
+            if early else output,
+        )
 
     def test_transitive_headers_and_profiles_drive_exact_rebuilds(self) -> None:
         self.assert_compiled(self.run_make("-O0"), "dependent.c", "unrelated.c")
         self.assert_compiled(self.run_make("-O0"))
 
-        (self.root / "inner.h").write_text("#define INNER_TOKEN 2\n", encoding="ascii")
-        _set_mtime_after(self.root / "inner.h", self.root / "build" / "dependent.o")
+        self.edit("inner.h", "#define INNER_TOKEN 2\n")
         self.assert_compiled(self.run_make("-O0"), "dependent.c")
-        # The forced future timestamp proves the dependency edge.  Normalize
-        # the fixture to the newly produced object before the unchanged-build
-        # assertion; otherwise Make would quite correctly see the synthetic
-        # future timestamp again on the next invocation.
-        dependent_obj = self.root / "build" / "dependent.o"
-        os.utime(self.root / "inner.h", ns=(dependent_obj.stat().st_mtime_ns,) * 2)
         self.assert_compiled(self.run_make("-O0"))
 
         self.assert_compiled(self.run_make("-O2"), "dependent.c", "unrelated.c")
@@ -333,12 +371,37 @@ class BuildTruthTests(unittest.TestCase):
         self.assert_compiled(self.run_make("-O0"), "dependent.c", "unrelated.c")
 
         (self.root / "inner.h").rename(self.root / "renamed.h")
-        (self.root / "outer.h").write_text('#include "renamed.h"\n', encoding="ascii")
-        _set_mtime_after(self.root / "outer.h", self.root / "build" / "dependent.o")
+        self.edit("outer.h", '#include "renamed.h"\n')
         self.assert_compiled(self.run_make("-O0"), "dependent.c")
+        self.assert_compiled(self.run_make("-O0"))
 
         manifest = json.loads((self.root / "build" / "profile.json").read_text())
         self.assertEqual(manifest["sections"]["runtime"]["entries"], ["PROFILE_FLAGS=-O0"])
+
+    def test_the_clock_decides_nothing_and_a_needless_rebuild_still_fails(self) -> None:
+        """#6053: every time make compares in the fixture is the fixture's own, in the order of the work, so a
+        clock that is set back can't cause a rebuild. A build that touches the profile once more does, and
+        is refused; and where a file's time has not come yet, the failure names the clock first."""
+        self.assert_compiled(self.run_make("-O0"), "dependent.c", "unrelated.c")
+        build = self.root / "build"
+        (stamp,) = build.glob(".profile-*")
+        made = [build / f"{stem}{suffix}" for stem in ("dependent", "unrelated") for suffix in (".o", ".d")]
+        given = [path for path in self.root.iterdir() if path.is_file() and path.name != "ticks"]
+        last_given = max(path.stat().st_mtime for path in given)
+        self.assertLess(TICK_START, min(path.stat().st_mtime for path in given))
+        self.assertLess(last_given, stamp.stat().st_mtime)
+        for path in made:
+            self.assertLess(stamp.stat().st_mtime, path.stat().st_mtime, path.name)
+            self.assertLess(path.stat().st_mtime, TICK_START + 100 * TICK_SECONDS, path.name)
+
+        for ahead in (0, 2, 3600):
+            with self.subTest(ahead=ahead):
+                now = time.time() + ahead
+                os.utime(stamp, (now, now))
+                with self.assertRaisesRegex(AssertionError, "COMPILE") as refused:
+                    self.assert_compiled(self.run_make("-O0"))
+                blamed = f"look at the computer's clock first: {stamp.name}" in str(refused.exception)
+                self.assertEqual(blamed, ahead > 0, str(refused.exception))
 
     def test_repository_rules_do_not_keep_manager_object_lists(self) -> None:
         makefile = read_makefile(ROOT)
@@ -617,6 +680,37 @@ def _expanded(text: str, variables: dict[str, list[str]], seen: frozenset[str] =
     return " ".join([text, *words]) if words else text
 
 
+def _compiled_lines(source: str, defined: frozenset[str]) -> list[str]:
+    """The lines of a C *source* that a build with these macros *defined* compiles. A condition that
+    asks more than whether macros are defined is not decided: both its sides are kept."""
+    def holds(kind: str, condition: str) -> bool | None:
+        if kind in ("ifdef", "ifndef"):
+            return (condition.split()[0] in defined) == (kind == "ifdef")
+        text = re.sub(r"defined\s*(?:\(\s*(\w+)\s*\)|(\w+))",
+                      lambda match: str((match[1] or match[2]) in defined), condition)
+        if re.sub(r"True|False|&&|\|\||!|[()\s]", "", text):
+            return None
+        return bool(eval(text.replace("&&", " and ").replace("||", " or ").replace("!", " not ").strip()))
+
+    kept: list[str] = []
+    # Per open conditional: whether this branch is compiled, and whether an earlier one surely was.
+    stack: list[tuple[bool, bool]] = []
+    for line in re.sub(r"\\\r?\n", " ", source).splitlines():
+        directive = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if directive is None:
+            if all(compiled for compiled, _ in stack):
+                kept.append(line)
+            continue
+        kind, condition = directive[1], re.sub(r"/\*.*?(?:\*/|$)", "", directive[2])
+        if kind == "endif":
+            stack.pop()
+            continue
+        taken = stack.pop()[1] if kind in ("elif", "else") else False
+        now = True if kind == "else" else holds(kind, condition)
+        stack.append((not taken and now is not False, taken or now is True))
+    return kept
+
+
 class Sdl3vkLinkDependencyTests(unittest.TestCase):
     """sdl3vk.c calls into fbcap_policy.c and the presenter-neutral capture
     service fbcap.c, so every recipe that compiles the backend must also supply
@@ -644,6 +738,55 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         for symbol in called:
             definition = re.compile(rf"^\w[\w \t*]*\b{symbol}\s*\(", re.MULTILINE)
             self.assertRegex(service, definition, msg=symbol)
+
+    def test_the_dialog_renderer_selftest_links_the_movie_upscaler(self) -> None:
+        """#5115: gui.c calls the Anime4K pass (anime4k_create, _record, _stages_for, _destroy,
+        _parse_movie_mode). Its present selftest stubs them, but its dialog renderer build defines
+        no stubs, and SDL3VK_SRCS does not carry anime4k_pass.c, so the dialog selftest linked
+        only where --gc-sections dropped every caller (Linux) and failed on Windows. Its own
+        source list carries the pass, as RT_SRCS does."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        called = sorted(set(re.findall(r"\b(anime4k_\w+)\s*\(", gui)))
+        self.assertIn("anime4k_create", called)
+        dialog = gui[gui.index("#ifdef SR_GUI_DIALOG_RENDER_SELFTEST"):]
+        dialog = dialog[:dialog.index("#elif defined(SR_GUI_PRESENT_SELFTEST)")]
+        stubbed = [name for name in called if re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;]*\{{", dialog, re.M)]
+        sources = [text for _, text in self.lines if re.match(r"\s*HLE_DIALOG_RENDER_SOURCES\s*:?=", text)]
+        self.assertEqual(len(sources), 1, sources)
+        if len(stubbed) != len(called):
+            self.assertIn("src/rt/gpu_sdl3vk/anime4k_pass.c", sources[0])
+        pass_source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "anime4k_pass.c").read_text(encoding="utf-8")
+        for name in called:
+            self.assertRegex(pass_source, rf"(?m)^\w[\w \t*]*\b{name}\s*\(", name)
+
+    def test_the_dialog_renderer_selftest_has_every_renderer_call(self) -> None:
+        """#6118: gui.c came to call gegpu_set_render_scale in a part the dialog renderer selftest
+        compiles. That test links no ge_gpu.c, and only the present selftest had a stand-in, so it
+        linked only where --gc-sections drops the caller (Linux) and failed on Windows."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        built = "\n".join(_compiled_lines(gui, frozenset({
+            "SR_GUI_PRESENT_SELFTEST", "SR_GUI_DIALOG_RENDER_SELFTEST", "SR_SDL3VK", "_WIN32"})))
+        built = re.sub(r"/\*.*?\*/", "", built, flags=re.S)
+        called = sorted(set(re.findall(r"\b(gegpu_\w+)\s*\(", built)))
+        self.assertIn("gegpu_set_render_scale", called)
+        harness = (ROOT / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
+        linked = f"{built}\n{harness}\n{header}"
+        missing = [name for name in called
+                   if not re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;{{]*\{{", linked, re.MULTILINE)]
+        self.assertEqual(missing, [], "gui.c calls these in the dialog renderer selftest's build, which has no body for them")
+        # overlay_host.c is linked for its fonts and drawing, without the pages and the input reader.
+        self.assertEqual(
+            sorted(set(re.findall(r"\bnk_overlay_host_(?:open|opened_by_touch|event|draw|build|close)\s*\(", built))), [],
+            "a menu's own calls need the pages, which that test does not link")
+
+    def test_compiled_lines_follow_the_conditionals(self) -> None:
+        text = ("#ifdef A\na\n#elif defined(B)\nb\n#else\nc\n#endif\n"
+                "#if defined(A) && \\\n    !defined(B) /* note */\nd\n#endif\n#ifndef A\n#ifdef B\ne\n#endif\n#endif\n"
+                "#if VERSION > 3\nf\n#else\ng\n#endif\n")
+        for names, want in (({"A"}, "adfg"), ({"B"}, "befg"), (set(), "cfg"), ({"A", "B"}, "afg")):
+            with self.subTest(names=names):
+                self.assertEqual("".join(_compiled_lines(text, frozenset(names))), want)
 
     def test_sdl3vk_srcs_bundles_the_backend_with_its_policy(self) -> None:
         definitions = [
@@ -1203,6 +1346,7 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         "$(PGF_BACKEND_SRC)",
         "src/rt/savedata.c",
         "src/rt/ge.c",
+        "src/rt/ge_thread.c",
         "src/rt/h264_null.c",
         "src/rt/sr_coro.c",
         "src/rt/sched.c",
@@ -1251,7 +1395,11 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
                          r"(?m)^portable-core-objects: portable-core-sdl3-audit \$\(PORTABLE_CORE_OBJS\)$")
         proc = self._audit()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS)
+        # $(ISO_BACKEND_SRC) is one entry that expands to the reader and its directory walk.
+        iso_backend = re.search(r"(?m)^ISO_BACKEND_SRC := (.+)$", read_makefile(ROOT))
+        if iso_backend is None:
+            self.fail("the Makefile defines no ISO_BACKEND_SRC")
+        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS) - 1 + len(iso_backend.group(1).split())
         self.assertIn(f"portable-core-sdl3-audit: PASS: {count} no-SDL3 sources reach no SDL3 header",
                       proc.stdout)
 
@@ -1303,7 +1451,7 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
 
     def test_the_3ds_build_takes_its_clock_and_threads_from_sdl3(self) -> None:
         # Review of b4dc24520 (M4): the 3DS Lite build compiles SDL3 for the 3DS, so sched.c's
-        # SCHED_HOST_SDL3 must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
+        # NK_HOST_THREADS must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
         # so the preprocessor answers here: the headers sched.c reaches under each definition.
         def sdl3_headers(*defines: str) -> set[str]:
             proc = subprocess.run(
@@ -1313,7 +1461,7 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
             return {word.split("SDL3/", 1)[1] for word in proc.stdout.split() if "SDL3/" in word}
 
         wanted = {"SDL_mutex.h", "SDL_thread.h", "SDL_timer.h", "SDL_video.h"}
-        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost SCHED_HOST_SDL3")
+        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost NK_HOST_THREADS")
         self.assertLessEqual(wanted, sdl3_headers("-DSR_SDL3VK"))
         self.assertEqual(sdl3_headers(), set(), "the no-SDL3 configuration reaches SDL3")
 
@@ -1828,17 +1976,20 @@ class OptimizationProfileContractTests(unittest.TestCase):
 
     def test_gcc_only_generated_code_flag_is_not_passed_to_clang(self) -> None:
         # #317: Clang refuses -ftrack-macro-expansion=0, so the generated-code flags carry it only
-        # for GCC. GCC's flags are unchanged.
+        # for GCC. GCC's flags are unchanged. A launcher in front of the compiler, as in
+        # CC="ccache clang", changes nothing; env stands in for it here.
         has_clang = shutil.which("clang") is not None
-        infos = self.run_compiler_infos(("CC=gcc",), *((("CC=clang",),) if has_clang else ()))
-        gcc = infos[0].get("RECOMP_FLAGS", "")
-        self.assertIn("-ftrack-macro-expansion=0", gcc.split())
-        self.assertIn("-fno-var-tracking", gcc.split())
+        launchers = ("", "env ") if shutil.which("env") else ("",)
+        compilers = [launcher + name for launcher in launchers
+                     for name in ("gcc", *(("clang",) if has_clang else ()))]
+        infos = self.run_compiler_infos(*((f"CC={compiler}",) for compiler in compilers))
+        for compiler, info in zip(compilers, infos, strict=True):
+            with self.subTest(CC=compiler):
+                flags = info.get("RECOMP_FLAGS", "").split()
+                self.assertEqual("-ftrack-macro-expansion=0" in flags, compiler.endswith("gcc"), flags)
+                self.assertIn("-fno-var-tracking", flags)
         if not has_clang:
             self.skipTest("clang is not on PATH")
-        clang = infos[1].get("RECOMP_FLAGS", "")
-        self.assertNotIn("-ftrack-macro-expansion=0", clang.split())
-        self.assertIn("-fno-var-tracking", clang.split())
 
     def test_hst_name_does_not_change_generic_optimization_defaults(self) -> None:
         info = self.run_compiler_info("GAME_NAME=hst")
@@ -3690,6 +3841,24 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIn("pacman -S mingw-w64-ucrt-x86_64-sdl3", combined_output)
         self.assertNotIn("fatal error: SDL3", combined_output, "Must fail at discovery phase before compiler execution")
 
+    @unittest.skipUnless(os.name == "nt", "only the Windows links use the delay library")
+    def test_the_sdl_delay_library_reads_the_library_that_was_found(self) -> None:
+        """#6168: an SDL3 folder can keep its import library in lib/x64 and call it SDL3.lib."""
+        if not self.make:
+            self.skipTest("GNU Make is required")
+        root = _scratch_build_root(self, "sdl3-delay")
+        library = root / "SDL3 dev" / "lib" / "x64" / "SDL3.lib"
+        header = root / "SDL3 dev" / "include" / "SDL3" / "SDL.h"
+        for path in (library, header):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"")
+        proc = subprocess.run(
+            [self.make, "-n", "--no-print-directory", f"{root.as_posix()}/nk_sdl_delay.a",
+             f"BUILD_ROOT={root.as_posix()}", f"SDL3_DIR={(root / 'SDL3 dev').as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f'--sdl-delay-lib "{library.as_posix()}"', proc.stdout)
+
     def test_copy_build_assets_supports_explicit_sdl3_dll_path(self) -> None:
         """copy_build_assets.ps1 must declare Sdl3DllPath parameter and Makefile must pass SDL3_DLL."""
         script_text = (ROOT / "tools" / "copy_build_assets.ps1").read_text(encoding="utf-8")
@@ -3887,7 +4056,6 @@ class MachinePortabilityTests(unittest.TestCase):
         # These name the bare file on purpose: a file-name comparison, a scratch file in a
         # temporary folder, and the assertions that the root path has no rule left.
         allowed = frozenset({
-            "tools/portability_inventory.py",
             "tools/test_progress_evidence.py",
             "tools/test_publish_audit.py",
             "tools/test_build_truth.py",
@@ -4119,6 +4287,86 @@ class StrbufSafetyTests(unittest.TestCase):
         self.assertIn("strbuf_selftest.c", makefile_text)
 
 
+class SharedBuildFileTests(unittest.TestCase):
+    """Files two builds share are put in place whole (#5697)."""
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import build_profile
+        self.build_profile = build_profile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.shared = Path(temporary.name) / "shared" / "font.pgf"
+
+    def test_a_reader_never_finds_a_part_of_the_file(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+
+        def look_then_replace(source, target):
+            self.assertEqual(self.shared.read_bytes(), b"old")
+            self.assertEqual(Path(source).read_bytes(), b"new font")
+            replace(source, target)
+
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved, \
+                mock.patch.object(self.build_profile.os, "fsync", wraps=os.fsync) as flushed:
+            self.build_profile.put_in_place(self.shared, b"new font")
+        self.assertEqual((flushed.call_count, moved.call_count), (1, 1))
+        self.assertEqual(self.shared.read_bytes(), b"new font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_file_another_build_reads_is_kept_when_it_is_the_same(self) -> None:
+        """Windows refuses the rename then. Make must still see a fresh file, or it runs again."""
+        self.build_profile.put_in_place(self.shared, b"font")
+        os.utime(self.shared, (1, 1))
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertGreater(self.shared.stat().st_mtime, 1)
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_with_other_bytes_is_tried_again_and_then_refused(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+        with mock.patch.object(self.build_profile.time, "sleep"):
+            with mock.patch.object(self.build_profile.os, "replace",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+                self.build_profile.put_in_place(self.shared, b"new")
+            self.assertEqual(self.shared.read_bytes(), b"new")
+            with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.build_profile.put_in_place(self.shared, b"newer")
+        self.assertEqual(self.shared.read_bytes(), b"new")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_that_cannot_be_read_either_is_tried_again(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"font")
+        with mock.patch.object(self.build_profile.time, "sleep"), \
+                mock.patch.object(self.build_profile.os, "replace",
+                                  side_effect=[PermissionError, mock.DEFAULT], wraps=os.replace), \
+                mock.patch.object(Path, "read_bytes", side_effect=PermissionError) as read:
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.shared.read_bytes(), b"font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_the_sdl3_lookup_and_the_font_files_are_put_in_place(self) -> None:
+        import nk_doctor_checks as ndc
+        with mock.patch.object(ndc, "sdl3_make_fragment", return_value="A := 1\n"), \
+                mock.patch.object(ndc, "put_in_place") as put:
+            ndc.write_sdl3_make_fragment(str(self.shared))
+            ndc.write_build_discovery_make_fragment(str(self.shared), explicit_vulkan="sdk")
+        self.assertEqual(put.call_count, 2)
+        # Make takes a font as done once its PGF is there: the licence text and the manifest
+        # another build copies with it must be there first.
+        rules = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8").splitlines()
+        converters = [line for line in rules if "tools/ttf2pgf.py \"$" in line]
+        self.assertEqual(len(converters), 3)
+        for line in converters:
+            self.assertRegex(line, r'--licence-output "\$\(PROJECT_FONT_GENERATED_DIR_PY\)/[^"]*-OFL\.txt"')
+        converter = (ROOT / "tools" / "ttf2pgf.py").read_text(encoding="utf-8")
+        writer = converter.split("def _write_outputs(", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(writer.index("put_in_place(path, data)"), writer.index("put_in_place(output, image)"))
+
+
 class Sdl3MakeFragmentTests(unittest.TestCase):
     """The Makefile reads SDL3 and Vulkan variables from one discovery pass."""
 
@@ -4166,6 +4414,13 @@ class Sdl3MakeFragmentTests(unittest.TestCase):
             "C:/Program Files/SDL3/lib/libSDL3.dll.a"))
         self.assertEqual(values["SDL3_INC_FLAGS"], '-I"C:/Program Files/SDL3/include"')
         self.assertEqual(values["SDL3_LDFLAGS"], '-L"C:/Program Files/SDL3/lib"')
+        self.assertEqual(values["SDL3_IMPORT_LIB"], "C:/Program Files/SDL3/lib/libSDL3.dll.a")
+
+    def test_the_import_library_is_the_one_that_was_found(self) -> None:
+        """#6168: SDL's own development package for Visual C++ keeps it as lib/x64/SDL3.lib."""
+        values = self._fragment(self._provider("explicit", "D:/SDL3/include", "D:/SDL3/lib/x64/SDL3.lib"))
+        self.assertEqual(values["SDL3_IMPORT_LIB"], "D:/SDL3/lib/x64/SDL3.lib")
+        self.assertEqual(values["SDL3_LDFLAGS"], '-L"D:/SDL3/lib/x64"')
 
     def test_msys2_provider_with_a_foreign_compiler_fails_closed_without_flags(self) -> None:
         import nk_doctor_checks as ndc
@@ -5141,6 +5396,8 @@ _C_KEPT_BUILD_LITERALS: dict[tuple[str, str], str] = {
         "directory, never the checkout's build/",
     ("tests/native/test_launch_resolution.c", "build"):
         "strstr() over the product's resolved executable path: a string read, nothing is written",
+    ("tests/native/test_package_builder.c", "build"):
+        "a build-log stage name the parser must not accept: a string compare, nothing is written",
 }
 
 
@@ -5517,9 +5774,10 @@ class LinkerSpellingTests(unittest.TestCase):
             # OS variable, so the Makefile derives a build for the host itself on a POSIX host as
             # it does there; a Mac building for Android links with the NDK's lld, which takes the
             # GNU spelling.
-            cases = (("Darwin", "OS=", "-Wl,-dead_strip"),
-                     ("Linux", "OS=", "-Wl,--gc-sections"),
-                     ("Darwin", "NK_TARGET=android", "-Wl,--gc-sections"))
+            # ld64 spells the link map -map, and a Mac's run path starts at @loader_path (#3390).
+            cases = (("Darwin", "OS=", "-Wl,-dead_strip", "-Wl,-map,probe.map", "@loader_path"),
+                     ("Linux", "OS=", "-Wl,--gc-sections", "-Wl,-Map,probe.map", "$ORIGIN"),
+                     ("Darwin", "NK_TARGET=android", "-Wl,--gc-sections", "-Wl,-Map,probe.map", None))
 
             def probe(index: int, host: str, target: str) -> subprocess.CompletedProcess:
                 root = _job_root(Path(temp), index)
@@ -5527,19 +5785,25 @@ class LinkerSpellingTests(unittest.TestCase):
                     [make, "--no-print-directory", "GAME_NAME=probe",
                      f"BUILD_ROOT={root.as_posix()}",
                      f"BUILD_DIR={root.as_posix()}", f"HOST_KIND={host}", target,
-                     "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS)",
+                     "LINK_MAP=probe.map",
+                     "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS); "
+                               "echo LINK_MAP_ARG=$(LINK_MAP_ARG); "
+                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS)",
                      "nkprobe"],
                     cwd=ROOT, capture_output=True, text=True, check=False,
                 )
 
             runs = _concurrently(
                 lambda case: probe(case[0], case[1][0], case[1][1]), list(enumerate(cases)))
-            for (host, target, expected), run in zip(cases, runs, strict=True):
+            for (host, target, expected, link_map, origin), run in zip(cases, runs, strict=True):
                 with self.subTest(host=host, target=target):
                     completed = run.result()
                     self.assertEqual(completed.returncode, 0,
                                      completed.stdout + completed.stderr)
-                    self.assertIn(f"LD_GC_SECTIONS={expected}", completed.stdout.splitlines())
+                    lines = completed.stdout.splitlines()
+                    self.assertIn(f"LD_GC_SECTIONS={expected}", lines)
+                    self.assertIn(f"LINK_MAP_ARG={link_map}", lines)
+                    self.assertIn(f"RUNPATH=-Wl,-rpath,{origin}" if origin else "RUNPATH=", lines)
 
     def test_the_build_host_is_detected_when_not_given(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")

@@ -12,6 +12,8 @@ import struct
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+if ROOT.name == "source" and (ROOT.parent / "bin/assets").is_dir():
+    ROOT = ROOT.parent / "bin"
 MANIFEST_PATH = ROOT / "assets/fonts/ui/manifest.json"
 UPSTREAM_COMMIT = "45e3d5269e4a17d823f6d84470bc084dc5ae46f6"
 
@@ -102,7 +104,27 @@ EXPECTED = {
         "license_upstream_sha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
         "instance": {"wght": 400},
     },
+    # The one font from another repository, byte for byte as its release has it: a static
+    # OpenType file with CFF outlines, since that project publishes no static TrueType one.
+    "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf": {
+        "family": "Noto Sans KR", "weight": 400,
+        "sha256": "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68",
+        "outlines": "cff",
+        "upstream_repository": "https://github.com/notofonts/noto-cjk",
+        "upstream_tag": "Sans2.004",
+        "upstream_commit": "523d033d6cb47f4a80c58a35753646f5c3608a78",
+        "upstream_path": "Sans/SubsetOTF/KR/NotoSansKR-Regular.otf",
+        "upstream_sha256": "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68",
+        "source_kind": "upstream-static",
+        "license_file": "assets/fonts/ui/noto-sans-kr/OFL.txt",
+        "license_sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+        "license_upstream_path": "LICENSE",
+        "license_upstream_sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    },
 }
+# What an entry from the manifest's own upstream never carries.
+OTHER_UPSTREAM_KEYS = ("outlines", "upstream_repository", "upstream_tag", "upstream_commit",
+                       "license_upstream_path")
 
 
 def sha256(path: Path) -> str:
@@ -144,13 +166,22 @@ class UiFontAssetsTests(unittest.TestCase):
             with self.subTest(font=path):
                 for key, value in expected.items():
                     self.assertEqual(entry.get(key), value, f"manifest {key} drifted for {path}")
-                self.assertTrue(entry["static"], f"{path} must be a static TTF")
+                for key in OTHER_UPSTREAM_KEYS:
+                    self.assertEqual(key in entry, key in expected, f"manifest {key} for {path}")
+                if entry["source_kind"] == "upstream-static":
+                    self.assertEqual(entry["sha256"], entry["upstream_sha256"],
+                                     f"{path} is not its upstream file byte for byte")
+                self.assertTrue(entry["static"], f"{path} must be a static font")
                 font_path = ROOT / path
                 self.assertTrue(font_path.is_file(), f"font is missing: {path}")
                 self.assertEqual(font_path.stat().st_size, entry["size_bytes"], path)
                 self.assertEqual(sha256(font_path), entry["sha256"], f"font hash mismatch: {path}")
                 tags = sfnt_table_tags(font_path)
-                self.assertIn(b"glyf", tags, f"expected TrueType outlines: {path}")
+                if entry.get("outlines") == "cff":
+                    self.assertIn(b"CFF ", tags, f"expected CFF outlines: {path}")
+                    self.assertNotIn(b"glyf", tags, f"expected CFF outlines alone: {path}")
+                else:
+                    self.assertIn(b"glyf", tags, f"expected TrueType outlines: {path}")
                 self.assertNotIn(b"fvar", tags, f"variable font cannot select a fixed weight: {path}")
 
                 license_path = ROOT / entry["license_file"]

@@ -46,7 +46,7 @@ def _write_iso(root: Path, name: str, disc_id: str, title: str) -> Path:
 def _bringup_report(*, failure: str = "UNSUPPORTED_IMPORT") -> dict:
     return {
         "failure_class": failure,
-        "issue_numbers": [308] if failure != "NONE" else [],
+        "issue_numbers": [],
         "stages": {
             "inspect": {"status": "PASS"},
             "prepare_import": {"status": "PASS"},
@@ -857,7 +857,7 @@ class LibrarySweepTests(unittest.TestCase):
         failure_row = {
             **_sweep_row("analyze"),
             "boundary_code": "ANALYZER_INTERNAL_ERROR",
-            "issue_numbers": [308],
+            "issue_numbers": [],
             "stopped_at_stage": "analyze",
             "stage_duration_ms": {**durations, "analyze": 1200},
         }
@@ -1236,12 +1236,11 @@ class LibrarySweepTests(unittest.TestCase):
         _write_iso(self.iso_dir, "import-stop.iso", "UCUS99993", "Import Stop Fixture")
         # The CLI smoke test owns producing these reports from the runtime output. Here the
         # input boundary is the saved JSON. Matching issue sets use the same consumer path.
-        cases = (
+        cases: tuple[tuple[str, list[int], str], ...] = (
             ("infrastructure", [4323], "#4323"),
-            ("adhoc", [1139], "#1139"),
-            ("unrelated-or-legacy", [308], "#308"),
-            ("mixed", [308, 1139, 4323], "#308, #1139, #4323"),
+            ("adhoc", [], "no issue: propose one"),
         )
+        self.assertEqual(library_sweep._issue_numbers({"issue_numbers": [308, 1139, 4323]}), [4323])
         for case, issues, tracking in cases:
             with self.subTest(case=case):
                 report = nk_cli.new_bringup_report()
@@ -1455,6 +1454,24 @@ class LibrarySweepTests(unittest.TestCase):
                 library_sweep._public_aggregate(
                     [private_value_row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1
                 )
+
+    def test_retired_issues_are_only_for_previous_aggregates(self) -> None:
+        row = _sweep_row("launch")
+        row["boundary_code"] = "UNSUPPORTED_IMPORT"
+        previous = library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1)
+        issues = [118, 280, 308, 313, 1139]
+        previous["top_blocker_classes"][0].update(issue_numbers=issues, tracking="#118, #280, #308, #313, #1139")
+        path = self.root / "previous.json"
+        path.write_text(json.dumps(previous), encoding="utf-8")
+        self.assertEqual(library_sweep._read_previous_public_aggregate(path), previous)
+        with self.assertRaisesRegex(ValueError, "blocker issue numbers are invalid"):
+            library_sweep._validate_public_aggregate(previous)
+        current = library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1,
+                                                  previous_aggregate=previous)
+        self.assertEqual(current["top_blocker_classes"][0]["issue_numbers"], [])
+        row["issue_numbers"] = [308]
+        with self.assertRaisesRegex(ValueError, "issue numbers are not source-backed"):
+            library_sweep._public_aggregate([row], SOURCE_COMMIT, SOURCE_FINGERPRINT, 120, 1)
 
     def test_imported_aggregate_rejects_impossible_ratchet_and_summaries(self) -> None:
         valid = library_sweep._public_aggregate(

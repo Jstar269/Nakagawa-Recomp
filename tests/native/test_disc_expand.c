@@ -121,6 +121,39 @@ void __wrap_nk_platform_file_lock_release(NkFileLock *lock) {
 }
 #endif
 
+/* With NK_TEST_WRAP_SYNC the link also wraps nk_platform_sync_file and
+   nk_platform_sync_dir (beside the malloc wrap) so one chosen flush can fail, as a full
+   or failing drive makes it: each counter counts down the calls still to pass. When a
+   flush fails, s_sync_watch (a record's path) is looked at. The folders flushed are kept
+   in s_sync_dirs, so a test sees which folder each flush was for. */
+#if defined(NK_TEST_WRAP_SYNC)
+bool __real_nk_platform_sync_file(FILE *f);
+bool __wrap_nk_platform_sync_file(FILE *f);
+bool __real_nk_platform_sync_dir(const char *dir);
+bool __wrap_nk_platform_sync_dir(const char *dir);
+static long s_sync_file_fail_at = -1;
+static long s_sync_dir_fail_at = -1;
+static const char *s_sync_watch = NULL;
+static bool s_sync_watch_present = false;
+static char s_sync_dirs[2][NATIVE_TEST_PATH_MAX + 192];
+static size_t s_sync_dir_count = 0;
+static bool sync_fails(long *fail_at) {
+    if (*fail_at < 0 || (*fail_at)-- != 0) return false;
+    s_sync_watch_present = s_sync_watch && !nk_platform_path_missing(s_sync_watch);
+    return true;
+}
+bool __wrap_nk_platform_sync_file(FILE *f) {
+    return !sync_fails(&s_sync_file_fail_at) && __real_nk_platform_sync_file(f);
+}
+bool __wrap_nk_platform_sync_dir(const char *dir) {
+    if (s_sync_dir_count < sizeof(s_sync_dirs) / sizeof(s_sync_dirs[0])) {
+        snprintf(s_sync_dirs[s_sync_dir_count], sizeof(s_sync_dirs[0]), "%s", dir);
+    }
+    s_sync_dir_count++;
+    return !sync_fails(&s_sync_dir_fail_at) && __real_nk_platform_sync_dir(dir);
+}
+#endif
+
 #define CHECK(cond)                                                                    \
     do {                                                                               \
         g_checks++;                                                                    \
@@ -1185,7 +1218,8 @@ static void test_chd_huff_allocation_failures(void) {
                     s_malloc_failed_size, status.code, status.message);
             CHECK(false);
         }
-        CHECK(strstr(status.message, "not enough memory") != NULL);
+        CHECK(strstr(status.message, "not enough memory") != NULL &&
+              strstr(status.message, "Close other apps and try again.") != NULL);
     }
     CHECK(lookup_failed); /* the HUFF decoder's lookup table was among them */
     printf("PASS CHD huff codec under a failing allocator (%ld allocations, each failed once)\n", n);
@@ -1216,6 +1250,60 @@ static void test_cancel_removes_partial(void) {
     free(image.data);
     printf("PASS cancel removes the partial image\n");
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+/* #5900: a program opens the finished image as the last block is written, and lets nobody rename it. */
+typedef struct {
+    char part[NATIVE_TEST_PATH_MAX + 8];
+    DWORD ms;
+    HANDLE file, thread;
+} HeldImage;
+
+static DWORD WINAPI held_image_release(LPVOID context) {
+    HeldImage *held = (HeldImage *)context;
+    Sleep(held->ms);
+    return CloseHandle(held->file) ? 0u : 1u;
+}
+
+static void held_image_progress(uint64_t done, uint64_t total, void *user) {
+    HeldImage *held = (HeldImage *)user;
+    if (done < total || held->thread) return;
+    held->file = CreateFileA(held->part, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, 0, NULL);
+    CHECK(held->file != INVALID_HANDLE_VALUE);
+    held->thread = CreateThread(NULL, 0, held_image_release, held, 0, NULL);
+    CHECK(held->thread != NULL);
+}
+
+static void test_held_image_takes_its_place(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    NkDiscExpandStatus status;
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    path_in(src, sizeof(src), "held.cso");
+    path_in(dst, sizeof(dst), "held.iso");
+    write_bytes(src, image.data, image.len);
+    free(image.data);
+    for (int moment = 0; moment < 2; ++moment) {
+        HeldImage held;
+        NkDiscExpandCallbacks callbacks = { held_image_progress, NULL, &held };
+        memset(&held, 0, sizeof(held));
+        held.ms = moment ? 1000u : 6000u;
+        snprintf(held.part, sizeof(held.part), "%s.part", dst);
+        const bool ok = nk_disc_expand_file(src, dst, &callbacks, NULL, &status);
+        CHECK(held.thread && WaitForSingleObject(held.thread, INFINITE) == WAIT_OBJECT_0);
+        CHECK(CloseHandle(held.thread));
+        CHECK(ok == (moment != 0));
+        if (moment) {
+            CHECK(file_equals(dst, g_iso, ISO_BYTES) && nk_platform_path_missing(held.part));
+        } else {
+            CHECK(strcmp(status.code, NK_DISC_WRITE_FAILED) == 0 && nk_platform_path_missing(dst));
+        }
+    }
+    printf("PASS an image a program holds for a moment takes its place, one held for good is refused\n");
+}
+#endif
 
 static void test_import_and_reuse(void) {
     Buf image = { NULL, 0, 0 };
@@ -1590,6 +1678,94 @@ static void test_chd_unknown_codec(void) {
     free(image.data);
 }
 
+/* #4886: a CHD refusal and a failed create end with what the player can do. Failing
+   before: they said what Nakagawa can't read, or that the file could not be made, and
+   stopped. */
+static void expect_refused_step(const char *label, const uint8_t *data, size_t len,
+                                const char *code, const char *step) {
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    char name[64];
+    NkDiscExpandStatus status;
+    uint64_t bytes = 0;
+    snprintf(name, sizeof(name), "step-%s.img", label);
+    path_in(src, sizeof(src), name);
+    snprintf(name, sizeof(name), "step-%s.iso", label);
+    path_in(dst, sizeof(dst), name);
+    write_bytes(src, data, len);
+    CHECK(!nk_disc_expand_file(src, dst, NULL, &bytes, &status));
+    if (strcmp(status.code, code) != 0 || strstr(status.message, step) == NULL) {
+        fprintf(stderr, "%s: expected %s naming \"%s\", got %s: %s\n", label, code, step,
+                status.code, status.message);
+        CHECK(false);
+    }
+    printf("PASS refuse %s -> %s with a step\n", label, code);
+}
+
+static void test_refusals_name_a_step(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    NkDiscExpandStatus status;
+    uint64_t bytes = 0;
+    /* A parent-linked image: a parent SHA-1 in the v5 header. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    memset(image.data + 104, 0x5A, 20u);
+    expect_refused_step("chd-parent", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "Add a complete CHD image or the game's .iso instead.");
+    /* A codec this libchdr lacks. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_COMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 16, CHD_TAG('n', 'k', 'x', 'x'));
+    expect_refused_step("chd-codec", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "Add the game's .iso instead.");
+    /* A header version after the ones libchdr knows. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 12, 6u);
+    expect_refused_step("chd-version", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "format version Nakagawa can't read. Add the game's .iso instead.");
+    /* The expanded image can't be made: a folder stands where its partial file goes. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    path_in(src, sizeof(src), "step-create.chd");
+    path_in(dst, sizeof(dst), "step-create.iso.part");
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_platform_mkdir_p(dst));
+    path_in(dst, sizeof(dst), "step-create.iso");
+    CHECK(!nk_disc_expand_file(src, dst, NULL, &bytes, &status));
+    if (strcmp(status.code, NK_DISC_WRITE_FAILED) != 0 ||
+        strstr(status.message, "Check that the drive has enough free space") == NULL) {
+        fprintf(stderr, "step-create: got %s: %s\n", status.code, status.message);
+        CHECK(false);
+    }
+    CHECK(nk_platform_path_missing(dst));
+    path_in(dst, sizeof(dst), "step-create.iso.part");
+    CHECK(nk_platform_remove_tree(dst, NULL));
+    printf("PASS a failed create names a step\n");
+    {
+        /* An import whose folder can't be made, as a file has its place, and one whose data
+           folder is too deep for the paths under it (#4886). */
+        NkDiscImport result;
+        char root[NATIVE_TEST_PATH_MAX];
+        char in_the_way[NATIVE_TEST_PATH_MAX + 16];
+        char deep[NK_MAX_PATH];
+        path_in(root, sizeof(root), "step-root");
+        CHECK(nk_platform_mkdir_p(root));
+        snprintf(in_the_way, sizeof(in_the_way), "%s%cdiscs", root, nk_platform_path_separator());
+        write_bytes(in_the_way, (const uint8_t *)"file", 4u);
+        CHECK(!nk_disc_import(src, root, NULL, &result, &status));
+        CHECK(strcmp(status.code, NK_DISC_WRITE_FAILED) == 0);
+        CHECK(strstr(status.message, nk_disc_folder_step(nk_platform_host_kind())) != NULL);
+        memset(deep, 'a', sizeof(deep));
+        deep[sizeof(deep) - 8u] = '\0';
+        CHECK(!nk_disc_import(src, deep, NULL, &result, &status));
+        CHECK(strcmp(status.message, NK_DATA_FOLDER_PATH_LONG_TEXT) == 0);
+        /* A phone has no folder to make writable. */
+        CHECK(strstr(nk_disc_folder_step(NK_HOST_ANDROID), "folder") == NULL);
+        CHECK(strstr(nk_disc_folder_step(NK_HOST_ANDROID), "free space") != NULL);
+        printf("PASS a failed import folder names a step\n");
+    }
+    free(image.data);
+}
+
 /* Two different images of one disc ID (say a retail dump and a fan
    translation) keep two expansions: neither import replaces the other. The
    two files here have one write time, so what keeps them apart is their
@@ -1850,7 +2026,9 @@ typedef enum {
     MEDDLE_GROW,    /* append a byte */
     MEDDLE_REWRITE, /* write `bytes` (the same size) and give it the fixed write time again */
     MEDDLE_TOUCH,   /* write the same bytes again: only the write time changes */
-    MEDDLE_CANCEL   /* ask for a cancel from here on */
+    MEDDLE_CANCEL,  /* ask for a cancel from here on */
+    MEDDLE_SWAP,    /* rename the file `other` over `path` */
+    MEDDLE_RELINK   /* point the folder link `path` at the folder `other` instead */
 } MeddleKind;
 
 typedef struct {
@@ -1860,6 +2038,7 @@ typedef struct {
     uint64_t keep;
     const uint8_t *bytes;
     size_t len;
+    const char *other;
     bool acted;
     bool refused; /* Windows: the change could not be made, the import holds the file */
     bool cancel_when_refused;
@@ -1877,6 +2056,9 @@ static FILE *meddle_open(Meddle *m, const char *mode) {
     }
     return f;
 }
+
+static bool make_folder_link(const char *link_path, const char *target);
+static void remove_folder_link(const char *link_path);
 
 static void meddle_now(Meddle *m) {
     FILE *f;
@@ -1910,6 +2092,25 @@ static void meddle_now(Meddle *m) {
         break;
     case MEDDLE_CANCEL:
         m->cancel = true;
+        break;
+    case MEDDLE_SWAP:
+#if defined(_WIN32) || defined(_WIN64)
+        /* The import holds the file with deletes denied, so the replace fails. */
+        if (!MoveFileExA(m->other, m->path, MOVEFILE_REPLACE_EXISTING)) {
+            DWORD why = GetLastError();
+            assert(why == ERROR_ACCESS_DENIED || why == ERROR_SHARING_VIOLATION);
+            m->refused = true;
+            if (m->cancel_when_refused) m->cancel = true;
+        }
+#else
+        assert(rename(m->other, m->path) == 0);
+#endif
+        break;
+    case MEDDLE_RELINK:
+        /* The import holds the file the link led to, not the link: no host
+           refuses this. */
+        remove_folder_link(m->path);
+        assert(make_folder_link(m->path, m->other));
         break;
     }
 }
@@ -2696,6 +2897,66 @@ static void test_import_access_denied(void) {
     printf("PASS a source this account may not read is refused as access denied\n");
 }
 
+/* The clock this system stamps a file's change with, in the stamp's own units. */
+static uint64_t file_clock_now(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+#else
+    struct timespec now;
+#if defined(CLOCK_REALTIME_COARSE)
+    assert(clock_gettime(CLOCK_REALTIME_COARSE, &now) == 0);
+#else
+    assert(clock_gettime(CLOCK_REALTIME, &now) == 0);
+#endif
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+#endif
+}
+
+/* #5967: change times move with the clock's tick. A stamp taken in the tick of the file's last
+   change was the same after another change in that tick, so a file rewritten and put back while
+   it was added passed as unchanged. The stamp of a file changed just now is past its tick. */
+static void test_source_stamp_is_past_its_tick(void) {
+    TwinImages t;
+    NkDiscSourceStamp stamp;
+    NkDiscExpandStatus status;
+    int early = 0;
+    int missed = 0;
+    make_twins(&t, "stamp-tick");
+    for (int i = 0; i < 20; i++) {
+        write_bytes(t.first, t.first_bytes, t.len);
+        stamp_write_time(t.first);
+        CHECK(nk_disc_source_stamp(t.first, &stamp));
+        if (stamp.changed == 0) {
+            free_twins(&t);
+            printf("SKIP stamp past its tick: this file system reports no change time\n");
+            return;
+        }
+        if (file_clock_now() <= stamp.changed) early++;
+        write_bytes(t.first, t.second_bytes, t.len);
+        write_bytes(t.first, t.first_bytes, t.len);
+        stamp_write_time(t.first);
+        if (nk_disc_source_unchanged(t.first, &stamp, &status)) missed++;
+    }
+    if (early != 0 || missed != 0) {
+        fprintf(stderr, "stamp: %d of 20 taken within the tick of the last change, %d changes "
+                        "missed\n", early, missed);
+        CHECK(false);
+    }
+    free_twins(&t);
+
+    /* The tick of the change itself is not past it. */
+    for (int i = 0; i < 5; i++) {
+        const uint64_t now = file_clock_now();
+        CHECK(nk_platform_file_clock_past(now) && file_clock_now() > now);
+    }
+    /* A time from another clock, far ahead, is not waited for; none at all is past. */
+    CHECK(nk_platform_file_clock_past(0u));
+    CHECK(!nk_platform_file_clock_past(file_clock_now() * 2u));
+    printf("PASS a stamp is past the clock tick of the file's last change\n");
+}
+
 /* A stamp field read the first time and 0 the next (or the other way round)
    is a change; a field 0 both times is one the file system does not keep. */
 static void test_source_stamp_field_lost(void) {
@@ -2979,6 +3240,149 @@ static void test_import_busy(void) {
     CHECK(nk_disc_import(src, root, NULL, &result, &status) && result.reused);
     free(image.data);
     printf("PASS a second import of the same file meanwhile is refused as busy\n");
+}
+
+/* A flush that fails fails the import (#5627), and nothing of it is kept: the image's own,
+   its folder's before either record is written, each record's, and the folder's again for
+   the .source's name. */
+static void test_import_flush_failure(void) {
+#if defined(NK_TEST_WRAP_SYNC)
+    static const struct {
+        const char *name;
+        long file_at, dir_at;
+        const char *says;
+        bool ref_written; /* when the flush fails */
+    } legs[] = {
+        { "image", 0, -1, "expanded disc image could not be written", false },
+        { "image-folder", -1, 0, "record could not be written", false },
+        { "ref", 1, -1, "record could not be written", false },
+        { "source", 2, -1, "record could not be written", true },
+        { "source-folder", -1, 1, "record could not be written", true },
+    };
+    Buf image = { NULL, 0, 0 };
+    char root[NATIVE_TEST_PATH_MAX];
+    char src[NATIVE_TEST_PATH_MAX];
+    char ref[NATIVE_TEST_PATH_MAX + 192];
+    char identity[NK_DISC_IDENTITY_CHARS + 1];
+    char name[NK_DISC_IDENTITY_CHARS + 16];
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    path_in(src, sizeof(src), "flush.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_disc_file_identity(src, NULL, identity, NULL, &status));
+    for (size_t i = 0; i < sizeof(legs) / sizeof(legs[0]); i++) {
+        bool ok;
+        snprintf(name, sizeof(name), "flush-%s", legs[i].name);
+        path_in(root, sizeof(root), name);
+        CHECK(nk_platform_mkdir_p(root));
+        snprintf(name, sizeof(name), "%s.ref", identity);
+        expanded_path(ref, sizeof(ref), root, name);
+        s_sync_watch = ref;
+        s_sync_watch_present = false;
+        s_sync_file_fail_at = legs[i].file_at;
+        s_sync_dir_fail_at = legs[i].dir_at;
+        ok = nk_disc_import(src, root, NULL, &result, &status);
+        s_sync_file_fail_at = -1;
+        s_sync_dir_fail_at = -1;
+        s_sync_watch = NULL;
+        if (ok || strcmp(status.code, NK_DISC_WRITE_FAILED) != 0 ||
+            strstr(status.message, legs[i].says) == NULL ||
+            s_sync_watch_present != legs[i].ref_written) {
+            fprintf(stderr, "flush %s: ok=%d ref=%d %s: %s\n", legs[i].name, (int)ok,
+                    (int)s_sync_watch_present, status.code, status.message);
+            CHECK(false);
+        }
+        CHECK(nothing_recorded(root, identity));
+        snprintf(name, sizeof(name), "%s.iso.part", identity);
+        expanded_path(ref, sizeof(ref), root, name);
+        CHECK(nk_platform_path_missing(ref));
+        /* The same file imports once the drive takes it. Both folder flushes are for the
+           folder the image went to, before the records and after them. */
+        s_sync_dir_count = 0;
+        CHECK(nk_disc_import(src, root, NULL, &result, &status) && !result.reused);
+        CHECK(s_sync_dir_count == 2);
+        for (size_t d = 0; d < 2; d++) {
+            size_t len = strlen(s_sync_dirs[d]);
+            CHECK(len > 0 && strncmp(result.iso_path, s_sync_dirs[d], len) == 0 &&
+                  strrchr(result.iso_path, nk_platform_path_separator()) == result.iso_path + len);
+        }
+        CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    }
+    free(image.data);
+    printf("PASS a flush that fails fails the import and keeps nothing\n");
+#else
+    printf("SKIP a flush that fails: this linker has no --wrap\n");
+#endif
+}
+
+/* What a stopped import left in discs/expanded goes with the next import of any file
+   (#5627), a reuse included; a staging image whose lock another import holds, and every
+   other file, stays. */
+static void test_import_removes_leftovers(void) {
+    static const char hex[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
+    Buf image = { NULL, 0, 0 };
+    char root[NATIVE_TEST_PATH_MAX];
+    char src[NATIVE_TEST_PATH_MAX];
+    char name[NK_DISC_IDENTITY_CHARS + 16];
+    char stopped_part[NATIVE_TEST_PATH_MAX + 192];
+    char stopped_lock[NATIVE_TEST_PATH_MAX + 192];
+    char stopped_whole[NATIVE_TEST_PATH_MAX + 192];
+    char busy_part[NATIVE_TEST_PATH_MAX + 192];
+    char busy_lock[NATIVE_TEST_PATH_MAX + 192];
+    char own_part[NATIVE_TEST_PATH_MAX + 192];
+    char kept_ref[NATIVE_TEST_PATH_MAX + 192];
+    char kept_other[NATIVE_TEST_PATH_MAX + 192];
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    NkFileLock held;
+    path_in(root, sizeof(root), "leftover-root");
+    expanded_path(own_part, sizeof(own_part), root, "");
+    CHECK(nk_platform_mkdir_p(own_part));
+    /* 63 digits and one more: identities no file here has. */
+    snprintf(name, sizeof(name), "%s1.iso.part", hex);
+    expanded_path(stopped_part, sizeof(stopped_part), root, name);
+    snprintf(name, sizeof(name), "%s1.lock", hex);
+    expanded_path(stopped_lock, sizeof(stopped_lock), root, name);
+    snprintf(name, sizeof(name), "%s1.ref", hex);
+    expanded_path(kept_ref, sizeof(kept_ref), root, name);
+    snprintf(name, sizeof(name), "%s2.iso", hex);
+    expanded_path(stopped_whole, sizeof(stopped_whole), root, name);
+    snprintf(name, sizeof(name), "%s3.iso.part", hex);
+    expanded_path(busy_part, sizeof(busy_part), root, name);
+    snprintf(name, sizeof(name), "%s3.lock", hex);
+    expanded_path(busy_lock, sizeof(busy_lock), root, name);
+    expanded_path(kept_other, sizeof(kept_other), root, "mine.iso.part");
+    write_bytes(stopped_part, g_iso, SECTOR);
+    write_bytes(stopped_lock, g_iso, 0);
+    write_bytes(stopped_whole, g_iso, ISO_BYTES);
+    write_bytes(busy_part, g_iso, SECTOR);
+    write_bytes(kept_ref, g_iso, 1);
+    write_bytes(kept_other, g_iso, 1);
+    CHECK(nk_platform_file_lock_acquire(&held, busy_lock, 0u));
+
+    path_in(src, sizeof(src), "leftover.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_disc_import(src, root, NULL, &result, &status) && !result.reused);
+    CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    CHECK(nk_platform_path_missing(stopped_part));
+    CHECK(nk_platform_path_missing(stopped_whole));
+    CHECK(nk_platform_path_missing(stopped_lock));
+    CHECK(!nk_platform_path_missing(busy_part));
+    CHECK(!nk_platform_path_missing(kept_ref) && !nk_platform_path_missing(kept_other));
+
+    /* The lock let go: the next import, a reuse, takes that one and its own. */
+    nk_platform_file_lock_release(&held);
+    snprintf(name, sizeof(name), "%s.iso.part", result.identity);
+    expanded_path(own_part, sizeof(own_part), root, name);
+    write_bytes(own_part, g_iso, SECTOR);
+    CHECK(nk_disc_import(src, root, NULL, &result, &status) && result.reused);
+    CHECK(nk_platform_path_missing(busy_part) && nk_platform_path_missing(own_part));
+    CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    CHECK(!nk_platform_path_missing(kept_ref) && !nk_platform_path_missing(kept_other));
+    free(image.data);
+    printf("PASS what a stopped import left is removed by the next import\n");
 }
 
 /* A failed import deletes its lock file while it still holds the lock (#3183 review): the
@@ -3334,6 +3738,14 @@ static bool make_folder_link(const char *link_path, const char *target) {
 #endif
 }
 
+static void remove_folder_link(const char *link_path) {
+#if defined(_WIN32) || defined(_WIN64)
+    assert(RemoveDirectoryA(link_path) != 0);
+#else
+    assert(unlink(link_path) == 0);
+#endif
+}
+
 static int g_link_legs_not_run;
 
 /* Review S1 of PR #2855: a link to a folder is not the folder. remove_empty_dir refuses it
@@ -3372,6 +3784,113 @@ static void test_remove_empty_dir_refuses_a_link(void) {
     printf("PASS a link to a folder is not removed as an empty folder\n");
 }
 
+/* #3909: a link on the input path is followed, as the file system opens it, and
+   the stamp is taken through it, so the file it leads to must stay the file
+   that is read. A stable folder link to an image adds that image. A link
+   pointed elsewhere while the image is read, at a copy with the same bytes and
+   write time, is refused by name and keeps nothing: only the stamp's volume,
+   file ID and change time tell the copy apart. A copy renamed over the path is
+   refused the same way where the rename can happen; on Windows the import's
+   hold refuses the rename itself. */
+static void test_import_through_a_link_or_a_swap(void) {
+    char dir_a[NATIVE_TEST_PATH_MAX];
+    char dir_b[NATIVE_TEST_PATH_MAX];
+    char image_a[NATIVE_TEST_PATH_MAX + 16];
+    char image_b[NATIVE_TEST_PATH_MAX + 16];
+    char link[NATIVE_TEST_PATH_MAX];
+    char source[NATIVE_TEST_PATH_MAX + 16];
+    char swapped[NATIVE_TEST_PATH_MAX];
+    char spare[NATIVE_TEST_PATH_MAX];
+    char root[NATIVE_TEST_PATH_MAX];
+    char identity[NK_DISC_IDENTITY_CHARS + 1];
+    char sep = nk_platform_path_separator();
+    Buf image = { NULL, 0, 0 };
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    Meddle meddle;
+    NkDiscExpandCallbacks meddling = { on_progress_meddle, on_cancel_meddle, &meddle };
+    bool ok;
+    int leg;
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, stored_kind);
+    path_in(dir_a, sizeof(dir_a), "linked-a");
+    path_in(dir_b, sizeof(dir_b), "linked-b");
+    CHECK(nk_platform_mkdir_p(dir_a) && nk_platform_mkdir_p(dir_b));
+    CHECK(snprintf(image_a, sizeof(image_a), "%s%cgame.cso", dir_a, sep) > 0);
+    CHECK(snprintf(image_b, sizeof(image_b), "%s%cgame.cso", dir_b, sep) > 0);
+    write_bytes(image_a, image.data, image.len);
+    write_bytes(image_b, image.data, image.len);
+    stamp_write_time(image_a);
+    stamp_write_time(image_b);
+    CHECK(nk_disc_file_identity(image_a, NULL, identity, NULL, &status));
+
+    path_in(link, sizeof(link), "linked");
+    if (!make_folder_link(link, dir_a)) {
+        printf("NOT_RUN: an import through a folder link: this host cannot make a folder link\n");
+        g_link_legs_not_run++;
+    } else {
+        CHECK(snprintf(source, sizeof(source), "%s%cgame.cso", link, sep) > 0);
+        /* A stable link: followed, and the image it leads to is added. */
+        path_in(root, sizeof(root), "linked-stable-root");
+        CHECK(nk_platform_mkdir_p(root));
+        CHECK(nk_disc_import(source, root, NULL, &result, &status));
+        CHECK(strcmp(result.identity, identity) == 0 && !result.reused);
+        CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+
+        /* Pointed at the copy while the identity is read (leg 0) and while the
+           image is expanded (leg 1). */
+        for (leg = 0; leg < 2; leg++) {
+            path_in(root, sizeof(root), leg ? "linked-expand-root" : "linked-identity-root");
+            CHECK(nk_platform_mkdir_p(root));
+            memset(&meddle, 0, sizeof(meddle));
+            meddle.path = link;
+            meddle.kind = MEDDLE_RELINK;
+            meddle.other = dir_b;
+            meddle.after = leg ? (uint64_t)image.len : 0u;
+            ok = nk_disc_import(source, root, &meddling, &result, &status);
+            if (!meddle.acted || ok || strcmp(status.code, NK_DISC_READ_FAILED) != 0 ||
+                strstr(status.message, "changed while Nakagawa was adding it") == NULL) {
+                fprintf(stderr, "link pointed elsewhere (leg %d): acted=%d ok=%d %s: %s\n", leg,
+                        (int)meddle.acted, (int)ok, status.code, status.message);
+                CHECK(false);
+            }
+            CHECK(nothing_recorded(root, identity));
+            remove_folder_link(link);
+            CHECK(make_folder_link(link, dir_a));
+        }
+        remove_folder_link(link);
+        printf("PASS a folder link on the input path is followed; one pointed elsewhere during "
+               "the read is refused\n");
+    }
+
+    /* A copy renamed over the path while the image is expanded. */
+    path_in(swapped, sizeof(swapped), "swapped.cso");
+    path_in(spare, sizeof(spare), "swapped-spare.cso");
+    write_bytes(swapped, image.data, image.len);
+    write_bytes(spare, image.data, image.len);
+    stamp_write_time(swapped);
+    stamp_write_time(spare);
+    path_in(root, sizeof(root), "swapped-root");
+    CHECK(nk_platform_mkdir_p(root));
+    memset(&meddle, 0, sizeof(meddle));
+    meddle.path = swapped;
+    meddle.kind = MEDDLE_SWAP;
+    meddle.other = spare;
+    meddle.after = (uint64_t)image.len;
+    meddle.cancel_when_refused = true;
+    ok = nk_disc_import(swapped, root, &meddling, &result, &status);
+    expect_meddle_refused("renamed over during the expansion", &meddle, ok, &status,
+                          NK_DISC_READ_FAILED);
+    CHECK(nothing_recorded(root, identity));
+    if (host_denies_writers()) {
+        CHECK(!nk_platform_path_missing(spare));
+    } else {
+        CHECK(strstr(status.message, "changed while Nakagawa was adding it") != NULL);
+        CHECK(nk_platform_path_missing(spare));
+    }
+    free(image.data);
+    printf("PASS a file renamed over the input during the read is refused\n");
+}
+
 int main(void) {
     char name[64];
     native_test_create_root("disc-expand");
@@ -3395,6 +3914,9 @@ int main(void) {
     test_chd_flac_fully_wasted_side_channel();
     test_chd_huff_allocation_failures();
     test_cancel_removes_partial();
+#if defined(_WIN32) || defined(_WIN64)
+    test_held_image_takes_its_place();
+#endif
     test_import_and_reuse();
     test_import_expecting_a_disc();
     test_import_expecting_a_disc_over_a_sampled_record();
@@ -3402,6 +3924,7 @@ int main(void) {
     test_chd_raw_sha1();
     test_chd_header_caps();
     test_chd_unknown_codec();
+    test_refusals_name_a_step();
     test_import_same_disc_id();
     test_import_full_content_identity();
     test_import_upgrades_sampled_record();
@@ -3414,10 +3937,13 @@ int main(void) {
     test_import_cancel_during_comparison();
     test_import_stored_image_short_or_unreadable();
     test_import_access_denied();
+    test_source_stamp_is_past_its_tick();
     test_source_stamp_field_lost();
     test_import_damaged_records();
     test_import_name_collision();
     test_import_busy();
+    test_import_flush_failure();
+    test_import_removes_leftovers();
     test_lock_file_deleted_while_held();
 #if !defined(_WIN32) && !defined(_WIN64)
     test_lock_waiter_after_name_changes();
@@ -3429,6 +3955,7 @@ int main(void) {
 #endif
     test_remove_empty_dir();
     test_remove_empty_dir_refuses_a_link();
+    test_import_through_a_link_or_a_swap();
     if (g_link_legs_not_run > 0) {
         printf("SKIP test_disc_expand (exit 77): %d link leg(s) NOT_RUN because this host cannot "
                "make a folder link; every other check passed\n", g_link_legs_not_run);

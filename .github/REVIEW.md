@@ -75,7 +75,7 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 - Missing `Signed-off-by:` on any commit. A DCO sign-off is optional for every contributor
   (`docs/DCO_POLICY.md` section 4); an unticked template box is a question for the author, not a finding.
 - Merge commits from `main` into a PR branch; shared branches are not rebased or force-pushed.
-- Fail-closed public stubs such as `iso_unavailable.c` and `pgd_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
+- Fail-closed public stubs such as `iso_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
   backend, not a stub.
 - Formatting-only differences already enforced by `.clang-format`, Ruff, or markdownlint.
 - A suspected hand edit to generated code under `build/`: `build/` is ignored and never committed, so a
@@ -114,8 +114,7 @@ Authors, human or agent, check these before requesting review; reviewers flag th
 - **Linux native builds.** Native code and selftests build and link on hosted Linux with and without SDL3: no
   Windows-only library, and `-lm` wherever `<math.h>` is used (`native-core-tests`, `portable-core-objects`).
 - **Markdown tables.** A blank line before and after, and one column style in every row, such as `| a | b |` over
-  `| --- | --- |` (markdownlint MD058 and MD060; `contrib-check` runs the pinned version,
-  [the full gates](../CONTRIBUTING.md#the-full-gates)).
+  `| --- | --- |` (markdownlint MD058 and MD060, which `contrib-check` runs).
 - **Local-path words.** `tools/publish_audit.py` reports `LOCAL_PATH` for user-profile and temporary-directory
   paths and for the cloud-folder product name anywhere in tracked text, docstrings and comments included. Describe
   them in words, or split the literal the way `publish_audit.py` does.
@@ -129,7 +128,8 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   private admission and policy delta on the private authority repository's `main` before the hosted attestation
   runs ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)). A
   test the trusted [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers needs
-  neither.
+  neither, and a page the
+  [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers needs no delta.
 
 ### Professional finish
 

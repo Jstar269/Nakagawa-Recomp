@@ -34,6 +34,7 @@ PUBLIC_TARGETS := \
 	format-portability-check \
 	atrac3p-objects \
 	player \
+	linux-portable \
 	public-safe-verify \
 	production-smoke \
 	production-smoke-staged \
@@ -46,14 +47,19 @@ PUBLIC_TARGETS := \
 	display-smoke \
 	display-smoke-run \
 	display-smoke-cheats-base0 \
+	display-smoke-direct-state \
 	display-smoke-timing-package \
 	display-smoke-twin-refusal \
+	display-smoke-display-refusal \
+	display-smoke-glyphs \
+	display-smoke-movie \
 	display-smoke-picture-gate \
 	display-smoke-gui \
 	display-smoke-fsr1 \
 	display-smoke-anime4k \
 	display-smoke-quit \
 	display-smoke-player \
+	display-smoke-player-cheats \
 	display-smoke-clean \
 	title-qualification \
 	title-qualification-smoke \
@@ -69,6 +75,7 @@ PUBLIC_TARGETS := \
 	platform-ladder-title2 \
 	platform-ladder-title2-negative \
 	platform-ladder-overlay \
+	platform-ladder-twins \
 	platform-ladder-clean \
 	profile-zero-e2e \
 	cosim-selftest \
@@ -105,8 +112,10 @@ PUBLIC_TARGETS := \
 	relay-codec-selftest \
 	adhoc-net-selftest \
 	relay-client-selftest \
+	lan-host-selftest \
 	adhoc-servers-selftest \
 	achievements-selftest \
+	news-selftest \
 	nk-nickname-selftest \
 	nk-cheats-selftest \
 	nk-ui-core-selftest \
@@ -166,6 +175,7 @@ PUBLIC_TARGETS := \
 	fbcap-selftest \
 	videorec-selftest \
 	osk-text-entry-selftest \
+	savecrypt-selftest \
 	osk-overlay-selftest \
 	msgdialog-overlay-selftest \
 	dialog-ui-selftest \
@@ -226,6 +236,7 @@ PUBLIC_TARGETS := \
 	glyph-recon-mutant \
 	ge-replay \
 	ge-first-bad-draw-selftest \
+	ge-thread-replay-selftest \
 	run \
 	run_elf \
 	vfpu_fuzz \
@@ -249,7 +260,7 @@ PUBLIC_TARGETS := \
 
 PROJECT_LATIN_STYLE_TARGETS := $(foreach i,1 2 3 4 5 6 7 9 10 11 12 13 14 15,project-latin-$(i)-font)
 PROJECT_FONT_SLOT_TARGETS := project-japanese-font project-latin-font project-latin-small-font project-korean-font $(PROJECT_LATIN_STYLE_TARGETS)
-INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit display-smoke-twin-refusal-run display-smoke-twin-refusal-link
+INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit display-smoke-direct-state-run display-smoke-twin-refusal-run display-smoke-twin-refusal-link display-smoke-display-refusal-run display-smoke-display-refusal-link display-smoke-glyphs-run display-smoke-scene-title display-smoke-scene-link display-smoke-scene-mutant-link
 .PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)
 
 HELP_DESCRIPTION_help := list every public Make target and its purpose
@@ -272,6 +283,7 @@ HELP_DESCRIPTION_portable-core-objects := build host-neutral runtime objects
 HELP_DESCRIPTION_format-portability-check := compile the portable core against a 32-bit newlib-shaped stdint shim with -Werror=format
 HELP_DESCRIPTION_atrac3p-objects := build ATRAC decoder objects
 HELP_DESCRIPTION_player := build the native player
+HELP_DESCRIPTION_linux-portable := write a portable Linux tar.gz of the player with its SDL3, fonts, notices and launcher (Experimental)
 HELP_DESCRIPTION_player-ui-tests := build and run native player UI tests (needs SDL3)
 HELP_DESCRIPTION_player-ui-regressions := run scripted native player UI event and recovery flows (needs SDL3)
 HELP_DESCRIPTION_public-safe-verify := build public-safe host-neutral core objects
@@ -286,14 +298,19 @@ HELP_DESCRIPTION_showcase-linux := build and smoke the showcase demos on this PO
 HELP_DESCRIPTION_display-smoke := build the display smoke fixture
 HELP_DESCRIPTION_display-smoke-run := run display smoke and compare its GE/present flight bundle
 HELP_DESCRIPTION_display-smoke-cheats-base0 := run the display smoke built at base 0 with a CWCheat file (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-direct-state := save a running guest, load it in a fresh run and compare both with an uninterrupted run (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-timing-package := run the display smoke built with a timing package: on, it is refused the checkpoint and stamped (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-twin-refusal := run the display smoke's runtime with the twin asked for and its allocation refused (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-display-refusal := start the display smoke's runtime in a window whose format list never settles: a named stop before the game (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-glyphs := run a guest that draws text on the full runtime with sharp game text off and on: only the picture may change (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-movie := run a guest that shows movies through the GE on the full runtime with the movie upscaler off and on, and a mutant without the match (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-picture-gate := compare display smoke frames with an accepted reference (SKIP, PASS, FAIL)
 HELP_DESCRIPTION_display-smoke-gui := run the display smoke with its GUI
 HELP_DESCRIPTION_display-smoke-anime4k := compare the display smoke with the Anime4K movie upscaler off and on (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-fsr1 := compare the display smoke with the FSR 1 presentation upscaler off and on (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-quit := close the display smoke window mid-run and check the orderly quit
 HELP_DESCRIPTION_display-smoke-player := build the player and run display smoke
+HELP_DESCRIPTION_display-smoke-player-cheats := turn a cheat on, then off, in the player and check the game's word and Vulkan marker (needs a Vulkan device and a display)
 HELP_DESCRIPTION_display-smoke-clean := remove display smoke artifacts
 HELP_DESCRIPTION_title-qualification := validate public title manifests, input profiles and staging declarations
 HELP_DESCRIPTION_title-qualification-smoke := launch the public display fixture through the native player and write its bring-up report
@@ -309,6 +326,7 @@ HELP_DESCRIPTION_platform-ladder-fs-negative := run the negative filesystem fixt
 HELP_DESCRIPTION_platform-ladder-title2 := run the second-title platform fixture
 HELP_DESCRIPTION_platform-ladder-title2-negative := run the negative second-title fixture
 HELP_DESCRIPTION_platform-ladder-overlay := run the guest-placed overlay module fixture
+HELP_DESCRIPTION_platform-ladder-twins := run the fixture with several instances of one module
 HELP_DESCRIPTION_platform-ladder-clean := remove platform-ladder artifacts
 HELP_DESCRIPTION_profile-zero-e2e := run the manifest-driven profile-zero production route
 HELP_DESCRIPTION_cosim-selftest := run the source-owned AOT/interpreter cosimulation
@@ -348,8 +366,10 @@ HELP_DESCRIPTION_clay-layout-selftest := build and run the vendored Clay layout 
 HELP_DESCRIPTION_adhoc-net-selftest := check the ad hoc transport seam on simulated consoles in one process, with no network
 HELP_DESCRIPTION_relay-codec-selftest := check the ad hoc relay's lobby and relay packets byte by byte, with no network
 HELP_DESCRIPTION_relay-client-selftest := check the ad hoc TCP relay client against an in-process 127.0.0.1 loopback server, with no internet
+HELP_DESCRIPTION_lan-host-selftest := check Local play's LAN host on 127.0.0.1 against the real relay client and hostile peers, with no network
 HELP_DESCRIPTION_adhoc-servers-selftest := check the Online play server list (downloaded only with Online play on, read as untrusted input) and New console ID against an in-process fake transport, with no network
 HELP_DESCRIPTION_achievements-selftest := run the RetroAchievements bridge (vendored rcheevos) against an in-process fake server, with no network
+HELP_DESCRIPTION_news-selftest := check the About news feed parser and download against a loopback server, with no internet
 HELP_DESCRIPTION_ed25519-verify-selftest := check nk_ed25519_verify (vendored Monocypher) against the RFC 8032 vectors and nk_minisign_verify against real minisign output
 HELP_DESCRIPTION_nk-nickname-selftest := check the console nickname rule (src/core/nk_nickname.h): the Player default, the 32-byte cap and the refused values
 HELP_DESCRIPTION_nk-cheats-selftest := check cheat files (src/core/nk_cheats.h): the CWCheat reader, each code form on a synthetic guest, and the refusals by name
@@ -394,7 +414,7 @@ HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile vali
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills five broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM, no check that a VRAM target's rows end below main RAM)
 HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
 HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills fifteen broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function, distance in float32, u scaled by the texture's height, a reversed line's side flipped, coverage before flat shading, a segment ending on a diamond counted as leaving it, (int) len pixels from the first vertex's)
-HELP_DESCRIPTION_ge-specular-skip-mutants := prove the GE CPU-profile selftest kills seven broken black-specular skips (a power above 1 skipped, the green, blue or red channel untested, the register tested where the vertex colour is the material, no skip at all, a skip counted where no power was due)
+HELP_DESCRIPTION_ge-specular-skip-mutants := prove the GE CPU-profile selftest kills five broken black-specular skips (the green, blue or red channel untested, the register tested where the vertex colour is the material, no skip at all)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
@@ -410,6 +430,7 @@ HELP_DESCRIPTION_ge-texture-ref-selftest := run the GE texture sampling referenc
 HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selftest
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest
+HELP_DESCRIPTION_savecrypt-selftest := run the PSP save decryption selftest (synthetic keys only)
 HELP_DESCRIPTION_osk-overlay-selftest := run the in-window keyboard's state-machine selftest (pure C)
 HELP_DESCRIPTION_msgdialog-overlay-selftest := run the in-window message dialog's state-machine selftest (pure C)
 HELP_DESCRIPTION_dialog-ui-selftest := run the in-window dialogs' policy and save list chooser selftest (pure C)
@@ -448,8 +469,8 @@ HELP_DESCRIPTION_gpu-coherence-pcache-mutant := prove pipeline-cache-cold fails 
 HELP_DESCRIPTION_vram-view-identity-selftest := check that the sources and decode the pause menu's VRAM viewer runs name the expected surfaces and leave later frames, guest memory and the GE state unchanged (#314; needs a Vulkan device and fails without one)
 HELP_DESCRIPTION_gpu-dst-read-mutants := prove the GPU coherence dst-read cells kill seventeen broken destination-read variants
 HELP_DESCRIPTION_gpu-stencil-once-mutants := prove the GPU coherence stencil-once case kills three broken write-once stencil batch variants
-HELP_DESCRIPTION_gpu-logic-op-mutants := prove the GPU coherence logic-op and fallback-reasons cases kill seven broken GPU logic-op variants
-HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill fourteen broken textured-line variants
+HELP_DESCRIPTION_gpu-logic-op-mutants := prove the GPU coherence logic-op case kills eight broken GPU logic-op variants
+HELP_DESCRIPTION_gpu-line-mutants := prove the GPU coherence lines and fallback-reasons cases kill fifteen broken line variants
 HELP_DESCRIPTION_gpu-snapsync-selftest := run the GPU snapshot-sync selftest
 HELP_DESCRIPTION_gpu-ace-selftest := run Ace Mode's texture filtering selftest on a real Vulkan device (SKIPs without one)
 HELP_DESCRIPTION_gpu-mips-selftest := run the host-built mip chain selftest (Enhanced mips=on) on a real Vulkan device (SKIPs without one)
@@ -470,6 +491,7 @@ HELP_DESCRIPTION_gpu-glyph-selftest := run sharp game text on a real Vulkan devi
 HELP_DESCRIPTION_gpu-glyph-mutant := prove the GPU glyph cells kill a bound stale tile, a missing per-present count, and the removed VRAM, hard-edge, colour and Ace guards
 HELP_DESCRIPTION_ge-replay := run the graphics-engine replay selftest
 HELP_DESCRIPTION_ge-first-bad-draw-selftest := prove ge_replay --first-bad-draw finds the draw an executed Vulkan mutant changes (SKIPs without Vulkan)
+HELP_DESCRIPTION_ge-thread-replay-selftest := prove a replay with its lists on the GE thread leaves the same frame and VRAM (the Vulkan half SKIPs without Vulkan)
 HELP_DESCRIPTION_run := build and launch the current title runtime
 HELP_DESCRIPTION_run_elf := build the reference interpreter runner
 HELP_DESCRIPTION_vfpu_fuzz := build and run the VFPU differential fuzzer

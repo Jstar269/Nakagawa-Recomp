@@ -17,6 +17,9 @@ extern "C" {
 /* The time a still picture is drawn at: Reduce motion holds the waves here, and a
    --screenshot capture draws the whole launcher at it (#2124). */
 #define NK_UI_STILL_TIME_S 37.0
+/* The waves rest after this long without input and move on, from where they stopped, at the next
+   input (#4027, the owner's decision of 2026-12-28). A resting launcher schedules no wave wake. */
+#define NK_UI_WAVES_REST_S 30.0
 
 typedef struct NkUi NkUi;
 typedef struct NkUiTheme NkUiTheme;
@@ -36,8 +39,9 @@ typedef uint32_t NkUiId;
      player_ui_nk.h): screen 0x00.
    A run of ids made by adding to a base (a row per control, a part per row) is a
    family: the base's `<NAME>_SPAN` says how many ids it holds, and no other id may
-   fall inside it. test_player_ui.py's PlayerUiIdSourceTests checks the table, the
-   ranges and the spans; the screen tests fail on any duplicate id Clay reports. */
+   fall inside it. A test without a build checks the table, the ranges and the
+   spans (docs/PLAYER_UI_DESIGN.md names it); the screen tests fail on any
+   duplicate id Clay reports. */
 #define NK_UI_ID(screen, offset) ((NkUiId)(((uint32_t)(screen) << 24) + (uint32_t)(offset)))
 #define NK_UI_ID_SCREEN_SHARED 0x00u        /* PLAYER_UI_ID_*: named across screens */
 #define NK_UI_ID_SCREEN_LIBRARY 0x10u
@@ -50,6 +54,7 @@ typedef uint32_t NkUiId;
 #define NK_UI_ID_SCREEN_CONTROLS 0x64u
 #define NK_UI_ID_SCREEN_DEVELOPER_LOG 0x65u
 #define NK_UI_ID_SCREEN_DISC_VERIFY 0x66u   /* reserved: disc verification's own pages */
+#define NK_UI_ID_SCREEN_WELCOME 0x67u
 #define NK_UI_ID_SCREEN_OVERLAY 0x70u       /* the in-game overlay's pages (src/rt/overlay) */
 
 typedef enum {
@@ -106,14 +111,23 @@ typedef struct {
     NkUiAlign align_x;
     NkUiAlign align_y;
     /* A vertical scroll container (a Clay clip container): its children are
-       clipped to its bounds and scroll with the wheel, a drag or touch, a
-       control inside it taking focus, and nk_ui_scroll_to. */
+       clipped to its bounds and scroll with the wheel, the right stick, a drag
+       or touch, a control inside it taking focus, and nk_ui_scroll_to. */
     bool scroll;
+    /* Draw a thin display-only scroll bar at the right edge of the container
+       when its content overflows (hidden when it fits). Overlays inside the
+       container's right edge without moving layout, taking focus or taking
+       pointer input. */
+    bool scroll_bar;
 } NkUiLayout;
 
 /* Scroll containers one frame may hold; a frame that opens more is dropped and
    reported (SCROLL_CONTAINERS_EXCEEDED). */
 #define NK_UI_SCROLL_MAX 16u
+
+/* Part indices for a scroll container's overlay scroll bar (nk_ui_child_id). */
+#define NK_UI_SCROLLBAR_TRACK_PART 0xFF01u
+#define NK_UI_SCROLLBAR_THUMB_PART 0xFF02u
 
 /* A scroll container's state, in logical px: where it is now, and its last layout. */
 typedef struct {
@@ -162,6 +176,7 @@ typedef struct {
     float letter_spacing;
     float line_height;
     bool wrap;
+    bool center; /* Centre each line within a wrapped run. */
 } NkUiTextStyle;
 
 typedef struct {
@@ -195,8 +210,13 @@ typedef struct {
     float advance_y;
 } NkUiGlyphBitmap;
 
-/* shape writes at most `max` glyphs to `out` and returns how many it wrote;
-   renderers draw no more than `max` whatever it returns. */
+/* measure returns a width of 0 for a text it could not measure, as for one that has none.
+   shape writes at most `max` glyphs to `out` and returns how many it wrote: 0 for a text that
+   has none, such as spaces, and a negative number for one it could not lay out now but may later
+   (no memory). Renderers draw no more than `max` whatever it returns. raster returns false for a
+   glyph it could not draw, and true with no pixels for a blank one. covers is optional (NULL
+   when the backend cannot say): whether `font` or a face it falls back to has a glyph of its own
+   for the character, which a face's stand-in for a missing one is not. */
 typedef struct {
     void *user;
     NkUiTextSize (*measure)(void *user, int font, int px, const char *s, size_t n);
@@ -204,6 +224,7 @@ typedef struct {
                  NkUiGlyph *out, int max);
     bool (*raster)(void *user, int font, int px, uint32_t glyph,
                    NkUiGlyphBitmap *out);
+    bool (*covers)(void *user, int font, uint32_t codepoint);
 } NkUiTextBackend;
 
 /* A layout error Clay reported. Most leave the layout incomplete (an element,
@@ -237,6 +258,7 @@ typedef struct {
        them; a fatal one still drops its frame. */
     void (*report_error)(void *user, const NkUiLayoutError *error);
     void *report_user;
+    double final_wait_s; /* 0: NK_UI_FINAL_WAIT_S. A test build gives more, so a slow machine is still early */
 } NkUiConfig;
 
 /* The only theme shipped today. The pointer is static, never NULL, and stays
@@ -320,6 +342,9 @@ typedef struct {
     bool high_contrast_focus;
     bool reduce_motion;
     NkUiPromptStyle prompt_style;
+    /* A pad's east button confirms and its south one goes back (nk_ui_input_set_confirm_east):
+       the prompts for the two name each other's button. */
+    bool confirm_east;
     NkUiRepeatRate repeat;
     /* The last press was a touch (nk_ui_input_touch_active): the prompt bar draws its
        actions as buttons to tap, with no keys or pad buttons, and no focus ring is drawn
@@ -342,7 +367,10 @@ typedef enum {
     NK_UI_EV_CYCLE, /* Tab / Shift+Tab: dir RIGHT = next, LEFT = previous in declaration order. */
     NK_UI_EV_PAGE,  /* Page Down / Up and the pad's triggers: dir RIGHT = next page, LEFT = previous. */
     NK_UI_EV_POINTER_LEAVE, /* the pointer left the window: nothing is under it */
-    NK_UI_EV_EDGE   /* Home / End: dir UP = the first item of a list, DOWN = the last. */
+    NK_UI_EV_EDGE,  /* Home / End: dir UP = the first item of a list, DOWN = the last. */
+    NK_UI_EV_SCROLL /* The pad's right stick moved: y is its new push, down positive, -1 to 1
+                       (0 at rest). It holds until the next one, scrolls without moving focus
+                       and is never left for the screen. */
 } NkUiEventType;
 
 /* The x and y of NK_UI_EV_POINTER and NK_UI_EV_WHEEL events are LOGICAL UI pixels,
@@ -364,6 +392,12 @@ typedef struct {
        to (the one focused when it was pressed, or clicked), when a later event
        of its frame moved focus. 0 means the control focused when it is taken. */
     NkUiId target;
+    /* Set by nk_ui, never by a host: the press began no earlier than this, on nk_ui_begin's
+       clock: when the last frame began, or nk_ui_input_read said that nothing waited. A click
+       began when the button went down, not when it came up. */
+    double after_s;
+    bool finger;     /* the pointer leaves after release */
+    bool cancelled;  /* this release cannot click */
 } NkUiEvent;
 
 enum {
@@ -383,10 +417,28 @@ enum {
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
     NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
-    /* A setting in effect (a switch that is On): outlined and lettered in the accent on a
-       raised ground, so it never reads as the focused control or the primary action. */
-    NK_UI_BUTTON_ON = 1u << 10
+    /* The button's own action is running (a refresh): drawn as a disabled one and a press on
+       it does nothing, but it stays in the focus walk, so the player who pressed it still has
+       the focus on it when it ends. For nk_ui_button. */
+    NK_UI_BUTTON_BUSY = 1u << 10,
+    /* A list to read, no button: one focus stop that up and down scroll through and leave at
+       its ends (NK_UI_FOCUS_READS). Never the default focus. For nk_ui_register_button. */
+    NK_UI_BUTTON_READS = 1u << 11,
+    /* What it does can't be undone, moves all the user's data away or lets Nakagawa connect to the
+       internet with no further question. A press counts only when it began once the button had been
+       on the screen for NK_UI_FINAL_WAIT_S, whatever it came from: the second click of a
+       double click on the button that opened the question can land here. An earlier press does
+       nothing, and neither does one held from before. Each button has its own second, also one
+       that takes another's place on the same page. */
+    NK_UI_BUTTON_FINAL = 1u << 12,
+    /* A choice of the welcome page: larger, with a fill of its own over the moving waves. */
+    NK_UI_BUTTON_WELCOME = 1u << 13,
+    /* Parallel cards in one scrolling page. Up and Down stay in their
+       column or reach a shared (unmarked) row above or below the cards. */
+    NK_UI_BUTTON_LEFT_COLUMN = 1u << 14,
+    NK_UI_BUTTON_RIGHT_COLUMN = 1u << 15
 };
+#define NK_UI_FINAL_WAIT_S 1.0
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
    density comes from the UI scale alone; the text size is a separate factor on
@@ -404,14 +456,27 @@ void nk_ui_destroy(NkUi *ui);
 void nk_ui_set_viewport(NkUi *ui, const NkUiViewport *viewport);
 void nk_ui_set_prefs(NkUi *ui, const NkUiPrefs *prefs);
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
+/* The host has read all the input there was at now_s, on nk_ui_begin's clock: what it pushes from
+   here on began later. A host that draws only when something changed calls it whenever it has
+   looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
+void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
-   included (nk_ui_end puts that back in the queue). Called between frames. */
+   included (nk_ui_end puts that back in the queue), a finger and a right stick push: a host
+   that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
-   on the control the press landed on. A host calls this when its screen changes,
+   on the control the press landed on and the pointer scrolled nothing between.
+   A press on a list a fling still moves only stops the list. A host calls this when its screen changes,
    so the rest of a click that began on the old screen activates nothing on the
-   new one, even a control with the same id in the same place. */
+   new one, even a control with the same id in the same place. The focused control
+   is then scrolled into view, as at a release. */
 void nk_ui_cancel_press(NkUi *ui);
+/* Another page takes the last one's place: every scroll container starts at its
+   top, and the page's first focus scrolls nothing, so the page shows from its first line
+   (#4817). The player's own move or press ends that; until then what lies below shows by the
+   container's scroll bar. Called between frames, or in the new page's first frame before it
+   is drawn. */
+void nk_ui_open_page(NkUi *ui);
 void nk_ui_begin(NkUi *ui, double now_s);
 
 /* Containers use device-independent layout units and are translated by Clay.
@@ -449,8 +514,11 @@ void nk_ui_text(NkUi *ui, NkUiId id, const char *text, const NkUiTextStyle *styl
 const char *nk_ui_frame_text(NkUi *ui, const char *text);
 /* Word-wraps text in `style` at max_width logical px and keeps at most
    max_lines lines, ending the last kept line with an ellipsis when text was cut.
-   Returns frame storage (or text itself when it already fits). Clay clips at
-   most ten containers per layout, so long names are shortened, not clipped. */
+   A word wider than max_width (a Japanese name has no spaces) is broken between
+   letters, as nk_ui_text_break breaks it, so no line is wider than max_width.
+   With more than one line, `style` has to wrap. Returns frame storage (or text
+   itself when it already fits). Clay clips at most ten containers per layout, so
+   long names are shortened, not clipped. */
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines);
 /* Text for a wrapping box `max_width` logical px wide that shows it whole: a word (a run
@@ -463,6 +531,22 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
    nk_ui_frame_text). */
 const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width);
+/* A path (or another text whose words hold spaces that belong to the path) for a wrapping
+   box `max_width` logical px wide that shows every character when read line by line: breaks
+   only after path separators ('/', '\\', '_', '-', '.'), never at a space, so a space
+   always stays inside a line between two drawn characters (the layout's word wrap drops a
+   space at a line break: "Nakagawa data" would read as "Nakagawadata"). A run with no
+   separator wide enough to break is broken at a character boundary that leaves no space at
+   either end of a line when one exists. Existing line breaks are kept, and every line fits
+   max_width. No character is left out or added but the line breaks. Measured after the
+   display rules, as the run is drawn. Returns frame storage, or "" when no frame is open or
+   its text storage is full (as nk_ui_frame_text). */
+const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width);
+/* The same path in at most max_lines lines: one that needs more keeps its start and as much of
+   its end as fits, the file name last, with an ellipsis for what is left out between them. */
+const char *nk_ui_text_clamp_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines);
 /* One line of a list from *rest: text whose items are joined by " \xC2\xB7 "
    ("16x filtering \xC2\xB7 crisp keyboard"). The line is the whole items that
    fit max_width, each space a no-break space, so it is one run that is measured
@@ -482,11 +566,29 @@ int nk_ui_list_line_count(const NkUi *ui, const char *list, const NkUiTextStyle 
    it: only type grows, so a screen that reserves room for a run of text in
    logical px reserves it from the text's own measurements, not a constant. */
 float nk_ui_text_scale(const NkUi *ui);
+/* Device pixels per layout unit, including the small-window fit. */
+float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
+/* Screen-owned cache attached to a UI instance: freed automatically on
+   nk_ui_destroy or when replaced with NULL. */
+void *nk_ui_screen_cache(const NkUi *ui);
+void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache));
+/* The screen cache when it was set with `destroy`, else NULL, and its release likewise: a
+   screen reads and frees only its own cache, never another screen's (#5031). */
+void *nk_ui_screen_cache_of(const NkUi *ui, void (*destroy)(void *cache));
+void nk_ui_free_screen_cache_of(NkUi *ui, void (*destroy)(void *cache));
+/* Report a fatal screen-cache allocation or limit failure through report_error
+   and drop the current frame rather than drawing partial content. */
+void nk_ui_report_screen_cache_error(NkUi *ui);
 /* How wide `text` lays out in `style` on one line, in layout units, at the
    current text size and after the host's display rules. */
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style);
+/* Whether the text backend can draw `codepoint` in `font`: its covers answer, or, for a backend
+   without one, whether the character alone shapes to glyphs that all rasterise. A host asks
+   before it shows words that are not its own, to put a box where a character would be left
+   out. */
+bool nk_ui_text_covers(const NkUi *ui, int font, uint32_t codepoint);
 /* The logical height one line of `style` lays out in at the current text size,
    or at `text_scale` (nk_ui_text_scale_for_viewport) for a host that works out a
    layout before it has a frame. */
@@ -528,6 +630,14 @@ bool nk_ui_take_prompt_back(NkUi *ui);
 struct NkUiPromptImages;
 void nk_ui_set_prompt_images(NkUi *ui, const struct NkUiPromptImages *images);
 
+/* Before begin, keep the outgoing page for a slide. Only the incoming layout takes input. */
+typedef struct {
+    float x, y, zoom, alpha;
+    NkUiId mark, divider;
+} NkUiPage;
+void nk_ui_pages(NkUi *ui, bool change, NkUiPage out, NkUiPage in, NkUiRect mark_from,
+                 float glide, float level);
+
 /* Launcher-only custom element. Returns true when the waves were queued for the
    frame. Returns false, and draws nothing, on an overlay host (rejected by
    design, not an error), with no open frame, with an empty or non-finite rect,
@@ -566,8 +676,13 @@ const NkUiDrawList *nk_ui_end(NkUi *ui);
    0 for NULL. */
 uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list);
 bool nk_ui_next_wake(const NkUi *ui, double *at_s);
+/* The display's own frame in seconds, which a motion is drawn at; 0 (the start) is
+   NK_UI_MOTION_FRAME. nk_ui_frame_wait_s is what is left of it at now_s, counted from the start
+   of the last frame (nk_ui_begin's now_s), so the time spent drawing is not waited again. */
+void nk_ui_set_frame_period(NkUi *ui, double period_s);
+double nk_ui_frame_wait_s(const NkUi *ui, double now_s);
 /* How long a host may wait for input before it draws the next frame, at most
-   idle_s: one display frame (NK_UI_MOTION_FRAME) while something moves
+   idle_s: the rest of the display's frame (nk_ui_frame_wait_s) while something moves
    (nk_ui_in_motion), until the waves' next step (nk_ui_next_wake) while they
    play, none while a tapped prompt waits for the next frame, else idle_s. now_s
    is on the clock the frames are drawn with. */
@@ -578,7 +693,7 @@ double nk_ui_wait_s(const NkUi *ui, double now_s, double idle_s);
    there. nk_ui_scroll_state gives where the container is now, after this
    frame's scrolling, and its content and height from the last layout (false
    before it was laid out). nk_ui_scroll_in_motion says a container moved this frame, by
-   wheel, drag or momentum: a host that waits for input between frames draws
+   wheel, stick, drag or momentum: a host that waits for input between frames draws
    the next one soon instead. */
 void nk_ui_scroll_to(NkUi *ui, NkUiId id, float offset);
 bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
@@ -586,7 +701,25 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    scroll containers put it (a scroll container's own rect is the part of it that shows);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
+/* Whether container id, opened in this frame, was not laid out in the last one: a page the
+   player has just come to, or come back to. */
+bool nk_ui_appeared(const NkUi *ui, NkUiId id);
+/* Where the pointer is, in logical px, while it points: over the window and moved, or held
+   there, since the last key or pad press. False otherwise. */
+bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y);
+/* Where a press ended in this frame, in logical px: the end of a drag. A lifted finger points
+   nowhere (nk_ui_pointer_at is false), but its drag ends where it was lifted. With several
+   lifts in one frame it is the first, as a drag began in an earlier frame. False when no press
+   ended and when the system cancelled the touch. */
+bool nk_ui_pointer_lift(const NkUi *ui, float *x, float *y);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
+/* The player moved scroll container id in this frame's nk_ui_begin: the wheel, the right
+   stick, a drag (a held pointer that has moved content more than 8 px since its press) or the
+   momentum a drag leaves. Clay pulling the container back inside
+   content that became shorter, nk_ui_scroll_to and focus brought into view are not the
+   player's scrolling. A screen that follows new content until the player scrolls away tells
+   the two apart by it. */
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id);
 /* Something on screen is still moving: a scroll container, or a transition
    (NkUiStyle.transition) that has not reached its end. A host draws the next
    frame soon, at its display rate, instead of waiting for input. */
@@ -596,6 +729,11 @@ bool nk_ui_in_motion(const NkUi *ui);
    frame this is false, and nk_ui_begin holds such input one frame for the
    laid-out focus graph. */
 bool nk_ui_laid_out(const NkUi *ui);
+/* Every NK_UI_BUTTON_FINAL button drawn on the last frame would accept a press
+   begun now (nk_ui_push_event dates one by the later of nk_ui_begin and
+   nk_ui_input_read). False when one is still inside NK_UI_FINAL_WAIT_S, or when
+   the page drew more than NK_UI_FINALS of them. */
+bool nk_ui_finals_ready(const NkUi *ui);
 /* Clay's layout inspector (Clay_SetDebugModeEnabled), for developer mode: a
    panel down the window's right side that lists the layout and outlines the
    element under the pointer. Clay narrows the layout by the panel's width, so
@@ -607,10 +745,80 @@ void nk_ui_set_layout_debug(NkUi *ui, bool enabled);
    this after nk_ui_end, so it does not turn the panel on again. */
 bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
+/* Whether the mouse button or a finger is down. A page that scrolls a list by itself, to show
+   the row that took the focus or to settle it, waits until this is false: under a held press the
+   row would leave the pointer and lose its click, and a drag would be pulled back. Focus that
+   nk_ui_focus gives while a control is held down is scrolled into view at the release too. */
+bool nk_ui_pointer_held(const NkUi *ui);
+/* The up or down move of this frame's nk_ui_begin that found no control that way, else
+   NK_UI_DIR_NONE. A card whose words scroll above its buttons scrolls by it, so the arrow keys
+   and a D-pad reach them too, not only the wheel, a drag and the right stick (#6056). */
+NkUiNavDir nk_ui_move_ended(const NkUi *ui);
+/* Whether something floats over rect (logical px) in the last frame: it declared a modal card
+   (nk_ui_begin_modal), or an overlay (nk_ui_begin_overlay) laid out over any part of rect.
+   Read after nk_ui_end. */
+bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
+/* Whether the last frame showed its scroll containers at rest: none moved in it
+   (nk_ui_scroll_in_motion) and none waits for the next frame to bring the focus into view
+   (a move, or a layout that moved the focused control). Read after nk_ui_end. */
+bool nk_ui_scroll_settled(const NkUi *ui);
+/* The host shows the next frame in place of the last one. The focus ring is then drawn where that one
+   puts it: it does not glide there from a place nobody saw. */
+void nk_ui_last_frame_unseen(NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
-   remembers, so the frame ends on the scope's default control. */
+   remembers, so the frame ends on the scope's default control. The control is
+   brought into view, except on a page that is opening (nk_ui_open_page). */
 void nk_ui_focus(NkUi *ui, NkUiId id);
+/* nk_ui_focus for a page the player comes back to: the control they left it by, or the one
+   they made there, is brought into view even while the page opens. */
+void nk_ui_focus_return(NkUi *ui, NkUiId id);
 size_t nk_ui_dump(const NkUi *ui, char *out, size_t cap);
+
+/* ---- What a screen reader is told (#2748) -------------------------------------
+   The launcher's last frame as a list, in the order it was drawn: every control that takes
+   focus, and the text around them. A host gives it to the system's screen reader (the
+   player's is src/player/ui/player_ui_access.c); a test reads it without one. The words come
+   from the calls that draw the page. An overlay host keeps no list. */
+typedef enum {
+    NK_UI_ACCESS_TEXT = 0,  /* text outside any control: never focused */
+    NK_UI_ACCESS_BUTTON,
+    NK_UI_ACCESS_SWITCH,
+    NK_UI_ACCESS_TAB
+} NkUiAccessRole;
+
+typedef struct {
+    NkUiId id;
+    NkUiAccessRole role;
+    bool enabled;   /* it can be used now */
+    bool focusable; /* a dimmed control may take focus and still not be enabled */
+    bool on;        /* a switch that is on, or the tab whose page shows */
+    NkUiRect rect;  /* the part its scroll container shows, in logical px (a text's is the box
+                       it stands in); 0 wide and high when none of it shows */
+} NkUiAccessItem;
+
+/* A control is read with the text drawn in it, part by part. Where that is not enough (its
+   name stands beside it, is cut to fit, or is a mark such as "-"), the screen gives the words
+   after drawing it: set replaces them all, add puts one more part after them. Words for a
+   control this frame did not register, and empty ones, are ignored. */
+void nk_ui_access_set(NkUi *ui, NkUiId id, const char *words);
+void nk_ui_access_add(NkUi *ui, NkUiId id, const char *words);
+/* Control `id` is a switch, or a tab, in this state. nk_ui_toggle_content and
+   nk_ui_section_tabs say so themselves. */
+void nk_ui_access_switch(NkUi *ui, NkUiId id, bool on);
+void nk_ui_access_tab(NkUi *ui, NkUiId id, bool shown);
+/* Control `id` takes focus but cannot be used now: the screen dims it and ignores its press. */
+void nk_ui_access_dim(NkUi *ui, NkUiId id);
+
+/* The list, read between frames (while a frame is open it is empty). nk_ui_access_item is
+   false past its end. nk_ui_access_words writes an item's parts joined by ", ", a line break
+   in them as a space, cut before a whole character when cap is too small; it returns the
+   length the whole text has. */
+size_t nk_ui_access_count(const NkUi *ui);
+bool nk_ui_access_item(const NkUi *ui, size_t index, NkUiAccessItem *out);
+size_t nk_ui_access_words(const NkUi *ui, size_t index, char *out, size_t cap);
+/* Focuses control `id` for a screen reader and, with `press`, activates it in the next frame,
+   as its key would. False, and nothing is done, for a control that is gone or disabled. */
+bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press);
 
 #ifdef __cplusplus
 }

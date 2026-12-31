@@ -36,11 +36,26 @@ CONFIG = ROOT / ".betterleaks.toml"
 # detection and any other code is reported as a scanner failure.
 LEAKS_FOUND_EXIT = 99
 
-#: The `git log` options of the hosted reachable-history scan (.github/workflows/ci.yml,
-#: "Scan reachable sanitized Git history with Betterleaks"), before its revision range.
-#: `--diff-merges=first-parent` gives each merge commit a patch, so a value added while
-#: resolving a merge is scanned; tools/test_public_ci_wiring.py keeps the workflow equal.
-HISTORY_LOG_OPTIONS = "--full-history --diff-merges=first-parent"
+# Keep these aligned with the hook and hosted history scan. Betterleaks drops a
+# finding whose line carries an inline allow marker unless --no-allow-signatures
+# is given, so without it a commit could wave its own secret through.
+DETECTION_ONLY = ("--redact", "--validate=false", "--analyze=false", "--no-allow-signatures")
+HISTORY_MERGES = "--include=merges"
+# History scans skip a blob over 64 MiB by default. GitHub refuses a file over
+# 100 MiB, so at this limit no pushed blob is skipped.
+HISTORY_MAX_BLOB = "--git-max-blob-mib=100"
+HISTORY_OPTIONS = (HISTORY_MERGES, HISTORY_MAX_BLOB)
+# Betterleaks logs this for content over any of its size limits, and the scan
+# still exits as if complete; the canary and the hosted history scan fail on it.
+LIMIT_SKIP = "skipped Git content over a limit"
+# The player-state test's allowed module name (.betterleaks.toml), split so that this
+# file holds no scanner-shaped literal.
+PLAYER_STATE_TEST = "tests/native/test_player_state.c"
+PLAYER_STATE_ALLOWED = "libadler." + "1951" + "c218" + ".prx"
+# The file that holds the exceptions, at the root of a scanned repository.
+CONFIG_NAME = CONFIG.name
+# The scanner's default allow markers, built here so that no tracked line carries one.
+ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
 
 def _material(seed: str, length: int) -> str:
@@ -59,6 +74,7 @@ def _scan(
     *,
     config: Path = CONFIG,
     extra: tuple[str, ...] = (),
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         binary,
@@ -66,14 +82,14 @@ def _scan(
         target,
         "--config",
         str(config),
-        "--redact",
+        *DETECTION_ONLY,
         "--exit-code",
         str(LEAKS_FOUND_EXIT),
         *extra,
     ]
     return subprocess.run(
         command,
-        cwd=ROOT,
+        cwd=cwd or ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -83,14 +99,38 @@ def _scan(
     )
 
 
+def _limit_skips(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in (result.stderr or "").splitlines() if LIMIT_SKIP in line]
+
+
 def _require(label: str, result: subprocess.CompletedProcess[str], *, leaks: bool) -> None:
     expected = LEAKS_FOUND_EXIT if leaks else 0
     actual = result.returncode
+    skipped = _limit_skips(result)
+    if skipped:
+        raise RuntimeError(f"{label}: the scanner skipped content over a size limit, so the scan is incomplete\n"
+                           + "\n".join(skipped[:5]))
     if actual != expected:
         kind = "" if actual in (0, LEAKS_FOUND_EXIT) else " (a scanner error, not a scan verdict)"
         stderr = "\n".join((result.stderr or "").strip().splitlines()[-5:])
         detail = f"\n{stderr}" if stderr else ""
         raise RuntimeError(f"{label}: expected exit {expected}, got {actual}{kind}{detail}")
+    print(f"{label}: PASS")
+
+
+def _require_limit_warning(label: str, result: subprocess.CompletedProcess[str]) -> None:
+    """Require the warning that this script and the hosted history scan search for."""
+    if not _limit_skips(result):
+        raise RuntimeError(f"{label}: the scanner did not log {LIMIT_SKIP!r} for a blob over its size limit "
+                           f"(exit {result.returncode}), so the checks for a skipped blob no longer work")
+    if result.returncode != 0:
+        raise RuntimeError(f"{label}: expected exit 0 for a skipped blob, got {result.returncode}")
+    print(f"{label}: PASS")
+
+
+def _require_scanner_error(label: str, result: subprocess.CompletedProcess[str]) -> None:
+    if result.returncode in (0, LEAKS_FOUND_EXIT):
+        raise RuntimeError(f"{label}: expected a scanner error, got the scan verdict {result.returncode}")
     print(f"{label}: PASS")
 
 
@@ -114,6 +154,16 @@ def _write_synthetic_fixture(path: Path, content: str) -> None:
         stderr=subprocess.DEVNULL,
         check=True,
     )
+
+
+def _config_with_exceptions(*exceptions: tuple[str, str]) -> str:
+    """The scanner's own rules with exact (path, value) exceptions, in .betterleaks.toml's form."""
+    clauses = " ||\n".join(
+        f'(attributes["path"] == "{path}" &&\n finding["rule_id"] == "generic-api-key" &&\n'
+        f' finding["secret"] == "{value}")'
+        for path, value in exceptions
+    )
+    return f"minVersion = \"2.0.0\"\nfilter = '''\n{clauses}\n'''\n\n[extend]\nuseDefault = true\n"
 
 
 def _build_canaries(directory: Path) -> list[tuple[str, str]]:
@@ -152,7 +202,14 @@ def run(binary: str) -> int:
         for label, content in _build_canaries(temp_root):
             case = temp_root / f"{label}.txt"
             _write_synthetic_fixture(case, content)
-            _require(label, _scan(binary, "dir", str(case)), leaks=True)
+            _require(label, _scan(binary, "fs", str(case)), leaks=True)
+
+        # An inline allow marker on the secret's own line must not hide it.
+        for marker in ALLOW_MARKERS:
+            tool = marker.split(":")[0]
+            marked = temp_root / f"allow-marker-{tool}.txt"
+            _write_synthetic_fixture(marked, f'api_key = "{_material(marker, 48)}"  # {marker}\n')
+            _require(f"inline-allow-marker-{tool}", _scan(binary, "fs", str(marked)), leaks=True)
 
         # The scanner must inspect encoded and archive-contained content when
         # the caller explicitly enables the documented traversal depths.
@@ -163,7 +220,7 @@ def run(binary: str) -> int:
         )
         _require(
             "base64-decoded-secret",
-            _scan(binary, "dir", str(encoded), extra=("--max-decode-depth", "5")),
+            _scan(binary, "fs", str(encoded), extra=("--max-decode-depth", "5")),
             leaks=True,
         )
 
@@ -172,7 +229,7 @@ def run(binary: str) -> int:
             bundle.writestr("nested/secret.txt", f'api_key = "{_material("archive", 48)}"\n')
         _require(
             "archive-contained-secret",
-            _scan(binary, "dir", str(archive), extra=("--max-archive-depth", "2")),
+            _scan(binary, "fs", str(archive), extra=("--max-archive-depth", "2")),
             leaks=True,
         )
 
@@ -180,7 +237,7 @@ def run(binary: str) -> int:
         # filtered; the filter is value- and path-specific, not tools/*.
         _require(
             "deliberate-history-audit-fixture",
-            _scan(binary, "dir", "tools/test_history_audit.py"),
+            _scan(binary, "fs", "tools/test_history_audit.py"),
             leaks=False,
         )
 
@@ -189,21 +246,21 @@ def run(binary: str) -> int:
             f"# Synthetic canary\n\napi_key = {_material('markdown', 48)}\n",
             encoding="utf-8",
         )
-        _require("markdown-secret", _scan(binary, "dir", str(markdown)), leaks=True)
+        _require("markdown-secret", _scan(binary, "fs", str(markdown)), leaks=True)
 
         unusual_path = temp_root / "path-without-a-source-extension"
         unusual_path.write_text(
             f"credential = {_material('unusual-path', 64)}\n",
             encoding="utf-8",
         )
-        _require("unusual-filename", _scan(binary, "dir", str(unusual_path)), leaks=True)
+        _require("unusual-filename", _scan(binary, "fs", str(unusual_path)), leaks=True)
 
         unsafe_tools = temp_root / "tools"
         unsafe_tools.mkdir()
         (unsafe_tools / "unsafe.py").write_text(
             f'api_key = "{_material("tools-unsafe", 48)}"\n', encoding="utf-8"
         )
-        _require("tools-path-variation", _scan(binary, "dir", str(unsafe_tools)), leaks=True)
+        _require("tools-path-variation", _scan(binary, "fs", str(unsafe_tools)), leaks=True)
 
         mixed_case_dir = temp_root / "mixed-case"
         mixed_case_dir.mkdir()
@@ -211,7 +268,7 @@ def run(binary: str) -> int:
         mixed_case_path.write_text(
             f'api_key = "{_material("mixed-case-path", 48)}"\n', encoding="utf-8"
         )
-        _require("mixed-case-path-variation", _scan(binary, "dir", str(mixed_case_path)), leaks=True)
+        _require("mixed-case-path-variation", _scan(binary, "fs", str(mixed_case_path)), leaks=True)
 
         moved_fixture = temp_root / "fixtures" / "history-audit-copy.py"
         moved_fixture.parent.mkdir()
@@ -220,7 +277,26 @@ def run(binary: str) -> int:
             moved_fixture,
             f'token = "{deliberate_value}"\n',
         )
-        _require("moved-outside-fixture-path", _scan(binary, "dir", str(moved_fixture)), leaks=True)
+        _require("moved-outside-fixture-path", _scan(binary, "fs", str(moved_fixture)), leaks=True)
+
+        # The player-state exception covers one value at one path, not the path.
+        player_state = temp_root / "player-state"
+        player_state_test = player_state / PLAYER_STATE_TEST
+        player_state_test.parent.mkdir(parents=True)
+        for label, value, leaks in (
+            ("player-state-allowed-value", PLAYER_STATE_ALLOWED, False),
+            ("player-state-path-new-value", "libadler." + "7e3a" + "90d4" + ".prx", True),
+        ):
+            _write_synthetic_fixture(player_state_test, f'    assert(strcmp(key, "{value}") == 0);\n')
+            _require(label, _scan(binary, "fs", PLAYER_STATE_TEST, cwd=player_state), leaks=leaks)
+
+        # A config that does not load must not read as a verdict, or a scan that never
+        # ran could pass a canary.
+        broken_config = temp_root / "broken.betterleaks.toml"
+        broken_config.write_text("[[rules]\nid =\n", encoding="utf-8")
+        _require_scanner_error(
+            "config-that-does-not-load", _scan(binary, "fs", str(markdown), config=broken_config)
+        )
 
         # The same fixture path must not suppress a different value.
         value_repo = temp_root / "value-scope-repo"
@@ -283,10 +359,6 @@ keywords = ["ghp_"]
             leaks=True,
         )
 
-        # A full reachable-history run protects the primary scanner from a
-        # configuration change that only covers the current filesystem tree.
-        _require("sanitized-history", _scan(binary, "git", "."), leaks=False)
-
         # Git mode intentionally covers committed history, not ignored or
         # untracked working-tree bytes.  The directory mode remains the
         # publication-critical check for that local state; record both halves
@@ -302,7 +374,7 @@ keywords = ["ghp_"]
         ignored.write_text(
             f'api_key = "{_material("ignored-untracked", 48)}"\n', encoding="utf-8"
         )
-        _require("ignored-untracked-directory", _scan(binary, "dir", str(ignored)), leaks=True)
+        _require("ignored-untracked-directory", _scan(binary, "fs", str(ignored)), leaks=True)
         _require("ignored-untracked-history", _scan(binary, "git", str(ignored_repo)), leaks=False)
 
         # Prove the history path is not merely a current-tree check: put a
@@ -312,6 +384,12 @@ keywords = ["ghp_"]
         ancestor.mkdir()
         for args in (("init", "-q"),):
             run_git(args, cwd=ancestor, check=True, capture_output=True)
+        (ancestor / "base.txt").write_text("base\n", encoding="utf-8")
+        run_git(["add", "base.txt"], cwd=ancestor, check=True, capture_output=True)
+        run_git(["commit", "-qm", "base"], cwd=ancestor, check=True)
+        ancestor_base = run_git(
+            ["rev-parse", "HEAD"], cwd=ancestor, check=True, capture_output=True, text=True
+        ).stdout.strip()
         historical = ancestor / "historical.txt"
         historical.write_text(f'api_key = "{_material("ancestor", 48)}"\n', encoding="utf-8")
         run_git(["add", "historical.txt"], cwd=ancestor, check=True, capture_output=True)
@@ -319,12 +397,88 @@ keywords = ["ghp_"]
         historical.unlink()
         run_git(["commit", "-qam", "remove synthetic canary"], cwd=ancestor, check=True)
         _require("ancestor-only-secret", _scan(binary, "git", str(ancestor)), leaks=True)
+        # The hosted options on a pull request's ordinary commits: --include adds merge
+        # patches to the commits scanned, and must not replace them.
+        _require(
+            "ancestor-only-secret-pull-request-range",
+            _scan(
+                binary,
+                "git",
+                str(ancestor),
+                extra=(*HISTORY_OPTIONS, f"--revision={ancestor_base}..HEAD"),
+            ),
+            leaks=True,
+        )
+
+        # The hosted history scan also reads the exceptions of a pull request's base commit
+        # (ci.yml, "Scan reachable sanitized Git history with Betterleaks"): one that is there
+        # takes effect, one that the pull request adds beside its own value does not (#5382).
+        origin = temp_root / "exception-origin-repo"
+        origin.mkdir()
+        run_git(["init", "-q"], cwd=origin, check=True, capture_output=True)
+        by_base = ("by-base.txt", _material("excepted-by-the-base", 48))
+        by_head = ("by-head.txt", _material("excepted-by-the-head", 48))
+        commits: dict[str, str] = {}
+        for name, path, content in (
+            ("base", CONFIG_NAME, _config_with_exceptions(by_base)),
+            ("value-the-base-allows", by_base[0], f'api_key = "{by_base[1]}"\n'),
+            ("own-exception", CONFIG_NAME, _config_with_exceptions(by_base, by_head)),
+            ("value-it-allows-itself", by_head[0], f'api_key = "{by_head[1]}"\n'),
+        ):
+            (origin / path).write_text(content, encoding="utf-8")
+            run_git(["add", path], cwd=origin, check=True, capture_output=True)
+            run_git(["commit", "-qm", name], cwd=origin, check=True)
+            commits[name] = run_git(
+                ["rev-parse", "HEAD"], cwd=origin, check=True, capture_output=True, text=True
+            ).stdout.strip()
+        base_config = temp_root / "exception-origin-base.toml"
+        base_config.write_bytes(run_git(
+            ["show", f"{commits['base']}:{CONFIG_NAME}"], cwd=origin, check=True, capture_output=True
+        ).stdout)
+        for label, config, head, leaks in (
+            ("exception-from-the-base", base_config, "value-the-base-allows", False),
+            # Adding an exception is no finding of its own, or none could ever land.
+            ("exception-added-without-a-value", base_config, "own-exception", False),
+            ("exception-added-by-the-head", base_config, "value-it-allows-itself", True),
+            # The same exception counts once its own file is read: only its origin decided above.
+            ("exception-read-from-the-head", origin / CONFIG_NAME, "value-it-allows-itself", False),
+        ):
+            _require(
+                label,
+                _scan(
+                    binary,
+                    "git",
+                    str(origin),
+                    config=config,
+                    extra=(*HISTORY_OPTIONS, f"--revision={commits['base']}..{commits[head]}"),
+                ),
+                leaks=leaks,
+            )
+
+        # A blob over the limit is skipped with only a warning, even with a secret in it.
+        # Make the pinned scanner print that warning, so a reworded one fails here and
+        # does not silently disable the checks that search for it.
+        over_limit = temp_root / "over-limit-repo"
+        over_limit.mkdir()
+        run_git(["init", "-q"], cwd=over_limit, check=True, capture_output=True)
+        (over_limit / "over-limit.txt").write_text(
+            "filler\n" * 200_000 + f'api_key = "{_material("over-limit", 48)}"\n', encoding="utf-8"
+        )
+        run_git(["add", "over-limit.txt"], cwd=over_limit, check=True, capture_output=True)
+        run_git(["commit", "-qm", "blob over 1 MiB"], cwd=over_limit, check=True)
+        _require_limit_warning(
+            "over-limit-blob-warning",
+            _scan(
+                binary,
+                "git",
+                str(over_limit),
+                extra=(HISTORY_MERGES, "--git-max-blob-mib=1", "--revision=HEAD"),
+            ),
+        )
 
         # A value typed only while resolving a merge conflict, and removed in the
-        # next commit, lives in no ordinary commit's patch: `git log -p` prints none
-        # for a merge unless told to. The hosted history scan passes the log options
-        # below; scan the same shape of history with them, both as a pull request's
-        # range from its base and as all history reachable from HEAD.
+        # next commit, lives only in the merge patch. Use the same merge and
+        # revision options as hosted CI, for a pull request and for all of HEAD.
         merged = temp_root / "merge-only-repo"
         merged.mkdir()
         run_git(["init", "-q", "-b", "trunk"], cwd=merged, check=True, capture_output=True)
@@ -351,6 +505,11 @@ keywords = ["ghp_"]
         run_git(["commit", "-qm", "merge upstream"], cwd=merged, check=True)
         conflicted.write_text("resolved\n", encoding="utf-8")
         run_git(["commit", "-qam", "remove synthetic canary"], cwd=merged, check=True)
+        _require(
+            "merge-only-secret-without-merge-patches",
+            _scan(binary, "git", str(merged), extra=("--revision=HEAD",)),
+            leaks=False,
+        )
         for label, revisions in (
             ("merge-only-secret-pull-request-range", f"{upstream}..HEAD"),
             ("merge-only-secret-reachable-history", "HEAD"),
@@ -361,10 +520,21 @@ keywords = ["ghp_"]
                     binary,
                     "git",
                     str(merged),
-                    extra=(f"--log-opts={HISTORY_LOG_OPTIONS} {revisions}",),
+                    extra=(*HISTORY_OPTIONS, f"--revision={revisions}"),
                 ),
                 leaks=True,
             )
+
+        # Scan only what HEAD reaches, even when the checkout has other refs.
+        # A linked developer worktree keeps objects in the shared Git directory.
+        history_args: tuple[str, ...] = (*HISTORY_OPTIONS, "--revision=HEAD")
+        if (ROOT / ".git").is_file():
+            history_args += ("--allow-external-objects",)
+        _require(
+            "sanitized-history",
+            _scan(binary, "git", ".", extra=history_args),
+            leaks=False,
+        )
     return 0
 
 

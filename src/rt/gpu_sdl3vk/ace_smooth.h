@@ -67,6 +67,8 @@ VkImage ace_smooth_record(AceBetween *s, VkCommandBuffer cmd, VkImage src, int w
  * and depth are used only when both frames of the pair have them. */
 VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, int w, int h, int between,
                               const AceSmoothAux *aux);
+/* Compose another position on the newest pair. The motion search is shared. */
+VkImage ace_smooth_compose(AceBetween *s, VkCommandBuffer cmd, float at);
 /* Records the transition of the newest private frame to TRANSFER_SRC_OPTIMAL and returns it,
  * for the present that shows the held frame. VK_NULL_HANDLE when there is none. */
 VkImage ace_smooth_held(AceBetween *s, VkCommandBuffer cmd);
@@ -106,9 +108,11 @@ typedef struct {
     uint32_t sum_new;  /* the same to the new frame */
     uint32_t novel;    /* pixels the real frames agree on (<= 40/255) that the in-between shows > 64/255 from both */
     uint32_t sampled;  /* grid pixels looked at: 480 * 272 */
+    uint64_t gpu_ns;   /* the graphics time of the search, the compose and the measure, from two
+                        * timestamps; 0 when the queue has none. The frame's own copy, which every
+                        * kept frame needs, is before it. */
 } AceSmoothMotion;
-/* The serial of the newest in-between made, counting from 1; 0 before the first. Every pair
- * ace_smooth_record_aux makes an in-between for takes the next serial, when it is recorded. */
+/* Each composition has its own serial, counting from 1. Zero before the first. */
 uint64_t ace_smooth_between_serial(const AceBetween *s);
 /* The measurement of in-between `serial`. The caller decides when: only after the command buffer
  * that made it has finished on the GPU. Returns 0 for serial 0, a serial not made yet, or one

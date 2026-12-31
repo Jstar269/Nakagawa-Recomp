@@ -11,6 +11,7 @@
  * Labels use SDL's own 8x8 debug font, which is ASCII only.
  */
 #include "osk_overlay_paint.h"
+#include "../ui/nk_ui_text.h"
 
 #include <SDL3/SDL_pixels.h>
 #include <SDL3/SDL_render.h>
@@ -123,21 +124,27 @@ static void text_units(SDL_Renderer *r, float x, float y, const uint16_t *units,
 }
 
 static void label_cell(SDL_Renderer *r, const OskCell *c, float x, float y, float w, float h) {
-    char label[8];
+    char letter[2] = {0, 0};   /* a key's own character; the other keys' words are any length */
+    const char *label = letter;
     switch (c->kind) {
-    case OSK_CELL_CHAR:  label[0] = c->ch; label[1] = 0; break;
-    case OSK_CELL_SPACE: strcpy(label, "SPACE"); break;
-    case OSK_CELL_BKSP:  strcpy(label, "BKSP"); break;
-    case OSK_CELL_CASE:  strcpy(label, "CASE"); break;
-    case OSK_CELL_CANCEL: strcpy(label, "CANCEL"); break;
-    case OSK_CELL_OK:    strcpy(label, "OK"); break;
-    default:             label[0] = 0; break;
+    case OSK_CELL_CHAR:  letter[0] = c->ch; break;
+    case OSK_CELL_SPACE: label = NK_UI_STR(RUNTIME_KEYBOARD_SPACE); break;
+    case OSK_CELL_BKSP:  label = NK_UI_STR(RUNTIME_KEYBOARD_BKSP); break;
+    case OSK_CELL_CASE:  label = NK_UI_STR(RUNTIME_KEYBOARD_CASE); break;
+    case OSK_CELL_CANCEL: label = NK_UI_STR(RUNTIME_KEYBOARD_CANCEL); break;
+    case OSK_CELL_OK:    label = NK_UI_STR(RUNTIME_KEYBOARD_OK); break;
+    default:             break;
     }
     float tw = (float)(strlen(label) * GLYPH);
     SDL_RenderDebugText(r, x + (w - tw) / 2.0f, y + (h - GLYPH) / 2.0f, label);
 }
 
 void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
+    osk_overlay_paint_with_hits(o, px, w, h, NULL);
+}
+
+void osk_overlay_paint_with_hits(const OskOverlay *o, uint32_t *px, int w, int h, OskHitMap *hits) {
+    if (hits) memset(hits, 0, sizeof *hits);
     if (!o || !px || o->status != OSK_OVERLAY_OPEN) return;
     if (!osk_overlay_paint_available()) return;
     SDL_Surface *surface = paint_make_surface(px, w, h);
@@ -165,8 +172,8 @@ void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
     text_units(r, 12, 6, o->desc, 0, desc_len < desc_max ? desc_len : desc_max);
 
     /* Text field: the end of the text is what the person is typing. */
-    fill(r, 12, 24, (float)(w - 24), 24, 30, 36, 50, 255);
-    outline(r, 12, 24, (float)(w - 24), 24, 90, 120, 180);
+    fill(r, 12, OSK_PAINT_FIELD_Y, (float)(w - 24), OSK_PAINT_FIELD_H, 30, 36, 50, 255);
+    outline(r, 12, OSK_PAINT_FIELD_Y, (float)(w - 24), OSK_PAINT_FIELD_H, 90, 120, 180);
     int field_max = (w - 24 - 16) / GLYPH - 1;   /* one column left for the caret */
     if (field_max < 0) field_max = 0;            /* a frame too narrow for text keeps the caret */
     int first = o->len > field_max ? o->len - field_max : 0;
@@ -175,6 +182,7 @@ void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
     SDL_RenderDebugText(r, 20 + (float)((o->len - first) * GLYPH), 32, "_");
 
     /* Key grid. */
+    if (hits) hits->field = o->field;
     OskCell cells[OSK_OVERLAY_CELLS];
     int n = osk_overlay_cells(o, cells, OSK_OVERLAY_CELLS);
     for (int i = 0; i < n; i++) {
@@ -182,6 +190,13 @@ void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
         float x = (float)(GRID_X + c->start * UNIT_W + KEY_GAP);
         float y = (float)(GRID_Y + c->row * ROW_H);
         float kw = (float)(c->span * UNIT_W - 2 * KEY_GAP);
+        if (hits) {
+            int *cap = hits->cell[i];
+            cap[0] = (int)x;
+            cap[1] = (int)y;
+            cap[2] = (int)(x + kw) < w ? (int)(x + kw) : w;
+            cap[3] = (int)y + KEY_H < h ? (int)y + KEY_H : h;
+        }
         if (c->highlight) {
             fill(r, x, y, kw, KEY_H, 70, 120, 200, 255);
             outline(r, x, y, kw, KEY_H, 200, 220, 255);
@@ -198,7 +213,7 @@ void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
     /* Controls. */
     SDL_SetRenderDrawColor(r, 170, 182, 200, 255);
     SDL_RenderDebugText(r, 12, (float)(h - 14),
-                        "Cross type  Circle cancel  Start OK  L/R case");
+                        NK_UI_STR(RUNTIME_KEYBOARD_HINT_SMALL));
 
     SDL_RenderPresent(r);
     SDL_DestroyRenderer(r);

@@ -1,7 +1,7 @@
 # Nakagawa Recomp v0.0.4 Release Notes
 
-Status: CURRENT. These are the notes of the v0.0.4 release, **v0.0.4 - Pro Shop**; its release page names the
-exact commit.
+Status: HISTORICAL. These are the notes of **v0.0.4 - Pro Shop**, kept as released. Its release page names the
+exact commit. The current release is v0.1.0 ([notes](RELEASE_NOTES_v0.1.0.md)).
 Release scope: what landed on `main` after v0.0.3, listed below.
 Audience: players updating from v0.0.3 or an older release, or trying Nakagawa for the first time.
 Corrected 2026-12-10, after the release: three sentences now say no more than their evidence. Enhanced improvements
@@ -148,7 +148,7 @@ and network conditions is not measured for this release, so all four are **Exper
   runs at another stock rate than 30 updates a second, and part of the planner that will rescale such a game's
   logic. Nakagawa checks and publishes a version 2 file but cannot build a playable package from one yet: building
   one stops with `version_2_not_built`
-  ([format only](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate-format-only)). Separately, a timing
+  ([format only](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate)). Separately, a timing
   package can now change only the game's data, with no change to its code. No new game package ships with them in
   this release.
   [#3496](https://github.com/Jstar269/Nakagawa-Recomp/pull/3496),
@@ -375,29 +375,46 @@ choose **More info** and then **Run anyway**, check that the download is the one
    ```
 
 2. After extracting, open PowerShell in the extracted folder (the one with `bin\` in it).
-   `SHA256SUMS.txt` there lists the SHA-256 of every file in the package. This checks each one and prints any
-   file that does not match, then the number of mismatches, which should be 0:
+   Check the files listed in `SHA256SUMS.txt`. Continue only if the last line starts with `PASS`.
 
    ```powershell
-   $Bad = 0
-   Get-Content .\SHA256SUMS.txt | ForEach-Object {
-       $Hash, $Name = $_ -split '  ', 2
-       if ((Get-FileHash -LiteralPath $Name -Algorithm SHA256).Hash.ToLower() -ne $Hash) { $Name; $Bad++ }
+   try {
+       $Lines = @(Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 -ErrorAction Stop)
+       if ($Lines.Count -eq 0) { throw 'SHA256SUMS.txt is empty.' }
+       foreach ($Line in $Lines) {
+           $Hash, $Name = $Line -split '  ', 2
+           if (!$Name -or $Hash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid line in SHA256SUMS.txt.' }
+           $Actual = Get-FileHash -LiteralPath $Name -Algorithm SHA256 -ErrorAction Stop
+           if ($Actual.Hash -ne $Hash) { throw "File does not match: $Name" }
+       }
+       'PASS: All listed files match.'
+   } catch {
+       "FAILED: $_"
    }
-   "Mismatches: $Bad"
    ```
 
 3. With the [GitHub CLI](https://cli.github.com/), check that each executable and DLL under `bin\` was
    built by this repository's release workflow. Each file carries a signed build attestation (SLSA Build
    Level 2). The GitHub CLI needs you to sign in once first (`gh auth login`). Set `$Commit` to the full commit
-   the release page names (the commit the `v0.0.4` tag points at), then check every file under `bin\`:
+   the release page names (the commit the `v0.0.4` tag points at), then check every file under `bin\`.
+   Look for `PASS` on the last line. A single file can pass even if an earlier one failed.
 
    ```powershell
    $Commit = '<the 40-character commit from the release page>'
-   Get-ChildItem .\bin -Recurse -File | ForEach-Object {
-       gh attestation verify $_.FullName --repo Jstar269/Nakagawa-Recomp `
-           --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
-           --source-ref refs/heads/main --source-digest $Commit
+   try {
+       $Files = @(Get-ChildItem -LiteralPath .\bin -Recurse -File -Force -ErrorAction Stop)
+       if ($Files.Count -eq 0) { throw 'No files found in bin.' }
+       $Failed = 0
+       foreach ($File in $Files) {
+           gh attestation verify $File.FullName --repo Jstar269/Nakagawa-Recomp `
+               --signer-workflow Jstar269/Nakagawa-Recomp/.github/workflows/provenance-attestation.yml `
+               --source-ref refs/heads/main --source-digest $Commit
+           if ($LASTEXITCODE -ne 0) { $Failed++ }
+       }
+       if ($Failed) { throw "Files that failed verification: $Failed of $($Files.Count)." }
+       'PASS: All files in bin verified.'
+   } catch {
+       "FAILED: $_"
    }
    ```
 

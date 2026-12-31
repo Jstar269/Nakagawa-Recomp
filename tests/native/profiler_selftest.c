@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 #define _POSIX_C_SOURCE 200809L
+#define SR_PERF_HUD_CLIENT 1
 
 #include "recomp.h"
 #include "debug.h"
@@ -22,6 +23,7 @@ void sr_ge_vram_read_prepare(uint32_t addr, uint32_t width) { (void)addr; (void)
 void sr_ge_vram_write_prepare(uint32_t addr, uint32_t width) { (void)addr; (void)width; }
 void sr_ge_vram_write_commit(uint32_t addr, uint32_t width) { (void)addr; (void)width; }
 uint32_t sr_get_ge_status(void) { return 0u; }
+uint64_t SDL_GetTicksNS(void) { return 0u; }
 uint32_t g_sr_debug = 0;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
 int g_sr_mem_watch_count_storage = 0;
@@ -109,8 +111,9 @@ static void test_telemetry_lines_are_emitted_whole(void) {
     sr_perf_ge_frontend_profile(SR_PERF_GE_FRONTEND_DRAW_SETUP, 100, 2, 8);
     sr_perf_test_force_report();
     sr_perf_test_set_report_sink(NULL);
-    CHECK(s_report_count == 3,
-          "one telemetry interval emitted %d line units (expected PERF, PERF_ATTRIB, and GE frontend)",
+    CHECK(s_report_count == 4,
+          "one telemetry interval emitted %d line units (expected PERF, PERF_ATTRIB, GE frontend "
+          "and PERF_PACING)",
           s_report_count);
     CHECK(whole_line(0, "PERF vblank_total="),
           "the PERF line was not delivered as one whole newline-terminated string");
@@ -143,9 +146,9 @@ static void test_audio_queue_line(void) {
     sr_perf_audio_queue(SR_PERF_AUDIO_CHANNELS, 1u, 1u, 1);
     sr_perf_test_force_report();
     sr_perf_test_set_report_sink(NULL);
-    CHECK(s_report_count == 4,
+    CHECK(s_report_count == 5,
           "one interval with two pushed channels emitted %d line units (expected PERF, "
-          "PERF_ATTRIB and two PERF_AUDIO)", s_report_count);
+          "PERF_ATTRIB, two PERF_AUDIO and PERF_PACING)", s_report_count);
     CHECK(whole_line(2, "PERF_AUDIO ch=0 ") &&
               strcmp(s_report_lines[2], "PERF_AUDIO ch=0 pushes=1 q_min_ms=50.0 q_max_ms=50.0 "
                                         "underruns=0 starved_ms=0.000\n") == 0,
@@ -160,7 +163,7 @@ static void test_audio_queue_line(void) {
     sr_perf_test_set_report_sink(capture_report_line);
     sr_perf_test_force_report();
     sr_perf_test_set_report_sink(NULL);
-    CHECK(s_report_count == 2, "an interval without pushes emitted %d line units (expected 2)",
+    CHECK(s_report_count == 3, "an interval without pushes emitted %d line units (expected 3)",
           s_report_count);
 }
 
@@ -376,6 +379,79 @@ static void test_summary_path_beside_the_csv(void) {
     expect_summary_path("C:/runs\\v1.2\\perf", "C:/runs\\v1.2\\perf.json");
     expect_summary_path("C:\\runs/v1.2/perf", "C:\\runs/v1.2/perf.json");
 #endif
+}
+
+/* The content cadence (#314): a repeated picture, a changed one, a frame whose only difference is
+ * its row stride, the words past the width or the top byte, and a frame with no host pixels, each
+ * counted as what it is; presents and VBLANKs stay what the run fed. Then the observer's host time
+ * per frame, off and on (printed, not bounded: a busy host may take any time). */
+static void test_content_cadence(void) {
+    enum { W = 480, H = 272, WIDE = 512 };
+    static uint32_t tight[W * H], wide[WIDE * H];
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < WIDE; x++) {
+            const uint32_t rgb = (x * 0x010307u + y * 0x030501u) & 0x00FFFFFFu;
+            if (x < W) tight[y * W + x] = rgb;
+            wide[y * WIDE + x] = x < W ? rgb | 0xFF000000u : 0xDEADBEEFu;   /* other alpha, padding */
+        }
+    }
+    set_env("SR_PERF", "1");
+    set_env("SR_CONTENT_CADENCE", "1");
+    sr_perf_test_reinit();
+    sr_perf_test_set_report_sink(capture_report_line);
+    s_report_count = 0;
+    static const struct { int wide, change, missing; } frames[] = {
+        {0, 0, 0},   /* the first picture: changed */
+        {0, 0, 0},   /* the same: repeated */
+        {1, 0, 0},   /* another stride, alpha and padding: repeated */
+        {0, 1, 0},   /* one pixel, one step of blue: changed */
+        {0, 0, 1},   /* on the GPU only: missing */
+        {0, 0, 0},   /* as before the missing one: repeated */
+    };
+    for (unsigned i = 0; i < sizeof frames / sizeof frames[0]; i++) {
+        sr_perf_vblank();
+        sr_perf_present_done(0, 1);
+        if (frames[i].change) tight[W * H - 1u] ^= 1u;
+        if (frames[i].missing) sr_perf_content_frame(NULL, W, H, W);
+        else if (frames[i].wide) sr_perf_content_frame(wide, W, H, WIDE);
+        else sr_perf_content_frame(tight, W, H, W);
+    }
+    sr_perf_present_busy();
+    sr_perf_present_skip();
+    sr_perf_present_skip();
+    sr_perf_test_force_report();
+    static const char want[] = "PERF_CONTENT vblanks=6 presents=6 new_frames=0 present_busy=1 "
+                               "present_skips=2 changed=2 repeated=3 missing=1\n";
+    int found = 0;
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        found += strcmp(s_report_lines[i], want) == 0;
+    CHECK(found == 1, "PERF_CONTENT: %d lines read \"%.*s\"", found, (int)sizeof want - 2, want);
+    const SrPerfLiveInterval *iv = sr_perf_history_at(sr_perf_history(), 0);
+    CHECK(iv && iv->content_changed == 2u && iv->content_repeated == 3u && iv->content_missing == 1u,
+          "the live interval holds the content counts");
+
+    uint64_t ns[2];
+    for (int on = 0; on < 2; on++) {
+        sr_perf_content_on = on;
+        const uint64_t start = sr_exec_now_ns();
+        for (int i = 0; i < 200; i++) sr_perf_content_frame(tight, W, H, W);
+        ns[on] = (sr_exec_now_ns() - start) / 200u;
+    }
+    printf("profiler selftest: content cadence costs %.3f us a frame off, %.3f us on (480x272)\n",
+           (double)ns[0] / 1000.0, (double)ns[1] / 1000.0);
+
+    /* Off (the default): no line and no count. */
+    set_env("SR_CONTENT_CADENCE", NULL);
+    sr_perf_test_reinit();
+    s_report_count = 0;
+    sr_perf_content_frame(tight, W, H, W);
+    sr_perf_test_force_report();
+    sr_perf_test_set_report_sink(NULL);
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        CHECK(!strstr(s_report_lines[i], "PERF_CONTENT"), "PERF_CONTENT printed with the switch off");
+    iv = sr_perf_history_at(sr_perf_history(), 0);
+    CHECK(iv && !iv->content_changed && !iv->content_repeated && !iv->content_missing,
+          "nothing is counted with the switch off");
 }
 
 /* Audit 2026-11-17: shutdown writes the run's final attribution totals. It marked the counters shut
@@ -789,10 +865,38 @@ static void test_files_only_counters(void) {
     CHECK(csv_rows() == rows + 1, "files-only counters wrote a CSV row (%d -> %d)", rows, csv_rows());
 
     set_env("SR_PERF", "0");
+    s_fake_wall_ns = 10000000000ull;
+    sr_perf_test_set_clocks(fake_wall, NULL);
     sr_perf_test_reinit();
     CHECK(!sr_perf_enabled, "SR_PERF=0 keeps the counters off with SR_PERF_CSV set");
+    char updates[64];
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "no timing package at run start");
+    s_fake_wall_ns += 2000000000ull;
+    sr_perf_hud_publish_updates(1, 1234u);
+    s_fake_wall_ns += 3456000000ull;
     sr_perf_enable_counters();                   /* the HUD toggled on still collects */
     CHECK(sr_perf_enabled, "the HUD toggle turns the counters on under SR_PERF=0");
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  5.456 s"), "elapsed starts before registration and F3");
+    s_fake_wall_ns += 2500000000ull;
+    sr_perf_enable_counters();                   /* F3 on again, no updates in between */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  7.956 s"), "host time advances without an update");
+    sr_perf_hud_publish_updates(1, UINT32_MAX);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967295  7.956 s"), "all counter bits, same host time");
+    sr_perf_hud_publish_updates(1, 0u);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 0  7.956 s"), "real wrap does not restart host time");
+    sr_perf_hud_publish_updates(1, (uint64_t)UINT32_MAX + 1u);   /* the guest's wider count */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967296  7.956 s"), "a count past 32 bits keeps every bit");
+    s_fake_wall_ns = 9999999999ull;
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "clock before run start cannot underflow");
+    s_fake_wall_ns = 19000000000ull;
+    sr_perf_hud_publish_updates(0, 0u);
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "unregistration hides the last count");
+    sr_perf_test_set_clocks(NULL, NULL);
 
     /* The attribution lines' text is what tools/vblank_ledger.py parses: a late latch inside a
      * syscall carries its sampled thread, PC and NID, and a collapse drops owed episodes. */
@@ -939,10 +1043,14 @@ static void test_exec_share(void) {
     sr_exec_idle(idle_started);                   /* 20 ms of host wait: not guest work */
 
     sr_perf_interp_set_reason(SR_PERF_INTERP_STALE_BLOCK);
+    CHECK(strcmp(sr_exec_entry_reason(), "stale_block") == 0, "reason of the next entry: %s",
+          sr_exec_entry_reason());
     uint64_t floor_0 = sr_exec_now_ns();
     int from_aot = sr_exec_enter(SR_EXEC_TIER_INTERP);
     uint64_t floor_1 = sr_exec_now_ns();
-    sr_exec_interp_entry(0x00001000u);
+    unsigned outer_run = sr_exec_interp_entry(0x00001000u);
+    CHECK(strcmp(sr_exec_entry_reason(), "dispatch_miss") == 0, "an entry uses its reason up: %s",
+          sr_exec_entry_reason());
     sr_exec_interp_instructions += 5u;
     spin_ns(1000000u);
     uint64_t floor_2 = sr_exec_now_ns();
@@ -953,7 +1061,7 @@ static void test_exec_share(void) {
     sr_exec_leave(nested);
     uint64_t floor_5 = sr_exec_now_ns();
     CHECK(sr_exec_tier == SR_EXEC_TIER_INTERP, "leaving a nested AOT call restores the floor");
-    sr_exec_interp_exit(1, 0);
+    sr_exec_interp_exit(1, 0, outer_run);
     uint64_t floor_6 = sr_exec_now_ns();
     sr_exec_leave(from_aot);
     uint64_t floor_7 = sr_exec_now_ns();
@@ -962,8 +1070,34 @@ static void test_exec_share(void) {
     uint64_t misses_begin = sr_exec_now_ns();
     for (unsigned i = 0; i < 2u; i++) {           /* two dispatch misses, one target twice */
         int prev = sr_exec_enter(SR_EXEC_TIER_INTERP);
-        sr_exec_interp_entry(i ? 0x00002000u : 0x00001000u);
-        sr_exec_interp_exit(1, 1);
+        unsigned miss_run = sr_exec_interp_entry(i ? 0x00002000u : 0x00001000u);
+        if (i) {
+            /* #2809: 0x2000 interprets 3, a run nested in it (0x1000) 1, then 0x2000 4 more. In
+             * between, the thread is switched out while another thread interprets 100. */
+            sr_exec_interp_instructions += 3u;
+            unsigned nested_run = sr_exec_interp_entry(0x00001000u);
+            sr_exec_interp_instructions += 1u;
+            sr_exec_interp_exit(1, 1, nested_run);
+            int suspended = sr_exec_slice_end();
+            sr_exec_slice_begin(SR_EXEC_TIER_NONE);
+            int other = sr_exec_enter(SR_EXEC_TIER_INTERP);
+            unsigned other_run = sr_exec_interp_entry(0x00003000u);
+            sr_exec_interp_instructions += 100u;
+            sr_exec_interp_exit(1, 1, other_run);
+            sr_exec_leave(other);
+            /* It leaves guest code by a discarded frame, so no exit ends its second run of 2. What
+             * is interpreted after that (50) counts to the total only. */
+            (void)sr_exec_enter(SR_EXEC_TIER_INTERP);
+            (void)sr_exec_interp_entry(0x00003000u);
+            sr_exec_interp_instructions += 2u;
+            sr_exec_tier_switch(SR_EXEC_TIER_NONE);
+            sr_exec_interp_instructions += 50u;
+            (void)sr_exec_slice_end();
+            sr_exec_slice_begin(suspended);
+            CHECK(sr_exec_tier == SR_EXEC_TIER_INTERP, "a resumed thread is back in the floor");
+            sr_exec_interp_instructions += 4u;
+        }
+        sr_exec_interp_exit(1, 1, miss_run);
         sr_exec_leave(prev);
     }
     uint64_t misses_end = sr_exec_now_ns();
@@ -993,14 +1127,20 @@ static void test_exec_share(void) {
     remove(path);
     json[got] = '\0';
     CHECK(strstr(json, "\"schema\": \"nakagawa-exec-share-v1\"") != NULL, "schema: %s", json);
-    CHECK(json_u64(json, "interp_entries") == 3u, "interp_entries: %s", json);
-    CHECK(json_u64(json, "stale_block") == 1u && json_u64(json, "dispatch_miss") == 2u,
+    CHECK(json_u64(json, "interp_entries") == 6u, "interp_entries: %s", json);
+    CHECK(json_u64(json, "stale_block") == 1u && json_u64(json, "dispatch_miss") == 5u,
           "entries by reason: %s", json);
-    CHECK(json_u64(json, "aot_handoff") == 1u && json_u64(json, "call_return") == 2u &&
+    CHECK(json_u64(json, "aot_handoff") == 1u && json_u64(json, "call_return") == 4u &&
           json_u64(json, "other") == 0u, "exits: %s", json);
-    CHECK(json_u64(json, "interp_entry_points") == 2u, "distinct entry points: %s", json);
-    CHECK(json_u64(json, "miss_targets") == 2u, "distinct miss targets: %s", json);
-    CHECK(json_u64(json, "interp_instructions") == 5u, "interp instructions: %s", json);
+    CHECK(json_u64(json, "interp_entry_points") == 3u, "distinct entry points: %s", json);
+    CHECK(json_u64(json, "miss_targets") == 3u, "distinct miss targets: %s", json);
+    CHECK(json_u64(json, "interp_instructions") == 165u, "interp instructions: %s", json);
+    /* #2809: most interpreted instructions first, each counted to the run that executed it. */
+    CHECK(strstr(json, "\"ranked_entries\": [\n"
+                       "    {\"pc\": \"0x00003000\", \"instructions\": 102, \"entries\": 2, \"miss\": true},\n"
+                       "    {\"pc\": \"0x00002000\", \"instructions\": 7, \"entries\": 1, \"miss\": true},\n"
+                       "    {\"pc\": \"0x00001000\", \"instructions\": 6, \"entries\": 3, \"miss\": true}\n"
+                       "  ]\n}\n") != NULL, "entries ranked by interpreted instructions: %s", json);
     unsigned long long aot_ns = json_u64(json, "aot_ns");
     unsigned long long interp_ns = json_u64(json, "interp_ns");
     unsigned long long idle_ns = json_u64(json, "idle_ns");
@@ -1356,6 +1496,136 @@ static void test_route_benchmark_windows(void) {
     sr_perf_test_reinit();
 }
 
+/* PERF_PACING (#4815, #4656): the present's parts (acquire, fence waits, queue) with the longest
+ * single call of each, and the VBLANK waits that had a VBLANK owed first. Built from stamps on a
+ * fake clock so the arithmetic is exact; the next interval starts from zero. */
+static void advance_ms(uint64_t whole_ms) { s_fake_wall_ns += whole_ms * 1000000ull; }
+
+static void test_pacing_line(void) {
+    s_fake_wall_ns = 20000000000ull;
+    s_fake_cpu_ns = 1000000000ull;
+    sr_perf_test_set_clocks(fake_wall, fake_cpu);
+    sr_perf_test_reinit();
+    sr_perf_test_set_report_sink(capture_report_line);
+    uint64_t t = sr_perf_now_ns();                 /* the whole present call: 20 ms */
+    uint64_t part = sr_perf_now_ns();
+    advance_ms(3); sr_perf_present_acquire(part);
+    part = sr_perf_now_ns(); advance_ms(5); sr_perf_present_acquire(part);
+    part = sr_perf_now_ns(); advance_ms(7); sr_perf_present_wait(part);
+    part = sr_perf_now_ns(); advance_ms(2); sr_perf_present_wait(part);
+    part = sr_perf_now_ns(); advance_ms(1); sr_perf_present_queue(part);
+    part = sr_perf_now_ns(); advance_ms(4); sr_perf_present_queue(part);
+    advance_ms(1);                                 /* 22 ms in the parts, 1 ms of its own */
+    sr_perf_present_done(t, 1);
+    sr_perf_vblank_wait(1u, 0u);                       /* a wait with nothing owed */
+    sr_perf_vblank_wait(1u, 1u);                       /* one VBLANK owed first */
+    sr_perf_vblank_wait(1u, 3u);                       /* the update overran by whole periods */
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    int at = -1;
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        if (whole_line(i, "PERF_PACING ")) at = i;
+    static const char first[] =
+        "PERF_PACING presents=1 present_ms=23.000 max_present_ms=23.000 acquire_ms=8.000 "
+        "max_acquire_ms=5.000 fence_ms=9.000 max_fence_ms=7.000 queue_ms=5.000 max_queue_ms=4.000 "
+        "vblank_waits=3 owed_waits=2 owed_episodes=4 owed_multi=1 cpu=";
+    CHECK(at >= 0 && strncmp(s_report_lines[at], first, sizeof first - 1u) == 0,
+          "the PERF_PACING line was [%s]", at >= 0 ? s_report_lines[at] : "missing");
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    at = -1;
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        if (whole_line(i, "PERF_PACING ")) at = i;
+    static const char next[] =
+        "PERF_PACING presents=0 present_ms=0.000 max_present_ms=0.000 acquire_ms=0.000 "
+        "max_acquire_ms=0.000 fence_ms=0.000 max_fence_ms=0.000 queue_ms=0.000 max_queue_ms=0.000 "
+        "vblank_waits=0 owed_waits=0 owed_episodes=0 owed_multi=0 cpu=";
+    CHECK(at >= 0 && strncmp(s_report_lines[at], next, sizeof next - 1u) == 0,
+          "the next interval's PERF_PACING line started from zero: [%s]",
+          at >= 0 ? s_report_lines[at] : "missing");
+    sr_perf_test_set_report_sink(NULL);
+    sr_perf_test_set_clocks(NULL, NULL);
+}
+
+/* PERF_UPDATE_WAITS (#4656): each 60 FPS logic update is counted once, by the first VBLANK wait of
+ * its own thread that blocked: nothing came before it, a VBLANK the guest had been handed (a plain
+ * overrun), one the wait's own service point delivered (owed), both, or no such wait before the next
+ * boundary. The line covers a second, a route window (a match) and the run.
+ * MUTANT: test s_delivered_total against the boundary without taking the owed episodes off -- every
+ *   owed update counts as both.
+ * MUTANT: drop the uid test -- another thread's wait closes the update as on time.
+ * MUTANT: leave the update open after its wait -- the second wait of one update counts again. */
+static void update_waits_case(uint32_t delivered_in_work, uint32_t owed_at_wait) {
+    sr_perf_update_begin(7u);
+    if (delivered_in_work) sr_perf_vblank_service(delivered_in_work);
+    sr_perf_vblank_wait(9u, 0u);                   /* another thread's wait is not this update's */
+    if (owed_at_wait) sr_perf_vblank_service(owed_at_wait);
+    sr_perf_vblank_wait(7u, owed_at_wait);
+    sr_perf_vblank_service(1u);                    /* the VBLANK that ends the wait */
+    sr_perf_vblank_wait(7u, 0u);                   /* a second wait in the same update */
+    sr_perf_vblank_service(1u);
+}
+
+/* Whether a captured line starts with `want`; a `want` that ends its line is the whole line. */
+static int update_waits_line(const char *want) {
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        if (strncmp(s_report_lines[i], want, strlen(want)) == 0) return 1;
+    return 0;
+}
+
+static void test_update_waits_line(void) {
+    const uint8_t digest[32] = {0x34u};
+    set_env("SR_PERF_WINDOWS", "2-5");
+    set_env("SR_PERF_RUN_ID", "fixture-4656");
+    s_fake_wall_ns = 30000000000ull;
+    s_fake_cpu_ns = 1000000000ull;
+    sr_perf_test_set_clocks(fake_wall, fake_cpu);
+    sr_perf_test_set_report_sink(capture_report_line);
+    sr_perf_test_reinit();
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    CHECK(!update_waits_line("PERF_UPDATE_WAITS "), "a run with no update boundary writes no such line");
+
+    sr_perf_window_route_loaded(digest, 9u);
+    update_waits_case(0u, 0u);                     /* before the match: in the run's total alone */
+    s_fake_wall_ns += 1000000u;
+    sr_perf_window_step(2u, 1u, 1000u, 0ul, 1, 0u);
+    for (int i = 0; i < 4; i++) update_waits_case(0u, 0u);   /* on time */
+    for (int i = 0; i < 3; i++) update_waits_case(1u, 0u);   /* the work crossed a delivered VBLANK */
+    update_waits_case(2u, 0u);                     /* ... two of them: one update, one overrun */
+    update_waits_case(0u, 1u);                     /* due, and delivered only by the wait */
+    update_waits_case(0u, 3u);
+    update_waits_case(1u, 1u);                     /* one of each */
+    sr_perf_update_begin(7u);                      /* its wait was skipped: the next boundary comes */
+    sr_perf_vblank_service(1u);
+    sr_perf_update_begin(7u);                      /* still open at the match's end: not counted */
+    s_fake_wall_ns += 1000000u;
+    s_report_count = 0;
+    sr_perf_window_step(5u, 40u, 2000u, 0ul, 1, 0u);
+    CHECK(update_waits_line("PERF_UPDATE_WAITS scope=window-1 updates=12 on_time=4 overrun=4 owed=2 "
+                            "both=1 no_wait=1 owed_multi=1\n"),
+          "the match's line was [%s]", s_report_count > 1 ? s_report_lines[1] : "missing");
+    sr_perf_window_route_done();
+
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    CHECK(update_waits_line("PERF_UPDATE_WAITS scope=second updates=13 on_time=5 overrun=4 owed=2 "
+                            "both=1 no_wait=1 owed_multi=1\n"), "the second's line counts every closed update");
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    CHECK(!update_waits_line("PERF_UPDATE_WAITS "), "a second in which no update ended writes no line");
+    s_report_count = 0;
+    sr_perf_shutdown();
+    CHECK(update_waits_line("PERF_UPDATE_WAITS scope=run updates=13 on_time=5 overrun=4 owed=2 "
+                            "both=1 no_wait=1 owed_multi=1\n"), "the run's line is the total at its end");
+
+    set_env("SR_PERF_WINDOWS", NULL);
+    set_env("SR_PERF_RUN_ID", NULL);
+    sr_perf_test_set_report_sink(NULL);
+    sr_perf_test_set_clocks(NULL, NULL);
+    sr_perf_test_reinit();
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !tmp[0]) tmp = getenv("TEMP");
@@ -1368,6 +1638,7 @@ int main(void) {
     test_exec_share();
     test_telemetry_lines_are_emitted_whole();
     test_audio_queue_line();
+    test_pacing_line();
     test_live_history_ring();
     test_live_rows();
     test_live_history_follows_the_report();
@@ -1386,7 +1657,9 @@ int main(void) {
     test_per_frame_gpu_columns();
     test_top_transitions_keep_a_late_hot_pc();
     test_summary_path_beside_the_csv();
+    test_content_cadence();
     test_shutdown_writes_final_attribution();
+    test_update_waits_line();
     sr_perf_shutdown();
     test_process_end_reports();
     {
@@ -1441,6 +1714,28 @@ int main(void) {
     sr_profile_block(4);
     CHECK(sr_profile_test_block_count(4) == 1,
           "ordinary PC count=%" PRIu64 " (expected 1)", sr_profile_test_block_count(4));
+
+    /* The hottest blocks (#314): most entered first, equal counts by address, PC zero a block like
+     * any other, the total over every block and not only the ones listed; nothing when off. */
+    {
+        SrProfBlock top[3];
+        uint64_t total = 99u;
+        for (int i = 0; i < 5; i++) sr_profile_block(0x08804100u);
+        for (int i = 0; i < 2; i++) sr_profile_block(0x08804000u);
+        CHECK(sr_profile_top_blocks(top, 3u, &total) == 3u && total == 10u,
+              "hot blocks: total %" PRIu64 " (expected 10)", total);
+        CHECK(top[0].pc == 0x08804100u && top[0].count == 5u, "hot blocks: the hottest is first");
+        CHECK(top[1].pc == 0u && top[1].count == 2u && top[2].pc == 0x08804000u && top[2].count == 2u,
+              "hot blocks: equal counts are in address order");
+        CHECK(sr_profile_top_blocks(top, 1u, &total) == 1u && top[0].pc == 0x08804100u && total == 10u,
+              "hot blocks: a short list holds the hottest and the whole total");
+        g_prof_enabled = 0;
+        CHECK(sr_profile_top_blocks(top, 3u, &total) == 0u && total == 0u,
+              "hot blocks: none with the profiler off");
+        g_prof_enabled = 1;
+        sr_profile_test_reset();
+        for (int i = 0; i < 2; i++) sr_profile_block(0u);
+    }
 
     /* The hash table deliberately bounds a lookup to 64 probes. Multiples of the table size
      * have identical low hash bits, so this fills one probe window deterministically. */

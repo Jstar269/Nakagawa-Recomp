@@ -224,7 +224,7 @@ normal rules.
 After any change to a file here, regenerate every embedding built from it:
 
 - FSR 3, with the pinned compiler:
-  `python tools/shader_embed.py regenerate --shader-set fsr3 --dxc <DirectXShaderCompiler v1.9.2609>`,
+  `python tools/shader_embed.py regenerate --shader-set fsr3 --dxc <DirectXShaderCompiler v1.10.2611>`,
   and `--shader-set fsr3fg` for a file under `framegeneration/`.
 - FSR 1, after a change to `ffx_fsr1.h` or to the `ffx_core` headers its GLSL build includes
   (`ffx_common_types.h`, `ffx_core.h`, `ffx_core_glsl.h`, `ffx_core_gpu_common.h`,

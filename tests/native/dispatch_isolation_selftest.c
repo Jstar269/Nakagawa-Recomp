@@ -126,7 +126,9 @@ uint32_t sr_hle_resolve_late_import(uint32_t target) {
     return 0u;
 }
 uint32_t sr_syscall(CpuState *s, uint32_t nid) { (void)s; (void)nid; return 0u; }
-void sr_yield(CpuState *s) { (void)s; }
+/* What a test's sr_yield does while the scheduler flag is up; NULL does nothing. */
+static void (*g_on_yield)(CpuState *s);
+void sr_yield(CpuState *s) { if (g_on_yield) g_on_yield(s); }
 int sr_vfpu_interp(CpuState *s, uint32_t op) { (void)s; (void)op; return 0; }
 uint64_t SDL_GetTicksNS(void) { return 0u; }
 
@@ -656,6 +658,40 @@ static void test_runtime_module_spans_are_searched(void) {
     sr_module_code_reset();
 }
 
+/* A --state-resume build says which functions of a module can be entered in their middle, by link
+ * address: they answer at the base the module is bound at, and at no other time. */
+static const uint32_t k_module_c_resumable[] = { 0x08u, 0x40u, 0x80u };
+static const SrModuleResume k_module_c_resume = { &k_module_c, k_module_c_resumable, 3u };
+
+static void test_runtime_module_resumable_functions(void) {
+    static const uint32_t bases[] = { MODULE_BASE_LOW, MODULE_BASE_LOW + 0x100u };
+    SrModuleBindDetail detail;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    sr_module_code_register(&k_module_c);
+    sr_module_code_resume_register(&k_module_c_resume);
+    sr_module_code_resume_register(&k_module_c_resume);   /* registers once */
+    CHECK(!sr_module_code_resumable(MODULE_BASE_LOW + 0x08u), "an unbound module has no resumable function");
+    for (size_t b = 0; b < sizeof bases / sizeof bases[0]; b++) {
+        CHECK(sr_module_code_bind(&k_module_c, bases[b], &detail) == SR_MODULE_BIND_OK,
+              "module C binds (address 0x%08x)", detail.address);
+        unsigned answered = 0u;
+        for (uint32_t link = 0u; link < 0x100u; link += 4u)
+            if (sr_module_code_resumable(bases[b] + link)) answered++;
+        CHECK(answered == 3u && sr_module_code_resumable(bases[b] + 0x08u) &&
+                  sr_module_code_resumable(bases[b] + 0x40u) && sr_module_code_resumable(bases[b] + 0x80u),
+              "the three listed functions answer and nothing else (%u)", answered);
+        sr_module_code_unbind(&k_module_c);
+        CHECK(!sr_module_code_resumable(bases[b] + 0x40u), "an unloaded module has no resumable function");
+    }
+    sr_module_code_reset();
+    sr_module_code_register(&k_module_c);
+    CHECK(sr_module_code_bind(&k_module_c, MODULE_BASE_LOW, &detail) == SR_MODULE_BIND_OK &&
+              !sr_module_code_resumable(MODULE_BASE_LOW + 0x40u),
+          "a reset drops the record with the modules");
+    sr_module_code_reset();
+}
+
 static void test_runtime_module_non_code_is_named(void) {
     SrModuleBindDetail detail;
     const char *name = NULL;
@@ -912,9 +948,9 @@ static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
     CHECK(sr_lookup(MODULE_BASE_LOW + MODULE_GAP_OFF) == NULL &&
           !sr_exec_span_owns_fetch(MODULE_BASE_LOW + MODULE_GAP_OFF),
           "a static span over a bound module's gap word must not own that fetch");
-    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_ODD, &detail) ==
-              SR_MODULE_BIND_ALREADY_BOUND,
-          "one translation has at most one live binding");
+    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_LOW, &detail) ==
+              SR_MODULE_BIND_OVERLAP && detail.address == MODULE_BASE_LOW,
+          "a second image of the same module may not overlap the first");
     CHECK(sr_module_code_bind(&k_module_b, MODULE_BASE_LOW + 0x80u, &detail) ==
               SR_MODULE_BIND_OVERLAP && detail.address == MODULE_BASE_LOW,
           "a second image may not overlap a bound one");
@@ -952,6 +988,9 @@ static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
           "a fixed-address translation binds only at its link addresses");
     CHECK(sr_module_code_bind(&k_module_fixed, 0u, &detail) == SR_MODULE_BIND_OK,
           "a fixed-address translation binds at base 0");
+    CHECK(!sr_module_code_admits_image(&k_module_fixed) &&
+              sr_module_code_bind(&k_module_fixed, 0u, &detail) == SR_MODULE_BIND_ALREADY_BOUND,
+          "a fixed-address translation has one address, so it has at most one image");
     Probe fixed = probe(MODULE_FIXED_LINK, PROBE_PC, PROBE_RA);
     CHECK(fixed.body_ran && fixed.v0 == 0xa0u, "a fixed-address module dispatches at its link address");
     sr_module_code_unbind(&k_module_fixed);
@@ -968,6 +1007,197 @@ static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
     CHECK(sr_module_code_fnv1a64("", 0u) == 0xcbf29ce484222325ull &&
           sr_module_code_fnv1a64("a", 1u) == 0xaf63dc4c8601ec8cull,
           "the module identity digest matches the shared FNV-1a/64 vectors");
+    sr_module_code_reset();
+}
+
+/* #3974: a module loaded twice has two images and one translation. Its bodies name every address
+ * of their image through one base variable, so each of these reads that variable, as generated
+ * code does, and reports what it held.
+ * MUTANT: drop sr_module_enter in dispatch_call_aot -- a body of the second image names the first.
+ * MUTANT: drop it in sr_tail_drain_run -- a static tail in the second image does.
+ * MUTANT: drop sr_module_leave in dispatch_call_aot -- a caller names the image it called.
+ * MUTANT: drop sr_module_bases_swap in sr_aot_return_boundary_stack_swap -- a resumed thread names
+ *   the image the thread before it ran in. MUTANT: load 0 instead of first_base there -- a thread
+ *   switched out before the second load does. MUTANT: publish the base in sr_module_code_bind for
+ *   a second image -- the loading body names the image it loaded. */
+#define TWIN_NAME_OFF 0x00u
+#define TWIN_CALL_OFF 0x10u
+#define TWIN_TAIL_OFF 0x20u
+#define TWIN_JUMP_OFF 0x30u
+#define TWIN_GAP_OFF  0x50u    /* in the span, with no translated body: the interpreter runs it */
+#define TWIN_FIRST    MODULE_BASE_LOW
+#define TWIN_SECOND   MODULE_BASE_ODD
+#define TWIN_THIRD    0x08A10000u
+
+static uint32_t g_twin_base;
+static uint32_t g_twin_before_call, g_twin_after_call;
+
+static void twin_name(CpuState *s) { g_body_hits++; s->r[2] = g_twin_base; s->pc = s->r[31]; }
+/* A linked call to $a0, which may lie in the other image. */
+static void twin_call(CpuState *s) {
+    const uint32_t ra = s->r[31];
+    g_body_hits++;
+    g_twin_before_call = g_twin_base;
+    s->r[31] = g_twin_base + TWIN_CALL_OFF + 8u;
+    if (dispatch_call_checked(s, s->r[4], g_twin_base + TWIN_CALL_OFF + 8u)) return;
+    g_twin_after_call = g_twin_base;
+    s->r[31] = ra;
+    s->pc = ra;
+}
+/* A static tail transfer to a body of the same module, and a computed one to $a0. */
+static void twin_tail(CpuState *s) {
+    g_body_hits++;
+    sr_tail_record(s, g_twin_base + TWIN_NAME_OFF, twin_name, 0u, 0u);
+}
+static void twin_jump(CpuState *s) {
+    g_body_hits++;
+    sr_tail_record(s, s->r[4], NULL, 0u, 0u);
+}
+static const SrModuleFunc k_twin_funcs[] = {
+    { TWIN_NAME_OFF, 2u, twin_name }, { TWIN_CALL_OFF, 2u, twin_call },
+    { TWIN_TAIL_OFF, 2u, twin_tail }, { TWIN_JUMP_OFF, 2u, twin_jump },
+};
+static const SrModuleCode k_twin = {
+    "twin.prx", 0x200u, NULL, 0x00u, 0x100u, 0x10u, 1u, NULL, &g_twin_base,
+    k_twin_funcs, 4u, k_module_spans, 1u, 0u, 0u, NULL, 0u, NULL, 0u,
+};
+
+/* Dispatch to `target` with $a0 = `argument`; returns $v0. */
+static uint32_t twin_run(uint32_t target, uint32_t argument) {
+    CpuState s;
+    memset(&s, 0, sizeof s);
+    s.pc = PROBE_PC;
+    s.r[4] = argument;
+    s.r[29] = 0x00400000u;
+    s.r[31] = PROBE_RA;
+    s.r[2] = 0xdeadbeefu;
+    return dispatch_try(&s, target) < 0 ? 0xbadbadbau : s.r[2];
+}
+
+static void test_a_module_loaded_twice_runs_in_both_images(void) {
+    SrModuleBindDetail detail;
+    uint32_t base = 0u;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    sr_module_code_register(&k_twin);
+    CHECK(sr_module_code_bind(&k_twin, TWIN_FIRST, &detail) == SR_MODULE_BIND_OK &&
+              sr_module_shared_count == 0u,
+          "the first image binds, and one image costs nothing");
+    /* A guest thread is switched out while the module still has one image. */
+    SrAotReturnBoundaryStack early;
+    memset(&early, 0, sizeof early);
+    sr_aot_return_boundary_stack_swap(&early);
+    CHECK(sr_module_code_admits_image(&k_twin) &&
+              sr_module_code_bind(&k_twin, TWIN_SECOND, &detail) == SR_MODULE_BIND_OK &&
+              sr_module_shared_count == 1u,
+          "the second image binds beside it");
+    CHECK(g_twin_base == TWIN_FIRST, "the load leaves the running body in its image (0x%08x)",
+          g_twin_base);
+    CHECK(sr_lookup(TWIN_FIRST) == twin_name && sr_lookup(TWIN_SECOND) == twin_name &&
+              sr_module_code_fetch_authority(TWIN_SECOND + 0x10u) == 1 &&
+              sr_module_code_fetch_authority(TWIN_SECOND + MODULE_GAP_OFF) == 0 &&
+              sr_exec_span_overlaps(TWIN_FIRST, 4u) && sr_exec_span_overlaps(TWIN_SECOND, 4u),
+          "each image dispatches to the module's bodies and owns its own spans");
+
+    static const uint32_t images[2] = { TWIN_FIRST, TWIN_SECOND };
+    for (unsigned i = 0; i < 2u; i++) {
+        const uint32_t here = images[i], there = images[1u - i];
+        CHECK(twin_run(here + TWIN_NAME_OFF, 0u) == here,
+              "a body dispatched in the image at 0x%08x names that image", here);
+        CHECK(twin_run(here + TWIN_TAIL_OFF, 0u) == here,
+              "a static tail in the image at 0x%08x stays in it", here);
+        CHECK(twin_run(here + TWIN_JUMP_OFF, there + TWIN_NAME_OFF) == there,
+              "a computed tail out of the image at 0x%08x names the other one", here);
+        g_twin_before_call = g_twin_after_call = 0u;
+        CHECK(twin_run(here + TWIN_CALL_OFF, there + TWIN_NAME_OFF) == there &&
+                  g_twin_before_call == here && g_twin_after_call == here,
+              "a call from the image at 0x%08x runs in the other one and returns into it "
+              "(before 0x%08x, after 0x%08x)", here, g_twin_before_call, g_twin_after_call);
+        g_twin_before_call = g_twin_after_call = 0u;
+        CHECK(twin_run(here + TWIN_CALL_OFF, there + TWIN_TAIL_OFF) == there &&
+                  g_twin_after_call == here,
+              "so does a call whose callee tail-transfers");
+        /* `j <image>+0`, with its delay slot: the interpreter runs the image's own words. */
+        MEM_W32(here + TWIN_GAP_OFF, 0x08000000u | ((here & 0x0FFFFFFFu) >> 2));
+        MEM_W32(here + TWIN_GAP_OFF + 4u, 0u);
+        CHECK(twin_run(here + TWIN_GAP_OFF, 0u) == here,
+              "an interpreted gap of the image at 0x%08x hands on to a body of that image", here);
+        CHECK(g_twin_base == TWIN_FIRST, "every entry gives the outer image back (0x%08x)",
+              g_twin_base);
+    }
+
+    /* The thread of before the second load resumes while another one is inside the second image,
+     * then the other one goes on. */
+    SrModuleEntry inside = sr_module_enter(TWIN_SECOND + TWIN_CALL_OFF);
+    CHECK(g_twin_base == TWIN_SECOND, "a thread enters the second image");
+    sr_aot_return_boundary_stack_swap(&early);
+    CHECK(g_twin_base == TWIN_FIRST,
+          "a thread switched out before the second load resumes in the first image (0x%08x)",
+          g_twin_base);
+    SrModuleEntry early_inside = sr_module_enter(TWIN_SECOND + TWIN_NAME_OFF);
+    sr_module_leave(early_inside);
+    sr_aot_return_boundary_stack_swap(&early);
+    CHECK(g_twin_base == TWIN_SECOND,
+          "the thread that was inside the second image resumes there (0x%08x)", g_twin_base);
+    sr_module_leave(inside);
+    CHECK(g_twin_base == TWIN_FIRST, "and leaves it for the image it came from");
+    sr_aot_return_boundary_stack_destroy(&early);
+
+    /* Unloading either image leaves the other one working, and a later load binds anew. */
+    sr_module_code_unbind_at(&k_twin, TWIN_FIRST);
+    CHECK(sr_lookup(TWIN_FIRST) == NULL && sr_module_code_is_bound(&k_twin, &base) &&
+              base == TWIN_SECOND && twin_run(TWIN_SECOND + TWIN_NAME_OFF, 0u) == TWIN_SECOND,
+          "unbinding the first image leaves the second one working (0x%08x)", base);
+    CHECK(sr_module_code_bind(&k_twin, TWIN_THIRD, &detail) == SR_MODULE_BIND_OK &&
+              twin_run(TWIN_THIRD + TWIN_TAIL_OFF, 0u) == TWIN_THIRD &&
+              twin_run(TWIN_SECOND + TWIN_CALL_OFF, TWIN_THIRD + TWIN_NAME_OFF) == TWIN_THIRD &&
+              g_twin_after_call == TWIN_SECOND,
+          "a third load binds beside the second image");
+    sr_module_code_unbind_at(&k_twin, TWIN_SECOND);
+    CHECK(sr_lookup(TWIN_SECOND) == NULL && twin_run(TWIN_THIRD + TWIN_NAME_OFF, 0u) == TWIN_THIRD,
+          "unbinding the second image leaves the third one working");
+    sr_module_code_unbind_at(&k_twin, TWIN_FIRST);
+    CHECK(sr_lookup(TWIN_THIRD) == twin_name, "unbinding a base with no image changes nothing");
+    sr_module_code_unbind_at(&k_twin, TWIN_THIRD);
+    CHECK(!sr_module_code_is_bound(&k_twin, NULL) && sr_lookup(TWIN_THIRD) == NULL &&
+              sr_module_code_bind(&k_twin, TWIN_SECOND, &detail) == SR_MODULE_BIND_OK &&
+              twin_run(TWIN_SECOND + TWIN_CALL_OFF, TWIN_SECOND + TWIN_NAME_OFF) == TWIN_SECOND &&
+              g_twin_after_call == TWIN_SECOND,
+          "a module that had two images still names its image when it has one again");
+    sr_module_code_reset();
+    CHECK(sr_module_shared_count == 0u, "a reset forgets the modules loaded twice");
+}
+
+/* The number of modules that can have two images in one run is bounded; the one past it keeps
+ * its first image, and its second is refused. */
+static void test_modules_loaded_twice_are_bounded(void) {
+    static uint32_t bases[SR_MODULE_SHARED_MAX + 1u];
+    static char names[SR_MODULE_SHARED_MAX + 1u][16];
+    static SrModuleCode codes[SR_MODULE_SHARED_MAX + 1u];
+    SrModuleBindDetail detail;
+    unsigned second_images = 0u;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    for (unsigned i = 0; i <= SR_MODULE_SHARED_MAX; i++) {
+        snprintf(names[i], sizeof names[i], "twin%u.prx", i);
+        codes[i] = k_twin;
+        codes[i].name = names[i];
+        codes[i].base = &bases[i];
+        sr_module_code_register(&codes[i]);
+        CHECK(sr_module_code_bind(&codes[i], TWIN_FIRST + i * 0x200u, &detail) == SR_MODULE_BIND_OK,
+              "module %u binds its first image", i);
+        const SrModuleBindResult second =
+            sr_module_code_bind(&codes[i], TWIN_FIRST + i * 0x200u + 0x100u, &detail);
+        if (second == SR_MODULE_BIND_OK) second_images++;
+        else CHECK(i == SR_MODULE_SHARED_MAX && second == SR_MODULE_BIND_ALREADY_BOUND &&
+                       !sr_module_code_admits_image(&codes[i]) &&
+                       bases[i] == TWIN_FIRST + i * 0x200u,
+                   "only the module past the bound is refused a second image (module %u: %s)", i,
+                   sr_module_bind_result_name(second));
+    }
+    CHECK(second_images == SR_MODULE_SHARED_MAX && sr_module_shared_count == SR_MODULE_SHARED_MAX,
+          "%u modules have two images", second_images);
+    CHECK(sr_module_code_admits_image(&codes[0]), "a module that had two images may have a third");
     sr_module_code_reset();
 }
 
@@ -1280,6 +1510,24 @@ static void test_store_watch_hit_names_its_context(void) {
 #endif
 }
 
+/* #2809: a debug command moves an armed watch. The old range falls silent, the new one reports,
+ * and a range the watch cannot hold leaves it where it was. */
+static void test_store_watch_moves_to_another_range(void) {
+    if (watch_hits(WATCH_RAM_ADDR, 4u) == 0u) return;
+#if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
+    const uint32_t moved = WATCH_RAM_ADDR + 0x40u;
+    CHECK(sr_watch_repoint(moved, 4u) == 1, "an armed watch did not move");
+    CHECK(sr_watch_repoint(moved, 0u) == -1 && sr_watch_repoint(0xfffffffcu, 8u) == -1,
+          "an empty or overflowing range was accepted");
+    const uint64_t before = sr_watch_match_count();
+    MEM_W32_PC(WATCH_RAM_ADDR, 1u, WATCH_AOT_PC);
+    CHECK(sr_watch_match_count() == before, "the watch still reports its old range");
+    MEM_W32_PC(moved, 2u, WATCH_AOT_PC);
+    CHECK(sr_watch_match_count() == before + 1u, "the watch does not report its new range");
+    CHECK(sr_watch_repoint(WATCH_RAM_ADDR, 4u) == 1, "the watch did not move back");
+#endif
+}
+
 /* The interpreter's `sw` reaches the same context: the production shape runs guest code on the
  * scheduler's register file, so s_cpu is the dispatched state. The first memory-watch-selftest
  * run arms INTERP_DATA_ADDR:4. */
@@ -1496,6 +1744,110 @@ static void test_interpreter_tail_transfers_remain_untyped(void) {
           "(v0=0x%08x v1=0x%08x handoffs=%d)",
           s.r[2], s.r[3], g_call_outer_handoff_hits);
     sr_exec_span_reset();
+}
+
+/* A loop in the interpreter is preempted at its backward edge (#5640). The slice is spent by
+ * the loop alone, and the stand-in sr_yield does what another thread would: it writes the word
+ * the loop waits for. The loop also gives up after LOOP_LIMIT passes, so an interpreter with no
+ * yield point fails here instead of hanging.
+ *
+ * MUTANT: drop the SR_YIELD_UNPROFILED at the interpreter's transfer -- every loop runs to its
+ *   limit. MUTANT: yield on forward transfers too -- the straight run counts yield points.
+ * MUTANT: yield only when the target is below the jump (`<`) -- the branch to itself, a wait
+ *   for an interrupt, runs to its limit. */
+#define INTERP_LOOP_EXEC_START 0x00641000u
+#define INTERP_LOOP_FLAG       0x00642000u
+enum { LOOP_SLICE = 50, LOOP_LIMIT = 4000 };
+static unsigned g_loop_yields;
+static uint32_t g_loop_yield_pc;
+static void loop_on_yield(CpuState *s) {
+    g_loop_yields++;
+    g_loop_yield_pc = s->pc;
+    if (g_loop_yields > 1u) s->r[8] = 0u;   /* ends a loop whose delay slot does not count */
+    MEM_W32(INTERP_LOOP_FLAG, 1u);
+    atomic_store_explicit(&sr_timeslice, 1000000, memory_order_relaxed);
+}
+
+/* Runs `program` as a linked call that returns at the word after it. */
+static CpuState run_yield_program(const uint32_t *program, size_t words, int32_t slice) {
+    const uint32_t end = INTERP_LOOP_EXEC_START + 4u * (uint32_t)words;
+    sr_exec_span_reset();
+    CHECK(sr_exec_span_register(INTERP_LOOP_EXEC_START, end),
+          "interpreted loop span registration failed");
+    for (size_t i = 0; i < words; i++)
+        MEM_W32(INTERP_LOOP_EXEC_START + 4u * (uint32_t)i, program[i]);
+    MEM_W32(INTERP_LOOP_FLAG, 0u);
+    CpuState s;
+    memset(&s, 0, sizeof s);
+    s.pc = PROBE_PC;
+    s.r[4] = INTERP_LOOP_FLAG;
+    s.r[8] = LOOP_LIMIT;
+    s.r[9] = INTERP_LOOP_EXEC_START;
+    s.r[29] = INTERP_CALL_STACK;
+    s.r[31] = end;
+    SrGuestInterpCallBoundary boundary;
+    memset(&boundary, 0, sizeof boundary);
+    boundary.resume_pc = end;
+    boundary.entry_sp = INTERP_CALL_STACK;
+    SrGuestInterpFault fault;
+    g_loop_yields = 0;
+    g_loop_yield_pc = 0u;
+    g_on_yield = loop_on_yield;
+    atomic_store_explicit(&sr_timeslice, slice, memory_order_relaxed);
+    sr_sched_on = 1;
+    const SrGuestInterpResult result =
+        sr_guest_interp_run_with_boundary(&s, INTERP_LOOP_EXEC_START, &boundary, &fault);
+    sr_sched_on = 0;
+    g_on_yield = NULL;
+    CHECK(result == SR_GUEST_INTERP_CALL_RETURN && s.pc == end,
+          "the interpreted program returned %s at pc=0x%08x",
+          sr_guest_interp_result_name(result), s.pc);
+    sr_exec_span_reset();
+    return s;
+}
+
+static void test_interpreter_loop_edges_are_yield_points(void) {
+    /* loop: lw v0, 0(a0); bne v0, zero, end; addiu t0, t0, -1; beq t0, zero, end; nop;
+     *       <back edge>; addiu v1, v1, 1
+     * end: */
+    static const struct { const char *name; uint32_t edge; } edges[] = {
+        { "bgtz", 0x1d00fffau },                                              /* bgtz t0, loop */
+        { "bnel", 0x5500fffau },                                        /* bnel t0, zero, loop */
+        { "j", 0x08000000u | (INTERP_LOOP_EXEC_START >> 2) },                        /* j loop */
+        { "jr", 0x01200008u },                                                        /* jr t1 */
+    };
+    for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++) {
+        const uint32_t program[] = {
+            0x8c820000u, 0x14400005u, 0x2508ffffu, 0x11000003u, 0u, edges[i].edge, 0x24630001u,
+        };
+        const CpuState s = run_yield_program(program, sizeof program / sizeof program[0],
+                                             LOOP_SLICE);
+        CHECK(g_loop_yields == 1u && g_loop_yield_pc == INTERP_LOOP_EXEC_START,
+              "%s loop: %u yields, the last at pc=0x%08x", edges[i].name, g_loop_yields,
+              g_loop_yield_pc);
+        CHECK(s.r[2] == 1u, "%s loop never saw the word another thread wrote", edges[i].name);
+        /* The delay slot ran on every pass, the yielding one included, and one more pass saw
+         * the word. */
+        CHECK(s.r[3] == LOOP_SLICE && s.r[8] == LOOP_LIMIT - LOOP_SLICE - 1u,
+              "%s loop passes: %u, count left %u", edges[i].name, s.r[3], s.r[8]);
+    }
+
+    /* A branch to itself. Its delay slot counts, so it ends without a yield point, and a second
+     * yield ends it in an interpreter that skips the slot (M5 of test_dispatch_call_boundary):
+     * loop: bgtz t0, loop; addiu t0, t0, -1 */
+    static const uint32_t self[] = { 0x1d00ffffu, 0x2508ffffu };
+    (void)run_yield_program(self, sizeof self / sizeof self[0], LOOP_SLICE);
+    CHECK(g_loop_yields == 1u && g_loop_yield_pc == INTERP_LOOP_EXEC_START,
+          "a branch to itself: %u yields, the last at pc=0x%08x", g_loop_yields,
+          g_loop_yield_pc);
+
+    /* A taken forward branch and a not-taken backward one are no yield points:
+     * b +2; nop; addiu v1, zero, 1; bgtz zero, back; nop. */
+    static const uint32_t straight[] = { 0x10000002u, 0u, 0x24030001u, 0x1c00fffcu, 0u };
+    (void)run_yield_program(straight, sizeof straight / sizeof straight[0], LOOP_SLICE);
+    const int32_t left = atomic_load_explicit(&sr_timeslice, memory_order_relaxed);
+    CHECK(g_loop_yields == 0u && left == LOOP_SLICE,
+          "a straight interpreted run counted %d yield points", LOOP_SLICE - left);
 }
 
 static CpuState reject_state(void) {
@@ -2113,7 +2465,7 @@ static void test_public_dispatch_wrapper_terminates_rejection(const char *self_p
     CHECK(child_status == 1,
           "public dispatch wrapper did not terminate an unregistered executable attempt "
           "with status 1 (status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=target-not-executable issue=308"),
+    CHECK(boot_event_file_names(event_path, "boundary=target-not-executable\n"),
           "unregistered executable attempt did not stop at the target-not-executable boundary");
     remove(event_path);
 }
@@ -2703,6 +3055,18 @@ static void set_boot_event_file(const char *path) {
 #endif
 }
 
+/* The stop events in the file: the player names a run's end from them. */
+static int boot_event_file_stops(const char *path) {
+    static const char stop[] = "BOOT_EVENT phase=stop ";
+    char line[256];
+    int stops = 0;
+    FILE *events = fopen(path, "rb");
+    if (!events) return 0;
+    while (fgets(line, sizeof line, events)) stops += strncmp(line, stop, sizeof stop - 1u) == 0;
+    fclose(events);
+    return stops;
+}
+
 static void test_null_code_pointer_is_not_the_offset0_function(const char *self_path) {
     sr_mem_init();
     sr_exec_span_reset();
@@ -2733,8 +3097,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
           "a dispatch to address 0 stopped the current thread or changed its state "
           "(stops=%d status=0x%08x v0=0x%08x)",
           g_thread_stops, s.cop0[SR_CP0_STATUS], s.r[2]);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "a dispatch to address 0 did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "a dispatch to address 0 did not record its boot event");
     remove(event_path);
 
     own_synthetic_aot_word(PROBE_RA);
@@ -2851,8 +3215,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(strcmp(dispatch_semantic_boundary_name((SrGuestInterpResult)dispatch_result),
                  "null-code-pointer") == 0,
           "null code pointer did not map to its product boundary name");
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "null code pointer stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "null code pointer stop did not record its boot event");
     remove(event_path);
 
     /* Generated code's check: a nonzero pointer passes, and 0 ends the process. */
@@ -2864,8 +3228,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(child_status == 1,
           "generated-code null code pointer check did not stop the run with status 1 "
           "(status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "generated-code null code pointer stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "generated-code null code pointer stop did not record its boot event");
 
     /* #363: a zero-based image's generated data access. An address past the PSP's unmapped
      * range passes, and a null base plus a field offset ends the process by name. */
@@ -2878,8 +3242,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(child_status == 1,
           "generated-code null data pointer check did not stop the run with status 1 "
           "(status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer issue=363"),
-          "null data pointer stop did not record its boot event naming #363");
+    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer\n"),
+          "null data pointer stop did not record its boot event");
     /* A native fill or copy standing in for a translated loop: an empty span at a null base
      * touches nothing and passes, and any other stops before a byte moves. */
     CHECK(sr_null_span_checked(0u, 0u, __func__) == 0u,
@@ -2891,8 +3255,8 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
     CHECK(child_status == 1,
           "generated-code null span check did not stop the run with status 1 "
           "(status=%d)", child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer issue=363"),
-          "null span stop did not record its boot event naming #363");
+    CHECK(boot_event_file_names(event_path, "boundary=null-data-pointer\n"),
+          "null span stop did not record its boot event");
 
     sr_exec_span_reset();
 }
@@ -2921,7 +3285,19 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
 /* The outer caller's site: jal HOSTRET_INTERP_RET ; nop. Only the recursive check runs it. */
 #define HOSTRET_OUTER_CALL_PC (HOSTRET_EXEC_START + 0x50u)
 #define HOSTRET_OUTER_RESUME (HOSTRET_OUTER_CALL_PC + 8u)   /* addiu v1, v1, 0x100 ; jr t1 ; nop */
-#define HOSTRET_EXEC_END     (HOSTRET_EXEC_START + 0x68u)
+/* #5913: an interpreted caller of the stray body: jal HOSTRET_STRAY_ENTRY ; nop. */
+#define HOSTRET_STRAY_CALL_PC (HOSTRET_EXEC_START + 0x70u)
+/* #5913: an interpreted caller of a native body with a frame: jal HOSTRET_FRAME_ENTRY ; nop.
+ * Its callee returns past the span or to code that stops: HOSTRET_FRAME_BAD (no instruction),
+ * HOSTRET_FRAME_NULL (jr zero ; nop) or HOSTRET_PAST_INTERP.
+ * HOSTRET_LOST_CALL_PC calls a native body that loses its call: jal HOSTRET_LOST_ENTRY ; nop. */
+#define HOSTRET_FRAME_ENTRY   0x00670050u
+#define HOSTRET_LOST_ENTRY    0x00670060u
+#define HOSTRET_FRAME_CALL_PC (HOSTRET_EXEC_START + 0x80u)
+#define HOSTRET_FRAME_BAD     (HOSTRET_EXEC_START + 0x90u)
+#define HOSTRET_FRAME_NULL    (HOSTRET_EXEC_START + 0xa0u)
+#define HOSTRET_LOST_CALL_PC  (HOSTRET_EXEC_START + 0xb0u)
+#define HOSTRET_EXEC_END      (HOSTRET_EXEC_START + 0xc0u)
 
 static void hostret_aot_body(CpuState *s) {
     s->r[2] = 0x11u;
@@ -2930,6 +3306,26 @@ static void hostret_aot_body(CpuState *s) {
 
 static void hostret_stray_body(CpuState *s) {
     SR_AOT_RETURN_CAPTURE(s, PROBE_RA);
+}
+
+/* A native caller with a stack frame, whose callee returns to an address that is no live call's
+ * resume. The frame is live again there, so the interpreted caller's boundary runs that address as
+ * the frame's continuation (sr_aot_return_boundary_end, unwinding 3), which stops. */
+static uint32_t hostret_frame_target;
+
+static void hostret_frame_body(CpuState *s) {
+    s->r[29] -= 0x10u;
+    s->r[31] = HOSTRET_RESUME;
+    if (sr_aot_return_boundary_begin(s, HOSTRET_RESUME, HOSTRET_CALL_PC, 1u)) return;
+    SR_AOT_RETURN_CAPTURE(s, hostret_frame_target);
+    if (sr_aot_return_boundary_end(s)) return;
+    s->r[3] += 1u;
+}
+
+/* A body that ends its caller's boundary: that end is AOT_RETURN_TRACKING_CORRUPT, whose fatal
+ * flow records no stop of its own. */
+static void hostret_lost_body(CpuState *s) {
+    (void)sr_aot_return_boundary_end(s);
 }
 
 /* A computed TAIL transfer out of a native body (emit_tail_transfer, resume form). */
@@ -2993,12 +3389,16 @@ static void hostret_setup(void) {
     own_synthetic_aot_word(HOSTRET_TAIL_ENTRY);
     own_synthetic_aot_word(HOSTRET_CALLER_ENTRY);
     own_synthetic_aot_word(HOSTRET_PAST_ENTRY);
+    own_synthetic_aot_word(HOSTRET_FRAME_ENTRY);
+    own_synthetic_aot_word(HOSTRET_LOST_ENTRY);
     own_synthetic_aot_word(PROBE_RA);
     sr_register(HOSTRET_AOT_ENTRY, hostret_aot_body);
     sr_register(HOSTRET_STRAY_ENTRY, hostret_stray_body);
     sr_register(HOSTRET_TAIL_ENTRY, hostret_tail_body);
     sr_register(HOSTRET_CALLER_ENTRY, hostret_caller_body);
     sr_register(HOSTRET_PAST_ENTRY, hostret_past_o_body);
+    sr_register(HOSTRET_FRAME_ENTRY, hostret_frame_body);
+    sr_register(HOSTRET_LOST_ENTRY, hostret_lost_body);
     sr_register(PROBE_RA, interp_handoff_body);
     MEM_W32(HOSTRET_INTERP, 0x24021234u);
     MEM_W32(HOSTRET_INTERP + 4u, 0x03e00008u);
@@ -3017,6 +3417,15 @@ static void hostret_setup(void) {
     MEM_W32(HOSTRET_OUTER_RESUME, 0x24630100u);
     MEM_W32(HOSTRET_OUTER_RESUME + 4u, 0x01200008u);
     MEM_W32(HOSTRET_OUTER_RESUME + 8u, 0x00000000u);
+    MEM_W32(HOSTRET_STRAY_CALL_PC, 0x0c000000u | ((HOSTRET_STRAY_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_STRAY_CALL_PC + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_FRAME_CALL_PC, 0x0c000000u | ((HOSTRET_FRAME_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_FRAME_CALL_PC + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_FRAME_BAD, 0xffffffffu);
+    MEM_W32(HOSTRET_FRAME_NULL, 0x00000008u);
+    MEM_W32(HOSTRET_FRAME_NULL + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_LOST_CALL_PC, 0x0c000000u | ((HOSTRET_LOST_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_LOST_CALL_PC + 4u, 0x00000000u);
     CHECK(sr_exec_span_register(HOSTRET_EXEC_START, HOSTRET_EXEC_END),
           "host-return executable span registration failed");
 }
@@ -3037,6 +3446,136 @@ static int run_host_tail_return_child(void) {
     dispatch_from_host(&s, HOSTRET_TAIL_ENTRY);
     return s.r[2] == 0x1234u && s.flow_kind == SR_FLOW_NONE &&
            sr_aot_return_boundary_top == NULL ? 0 : 98;
+}
+
+/* The stops of the linked-call tracking itself. Each native body breaks the tracking one way and
+ * goes on as a generated body does. */
+#define TRACKING_AOT_ENTRY  0x00672000u   /* 0x10 apart, in tracking_stops' order */
+#define TRACKING_EXEC_START 0x00672100u   /* 0x10 apart: jal the body ; nop */
+
+/* A call ends that nothing began: its caller's record is gone at the caller's own end. */
+static void tracking_lost_body(CpuState *s) {
+    s->pc = s->r[31];
+    (void)sr_aot_return_boundary_end(s);
+}
+
+/* The record on top belongs to another CPU state. */
+static void tracking_other_state_body(CpuState *s) {
+    static CpuState other;
+    CHECK(!sr_aot_return_boundary_begin(&other, PROBE_RA, PROBE_PC, 1u), "the call did not begin");
+    (void)sr_aot_return_boundary_end(s);
+}
+
+/* A callback ends the interrupted code's call. */
+static void tracking_scope_pop_body(CpuState *s) {
+    SrAotReturnBoundaryScope scope;
+    sr_aot_return_boundary_scope_begin(&scope);
+    (void)sr_aot_return_boundary_end(s);
+    (void)sr_aot_return_boundary_scope_end(s, &scope, "synthetic callback");
+}
+
+/* A callback returns with a call of its own still open. */
+static void tracking_scope_corrupt_body(CpuState *s) {
+    SrAotReturnBoundaryScope scope;
+    sr_aot_return_boundary_scope_begin(&scope);
+    CHECK(!sr_aot_return_boundary_begin(s, PROBE_RA, PROBE_PC, 1u), "the call did not begin");
+    (void)sr_aot_return_boundary_scope_end(s, &scope, "synthetic callback");
+}
+
+/* A full record stack that cannot grow: twice its capacity is past any allocation. The enclosing
+ * call then misses the record the stop discarded, which is the same stop. */
+static void tracking_unavailable_body(CpuState *s) {
+    SrAotReturnBoundaryStack full = { 0 };
+    full.depth = full.capacity = SIZE_MAX / 2u + 1u;
+    sr_aot_return_boundary_stack_swap(&full);
+    CHECK(sr_aot_return_boundary_begin(s, PROBE_RA, PROBE_PC, 1u), "a full record stack grew");
+    CHECK(sr_aot_return_boundary_end(s), "the enclosing call went on after a stop");
+    sr_aot_return_boundary_stack_swap(&full);
+}
+
+static const struct {
+    RecompFn body;
+    const char *event;
+} tracking_stops[] = {
+    { tracking_lost_body, "boundary=aot-return-tracking-corrupt\n" },
+    { tracking_other_state_body, "boundary=aot-return-tracking-corrupt\n" },
+    { tracking_scope_pop_body, "boundary=aot-return-scope-pop\n" },
+    { tracking_scope_corrupt_body, "boundary=aot-return-scope-corrupt\n" },
+    { tracking_unavailable_body, "boundary=aot-return-tracking-unavailable\n" },
+};
+
+/* The stop events in the file, and whether the first one ends in `want`. */
+static int tracking_stop_events(const char *path, const char *want, int *first_is) {
+    static const char stop[] = "BOOT_EVENT phase=stop reason=semantic-boundary ";
+    char line[256];
+    int stops = 0;
+    *first_is = 0;
+    FILE *events = fopen(path, "rb");
+    if (!events) return 0;
+    while (fgets(line, sizeof line, events)) {
+        if (strncmp(line, stop, sizeof stop - 1u) != 0) continue;
+        if (stops++ == 0) *first_is = strcmp(line + sizeof stop - 1u, want) == 0;
+    }
+    fclose(events);
+    return stops;
+}
+
+enum { TRACKING_STOPS = sizeof tracking_stops / sizeof tracking_stops[0] };
+
+/* Child: stop n under a translated host entry, or under an interpreted jal (n + TRACKING_STOPS).
+ * The run ends with status 1, here or where the interpreter's call finds the fatal flow. */
+static int run_tracking_stop_child(uint32_t n) {
+    sr_exec_span_reset();
+    for (uint32_t i = 0; i < TRACKING_STOPS; i++) {
+        const uint32_t entry = TRACKING_AOT_ENTRY + i * 0x10u;
+        own_synthetic_aot_word(entry);
+        sr_register(entry, tracking_stops[i].body);
+        MEM_W32(TRACKING_EXEC_START + i * 0x10u, 0x0c000000u | ((entry >> 2) & 0x03ffffffu));
+        MEM_W32(TRACKING_EXEC_START + i * 0x10u + 4u, 0x00000000u);
+    }
+    if (!sr_exec_span_register(TRACKING_EXEC_START, TRACKING_EXEC_START + TRACKING_STOPS * 0x10u))
+        return 97;
+    CpuState s = nullptr_state(PROBE_PC);
+    s.r[31] = SR_HOST_RETURN_PC;
+    const int result = n >= TRACKING_STOPS
+        ? dispatch_try(&s, TRACKING_EXEC_START + (n - TRACKING_STOPS) * 0x10u)
+        : dispatch_call_try(&s, TRACKING_AOT_ENTRY + n * 0x10u, SR_HOST_RETURN_PC);
+    return result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+           g_failures == 0 ? 1 : 98;
+}
+
+static void test_tracking_stops_reach_the_launcher_by_name(const char *self_path) {
+    char event_path[512];
+    snprintf(event_path, sizeof event_path, "%s.tracking-events.txt", self_path);
+    for (uint32_t i = 0; i < 2u * TRACKING_STOPS; i++) {
+        const int interpreted = i >= TRACKING_STOPS;
+        const char *event = tracking_stops[i % TRACKING_STOPS].event;
+        char mode[40];
+        snprintf(mode, sizeof mode, "--tracking-stop-child=%u", (unsigned)i);
+        remove(event_path);
+        set_boot_event_file(event_path);
+        const int child = run_dispatch_child(self_path, mode);
+        set_boot_event_file("");
+        int first_is = 0;
+        const int stops = tracking_stop_events(event_path, event, &first_is);
+        /* The first event is the stop's name. An interpreted caller's dispatch may add its own. */
+        CHECK(child == 1 && first_is && (interpreted || stops == 1),
+              "stop %u under %s caller: status=%d, %d stop event(s), the first is%s %s",
+              (unsigned)(i % TRACKING_STOPS), interpreted ? "an interpreted" : "a translated",
+              child, stops, first_is ? "" : " not", event);
+    }
+
+    /* A resume that finds another body than its frame names. */
+    remove(event_path);
+    set_boot_event_file(event_path);
+    const int child_status = run_dispatch_child(self_path, "--resume-fault-child");
+    set_boot_event_file("");
+    int first_is = 0;
+    const int stops = tracking_stop_events(event_path, "boundary=resume-fault issue=2172\n",
+                                           &first_is);
+    CHECK(child_status == 1 && stops == 1 && first_is,
+          "a resume fault was not recorded by name (status=%d stops=%d)", child_status, stops);
+    remove(event_path);
 }
 
 static void test_host_entries_return_through_the_host_return_address(const char *self_path) {
@@ -3067,6 +3606,103 @@ static void test_host_entries_return_through_the_host_return_address(const char 
           "a host-entered body that returned past the host was accepted (result=%d flow=%u)",
           result, s.flow_kind);
     sr_cpu_clear_flow(&s);
+
+    /* #5913: the same bad return under an interpreted caller is one stop with one name. The
+     * interpreter hands the fatal flow on, and its dispatch recorded that as a second stop,
+     * invalid-control-flow, which was the name left at the end. */
+    remove(event_path);
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_STRAY_CALL_PC);
+    CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+              s.flow_target == PROBE_RA && sr_aot_return_boundary_top == NULL,
+          "a bad return under an interpreted caller did not stop (result=%d flow=%u target=0x%08x)",
+          result, s.flow_kind, s.flow_target);
+    CHECK(boot_event_file_stops(event_path) == 1 &&
+              boot_event_file_names(event_path, "boundary=aot-return-target-mismatch\n"),
+          "one bad return recorded %d stops", boot_event_file_stops(event_path));
+    /* Two separate stops are both seen, the second one with the same target too. */
+    sr_cpu_clear_flow(&s);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_STRAY_CALL_PC);
+    CHECK(result < 0 && boot_event_file_stops(event_path) == 2,
+          "a second, separate bad return left %d stops", boot_event_file_stops(event_path));
+    sr_cpu_clear_flow(&s);
+    /* And a stop of another kind after a named one keeps its own name. */
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_EXEC_END + 0x100u);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_NOT_EXECUTABLE && boot_event_file_stops(event_path) == 3 &&
+              boot_event_file_names(event_path, "boundary=target-not-executable\n"),
+          "a later stop was not recorded under its own name (result=%d stops=%d)", result,
+          boot_event_file_stops(event_path));
+    remove(event_path);
+
+    /* A native caller with a frame: the bad return runs the frame's continuation, which stops and
+     * names the stop before the fatal flow goes on to the interpreted caller. That is one stop too. */
+    static const struct { uint32_t target, flow_target; const char *event; } frame_stops[] = {
+        { HOSTRET_EXEC_END + 0x100u, HOSTRET_EXEC_END + 0x100u,
+          "boundary=target-not-executable\n" },
+        { HOSTRET_FRAME_BAD, HOSTRET_FRAME_BAD, "boundary=unsupported-interpreter-form\n" },
+        { HOSTRET_FRAME_NULL, HOSTRET_FRAME_NULL, "boundary=null-code-pointer\n" },
+    };
+    for (size_t i = 0; i < sizeof frame_stops / sizeof frame_stops[0]; i++) {
+        hostret_frame_target = frame_stops[i].target;
+        set_boot_event_file(event_path);
+        s = hostret_state();
+        /* A live call around it all, which must not go on after the stop. */
+        CHECK(!sr_aot_return_boundary_begin(&s, HOSTRET_OUTER_RESUME, HOSTRET_OUTER_CALL_PC, 1u),
+              "the enclosing call did not begin");
+        result = dispatch_try(&s, HOSTRET_FRAME_CALL_PC);
+        CHECK(sr_aot_return_boundary_end(&s), "the enclosing call went on after a stop");
+        set_boot_event_file("");
+        CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+                  s.flow_target == frame_stops[i].flow_target && s.r[3] == 0u &&
+                  sr_aot_return_boundary_top == NULL,
+              "a bad return into a live frame did not stop (target=0x%08x result=%d flow=%u "
+              "flow_target=0x%08x)",
+              hostret_frame_target, result, s.flow_kind, s.flow_target);
+        CHECK(boot_event_file_stops(event_path) == 1 &&
+                  boot_event_file_names(event_path, frame_stops[i].event),
+              "a bad return into a live frame recorded %d stops, not one with %s",
+              boot_event_file_stops(event_path), frame_stops[i].event);
+        sr_cpu_clear_flow(&s);
+        remove(event_path);
+    }
+    /* #4301: a continuation that returns past its own call, to where the live call around it all
+     * resumes, is no stop: a cleanup pad returns so through _Unwind_Resume. The frames in between
+     * end and that call goes on. Before, the record of the call whose frame ran was gone meanwhile,
+     * and this return was an aot-return-target-mismatch. */
+    hostret_frame_target = HOSTRET_PAST_INTERP;
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    s.r[11] = HOSTRET_OUTER_RESUME;
+    const uint32_t enclosing_sp = s.r[29];
+    CHECK(!sr_aot_return_boundary_begin(&s, HOSTRET_OUTER_RESUME, HOSTRET_OUTER_CALL_PC, 1u),
+          "the enclosing call did not begin");
+    result = dispatch_try(&s, HOSTRET_FRAME_CALL_PC);
+    const int goes_on = !sr_aot_return_boundary_end(&s);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_CALL_RETURN && goes_on && s.flow_kind == SR_FLOW_NONE &&
+              s.r[3] == 0u && s.r[29] == enclosing_sp && sr_aot_return_boundary_top == NULL,
+          "a return out of a live frame did not reach the enclosing call (result=%d goes_on=%d "
+          "flow=%u sp=0x%08x)", result, goes_on, s.flow_kind, s.r[29]);
+    CHECK(boot_event_file_stops(event_path) == 0, "a good return recorded %d stops",
+          boot_event_file_stops(event_path));
+    remove(event_path);
+    /* A later flow with another target is recorded once, under its own name and not the last. */
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_LOST_CALL_PC);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_target == HOSTRET_LOST_ENTRY &&
+              boot_event_file_stops(event_path) == 1 &&
+              boot_event_file_names(event_path,
+                                    "boundary=aot-return-tracking-corrupt\n"),
+          "a lost call was not recorded once under its own name (result=%d stops=%d)", result,
+          boot_event_file_stops(event_path));
+    sr_cpu_clear_flow(&s);
+    remove(event_path);
 
     /* Interpreted body (an AOT gap at the entry): the same return, at the call boundary. */
     s = hostret_state();
@@ -3165,8 +3801,8 @@ static void test_host_entries_return_through_the_host_return_address(const char 
     CHECK(child_status == 1,
           "a generated jr $ra with $ra = 0 did not stop the run with status 1 (status=%d)",
           child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "the null return address stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "the null return address stop did not record its boot event");
 
     /* A callback registered with function 0 stops before guest code runs; on this
      * zero-based layout it would otherwise run the offset-0 function. */
@@ -3177,8 +3813,8 @@ static void test_host_entries_return_through_the_host_return_address(const char 
     CHECK(child_status == 1,
           "a callback with function 0 did not stop the run with status 1 (status=%d)",
           child_status);
-    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer issue=1375"),
-          "the null callback stop did not record its boot event naming #1375");
+    CHECK(boot_event_file_names(event_path, "boundary=null-code-pointer\n"),
+          "the null callback stop did not record its boot event");
     remove(event_path);
 
     /* No normalization produces address 0: each of these is address 0 with offset or
@@ -3285,6 +3921,15 @@ int main(int argc, char **argv) {
         SR_AOT_RETURN_CAPTURE(&s, 0u);
         return 99; /* fail-open: generated code returned to address 0 */
     }
+    if (argc == 2 && strncmp(argv[1], "--tracking-stop-child=", 22) == 0)
+        return run_tracking_stop_child((uint32_t)strtoul(argv[1] + 22, NULL, 10));
+    if (argc == 2 && strcmp(argv[1], "--resume-fault-child") == 0) {
+        CpuState s = nullptr_state(PROBE_PC);
+        const SrResumeFrame frame = { .body = PROBE_RA, .pc = PROBE_RA };
+        sr_resume_request = &frame;
+        (void)sr_resume_take(&s, PROBE_PC);
+        return 99; /* fail-open: the wrong body took the frame */
+    }
     if (argc == 2 && strcmp(argv[1], "--null-callback-child") == 0) {
         sr_exec_span_reset();
         own_synthetic_aot_word(0u);
@@ -3303,9 +3948,11 @@ int main(int argc, char **argv) {
     test_aot_store_watch_synthetic_guest();
     test_ram_store_watch_every_width();
     test_store_watch_hit_names_its_context();
+    test_store_watch_moves_to_another_range();
     test_interpreter_store_watch_hit_names_its_context();
     test_aot_call_returns_before_native_continuation();
     test_interpreter_tail_transfers_remain_untyped();
+    test_interpreter_loop_edges_are_yield_points();
     test_interpreter_rejects_unowned_and_invalid_fetches();
     test_nested_call_ra_zero_cannot_return_from_the_interpreter_floor();
     test_high_virtual_module_authority_is_fail_closed();
@@ -3318,7 +3965,10 @@ int main(int argc, char **argv) {
     test_lookup_cache_entry_survives_aba();
     test_lookup_cache_concurrent_readers();
     test_runtime_module_binding_is_the_authority_for_its_range();
+    test_a_module_loaded_twice_runs_in_both_images();
+    test_modules_loaded_twice_are_bounded();
     test_runtime_module_non_code_is_named();
+    test_runtime_module_resumable_functions();
     test_runtime_module_spans_are_searched();
     test_executable_spans_are_searched();
     test_code_overlays_follow_guest_memory();
@@ -3335,6 +3985,7 @@ int main(int argc, char **argv) {
     test_dispatch_profiles_no_stale_pc();
     test_mem_watch_reports_overlapping_stores();
     test_null_code_pointer_is_not_the_offset0_function(argv[0]);
+    test_tracking_stops_reach_the_launcher_by_name(argv[0]);
     test_host_entries_return_through_the_host_return_address(argv[0]);
 
     if (g_failures != 0) {

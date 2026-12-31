@@ -11,6 +11,8 @@
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
 
+#include <stdio.h>
+
 #define DISC_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_DISC, (offset))
 #define DISC_ID_CHIPS DISC_ID(0x000001u)
 #define DISC_ID_CHIPS_SPAN 0x8u
@@ -37,9 +39,8 @@ static void disc_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole role,
     }
 }
 
-/* The check rows: the status word in its colour, what was checked, and the
-   sentence, two lines of it when the window has the room. */
-static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, int lines) {
+/* The explanation wraps. Short windows use tighter spacing. */
+static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, bool roomy) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 4.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
@@ -50,9 +51,9 @@ static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, int
     float name_w = scr_check_column_width(ui, model->checks, rows, false, NK_UI_TYPE_BODY_S, NK_UI_STR(DISC_CHECK),
                                       124.0f);
     float message = inner - 32.0f - status_w - name_w - 2.0f * NK_UI_SPACE_3;
-    box.padding_top = box.padding_bottom = lines > 1 ? 12.0f : 8.0f;
+    box.padding_top = box.padding_bottom = roomy ? 12.0f : 8.0f;
     box.padding_left = box.padding_right = 16.0f;
-    if (lines < 2) box.gap = 2.0f;
+    if (!roomy) box.gap = 2.0f;
     if (model->check_count == 0u || !nk_ui_begin_container(ui, DISC_ID_BOX, &box, &style)) return;
     for (size_t i = 0u; i < rows; ++i) {
         const PlayerUiCheckRow *check = &model->checks[i];
@@ -77,7 +78,7 @@ static void disc_rows(NkUi *ui, const PlayerUiDiscModel *model, float inner, int
             }
             text.rgba = theme->muted;
             nk_ui_text(ui, base + 3u,
-                       nk_ui_text_clamp(ui, safe_text(check->message, ""), &text, message, lines),
+                       nk_ui_text_break(ui, safe_text(check->message, ""), &text, message),
                        &text);
             nk_ui_end_container(ui);
         }
@@ -103,7 +104,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     theme = nk_ui_theme(ui);
     guided = model->kind == PLAYER_UI_DISC_BLOCKED && scr_input_guide_present(&model->input_guide);
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        height, 820.0f);
     if (inner <= 0.0f) return result;
     tone = theme->ready;
@@ -112,15 +113,17 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             marker = FLOW_MARK_DIAMOND;
             badge = NK_UI_STR(DISC_CHECKING_BADGE);
             tone = theme->accent_dark;
-            lead = NK_UI_STR(DISC_CHECKING_DETAILS);
+            if (model->import_line == NULL) lead = NK_UI_STR(DISC_CHECKING_DETAILS);
             break;
         case PLAYER_UI_DISC_SUPPORTED:
-            lead = NK_UI_STR(DISC_SUPPORTED_DETAILS);
+            /* Nothing to do after it is added: it builds by itself, or no game is built here. */
+            lead = model->build_unavailable || model->builds_when_added
+                       ? NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE) : NK_UI_STR(DISC_SUPPORTED_DETAILS);
             break;
         case PLAYER_UI_DISC_UNTESTED:
             marker = "?";
             badge = NK_UI_STR(DISC_UNTESTED_BADGE);
-            tone = theme->info;
+            tone = theme->muted;
             lead = NK_UI_STR(DISC_UNTESTED_DETAILS);
             break;
         case PLAYER_UI_DISC_BLOCKED:
@@ -155,8 +158,14 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         disc_text(ui, 0u, NK_UI_STR(DISC_CHECKING_HEADING), NK_UI_TYPE_TITLE, theme->paper);
     } else {
-        disc_text(ui, 0u, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)), NK_UI_TYPE_TITLE,
-                  theme->paper);
+        const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text(ui, DISC_ID_TEXT,
+                   nk_ui_text_break(ui, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)),
+                                    &name, inner), &name);
+    }
+    if (model->kind != PLAYER_UI_DISC_CHECKING && model->document_name && model->document_name[0]) {
+        NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        nk_ui_text(ui, DISC_ID_TEXT + 4u, nk_ui_text_break(ui, model->document_name, &file, inner), &file);
     }
     if (guided) {
         /* Encrypted program files the user can supply (#308): the next step,
@@ -174,6 +183,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         nk_ui_text(ui, DISC_ID_TEXT + 2u,
                    nk_ui_text_clamp(ui, model->reason, &reason, inner, 5), &reason);
     }
+    scr_input_note(ui, model->input_note, inner);
     disc_text(ui, 3u, model->profile_note, NK_UI_TYPE_BODY_S, theme->warning);
     {
         if (model->profile_details != NULL && model->profile_details[0] != '\0') {
@@ -194,31 +204,46 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     }
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        path.wrap = true;
         if (model->iso_path != NULL && model->iso_path[0] != '\0') {
             nk_ui_text(ui, DISC_ID_TEXT + 4u,
-                       nk_ui_text_clamp(ui, model->iso_path, &path, inner, 2), &path);
+                       nk_ui_text_clamp_path(ui, model->iso_path, &path, inner, 2), &path);
         }
         nk_ui_progress_bar(ui, DISC_ID_TEXT + 5u, inner, -1.0f, model->now_s);
     } else if (!guided && (model->kind != PLAYER_UI_DISC_BLOCKED || height >= 680.0f)) {
         /* A guided card gives the room to the files it needs; the other checks
            come back once Check again lets the disc in. */
-        /* Two lines of each sentence from a 680 px tall window; one below it,
-           so the card still fits the 540 px minimum. A disc that can't be added
-           gives the room to its reason there. */
-        disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
+        disc_rows(ui, model, inner, height >= 680.0f);
     }
-    if (model->fonts_hint &&
-        (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED)) {
-        /* #4031: the way to the PSP's own fonts, from the card that adds the game. */
-        disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
+    if (scr_import_line(ui, model->import_line, inner)) {
+        result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
     }
-    {
+    const char *note = "";
+    char copy_note[192];
+    if (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED) {
+        if (model->fonts_hint) {
+            disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
+        }
+        note = NK_UI_STR(DISC_PRIVACY_NOTE);
+        if (model->copied) {
+            note = NK_UI_STR(DISC_COPY_NOTE);
+            if (model->copy_size[0]) {
+                int n = snprintf(copy_note, sizeof(copy_note), NK_UI_STR(DISC_COPY_NOTE_FORMAT),
+                                 model->copy_size);
+                if (n > 0 && (size_t)n < sizeof(copy_note)) note = copy_note;
+            }
+            disc_text(ui, 7u, NK_UI_STR(DISC_DELETE_ORIGINAL), NK_UI_TYPE_CAPTION, theme->muted);
+        }
+    }
+    if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, DISC_ID_TEXT + 0x40u, &row, NULL)) {
             switch (model->kind) {
                 case PLAYER_UI_DISC_CHECKING:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
+                    /* A copy has its own Cancel, on its line. */
+                    if (model->import_line == NULL &&
+                        nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
                     break;
@@ -246,6 +271,12 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                             nk_ui_button(ui, PLAYER_UI_ID_DISC_OPEN_FOLDER, NK_UI_STR(DISC_OPEN_FOLDER), 0u)) {
                             result = disc_op(PLAYER_UI_DISC_OPEN_FOLDER);
                         }
+                        /* Not while the files are copied: that line has their Cancel. */
+                        if (model->input_guide.choose_files && model->import_line == NULL &&
+                            nk_ui_button(ui, PLAYER_UI_ID_DISC_CHOOSE_FILES,
+                                         NK_UI_STR(FLOW_INPUT_CHOOSE_FILES), 0u)) {
+                            result = disc_op(PLAYER_UI_DISC_CHOOSE_FILES);
+                        }
                     } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHOOSE_ANOTHER),
                                             NK_UI_BUTTON_PRIMARY)) {
                         result = disc_op(PLAYER_UI_DISC_CHOOSE_ANOTHER);
@@ -267,10 +298,8 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             }
             nk_ui_end_container(ui);
         }
+        nk_ui_end_container(ui); /* the foot */
     }
-    scr_flow_end(ui, model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED
-                     ? NK_UI_STR(DISC_PRIVACY_NOTE)
-                     : "",
-             prompts, 3u);
+    scr_flow_end(ui, note, prompts, 3u);
     return result;
 }

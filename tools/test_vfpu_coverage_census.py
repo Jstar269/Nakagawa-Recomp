@@ -4,6 +4,7 @@
 import copy
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -42,7 +43,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         independent_sites = sum(
             " ".join(line.split()).count(f"return SR_VFPU_{kind};")
             for line in source.splitlines()
-            for kind in ("OTHER", "COMPUTE", "STATE")
+            for kind in ("OTHER", "COMPUTE", "STATE", "ACCESS_REFUSED")
         )
         self.assertGreater(independent_sites, 0)
         self.assertEqual(
@@ -256,22 +257,28 @@ class VfpuCoverageCensusTests(unittest.TestCase):
                 self.assertFalse([t for t in census._differential_tests(record, set())
                                   if "pspautotests" in t])
 
-    def test_reserved_vcmov_form_is_unmodeled_and_fail_closed(self):
-        # vcmov lives in VFPU4 (jump 21); imm3 7 is the reserved selector.
-        words = ((0x34 << 26) | (21 << 21) | (7 << 16),)
+    def test_vcmov_condition_seven_agrees_in_both_lanes(self):
+        # vcmov lives in VFPU4 (jump 21); condition 7 is always clear (PSP-VFPU-UNMODELED-001),
+        # so vcmovt (bit 19 clear) never moves and vcmovf always does, at every width.
+        words = tuple((0x34 << 26) | (21 << 21) | (tf << 19) | (7 << 16) | size
+                      for tf in (0, 1) for size in (0, 0x80, 0x8000, 0x8080))
         records = census.classify_words(words)
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 8)
         for record in records:
-            self.assertFalse(record["interpreter_supported"])
-            self.assertEqual(record["aot_disposition"], "aot-unsupported")
-            self.assertEqual(
-                census.compatibility_disposition(record),
-                "supported-opcode-form-unmodeled",
-            )
-            self.assertEqual(census.agreement_status(record), "agree-unsupported")
+            self.assertTrue(record["interpreter_supported"])
+            self.assertEqual(record["aot_disposition"], "aot-direct")
+            self.assertEqual(census.agreement_status(record), "agree-supported-direct")
+
+    def test_vcrs_single_is_unmodeled_and_fail_closed(self):
+        # vcrs.s executes on a PSP (PSP-VFPU-UNMODELED-001), but its rule is not established.
+        record = census.classify_words((0x66800000,))[0]
+        self.assertFalse(record["interpreter_supported"])
+        self.assertEqual(record["aot_disposition"], "aot-unsupported")
+        self.assertEqual(census.compatibility_disposition(record), "supported-opcode-form-unmodeled")
+        self.assertEqual(census.agreement_status(record), "agree-unsupported")
 
     def test_agreement_gate_catches_mutated_support_disagreement(self):
-        word = (0x34 << 26) | (21 << 21) | (7 << 16)
+        word = 0x66800000  # vcrs.s: no rule
         record = census.classify_words((word,))[0]
         mutated = copy.deepcopy(record)
         mutated["interpreter_supported"] = True
@@ -313,21 +320,11 @@ class VfpuCoverageCensusTests(unittest.TestCase):
     # fails this test until it gains evidence (add its word to the overlap-diff, fuzz
     # or interpreter-selftest paths) or is added here deliberately (issue #326).
     EXPECTED_UNVERIFIED = (
-        # lv.s/sv.s/lv.q/sv.q rows visited only with base register r0: the fuzz harness
-        # refuses r0 (it cannot relocate the address), so these decode paths have no
-        # cross-check of their own; their rs != 0 neighbours are verified.
-        ("0x32", "0xc8000000"), ("0x32", "0xc801810f"), ("0x32", "0xc805010f"),
-        ("0x32", "0xc8050101"), ("0x32", "0xc8058181"), ("0x32", "0xc80a8010"),
+        # All r0 forms now route to a span refusal. This gives no arithmetic credit.
+        ("0x32", "0xc8000000"), ("0x32", "0xc801810f"), ("0x32", "0xc8050101"),
         ("0x36", "0xd8000000"), ("0x36", "0xd801810f"), ("0x36", "0xd8050101"),
-        ("0x3a", "0xe8000000"), ("0x3a", "0xe801810f"), ("0x3a", "0xe805010f"),
-        ("0x3a", "0xe8050101"), ("0x3a", "0xe8058181"), ("0x3a", "0xe80a8010"),
+        ("0x3a", "0xe8000000"), ("0x3a", "0xe801810f"), ("0x3a", "0xe8050101"),
         ("0x3e", "0xf8000000"), ("0x3e", "0xf801810f"), ("0x3e", "0xf8050101"),
-        # VFPU4 forms the AOT routes to sr_vfpu_interp: both lanes are one implementation,
-        # so a cross-check would compare the interpreter with itself, and no PSP oracle row
-        # pins these widths (vsgn.p/.q, vt4444 other than .q).
-        ("0x34", "0xd04a0000"), ("0x34", "0xd04a80ff"), ("0x34", "0xd0598090"),
-        # vflush (AOT-owned control).
-        ("0x3f", "0xfc000000"),
     )
 
     def test_supported_forms_without_verification_are_listed_and_pinned(self):
@@ -376,6 +373,8 @@ class VfpuCoverageCensusTests(unittest.TestCase):
             "PSP-VFPU-RESERVED-001": ((0xD03A8008,), (0xD03A8108, 0xD03A8009, 0xD03A8088)),
             "PSP-VFPU-WIDEDOT-001": ((0x64810088, 0x66018088, 0xF2818008, 0xF3A48088), (0x66010088, 0xF3B48090)),
             "PSP-VFPU-CONVERT-001": ((0xD2000001, 0xD2200001), (0xD2000081, 0xD2008001)),
+            "PSP-VFPU-FORMS-001": ((0xD0220000, 0xD0230000), (0xD0218000, 0xD0228088)),
+            "PSP-VFPU-PREFIX-004": ((0xD010A380, 0xF1808480, 0xF000A480, 0x6C010001, 0xD0360008), (0xF1898001, 0xF3958100)),
         }
         table = ledger.VFPU_MEASURED_SELFTESTS
         for oracle_id, (credited, uncredited) in cited.items():
@@ -405,16 +404,61 @@ class VfpuCoverageCensusTests(unittest.TestCase):
             with self.subTest(word=f"0x{row['word']:08x}"):
                 self.assertEqual(census.agreement_status(row), "agree-unsupported")
 
-    def test_wide_dot_measured_forms_are_the_words_the_selftest_replays(self):
+    @staticmethod
+    def _recorded_words() -> dict[str, set[int]]:
+        """The vector words that each measured record ran on a PSP: the instruction words in its probe case,
+        and the named words of the generator where the probe builds its words or names them in assembly."""
         import vfpu_overlap_diff_gen as gen
 
-        keys = set()
-        for name, word in gen.WIDE_DOT_WORDS:
-            record = census.classify_words([word])[0]
-            self.assertIn("vfpu-interp-selftest:check_vfpu_wide_dot_measured",
-                          census._differential_tests(record, set()), name)
-            keys.add(census._wide_dot_key(word, word >> 26, record["vector_size"]))
-        self.assertEqual(keys, set(census.WIDE_DOT_MEASURED_FORMS))
+        cases = {
+            "PSP-VFPU-BASICARITH-001": "BASIC_ARITH", "PSP-VFPU-CCCMOV-001": "CC_CMOV", "PSP-VFPU-CONVERT-001": "CONVERT",
+            "PSP-VFPU-FORMS-001": "FORMS", "PSP-VFPU-FORMS2-001": "FORMS2", "PSP-VFPU-FUNNEL-001": "FUNNEL",
+            "PSP-VFPU-PREFIX-001": "PREFIX_STATE", "PSP-VFPU-QUADWB-001": "QUAD_WB", "PSP-VFPU-SORT-001": "SORT",
+            "PSP-VFPU-VUS2I-001": "VUS2I", "PSP-VFPU-WIDEROPS-001": "WIDER_OPS",
+        }
+        probe = (ROOT / "tests/fixtures/psp_oracle/probe_hle_issues.c").read_text(encoding="utf-8")
+        words = {}
+        for record, case in cases.items():
+            start = probe.rindex(f"\n#if PSP_ORACLE_CASE == HLE_CASE_VFPU_{case}\n")
+            end = probe.index(f"\n#endif /* HLE_CASE_VFPU_{case} */", start)
+            words[record] = {int(w, 16) for w in re.findall(r"\b0x([0-9a-fA-F]{8})", probe[start:end])}
+        rest = probe.split("HLE_CASE_VFPU_PREFIX_REST\n    /* the conditions */", 1)[1].split("\n#else\n", 1)[0]
+        words["PSP-VFPU-PREFIX-004"] = {
+            int(word, 16) | cond for word, result in re.findall(r"0x([0-9a-f]{8})u, PF_\w+, PF_(\w+)", rest)
+            for cond in range(16 if result == "CC" else 1)} | {0xD0360008, 0xD0370008}
+        named = {name: word for word, name, _ in gen.build_cases()[0]}
+        words["PSP-VFPU-CCCMOV-001"] |= {named[f"vcmp-q-c{cond:02d}-measured"] for cond in range(16)}
+        words["PSP-VFPU-CMP-001"] = {named[f"{op}-s-measured"] for op in ("vscmp", "vsge", "vslt")}
+        words["PSP-VFPU-TRANSCENDENTAL-001"] = {named["vrexp2-s-measured"]}
+        words["PSP-VFPU-RESERVED-001"] = {0xD03A8008}
+        words["PSP-VFPU-WIDEDOT-001"] = {word for _, word in gen.WIDE_DOT_WORDS}
+        cells = (ROOT / "tests/native/vfpu_interp_selftest.c").read_text(encoding="utf-8").split(
+            "static int check_vfpu_overlap_cells_measured(void) {", 1)[1].split("\n    };\n", 1)[0]
+        words["issue-40-group-b"] = {int(word, 16) for word in re.findall(r"\{0x([0-9a-f]{8})u, 0x[0-9a-f]{8}u\}", cells)}
+        # Group A names vdot.t and vhdp.t without their registers. Each of the two has a single row.
+        words["issue-40-group-a"] = {0x64818008, 0x66018008}
+        return words
+
+    def test_a_measured_row_holds_a_word_of_every_record_it_names(self):
+        # Issue #326: a form whose destination lies over an operand has a row of its own, and so has
+        # each width. A record that ran another word of the form doesn't measure such a row.
+        import verification_ledger as ledger
+
+        rows = {record: {census.form_disposition(form)["form_id"] for form in census.classify_words(sorted(words))}
+                for record, words in self._recorded_words().items()}
+        named = set()
+        for row in self.census["rows"]:
+            records = {ledger.VFPU_MEASURED_SELFTESTS[test]["oracle_id"] for test in row["differential_tests"]
+                       if test in ledger.VFPU_MEASURED_SELFTESTS}
+            records |= {item["oracle_id"] for item in row["hardware_measured"] if item["kind"] == "semantic"}
+            for record in records:
+                self.assertIn(row["form_id"], rows[record],
+                              f"{row['canonical_word']} names {record}, which ran no word of that row")
+            named |= records
+        self.assertEqual(named, set(rows))
+        recorded = self._recorded_words()
+        self.assertEqual(set(census.REST_RECORDED_WORDS), recorded["PSP-VFPU-PREFIX-004"])
+        self.assertEqual(sorted(census.OVERLAP_RECORDED_WORDS), sorted(recorded["issue-40-group-b"]))
 
     def test_differential_evidence_names_real_selftest_checks(self):
         source = (ROOT / "tests" / "native" / "vfpu_interp_selftest.c").read_text(encoding="utf-8")
@@ -569,7 +613,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
 
     def test_alias_edge_sweep_covers_every_direct_form(self):
         # Issue #326: every census form the AOT emits directly and the interpreter
-        # supports (memory forms and the 0x3F prefix reset aside) is run by
+        # supports (memory forms and barriers aside) is run by
         # check_alias_edge_sweep, and its row names that check.
         import vfpu_overlap_diff_gen as gen
 
@@ -595,6 +639,28 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         signatures = {signature for _, _, signature in cases}
         for relation in ("d=s", "d~s", "d|s", "d=t", "d~t", "s=t", "s~t"):
             self.assertTrue(any(relation in signature for signature in signatures), relation)
+
+    def test_alias_fuzz_header_covers_the_sweep(self):
+        import vfpu_fuzz_gen as fuzz
+        import vfpu_overlap_diff_gen as gen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "aliases.h"
+            self.assertEqual(fuzz.main(["fuzz", "--synthetic", "--aliases", str(path)]), 0)
+            words = {int(w, 16) for w in re.findall(r"\{0x([0-9a-f]{8})u,", path.read_text())}
+            self.assertEqual(words, gen.sweep_words())
+            self.assertLessEqual(set(census.PREFIX_REST), words)
+            # Four forms with an overlap that the old sample of 600 encodings missed. Which word
+            # shows it depends on the first word of the form's row.
+            forms, cases = gen.build_sweep_cases()
+            keys = {form_id: key for form_id, key, _ in census.supported_direct_forms()}
+            overlaps = {(keys[forms[index]], signature) for _, index, signature in cases}
+            for record in census.classify_words((0x608203E0, 0x670021A1, 0x6F836083, 0xF0802100)):
+                word = int(record["word"])
+                self.assertIn((census.row_key(record), gen.alias_signature(word)), overlaps, f"0x{word:08x}")
+            self.assertEqual(fuzz.main(["fuzz", "--synthetic", str(path)]), 0)
+            words = {int(w, 16) for w in re.findall(r"\{0x([0-9a-f]{8})u,", path.read_text())}
+            self.assertLessEqual(set(census.PREFIX_REST), words)
 
     def test_sweep_words_is_built_once_for_the_whole_census(self):
         # _differential_tests looks every census record up in sweep_words(); the set is
@@ -663,14 +729,29 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         self.assertLessEqual(census.REFUSED_DISPOSITIONS, census.BOUNDARY_DISPOSITIONS)
         self.assertIs(verification_ledger.VFPU_REFUSED_DISPOSITIONS, census.REFUSED_DISPOSITIONS)
 
+    def test_mixed_width_aliases_use_physical_lanes(self):
+        import vfpu_overlap_diff_gen as gen
+
+        for word, signature in (
+                (0x660100A0, "d~s,d|t,s|t"),  # vhdp.p writes only lane 1
+                (0x6488E060, "d|s,d|t,s|t"),  # vdot.t writes lane 3, reads 4,8,12
+                (0xF0018181, "d=s,d=t,s=t"),  # whole matrices
+                (0xF0040081, "d~s,d|t,s|t"),  # two pairs share a column
+                (0xD03E0080, "d~s"),           # pair packed to one word
+                (0xD0330000, "d~s"),           # half unpacked to a pair
+                (0xD2008080, "d=s"),           # scale is immediate
+                (0xF3A00080, "d~s")):          # angle is scalar
+            with self.subTest(word=hex(word)):
+                self.assertEqual(gen.alias_signature(word), signature)
+
     def test_alias_signature_names_each_overlap(self):
         import vfpu_overlap_diff_gen as gen
 
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x00}, 4), "d=s")
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x01}, 4), "d|s")  # C000 / C010
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x20}, 4), "d~s")  # C000 / R000
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x00, "t": 0x04}, 4), "d=s,d|t,s|t")
-        self.assertEqual(gen.alias_signature({}, 1), "as-encoded")
+        self.assertEqual(gen.alias_signature(0xD0008080), "d=s")
+        self.assertEqual(gen.alias_signature(0xD0008180), "d|s")  # C000 / C010
+        self.assertEqual(gen.alias_signature(0xD000A080), "d~s")  # C000 / R000
+        self.assertEqual(gen.alias_signature(0x60048080), "d=s,d|t,s|t")
+        self.assertEqual(gen.alias_signature(0xD0060000), "as-encoded")
 
     def test_measured_selftests_credit_only_the_measured_widths(self):
         # Each PSP-pinned check is credited to the forms and widths it runs; the widths it
@@ -720,7 +801,8 @@ class VfpuRouteCensusTests(unittest.TestCase):
         # result is checked and whether a PSP oracle row measured it.
         vadd_other_registers = 0x60010203 & ~0x8080
         vadd_pair = 0x60000080  # vadd.p: the basic-arithmetic check replays .s and .q only
-        vscmp_measured = 0x6EA00040  # vscmp.s S002, S000, S001 (PSP-VFPU-CMP-001)
+        # vscmp.s S002, S000, S001 (PSP-VFPU-CMP-001; PSP-VFPU-PREFIX-004 ran the form with other registers)
+        vscmp_measured = 0x6EA00040
         rc, report = self._run_route(
             [ROUTE_CLEAN_WORD, vadd_other_registers, vadd_pair, vscmp_measured, *ROUTE_TAIL])
         self.assertEqual(rc, 0)
@@ -735,7 +817,14 @@ class VfpuRouteCensusTests(unittest.TestCase):
         self.assertEqual(forms[entries[f"0x{vadd_pair:08x}"]["form_id"]]["psp"], "unmeasured")
         vscmp = forms[entries[f"0x{vscmp_measured:08x}"]["form_id"]]
         self.assertEqual(vscmp["psp"], "measured-cells")
-        self.assertEqual(vscmp["psp_evidence"], ["PSP-VFPU-CMP-001"])
+        self.assertEqual(vscmp["psp_evidence"], ["PSP-VFPU-CMP-001", "PSP-VFPU-PREFIX-004"])
+
+    def test_residual_boundaries(self):
+        import vfpu_overlap_diff_gen as replay
+
+        rc, report = self._run_route([*replay.ZERO_BASE, *replay.REFUSED, *replay.BARRIERS, *replay.ROUTED, *ROUTE_TAIL])
+        self.assertEqual(rc, 1)
+        self.assertEqual(set(report["failures"]), {f"0x{w:08x}" for w in replay.ZERO_BASE + replay.REFUSED})
 
     def test_route_census_fails_closed_on_other_word(self):
         rc, report = self._run_route(

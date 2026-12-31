@@ -508,8 +508,36 @@ def _rc_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '""') + '"'
 
 
-def render_version_rc(description: str, original_filename: str, version: str) -> str:
-    """The complete resource script, as text with LF line endings."""
+# Keep the toolchain's default privileges and supported Windows versions. Both programs
+# opt in to long paths where Windows allows them (#6050).
+_MANIFEST_START = (
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>",
+    "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>",
+    "<trustInfo xmlns='urn:schemas-microsoft-com:asm.v3'><security><requestedPrivileges>",
+    "<requestedExecutionLevel level='asInvoker' uiAccess='false'/>",
+    "</requestedPrivileges></security></trustInfo>",
+    "<compatibility xmlns='urn:schemas-microsoft-com:compatibility.v1'><application>",
+    "<supportedOS Id='{e2011457-1546-43c5-a5fe-008deee3d3f0}'/>",
+    "<supportedOS Id='{35138b9a-5d96-4fbd-8e2d-a2440225f93a}'/>",
+    "<supportedOS Id='{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}'/>",
+    "<supportedOS Id='{1f676c76-80e1-4239-95bb-83d0f6d0da78}'/>",
+    "<supportedOS Id='{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}'/>",
+    "</application></compatibility>",
+    "<application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings>",
+    "<longPathAware xmlns='http://schemas.microsoft.com/SMI/2016/WindowsSettings'>true</longPathAware>",
+)
+_MANIFEST_END = ("</windowsSettings></application>", "</assembly>")
+PLAYER_MANIFEST_XML = _MANIFEST_START + _MANIFEST_END
+# Only the game needs UTF-8 arguments, getenv and fopen (#5618). The player reads UTF-16 itself.
+TITLE_MANIFEST_XML = _MANIFEST_START + (
+    "<activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8"
+    "</activeCodePage>",
+) + _MANIFEST_END
+
+
+def render_version_rc(description: str, original_filename: str, version: str,
+                      *, utf8_paths: bool = False) -> str:
+    """The complete resource script, with the game's manifest for UTF-8 paths."""
     fields = numeric_version(version)
     numeric = ",".join(str(field) for field in fields)
     flags = _VS_FF_PRERELEASE if "-" in version else 0
@@ -560,6 +588,10 @@ def render_version_rc(description: str, original_filename: str, version: str) ->
         "END",
         "",
     ]
+    manifest = TITLE_MANIFEST_XML if utf8_paths else PLAYER_MANIFEST_XML
+    lines += ["/* 24 is RT_MANIFEST, 1 a program's own. */", "1 24", "BEGIN"]
+    lines += [f'    "{line}\\n"' for line in manifest]
+    lines += ["END", ""]
     return "\n".join(lines)
 
 
@@ -578,7 +610,7 @@ def write_version_rc(args: argparse.Namespace) -> int:
                 raise ResourceError("--title-name is blank")
             description = f"{name} ({PRODUCT_NAME})"
         text = render_version_rc(description, args.original_filename,
-                                 read_version(args.version_header))
+                                 read_version(args.version_header), utf8_paths=not args.player)
     except ResourceError as exc:
         print(f"make_app_icon: {exc}", file=sys.stderr)
         return 1

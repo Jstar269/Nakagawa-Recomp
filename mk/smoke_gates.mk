@@ -28,7 +28,7 @@ production-smoke:
 		GAME_EXTRA_ELFS= TITLE_MANIFEST= \
 		BUILD_DIR=$(PRODUCTION_SMOKE_DIR) \
 		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
-		LDFLAGS="$(LDFLAGS) -Wl,-Map,$(PRODUCTION_SMOKE_MAP)"
+		LINK_MAP=$(PRODUCTION_SMOKE_MAP)
 	"$(PYTHON)" $(PRODUCTION_SMOKE_GENERATOR) verify --build-dir $(PRODUCTION_SMOKE_DIR) --mode aot
 	"$(PYTHON)" $(PRODUCTION_SMOKE_GENERATOR) run --build-dir $(PRODUCTION_SMOKE_DIR) --mode aot
 	"$(PYTHON)" $(PRODUCTION_SMOKE_GENERATOR) refuse-channel --build-dir $(PRODUCTION_SMOKE_DIR) --mode aot
@@ -46,7 +46,9 @@ showcase:
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py build
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py audit
 
-showcase-smoke: showcase
+# The smoke starts Breakout again from the launcher to check that its save loads (#5737).
+showcase-smoke showcase-linux: export NK_SHOWCASE_PLAYER = $(PLAYER_EXE)
+showcase-smoke: showcase player
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py smoke
 
 # The same showcase route on a POSIX host, with no WSL hop: PSPDEV builds the
@@ -59,7 +61,7 @@ showcase-smoke: showcase
 # NK_SHOWCASE_DEMO_ROOT / NK_SHOWCASE_BUILD_ROOT move the staged output out of
 # the repository for a source tree that is not a Git checkout; a real checkout
 # uses the default ignored build/ tree.
-showcase-linux:
+showcase-linux: player
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py build
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py audit
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py smoke
@@ -105,9 +107,12 @@ display-smoke-run: display-smoke
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) videorec --build-dir $(DISPLAY_SMOKE_DIR) --in-place \
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
+	$(MAKE) display-smoke-direct-state-run
 	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
 	$(MAKE) display-smoke-twin-refusal-run
+	$(MAKE) display-smoke-display-refusal-run
+	$(MAKE) display-smoke-glyphs-run
 
 # display-smoke-twin-refusal (#2150) links the display-smoke title's runtime objects, driver.c's
 # main included, with a C guest in place of the recompiled one (generate.py twin-refusal-title), and
@@ -133,11 +138,117 @@ else
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) twin-refusal --build-dir $(DISPLAY_SMOKE_DIR)
 endif
 
+# nk_smoke_link_objects(response file, objects): the refusal links name the runtime's objects in a
+# response file, as the title link does (LINK_OBJECTS_RSP): below a build folder with a long name
+# the paths alone overrun the Windows command line (#5963). A dry run writes nothing.
+nk_smoke_link_objects = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),,$(file >$(1),$(subst \,/,$(2))))
+
 # Only display-smoke-twin-refusal-run calls it, with the display-smoke title's arguments, so the
 # runtime objects are the ones display-smoke built and nothing is compiled again.
 display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(call nk_smoke_link_objects,$(BUILD_DIR)/twin-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
-		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+		$(BUILD_DIR)/twin-refusal-title.c @$(BUILD_DIR)/twin-refusal-title.rsp $(LIBS)
+
+# display-smoke-display-refusal (#4545) links the display-smoke title's runtime objects, driver.c's
+# main included, with a C guest (generate.py display-refusal-title) and wraps
+# vkGetPhysicalDeviceSurfaceFormatsKHR so the game window's surface format list grows on every
+# read, and starts it in a window as the player does: the launch must end with status 2 and one
+# display-unsupported stop event before the game's first instruction, never in the GDI window or
+# with no window. It needs a Vulkan device and a window (NOT_RUN without them, as on hosted CI's
+# display-smoke legs); Apple's ld64 has no --wrap, so there it prints a named SKIP.
+# display-smoke-run ends with it.
+DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE = $(DISPLAY_SMOKE_DIR)/display-refusal-title
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS :=
+else
+DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS := -Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR
+endif
+display-smoke-display-refusal: display-smoke
+	$(MAKE) display-smoke-display-refusal-run
+
+display-smoke-display-refusal-run:
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+	@echo "DISPLAY_SMOKE_DISPLAY_REFUSAL status=SKIP reason=no_link_wrap (Apple's ld64 has no --wrap)"
+else
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) display-refusal-title --out $(DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE).c
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-display-refusal-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) display-refusal --build-dir $(DISPLAY_SMOKE_DIR)
+endif
+
+# Only display-smoke-display-refusal-run calls it, with the display-smoke title's arguments.
+display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(call nk_smoke_link_objects,$(BUILD_DIR)/display-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
+		$(BUILD_DIR)/display-refusal-title.c @$(BUILD_DIR)/display-refusal-title.rsp $(LIBS)
+
+# display-smoke-glyphs (#2110) links the display-smoke title's runtime objects, driver.c's main
+# included, with a C guest that draws text through the GE (generate.py ge-scene-title), and runs it
+# on the turbo and the deterministic clock Authentic, without the glyphs key and with glyphs=off. At 1x
+# the three must be one run byte for byte. At 4x the last two must be; Authentic may differ there in the
+# picture, which Enhanced filters finer, and glyphs=on must, and in nothing else a game can tell (its
+# calls, its registers, the clock, main RAM, the readbacks).
+# It needs a Vulkan device (NOT_RUN without one). display-smoke-run ends with it.
+DISPLAY_SMOKE_SCENE_TITLE = $(DISPLAY_SMOKE_DIR)/ge-scene-title
+display-smoke-glyphs: display-smoke
+	$(MAKE) display-smoke-glyphs-run
+
+display-smoke-glyphs-run: display-smoke-scene-title
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) glyph-scene --build-dir $(DISPLAY_SMOKE_DIR)
+
+display-smoke-scene-title:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) ge-scene-title --out $(DISPLAY_SMOKE_SCENE_TITLE).c
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-link
+
+# display-smoke-movie (#2111) runs the same guest's movies: a picture a frame, converted by its own
+# sceMpegAvcCsc calls and shown as a GE texture, then converted into a framebuffer the GE has drawn. Each
+# runs on the deterministic clock and is recorded with SR_MOVIE_UPSCALE off, fsr1 and anime4k: the guest is
+# the same run with each, VRAM included, and every recorded movie picture is another one. Then a renderer
+# built with NK_MOVIE_MUTANT_NO_MATCH, which never matches a decoded picture, must fail each scene. It needs
+# a Vulkan device (NOT_RUN without one) and about a minute on lavapipe, so like display-smoke-anime4k it is
+# part of no aggregate gate; hosted CI checks the match itself with gpu-coherence-selftest.
+display-smoke-movie: display-smoke
+	$(MAKE) display-smoke-scene-title
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-mutant-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) movie-scene --build-dir $(DISPLAY_SMOKE_DIR)
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) movie-scene-mutant --build-dir $(DISPLAY_SMOKE_DIR)
+
+# Only display-smoke-movie calls it, after display-smoke-scene-title wrote the guest.
+display-smoke-scene-mutant-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) -DNK_MOVIE_MUTANT_NO_MATCH -c src/rt/gpu_sdl3vk/ge_gpu.c -o $(BUILD_DIR)/ge_gpu_no_movie_match.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title-no-movie-match$(EXE_EXT) \
+		$(BUILD_DIR)/ge-scene-title.c $(BUILD_DIR)/ge_gpu_no_movie_match.o $(RT_GE_O) \
+		$(filter-out $(BUILD_DIR)/ge_gpu.o,$(RT_OBJS)) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
+# Only display-smoke-scene-title calls it, with the display-smoke title's arguments.
+display-smoke-scene-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title$(EXE_EXT) \
+		$(BUILD_DIR)/ge-scene-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
+# display-smoke-direct-state builds a guest of its own, translated with
+# --state-resume, and saves it in the middle of a run (SR_DIRECT_STATE=1, #2146, #2172): a fresh
+# process loads the state, replays nothing, and every later checkpoint equals the uninterrupted
+# run's. Each load and each save that must be refused is refused by name, the display-smoke build,
+# which has no resume points, among them. No window, GPU or game is needed, and display-smoke-run
+# runs it, so hosted CI runs it wherever it runs the display smoke.
+display-smoke-direct-state: display-smoke
+	$(MAKE) display-smoke-direct-state-run
+
+display-smoke-direct-state-run:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)
+	$(MAKE) all \
+		GAME_NAME=$(DISPLAY_SMOKE_DIRECT_NAME) \
+		GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx \
+		GAME_BASE=$(DISPLAY_SMOKE_BASE) \
+		GAME_ENTRY=$(DISPLAY_SMOKE_BASE) \
+		GAME_PSP_HEADER=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.psp \
+		GAME_EXTRA_ELFS="$(DISPLAY_SMOKE_DIRECT_FIXTURE)/one.prx@runtime $(DISPLAY_SMOKE_DIRECT_FIXTURE)/two.prx@runtime" \
+		TITLE_MANIFEST=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/title.json \
+		BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) \
+		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
+		CODEGEN_USER_ARGS=--state-resume
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR) \
+		--plain-build-dir $(DISPLAY_SMOKE_DIR)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
@@ -168,7 +279,9 @@ display-smoke-timing-package:
 # names PSP addresses, and in this layout the image is not where a PSP has it: the run must move
 # the cheat that writes the image's data with the image, refuse by name the one that writes its
 # translated code and the one that names memory outside the image, and leave the guest's last
-# frame as it is; a second run with cheats off must leave the data byte unwritten. Then
+# frame as it is; a second run with cheats off, and a third whose cheats are all refused, must
+# leave the data byte unwritten. Only the first run's log is refused by tools/boot_gate.py
+# (cheats-applied-run) and only its flight bundle carries the cheats_applied stamp (#4117). Then
 # cheats-windowed runs it with cheats on in the GDI window and in a Vulkan window whose in-game
 # UI cannot be made: neither can show the cheats marker, so each must refuse the cheats by name
 # and leave the data byte unwritten (GDI: Windows only; Vulkan: NOT_RUN without a device).
@@ -230,11 +343,22 @@ display-smoke-quit:
 display-smoke-player: player display-smoke-run
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) run-player --build-dir $(DISPLAY_SMOKE_DIR)
 
+# A cheat file placed for the game, its cheats turned on and off in the player's Cheats panel, and two
+# games the player starts (#4321): with the choice on, the guest's word holds the cheat's value and the
+# marker is in a presented frame; with it off, the word is the guest's own and no marker is shown. It
+# needs the package route's tools, a Vulkan device and a display (on Linux Xvfb works), so it is part of
+# no aggregate gate and hosted CI does not run it. Without them it prints status=SKIP, which is not a pass.
+.PHONY: display-smoke-player-cheats
+display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
+display-smoke-player-cheats:
+	"$(PYTHON)" -m unittest -v tools.test_player_package_route.TestPlayerPackageRoute.test_player_cheats_file_choice_reaches_windowed_guest
+
 display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_RECORD_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean
+	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean
 
 # Public title qualification (issue #699). title-qualification validates the checked-in
 # public manifests, input profiles and staging declarations without building or launching.
@@ -264,7 +388,7 @@ production-smoke-gap:
 		BUILD_DIR=$(PRODUCTION_SMOKE_GAP_DIR) \
 		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
 		CODEGEN_USER_ARGS=$(PRODUCTION_SMOKE_GAP_CODEGEN_ARGS) \
-		LDFLAGS="$(LDFLAGS) -Wl,-Map,$(PRODUCTION_SMOKE_GAP_MAP)"
+		LINK_MAP=$(PRODUCTION_SMOKE_GAP_MAP)
 	"$(PYTHON)" $(PRODUCTION_SMOKE_GENERATOR) verify --build-dir $(PRODUCTION_SMOKE_GAP_DIR) --mode aot-gap
 	"$(PYTHON)" $(PRODUCTION_SMOKE_GENERATOR) run --build-dir $(PRODUCTION_SMOKE_GAP_DIR) --mode aot-gap
 
@@ -298,8 +422,10 @@ PL_TITLE2_BASE := 0x08A40000
 PL_TITLE2_NEGATIVE_BASE := 0x08A80000
 PL_OVERLAY_BASE := 0x08804000
 PL_OVERLAY_FIXTURE := $(PLATFORM_LADDER_DIR)/ladder-overlay/fixture
+PL_TWINS_BASE := 0x08B00000
+PL_TWINS_FIXTURE := $(PLATFORM_LADDER_DIR)/ladder-twins/fixture
 
-platform-ladder: platform-ladder-zero platform-ladder-reloc platform-ladder-gap platform-ladder-sched platform-ladder-fpu platform-ladder-fs platform-ladder-fs-negative platform-ladder-title2 platform-ladder-title2-negative platform-ladder-overlay
+platform-ladder: platform-ladder-zero platform-ladder-reloc platform-ladder-gap platform-ladder-sched platform-ladder-fpu platform-ladder-fs platform-ladder-fs-negative platform-ladder-title2 platform-ladder-title2-negative platform-ladder-overlay platform-ladder-twins
 
 platform-ladder-zero:
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) generate --workload ladder-zero --out-dir $(PLATFORM_LADDER_DIR)/ladder-zero/fixture
@@ -443,6 +569,22 @@ platform-ladder-overlay:
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) verify --workload ladder-overlay --build-dir $(PLATFORM_LADDER_DIR)/ladder-overlay
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) run --workload ladder-overlay --build-dir $(PLATFORM_LADDER_DIR)/ladder-overlay
 
+# One module with several live instances (#3974), the last one loaded from guest memory (#2640).
+platform-ladder-twins:
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) generate --workload ladder-twins --out-dir $(PL_TWINS_FIXTURE)
+	$(MAKE) all \
+		GAME_NAME=pl_twins \
+		GAME_ELF=$(PL_TWINS_FIXTURE)/guest.prx \
+		GAME_PSP_HEADER=$(PL_TWINS_FIXTURE)/guest.psp \
+		GAME_BASE=$(PL_TWINS_BASE) \
+		GAME_ENTRY=0x08B00010 \
+		GAME_EXTRA_ELFS="$(PL_TWINS_FIXTURE)/twin.prx@runtime" \
+		TITLE_MANIFEST=$(PL_TWINS_FIXTURE)/title.json \
+		BUILD_DIR=$(PLATFORM_LADDER_DIR)/ladder-twins \
+		FUNCS_PER_CHUNK=2 PUBLIC_SAFE=1
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) verify --workload ladder-twins --build-dir $(PLATFORM_LADDER_DIR)/ladder-twins
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) run --workload ladder-twins --build-dir $(PLATFORM_LADDER_DIR)/ladder-twins
+
 platform-ladder-clean:
 	$(MAKE) BUILD_DIR=$(PLATFORM_LADDER_DIR) clean
 
@@ -474,7 +616,7 @@ ifeq ($(GE_FRONTEND_PROFILE),1)
 override GE_CFLAGS += -DSR_GE_FRONTEND_PROFILE
 override PORTABLE_CORE_CFLAGS += -DSR_GE_FRONTEND_PROFILE
 endif
-override GE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override GE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(GE_CFLAGS)),)
 override GE_CFLAGS += $(REPRODUCIBLE_COMPILE_FLAG)
@@ -506,13 +648,14 @@ override GE_CFLAGS += -DSR_LITE_COMPACT_MEMORY
 override RECOMP_FLAGS += -DSR_LITE_COMPACT_MEMORY
 endif
 # An Android title is a shared library: its generated and GE objects are position
-# independent and hide their symbols like the runtime's (the root Makefile adds both to CFLAGS).
+# independent, hide their symbols and keep atomics inline like the runtime's (the root Makefile
+# adds the same three to CFLAGS).
 ifeq ($(NK_TARGET_OS),android)
-override GE_CFLAGS += -fPIC -fvisibility=hidden
-override RECOMP_FLAGS += -fPIC -fvisibility=hidden
+override GE_CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
+override RECOMP_FLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 endif
 override RECOMP_FLAGS += $(STACK_CENSUS_CFLAG)
-override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(RECOMP_FLAGS)),)
 override RECOMP_FLAGS += $(REPRODUCIBLE_COMPILE_FLAG)

@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path, PurePath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,17 +15,25 @@ from typing import Literal
 import hashlib
 import os
 import random
+import struct
 import tarfile
+import time
 import unittest
 from unittest import mock
+import warnings
 import zipfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import provenance_ledger
 import publication_policy
 import public_export
 import publish_audit
+import stage_install
+from nk_core import package_cache
 from nk_core.git_isolation import isolated_git_env, run_git
+from test_policy_sync import merge_from_main
 
 LF = bytes([10])
 CRLF = bytes([13, 10])
@@ -61,12 +70,18 @@ class ReleaseArtifactTests(unittest.TestCase):
         sums = "".join(f"{self._digest(files[name])}  {name}\n" for name in sorted(files))
         return {**files, "SHA256SUMS.txt": sums.encode()}
 
+    @staticmethod
+    def _entry(name: str) -> zipfile.ZipInfo:
+        """An entry in the form the release packer gives it."""
+        entry: zipfile.ZipInfo = stage_install._zip_info(name, (2026, 1, 2, 3, 4, 6), directory=name.endswith("/"))
+        return entry
+
     def _zip(self, files: dict[str, bytes]) -> Path:
         out = self.root / "package.zip"
         with zipfile.ZipFile(out, "w") as archive:
-            archive.writestr("bin/empty/", b"")
+            archive.writestr(self._entry("bin/empty/"), b"")
             for name, data in files.items():
-                archive.writestr(name, data)
+                archive.writestr(self._entry(name), data)
         return out
 
     def _audit(self, artifact: Path) -> tuple[int, str]:
@@ -274,6 +289,305 @@ class ReleaseArtifactTests(unittest.TestCase):
         status, problem = self._audit(renamed)
         self.assertEqual(status, 1)
         self.assertIn("ARTIFACT_TAR_NAME", problem)
+
+    # ---- The Windows ZIP, whose source tree and build tools are packed (#4266) ----
+
+    def _packed_reference(self) -> dict[str, bytes]:
+        """The files of a small whole layout, pinned; two of them stay outside the archives."""
+        self.members.update({f"source/{name}": name.encode() for name in
+                             (*package_cache.ANALYZER_SOURCES, "tools/codegen.py", "tools/title_codegen_plan.py")})
+        self.members.update({"source/Makefile": b"all:\n", "source/src/rt/a.c": b"int a;\n", "bin/assets/m.ogg": b"music",
+                             "prereqs/python/python.exe": b"python", "prereqs/installed.json": b"{}"})
+        self._reference(self.members)
+        return dict(self.members)
+
+    def _packed_zip(self, files: dict[str, bytes], *, change: dict[str, bytes | None] | None = None,
+                    inner: dict[str, dict[str, bytes]] | None = None, folder: bool = False) -> Path:
+        """``files`` as the packer writes them. ``inner`` adds members to an archive; ``change`` replaces a file of
+        the ZIP, or leaves it out (None). SHA256SUMS.txt always covers what the ZIP then holds."""
+        held = {name: data for name, data in files.items() if name.startswith(("bin/", "docs/")) or "/" not in name
+                or name in ("source/README.md", "prereqs/installed.json")}
+        for pack, prefix in publish_audit.ARTIFACT_PACKS.items():
+            packed = io.BytesIO()
+            with zipfile.ZipFile(packed, "w") as archive:
+                for name, data in files.items():
+                    if name.startswith(prefix) and name not in held:
+                        archive.writestr(self._entry(name), data)
+                for name, data in (inner or {}).get(pack, {}).items():
+                    archive.writestr(self._entry(name), data)
+            held[pack] = packed.getvalue()
+        source = self.root / "identity"
+        for name, data in self.members.items():
+            if name.startswith("source/"):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_bytes(data)
+        listed = {**{name: data for name, data in self.members.items() if name.startswith(("source/", "prereqs/"))},
+                  "source/assets/m.ogg": self.members["bin/assets/m.ogg"]}
+        identity = package_cache.source_build_identity(source / "source")
+        held["prereqs/unpack-list.txt"] = (f"nakagawa-unpack-list 1 {' '.join(identity)}\n" + "".join(
+            f"{self._digest(listed[name])} {len(listed[name])} {name}\n" for name in sorted(listed))).encode()
+        held.update({name: data for name, data in (change or {}).items() if data is not None})
+        for name in [name for name, data in (change or {}).items() if data is None]:
+            del held[name]
+        sums = "".join(f"{self._digest(held[name])}  {name}\n" for name in sorted(held) if name != "SHA256SUMS.txt")
+        held.setdefault("SHA256SUMS.txt", sums.encode())
+        if not folder:
+            return self._zip(held)
+        root = self.root / "unpacked"
+        (root / "bin/empty").mkdir(parents=True)
+        for name, data in held.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(data)
+        return root
+
+    def test_a_packed_zip_matches_the_reference_of_the_whole_layout(self):
+        files = self._packed_reference()
+        report = self._audit(self._zip(self._reference(self.members)))
+        self.assertEqual(self._audit(self._packed_zip(files)), report)
+        self.assertEqual(self._audit(self._packed_zip(files, folder=True)), report)
+        self.assertEqual(report[0], 0)
+
+    def test_every_file_inside_the_archives_is_checked_like_one_outside(self):
+        files = self._packed_reference()
+        code = "source/src/rt/a.c"
+        tool = "prereqs/python/python.exe"
+        for change, problem in (({code: b"int b;\n"}, f"ARTIFACT_MEMBER_DIGEST: {code}"),
+                                ({code: b"int abc;\n"}, f"ARTIFACT_MEMBER_SIZE: {code}"),
+                                ({tool: b"Python"}, f"ARTIFACT_MEMBER_DIGEST: {tool}")):
+            with self.subTest(problem):
+                self.assertIn(problem, self._refused(self._packed_zip({**files, **change})))
+        without = {name: data for name, data in files.items() if name != tool}
+        self.assertIn(f"ARTIFACT_MEMBER_MISSING: {tool}", self._refused(self._packed_zip(without)))
+        for pack, name, problem in (
+                ("source.zip", "source/extra.txt", "ARTIFACT_MEMBER_UNEXPECTED: source/extra.txt"),
+                ("source.zip", "source/README.md", "ARTIFACT_MEMBER_DUPLICATE: source/README.md"),
+                ("source.zip", "source/SRC/rt/b.c", "ARTIFACT_MEMBER_COLLISION: source/"),
+                ("source.zip", "source/../bin/evil.dll", "ARTIFACT_MEMBER_PATH"),
+                ("source.zip", "source/folder/", "ARTIFACT_PACK_MEMBER: source.zip holds source/folder/"),
+                ("source.zip", tool, f"ARTIFACT_PACK_MEMBER: source.zip holds {tool}"),
+                ("prereqs/build-tools.zip", "bin/evil.dll", "ARTIFACT_PACK_MEMBER: prereqs/build-tools.zip holds bin/")):
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)  # zipfile warns of a name it writes twice
+                self.assertIn(problem, self._refused(self._packed_zip(files, inner={pack: {name: b""}})))
+
+    def test_game_content_inside_an_archive_is_refused_even_with_a_pin(self):
+        self.members["source/assets/a.bin"] = b"\0PSF synthetic"
+        self.members["source/a.dll"] = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0"
+        files = self._packed_reference()
+        self.assertIn("ARTIFACT_GUEST_CONTENT: source/assets/a.bin contains PSP PSF",
+                      self._refused(self._packed_zip(files)))
+        del self.members["source/assets/a.bin"]
+        files = self._packed_reference()
+        self.assertIn("ARTIFACT_BINARY_ROLE: unexpected PE location source/a.dll", self._refused(self._packed_zip(files)))
+
+    def test_the_unpack_list_and_the_checksums_are_derived_never_trusted(self):
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            listed, sums = archive.read("prereqs/unpack-list.txt"), archive.read("SHA256SUMS.txt")
+        head, _, rows = listed.partition(b"\n")
+        identity = head[:-1] + (b"0" if head[-1:] != b"0" else b"1")
+        for changed in (identity + b"\n" + rows, head + b"\n" + rows.partition(b"\n")[2], listed + b"\n",
+                        listed.replace(b" 5 source/assets/m.ogg\n", b" 6 source/assets/m.ogg\n")):
+            with self.subTest(changed=changed[:60]):
+                self.assertNotEqual(changed, listed)
+                self.assertIn("ARTIFACT_MEMBER_DIGEST: prereqs/unpack-list.txt",
+                              self._refused(self._packed_zip(files, change={"prereqs/unpack-list.txt": changed})))
+        self.assertIn("ARTIFACT_MEMBER_DIGEST: SHA256SUMS.txt",
+                      self._refused(self._packed_zip(files, change={"SHA256SUMS.txt": sums.replace(b" ", b"-", 1)})))
+        for name in ("source.zip", "prereqs/build-tools.zip", "prereqs/unpack-list.txt"):
+            with self.subTest(name):
+                self.assertIn(f"ARTIFACT_MEMBER_MISSING: {name}", self._refused(self._packed_zip(files, change={name: None})))
+        self.assertIn("ARTIFACT_UNREADABLE", self._refused(self._packed_zip(files, change={"source.zip": b"no ZIP"})))
+        twice = self._packed_zip(files)
+        with zipfile.ZipFile(twice) as archive:
+            again = archive.read("source.zip")
+        with zipfile.ZipFile(twice, "a") as archive, warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            archive.writestr("source.zip", again)
+        self.assertIn("ARTIFACT_MEMBER_UNEXPECTED: source.zip", self._refused(twice))
+
+    @staticmethod
+    def _hide(archive: bytes, where: str, hidden: bytes) -> bytes:
+        """``archive`` with ``hidden`` in it where no reader of its files looks; every offset still fits."""
+        if where == "before the first entry":
+            return hidden + archive
+        if where in ("an extra field", "an entry comment", "the archive comment"):
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(archive)) as old, zipfile.ZipFile(out, "w") as new:
+                for number, info in enumerate(old.infolist()):
+                    data = old.read(info)
+                    if number == 0 and where == "an extra field":
+                        info.extra = struct.pack("<HH", 0x9999, len(hidden)) + hidden
+                    elif number == 0 and where == "an entry comment":
+                        info.comment = hidden
+                    new.writestr(info, data)
+                if where == "the archive comment":
+                    new.comment = hidden
+            return out.getvalue()
+        # The last entry ends where the directory starts, so the rest goes there.
+        with zipfile.ZipFile(io.BytesIO(archive)) as old:
+            last = old.infolist()[-1]
+            data = old.read(last)
+        changed = bytearray(archive)
+        directory, = struct.unpack_from("<I", changed, len(changed) - 6)
+        record = changed.rindex(b"PK\x01\x02")
+        at = directory
+        if where == "the end of the last file":
+            # Its packed data gives `hidden` after the file, while both headers still give the file's own size and CRC.
+            packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+            longer = packer.compress(data + hidden) + packer.flush()
+            struct.pack_into("<I", changed, last.header_offset + 18, len(longer))
+            struct.pack_into("<I", changed, record + 20, len(longer))
+            struct.pack_into("<I", changed, len(changed) - 6, directory - last.compress_size + len(longer))
+            changed[directory - last.compress_size:directory] = longer
+            return bytes(changed)
+        if where == "the last local header":
+            at = last.header_offset + 30 + len(last.filename.encode())
+            struct.pack_into("<H", changed, last.header_offset + 28, len(hidden))
+        elif where == "the last packed data":
+            struct.pack_into("<I", changed, last.header_offset + 18, last.compress_size + len(hidden))
+            struct.pack_into("<I", changed, record + 20, last.compress_size + len(hidden))
+        struct.pack_into("<I", changed, len(changed) - 6, directory + len(hidden))
+        changed[at:at] = hidden
+        return bytes(changed)
+
+    def _changed(self, files: dict[str, bytes], pack: str, changed: bytes) -> Path:
+        """The release ZIP with ``changed`` as its inner archive ``pack``, or as itself."""
+        if pack != "the ZIP":
+            return self._packed_zip(files, change={pack: changed})
+        whole = self.root / "changed.zip"
+        whole.write_bytes(changed)
+        return whole
+
+    def test_a_zip_holds_nothing_but_its_entries(self):
+        files = self._packed_reference()
+        whole = self._packed_zip(files)
+        with zipfile.ZipFile(whole) as archive:
+            packs = {name: archive.read(name) for name in publish_audit.ARTIFACT_PACKS}
+        packs["the ZIP"] = whole.read_bytes()
+        hidden = bytes(14000)
+        for pack, data in packs.items():
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                first, last = archive.namelist()[0], archive.namelist()[-1]
+            for where, problem in (
+                    ("before the first entry", f"holds other bytes before {first}"),
+                    ("between the last entry and the directory", "holds other bytes after its entries"),
+                    ("an extra field", f"gives {first} an extra field"),
+                    ("an entry comment", f"gives {first} a comment"),
+                    ("the archive comment", "has an archive comment"),
+                    ("the last local header", f"gives {last} an extra field"),
+                    ("the last packed data", f"holds other bytes in the packed data of {last}")):
+                with self.subTest(pack=pack, where=where):
+                    changed = self._hide(data, where, hidden)
+                    # Its files still read whole, so only the archive's own bytes can tell.
+                    with zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        self.assertIsNone(archive.testzip())
+                    self.assertEqual(self._refused(self._changed(files, pack, changed)),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+            # Failing-before: one byte more than the entry's size was unpacked and never looked at.
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.infolist()[-1].compress_type, zipfile.ZIP_DEFLATED)
+            for more in (1, 2, 300):
+                with self.subTest(pack=pack, where="the end of the last file", more=more):
+                    changed = self._hide(data, "the end of the last file", b"\x5a" * more)
+                    with zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        self.assertIsNone(archive.testzip())
+                    self.assertEqual(self._refused(self._changed(files, pack, changed)),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} holds other bytes in the packed "
+                                     f"data of {last}\n")
+
+    def test_every_header_byte_of_a_zip_is_the_packers(self):
+        """Failing-before: both readers of the files skip most of these fields, so foreign bytes passed there. And
+        where only an entry's first header was changed, the audit passed an archive that the launcher refuses."""
+        files = self._packed_reference()
+        whole = self._packed_zip(files)
+        with zipfile.ZipFile(whole) as archive:
+            source = archive.read("source.zip")
+        for pack, data in (("source.zip", source), ("the ZIP", whole.read_bytes())):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                publish_audit._artifact_check_zip_bytes(pack, data, archive)
+                entries = archive.infolist()
+            first, second, last = entries[0], entries[1], entries[-1]
+            directory, = struct.unpack_from("<I", data, len(data) - 6)
+            for where, start, size in (
+                    ("the first header", first.header_offset, 30), ("the last header", last.header_offset, 30),
+                    ("the first record", directory, 46), ("the last record", data.rindex(b"PK\x01\x02"), 46),
+                    ("the end record", len(data) - 22, 22)):
+                for at in range(start, start + size):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    # What audit_artifact turns into a refusal.
+                    with self.subTest(pack=pack, where=where, byte=at - start), \
+                            self.assertRaises((publish_audit.ArtifactAuditError, zipfile.BadZipFile, RuntimeError)), \
+                            zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        publish_audit._artifact_check_zip_bytes(pack, bytes(changed), archive)
+            for where, at, problem in (
+                    ("a date", first.header_offset + 10, f"gives {second.filename} a header the packer does not write"),
+                    ("a CRC-32 in the first header only", last.header_offset + 14,
+                     f"gives {last.filename} a directory record that does not fit it"),
+                    ("the end record's count", len(data) - 14, "has an end record that does not fit it")):
+                with self.subTest(pack=pack, where=where):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    self.assertEqual(self._refused(self._changed(files, pack, bytes(changed))),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+
+    def test_a_name_in_a_zip_has_the_packers_form(self):
+        """Failing-before: the audit believed an entry's own flag for a UTF-8 name. A name in the old DOS letters,
+        without the flag, passed, and the launcher opens no archive that has one."""
+        accent = "source/src/rt/\u00e9t\u00e9.c"
+        self.members[accent] = b"int accent;\n"
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            source = archive.read("source.zip")
+
+        class DosName(zipfile.ZipInfo):
+            __slots__ = ()
+
+            def _encodeFilenameFlags(self) -> tuple[bytes, int]:  # noqa: N802 - zipfile's own name
+                return self.filename.encode("cp437"), 0
+
+        class FlaggedName(zipfile.ZipInfo):
+            __slots__ = ()
+
+            def _encodeFilenameFlags(self) -> tuple[bytes, int]:  # noqa: N802 - zipfile's own name
+                return self.filename.encode("utf-8"), 0x800
+
+        for name, form in ((accent, DosName), ("source/src/rt/a.c", FlaggedName)):
+            changed = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(source)) as archive, zipfile.ZipFile(changed, "w") as out:
+                for old in archive.infolist():
+                    entry = self._entry(old.filename)
+                    if old.filename == name:
+                        entry.__class__ = form
+                    out.writestr(entry, archive.read(old))
+            with self.subTest(name=name), zipfile.ZipFile(changed) as archive:
+                self.assertIn(name, archive.namelist())
+                self.assertEqual(self._refused(self._packed_zip(files, change={"source.zip": changed.getvalue()})),
+                                 f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: source.zip gives {name} a header the "
+                                 "packer does not write\n")
+
+    def test_the_archives_of_the_release_packer_pass(self):
+        self.members.update({"source/src/rt/\u00e9t\u00e9.c": b"int accent;\n", "source/src/rt/empty.h": b"",
+                             "source/src/rt/big.c": b"int big;\n" * 20000})
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            held = {name: zipfile.ZipFile(io.BytesIO(archive.read(name))).namelist()
+                    for name in publish_audit.ARTIFACT_PACKS}
+        packs = {}
+        for pack, names in held.items():
+            staged = []
+            for name in names:
+                (self.root / "stage" / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / "stage" / name).write_bytes(files[name])
+                staged.append((name, self.root / "stage" / name))
+            packs[pack] = stage_install._packed_zip(staged, (2026, 1, 2, 3, 4, 6))
+        self.assertEqual(self._audit(self._packed_zip(files, change=packs))[0], 0)
+
+    def _refused(self, artifact: Path) -> str:
+        status, problem = self._audit(artifact)
+        self.assertEqual(status, 1)
+        return problem
 
     def test_toolchain_file_must_identify_the_reference_commit(self):
         files = self._reference({**self.members, "toolchain.json": b'{"candidate":{"commit":"other"}}'})
@@ -733,6 +1047,15 @@ class TestPublishAudit(unittest.TestCase):
         self.assertEqual(publish_audit.private_key_assignment_lines(short, "src/x.c"), [])
         lut = "static const u8 lut_rows[2][16] = {{%s}, {%s}};\n" % (plain, plain)
         self.assertEqual(publish_audit.private_key_assignment_lines(lut, "src/x.c"), [])
+
+    def test_c_key_scan_stays_quick_on_a_long_blank_stretch(self):
+        # A package's joined licence notices are one file, and their blanked comments leave
+        # 458,699 blanks in a row. The scan of that file alone took more than ten minutes.
+        row = ", ".join("0x%02X" % i for i in range(16))
+        text = "kirk_key" + " " * 200_000 + ";\nstatic const u8 kirk_keys [2] [16] = {{%s}, {%s}};\n" % (row, row)
+        started = time.monotonic()
+        self.assertEqual(publish_audit.private_key_assignment_lines(text, "src/x.c"), [2])
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_key_literal_in_any_tracked_text_file_fails_the_audit(self):
         # Only .c/.h/.py/.json reached the key-literal scan, so a key array in an .inc,
@@ -1266,6 +1589,35 @@ class TestPublishAudit(unittest.TestCase):
 
         kind_png = publish_audit._magic_kind(b"\x89PNG\r\n\x1a\n\x00\x00")
         self.assertEqual(kind_png, "PNG image")
+
+    def test_renamed_headers_in_the_source_tree(self):
+        # src/core/nk_iso.c (SFO and volume descriptor), System V ABI (EI_DATA and e_machine).
+        little = b"\x7fELF\x01\x01" + bytes(12)
+        big = b"\x7fELF\x01\x02" + bytes(12)
+        cases = (
+            (b"\0PSF", "PSP PSF"),
+            (little + b"\x08\0", "MIPS ELF"),
+            (big + b"\0\x08", "MIPS ELF"),
+            (little + b"\x3e\0", "ELF executable"),
+            (little + b"\x08", "ELF executable"),
+            (b"\x7fELF", "ELF executable"),
+            (b"\x7fELF\x01\0" + bytes(12) + b"\0\x08", "ELF executable"),
+            (bytes(0x8001) + b"CD001", "ISO9660 image"),
+            (b"\0PS", None),
+            (bytes(0x8001) + b"CD00", None),
+            (bytes(0x8000) + b"CD001", None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            entry = publish_audit.GitEntry("100644", "", "0", "note.txt", "file")
+            for data, kind in cases:
+                with self.subTest(kind=kind, header=data[:20]):
+                    (repo / entry.path).write_bytes(data)
+                    findings = publish_audit.audit_entries([entry], repo_root=repo, exhaustive=True, is_candidate_root=True)
+                    magic = [f.detail for f in findings if f.path == entry.path and f.code == "MAGIC"]
+                    self.assertEqual(magic, [kind] if kind else [])
+                    if kind is None:
+                        self.assertTrue(any(f.path == entry.path and f.code == "MAGIC_UNKNOWN" for f in findings))
 
     def test_unknown_renamed_binary_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp_dir_raw:
@@ -2596,6 +2948,7 @@ class AdmissionPendingTests(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         os.environ.pop("GITHUB_ACTIONS", None)
+        os.environ.pop(publish_audit.TRUSTED_LEDGER_ENV, None)
         _make_publication_fixture_repo(self.repo)
         run_git(["commit", "-qm", "base"], cwd=self.repo, check=True, capture_output=True)
         self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
@@ -2735,6 +3088,11 @@ class AdmissionPendingTests(unittest.TestCase):
                 self.assertEqual((fatal, waiting), ([], findings) if pending else (findings, []))
                 # The same findings on a path the base carries are never pending.
                 self.assertEqual(publish_audit.split_admission_pending(findings, frozenset({new})), (findings, []))
+        # A font is a high-risk name: an admission clears its bytes (#6157), never these findings.
+        for font in ("assets/fonts/ui/new.ttf", "assets/fonts/ui/new.otf"):
+            with self.subTest(font=font):
+                findings = [F("POLICY_UNCLASSIFIED", font, "x"), F("UNRESOLVED_PUBLIC", font, "x")]
+                self.assertEqual(publish_audit.split_admission_pending(findings, frozenset()), (findings, []))
 
 
 class TextHygieneTests(unittest.TestCase):
@@ -3947,6 +4305,38 @@ class CommittedTreeMaterializationTests(unittest.TestCase):
             self.assertFalse(written[0].exists(), written[0])
 
 
+def _commit_pinned_tree(repo: Path, manifest: str, profile_path: str, files: dict[str, bytes],
+                        components: list[dict] | None, declared: tuple[str, ...] = (),
+                        profile: bool = True) -> str:
+    """Commit exactly ``files`` plus a manifest of ``components`` (none when ``None``).
+
+    With ``profile`` the commit carries a publication profile whose ``include_paths`` are the
+    commit's own paths plus ``declared``.
+    """
+    for path in sorted(repo.rglob("*"), reverse=True):
+        if ".git" in path.relative_to(repo).parts:
+            continue
+        if path.is_file():
+            path.unlink()
+        else:
+            path.rmdir()
+    tree = dict(files)
+    if components is not None:
+        tree[manifest] = (json.dumps({"components": components}, indent=2) + "\n").encode("utf-8")
+    if profile:
+        include = sorted({*tree, profile_path, *declared})
+        tree[profile_path] = (json.dumps({"include_paths": include}, indent=2) + "\n").encode("utf-8")
+    for rel, data in tree.items():
+        target = repo.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    run_git(["add", "-A"], cwd=repo, check=True, capture_output=True)
+    run_git(["commit", "-q", "--allow-empty", "-m", "tree"], cwd=repo, check=True, capture_output=True)
+    head: str = run_git(["rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                        text=True).stdout.strip()
+    return head
+
+
 class BinaryWaiverPinTests(unittest.TestCase):
     """A binary waiver approves bytes, not a path.
 
@@ -4003,34 +4393,8 @@ class BinaryWaiverPinTests(unittest.TestCase):
 
     def _commit(self, files: dict[str, bytes], components: list[dict] | None,
                 declared: tuple[str, ...] = (), profile: bool = True) -> str:
-        """Commit exactly ``files`` plus a manifest of ``components`` (none when ``None``).
-
-        With ``profile`` the commit carries a publication profile whose ``include_paths`` are the
-        commit's own paths plus ``declared``.
-        """
-        for path in sorted(self.repo.rglob("*"), reverse=True):
-            if ".git" in path.relative_to(self.repo).parts:
-                continue
-            if path.is_file():
-                path.unlink()
-            else:
-                path.rmdir()
-        tree = dict(files)
-        if components is not None:
-            tree[self.MANIFEST] = (json.dumps({"components": components}, indent=2) + "\n").encode("utf-8")
-        if profile:
-            include = sorted({*tree, self.PROFILE, *declared})
-            tree[self.PROFILE] = (json.dumps({"include_paths": include}, indent=2) + "\n").encode("utf-8")
-        for rel, data in tree.items():
-            target = self.repo.joinpath(*rel.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        run_git(["add", "-A"], cwd=self.repo, check=True, capture_output=True)
-        run_git(["commit", "-q", "--allow-empty", "-m", "tree"], cwd=self.repo, check=True, capture_output=True)
-        head: str = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
-                            text=True).stdout.strip()
-        return head
-
+        """Commit exactly ``files`` plus a manifest of ``components`` (see _commit_pinned_tree)."""
+        return _commit_pinned_tree(self.repo, self.MANIFEST, self.PROFILE, files, components, declared, profile)
     def _run(self, candidate: str, base: str | None, public_scope: bool = True) -> tuple[int, str]:
         import contextlib  # noqa: PLC0415
         import io  # noqa: PLC0415
@@ -4336,6 +4700,646 @@ class BinaryWaiverPinTests(unittest.TestCase):
             code, output = self._run(candidate, empty)
             self.assertEqual(code, 2, output)
             self.assertIn("--trusted-base names no commit", output)
+
+
+def _png(width: int = 2, height: int = 2, *, before_iend: bytes = b"", after_iend: bytes = b"",
+         interlace: int = 0, idat_tail: bytes = b"", before_idat: bytes = b"", colour: int = 2,
+         idat: bytes | None = None) -> bytes:
+    """A real 8-bit PNG of zero samples (RGB unless ``colour`` says otherwise), with optional extra
+    chunks and bytes; ``idat`` replaces the image data's compressed stream."""
+    import struct  # noqa: PLC0415
+    import zlib  # noqa: PLC0415
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    samples = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour]
+    rows = b"".join(b"\0" + bytes(width * samples) for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour, 0, 0, interlace))
+            + before_idat
+            + chunk(b"IDAT", (zlib.compress(rows) if idat is None else idat) + idat_tail)
+            + before_iend + chunk(b"IEND", b"") + after_iend)
+
+
+def _png_chunk(kind: bytes, body: bytes) -> bytes:
+    import struct  # noqa: PLC0415
+    import zlib  # noqa: PLC0415
+
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+class _LocalHookFixture(unittest.TestCase):
+    """A repository with one approved binary, and the local hook's audit of it."""
+
+    SHOT = BinaryWaiverPinTests.SHOT
+    PNG = BinaryWaiverPinTests.PNG
+    OTHER_PNG = BinaryWaiverPinTests.OTHER_PNG
+    MANIFEST = BinaryWaiverPinTests.MANIFEST
+    PROFILE = BinaryWaiverPinTests.PROFILE
+    _component = staticmethod(BinaryWaiverPinTests._component)
+
+    def _commit(self, files: dict[str, bytes], components: list[dict] | None,
+                declared: tuple[str, ...] = (), profile: bool = True) -> str:
+        return _commit_pinned_tree(self.repo, self.MANIFEST, self.PROFILE, files, components, declared, profile)
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="nk-pending-binary-")
+        self.addCleanup(scratch.cleanup)
+        self.repo = Path(scratch.name) / "repo"
+        self.outside = Path(scratch.name) / "outside"
+        self.repo.mkdir()
+        self.outside.mkdir()
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("GITHUB_ACTIONS", None)
+        os.environ.pop(publish_audit.TRUSTED_LEDGER_ENV, None)
+        run_git(["init", "-q"], cwd=self.repo, check=True, capture_output=True)
+        self.base_files = {self.SHOT: self.PNG}
+        self.base_components = [self._component(self.SHOT, self.PNG)]
+        self.base = self._commit(self.base_files, self.base_components)
+
+    def _local(self, files: dict[str, bytes], components: list[dict]) -> tuple[int, dict[str, set[str]]]:
+        """Commit the branch's tree and run the local hook's audit on it: the codes per path."""
+        self._commit(files, components)
+        return self._audit_index()
+
+    def _audit_index(self, *extra: str) -> tuple[int, dict[str, set[str]]]:
+        listing = run_git(["ls-files"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.split()
+        policy, export = hermetic_policy(self.outside, listing)
+        argv = ["--repo-root", str(self.repo), "--tracked-only", "--policy", str(policy), "--export",
+                str(export), "--admission-pending-base", self.base, *extra]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = publish_audit.main(argv)
+        self.output = out.getvalue() + err.getvalue()
+        codes: dict[str, set[str]] = {}
+        for line in self.output.splitlines():
+            parts = line.split(": ", 2)
+            if len(parts) == 3 and re.fullmatch(r"[A-Z_]+", parts[0]):
+                codes.setdefault(parts[1], set()).add(parts[0])
+        return code, codes
+
+    def _with(self, path: str, data: bytes) -> tuple[int, dict[str, set[str]]]:
+        return self._local({**self.base_files, path: data},
+                           [*self.base_components, self._component(path, data)])
+
+
+class PendingBinaryTests(_LocalHookFixture):
+    """#5111: before admission, the local hooks accepted any binary the branch pinned itself.
+
+    Failing before: the local hook (``--admission-pending-base``, no ``--trusted-base``) held a waiver
+    only to the audited manifest's own pin, so a re-pinned replacement of an approved PNG, a pinned
+    ``.zip`` and a PNG with data after its end all passed it. Now the hook holds waivers to the merge
+    base, and a binary new to the base passes only as a clean PNG under ``docs/media/`` or
+    ``docs/images/``. ``MAGIC`` stays out of the admission-pending codes.
+    """
+
+    def test_open_merge_trusts_only_the_binary_main_supplied(self) -> None:
+        font, data = "assets/incoming.otf", BinaryWaiverPinTests.OPAQUE
+        other = "assets/extra.otf"
+
+        def pin(*files: tuple[str, bytes]) -> None:
+            components = [*self.base_components, *(self._component(path, raw) for path, raw in files)]
+            (self.repo / self.MANIFEST).write_bytes((json.dumps({"components": components}) + "\n").encode())
+            for path, raw in files:
+                (self.repo / path).write_bytes(raw)
+
+        def git(*args: str) -> str:
+            return str(run_git(args, cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip())
+
+        def refused(reason: str, *extra: str) -> None:
+            code, codes = self._audit_index(*extra)
+            self.assertEqual(code, 1, codes)
+            self.assertIn(reason, codes.get(font, set()), codes)
+
+        for name in ("LICENSE", "NOTICE.md", "README.md", "AGENTS.md"):
+            (self.repo / name).write_bytes(b"fixture\n")
+        pin((font, data))
+        own = {"components": [*self.base_components, self._component(other, data)]}
+        merge_from_main(self, self.repo, topic={self.MANIFEST: (json.dumps(own) + "\n").encode()})
+        git("checkout", "origin/main", "--", self.MANIFEST)
+        with self.subTest("off main"):
+            refused("BINARY_NOT_ADMITTED")
+        self.base = "origin/main"
+        with self.subTest("main"):
+            self.assertEqual(self._audit_index(), (0, {}))
+            self.assertEqual(self._audit_index("--worktree"), (0, {}))
+        later = git("commit-tree", "HEAD^{tree}", "-p", "origin/main", "-m", "later")
+        git("update-ref", "refs/remotes/origin/main", later)
+        with self.subTest("older main"):
+            self.assertEqual(self._audit_index(), (0, {}))
+        head = self.repo / ".git/MERGE_HEAD"
+        incoming = head.read_bytes()
+        for invalid in (incoming + later.encode() + b"\n", b"broken\n", b""):
+            with self.subTest(merge_head=invalid):
+                head.write_bytes(invalid)
+                refused("BINARY_NOT_ADMITTED")
+        with self.subTest("unreadable merge head"):
+            head.unlink()
+            head.mkdir()
+            refused("BINARY_NOT_ADMITTED")
+            head.rmdir()
+        head.write_bytes(incoming)
+
+        pin((font, data), (other, data))
+        git("add", "-A")
+        with self.subTest("the resolution keeps the topic's waiver too"):
+            code, codes = self._audit_index()
+            self.assertEqual(code, 1)
+            self.assertIn("BINARY_NOT_ADMITTED", codes[other])
+            self.assertNotIn(font, codes)
+
+        git("rm", "-q", "-f", other)
+        git("checkout", "MERGE_HEAD", "--", self.MANIFEST)
+        changed = data[:-1] + b"x"
+        pin((font, changed))
+        with self.subTest("re-pinned on disk"):
+            refused("APPROVED_BINARY_CHANGED", "--worktree")
+        git("add", "-A")
+        with self.subTest("re-pinned in the index"):
+            refused("APPROVED_BINARY_CHANGED")
+        pin((font, data))
+        with self.subTest("only the disk copy matches"):
+            refused("APPROVED_BINARY_CHANGED", "--worktree")
+
+    def test_the_staged_bytes_are_compared_only_when_the_audit_reads_the_disk(self) -> None:
+        """#6178: the commit hook reads the staged bytes and judges them as they are, so an approved
+        binary may become a file that needs no waiver. An audit that reads the disk copy did not see
+        what is staged, so there the two must be the same bytes."""
+        _, codes = self._local({self.SHOT: b"The picture is gone.\n"}, [])
+        self.assertNotIn(self.SHOT, codes)
+        code, codes = self._audit_index("--worktree")
+        self.assertEqual((code, codes.get(self.SHOT)), (1, {"APPROVED_BINARY_CHANGED"}))
+
+    def test_a_re_pinned_replacement_of_an_approved_png_is_refused_locally(self) -> None:
+        code, codes = self._local({self.SHOT: self.OTHER_PNG},
+                                  [self._component(self.SHOT, self.OTHER_PNG)])
+        self.assertEqual(code, 1)
+        self.assertIn("APPROVED_BINARY_CHANGED", codes.get(self.SHOT, set()))
+
+    def test_a_pinned_binary_that_is_not_a_screenshot_is_refused(self) -> None:
+        cases = {
+            "docs/media/pack.zip": b"PK\x03\x04" + bytes(40),
+            "docs/media/shot.png": _png(after_iend=b"PK\x03\x04hidden"),
+            "docs/shot2.png": _png(),             # a clean PNG outside the two folders
+            "assets/tool.bin": b"\x7fELF" + bytes(40),
+        }
+        for path, data in cases.items():
+            with self.subTest(path=path):
+                code, codes = self._with(path, data)
+                self.assertEqual(code, 1, codes)
+                self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+                self.assertIn("MAGIC", codes.get(path, set()), codes)
+
+    def test_a_clean_screenshot_passes_before_admission(self) -> None:
+        for folder in ("docs/media", "docs/images"):
+            with self.subTest(folder=folder):
+                path = f"{folder}/new-shot.png"
+                code, codes = self._with(path, _png(64, 32))
+                self.assertEqual(codes.get(path, set()), set(), codes)
+
+    def test_magic_never_joins_the_admission_pending_codes(self) -> None:
+        self.assertNotIn("MAGIC", publish_audit.ADMISSION_PENDING_CODES)
+        self.assertNotIn("BINARY_NOT_ADMITTED", publish_audit.ADMISSION_PENDING_CODES)
+
+    def test_what_a_clean_png_is(self) -> None:
+        refusal = publish_audit.pending_binary_refusal
+        good = "docs/media/a.png"
+        self.assertIsNone(refusal(good, _png()))
+        self.assertIsNone(refusal(good, _png(before_idat=_png_chunk(b"pHYs", bytes(9)))))
+        bad = {
+            "text chunk": _png(before_iend=_png_chunk(b"tEXt", b"Comment\0hello")),
+            "private chunk": _png(before_iend=_png_chunk(b"prVt", b"x")),
+            "bytes after IEND": _png(after_iend=b"\0"),
+            "data after the stream": _png(idat_tail=b"more"),
+            "interlaced": _png(interlace=1),
+            "too wide": _png(width=publish_audit.PENDING_PNG_MAX_SIDE + 1, height=1),
+            "no signature": _png()[8:],
+            "cut short": _png()[:-6],
+        }
+        for name, data in bad.items():
+            with self.subTest(name=name):
+                self.assertIsNotNone(refusal(good, data))
+        wrong_crc = bytearray(_png())
+        wrong_crc[30] ^= 1  # inside IHDR's CRC
+        self.assertIsNotNone(refusal(good, bytes(wrong_crc)))
+        self.assertIsNotNone(refusal("docs/media/a.gif", _png()))
+
+    # A payload the picture does not show, hidden in an allowed chunk (review of 1a35cf39).
+    HIDDEN = b"PK\x03\x04" + bytes(range(256)) * 16
+
+    def _assert_refused(self, data: bytes) -> None:
+        """The local hook refuses ``data`` as a new screenshot, with a finding and no traceback."""
+        path = "docs/media/hidden.png"
+        self.assertIsNotNone(publish_audit.pending_binary_refusal(path, data))
+        code, codes = self._with(path, data)
+        self.assertEqual(code, 1, codes)
+        self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+
+    def _assert_clean(self, data: bytes) -> None:
+        self.assertIsNone(publish_audit.pending_binary_refusal("docs/media/a.png", data))
+
+    def test_every_allowed_chunk_at_its_own_size_passes_the_hook(self) -> None:
+        chunks = b"".join(_png_chunk(kind, body) for kind, body in (
+            (b"gAMA", (45455).to_bytes(4, "big")), (b"cHRM", bytes(32)), (b"sRGB", b"\0"),
+            (b"sBIT", b"\x08\x08\x08"), (b"pHYs", bytes(8) + b"\x01"), (b"PLTE", bytes(6)),
+            (b"tRNS", bytes(6)), (b"bKGD", bytes(6))))
+        path = "docs/media/full.png"
+        code, codes = self._with(path, _png(64, 32, before_idat=chunks))
+        self.assertEqual(codes.get(path, set()), set(), codes)
+
+    def test_a_payload_in_gama_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"gAMA", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"gAMA", bytes(4) + self.HIDDEN)))
+
+    def test_a_payload_in_chrm_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"cHRM", bytes(32))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"cHRM", bytes(32) + self.HIDDEN)))
+
+    def test_a_payload_in_srgb_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"sRGB", b"\3")))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sRGB", b"\0" + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sRGB", b"\x04")))
+
+    def test_a_payload_in_phys_is_refused(self) -> None:
+        self._assert_refused(_png(before_idat=_png_chunk(b"pHYs", bytes(9) + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"pHYs", bytes(8) + b"\x02")))
+
+    def test_a_payload_in_sbit_is_refused(self) -> None:
+        # Its size is the colour type's sample count: 3 for RGB, 1 for grey, 4 for RGBA.
+        self._assert_clean(_png(before_idat=_png_chunk(b"sBIT", b"\x05\x06\x05")))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"sBIT", b"\x08")))
+        self._assert_clean(_png(colour=6, before_idat=_png_chunk(b"sBIT", b"\x08" * 4)))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"sBIT", b"\x08\x08\x08")))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sBIT", b"\x08\x08\x08" + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sBIT", b"\x08\x09\x08")))
+
+    def test_a_payload_in_bkgd_is_refused(self) -> None:
+        palette = _png_chunk(b"PLTE", bytes(6))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"bKGD", bytes(2))))
+        self._assert_clean(_png(colour=3, before_idat=palette + _png_chunk(b"bKGD", b"\1")))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"bKGD", bytes(6))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"bKGD", bytes(6) + self.HIDDEN)))
+        self._assert_refused(_png(colour=3, before_idat=palette + _png_chunk(b"bKGD", b"\2")))
+
+    def test_a_payload_in_trns_is_refused(self) -> None:
+        palette = _png_chunk(b"PLTE", bytes(12))  # four entries
+        self._assert_clean(_png(before_idat=_png_chunk(b"tRNS", bytes(6))))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"tRNS", bytes(2))))
+        self._assert_clean(_png(colour=3, before_idat=palette + _png_chunk(b"tRNS", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"tRNS", bytes(6) + self.HIDDEN)))
+        self._assert_refused(_png(colour=3, before_idat=palette + _png_chunk(b"tRNS", bytes(5))))
+        self._assert_refused(_png(colour=6, before_idat=_png_chunk(b"tRNS", bytes(6))))
+
+    def test_a_payload_in_plte_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"PLTE", bytes(768))))
+        self._assert_clean(_png(colour=3, before_idat=_png_chunk(b"PLTE", bytes(768))))
+        # The reviewer's case: a payload as a colour-type-2 image's suggested palette.
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", self.HIDDEN[:4095])))
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(769 * 3))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(7))))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"PLTE", bytes(6))))
+        self._assert_refused(_png(colour=3))  # a palette image needs its PLTE
+
+    def test_an_icc_profile_is_refused(self) -> None:
+        """``iCCP`` is refused outright: no PNG in the repository carries one (checked 2026-12-20)."""
+        import zlib  # noqa: PLC0415
+
+        self._assert_refused(_png(before_idat=_png_chunk(b"iCCP", b"icc\0\0" + zlib.compress(self.HIDDEN))))
+
+    def test_chunks_come_in_the_specification_order(self) -> None:
+        pixels = _png_chunk(b"pHYs", bytes(9))
+        self._assert_clean(_png(before_idat=pixels))
+        self._assert_refused(_png(before_iend=pixels))                       # after the image data
+        self._assert_refused(_png(before_iend=_png_chunk(b"PLTE", bytes(6))))
+        # The image data is one run: nothing between two IDAT chunks.
+        import zlib  # noqa: PLC0415
+
+        rows = zlib.compress(b"\0" + bytes(6) + b"\0" + bytes(6))
+        split = _png_chunk(b"IDAT", rows[:4]) + _png_chunk(b"gAMA", bytes(4)) + _png_chunk(b"IDAT", rows[4:])
+        self._assert_clean(_png(idat=b"", before_iend=_png_chunk(b"IDAT", rows[:4]) + _png_chunk(b"IDAT", rows[4:])))
+        self._assert_refused(_png(idat=b"", before_iend=split))
+        # gAMA, cHRM, sRGB and sBIT come before PLTE; tRNS and bKGD after it.
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(6)) + _png_chunk(b"gAMA", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"tRNS", bytes(6)) + _png_chunk(b"PLTE", bytes(6))))
+
+    def test_image_data_that_is_not_deflate_is_a_finding_not_a_traceback(self) -> None:
+        self._assert_refused(_png(idat=b"\x78\x9c" + b"\xff" * 32))
+
+    def test_with_no_merge_base_the_local_hook_holds_no_binary_waiver(self) -> None:
+        """No ``origin/main`` to take a merge base from: the hook cannot tell an approved binary from a
+        re-pinned replacement, so it refuses every waived binary. Failing before: the re-pinned
+        replacement passed, held only to the branch's own pin. A hosted run is unchanged."""
+        self.base = "refs/heads/no-such-branch"
+        # A clean screenshot under docs/media/ too: with no base it may be a re-pinned replacement.
+        media = "docs/media/approved.png"
+        for path, data in ((self.SHOT, self.OTHER_PNG), (self.SHOT, self.PNG), (media, _png(4, 4)), (media, _png())):
+            with self.subTest(path=path, size=len(data)):
+                code, codes = self._local({path: data}, [self._component(path, data)])
+                self.assertEqual(code, 1, codes)
+                self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+        # The assets/vfpu/ exemption holds a table to the base's bytes, so with no base it holds none.
+        table = "assets/vfpu/table.dat"
+        files = {self.SHOT: self.PNG, table: bytes([0x13, 0x37, 0x00, 0x01]) * 64}
+        code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
+        self.assertIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
+        self.assertNotIn("BINARY_NOT_ADMITTED", codes.get(self.SHOT, set()), codes)
+        self.assertNotIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
+
+
+class AdmittedBinaryTests(_LocalHookFixture):
+    """#6157: the local hook refused a new binary that the maintainer had already admitted.
+
+    The ledger, its record and its admission here are made up, and so are the bytes.
+    """
+
+    ICON = "android/res/banner.png"
+    DATA = _png(8, 4)
+    RECORD = {"id": "made-up-banner", "paths": [ICON], "classification": "project-authored-independent",
+              "upstream": None, "upstream_revision": None, "upstream_license": None}
+
+    def setUp(self) -> None:
+        super().setUp()
+        # With the required files the fixture audits clean, so an exit code speaks for the binary alone.
+        self.base_files |= dict.fromkeys(("LICENSE", "NOTICE.md", "README.md", "AGENTS.md"), b"fixture\n")
+        self.base = self._commit(self.base_files, self.base_components)
+        self.authority = self.outside / "authority"
+        self.deltas = self.authority / "policy-deltas-v4"
+        self.deltas.mkdir(parents=True)
+        self.ledger = self.authority / "ledger.json"
+        self._write_ledger({"records": [self.RECORD]})
+        os.environ[publish_audit.TRUSTED_LEDGER_ENV] = str(self.ledger)
+
+    def _write_ledger(self, document: object) -> None:
+        self.ledger.write_text(json.dumps(document), encoding="utf-8")
+
+    def _admit(self, path: str, data: bytes, record: dict | None = None, binding: str = "bytes") -> Path:
+        """Write the admission of ``path`` as the authority stores it, and return its file."""
+        return self._admit_all({path: data if binding == "bytes" else None}, record)
+
+    def _admit_all(self, files: dict[str, bytes | None], record: dict | None = None) -> Path:
+        """Write one admission of every path of ``files``; ``None`` binds the claim alone."""
+        entries = []
+        for path, data in sorted(files.items()):
+            entry = {"path": path, "binding": "claim" if data is None else "bytes",
+                     "claim": provenance_ledger.admission_claim(path, record or self.RECORD)}
+            if data is not None:
+                entry["sha256"] = hashlib.sha256(data).hexdigest()
+            entries.append(entry)
+        document = {
+            "exclude_added": [], "exclude_removed": [], "include_added": sorted(files), "include_removed": [],
+            "kind": "policy-delta-authority", "rule_changes": [], "schema_version": 4,
+        }
+        name = hashlib.sha256(provenance_ledger.policy_delta_v3_bytes(document)).hexdigest()
+        target = self.deltas / f"{name}.json"
+        target.write_bytes(provenance_ledger.policy_delta_v3_bytes({**document, "include_added": entries}))
+        return target
+
+    def _assert_not_admitted(self, path: str, result: tuple[int, dict[str, set[str]]]) -> None:
+        code, codes = result
+        self.assertEqual(code, 1, codes)
+        self.assertLessEqual({"BINARY_NOT_ADMITTED", "MAGIC"}, codes.get(path, set()), codes)
+        self.assertNotIn("BINARY_ADMITTED", codes.get(path, set()), codes)
+
+    def test_exactly_the_admitted_bytes_pass_and_the_file_is_named(self) -> None:
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+        self._admit(self.ICON, self.DATA)
+        code, codes = self._with(self.ICON, self.DATA)
+        self.assertEqual(codes.get(self.ICON), {"BINARY_ADMITTED"}, codes)
+        self.assertEqual(code, 0, codes)
+
+    def test_opaque_bytes_pass_when_admitted(self) -> None:
+        path = "android/res/table.raw"
+        record = {**self.RECORD, "paths": [path]}
+        self._write_ledger({"records": [record]})
+        self._admit(path, BinaryWaiverPinTests.OPAQUE, record)
+        self.assertEqual(self._with(path, BinaryWaiverPinTests.OPAQUE), (0, {path: {"BINARY_ADMITTED"}}))
+
+    def test_one_changed_byte_is_refused(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA[:-1] + b"x"))
+
+    def test_the_admitted_bytes_at_another_path_are_refused(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        for other in ("android/res/other.png", "android/res/Banner.png"):
+            with self.subTest(path=other):
+                self._assert_not_admitted(other, self._with(other, self.DATA))
+
+    def test_without_the_ledger_nothing_changes(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        for value in (None, "", "  "):
+            with self.subTest(value=value), mock.patch.dict(os.environ):
+                os.environ.pop(publish_audit.TRUSTED_LEDGER_ENV)
+                if value is not None:
+                    os.environ[publish_audit.TRUSTED_LEDGER_ENV] = value
+                self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+
+    def _admit_alone(self, path: str) -> None:
+        record = {**self.RECORD, "paths": [path]}
+        self._write_ledger({"records": [record]})
+        self._admit(path, self.DATA, record)
+
+    def test_an_admitted_font_passes_with_exactly_its_bytes(self) -> None:
+        for path in ("assets/fonts/ui/new.otf", "assets/fonts/ui/new.ttf"):
+            with self.subTest(path=path):
+                self._admit_alone(path)
+                self.assertEqual(self._with(path, self.DATA), (0, {path: {"BINARY_ADMITTED"}}))
+                self._assert_not_admitted(path, self._with(path, self.DATA[:-1] + b"x"))
+
+    def test_a_high_risk_name_is_refused_although_admitted(self) -> None:
+        for path in (
+            "assets/new.pgf", "assets/new.bin", "assets/new.dat", "assets/new.prx", "assets/new.elf",
+            "assets/new.iso", "assets/token.png", "assets/new.OTF",
+            # A font that is high-risk by more than its ending.
+            "x/font/a.ttf", "assets/token.ttf", "assets/keys/a.otf", "oracle/a.ttf", "assets/a.pgf.ttf",
+            "assets/a.otf.ttf",
+        ):
+            with self.subTest(path=path):
+                self._admit_alone(path)
+                self._assert_not_admitted(path, self._with(path, self.DATA))
+
+    def test_a_path_the_base_has_is_held_to_the_base(self) -> None:
+        record = {**self.RECORD, "paths": [self.SHOT]}
+        self._write_ledger({"records": [record]})
+        self._admit(self.SHOT, self.OTHER_PNG, record)
+        code, codes = self._local({self.SHOT: self.OTHER_PNG}, [self._component(self.SHOT, self.OTHER_PNG)])
+        self.assertEqual(code, 1, codes)
+        self.assertIn("APPROVED_BINARY_CHANGED", codes.get(self.SHOT, set()), codes)
+
+    def test_with_no_base_the_ledger_admits_nothing(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self.base = "refs/heads/no-such-branch"
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+
+    def test_the_release_manifest_must_still_waive_the_file(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        code, codes = self._local({**self.base_files, self.ICON: self.DATA}, self.base_components)
+        self.assertEqual(code, 1, codes)
+        self.assertIn("MAGIC", codes.get(self.ICON, set()), codes)
+
+    def test_a_wrong_or_missing_manifest_pin_is_not_overruled(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        for code, component in {
+            "APPROVED_BINARY_CHANGED": self._component(self.ICON, self.OTHER_PNG),
+            "APPROVED_BINARY_UNPINNED": self._component(self.ICON, self.DATA, pinned=False),
+        }.items():
+            with self.subTest(code):
+                result, codes = self._local({**self.base_files, self.ICON: self.DATA},
+                                            [*self.base_components, component])
+                self.assertEqual((result, codes.get(self.ICON)), (1, {code, "MAGIC"}), codes)
+
+    def test_only_a_regular_file_counts_as_admitted(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self._with(self.ICON, self.DATA)
+        run_git(["update-index", "--chmod=+x", self.ICON], cwd=self.repo, check=True, capture_output=True)
+        self.assertEqual(self._audit_index(), (0, {self.ICON: {"BINARY_ADMITTED"}}))
+        blob = run_git(["rev-parse", f":{self.ICON}"], cwd=self.repo, check=True, capture_output=True,
+                       text=True).stdout.strip()
+        run_git(["update-index", "--cacheinfo", f"120000,{blob},{self.ICON}"], cwd=self.repo, check=True,
+                capture_output=True)
+        self._assert_not_admitted(self.ICON, self._audit_index())
+
+    def test_every_byte_binding_of_every_admission_counts(self) -> None:
+        first, second, page = "android/res/a.png", "android/res/c.png", "android/res/0-claim.xml"
+        record = {**self.RECORD, "id": "made-up-set", "paths": [page, first, second]}
+        self._write_ledger({"records": [self.RECORD, record]})
+        self._admit(self.ICON, self.DATA)
+        # The claim-bound path sorts first, so it comes before both byte bindings.
+        self._admit_all({page: None, first: self.DATA, second: self.OTHER_PNG}, record)
+        self.assertEqual(len(list(self.deltas.iterdir())), 2)
+        binaries = {self.ICON: self.DATA, first: self.DATA, second: self.OTHER_PNG}
+        self.assertEqual(
+            self._local({**self.base_files, **binaries},
+                        [*self.base_components, *(self._component(path, data) for path, data in binaries.items())]),
+            (0, {path: {"BINARY_ADMITTED"} for path in binaries}))
+
+    def test_only_a_byte_binding_whose_claim_the_ledger_still_makes_counts(self) -> None:
+        self._admit(self.ICON, self.DATA, binding="claim")
+        self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+        self._admit(self.ICON, self.DATA)
+        for name, records in {
+            "record gone": [],
+            "record of another path": [{**self.RECORD, "paths": ["android/res/other.png"]}],
+            "wildcard record": [{**self.RECORD, "paths": ["android/res/*"]}],
+            "other record": [{**self.RECORD, "id": "made-up-other"}],
+            "other licence": [{**self.RECORD, "upstream_license": "MIT"}],
+            "other class": [{**self.RECORD, "classification": "generated-project-owned"}],
+        }.items():
+            with self.subTest(name):
+                self._write_ledger({"records": records})
+                self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
+
+    def test_the_staged_bytes_decide_not_the_working_file(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        changed = self.DATA[:-1] + b"x"
+        components = [*self.base_components, self._component(self.ICON, self.DATA)]
+        self._commit({**self.base_files, self.ICON: self.DATA}, components)
+        (self.repo / self.ICON).write_bytes(changed)
+        self.assertEqual(self._audit_index()[0], 0)
+        # Admitted bytes on disk vouch for nothing: other bytes are staged.
+        self._commit({**self.base_files, self.ICON: changed}, components)
+        (self.repo / self.ICON).write_bytes(self.DATA)
+        self.assertEqual(self._audit_index()[0], 1)
+        self._assert_not_admitted(self.ICON, self._audit_index("--worktree"))
+
+    def test_a_ledger_that_cannot_be_used_stops_the_check(self) -> None:
+        good = self._admit(self.ICON, self.DATA)
+        self._commit(self.base_files, self.base_components)  # no new binary: the error does not wait for one
+        self.assertEqual(self._audit_index(), (0, {}))
+        variable = publish_audit.TRUSTED_LEDGER_ENV
+
+        def stopped(name: str = "") -> None:
+            """The check stops with an error that has ``name`` in it and no private location."""
+            self.assertEqual(self._audit_index()[0], 2, self.output)
+            self.assertIn(name, self.output)
+            self.assertNotIn("Traceback", self.output)
+            self.assertNotIn(self.outside.parent.name, self.output)
+
+        elsewhere = self.outside / "alone.json"
+        elsewhere.write_bytes(self.ledger.read_bytes())
+        inside = self.repo / "authority" / self.ledger.name
+        shutil.copytree(self.authority, inside.parent)
+        for name, target, text in (
+            ("missing", self.outside / "absent.json", "unavailable"),
+            ("a folder", self.authority, "unavailable"),
+            ("no admissions beside it", elsewhere, "policy-deltas-v4 cannot be read"),
+            ("inside the audited tree", inside, "outside the repository"),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, {variable: str(target)}):
+                stopped(text)
+        ledger, read_bytes = self.ledger.read_bytes(), Path.read_bytes
+        for name, raw in {
+            "empty": b"", "not JSON": b"{", "not UTF-8": b"\xff", "not an object": b"[]", "no records": b"{}",
+            "records no list": b'{"records": {}}', "malformed record": b'{"records": [1]}',
+            "repeated key": b'{"records": [], "records": []}',
+        }.items():
+            with self.subTest(name):
+                self.ledger.write_bytes(raw)
+                stopped("the ledger: ")
+        self.ledger.write_bytes(ledger)
+        for denied in (self.ledger, good):
+            def refuse(path: Path, denied: Path = denied) -> bytes:
+                if path.name == denied.name:
+                    raise PermissionError(13, "denied", str(path))
+                return read_bytes(path)
+
+            with self.subTest("unreadable", file=denied.name), mock.patch.object(Path, "read_bytes", refuse):
+                stopped(f"{denied.name} cannot be read")
+        admission = good.read_bytes()
+        for name, raw in {
+            "malformed": b"{}", "a number too long to read": b'{"schema_version": ' + b"9" * 6000 + b"}",
+            "a lone surrogate": admission.replace(b"banner.png", b"\\ud800.png"),
+        }.items():
+            with self.subTest("admission", name=name):
+                good.write_bytes(raw)
+                stopped(f"the admission {good.name}: ")
+        with self.subTest("admission under another name"):
+            good.write_bytes(admission)
+            good.rename(self.deltas / f"{'0' * 64}.json")
+            stopped(f"the admission {'0' * 64}.json is not stored")
+
+    def test_admissions_that_lead_into_the_audited_tree_stop_the_check(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        inside = self.repo / "deltas"
+        self.deltas.rename(inside)
+        if os.name == "nt":  # a junction needs no elevation
+            made = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(self.deltas), str(inside)],
+                                  capture_output=True, check=False).returncode == 0
+        else:
+            self.deltas.symlink_to(inside, target_is_directory=True)
+            made = True
+        if not made:
+            self.skipTest("no junction can be made here")
+        self.assertEqual(self._audit_index()[0], 2)
+        self.assertIn("policy-deltas-v4 leads into the repository", self.output)
+
+    def test_a_hosted_run_ignores_the_variable(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self._commit(self.base_files, self.base_components)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                mock.patch.object(publish_audit, "load_admitted_binaries") as load:
+            hosted = self._audit_index()
+            os.environ[publish_audit.TRUSTED_LEDGER_ENV] = str(self.outside / "absent.json")
+            self.assertEqual(self._audit_index(), hosted)
+            self.assertNotEqual(hosted[0], 2)
+            load.assert_not_called()
+
+    def test_the_variable_does_nothing_without_the_option(self) -> None:
+        self._commit({**self.base_files, self.ICON: self.DATA},
+                     [*self.base_components, self._component(self.ICON, self.DATA)])
+        listing = run_git(["ls-files"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.split()
+        policy, export = hermetic_policy(self.outside, listing)
+        argv = ["--repo-root", str(self.repo), "--tracked-only", "--policy", str(policy), "--export", str(export)]
+        os.environ[publish_audit.TRUSTED_LEDGER_ENV] = str(self.outside / "absent.json")
+        for extra, expected in (([], 0), (["--trusted-base", self.base], 0)):
+            with self.subTest(extra=extra), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(publish_audit.main([*argv, *extra]), expected, err.getvalue())
+                self.assertNotIn("BINARY_ADMITTED", err.getvalue())
 
 
 class ByteBindingTests(unittest.TestCase):

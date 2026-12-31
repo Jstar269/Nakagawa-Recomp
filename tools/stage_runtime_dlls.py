@@ -64,6 +64,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -71,6 +72,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+import lint_docs  # noqa: E402
 import package_notices  # noqa: E402
 
 #: Files staged beside the player and into built packages, as
@@ -280,7 +282,7 @@ def resolve_dll_closure(
 
 def stage_ui_font_assets(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     """Copy the pinned UI font bundle beside an opt-in player build."""
-    source_root = repo_root / "assets" / "fonts" / "ui"
+    source_root = player_asset_root(repo_root, target_dir) / "assets" / "fonts" / "ui"
     destination_root = target_dir / "assets" / "fonts" / "ui"
     if not source_root.is_dir():
         raise StageError(f"UI_FONT_ASSETS_MISSING: expected {source_root}")
@@ -315,9 +317,20 @@ def stage_ui_font_assets(target_dir: Path, *, repo_root: Path = ROOT) -> list[st
 LAUNCHER_MUSIC_TRACK = Path("assets") / "music" / "launcher" / "ChillLofi.ogg"
 
 
+def player_asset_root(repo_root: Path, target: Path | None = None) -> Path:
+    """The folder whose ``assets`` holds the player's fonts, music and disc list: the checkout, or for a
+    release package's ``source/``, which leaves them out, the package's ``bin/`` (#5987)."""
+    packaged = repo_root.parent / "bin"
+    # When building bin/ itself, copying the first asset must not switch the input mid-stage.
+    if (repo_root.name == "source" and (packaged / "assets").is_dir()
+            and (target is None or target.resolve() != packaged.resolve())):
+        return packaged
+    return repo_root
+
+
 def stage_launcher_music(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     """Copy the launcher music's track beside an opt-in player build, with its fonts."""
-    source = repo_root / LAUNCHER_MUSIC_TRACK
+    source = player_asset_root(repo_root, target_dir) / LAUNCHER_MUSIC_TRACK
     destination = target_dir / LAUNCHER_MUSIC_TRACK
     if not source.is_file():
         raise StageError(f"LAUNCHER_MUSIC_MISSING: expected {source}")
@@ -328,9 +341,11 @@ def stage_launcher_music(target_dir: Path, *, repo_root: Path = ROOT) -> list[st
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
+        notice = LAUNCHER_MUSIC_TRACK.with_name("PROVENANCE.md")
+        shutil.copyfile(source.with_name(notice.name), target_dir / notice)
     except OSError as exc:
         raise StageError(f"LAUNCHER_MUSIC_STAGE_FAILED: {exc}") from exc
-    return [LAUNCHER_MUSIC_TRACK.as_posix()]
+    return [LAUNCHER_MUSIC_TRACK.as_posix(), notice.as_posix()]
 
 
 def stage_redump_list(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
@@ -340,7 +355,7 @@ def stage_redump_list(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     the user has imported no list (``src/core/nk_disc_verify.h``). The folder's
     ``PROVENANCE.md`` goes with it, so the copy keeps its source and pin.
     """
-    source_root = repo_root / "assets" / "redump"
+    source_root = player_asset_root(repo_root, target_dir) / "assets" / "redump"
     destination_root = target_dir / "assets" / "redump"
     if not (source_root / "redump-psp.zip").is_file():
         raise StageError(f"REDUMP_LIST_MISSING: expected {source_root / 'redump-psp.zip'}")
@@ -381,6 +396,15 @@ def _files_equal(first: Path, second: Path) -> bool:
         return filecmp.cmp(first, second, shallow=False)
     except OSError:
         return False
+
+
+def _link_bin_notices(target_dir: Path) -> None:
+    """Set the links before attestation. The release cannot edit bin/ later."""
+    if target_dir.name == "bin":
+        for name in package_notices.PROJECT_NOTICE_FILES:
+            page = target_dir / name
+            text = page.read_text(encoding="utf-8")
+            page.write_text(lint_docs.relocate_doc_links(text, "../source"), encoding="utf-8", newline="\n")
 
 
 def stage_runtime_dlls(
@@ -486,6 +510,8 @@ def stage_runtime_dlls(
         package_notices.generate_package_notices(
             target_dir, repo_root=repo_root, toolchain_root=toolchain_root
         )
+        if runtime_manifest:
+            _link_bin_notices(target_dir)
     if runtime_manifest:
         write_runtime_manifest(target_dir, imports_of=cached_imports, is_system=is_system)
     return sorted(staged)
@@ -503,7 +529,8 @@ _DEFAULT_MULTIARCH = "x86_64-linux-gnu"
 def _command_line(command: Sequence[str]) -> str:
     """The first line ``command`` prints, or "" when it is missing or fails."""
     try:
-        completed = subprocess.run(list(command), capture_output=True, text=True, timeout=30, check=False)
+        completed = subprocess.run(list(command), capture_output=True, text=True, errors="replace",
+                                   timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return ""
     if completed.returncode != 0:
@@ -792,6 +819,8 @@ def stage_linux_runtime_libraries(
         staged.update(redump)
     if notices:
         package_notices.generate_package_notices(target_dir, repo_root=repo_root)
+        if runtime_manifest:
+            _link_bin_notices(target_dir)
     if runtime_manifest:
         write_runtime_manifest(target_dir)
     return sorted(staged)
@@ -912,16 +941,32 @@ def _runtime_kind(path: Path) -> str | None:
     return "runtime-library" if soname else "executable"
 
 
+#: Libraries a release never ships beside the Linux player (#5169). The Linux HTTPS transport
+#: of #5102 opens the host's libcurl by name with ``dlopen``, which searches the player's
+#: ``$ORIGIN`` run path, its own folder, before the system's library folders, so a copy there
+#: would replace the host's TLS library with whatever that file is. Only the names a loader
+#: could take for the library match (``libcurl.so``, ``libcurl.so.4``, ``libcurl.so.4.8.0``):
+#: a companion such as ``libcurl.so.4.LICENSE`` is another file.
+HOST_ONLY_LIBRARY = re.compile(r"libcurl(?:-gnutls)?\.so(?:\.[0-9]+)*", re.IGNORECASE)
+
+
 def _runtime_binaries(target_dir: Path) -> list[Path]:
     """Every executable and runtime library directly in ``target_dir``, sorted by lower-case name.
 
     PE files by suffix (``.exe``, ``.dll``); ELF files (the Linux player and its shared
-    libraries) by their magic, whatever their name.
+    libraries) by their magic, whatever their name. An entry named as a host-only library
+    (:data:`HOST_ONLY_LIBRARY`) is refused whatever it holds, a link included.
     """
     if not target_dir.is_dir():
         raise RuntimeManifestError(f"RUNTIME_MANIFEST_FOLDER_MISSING: {target_dir} is not a folder")
     found: list[Path] = []
     for entry in target_dir.iterdir():
+        if HOST_ONLY_LIBRARY.fullmatch(entry.name):
+            raise RuntimeManifestError(
+                f"RUNTIME_HOST_ONLY_LIBRARY: {entry.name} is in {target_dir}; libcurl comes from the "
+                "host, and a copy beside the player is found first through its $ORIGIN run path. "
+                "Remove it"
+            )
         if entry.suffix.lower() not in RUNTIME_BINARY_KINDS and not package_notices.is_elf_file(entry):
             continue
         if entry.is_symlink() or not entry.is_file():
@@ -1147,6 +1192,28 @@ def verify_desktop_backends(target_dir: Path) -> list[str]:
     return checked
 
 
+def build_sdl_delay_library(target: Path, imports: Path) -> None:
+    """Keep SDL out of the Windows loader's startup imports (#6168)."""
+    symbols = subprocess.check_output(["nm", "-g", "--defined-only", "-j", imports])
+    names = sorted({s for s in symbols.splitlines() if re.fullmatch(rb"SDL_\w+", s)})
+    if b"SDL_Init" not in names:
+        raise StageError(f"No SDL_Init in {imports}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        work = Path(tmp)
+        (work / "sdl.def").write_bytes(b"EXPORTS\n" + b"\n".join(names) + b"\n")
+        # dlltool derives the descriptor symbol from the whole output argument.
+        subprocess.run(["dlltool", "-d", "sdl.def", "-D", "SDL3.dll",
+                        "--output-delaylib", "sdl.a"], cwd=work, check=True)
+        # The pinned dlltool (binutils 2.47) writes .didat sections, which its ld places itself: the
+        # renames find nothing there. An older one (Debian 13's MinGW) writes .idata, which GNU ld makes
+        # read-only and sorts by object name: keep the names and the writable slots in one link order.
+        subprocess.run(["objcopy", "--rename-section", ".idata$4=.data$nk_sdl_names",
+                        "--rename-section", ".idata$5=.data$nk_sdl_slots",
+                        "sdl.a", "delay.a"], cwd=work, check=True)
+        (work / "delay.a").replace(target)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1207,7 +1274,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="with --verify-runtime-manifest: also fail unless the target's file NAME has the same "
              "bytes as the file SOURCE (repeatable); a file that cannot be read fails too",
     )
+    parser.add_argument("--sdl-delay-lib", type=Path, metavar="IMPORTS",
+                        help="build the Windows delay library at --target from libSDL3.dll.a")
     args = parser.parse_args(argv)
+    if args.sdl_delay_lib:
+        try:
+            build_sdl_delay_library(args.target, args.sdl_delay_lib)
+        except (OSError, StageError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.require_identical and not args.verify_runtime_manifest:
         parser.error("--require-identical is a check of --verify-runtime-manifest; it stages nothing")
 
@@ -1277,7 +1352,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     font_assets = [name for name in staged if name.startswith("assets/fonts/ui/")]
     redump = [name for name in staged if name.startswith("assets/redump/")]
     dlls = [name for name in staged
-            if name not in font_assets and name != LAUNCHER_MUSIC_TRACK.as_posix()
+            if name not in font_assets and not name.startswith("assets/music/")
             and name not in redump]
     print(
         f"stage_runtime_dlls: staged {len(dlls)} runtime DLL(s) into "

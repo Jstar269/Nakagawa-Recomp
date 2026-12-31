@@ -42,10 +42,10 @@ Record = dict[str, Any]
 CENSUS_SCHEMA = 1
 TRACKING_ISSUE = 326
 ACCELERATED_FORMS: tuple[str, ...] = ()
-INTERPRETER_KINDS = {0: "unsupported", 1: "compute", 2: "state"}
+INTERPRETER_KINDS = {0: "unsupported", 1: "compute", 2: "state", 3: "access-refused"}
 MEMORY_OPS = {0x32, 0x35, 0x36, 0x3A, 0x3D, 0x3E}
 VECTOR_SIZE_OPS = {0x18, 0x19, 0x1B, 0x34, 0x3C}
-RETURN_PATTERN = re.compile(r"return\s+(SR_VFPU_(?:OTHER|COMPUTE|STATE));")
+RETURN_PATTERN = re.compile(r"return\s+(SR_VFPU_(?:OTHER|COMPUTE|STATE|ACCESS_REFUSED));")
 PAYLOAD_VALUES = tuple(
     sorted(
         {
@@ -74,7 +74,7 @@ ROUTE_SR_BEGIN_PATTERN = re.compile(
 )
 ROUTE_FAIL_RULE = (
     "route census exits nonzero when any emitted VFPU word is AOT Unsupported "
-    "or interpreter SR_VFPU_OTHER"
+    "or the interpreter refuses the word or its address"
 )
 
 
@@ -94,6 +94,43 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# PSP-VFPU-PREFIX-004. Keep both directions of the destructive aliases in the census.
+ORDER_WORDS = (0xD010A380, 0x6384A380, 0x63A38480, 0xF1808480, 0xF1848080, 0xF0048080,
+               0xF0008480, 0xF2008480, 0xF2638480, 0xF200A080, 0xF380A080, 0xF380A000)
+RULE_WORDS = ORDER_WORDS + (0xF2048080, 0xF2088088, 0xF38000A0, 0xF3808020, 0xF38080A0,
+                            0xD0360400, 0xD0370400, 0xD0360008, 0xD0370008,
+                            0x6C040081, 0x6C048001) + tuple(
+    0x6C040000 | cond for cond in range(16))
+#: The words the probe case vfpu-prefix-rest ran on a PSP (PSP-VFPU-PREFIX-004).
+#: check_vfpu_prefix_rest_measured holds their results.
+REST_RECORDED_WORDS = (0xD0360008, 0xD0370008) + tuple(
+    form | cond for form in (0x6C010000, 0x6C010080, 0x6C018000, 0x6C018080) for cond in range(16)) + (
+    0x60810088, 0x64018008, 0x65010088, 0xD0000088, 0xD0020008, 0xD0020088, 0xD0010008, 0xD0010088, 0xD0050088,
+    0x6D810008, 0x6D010088, 0x6F010008, 0x6F010088, 0x6F810088, 0x6E810008, 0xD2A00008, 0xD2A10008, 0xD2A60088,
+    0xD2A08008, 0xD2A98008, 0xD2AE8008, 0xF0840088, 0xF0840008, 0xF1048008, 0xF1040088, 0x65218008, 0x65218088,
+    0x65418088, 0x65618088, 0xD010A380, 0xD010A083, 0x6384A380, 0x6384A083, 0x63A38480, 0xF284A380, 0xF2A28400,
+    0xF1808480, 0xF1848080, 0xF2448088, 0xF2218408, 0xF3808008, 0xF004A080, 0xF000A480, 0xF204A080, 0xF2008480,
+    0xF2638480, 0xF380A080, 0xF380A000,
+)
+#: The 91 overlap cells of issue #40, in the order of their fixture (pull request #59).
+#: check_vfpu_overlap_cells_measured holds the registers a PSP left.
+OVERLAP_RECORDED_WORDS = (
+    0xF0080084, 0xF0080080, 0xF0080088, 0xF0080081, 0xF0082180, 0xF0000084, 0xF0000080, 0xF008C004, 0xF008C040,
+    0xF008C008, 0xF008C000, 0xF008A100, 0xF040C004, 0xF040C040, 0xF008C084, 0xF008C0C0, 0xF008C088, 0xF040C084,
+    0xF040C0C0, 0xF0880084, 0xF0880080, 0xF0880088, 0xF08000A0, 0xF0882584, 0xF0800084, 0xF0800080, 0xF108C004,
+    0xF108C040, 0xF108C008, 0xF108C000, 0xF100C020, 0xF108A504, 0xF100C004, 0xF140C040, 0xF188C084, 0xF188C0C0,
+    0xF188C088, 0xF188C080, 0xF180C0A0, 0xF188A584, 0xF180C084, 0xF1C0C0C0, 0xF2080084, 0xF2040080, 0xF2000080,
+    0xF2040084, 0xF2040081, 0xF200C004, 0xF200C040, 0xF220C040, 0xF204C004, 0xF200C001, 0xF208C084, 0xF204C0C0,
+    0xF200C0C0, 0xF204C084, 0xF3800084, 0xF3800080, 0xF3800081, 0xF380C004, 0xF380C040, 0xF380C000, 0xF380C084,
+    0xF380C0C0, 0x64800081, 0x64800080, 0x64808001, 0x64808000, 0x64808081, 0x64808080, 0x66000081, 0x66000080,
+    0x66008001, 0x66008000, 0x66008081, 0x66008080, 0x65000081, 0x65000080, 0x65008001, 0x65008000, 0x65008081,
+    0x65008080, 0xF2848001, 0xF2848000, 0xF2848004, 0xF2848081, 0xF2848080, 0xF2848084, 0x66848001, 0x66848000,
+    0x66848004,
+)
+#: Every word above. tools/vfpu_overlap_diff_gen.py and tools/vfpu_fuzz_gen.py run them all.
+PREFIX_REST = tuple(dict.fromkeys(RULE_WORDS + REST_RECORDED_WORDS + OVERLAP_RECORDED_WORDS))
+
+
 @lru_cache(maxsize=1)
 def production_vfpu_opcodes() -> tuple[tuple[int, ...], tuple[int, ...]]:
     routed: set[int] = set()
@@ -111,14 +148,14 @@ def production_vfpu_opcodes() -> tuple[tuple[int, ...], tuple[int, ...]]:
         codegen.vfpu_effect = traced
         try:
             try:
-                body, _, _ = codegen.effect(0x1000, op << 26)
+                codegen.effect(0x1000, op << 26)
             except codegen.Unsupported:
-                body = ""
+                pass
         finally:
             codegen.vfpu_effect = original
         if called:
             routed.add(op)
-        elif "s->vfpuCtrl[0]=0xe4u" in body and "s->vfpuCtrl[1]=0xe4u" in body:
+        elif codegen._EFFECT_OPCODE_FORMS.get(op) is codegen._effect_vflush:
             direct_controls.add(op)
     if not routed:
         raise CensusError("production effect() routed no VFPU opcodes to vfpu_effect()")
@@ -133,7 +170,7 @@ MEASURED_PROBE_WORDS = (0xD9400002, 0xF9400002, codegen.VUS2I_T_C000_C200)
 
 def systematic_words() -> tuple[int, ...]:
     routed, controls = production_vfpu_opcodes()
-    words: set[int] = set()
+    words: set[int] = set(PREFIX_REST)
     for op in routed:
         for selector21 in range(32):
             for selector16 in range(32):
@@ -153,6 +190,8 @@ def systematic_words() -> tuple[int, ...]:
     words.update(generate_synthetic_corpus())
     words.update(generate_memory_cop2_corpus())
     words.update(MEASURED_PROBE_WORDS)
+    words.update(wide_dot_words())
+    words.update(codegen.VFPU_BARRIERS)
     return tuple(sorted(words))
 
 
@@ -455,7 +494,7 @@ def _classify_aot(word: int, *, lle_cpu: bool = False, route: bool = False) -> R
             "aot_reason": "",
             "aot_emitted": codegen.cond_expr(word),
         }
-    if op in controls:
+    if op in controls and word in codegen.VFPU_BARRIERS:
         body, _, _ = codegen.effect(0x1000, word)
         return {
             "aot_disposition": "aot-direct",
@@ -463,7 +502,7 @@ def _classify_aot(word: int, *, lle_cpu: bool = False, route: bool = False) -> R
             "aot_reason": "",
             "aot_emitted": body,
         }
-    if op not in routed:
+    if op not in routed and op not in controls:
         return {
             "aot_disposition": "not-vfpu-decoder-opcode",
             "aot_source": None,
@@ -471,7 +510,8 @@ def _classify_aot(word: int, *, lle_cpu: bool = False, route: bool = False) -> R
             "aot_emitted": "",
         }
     try:
-        body, _, _ = codegen.vfpu_effect(0x1000, word, lle_cpu=lle_cpu)
+        emitter = codegen.effect if op in controls else codegen.vfpu_effect
+        body, _, _ = emitter(0x1000, word, lle_cpu=lle_cpu)
     except codegen.Unsupported as exc:
         reason = _reason_template(exc)
         return {
@@ -519,6 +559,8 @@ def agreement_status(record: Record) -> str:
     aot = record["aot_disposition"]
     supported = bool(record["interpreter_supported"])
     if record["aot_source"] == "effect-direct-control":
+        if record["opcode"] == 0x3F and not supported:
+            return "disagreement"
         return "explicit-aot-direct-control"
     if aot == "aot-direct" and supported:
         return "agree-supported-direct"
@@ -586,6 +628,14 @@ def overlap_diff_words() -> frozenset[int]:
     return frozenset(word for word, _, _ in cases)
 
 
+@lru_cache(maxsize=1)
+def _prefix_recorded_words() -> frozenset[int]:
+    """Words check_pspautotests_prefixes pins in both lanes (issue #5706)."""
+    import vfpu_overlap_diff_gen
+
+    return frozenset(vfpu_overlap_diff_gen.PREFIX_RECORDED_WORDS)
+
+
 def sweep_words() -> frozenset[int]:
     """Words vfpu_interp_selftest runs through check_alias_edge_sweep (AOT body vs sr_vfpu_interp
     over register-overlap instances, edge-value lanes and drawn S/T/D prefixes)."""
@@ -597,6 +647,10 @@ def sweep_words() -> frozenset[int]:
 def _differential_tests(record: Record, synthetic_words: set[int]) -> list[str]:
     word = int(record["word"])
     tests: list[str] = []
+    if word in codegen.VFPU_BARRIERS or word in (0xD04A0000, 0xD04A80FF, 0xD0598090):
+        tests.append("vfpu-interp-selftest:check_census_boundaries")
+    if word in RULE_WORDS and record["interpreter_supported"]:
+        tests.append("vfpu-interp-selftest:check_rest")
     if word in overlap_diff_words() and record["interpreter_supported"]:
         tests.append("vfpu-interp-selftest:check_overlap_diff")
     if word in sweep_words() and record["interpreter_supported"]:
@@ -614,13 +668,13 @@ def _differential_tests(record: Record, synthetic_words: set[int]) -> list[str]:
     if (record["opcode"] == 0x34 and ((word >> 16) & 0x3FF) == 0x21
             and record["vector_size"] == 1 and record["interpreter_supported"]):
         tests.append("vfpu-interp-selftest:check_vrndi_rule_cells")
-    # PSP-VFPU-FORMS-001 forms (issue #326): vh2f, vuc2i.s, vrndf1/vrndf2 (VFPU7), vsocp
+    # PSP-VFPU-FORMS-001 forms (issue #326): vh2f, vuc2i.s, vrndf1.s/vrndf2.s (VFPU7), vsocp
     # (VFPU9) and vwbn, at the widths both lanes accept: pinned to the measured words. The
-    # vuc2i word with .q size bits has no PSP-3000 cell.
+    # vuc2i word with .q size bits has no PSP-3000 cell; the wider vrndf are PSP-VFPU-FORMS2-001's.
     if record["opcode"] == 0x34 and record["interpreter_supported"]:
         jump, sel = (word >> 21) & 0x1F, (word >> 16) & 0x1F
-        if jump >= 24 or (jump, sel) in {(1, 2), (1, 3), (1, 19), (2, 5)} or (
-                (jump, sel) == (1, 24) and record["vector_size"] == 1):
+        if jump >= 24 or (jump, sel) in {(1, 19), (2, 5)} or (
+                (jump, sel) in {(1, 2), (1, 3), (1, 24)} and record["vector_size"] == 1):
             tests.append("vfpu-interp-selftest:check_vfpu_forms_measured")
     if record["interpreter_supported"]:
         tests.extend(_measured_selftests(word, int(str(record["opcode"])), record["vector_size"]))
@@ -630,9 +684,15 @@ def _differential_tests(record: Record, synthetic_words: set[int]) -> list[str]:
 
 def _pspautotests_selftests(word: int, op: int, size: object) -> list[str]:
     """Selftests that pin a form to result words of pspautotests e37443a6 (recorded on a PSP,
-    not a docs/HARDWARE_ORACLE.md row, so tools/verification_ledger.py does not count them as
-    hardware-measured): vdet.p/.t/.q, vsbn.s, vt5551.q/vt5650.q and the vc2i/vuc2i words
-    with .q size bits."""
+    not an evidence row of docs/HARDWARE_ORACLE.md, so tools/verification_ledger.py does not count
+    them as hardware-measured): vdet.p/.t/.q, vsbn.s, vt5551.q/vt5650.q, the vc2i/vuc2i words
+    with .q size bits and the words recorded under a prefix."""
+    prefixed = ["vfpu-interp-selftest:check_pspautotests_prefixes"] if word in _prefix_recorded_words() else []
+    return prefixed + _pspautotests_form_selftests(word, op, size)
+
+
+def _pspautotests_form_selftests(word: int, op: int, size: object) -> list[str]:
+    """The checks _pspautotests_selftests credits by form."""
     sub3, jump, sel = (word >> 23) & 7, (word >> 21) & 0x1F, (word >> 16) & 0x1F
     if (op, sub3) == (0x19, 6) and size in {2, 3, 4}:
         return ["vfpu-interp-selftest:check_pspautotests_vdet"]
@@ -645,22 +705,12 @@ def _pspautotests_selftests(word: int, op: int, size: object) -> list[str]:
     return []
 
 
-#: The forms check_vfpu_wide_dot_measured replays (probe case vfpu-wide-dot-matrix,
-#: PSP-VFPU-WIDEDOT-001), as `_wide_dot_key` gives them. tools/test_vfpu_coverage_census.py
-#: checks the set against the words tools/vfpu_overlap_diff_gen.py builds for that check.
-WIDE_DOT_MEASURED_FORMS = frozenset({
-    (0x19, 1, 0, 0, 2), (0x19, 1, 0, 0, 4), (0x19, 4, 0, 0, 4),  # vdot.p, vdot.q, vhdp.q
-    (0x3C, 5, 0, 0, 3), (0x3C, 5, 0, 0, 4),  # vcrsp.t, vqmul.q
-    (0x3C, 3, 0, 0, 4), (0x3C, 3, 0, 0, 3), (0x3C, 0, 0, 0, 4),  # vtfm4.q, vhtfm4.q, vmmul.q
-    (0x3C, 7, 28, 6, 4), (0x3C, 7, 28, 3, 4), (0x3C, 7, 28, 7, 4),  # vmzero.q, vmidt.q, vmone.q
-    (0x3C, 7, 28, 0, 4), (0x3C, 7, 29, 4, 4),  # vmmov.q, vrot.q
-})
+@lru_cache(maxsize=1)
+def wide_dot_words() -> frozenset[int]:
+    """The words check_vfpu_wide_dot_measured replays (probe case vfpu-wide-dot-matrix, PSP-VFPU-WIDEDOT-001)."""
+    import vfpu_overlap_diff_gen
 
-
-def _wide_dot_key(word: int, op: int, size: object) -> tuple[int, int, int, int, object]:
-    sub3 = (word >> 23) & 7
-    matrix_misc = op == 0x3C and sub3 == 7
-    return (op, sub3, (word >> 21) & 0x1F if matrix_misc else 0, (word >> 16) & 0x1F if matrix_misc else 0, size)
+    return frozenset(word for _, word in vfpu_overlap_diff_gen.WIDE_DOT_WORDS)
 
 
 def _measured_selftests(word: int, op: int, size: object) -> list[str]:
@@ -690,9 +740,14 @@ def _measured_selftests(word: int, op: int, size: object) -> list[str]:
          and size in {1, 4})
             or (op, sub3, size) in {(0x18, 7, 1), (0x19, 2, 4)}):
         tests.append("vfpu-interp-selftest:check_vfpu_basic_arith_measured")
-    # The dot, cross, quaternion and matrix forms at their measured widths (PSP-VFPU-WIDEDOT-001).
-    if _wide_dot_key(word, op, size) in WIDE_DOT_MEASURED_FORMS:
+    # A form whose destination lies over an operand has a row of its own, so these three are
+    # credited by word, not by form and width.
+    if word in wide_dot_words():
         tests.append("vfpu-interp-selftest:check_vfpu_wide_dot_measured")
+    if word in REST_RECORDED_WORDS:
+        tests.append("vfpu-interp-selftest:check_vfpu_prefix_rest_measured")
+    if word in OVERLAP_RECORDED_WORDS:
+        tests.append("vfpu-interp-selftest:check_vfpu_overlap_cells_measured")
     # vcrs.t and vocp.s/.q (PSP-VFPU-WIDEROPS-001); vocp at .p/.t was not measured.
     if (op == 0x19 and sub3 == 5 and size == 3) or (
             op == 0x34 and (word >> 21) & 0x1F == 2 and (word >> 16) & 0x1F == 4 and size in {1, 4}):
@@ -730,7 +785,8 @@ def _measured_selftests(word: int, op: int, size: object) -> list[str]:
     return tests
 
 
-def _hardware_evidence(record: Record, vector_size: int | None) -> list[dict[str, str]]:
+def _hardware_evidence(record: Record, vector_size: int | None, words: set[int]) -> list[dict[str, str]]:
+    """The evidence of the census row that holds `words`; `record` is one of them."""
     word = int(record["word"])
     op = int(record["opcode"])
     evidence: list[dict[str, str]] = []
@@ -759,8 +815,6 @@ def _hardware_evidence(record: Record, vector_size: int | None) -> list[dict[str
             }
         )
     sub3 = (word >> 23) & 7
-    sub5 = (word >> 21) & 0x1F
-    which = (word >> 16) & 0xF
     if measured_triple and op == 0x19 and sub3 in {1, 4}:
         evidence.append(
             {
@@ -772,20 +826,12 @@ def _hardware_evidence(record: Record, vector_size: int | None) -> list[dict[str
                 ),
             }
         )
-    group_b_form = (
-        op == 0x19 and sub3 in {1, 2, 4, 5}
-    ) or (
-        op == 0x3C and (
-            sub3 == 4
-            or (sub3 == 7 and sub5 == 28 and which in {1, 2, 4, 5})
-        )
-    )
-    if measured_triple and group_b_form:
+    if words & set(OVERLAP_RECORDED_WORDS):
         evidence.append(
             {
                 "oracle_id": "issue-40-group-b",
                 "kind": "semantic",
-                "coverage": "measured vmscl and named source/destination overlap cells only",
+                "coverage": "the overlap cells among this row's words, without a prefix",
             }
         )
     # The issue #40 vmmul.t / vtfm3.t NaN cells (sNaN quieted to 0x7FC00001, inf*0 to 0x7FC00000) are
@@ -933,12 +979,9 @@ def _make_rows(records: list[Record]) -> list[Record]:
             if vector_size is not None
             else []
         )
-        hardware = _hardware_evidence(group[0], vector_size)
+        hardware = _hardware_evidence(group[0], vector_size, {int(record["word"]) for record in group})
         agreement = next(iter(agreements))
-        hardware_sensitive = (
-            agreement != "explicit-aot-direct-control"
-            and disposition not in REFUSED_DISPOSITIONS
-        )
+        hardware_sensitive = disposition not in REFUSED_DISPOSITIONS
         evidence_tier = _evidence_tier(disposition, differential, hardware)
         row: Record = {
             "form_id": form_id,
@@ -1128,7 +1171,7 @@ def render_markdown(census: Record) -> str:
         [
             "",
             "AOT/interpreter support-disposition agreement is a fail-closed gate. Unknown or unmodeled forms stop through the named issue #326 unimplemented boundary before the next guest instruction; semantic equivalence remains separate differential evidence.",
-            "The AOT-owned `vflush` control is listed explicitly and is not a fallback eligibility claim.",
+            "Both paths preserve prefixes across `vnop`, `vsync` and `vflush`.",
             "",
             "## Evidence",
             "",
@@ -1419,9 +1462,7 @@ def build_route_report(
     """Classify every VFPU word a route's AOT emits with the census decoders.
 
     A word fails the route when its census disposition is a named boundary:
-    the AOT raised Unsupported and/or the production interpreter answers
-    SR_VFPU_OTHER. AOT-owned direct controls (vflush) never reach the
-    interpreter and stay pass.
+    the AOT raised Unsupported or the interpreter refused the word or its address.
     """
     route_args = list(route_args)
     counts, emitted, stubbed = _route_words(Path(path), route_args)
@@ -1439,7 +1480,7 @@ def build_route_report(
         validate_agreement(records)
     for record in records:
         disposition = compatibility_disposition(record)
-        boundary = disposition in BOUNDARY_DISPOSITIONS
+        boundary = disposition in BOUNDARY_DISPOSITIONS or record["interpreter_kind"] == "access-refused"
         word = f"0x{int(record['word']):08x}"
         entries.append(
             {

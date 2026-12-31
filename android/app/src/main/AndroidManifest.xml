@@ -1,16 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
-<!-- No permissions: the app is offline (AGENTS.md section 5) and reads only its own files and
-     the documents the user picks. tools/test_android_build.py keeps it that way. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Online play is off by default. The :title process connects to the selected relay. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Settings > Updates' Install hands a downloaded and verified APK to the system installer,
+         which asks the player to confirm (AppUpdate.java, #5102). Android asks for this
+         permission only when the player presses Install. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Settings > Updates' Download asks first on a connection that may charge for data
+         (AppUpdate.connectionMayCharge, #5103). Granted at install; it never connects. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <uses-feature android:glEsVersion="0x00020000" />
     <!-- Vulkan 1.1 is required: the game presenter creates a Vulkan 1.1 instance and its shaders are
          SPIR-V 1.3, and outside Windows there is no other presenter (src/rt/gui.c), so without it a
-         game runs with no picture. The version is VkPhysicalDeviceProperties::apiVersion's
-         encoding: 1.1.0 is (1 << 22) | (1 << 12). No vulkan.level: every optional device feature
-         the presenter uses is probed first. -->
+         game the launcher starts stops before it runs (window-unavailable). The version is
+         VkPhysicalDeviceProperties::apiVersion's encoding: 1.1.0 is (1 << 22) | (1 << 12).
+         No vulkan.level: every optional device feature the presenter uses is probed first. -->
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000"
         android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -18,22 +26,53 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
+    <!-- A package build on the device (#5103): BuildService keeps it going with the screen off,
+         as a dataSync foreground service ("local file processing") holding a partial wake lock,
+         and shows its progress in a notification. Android 13 and later ask for notifications when
+         the first build starts; a refusal leaves the service running without one. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Local play, and Online play with a server on the home network (#5103): Android 17 blocks
+         TCP and UDP to the home network for an app that targets it until the user allows Nearby
+         devices. Asked at Turn on, Find rooms or Show room.
+         No NEARBY_WIFI_DEVICES and no location: Local play opens plain sockets by address and
+         uses IPv4 broadcast but no Wi-Fi API, scan or multicast. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
+    <!-- Lets the app read how the system's home screen is held (NakagawaHost.systemHomes, #5470):
+         a handheld whose home screen is fixed to one landscape keeps the player that way up. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
+
     <!-- NoActionBar: the activities draw only SDL's surface, so the default theme's title bar
          ("Nakagawa", about 270 px on a phone) would only cover the top of the player.
          appCategory="game": the system groups the app with games, and on Android 16 and later a
-         game keeps TitleActivity's landscape on a large screen (smallest width 600 dp or more),
+         game keeps its orientation request on a large screen (smallest width 600 dp or more),
          where the orientation of an app targeting API 36 or later is otherwise ignored
          (developer.android.com, Android 16 behavior changes, "Exceptions"). isGame is the older
          flag with the same meaning.
          hasFragileUserData: uninstalling asks whether to keep the app's data, which holds the
-         user's saves, settings and imported discs. -->
+         user's saves, settings and imported discs.
+         configChanges: Android restarts an activity for a change it does not list here, and a
+         restart ends the game in it without a save (#5573): the font size, bold text, and the
+         display size or a display of another density, touch screen or color mode (fontScale,
+         fontWeightAdjustment, density, touchscreen, colorMode) are listed with SDL's own.
+         banner: the 320 x 180 picture that stands for the app on Android TV's home screen (#3897). -->
     <application
         android:icon="@mipmap/ic_launcher"
+        android:banner="@drawable/tv_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:label="@string/app_name"
+        android:label="${appLabel}"
         android:description="@string/app_description"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:hasFragileUserData="true"
         android:hardwareAccelerated="true"
         android:appCategory="game"
@@ -45,31 +84,70 @@
         <meta-data android:name="android.game_mode_config"
             android:resource="@xml/game_mode_config" />
 
-        <!-- The launcher: the player UI, in the app's main process. -->
+        <!-- The launcher: the player UI, in the app's main process. Its one entry serves both home
+             screens: a phone's asks for LAUNCHER, Android TV's for LEANBACK_LAUNCHER (#3897). -->
         <activity
             android:name=".LauncherActivity"
-            android:label="@string/launcher_label"
+            android:theme="@style/LauncherStart"
+            android:screenOrientation="behind"
+            android:label="${launcherLabel}"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- PackageInstaller holds the explicit PendingIntent to this app-private receiver. -->
+        <receiver
+            android:name=".AppUpdate$StatusReceiver"
+            android:exported="false" />
 
         <!-- One title's runtime, in its own process, as the desktop runs one child process per
              title (src/core/nk_platform_posix.c, Android section). singleTask: a second start
              while a title runs brings that run to the front instead of starting another
-             runtime in the same process. Landscape, as the PSP's screen is. -->
+             runtime in the same process. Fixed handhelds keep their own rotation. -->
         <activity
             android:name=".TitleActivity"
+            android:theme="@style/TitleStart"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"
-            android:screenOrientation="sensorLandscape"
-            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:screenOrientation="fullUser"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true" />
+
+        <!-- The same activity for a handheld held one way up (TitleActivity.entry, #6103): Android
+             turns the screen to this entry's orientation before the game's process exists. The
+             launcher starts one of the three, the same one each time on a device. -->
+        <activity
+            android:name=".TitleActivity$Landscape"
+            android:theme="@style/TitleStart"
+            android:process=":title"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
+            android:preferMinimalPostProcessing="true" />
+        <activity
+            android:name=".TitleActivity$ReverseLandscape"
+            android:theme="@style/TitleStart"
+            android:process=":title"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="reverseLandscape"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
+            android:preferMinimalPostProcessing="true" />
+
+        <!-- Keeps a package build going while the screen is off (BuildService, #5103). In the
+             main process, whose child the build is. -->
+        <service
+            android:name=".BuildService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

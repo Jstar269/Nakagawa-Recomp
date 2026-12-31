@@ -200,8 +200,8 @@ def _decode_size_independent(word: int) -> int:
 #   - prefix/immediate category  (VPFXS/VPFXT/VPFXD/VIIM/VFIM via top byte & bit23)
 #
 # Baseline preserves exact accepted facts:
-#   total 2742, S718 P714 T661 Q649,
-#   0x18:144 0x19:204 0x1B:60 0x34:2020 0x37:182 0x3C:132, actual 0x3C/sub5=6,
+#   total 2743, S718 P714 T662 Q649,
+#   0x18:144 0x19:204 0x1B:60 0x34:2021 0x37:182 0x3C:132, actual 0x3C/sub5=6,
 #   vcrsp.t 0xF2808000, vqmul.q 0xF2808080.
 #
 # The table is intentionally verbose and hardcoded to kill:
@@ -210,13 +210,13 @@ def _decode_size_independent(word: int) -> int:
 #   drop family, drop Q, drop sub5, prefix/immediate substitution,
 #   VFPU4 denominator inflation, malformed injection.
 
-INTENDED_TOTAL = 2742
+INTENDED_TOTAL = 2743
 
 INTENDED_FAMILY_COUNTS: dict[int, int] = {
     0x18: 144,
     0x19: 204,
     0x1B: 60,
-    0x34: 2020,
+    0x34: 2021,
     0x37: 182,
     0x3C: 132,
 }
@@ -224,7 +224,7 @@ INTENDED_FAMILY_COUNTS: dict[int, int] = {
 INTENDED_SIZE_COUNTS: dict[int, int] = {
     1: 718,  # S
     2: 714,  # P
-    3: 661,  # T
+    3: 662,  # T
     4: 649,  # Q
 }
 
@@ -239,7 +239,7 @@ INTENDED_FAMILY_SUB_COUNTS: dict[int, dict[int, int]] = {
 # VFPU4 jump (5-bit at 25:21) -> count
 INTENDED_VFPU4_JUMP_COUNTS: dict[int, int] = {
     0: 480,
-    1: 100,
+    1: 101,
     2: 20,
     3: 240,
     16: 180,
@@ -260,7 +260,7 @@ INTENDED_VFPU4_JUMP_SIZE_COUNTS: dict[tuple[int, int], int] = {
     (18, 1): 45, (18, 2): 45, (18, 3): 45, (18, 4): 45,
     (19, 1): 45, (19, 2): 45, (19, 3): 45, (19, 4): 45,
     (20, 1): 45, (20, 2): 45, (20, 3): 45, (20, 4): 45,
-    (1, 1): 25, (1, 2): 25, (1, 3): 25, (1, 4): 25,
+    (1, 1): 25, (1, 2): 25, (1, 3): 26, (1, 4): 25,
     (2, 1): 5, (2, 2): 5, (2, 3): 5, (2, 4): 5,
 }
 
@@ -269,7 +269,7 @@ INTENDED_FAMILY_SIZE_COUNTS: dict[int, dict[int, int]] = {
     0x18: {1: 36, 2: 36, 3: 36, 4: 36},
     0x19: {1: 48, 2: 48, 3: 60, 4: 48},
     0x1B: {1: 15, 2: 15, 3: 15, 4: 15},
-    0x34: {1: 505, 2: 505, 3: 505, 4: 505},
+    0x34: {1: 505, 2: 505, 3: 506, 4: 505},
     0x37: {1: 114, 2: 68, 3: 0, 4: 0},
     0x3C: {1: 0, 2: 42, 3: 45, 4: 45},
 }
@@ -485,6 +485,9 @@ def _iter_vfpu4() -> Iterator[int]:
             vd = (vs + 4) & 0x7F
             yield _encode_vfpu4(1, 27, vs, vd, size)
 
+    # vus2i.t (jump=1, idx7=26): the one recorded triple word (PSP-VFPU-RESERVED-001)
+    yield _encode_vfpu4(1, 26, 0, 8, 2)
+
     # vi2uc/vi2c/vi2us/vi2s (jump=1, idx7=28-31)
     for idx7 in (28, 29, 30, 31):
         for size in sizes:
@@ -681,7 +684,7 @@ def iter_synthetic_corpus_raw() -> Iterator[int]:
     """Yield every intended positive word before deduplication/sorting.
 
     This is the raw census: each _iter_* is yielded in order without set
-    deduplication.  Tests assert raw == unique == 2742, so a mutation where
+    deduplication.  Tests assert raw == unique == 2743, so a mutation where
     two independent generator paths collapse onto the same word is caught as an
     explicit collision, not merely as a final total drop.  This helper must
     NOT introduce production filtering; it is purely the concatenation of the

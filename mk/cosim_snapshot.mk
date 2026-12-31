@@ -33,7 +33,9 @@ COSIM_BASE_ADDR  := 0x08900000
 # and direct production-helper translation units.
 COSIM_INTERP_SRC ?= src/rt/guest_interp.c
 COSIM_FP_CONVERT_PRELUDE ?=
-COSIM_FP_CONVERT_PRELUDE_FLAG = $(if $(strip $(COSIM_FP_CONVERT_PRELUDE)),-include "$(COSIM_FP_CONVERT_PRELUDE)",)
+# The prelude includes system headers before sr_coro.c can ask them for pthread_getattr_np, so
+# the request comes with it. GCC 13 only warned about the call; Clang refuses it (#317).
+COSIM_FP_CONVERT_PRELUDE_FLAG = $(if $(strip $(COSIM_FP_CONVERT_PRELUDE)),-D_GNU_SOURCE -include "$(COSIM_FP_CONVERT_PRELUDE)",)
 COSIM_FPU_REFERENCE_SRC ?= tests/fixtures/cosim/fpu_reference.c
 COSIM_CODEGEN_ARGS ?= --stack-census
 COSIM_LDFLAGS ?= $(filter -fuse-ld=lld,$(LDFLAGS))
@@ -223,7 +225,7 @@ snapshot-selftest-run: $(GENERIC_TITLE_CONFIG_HEADER) $(CHUNK_OBJS) $(LIBRARY_OB
 # rs differs from rt. Between the two, the public harness must refuse malformed plans (a
 # base register outside the register file, a scratch window outside guest RAM) as input
 # errors. FORM_SWEEP_STATES and FORM_SWEEP_CAP size a deeper run
-# (`form-sweep-deep`); the pull request defaults are small and the seed is fixed.
+# (`form-sweep-deep`); the defaults are small enough for the nightly CI run and the seed is fixed.
 FORM_SWEEP_SEED   ?= 1844
 FORM_SWEEP_CAP    ?= 40
 FORM_SWEEP_STATES ?= 64

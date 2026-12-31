@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -154,7 +155,7 @@ class TestPackageNotices(unittest.TestCase):
             fake_repo = Path(temp)
             for tree in ("third_party", "src/rt/xr", "src/rt/atrac3p", "src/rt/minimp3", "src/rt/h264_ffmpeg_sub"):
                 shutil.copytree(ROOT / tree, fake_repo / tree)
-            (fake_repo / "assets").mkdir()
+            shutil.copytree(ROOT / "assets/fonts/ui", fake_repo / "assets/fonts/ui", ignore=shutil.ignore_patterns("*.ttf"))
             shutil.copy2(ROOT / "assets" / "third_party_components.json", fake_repo / "assets" / "third_party_components.json")
             shutil.copy2(ROOT / "LICENSE", fake_repo / "LICENSE")
             shutil.copy2(ROOT / "Makefile", fake_repo / "Makefile")
@@ -550,6 +551,124 @@ class TestPackageNotices(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_TEXT_MISSING")
         self.assertIn("LICENSE_TEXT_DRIFT", str(ctx.exception))
 
+    def _run_notices(self, toolchain_root: Path, *, local_build: bool) -> tuple[int, str, str]:
+        """The command tools/copy_build_assets.ps1 runs, with or without what the Make targets set."""
+        stdout, stderr = StringIO(), StringIO()
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(package_notices, "resolve_toolchain_root", return_value=toolchain_root), \
+                mock.patch.object(package_notices, "get_binary_imports", return_value=[]), \
+                mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            os.environ.pop(package_notices.LOCAL_BUILD_ENV, None)
+            if local_build:
+                os.environ[package_notices.LOCAL_BUILD_ENV] = "1"
+            status = package_notices.main([str(self.pkg_dir)])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_local_build_carries_the_licence_text_of_its_own_sdl3(self) -> None:
+        """#5710: SDL3's licence names the year. A build with an MSYS2 from another year finishes
+        and carries that text; the release staging still refuses it."""
+        text = package_notices.load_component_inventory()["native"]["dlls"]["sdl3.dll"]["license_texts"][0]
+        recorded = (ROOT / text["file"]).read_text(encoding="utf-8")
+        older = re.sub(r"1997-\d{4}", "1997-2025", recorded)
+        self.assertNotEqual(older, recorded)
+        (self.pkg_dir / "SDL3.dll").write_bytes(b"MZ\0\0sdl")
+        with tempfile.TemporaryDirectory() as tmp:
+            toolchain_root = Path(tmp) / "ucrt64"
+            installed = toolchain_root / text["toolchain_license_rel"]
+            installed.parent.mkdir(parents=True)
+            installed.write_text(older, encoding="utf-8", newline="\n")
+
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=False)
+            self.assertEqual(status, 2)
+            self.assertIn("LICENSE_TEXT_DRIFT", stderr)
+            self.assertFalse((self.pkg_dir / "THIRD_PARTY_NOTICES").exists())
+
+            status, stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual((status, stderr), (0, ""))
+            self.assertIn("LICENSE_TEXT_LOCAL: SDL3", stdout)
+            notices = self.pkg_dir / "THIRD_PARTY_NOTICES"
+            self.assertEqual((notices / "SDL3.txt").read_text(encoding="utf-8").strip(), older.strip())
+            self.assertIn("1997-2025", (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8"))
+            # The texts only the source tree has stay beside it.
+            self.assertTrue((notices / "SDL3-hidapi-LICENSE.txt").is_file())
+
+            # An empty file is no licence text.
+            installed.write_text("\n", encoding="utf-8")
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual(status, 2)
+            self.assertIn("LICENSE_TEXT_DRIFT", stderr)
+
+    def test_a_local_build_takes_the_licence_of_a_library_msys2_added(self) -> None:
+        """#5710: an MSYS2 update can add a library to SDL3_ttf that has no record yet. Only a
+        local build, and only a file its own MSYS2 package installed, takes that package's texts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            toolchain_root = Path(tmp) / "ucrt64"
+            (toolchain_root / "bin").mkdir(parents=True)
+            (toolchain_root / "bin" / "libnewshape-1.dll").write_bytes(b"MZ\0\0new")
+            licences = toolchain_root / "share" / "licenses" / "newshape"
+            licences.mkdir(parents=True)
+            (licences / "COPYING").write_text("Newshape licence", encoding="utf-8")
+            (licences / "AUTHORS").write_text("Newshape authors", encoding="utf-8")
+            (licences / "lib").mkdir()
+            (licences / "lib" / "AUTHORS").write_text("Newshape library authors", encoding="utf-8")
+            entry = Path(tmp) / "var/lib/pacman/local/mingw-w64-ucrt-x86_64-newshape-2.1-1"
+            entry.mkdir(parents=True)
+            (entry / "desc").write_text(
+                "%NAME%\nmingw-w64-ucrt-x86_64-newshape\n\n%VERSION%\n2.1-1\n\n"
+                "%URL%\nhttp://newshape.example/\n\n%LICENSE%\nspdx:LGPL-2.1-or-later\ncustom\n",
+                encoding="utf-8")
+            (entry / "files").write_text(
+                "%FILES%\nucrt64/\nucrt64/bin/\nucrt64/bin/libnewshape-1.dll\nucrt64/share/licenses/newshape/\n"
+                "ucrt64/share/licenses/newshape/COPYING\nucrt64/share/licenses/newshape/AUTHORS\n"
+                "ucrt64/share/licenses/newshape/lib/\nucrt64/share/licenses/newshape/lib/AUTHORS\n",
+                encoding="utf-8")
+            packaged = self.pkg_dir / "libnewshape-1.dll"
+            packaged.write_bytes(b"MZ\0\0new")
+
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=False)
+            self.assertEqual(status, 2)
+            self.assertIn("lacks a license record", stderr)
+
+            status, stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual((status, stderr), (0, ""))
+            self.assertIn("LICENSE_RECORD_LOCAL: libnewshape-1.dll", stdout)
+            index = json.loads((self.pkg_dir / "THIRD_PARTY_NOTICES" / "index.json").read_text(encoding="utf-8"))
+            component = next(c for c in index["components"] if c.get("binary") == "libnewshape-1.dll")
+            self.assertEqual(component["spdx_id"], "(LGPL-2.1-or-later) AND (LicenseRef-MSYS2-custom)")
+            self.assertEqual(component["msys2_package_version"], "2.1-1")
+            self.assertEqual(component["upstream_origin"],
+                             "https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-newshape")
+            combined = (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+            self.assertIn("Newshape licence", combined)
+            self.assertIn("Newshape authors", combined)
+            self.assertIn("Newshape library authors", combined)
+
+            packaged.write_bytes(b"MZ\0\0another file of that name")
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual(status, 2)
+            self.assertIn("lacks a license record", stderr)
+
+    def test_only_the_builds_for_this_computer_ask_for_local_licence_texts(self) -> None:
+        """#5710: the player, its UI test and the package compile set it; the release staging runs
+        its tools straight from the workflow, which must not."""
+        makefile = read_makefile(ROOT)
+        for target in ("player", "$(PLAYER_UI_TEST_EXE)", "compile"):
+            with self.subTest(target=target):
+                line = f"\n{target}: export {package_notices.LOCAL_BUILD_ENV} := 1\n"
+                self.assertTrue(line in makefile, f"missing from the Makefile: {line.strip()}")
+        for workflow in (ROOT / ".github" / "workflows").glob("*.yml"):
+            with self.subTest(workflow=workflow.name):
+                self.assertNotIn(package_notices.LOCAL_BUILD_ENV, workflow.read_text(encoding="utf-8"))
+
+    def test_binary_import_scan_reads_a_program_linked_by_gnu_ld(self) -> None:
+        """Its import directory is as long as the import section, not a multiple of 20 bytes, and the scan
+        refused such a file when no objdump was there: 118 of the 139 programs and DLLs of the build tools."""
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+                package_notices.shutil, "which", return_value=None):
+            program = Path(temp) / "gcc.exe"
+            program.write_bytes(synthetic_pe("libgcc_s_seh-1.dll", "KERNEL32.dll"))
+            self.assertEqual(package_notices.get_binary_imports(program), ["KERNEL32.dll", "libgcc_s_seh-1.dll"])
+
     def test_binary_import_scan_refuses_unparsable_pe_but_accepts_no_import_pe(self) -> None:
         invalid = {
             "non-PE bytes": b"synthetic non-PE executable",
@@ -713,6 +832,22 @@ class TestPackageNotices(unittest.TestCase):
         self.assertIn("unknown (built without git metadata)", clean)
         self.assertNotIn("Tag:", clean)
         self.assertNotIn("local changes", clean)
+
+    def test_source_reference_names_a_version_tag_and_never_the_moving_nightly(self) -> None:
+        # `nightly` moves every night (#5104): a package that named it would soon point at other source.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def git(*arguments: str) -> None:
+                subprocess.run(["git", "-C", temporary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgsign=false", *arguments], check=True, capture_output=True)
+
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "test")
+            for tag, named in (("nightly", None), ("v9.8.7", "v9.8.7")):
+                with self.subTest(tag=tag):
+                    git("update-ref", f"refs/tags/{tag}", "HEAD")
+                    self.assertEqual(package_notices.source_reference(root)["tag"], named)
 
     def test_package_licence_statements_name_the_gpl3_only_parts(self) -> None:
         """The project-output row and the package texts do not call the whole package
@@ -1000,6 +1135,28 @@ class TestPackageNotices(unittest.TestCase):
 
 
 
+def synthetic_pe(*imports: str) -> bytes:
+    """A minimal PE32+ image that imports the named DLLs, a stand-in for a program or a DLL of the build tools.
+    Its import directory is as long as the whole import section, the way GNU ld records it."""
+    rva, raw = 0x1000, 0x200
+    descriptors, names = b"", b""
+    for name in imports:
+        descriptors += struct.pack("<IIIII", 1, 0, 0, rva + 20 * (len(imports) + 1) + len(names), 1)
+        names += name.encode("ascii") + b"\0"
+    section = descriptors + bytes(20) + names + b"lookup tables"
+    image = bytearray(raw)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 64)
+    image[64:68] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", image, 68, 0x8664, 1, 0, 0, 0, 240, 0x22)
+    struct.pack_into("<H", image, 88, 0x20B)
+    struct.pack_into("<I", image, 88 + 108, 16)
+    if imports:
+        struct.pack_into("<II", image, 88 + 112 + 8, rva, len(section))
+    struct.pack_into("<8sIIII", image, 88 + 240, b".idata", len(section), rva, len(section), raw)
+    return bytes(image) + section
+
+
 def _no_import_pe() -> bytes:
     """A minimal PE image with an empty import table: a synthetic stand-in for a DLL."""
     image = bytearray(88 + 224)
@@ -1039,7 +1196,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
             ".BUILDINFO": b"format = 2\n",
             ".MTREE": b"synthetic mtree\n",
             f"ucrt64/bin/{self.DLL}": self.dll_bytes,
-            "ucrt64/bin/gcc.exe": b"synthetic gcc stand-in\n",
+            "ucrt64/bin/gcc.exe": synthetic_pe(self.DLL),
         }
         # The package's licence files, with the recorded text the drift check expects.
         record = package_notices.load_component_inventory()["native"]["dlls"][self.DLL]
@@ -1179,14 +1336,14 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         for field, value in (("version", "1.18-1"), ("name", "mingw-w64-ucrt-x86_64-zlib")):
             with self.subTest(field=field):
                 bundle = self.stage_bundle()
-                verify_bundle(self.manifest, bundle)
+                verify_bundle(self.manifest, bundle, required_files=())
 
                 def change(installed, field=field, value=value):
                     installed[self.PACKAGE]["package"][field] = value
 
                 self.edit_record(bundle, change)
                 with self.assertRaises(PrerequisiteFetchError) as ctx:
-                    verify_bundle(self.manifest, bundle)
+                    verify_bundle(self.manifest, bundle, required_files=())
                 self.assertIn(f"the package record of {self.PACKAGE} does not name the pinned package",
                               str(ctx.exception))
 
@@ -1230,7 +1387,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         record_path.write_text(json.dumps(record), encoding="utf-8")
 
         with self.assertRaises(PrerequisiteFetchError) as ctx:
-            verify_bundle(self.manifest, bundle)
+            verify_bundle(self.manifest, bundle, required_files=())
         self.assertIn(f"msys64/ucrt64/bin/{self.DLL} is not the DLL {self.PACKAGE} installed",
                       str(ctx.exception))
 
@@ -1499,6 +1656,171 @@ class LinuxPackageNoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(PackageRouteError, r"PROJECT_OUTPUT_IS_THIRD_PARTY: libSDL3\.so\.0 named"):
             package_notices.generate_package_notices(
                 self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libSDL3.so.0",))
+
+
+#: One staging step in a process of its own, as each launcher's build runs it, with made-up DLLs
+#: and with stops at chosen places so that two steps meet in the worst order every time.
+_STAGING_STEP = '''
+import sys
+import time
+from pathlib import Path
+
+tools, package, dlls, marks, role = sys.argv[1:]
+sys.path.insert(0, tools)
+import package_notices
+import stage_runtime_dlls
+
+GRAPH = {"SDL3_ttf.dll": ["SDL3.dll", "libfreetype-6.dll"], "libfreetype-6.dll": ["zlib1.dll"]}
+
+
+def mark(name):
+    (Path(marks) / name).touch()
+
+
+def wait_for(names, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if any((Path(marks) / name).exists() for name in names):
+            return
+        time.sleep(0.01)
+
+
+move = Path.rename
+
+
+def stop_between(self, target):
+    """The first step stops after the old notices are away and before its own are there."""
+    if Path(target).name == "THIRD_PARTY_NOTICES" and Path(target).parent.name == "package":
+        mark("between")
+        if role == "killed":
+            time.sleep(600)
+        wait_for(["second-waits", "second-ended"], 120)
+        # A lock that locks nothing lets the second step end now.
+        wait_for(["second-ended"], 1)
+    return move(self, target)
+
+
+if role in ("first", "killed"):
+    Path.rename = stop_between
+if role == "second":
+    wait_for(["between"], 120)
+    lock = getattr(package_notices, "_sole_writer", None)
+    if lock is not None:
+        def told(folder):
+            mark("second-waits")
+            return lock(folder)
+        package_notices._sole_writer = told
+try:
+    stage_runtime_dlls.stage_runtime_dlls(
+        Path(package), search_dirs=[Path(dlls)], env={}, imports_of=lambda path: GRAPH.get(path.name, []),
+        is_system=lambda name: False, toolchain_root=Path(dlls) / "missing-toolchain",
+        include_ui_fonts=True, refresh=True)
+finally:
+    mark(f"{role}-ended")
+'''
+
+
+class TwoStagingStepsTests(unittest.TestCase):
+    """#6229: the normal launcher and the one for the tests are staged into one folder, by one make
+    call or by two builds in two windows, and each step replaces the same notices."""
+
+    DLLS = ("SDL3.dll", "SDL3_ttf.dll", "libfreetype-6.dll", "zlib1.dll")
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.tmp = Path(tmpdir.name).resolve()
+        self.dlls = self.tmp / "dlls"
+        self.dlls.mkdir()
+        for name in self.DLLS:
+            (self.dlls / name).write_bytes(b"MZ\0\0synthetic-" + name.encode() * 50_000)
+
+    def _folder(self, name: str) -> Path:
+        package = self.tmp / name / "package"
+        package.mkdir(parents=True)
+        for launcher in ("nakagawa_player.exe", "nakagawa_player_ui_test.exe"):
+            (package / launcher).write_bytes(b"MZ\0\0synthetic launcher")
+        return package
+
+    def _start(self, package: str | Path, marks: Path, role: str) -> subprocess.Popen[str]:
+        marks.mkdir(exist_ok=True)
+        step = subprocess.Popen(
+            [sys.executable, "-B", "-c", _STAGING_STEP, str(ROOT / "tools"), str(package), str(self.dlls),
+             str(marks), role],
+            cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace")
+
+        def stop() -> None:
+            if step.poll() is None:
+                step.kill()
+            if step.stdout is not None and not step.stdout.closed:
+                step.communicate()
+
+        self.addCleanup(stop)
+        return step
+
+    def _ends_well(self, step: subprocess.Popen[str], what: str) -> None:
+        output, _ = step.communicate(timeout=300)
+        self.assertEqual(step.returncode, 0, f"{what} failed:\n{output}")
+
+    def _wait_for(self, mark: Path, step: subprocess.Popen[str]) -> None:
+        end = time.monotonic() + 120
+        while not mark.exists():
+            if step.poll() is not None:
+                self.fail(f"the step ended and never came to {mark.name!r}:\n{step.communicate()[0]}")
+            if time.monotonic() > end:
+                self.fail(f"the step did not come to {mark.name!r} in two minutes")
+            time.sleep(0.01)
+
+    def _tree(self, package: Path) -> dict[str, str]:
+        return {path.relative_to(package).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in self.tmp.rglob("*") if path.is_relative_to(package) and path.is_file()}
+
+    def _alone(self) -> dict[str, str]:
+        """Every file that one step on its own leaves."""
+        package = self._folder("alone")
+        self._ends_well(self._start(package, self.tmp / "marks-alone", "alone"), "one step alone")
+        tree = self._tree(package)
+        for name in (*self.DLLS, "THIRD_PARTY_NOTICES/index.json", "THIRD_PARTY_NOTICES.txt", "SOURCE.txt",
+                     "RELINK.md", *package_notices.PROJECT_NOTICE_FILES):
+            self.assertIn(name, tree)
+        return tree
+
+    def test_two_steps_on_one_folder_both_end_well(self) -> None:
+        alone = self._alone()
+        package = self._folder("shared")
+        # The first round starts without notices, the others replace the ones of the round before.
+        for number in range(3):
+            with self.subTest(round=number):
+                marks = self.tmp / f"marks-{number}"
+                first = self._start(package, marks, "first")
+                # Make names the folder relative to its own; another window can name it in full.
+                second = self._start(Path("shared") / "package", marks, "second")
+                self._ends_well(first, "the first step")
+                self._ends_well(second, "the second step")
+                self.assertEqual(self._tree(package), alone)
+
+    def test_a_killed_step_blocks_no_other(self) -> None:
+        alone = self._alone()
+        package = self._folder("shared")
+        marks = self.tmp / "marks"
+        killed = self._start(package, marks, "killed")
+        self._wait_for(marks / "between", killed)
+
+        elsewhere = self._folder("elsewhere")
+        self._ends_well(self._start(elsewhere, self.tmp / "marks-elsewhere", "alone"),
+                        "a step on another folder")
+        self.assertEqual(self._tree(elsewhere), alone)
+
+        second = self._start(package, marks, "second")
+        self._wait_for(marks / "second-waits", second)
+        killed.kill()
+        killed.wait(timeout=60)
+        self._ends_well(second, "the step that waited for the killed one")
+        # The killed step can't take its own unfinished copy away.
+        left = {name: digest for name, digest in self._tree(package).items()
+                if not name.startswith(".package-notices-")}
+        self.assertEqual(left, alone)
 
 
 if __name__ == "__main__":

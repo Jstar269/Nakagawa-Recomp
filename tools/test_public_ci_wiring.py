@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -19,10 +20,11 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from types import ModuleType
-from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
-from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
+from collections.abc import Callable, Mapping, Sequence
 from unittest import mock
 from xml.etree import ElementTree
 
@@ -39,7 +41,9 @@ import mypy_baseline  # noqa: E402
 import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+from nk_core.git_isolation import isolated_git_env, run_git  # noqa: E402
 from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
+import test_native_core_build  # noqa: E402
 
 
 _T = TypeVar("_T")
@@ -110,8 +114,51 @@ class RequiredNarrowingTests(unittest.TestCase):
             _required_dict({1: "value"}, "expected a string-keyed dictionary")
 
 
-# The private backends the retired PUBLIC_SAFE=0 mode compiled. No build file may name them.
-RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/pgd.c", "src/rt/iso.c", "src/rt/audio.c"})
+# The private backends the retired PUBLIC_SAFE=0 mode compiled, whose names stay reserved. No build
+# file may name them. That mode's fourth backend was src/rt/pgd.c: the public disc PGD reader has
+# that name since 2026-12-17, and PgdReaderPathTests holds the path to that reader instead.
+RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/iso.c", "src/rt/audio.c"})
+
+PGD_READER = "src/rt/pgd.c"
+# Every other path of the retired private PGD and PGF backends. The profile still excludes each.
+RETIRED_PRIVATE_PATHS = RETIRED_PRIVATE_BACKENDS | {
+    "src/rt/pgd.h", "src/rt/pgf.h", "tools/pgd_decrypt.py", "tools/pgd_e2e_harness.c",
+    "tools/pgd_test_keys.py", "tools/test_pgd_c.py", "tools/test_pgd_decrypt.py",
+    "tools/test_pgd_hardening.py", "tools/test_pgd_malformed.py",
+}
+# What assets/release_manifest.json recorded for the private backend while it excluded the path.
+RETIRED_PRIVATE_PGD_SHA256 = "95d61eeaa69ffbf2690eafafc369a68036c01b58f4c072e42e94b855caa4270a"
+
+
+def _pgd_reader_problems(source: bytes, pin: str) -> list[str]:
+    """Why ``source`` is not the admitted disc PGD reader; empty when it is.
+
+    ``pin`` is the SHA-256 the release manifest records for src/rt/pgd.c. The other checks hold
+    what the reader is whatever its bytes: it is built on the public amctrl subset, takes the key
+    from the game and never from a file or the environment, and needs no pgd.h. They still fail
+    for another file after a pin was updated without looking.
+    """
+    problems: list[str] = []
+    digest = hashlib.sha256(source).hexdigest()
+    if digest == RETIRED_PRIVATE_PGD_SHA256:
+        problems.append("it is the retired private backend, byte for byte")
+    if digest != pin.lower():
+        problems.append(f"its SHA-256 {digest} is not the one assets/release_manifest.json pins")
+    text = source.decode("utf-8", errors="replace")
+    includes = set(re.findall(r'(?m)^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', text))
+    for header in ("pgd_api.h", "nk_psp_amctrl.h"):
+        if header not in includes:
+            problems.append(f'it does not include "{header}"')
+    if "pgd.h" in {name.rsplit("/", 1)[-1] for name in includes}:
+        problems.append('it includes "pgd.h", the retired private backend\'s header')
+    for word in ("getenv", "fopen", "SR_PGD_KEYS"):
+        if re.search(rf"\b{word}\b", text):
+            problems.append(f"it names {word}: the reader takes the key from the game, never from a file")
+    head = text[:text.find("*/")] if "*/" in text else ""
+    for marker in ("SPDX-License-Identifier: GPL-3.0-or-later", "PPSSPP", "src/core/PROVENANCE.md"):
+        if marker not in head:
+            problems.append(f"its header comment does not name {marker}")
+    return problems
 
 
 def _makefile_backend_block(makefile: str) -> str:
@@ -152,6 +199,13 @@ def _cmake_sources_and_definitions() -> tuple[dict[str, set[str]], dict[str, set
     return sources, definitions
 
 
+def _pinned_cmake() -> str:
+    """The one exact CMake release in the hash-locked Python requirements."""
+    lock = (ROOT / "tools/requirements-lock.txt").read_text(encoding="utf-8")
+    version, = re.findall(r"(?m)^cmake==(\d+\.\d+\.\d+) \\$", lock)
+    return str(version)
+
+
 class PublicCiWiringTests(unittest.TestCase):
     def test_every_classifier_output_a_job_reads_is_declared_and_emitted(self) -> None:
         """#3458 review M3: a job reading a classifier output the classify job no longer
@@ -189,9 +243,9 @@ class PublicCiWiringTests(unittest.TestCase):
             "tools/test_enhancement_package.py",
             "tools/mypy_baseline.py",
         )
-        self.assertEqual(mypy_baseline.MYPY_VERSION, "2.4.1")
+        self.assertEqual(mypy_baseline.MYPY_VERSION, "2.5.0")
         self.assertEqual(mypy_baseline.CLEAN_SCOPE_FILES, expected)
-        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                 mock.patch.object(
                     mypy_baseline.subprocess,
                     "run",
@@ -209,7 +263,7 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_mypy_clean_scope_rejects_any_reported_error(self) -> None:
         diagnostic = "tools/hle_manifest.py:7: error: invalid fixture [misc]\n"
         completed = subprocess.CompletedProcess([], 1, stdout=diagnostic, stderr="")
-        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                 mock.patch.object(mypy_baseline.subprocess, "run", return_value=completed), \
                 contextlib.redirect_stderr(io.StringIO()) as captured:
             result = mypy_baseline.main(["--scope", "issue-1391"])
@@ -222,7 +276,7 @@ class PublicCiWiringTests(unittest.TestCase):
             with mock.patch.object(mypy_baseline, "BASELINE", baseline_path):
                 mypy_baseline._write_baseline({})
                 self.assertEqual(mypy_baseline._read_baseline(), ({}, 0))
-                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                         mock.patch.object(
                             mypy_baseline.subprocess,
                             "run",
@@ -231,7 +285,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     self.assertEqual(mypy_baseline.main([]), 0)
 
                 diagnostic = "tools/new_tool.py:1: error: unexpected regression [misc]\n"
-                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                         mock.patch.object(
                             mypy_baseline.subprocess,
                             "run",
@@ -249,7 +303,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIsNotNone(step, "python_tools must enforce the tracked mypy baseline")
         assert step is not None
         text = "\n".join(step)
-        self.assertIn("mypy==2.4.1", text)
+        self.assertIn("mypy==2.5.0", text)
         self.assertIn("--require-hashes", text)
         self.assertIn("python tools/mypy_baseline.py --scope issue-1391", text)
         self.assertIn("python tools/mypy_baseline.py", text)
@@ -408,6 +462,29 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("SOURCE_DATE_EPOCH", verify_text)
         self.assertNotIn("LOCALAPPDATA:", verify_text)
 
+    def test_windows_installer_starts_the_installed_player(self) -> None:
+        # #5733: --start-disc is what makes verify_installer.py start the installed player, and the
+        # disc must be there first. A renamed path or a dropped option would leave it unstarted.
+        job = _ci_job_blocks()["windows_installer"]
+        disc_name, verify_name = ("Write the synthetic disc for the installed player",
+                                  "Build, verify, and compare the installer")
+        disc = "\n".join(_required(_ci_step(job, disc_name), f"{disc_name!r} is missing"))
+        verify = "\n".join(_required(_ci_step(job, verify_name), f"{verify_name!r} is missing"))
+        self.assertLess(_ci_step_index(job, disc_name), _ci_step_index(job, verify_name))
+        self.assertIn("showcase.py stage-iso --out-dir (Join-Path $env:RUNNER_TEMP 'installed-player-disc')", disc)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", disc)
+        self.assertIn("$startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\\TEST00007.iso'", verify)
+        # The tool's exit code alone would stay 0 if it stopped starting the player, so the step also needs
+        # the last start's name (tools/test_installer.py holds the names) in what the tool printed.
+        self.assertRegex(_uncommented(verify), re.compile(
+            r"""^ +python tools/verify_installer\.py .* --start-disc \$startDisc \| Tee-Object -Variable verified
+ +if \(\$LASTEXITCODE -ne 0\) \{ throw '[^']+' \}
+ +if \(-not \(\$verified -like '\*"refused without SDL3\.dll"\*'\)\) \{ throw '[^']+' \}$""", re.M))
+        for name in (disc_name, verify_name):
+            fields = _step_fields(_named_step("\n".join(job), name))
+            self.assertNotIn("if", fields)
+            self.assertNotIn("continue-on-error", fields)
+
     def test_showcase_guest_build_uses_pspdev_compiler(self) -> None:
         demo = {"id": "synthetic-test", "folder": "ge_scene", "target": "fixture_app"}
         with tempfile.TemporaryDirectory(prefix="showcase_cc_") as tmp:
@@ -461,6 +538,19 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("$(RT_GE_O): src/rt/ge.c", makefile)
         self.assertIn("$(CC) $(GE_CFLAGS)", makefile)
 
+    def test_the_virtual_screen_never_resets_between_two_programs(self) -> None:
+        """Xvfb resets when its last client leaves and refuses one that arrives meanwhile (#6026).
+
+        The GPU steps start several short programs on one screen, so "x11 not available" failed
+        two batches. With -noreset the screen stays as it is.
+        """
+        lines = [line.strip() for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                 for line in path.read_text(encoding="utf-8").splitlines() if "xvfb-run " in line]
+        self.assertGreaterEqual(len(lines), 12)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r'-s "[^"]* -noreset[ "]')
+
     def test_gpu_coherence_selftest_runs_on_lavapipe_in_linux_ci(self) -> None:
         """ge_gpu.c's coherence selftest ran on no hosted job, so a #1481 regression went unseen.
 
@@ -477,7 +567,7 @@ class PublicCiWiringTests(unittest.TestCase):
         text = "\n".join(step)
         self.assertIn("set -euo pipefail", text)
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         # The VRAM viewer identity test (#314) needs the same device and window, so it runs in
         # this step, after the coherence selftest.
         self.assertRegex(text, r"(?m)^\s+make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 "
@@ -543,6 +633,55 @@ class PublicCiWiringTests(unittest.TestCase):
                 self.assertNotIn("blend cases against the software GE, where an exit 77 skip also fails", text)
                 for named in ("gpu-timestamps", "interlock", "ge-first-bad-draw-selftest"):
                     self.assertIn(named, text)
+
+    def test_gpu_coherence_step_fails_unless_the_submit_batch_twin_leg_passes(self) -> None:
+        """#3993: the --twin native --scale 4 submit-batch leg prints a SKIP line and exits 0 when the device
+        refuses the host twin (or the twin is not running), and then checks none of the twin's passes. The
+        step failed only on a dst-read mutant's SKIP, so on such a device it stayed green. Hosted lavapipe
+        provides the twin, so the step now requires the leg's own PASS line, which the selftest prints
+        only after the twin recorded ops in the case; failing on the SKIP sentence alone would pass a log
+        with no twin line at all (review of #5210). The step runs here with the make run replaced by a
+        log of each kind."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _named_step("\n".join(_ci_job_blocks()["native_tools"]), "Run GPU coherence selftest on lavapipe")
+        # xvfb-run stands for the whole make run: it prints the log the case names.
+        script = 'xvfb-run() { cat "$NK_TEST_MAKE_LOG"; }\n' + _step_script(step)
+        twin_pass = "gpu coherence selftest: PASS submit-batch twin=on twin_ops=201 scale=4\n"
+        # The SKIP kinds the recipe passes with status 0 and the step keeps green (docs/CI.md).
+        passed = ("SKIP gpu-coherence-selftest gpu-timestamps (exit 77: the GE queue has no timestamp queries)\n"
+                  "gpu coherence selftest: SKIP gpu-timestamps (the GE queue has no timestamp queries)\n")
+        refused = ("gpu coherence selftest: SKIP submit-batch: the host twin was requested (SR_GPU_TWIN_COLOR=native) "
+                   "but this device refused it; the twin's passes are not checked\n")
+        not_running = refused.replace("this device refused it", "it is not running")
+        cases = {
+            "the twin leg ran": (twin_pass + passed, 0, ""),
+            "the device refused the twin": (refused + passed, 1, "the submit-batch twin leg skipped on lavapipe"),
+            "the twin is not running": (not_running, 1, "the submit-batch twin leg skipped on lavapipe"),
+            "a dst-read mutant skipped": (twin_pass + "dst-read mutant 4: SKIP (exit 77)\n", 1,
+                                          "its kill was not proven"),
+            "no twin line at all": (passed, 1, "no submit-batch PASS line with the host twin on"),
+            "the twin recorded no op": (twin_pass.replace("twin_ops=201", "twin_ops=0") + passed, 1,
+                                        "no submit-batch PASS line with the host twin on"),
+            "the twin ran at another scale": (twin_pass.replace("scale=4", "scale=1") + passed, 1,
+                                              "no submit-batch PASS line with the host twin on"),
+            "the line is not at the start": ("make: " + twin_pass + passed, 1,
+                                             "no submit-batch PASS line with the host twin on"),
+        }
+        # The scale the step requires is the one the recipe runs the twin leg at.
+        recipe = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        self.assertIn("$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch\n", recipe)
+        for name, (log, status, message) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="gpu coherence ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8")
+                env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_LAVAPIPE_ICD": "/icd.json",
+                       "NK_TEST_MAKE_LOG": _bash_path(make_log)}
+                done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
 
     def test_lavapipe_is_found_once_per_job_and_every_vulkan_step_selects_it(self) -> None:
         """The find / fail-if-missing / export block was pasted into seven steps.
@@ -614,7 +753,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", text)
         # The job's "Select the lavapipe Vulkan ICD" step found the ICD and recorded it.
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         for target in ("gpu-ace-selftest", "gpu-mips-selftest", "gpu-mips-mutant", "tex-scale-gate-mutant",
                        "gpu-coherence-selftest-movie-mutant"):
             with self.subTest(target=target):
@@ -644,7 +783,7 @@ class PublicCiWiringTests(unittest.TestCase):
         step = "\n".join(_ci_step(
             native_tools,
             "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)") or [])
-        self.assertIn("run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests", step)
+        self.assertIn('run: NK_REQUIRE_SDL3=1 make -j"$(nproc)" CC=gcc native-core-tests', step)
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("GNU Make is required for the behavioural check")
@@ -779,7 +918,7 @@ class PublicCiWiringTests(unittest.TestCase):
         """#3523: native_tools runs the parser selftests under clang UBSan in trap mode so
         pointer-overflow on NULL + 0 (not trapped by gcc UBSan) is caught in CI."""
         native_tools = _ci_job_blocks()["native_tools"]
-        deps = _ci_step(native_tools, "Install native test dependencies")
+        deps = _ci_step(native_tools, "Key the native apt packages")
         self.assertIsNotNone(deps)
         assert deps is not None
         self.assertRegex("\n".join(deps), r"\bclang\b")
@@ -908,7 +1047,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertLess(sdl_step, player_step)
         self.assertLess(showcase_step, stage_step)
         self.assertIn("-DBUILD_PLAYER=ON", native_tools)
-        self.assertIn('cmake --build "$player_build" --parallel 2', native_tools)
+        self.assertIn('cmake --build "$player_build" --parallel "$(nproc)"', native_tools)
         self.assertIn('ctest --test-dir "$player_build" --output-on-failure', native_tools)
         self.assertIn('"$player_build/nakagawa_player" --help', native_tools)
         self.assertIn('grep -Fq "Usage: nakagawa_player"', native_tools)
@@ -964,10 +1103,14 @@ class PublicCiWiringTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         block = _makefile_backend_block(makefile)
         self.assertIn("ifneq ($(PUBLIC_SAFE),1)\n$(error PUBLIC_SAFE=0 was retired", block)
-        public_backends = set(re.findall(r"(?m)^\w+_BACKEND_SRC := (\S+)$", block))
+        public_backends = {
+            path
+            for rhs in re.findall(r"(?m)^\w+_BACKEND_SRC := (.+)$", block)
+            for path in rhs.split()
+        }
         self.assertEqual(public_backends, {
-            "src/rt/pgf_public.c", "src/rt/pgd_unavailable.c",
-            "src/rt/iso_public.c", "src/rt/audio_sdl3.c",
+            "src/rt/pgf_public.c", "src/rt/pgd.c",
+            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/iso_mods.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
         for path in sorted(private_backends):
@@ -1043,13 +1186,11 @@ class PublicCiWiringTests(unittest.TestCase):
             self.skipTest(reason)
 
         jobs = _ci_job_blocks()
-        workflow = ROOT / ".github" / "workflows" / "ci.yml"
-        workflow_hash = hashlib.sha256(workflow.read_bytes()).hexdigest()[:16]
         version = "3.4.22"
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
             gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
-            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 3.31.6'; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo "cmake version $NK_TEST_CMAKE"; }
         """)
         for job in ("native_tools", "c_coverage"):
             with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
@@ -1064,16 +1205,22 @@ class PublicCiWiringTests(unittest.TestCase):
                 github_env = Path(tmp) / "env"
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
-                           GITHUB_OUTPUT=_bash_path(github_output))
+                           GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake",
+                           NK_TEST_CMAKE=_pinned_cmake(),
+                           RUNNER_TEMP=_bash_path(tmp))
                 result = subprocess.run(
                     [*shell, script], cwd=ROOT, env=env,
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(github_env.read_text(encoding="utf-8").splitlines(),
-                                 [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
-                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(),
-                                 [f"key=sdl3-{version}-{commit}-gcc13.3.0-cmake3.31.6-{workflow_hash}"])
+                exported = github_env.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(exported[:2], [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
+                self.assertEqual(len(exported), 3)
+                recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
+                recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake{_pinned_cmake()}-{recipe_hash}"
+                self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
+                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
                 directory = Path(tmp) / "directory"
                 directory.mkdir()
@@ -1094,7 +1241,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 65, result.stderr)
-                self.assertFalse(failed_output.exists(), "a failed workflow hash must not publish a cache key")
+                self.assertFalse(failed_output.exists(), "a failed recipe hash must not publish a cache key")
 
     def test_workflow_run_scalar_preserves_comments_and_heredoc_payload(self) -> None:
         job = textwrap.dedent("""\
@@ -1284,6 +1431,8 @@ _WINDOWS_SERIAL_GATES = {
         "key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}",
     "Build a title with only the release ZIP's prerequisites":
         "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs",
+    "Run the Windows tests that build a package":
+        "--runs-in 'windows_runtime: Run the Windows tests that build a package' | tr -d '\\r')\"",
     "Build and run display presentation smoke": "VULKAN_SDK=/ucrt64 display-smoke-run",
     "Build and run AOT/interpreter cosimulation gate": "VULKAN_SDK=/ucrt64 cosim-selftest",
     "Prove the cosimulation comparator is load-bearing": "VULKAN_SDK=/ucrt64 cosim-mutants",
@@ -1293,8 +1442,10 @@ _WINDOWS_SERIAL_GATES = {
     "Build and run dispatch isolation selftest matrix": "CC=gcc VULKAN_SDK=/ucrt64 dispatch-isolation-selftest",
     "Build and run portable FPU/VFPU conversion selftest": "CC=gcc VULKAN_SDK=/ucrt64 fp-convert-selftest",
     "Build and run strbuf checked-append formatting selftest": "CC=gcc VULKAN_SDK=/ucrt64 strbuf-selftest",
+    "Build and run the SDL3 audio output selftest on Windows": "CC=gcc VULKAN_SDK=/ucrt64 audio-selftest 2>&1",
     "Build and run HLE thread selftest": "CC=gcc VULKAN_SDK=/ucrt64 hle-thread-selftest",
-    "Build and run flash0 font device selftest": 'PYTHONPATH=tools "$py" -m unittest -v test_flash0_font',
+    "Build and run flash0 font device selftest":
+        'PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
     "Build and run the Win32 Memory Stick containment selftest": 'PYTHONPATH=tools "$py" -m unittest -v test_vfs_c',
     "Run the Windows-only Python tests": 'PYTHONPATH=tools "$py" -m unittest -v $tests 2>&1 | tee "$log"',
     "Build and run the Media Foundation H.264 media selftest": "CC=gcc VULKAN_SDK=/ucrt64 psmf-media-selftest",
@@ -1310,9 +1461,9 @@ _WINDOWS_INSTALLER_STEPS = {
 # runtime-object compile gate.
 _WINDOWS_EVERY_PART = (
     "Check out repository",
-    "Set up Windows CPython 3.15.2",
+    "Set up Windows CPython 3.15.3",
     "Set up MSYS2 UCRT64",
-    "Pin the Windows Python toolchain (CPython 3.15.2)",
+    "Pin the Windows Python toolchain (CPython 3.15.3)",
     "Verify default and override compiler resolution",
     "Compute the persisted compiler cache key",
     "Restore the persisted compiler cache",
@@ -1346,15 +1497,21 @@ _WINDOWS_GROUPS = {
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
 #: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
-#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `player`,
+#: `routes` and `cosim` groups hold more (#4694, `_WINDOWS_GROUP_EXTRA_LIMIT`).
 _WINDOWS_GROUP_TIMEOUTS = {
-    "smoke-ladder-fuzz": 75,
-    "player": 25,
-    "homebrew": 75,
-    "routes": 25,
-    "cosim": 25,
+    "smoke-ladder-fuzz": 120,
+    "player": 60,
+    "homebrew": 85,
+    "routes": 85,
+    "cosim": 35,
     "selftests": 45,
 }
+#: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
+#: twice the group's slowest successful hosted run, so a slow runner does not cancel it. smoke-ladder-fuzz
+#: holds 45 for the tests that build a package (#5734), nightly and on a manual run.
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 60, "cosim": 10, "smoke-ladder-fuzz": 45}
+_WINDOWS_PACKAGE_STEP = "Run the Windows tests that build a package"
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1363,6 +1520,7 @@ _WINDOWS_PART_STEPS = {
         "Build and run full production pipeline smoke",
         "Build and run AOT-gap dispatch-seam smoke",
         "Stage and run production smoke outside its build directory",
+        "Run the Windows tests that build a package",
         "Build and run display presentation smoke",
     ),
     "player": (
@@ -1395,6 +1553,7 @@ _WINDOWS_PART_STEPS = {
         "Build and run dispatch isolation selftest matrix",
         "Build and run portable FPU/VFPU conversion selftest",
         "Build and run strbuf checked-append formatting selftest",
+        "Build and run the SDL3 audio output selftest on Windows",
         "Build and run HLE thread selftest",
         "Build and run flash0 font device selftest",
         "Build and run the Win32 Memory Stick containment selftest",
@@ -1428,6 +1587,110 @@ def _windows_matrix_entries(block: list[str]) -> dict[str, tuple[list[str], int]
 def _windows_matrix_groups(block: list[str]) -> dict[str, list[str]]:
     """windows_runtime's ``include`` entries: each group name and its part list, in order."""
     return {name: parts for name, (parts, _timeout) in _windows_matrix_entries(block).items()}
+
+
+class PgdReaderPathTests(unittest.TestCase):
+    """src/rt/pgd.c is the public disc PGD reader and nothing else.
+
+    Until 2026-12-17 the publication profile excluded that path, because a private backend had
+    lived there (retired on 2026-10-25). The exclusion stopped that file from being published by
+    accident. The reader has the name now, so these tests stop the same accident by content.
+    """
+
+    def _manifest_component(self) -> dict[str, object]:
+        manifest = json.loads((ROOT / "assets" / "release_manifest.json").read_text(encoding="utf-8"))
+        rows = [row for row in manifest["components"] if row.get("source_path") == PGD_READER]
+        self.assertEqual(len(rows), 1, f"the release manifest needs exactly one component for {PGD_READER}")
+        return _required_dict(rows[0], "a release-manifest component")
+
+    def _pin(self) -> str:
+        component = self._manifest_component()
+        hashes = _required_dict(component.get("hashes"), f"the {PGD_READER} component's hashes")
+        pin = hashes.get("sha256")
+        self.assertIsInstance(pin, str)
+        assert isinstance(pin, str)
+        self.assertRegex(pin, r"\A[0-9a-f]{64}\Z")
+        return pin
+
+    def test_manifest_component_pins_the_reader(self) -> None:
+        """The pin is checked only for a tracked_file row, so the row must stay one."""
+        component = self._manifest_component()
+        self.assertEqual(component.get("presence"), "tracked_file")
+        self.assertEqual(component.get("disposition"), "included")
+        self.assertIs(component.get("public_scope_included"), True)
+        self.assertNotEqual(self._pin(), RETIRED_PRIVATE_PGD_SHA256)
+
+    def test_path_holds_the_admitted_disc_reader(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        self.assertEqual(_pgd_reader_problems(source, self._pin()), [],
+                         f"{PGD_READER} is not the admitted disc PGD reader. If you changed the reader, update "
+                         "its hashes.sha256 in assets/release_manifest.json in the same commit. If this is "
+                         "any other file, it must not be published at this path.")
+        provenance = (ROOT / "src" / "core" / "PROVENANCE.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{PGD_READER}`", provenance, "src/core/PROVENANCE.md must record the reader's origin")
+
+    def test_another_file_at_the_path_is_refused(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        pin = self._pin()
+        edited = _pgd_reader_problems(source + b"\n", pin)
+        self.assertEqual(len(edited), 1, edited)
+        self.assertIn("is not the one assets/release_manifest.json pins", edited[0])
+        # A file of the retired backend's shape, with the pin updated to match it without looking.
+        other = (b"/* SPDX-License-Identifier: GPL-3.0-or-later */\n"
+                 b'#include "pgd.h"\n#include <stdio.h>\n'
+                 b'static const char *keys(void) { return getenv("SR_PGD_KEYS"); }\n'
+                 b'static FILE *open_keys(void) { return fopen(keys(), "rb"); }\n')
+        problems = "\n".join(_pgd_reader_problems(other, hashlib.sha256(other).hexdigest()))
+        for expected in ('does not include "pgd_api.h"', 'does not include "nk_psp_amctrl.h"',
+                         'includes "pgd.h"', "names getenv", "names fopen", "names SR_PGD_KEYS",
+                         "does not name src/core/PROVENANCE.md"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, problems)
+
+    def test_profile_includes_the_reader_and_excludes_every_other_retired_path(self) -> None:
+        profile = json.loads((ROOT / "assets" / "public_source_profile.json").read_text(encoding="utf-8"))
+        self.assertIn(PGD_READER, profile["include_paths"])
+        self.assertNotIn(PGD_READER, profile["exclude_paths"])
+        tracked = set(subprocess.run(
+            ["git", "ls-files", "-z", "--", "src/rt", "tools"], cwd=ROOT, capture_output=True, check=True,
+        ).stdout.decode("utf-8").split("\0")) if (ROOT / ".git").exists() else set()
+        for path in sorted(RETIRED_PRIVATE_PATHS):
+            with self.subTest(path=path):
+                self.assertIn(path, profile["exclude_paths"])
+                self.assertNotIn(path, profile["include_paths"])
+                self.assertNotIn(path, tracked, f"{path} is a retired private file and must not be tracked")
+
+
+class JobTimeLimitTests(unittest.TestCase):
+    """Each job whose time limit #4694 changed holds exactly its limit, pinned by job name, so a
+    limit applied to the wrong job fails. The Windows groups' limits are pinned in
+    WindowsRuntimePartitionTests."""
+
+    #: The jobs' own ``timeout-minutes`` (#4694): about twice the slowest successful hosted run
+    #: of the job, except `quick_checks`, which keeps its 20, and `static_analysis`, which has no hosted run yet.
+    JOB_LIMITS: ClassVar[dict[str, int]] = {
+        "quick_checks": 20,
+        "native_tools": 120,
+        "linux_gcc16": 75,
+        "linux_arm64": 75,
+        "c_coverage": 105,
+        "windows_vulkan": 75,
+        "static_analysis": 60,
+    }
+
+    def test_each_job_holds_its_own_limit(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        actual = {}
+        for job in self.JOB_LIMITS:
+            self.assertIn(job, blocks)
+            limits = [
+                int(match.group(1))
+                for line in blocks[job]
+                if (match := re.match(r"^ {4}timeout-minutes:\s*(\d+)\s*(?:#.*)?$", line))
+            ]
+            self.assertEqual(len(limits), 1, f"{job}: expected one job-level timeout-minutes")
+            actual[job] = limits[0]
+        self.assertEqual(actual, self.JOB_LIMITS)
 
 
 class WindowsRuntimePartitionTests(unittest.TestCase):
@@ -1482,7 +1745,8 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("matrix.part ", text)
         self.assertNotIn("matrix.part}", text)
         # A group's limit is the sum of its parts' former 25-minute limits, plus the own
-        # limit of each step added to one of its parts since (#2143).
+        # limit of each step added to one of its parts since (#2143), plus the pinned extra
+        # of a group a slow hosted runner cancelled or came close to (#4694).
         self.assertIn("    timeout-minutes: ${{ matrix.timeout }}", text)
         step_limits: dict[str, int] = {}
         for name, step in self.steps.items():
@@ -1492,12 +1756,15 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 self.assertIsNotNone(part, f"{name}: a step with its own limit must be in a part")
                 required_part = _required(part, f"{name}: a step with its own limit must be in a part")
                 step_limits[required_part] = step_limits.get(required_part, 0) + int(limit.group(1))
-        self.assertEqual(step_limits, {"homebrew": 50, "selftests": 20})
+        self.assertEqual(step_limits, {"homebrew": 60, "selftests": 20})
         entries = _windows_matrix_entries(self.block)
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
             with self.subTest(group=group):
-                self.assertEqual(timeout, sum(25 + step_limits.get(part, 0) for part in parts))
+                self.assertEqual(
+                    timeout,
+                    sum(25 + step_limits.get(part, 0) for part in parts) + _WINDOWS_GROUP_EXTRA_LIMIT.get(group, 0),
+                )
         self.assertIn("      fail-fast: false", text)
 
     def test_windows_only_python_tests_run_from_the_planner_and_fail_closed(self) -> None:
@@ -1546,6 +1813,28 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                                   f"{step_name!r} no longer exists to run {module}")
                 self.assertRegex("\n".join(other), rf"(?m)-m unittest -v (tools\.)?{module}$")
 
+    def test_the_tests_that_build_a_package_on_windows_have_a_step(self) -> None:
+        """#5734: 20 tests that build a game skipped on Linux for want of mingw32-make and ran in no job.
+        The step runs on the events of the release prerequisites route: nightly and on a manual run."""
+        self.assertEqual(ci_paths.RELEASE_PREREQS_EVENTS, {"schedule", "workflow_dispatch"})
+        import ci_test_shards
+        step = "\n".join(_required(self.steps.get(_WINDOWS_PACKAGE_STEP), "the package tests have no Windows step"))
+        self.assertEqual(self.part_of(_WINDOWS_PACKAGE_STEP), "smoke")
+        self.assertIn("if: contains(matrix.parts, 'smoke') && needs.classify.outputs.run_release_prereqs == 'true'", step)
+        # What the homebrew import routes step gives the same route.
+        for line in ("shell: msys2 {0}", "MSYS2_PATH_TYPE: inherit", "VULKAN_SDK: /ucrt64", "MAKEFLAGS: -j4",
+                     "command -v git", "command -v pwsh", "command -v powershell"):
+            self.assertIn(line, step)
+        listed = ci_test_shards.tests_run_in(f"windows_runtime: {_WINDOWS_PACKAGE_STEP}",
+                                             ci_test_shards.load_weight_data())
+        self.assertIn("test_player_package_determinism.TestPlayerPackageDeterminism", listed)
+        # Both package classes are listed here, not a few of their tests. A test missing from the list is
+        # caught by the python_tools step, where it skips and nothing allows that (SKIP_NOT_ALLOWED).
+        for module, cls in (("test_production_smoke", "TestProductionSmokePackage"),
+                            ("test_player_package_route", "TestPlayerPackageRoute")):
+            count = sum(name.startswith(f"{module}.{cls}.") for name in listed)
+            self.assertGreaterEqual(count, 6, f"{module}.{cls}")
+
     def test_the_fuzzer_builds_and_runs_every_case_once(self) -> None:
         # Failing-before (audit 2026-11-17 F-fe9cc4cb): the two shards ran one after the other
         # on this one runner, each regenerating, relinking and rerunning, and a third run
@@ -1572,15 +1861,15 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertIn(".PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)", targets)
 
     def test_windows_runtime_pins_windows_cpython_315_for_tools_and_make(self) -> None:
-        setup_name = "Set up Windows CPython 3.15.2"
+        setup_name = "Set up Windows CPython 3.15.3"
         setup = "\n".join(_required(self.steps[setup_name], f"workflow step {setup_name!r} is missing"))
-        self.assertIn('python-version: "3.15.2"', setup)
-        pin_name = "Pin the Windows Python toolchain (CPython 3.15.2)"
+        self.assertIn('python-version: "3.15.3"', setup)
+        pin_name = "Pin the Windows Python toolchain (CPython 3.15.3)"
         pin = "\n".join(_required(self.steps[pin_name], f"workflow step {pin_name!r} is missing"))
         self.assertIn("shell: pwsh", pin)
         self.assertIn("steps.windows-cpython.outputs.python-path", pin)
         self.assertIn('"PYTHON=$pythonPath`n"', pin)
-        self.assertIn("MSYS2 still ships Python 3.14.8", "\n".join(self.block))
+        self.assertIn("MSYS2 still ships Python 3.14.11", "\n".join(self.block))
         self.assertIn('cygpath -u "$PYTHON"', "\n".join(self.block))
 
     def test_native_core_tests_find_git_for_the_git_clean_check(self) -> None:
@@ -1597,7 +1886,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertRegex(step, r"(?m)^\s+run: \|$")
         self.assertIn(
             'py="$(cygpath -u "$PYTHON")"\n'
-            '          PYTHONPATH=tools "$py" -m unittest -v test_flash0_font',
+            '          PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
             step,
         )
 
@@ -1790,20 +2079,50 @@ _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on l
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
 _DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
+#: The steps that run Python tests the shards skip (#5731). Each reads its tests from the checked-in list
+#: (tools/ci_test_weights.json, allowed_skips) by its own name.
+_STRICT_COMPILE_STEP = "Compile every C source as contrib-check does"
+_SDL3_PYTHON_STEP = "Run the Python tests that need SDL3 or a cross compiler"
+#: The sound output selftest on Linux and on Windows (#5730).
+_AUDIO_STEP = "Build and run the SDL3 audio output selftest"
+_WINDOWS_AUDIO_STEP = "Build and run the SDL3 audio output selftest on Windows"
+_SHOWCASE_MOVED_STEP = "Run the built showcase demos from another folder"
+_SLOW_SDL3_PYTHON_STEP = "Run the slow Python tests that need SDL3 (nightly)"
+#: The gates that compile translated code and the runtime as a package does (#5732), and their commands.
+_PACKAGE_LEVEL_STEPS = {
+    "Run Linux AOT/interpreter cosimulation at the package level (nightly)": "run: make CC=gcc -j4 cosim-selftest-opt",
+    "Run the Linux instruction form sweep at the package level (nightly)":
+        "run: make CC=gcc -j4 RECOMP_OPT=-O1 form-sweep-selftest",
+    "Run the Linux scheduler and HLE thread selftests at the package level (nightly)":
+        "make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime sched-selftest\n"
+        "make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime hle-thread-selftest",
+}
+_CORPUS_SMOKE_STEP = "Run the homebrew corpus smoke on the controller and sound samples"
+#: The parts that build with sanitizers, and the step that first proves those sanitizers (#2575).
+_SANITIZER_PROOFS = {part: f"Prove that the sanitizers end a broken program ({part})" for part in ("core", "translation")}
 #: native_tools steps that run only on the nightly schedule.
-_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
+_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP, _SLOW_SDL3_PYTHON_STEP,
+                            *_PACKAGE_LEVEL_STEPS})
+
+
+def _listed_tests_command(job: str, step: str) -> str:
+    """The line that reads a step's tests from the checked-in list."""
+    return f'tests="$(python tools/ci_test_shards.py --runs-in \'{job}: {step}\')"'
+
 
 _NATIVE_SERIAL_GATES = {
+    **dict.fromkeys(_SANITIZER_PROOFS.values(),
+                    "run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests"),
     "Build and run the vendored FFmpeg H.264 media selftest":
-        'make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
+        'run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
     "Run import-coverage and fake-success audit gate": "run: python tools/import_audit_gate.py",
     "Run provenance record and disposition gap check": "run: python tools/provenance_record_gap.py --check",
     "Compile host-neutral runtime objects on Linux":
-        "run: make GAME_NAME=ci BUILD_DIR=build/portable-check CC=gcc portable-core-objects",
+        'run: make -j"$(nproc)" GAME_NAME=ci BUILD_DIR=build/portable-check CC=gcc portable-core-objects',
     "Check 32-bit format specifier portability across portable core":
         "run: python tools/format_portability_check.py",
     "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)":
-        "run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests",
+        'run: NK_REQUIRE_SDL3=1 make -j"$(nproc)" CC=gcc native-core-tests',
     "Run the parser mutation fuzzers under ASan and UBSan":
         'run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers',
     "Run the parser selftests under clang UBSan (trap mode)":
@@ -1826,8 +2145,9 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux verify selftest": "run: make CC=gcc verify-selftest",
     "Run Linux cosimulation mutation corpus":
         "run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4",
+    **_PACKAGE_LEVEL_STEPS,
     "Run Linux GPU snapshot sync selftest":
-        'xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
+        'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
     "Run native player UI regressions headlessly": "run: make CC=gcc player-ui-regressions",
     "Run Linux native player UI tests headlessly":
@@ -1846,17 +2166,25 @@ _NATIVE_SERIAL_GATES = {
     "Reproduce the FSR 3 shaders with the pinned DXC":
         'python tools/shader_embed.py verify --shader-set fsr3 --recompile --dxc "$dxc_dir/bin/dxc"',
     "Reproduce the GLSL shaders with the pinned glslc":
-        'python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"',
+        'python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.370.0/x86_64/bin/glslc"',
     "Configure, build, and test CMake Linux player": 'ctest --test-dir "$player_build" --output-on-failure',
     "Build the CMake Linux Release configuration": "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
+    "Build the CMake Linux player against the bootstrapped SDL3":
+        'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
+    _CORPUS_SMOKE_STEP: "python tools/homebrew_corpus.py smoke controller-basic audio-polyphonic",
+    "Run the Linux player package route":
+        "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
     "Build and run the profile-zero production route on Linux":
         "run: make --no-print-directory CC=gcc profile-zero-e2e",
     "Smoke the CMake Linux player headlessly": '"$player_build/nakagawa_player" "--iso=$iso" --stage-only)',
     "Stage the installed Linux player and smoke the installed binary":
         'python tools/stage_install.py --dest "$install_dir"',
+    _AUDIO_STEP: 'TMPDIR="$RUNNER_TEMP" make CC=gcc audio-selftest 2>&1 | tee "$log"',
+    **{name: _listed_tests_command("native_tools", name) for name in (
+        _STRICT_COMPILE_STEP, _SDL3_PYTHON_STEP, _SHOWCASE_MOVED_STEP, _SLOW_SDL3_PYTHON_STEP)},
     "Run selftest (C++ interpreter unit tests under UBSan)": "./build/selftest",
     "Run portable FPU/VFPU conversion selftest under UBSan": "./build/fp_convert_selftest_san",
     "Run VFPU table loader selftest (source-owned, no game inputs)": "./build/vfpu_tables_selftest",
@@ -1885,13 +2213,16 @@ _NATIVE_SERIAL_GATES = {
         "python tools/ppmdiff.py --threshold 3 build/verify/snap build/verify/gold",
     "Run the analysis IR module gate on the showcase PRXs":
         "run: python -m unittest -v tools.test_analysis_ir.AnalysisIrModuleGateTests",
+    "Run the PSPSDK-built symbol and routine tests": "tools.test_miss_seeds.PspsdkRoutineTests",
 }
 # Steps every part repeats: the toolchain and library setup and the build directory.
 _NATIVE_EVERY_PART = (
     "Check out repository",
     "Set up Python",
+    "Key the native apt packages",
     "Restore the native apt package cache",
     "Install native test dependencies",
+    "Install the pinned CMake",
     "Key the pinned SDL3 install",
     "Restore the pinned SDL3 install",
     "Install the pinned SDL3 into the Linux prefix",
@@ -1902,9 +2233,16 @@ _NATIVE_EVERY_PART = (
     "Select the lavapipe Vulkan ICD",
     "Create build directory",
 )
-# Steps with their own condition: the cache-miss library builds (every part) and the
+# Steps with their own condition: the cache-miss library builds (every part), the main-only
+# save of the apt archives (core) and the
 # showcase evidence upload, which can only fire in the part that ran the showcase.
 _NATIVE_OWN_CONDITION = {
+    "Keep only this run's apt archives for the main save":
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted'",
+    "Save the native apt packages from a main run":
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted' && steps.apt-archives.outputs.key != ''",
     "Build pinned SDL3 for headless Linux runtime": "if: steps.sdl3-cache.outputs.cache-hit != 'true'",
     "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz":
         "if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'",
@@ -1914,6 +2252,8 @@ _NATIVE_OWN_CONDITION = {
 # Gates that read what an earlier gate built, so they must share its part and follow it.
 _NATIVE_DEPENDENT_GATES = (
     ("Run Linux AOT/interpreter cosimulation", "Run Linux cosimulation mutation corpus"),
+    ("Run Linux AOT/interpreter cosimulation", _STRICT_COMPILE_STEP),
+    ("Build and run the Linux showcase headlessly", _SHOWCASE_MOVED_STEP),
     ("Configure, build, and test CMake Linux player", "Smoke the CMake Linux player headlessly"),
     ("Build and run the Linux showcase headlessly", "Smoke the CMake Linux player headlessly"),
     ("Configure, build, and test CMake Linux player",
@@ -1981,6 +2321,124 @@ class NativeToolsPartitionTests(unittest.TestCase):
         for prerequisite in ("Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
 
+    def test_a_part_proves_its_sanitizers_before_it_builds_with_them(self) -> None:
+        """#2575: the proof is the part's first gate, and it covers every compiler and flag set in use."""
+        # Bind the flags to each output. Two commands can share a step, or the same proof.
+        recover = " -fno-sanitize-recover=all"
+        atrac = "Run ATRAC3+ decoder and bridge selftests (source-owned, no game inputs)"
+        expected = {
+            ("Run selftest (C++ interpreter unit tests under UBSan)", "selftest"):
+                ("g++", "-fsanitize=undefined,float-cast-overflow" + recover),
+            ("Run portable FPU/VFPU conversion selftest under UBSan", "fp_convert_selftest_san"):
+                ("gcc", "-fsanitize=undefined,float-cast-overflow" + recover),
+            ("Run strbuf checked-append formatting selftest under UBSan", "strbuf_selftest_san"):
+                ("gcc", "-fsanitize=undefined" + recover),
+            ("Run VFPU interpreter selftest (source-owned, no game inputs)", "vfpu_interp_selftest_san"):
+                ("gcc", "-fsanitize=address,undefined,float-cast-overflow" + recover),
+            (atrac, "atrac3p_selftest_san"): ("gcc", "-fsanitize=address,undefined" + recover),
+            (atrac, "atrac3p_bridge_selftest_san"): ("gcc", "-fsanitize=address,undefined" + recover),
+        }
+        flags = re.compile(r"-fsanitize=[\w,-]+(?: -f(?:no-)?sanitize[\w=,-]+)*")
+        makefiles = [ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))]
+        # The job runs make with CC=gcc unless a step also names the flags.
+        used = {("gcc", found) for path in makefiles
+                for found in flags.findall(_uncommented(path.read_text(encoding="utf-8")))}
+        for name in self.names:
+            script = _uncommented("\n".join(_required(self.steps[name], name)))
+            command = _NATIVE_SERIAL_GATES.get(name, "")
+            if command.endswith((" fuzz-parsers", " native-core-tests", " psmf-media-selftest")):
+                self.assertEqual(_inline_runs(script), [command], name)
+            script = re.sub(" +", " ", script.replace("\\\n", " "))
+            for variable, value in re.findall(r'(\w+)="(-fsanitize=[^"]+)"$', script, re.M):
+                self.assertEqual(script.count(f"{variable}="), 1, name)
+                script = script.replace(f"${variable} ", f"{value} ").replace(f'{variable}="{value}"', "")
+            lines = script.splitlines()
+            for index, line in enumerate(lines):
+                output = re.search(r" -o build/(\S+)", line)
+                if output and (name, output[1]) in expected:
+                    actual = " ".join(re.findall(r"-f(?:no-)?sanitize\S*", line))
+                    self.assertEqual((line.split()[0], actual), expected.pop((name, output[1])), name)
+                    self.assertEqual(lines[index + 1].strip(), f"./build/{output[1]}", name)
+                if found := flags.findall(line):
+                    self.assertIn(self.part_of(name), _SANITIZER_PROOFS, f"{name}: its part proves no sanitizer")
+                    compilers = re.findall(r"(?<![\w./-])(gcc|g\+\+|clang)(?= )", line)
+                    self.assertEqual(len(compilers), 1, f"{name}: which compiler gets {found}?")
+                    used.update((compilers[0], entry) for entry in found)
+        self.assertFalse(expected, f"missing sanitizer commands: {list(expected)}")
+        # Also require a liveness proof for any newly introduced flag set.
+        self.assertEqual(used, set(test_native_core_build.SanitizerLivenessTests.BUILDS))
+        for part, proof in _SANITIZER_PROOFS.items():
+            with self.subTest(part=part):
+                gates = [name for name in self.names if name not in _NATIVE_OWN_CONDITION and self.part_of(name) == part]
+                self.assertEqual(gates[0], proof)
+                step = _required(self.steps[proof], proof)
+                self.assertIn('          NK_SANITIZERS_REQUIRED: "1"', step)
+                self.assertNotIn("continue-on-error", "\n".join(step))
+
+    def test_the_corpus_smoke_needs_a_pass_line_for_both_samples(self) -> None:
+        """#2144: a smoke that could not run, or a sample the corpus records as a known failure, is no pass."""
+        corpus = json.loads((ROOT / "tests/fixtures/homebrew_corpus/corpus.json").read_text(encoding="utf-8"))
+        checks = {program["id"]: program["smoke_checks"] for program in corpus["programs"]}
+        self.assertIn("scripted_input", checks["controller-basic"])
+        self.assertIn("audio_output", checks["audio-polyphonic"])
+        step = _required(self.steps[_CORPUS_SMOKE_STEP], "missing the corpus smoke")
+        self.assertEqual(self.part_of(_CORPUS_SMOKE_STEP), "routes")
+        self.assertIn("          SDL_VIDEODRIVER: x11", step)
+        self.assertNotIn("continue-on-error", "\n".join(step))
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(_CORPUS_SMOKE_STEP))
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        controller = "HOMEBREW_SMOKE program=controller-basic status=PASS"
+        sound = "HOMEBREW_SMOKE program=audio-polyphonic status="
+        stopped = " stage=audio_output boundary=SILENT issue=1: 0.00 s of the mix has sound (peak 0)"
+        cases = (
+            ("both pass", (controller, sound + "PASS"), 0, 0),
+            ("a host that lacks something", ("HOMEBREW_SMOKE status=BLOCKED needs=a display (Xvfb is enough)",), 2, 2),
+            ("missing sound", (controller,), 0, 1),
+            ("missing controller", (sound + "PASS",), 0, 1),
+            ("controller known failure", (controller.replace("PASS", "KNOWN_FAIL"), sound + "PASS"), 0, 1),
+            ("a known failure", (controller, sound + "KNOWN_FAIL" + stopped), 0, 1),
+            ("a failure", (controller, sound + "FAIL" + stopped), 1, 1),
+        )
+        stub = """
+            xvfb-run() {
+              mkdir -p "$RUNNER_TEMP/homebrew-smoke/logs"
+              echo "end of a stage" > "$RUNNER_TEMP/homebrew-smoke/logs/compile.txt"
+              echo "end of a build" > "$RUNNER_TEMP/homebrew-smoke/logs/build_X.log"
+              printf "%s\\n" "$NK_TEST_RESULT"
+              return "$NK_TEST_STATUS"
+            }
+        """
+        script = textwrap.dedent("\n".join(_run_bodies(step)))
+        for label, lines, status, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="corpus smoke ") as tmp:
+                env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_LAVAPIPE_ICD": "icd", "PSPDEV": "pspdev",
+                       "NK_TEST_RESULT": "\n".join(lines), "NK_TEST_STATUS": str(status)}
+                result = subprocess.run([bash, "-c", stub + script], capture_output=True, text=True,
+                                        env=env, timeout=30, check=False)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                for log in ("end of a stage", "end of a build"):
+                    self.assertEqual(log in result.stdout, expected != 0, "a failure, and only one, must show the logs")
+
+    def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
+        """#4975, #4266: both route tests skip without a display or a tool, so the step needs a bare OK."""
+        name = "Run the Linux player package route"
+        self.assertEqual(self.part_of(name), "routes")
+        step = "\n".join(line.strip() for line in _required(self.steps[name], f"missing {name!r}"))
+        for required in ("test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself \\",
+                         "SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
+                         'export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', "xvfb-run -a",
+                         '2>&1 | tee "$log"', "tail -n 1 \"$log\" | grep -qx 'OK'"):
+            self.assertIn(required, step)
+        self.assertNotIn("continue-on-error", step)
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Install and verify pinned SDL3_ttf and shaping libraries",
+                             "Select the lavapipe Vulkan ICD"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
     def test_the_cmake_release_configuration_is_built_in_its_own_tree(self) -> None:
         """#3134: the Release build type (-O3 under the top-level -Werror) broke with no hosted job
         building it; the default-type player tree does not cover it."""
@@ -1991,12 +2449,41 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          'cmake -S . -B "$release_build" -G Ninja',
                          "-DCMAKE_C_COMPILER=gcc -DCMAKE_PREFIX_PATH=/usr/local",
                          "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
-                         'cmake --build "$release_build" --parallel 2'):
+                         'cmake --build "$release_build" --parallel "$(nproc)"'):
             self.assertIn(required, step)
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("nakagawa-cmake-player", step)
         for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
                              "Install and verify pinned SDL3_ttf and shaping libraries"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_the_player_builds_against_the_sdl3_the_bootstrap_downloads(self) -> None:
+        """#4118: no hosted job configured NK_BOOTSTRAP_SDL3=ON, so the next change that lets the
+        project's -Werror reach the bootstrapped SDL3's sources again (#3614) would be found by a user.
+        The player part builds that SDL3 and the player in a tree of their own. The pinned SDL3 and
+        SDL3_ttf this job installs would be found first, so both lookups are turned off, the configure
+        must report the bootstrap, and the build names the bootstrapped library's target."""
+        name = "Build the CMake Linux player against the bootstrapped SDL3"
+        self.assertEqual(self.part_of(name), "player")
+        raw = _required(self.steps[name], f"missing {name!r}")
+        self.assertEqual([line.strip() for line in raw if line.strip().startswith("if:")],
+                         ["if: matrix.part == 'player'"])
+        step = "\n".join(line.strip() for line in raw)
+        for required in ("set -euo pipefail", 'bootstrap_build="$RUNNER_TEMP/nakagawa-cmake-bootstrap-sdl3"',
+                         'cmake -S . -B "$bootstrap_build" -G Ninja',
+                         "-DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON",
+                         "-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON",
+                         'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player'):
+            self.assertIn(required, step)
+        self.assertNotIn("CMAKE_PREFIX_PATH", step)
+        self.assertNotIn("continue-on-error", step)
+        # The configure says it bootstraps the version CMakeLists.txt pins, and the step requires that line.
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        pinned = _matched(re.search(r'bootstrapping pinned official release SDL3 ([0-9.]+)"', cmake)).group(1)
+        self.assertIn(f'grep -Fq "bootstrapping pinned official release SDL3 {pinned}"', step)
+        self.assertLess(step.index("bootstrapping pinned official release SDL3"), step.index("cmake --build"))
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Build the CMake Linux Release configuration"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
 
     def test_every_serial_gate_runs_in_exactly_one_declared_part_with_its_command(self) -> None:
@@ -2031,6 +2518,39 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
         self.assertIn("tail -n 1 \"$log\" | grep -qx 'OK'", step)
 
+    def test_the_audio_steps_fail_unless_every_audio_test_ran(self) -> None:
+        """#5730: the sound output selftest ran in no job. Each step runs with make replaced: a failure, and a
+        run that ends before the selftest's last line, stop it. The line is the one the selftest prints."""
+        source = (ROOT / "src" / "rt" / "audio_sdl3.c").read_text(encoding="utf-8")
+        self.assertIn('printf("ALL AUDIO HOST TESTS PASSED\\n");', source)
+        windows = _ci_job_blocks()["windows_runtime"]
+        steps = {_AUDIO_STEP: _required(self.steps.get(_AUDIO_STEP), "missing Linux audio step"),
+                 _WINDOWS_AUDIO_STEP: _required(_ci_step(windows, _WINDOWS_AUDIO_STEP), "missing Windows audio step")}
+        self.assertEqual(self.part_of(_AUDIO_STEP), "routes")
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        stub = ('nk_make() { printf "%b" "$NK_OUTPUT"; return "$NK_STATUS"; }\n'
+                'make() { nk_make; }\nmingw32-make() { nk_make; }\ncygpath() { printf "%s\\n" "${@: -1}"; }\n')
+        for name, step in steps.items():
+            script = textwrap.dedent("\n".join(_run_bodies(step)))
+            for label, output, status, passes in (
+                ("all passed", "test_a: PASS\\nALL AUDIO HOST TESTS PASSED\\n", 0, True),
+                ("Windows line ends", "test_a: PASS\\r\\nALL AUDIO HOST TESTS PASSED\\r\\n", 0,
+                 name == _WINDOWS_AUDIO_STEP),
+                ("stopped early", "test_a: PASS\\n", 0, False),
+                ("a test failed", "ALL AUDIO HOST TESTS PASSED\\n", 2, False),
+            ):
+                if os.name == "nt" and label == "Windows line ends" and name == _AUDIO_STEP:
+                    # Git for Windows' grep drops the carriage return itself, so only a POSIX host
+                    # can show that the Linux step takes no Windows line end.
+                    continue
+                with self.subTest(step=name, case=label), tempfile.TemporaryDirectory() as tmp:
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_OUTPUT": output, "NK_STATUS": str(status)}
+                    done = subprocess.run([bash, "-e", "-c", stub + script], env=env, capture_output=True, text=True,
+                                          timeout=30, check=False)
+                    self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+
     def test_gl_present_uses_the_pinned_sdl3_and_mesa_software_rendering(self) -> None:
         step = _uncommented("\n".join(_required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")))
         self.assertEqual(self.part_of(_GL_PRESENT_STEP), "gpu")
@@ -2039,11 +2559,10 @@ class NativeToolsPartitionTests(unittest.TestCase):
                         'export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"'):
             self.assertIn(setting, step)
         self.assertNotIn("continue-on-error", step)
-        apt = _uncommented("\n".join(_required(self.steps["Install native test dependencies"], "missing apt step")))
+        apt = _uncommented("\n".join(_required(self.steps["Key the native apt packages"], "missing apt list")))
         for package in ("libegl-dev", "libegl-mesa0", "libgl-dev", "libgl1-mesa-dri", "libgles-dev", "libgles2"):
             self.assertIn(package, apt.split())
-        sdl = _uncommented("\n".join(_required(self.steps["Build pinned SDL3 for headless Linux runtime"],
-                                              "missing SDL3 build")))
+        sdl = _uncommented("\n".join(_required(self.steps["Key the pinned SDL3 install"], "missing SDL3 options")))
         for option in ("SDL_OFFSCREEN", "SDL_OPENGL", "SDL_OPENGLES"):
             self.assertIn(f"-D{option}=ON", sdl)
 
@@ -2123,7 +2642,12 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         routes = [
             "Run the pinned gu-cube player smoke",
+            _CORPUS_SMOKE_STEP,
+            "Run the Linux player package route",
             "Build and run the profile-zero production route on Linux",
+            _AUDIO_STEP,
+            _SDL3_PYTHON_STEP,
+            _SLOW_SDL3_PYTHON_STEP,
         ]
         player = [
             "Run host present pacing selftest (links SDL3)",
@@ -2146,7 +2670,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          [_NATIVE_OWN_CONDITION["Upload the Linux showcase smoke evidence on failure"]])
         # The setup the GPU and route steps read: Xvfb, lavapipe and the Vulkan tools from apt,
         # the pinned SDL3, PSPDEV, the recorded lavapipe ICD and the build directory.
-        apt = "\n".join(_required(self.steps["Install native test dependencies"], "missing apt step"))
+        apt = "\n".join(_required(self.steps["Key the native apt packages"], "missing apt list"))
         for package in ("libvulkan-dev", "mesa-vulkan-drivers", "vulkan-tools", "vulkan-validationlayers",
                         "xauth", "xvfb"):
             self.assertRegex(apt, rf"(?<![\w-]){re.escape(package)}(?![\w-])", package)
@@ -2202,6 +2726,9 @@ class AndroidBuildWiringTests(unittest.TestCase):
             "gradle": _matched(gradle).group(1),
         }
 
+    def test_android_build_runs_on_hosted_ubuntu_2604(self) -> None:
+        self.assertIn("    runs-on: ubuntu-26.04", self.job.splitlines())
+
     def test_job_installs_exactly_the_pinned_toolchain(self) -> None:
         pinned = self._pinned()
         self.assertIn(f'"platforms;{pinned["platform"]}"', self.job)
@@ -2209,10 +2736,24 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn(f'"ndk;{pinned["ndk"]}"', self.job)
         self.assertIn(f'"cmake;{pinned["cmake"]}"', self.job)
         self.assertIn(f'test -d "$ANDROID_HOME/ndk/{pinned["ndk"]}"', self.job)
+        self.assertIn(f'test -x "$ANDROID_HOME/cmake/{pinned["cmake"]}/bin/cmake"', self.job)
         # Gradle comes from the wrapper properties and is checked against their digest.
         self.assertIn("distributionSha256Sum", self.wrapper)
         self.assertIn("properties=android/gradle/wrapper/gradle-wrapper.properties", self.job)
         self.assertIn("sha256sum --check --strict", self.job)
+
+    def test_gradle_uses_the_provisioned_temurin_jdk(self) -> None:
+        job = self.job.splitlines()
+        setup_name = "Install Temurin JDK for Gradle"
+        build_name = "Build the Android launcher APK for arm64-v8a"
+        setup = "\n".join(_required(_ci_step(job, setup_name), setup_name))
+        build = "\n".join(_required(_ci_step(job, build_name), build_name))
+        self.assertLess(_ci_step_index(job, setup_name), _ci_step_index(job, build_name))
+        self.assertRegex(setup, r"uses: actions/setup-java@[a-f0-9]{40}\b")
+        self.assertIn("distribution: temurin", setup)
+        self.assertIn("java-version: '27.0.1.1+4'", setup)
+        self.assertIn("set-default: false", setup)
+        self.assertIn('export JAVA_HOME="$JAVA_HOME_27_X64"', build)
 
     def test_docs_name_the_same_toolchain(self) -> None:
         pinned = self._pinned()
@@ -2234,7 +2775,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_job_keeps_the_apk_for_a_phone(self) -> None:
         """The debug APK is kept as an artifact, so it can be installed on a phone without a PC
-        build (docs/ANDROID_DEVELOPMENT.md, "Test on a phone")."""
+        build (docs/ANDROID_DEVELOPMENT.md, "Test on a device")."""
         step = _ci_step(_ci_job_blocks()["android_build"],
                         "Keep the debug APK for installing on a phone")
         self.assertIsNotNone(step, "android_build must upload the debug APK")
@@ -2245,21 +2786,22 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", text)
         self.assertIn("if-no-files-found: error", text)
         docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
-        self.assertIn("## Test on a phone", docs)
+        self.assertIn("## Test on a device", docs)
         self.assertIn("`nakagawa-android-arm64-debug`", docs)
 
     def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:
         """#3444 stage 1: the job compiles the showcase packages' generated C for
-        aarch64-linux-android with the NDK Clang at the app's minimum API, against the SDL3 the
+        aarch64-linux-android with the NDK Clang at the API level a title library links for
+        (tools/nk_cli.py ANDROID_TITLE_API, no higher than the app's minSdk), against the SDL3 the
         APK just built, and requires tools/test_android_build.py's library checks to run."""
         block = _ci_job_blocks()["android_build"]
-        names = ["Build the Android launcher APK for arm64-v8a",
-                 "Keep the debug APK for installing on a phone", "Set up Python",
+        names = ["Set up Python", "Install the pinned CMake", "Build the Android launcher APK for arm64-v8a",
+                 "Keep the debug APK for installing on a phone",
                  "Install PSPDEV from the checked-in lock",
                  "Build the showcase packages for arm64 Android",
                  "Check the showcase title libraries"]
         positions = [_ci_step_index(block, name) for name in names]
-        self.assertEqual(positions, sorted(positions), "the showcase steps follow the APK and its upload")
+        self.assertEqual(positions, sorted(positions), "Python installs CMake before Gradle and builds the showcase after")
         # PSPDEV comes from the same checked-in lock, by the same step, as in native_tools. A
         # step's lines run to the next step, so the next step's leading comments are left out.
         def pspdev(job: str) -> list[str]:
@@ -2269,12 +2811,17 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertEqual(pspdev("android_build"), pspdev("native_tools"))
         python = "\n".join(_required(_ci_step(block, "Set up Python"), "Set up Python"))
         self.assertRegex(python, r"uses: actions/setup-python@[0-9a-f]{40} # v\d")
-        min_sdk = _matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1)
+        min_sdk = int(_matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1))
+        nk_cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        title_api = int(_matched(re.search(r"(?m)^ANDROID_TITLE_API = (\d+)\b", nk_cli)).group(1))
+        # A title library built for a higher API than the app's minimum would not load on every
+        # device the app installs on.
+        self.assertLessEqual(title_api, min_sdk)
         build = "\n".join(_required(_ci_step(block, "Build the showcase packages for arm64 Android"),
                                     "showcase build step"))
         self.assertIn("tests/fixtures/showcase/showcase.py build-prx --out-dir", build)
         self.assertIn("tests/fixtures/showcase/showcase.py build --target android --prebuilt-prx-dir", build)
-        self.assertIn(f"bin/aarch64-linux-android{min_sdk}-clang", build)
+        self.assertIn(f"bin/aarch64-linux-android{title_api}-clang", build)
         self.assertIn('"$ANDROID_HOME/ndk/$ndk_version/', build)
         self.assertIn(f'ndk_version={self._pinned()["ndk"]}', build)
         # The SDL3 the packages link against is the APK's own, with the headers Gradle fetched.
@@ -2285,8 +2832,252 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn('NK_ANDROID_SHOWCASE_REQUIRED: "1"', check)
         for variable in ("NK_ANDROID_SHOWCASE_DEMO_ROOT", "ANDROID_SDL3_LIBDIR", "NK_ANDROID_NDK_STUB_DIR"):
             self.assertIn(f"{variable}=", check)
-        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{min_sdk}", check)
+        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{title_api}", check)
         self.assertIn("-m unittest -v tools.test_android_build.AndroidShowcaseBuildTests", check)
+
+    APK_STEPS: ClassVar[dict[str, str]] = {
+        # #4644: the APK licence-text check, and #4977: the Build for Android export route.
+        "Check the licence texts in the debug APK": "AndroidApkLicenceTextTests",
+        "Run the Build for Android export route": "AndroidPackageExportRouteTests",
+    }
+
+    def test_job_runs_the_tests_that_need_a_jdk_and_a_skip_there_fails(self) -> None:
+        """#5498: the self-hosted pool has no JDK, so a landing batch skipped every test that compiles the
+        app's Java, and two pull requests that did not fit together landed green (#5495)."""
+        name = "Run the Android tests that need a JDK or the NDK compiler"
+        key = f"android_build: {name}"
+        block = _ci_job_blocks()["android_build"]
+        self.assertLess(_ci_step_index(block, "Set up Python"), _ci_step_index(block, name))
+        self.assertLess(_ci_step_index(block, "Install the pinned Android SDK packages"), _ci_step_index(block, name))
+        step = _named_step("\n".join(block), name)
+        self.assertNotIn("if", _step_fields(step))
+        self.assertNotIn("continue-on-error", _step_fields(step))
+        script = _step_script(step)
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', script)
+        self.assertRegex(script, r"(?m)^PYTHONPATH=tools python3 -m ci_test_shards --run android_build \\\n"
+                                 rf"  --step '{re.escape(key)}'$")
+        data = ci_test_shards.load_weight_data()
+        listed = ci_test_shards.tests_run_in(key, data)
+        # Whole modules, so a new test that needs a JDK runs here without an edit.
+        for module in ("test_android_build", "test_android_toolchain"):
+            self.assertIn(module, listed)
+        messages = [("test_android_build.AndroidTitleLibraryTests", "a JDK (javac) is required"),
+                    ("test_android_toolchain.ToolchainArchiveTests.test_a_link_is_refused", "needs a JDK")]
+        for entry in data.allowed_skips:
+            if entry.runs_in == key:
+                messages += [(test, entry.reason) for test in entry.tests]
+        others = [entry for entry in data.allowed_skips if entry.runs_in != key]
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            messages, others, job="android_build", runner="github-hosted"), list(dict.fromkeys(messages)))
+        # The pool may skip them, and a hosted shard, which has a JDK, may not.
+        jdk = messages[:2]
+        for runner, unexpected in (("self-hosted", []), ("github-hosted", jdk)):
+            with self.subTest(runner=runner):
+                self.assertEqual(ci_test_shards.unexpected_skips(
+                    jdk, data.allowed_skips, job="python_tools", runner=runner), unexpected)
+
+    def test_job_runs_the_licence_check_and_the_export_route_on_the_apk_it_built(self) -> None:
+        """#4644, #4977: both tests reported NOT_RUN in every hosted run, because no job named an APK.
+        The job now runs each on the APK it built, after the showcase check, required: a missing input
+        fails the test, and the step passes only on unittest's bare OK, so no skip is reported green."""
+        block = _ci_job_blocks()["android_build"]
+        text = "\n".join(block)
+        positions = [_ci_step_index(block, name) for name in
+                     ("Build the Android launcher APK for arm64-v8a", "Check the showcase title libraries",
+                      *self.APK_STEPS)]
+        self.assertEqual(positions, sorted(positions))
+        apk = 'NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"'
+        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", text)
+        for name, test_class in self.APK_STEPS.items():
+            with self.subTest(step=name):
+                step = _named_step(text, name)
+                fields = _step_fields(step)
+                self.assertNotIn("if", fields)
+                self.assertNotIn("continue-on-error", fields)
+                self.assertIn('NK_ANDROID_EXPORT_REQUIRED: "1"', step)
+                script = _step_script(step)
+                self.assertIn("set -euo pipefail", script)
+                self.assertIn(apk, script)
+                self.assertIn(f"python3 -m unittest -v tools.test_android_build.{test_class} 2>&1 | tee", script)
+        licence = _step_script(_named_step(text, "Check the licence texts in the debug APK"))
+        # The SDL3_ttf texts are checked byte for byte against the checkout Gradle fetched.
+        self.assertIn('"-Pnk.depsDir=$RUNNER_TEMP/android-deps"', self.job)
+        self.assertIn('NK_ANDROID_DEPS_DIR="$RUNNER_TEMP/android-deps"', licence)
+        export = _step_script(_named_step(text, "Run the Build for Android export route"))
+        # The pinned NDK, not the runner image's ANDROID_NDK_HOME, which the build would look at first.
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', export)
+        self.assertIn('ndk="$ANDROID_HOME/ndk/$ndk_version"', export)
+        self.assertIn('ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk"', export)
+        self.assertIn('ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include"', export)
+
+    def test_the_apk_steps_pass_only_on_a_bare_ok(self) -> None:
+        """Each APK step runs with python3 replaced by unittest's last line for each outcome: a skip that
+        reached the end anyway, a failure or an error fails the step, and only a bare OK passes."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        text = "\n".join(_ci_job_blocks()["android_build"])
+        outcomes = {"OK": 0, "OK (skipped=1)": 1, "FAILED (failures=1)": 1, "FAILED (errors=1)": 1}
+        for name in self.APK_STEPS:
+            script = _step_script(_named_step(text, name))
+            for last, status in outcomes.items():
+                with self.subTest(step=name, last=last), tempfile.TemporaryDirectory(prefix="apk step ") as tmp:
+                    failed = last.startswith("FAILED")
+                    stub = f'python3() {{ printf "Ran 1 test\\n\\n%s\\n" "{last}"; return {int(failed)}; }}\n'
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "GITHUB_WORKSPACE": _bash_path(tmp),
+                           "ANDROID_HOME": _bash_path(tmp)}
+                    done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", stub + script], env=env,
+                                          capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                    if last == "OK (skipped=1)":
+                        self.assertIn("must run without a skip", done.stderr)
+
+    def test_the_emulator_job_plays_the_built_apk_and_export_and_blocks_nothing(self) -> None:
+        """#4972: android_emulator starts the APK android_build built and imports the game its export
+        route built with it. It runs where android_build does, but only nightly and on a manual run,
+        after it succeeded, and no aggregate reads it (docs/CI.md, "Android emulator smoke")."""
+        blocks = _ci_job_blocks()
+        build, smoke = blocks["android_build"], blocks["android_emulator"]
+        text = "\n".join(smoke)
+        nightly = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+        self.assertEqual(_job_if(smoke), f"{_job_if(build)} && needs.android_build.result == 'success' && {nightly}")
+        self.assertIn("    needs: [classify, android_build]", smoke)
+        self.assertIn("    runs-on: ubuntu-26.04", smoke)
+        self.assertNotIn("continue-on-error", text)
+        for reader in ("\n".join(blocks["ci_required"]), "\n".join(blocks["ci_quick"]),
+                       (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8")):
+            self.assertNotIn("android_emulator", reader)
+        # The export route writes the payload, the artifact carries it and the smoke reads it.
+        route = _named_step("\n".join(build), "Run the Build for Android export route")
+        self.assertIn("NK_ANDROID_SMOKE_DIR: >-", route)
+        self.assertIn("format('{0}/android-smoke', runner.temp) || '' }}", route)
+        keep = _named_step("\n".join(build), "Keep the exported test game for the emulator smoke")
+        for step in (route, keep):
+            self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", step)
+        self.assertIn("path: ${{ runner.temp }}/android-smoke", keep)
+        apk = "\n".join(_required(_ci_step(build, "Keep the debug APK for installing on a phone"), "APK upload"))
+        for upload, download, path, argument in (
+                (apk, "Fetch the debug APK", "apk", '--apk "$RUNNER_TEMP/apk/app-debug.apk"'),
+                (keep, "Fetch the exported test game", "android-smoke", '--payload "$RUNNER_TEMP/android-smoke"')):
+            with self.subTest(step=download):
+                name = _matched(re.search(r"(?m)^          name: (\S+)$", upload)).group(0)
+                step = _named_step(text, download)
+                self.assertIn(name, step)
+                self.assertIn(f"path: ${{{{ runner.temp }}}}/{path}", step)
+                self.assertIn(argument, text)
+        # Without this rule the runner's user cannot open /dev/kvm, and -accel on stops the emulator.
+        kvm = _named_step(text, "Let the runner's user open KVM")
+        self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
+        self.assertIn("| sudo tee /etc/udev/rules.d/", kvm)
+        self.assertLess(kvm.index("udevadm control --reload-rules"), kvm.index("udevadm trigger --name-match=kvm"))
+        self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
+        self.assertIn("assembleDebugAndroidTest", route)
+        # The steps' limits end before the job's, so the log and the screens are kept then too
+        # (tools/test_android_build.py holds each to its smoke's waits); so they are from a failed run.
+        limit = re.compile(r"(?m)^ +timeout-minutes: (\d+)$")
+        own = [int(_matched(limit.search(_named_step(text, name))).group(1)) for name in self._SMOKES]
+        self.assertGreaterEqual(int(_matched(limit.search(text)).group(1)), sum(own) + 10)
+        self.assertIn("if: ${{ !cancelled() }}", _named_step(text, "Keep the smoke's logs and screens"))
+
+    _SMOKES = {"Import and play the test game in the app": "app-smoke",
+               "Add the build through Android's file picker": "picker-smoke"}
+
+    def test_each_smoke_ends_its_step_with_its_own_exit_code(self) -> None:
+        """The two steps run with stand-ins for the emulator, adb and Python. The second runs only after a
+        green first one, on an emulator without the app.
+
+        Mutants killed: the first step's status dropped (|| true), and a failed uninstall passed over."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        text = "\n".join(_ci_job_blocks()["android_emulator"])
+        first, second = (_named_step(text, name) for name in self._SMOKES)
+        self.assertLess(text.index(first), text.index(second))
+        self.assertNotIn("if", _step_fields(second))
+        for step, smoke in zip((first, second), self._SMOKES.values(), strict=True):
+            for uninstall, status in ((0, 0), (0, 2), *([(1, 0)] if step is second else [])):
+                with self.subTest(smoke=smoke, uninstall=uninstall, status=status), \
+                        tempfile.TemporaryDirectory(prefix="smoke step ") as tmp:
+                    root = Path(tmp)
+                    for tool, body in (("emulator/emulator", "echo the emulator speaks"),
+                                       ("platform-tools/adb", f'echo "adb $*" >> "$RUNNER_TEMP/calls"\nexit {uninstall}')):
+                        (root / tool).parent.mkdir()
+                        (root / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
+                        (root / tool).chmod(0o755)
+                    stub = f'python3() {{ echo "$*" >> "$RUNNER_TEMP/calls"; return {status}; }}\n'
+                    done = subprocess.run(
+                        [bash, "--noprofile", "--norc", "-e", "-c", stub + _step_script(step)], capture_output=True,
+                        text=True, env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "ANDROID_HOME": _bash_path(tmp)},
+                        timeout=60)
+                    self.assertEqual(done.returncode, uninstall or status, done.stdout + done.stderr)
+                    calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+                    if step is second:
+                        self.assertEqual(calls.pop(0), "adb uninstall io.github.jstar269.nakagawa")
+                    evidence = "smoke-evidence" + ("/picker" if step is second else "")
+                    test = f' --test-apk {_bash_path(tmp)}/android-smoke/picker.apk' if step is second else ""
+                    self.assertEqual(calls, [] if uninstall else [
+                        f"tools/android_test_runner.py {smoke} --apk {_bash_path(tmp)}/apk/app-debug.apk "
+                        f"--payload {_bash_path(tmp)}/android-smoke{test} --artifacts {_bash_path(tmp)}/{evidence}"])
+
+    def test_the_emulator_image_runs_the_apps_android_and_its_pins_are_documented(self) -> None:
+        """The image is the Android version the app is compiled for, a Google APIs one, since only
+        those translate arm64 code; CI.md names each package with the revision the job expects."""
+        install = _step_script(_named_step("\n".join(_ci_job_blocks()["android_emulator"]),
+                                           "Install the emulator and its Android 17 image"))
+        platform = self._pinned()["platform"]
+        self.assertIn(f'image="system-images;{platform};google_apis;x86_64"', install)
+        revisions = dict(re.findall(r"(?m)^((?:platform-tools|emulator|system-images/\S+)) ([0-9.]+)$", install))
+        self.assertEqual(set(revisions), {"platform-tools", "emulator", f"system-images/{platform}/google_apis/x86_64"})
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Android emulator smoke")
+        for folder, revision in revisions.items():
+            with self.subTest(package=folder):
+                self.assertIn(f"`{folder.replace('/', ';')}` revision {revision}", " ".join(section.split()))
+
+    def test_the_emulator_job_warns_about_another_revision_and_goes_on(self) -> None:
+        """The install step run with stand-ins for the SDK's tools, on an image that sets XDG_CONFIG_HOME
+        as GitHub's do. The avdmanager stand-in puts the device where command-line tools 20.0 do, and the
+        next step must get the same folder, or its emulator does not know the device."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script(_named_step("\n".join(_ci_job_blocks()["android_emulator"]),
+                                          "Install the emulator and its Android 17 image"))
+        revisions = dict(re.findall(r"(?m)^((?:platform-tools|emulator|system-images/\S+)) ([0-9.]+)$", script))
+        for newer in (None, "emulator"):
+            with self.subTest(newer=newer), tempfile.TemporaryDirectory(prefix="emulator step ") as tmp:
+                root = Path(tmp)
+                for folder, revision in revisions.items():
+                    (root / folder).mkdir(parents=True)
+                    (root / folder / "source.properties").write_text(
+                        f"Pkg.Desc=x\nPkg.Revision={'99.0' if folder == newer else revision}\n", encoding="utf-8")
+                tools = root / "cmdline-tools" / "latest" / "bin"
+                tools.mkdir(parents=True)
+                for tool, body in (("sdkmanager", "exit 0"), ("avdmanager", (
+                        'avds="${XDG_CONFIG_HOME:-$HOME}/.android/avd"\n'
+                        '[ ! -d "${ANDROID_AVD_HOME:-}" ] || avds=$ANDROID_AVD_HOME\n'
+                        'mkdir -p "$avds/nk-smoke.avd"\n'
+                        "printf '%s\\n' hw.lcd.width=320 disk.dataPartition.size=6G abi.type=x86_64 "
+                        '> "$avds/nk-smoke.avd/config.ini"'))):
+                    (tools / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
+                    (tools / tool).chmod(0o755)
+                (root / ".config").mkdir()
+                github_env = root / "github_env"
+                github_env.touch()
+                env = {**os.environ, "ANDROID_HOME": _bash_path(tmp), "HOME": _bash_path(tmp),
+                       "XDG_CONFIG_HOME": _bash_path(root / ".config"), "GITHUB_ENV": _bash_path(github_env)}
+                env.pop("ANDROID_AVD_HOME", None)
+                done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True,
+                                      env=env, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                [config] = root.rglob("config.ini")
+                self.assertEqual(github_env.read_text(encoding="utf-8").strip(),
+                                 f"ANDROID_AVD_HOME={_bash_path(config.parent.parent)}")
+                self.assertEqual("::warning::" in done.stdout, newer is not None, done.stdout)
+                self.assertEqual(sorted(config.read_text(encoding="utf-8").split()), sorted([
+                    "abi.type=x86_64", "hw.lcd.width=1280", "hw.lcd.height=720", "hw.lcd.density=160",
+                    "hw.keyboard=yes", "disk.dataPartition.size=4G"]))
 
     def test_ci_required_reads_the_android_build(self) -> None:
         required_job = "\n".join(_ci_job_blocks()["ci_required"])
@@ -2582,6 +3373,12 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
                       self.build)
         self.assertIn("id: android-build", self.build)
         job = "\n".join(self.block)
+        # The picker's test app (#4972) is built by a second call, which checks the sums too.
+        calls = re.findall(r"gradle --no-daemon -p android (\w+)((?:[^\n]*\\\n)*[^\n]*)", job)
+        self.assertEqual([task for task, _ in calls], ["assembleDebug", "assembleDebugAndroidTest"])
+        for task, options in calls:
+            with self.subTest(task=task):
+                self.assertIn(" --dependency-verification strict ", options)
         # CI only checks the committed sums: it never writes them, and never relaxes the check.
         for banned in ("--write-verification-metadata", "lenient", "dependency-verification off",
                        "dependency-verification=off", "org.gradle.dependency.verification"):
@@ -2594,7 +3391,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         self.assertIn(_GRADLE_STORE_PATH, self.restore)
         restore = self._joined(self.restore)
         self.assertIn(
-            "key: >- android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ "
+            "key: >- android-gradle-deps-v1-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ "
             "hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', "
             "'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts', "
             "'android/app/build.gradle.kts') }}",
@@ -2611,7 +3408,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         # exact key or from nothing, so it saves exactly what its own build used.
         self.assertIn(
             "restore-keys: >- ${{ needs.classify.outputs.save_compiler_cache != 'true' && "
-            "format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}",
+            "format('android-gradle-deps-v1-ubuntu-26.04-{0}-{1}-', runner.os, runner.arch) || '' }}",
             restore,
         )
 
@@ -2631,6 +3428,216 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         # The helper reports the attempts only on success (GradleRetryHelperTests runs it).
         helper = _step_env_value(_required(_ci_step(self.block, self.BUILD), "build step"), "NK_GRADLE_RETRY")
         self.assertIn('echo "attempts=$attempt" >> "$GITHUB_OUTPUT"', helper)
+
+
+class NativeCacheKeyTests(unittest.TestCase):
+    """#5445: the apt, SDL3 and SDL3_ttf caches are keyed on what determines their content, only a
+    run on main saves the apt archives, and the Linux builds use every core.
+
+    The keys used to hash the whole of ci.yml, so any edit to it made every job rebuild both
+    libraries and save the packages again, once per pull request."""
+
+    JOBS = ("quick_c_compile", "quick_player_ui", "native_tools", "c_coverage")
+    APT_STEP, SDL_STEP, TTF_STEP = (
+        "Key the native apt packages", "Key the pinned SDL3 install", "Key the pinned SDL3_ttf install")
+    RESTORE = "Restore the native apt package cache"
+    TRIM = "Keep only this run's apt archives for the main save"
+    SAVE = "Save the native apt packages from a main run"
+    RECIPES = {SDL_STEP: "build-sdl3.sh", TTF_STEP: "build-sdl3-ttf.sh"}
+    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo \"cmake version $NK_TEST_CMAKE\"; }\n"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.native = self.blocks["native_tools"]
+
+    def _step(self, name: str, job: str = "native_tools") -> str:
+        return "\n".join(_required(_ci_step(self.blocks[job], name), f"{job} lost the step {name!r}"))
+
+    def _script(self, name: str) -> str:
+        step = _named_step("\n".join(self.native), name)
+        # Only an explicit bash gets pipefail, without which a failed hash would publish an empty one.
+        self.assertEqual(_step_fields(step).get("shell"), "bash", name)
+        return _step_script(step)
+
+    def _keys(self, *edits: tuple[str, str, str]) -> dict[str, str]:
+        """The key each step publishes, run in order in an empty folder, after ``edits``: (step, old, new)."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        keys: dict[str, str] = {}
+        with tempfile.TemporaryDirectory(prefix="cache keys ") as tmp:
+            exported: dict[str, str] = {}
+            for name in (self.APT_STEP, self.SDL_STEP, self.TTF_STEP):
+                script = self._script(name)
+                for step, old, new in edits:
+                    if step == name:
+                        self.assertEqual(script.count(old), 1, f"{name}: {old!r}")
+                        script = script.replace(old, new)
+                github_env, output = Path(tmp) / f"{len(keys)}.env", Path(tmp) / f"{len(keys)}.out"
+                workdir = Path(tmp) / f"{len(keys)}.empty"
+                workdir.mkdir()
+                result = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", self.TOOLS + script], cwd=workdir,
+                    env={**os.environ, **exported, "LC_ALL": "C", "NK_TEST_CMAKE": _pinned_cmake(),
+                         "GITHUB_ENV": _bash_path(github_env),
+                         "GITHUB_OUTPUT": _bash_path(output), "RUNNER_TEMP": _bash_path(tmp)},
+                    capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+                for line in github_env.read_text(encoding="utf-8").splitlines():
+                    variable, _, value = line.partition("=")
+                    exported[variable] = value
+                line, = output.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(line.startswith("key="), line)
+                keys[name] = line[len("key="):]
+        return keys
+
+    def test_no_cache_key_hashes_a_workflow_file(self) -> None:
+        for path in sorted((ROOT / ".github").rglob("*.yml")):
+            text = _uncommented(path.read_text(encoding="utf-8"))
+            with self.subTest(path=path.name):
+                self.assertNotRegex(text, r"hashFiles\([^)]*\.github/")
+                self.assertNotRegex(text, r"sha256sum[^\n|]*\.github/workflows")
+
+    def test_each_key_changes_with_its_content_and_with_nothing_else(self) -> None:
+        # The steps run in an empty folder, so no key can depend on the workflow file.
+        base = self._keys()
+        self.assertEqual(base, self._keys())
+        self.assertEqual(len(set(base.values())), 3)
+        for step in self.RECIPES:
+            self.assertIn(f"-gcc13.3.0-cmake{_pinned_cmake()}-", base[step])
+        with mock.patch.object(sys.modules[__name__], "_pinned_cmake", return_value="99.0.0"):
+            bumped = self._keys()
+        self.assertEqual(bumped[self.APT_STEP], base[self.APT_STEP])
+        for step in self.RECIPES:
+            self.assertIn("-cmake99.0.0-", bumped[step])
+        everything = {self.APT_STEP, self.SDL_STEP, self.TTF_STEP}
+        libraries = {self.SDL_STEP, self.TTF_STEP}
+        for step, old, new, changed in (
+            (self.APT_STEP, " xvfb", " xvfb libwayland-dev", everything),
+            (self.SDL_STEP, "SDL3_VERSION=3.4.22", "SDL3_VERSION=3.4.23", libraries),
+            (self.SDL_STEP, "SDL3_COMMIT=4efb4a0d", "SDL3_COMMIT=00000000", libraries),
+            (self.SDL_STEP, "-DSDL_X11=ON", "-DSDL_X11=OFF", libraries),
+            # A change to the build outside its options, and a rebuild asked for by hand.
+            (self.SDL_STEP, '\ncmake -S "$RUNNER_TEMP/SDL" ', '\nCFLAGS=-O0 cmake -S "$RUNNER_TEMP/SDL" ', libraries),
+            (self.SDL_STEP, "sdl3-v2-", "sdl3-v3-", libraries),
+            (self.TTF_STEP, "--init --depth 1", "--init --recursive", {self.TTF_STEP}),
+            (self.TTF_STEP, "SDL3_TTF_COMMIT=a1ce3670", "SDL3_TTF_COMMIT=00000000", {self.TTF_STEP}),
+            (self.TTF_STEP, "-DSDLTTF_HARFBUZZ=ON", "-DSDLTTF_HARFBUZZ=OFF", {self.TTF_STEP}),
+        ):
+            with self.subTest(step=step, new=new):
+                keys = self._keys((step, old, new))
+                self.assertEqual({name for name in base if keys[name] != base[name]}, changed)
+
+    def test_the_steps_take_their_content_only_from_what_the_keys_hash(self) -> None:
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                install = _uncommented(self._step("Install native test dependencies", job))
+                self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', install)
+                self.assertRegex(install, r'(?m) nk-apt-install "\$\{packages\[@\]\}"$')
+                job_text = "\n".join(self.blocks[job])
+                for key_step, build_step, commit in (
+                    (self.SDL_STEP, "Build pinned SDL3 for headless Linux runtime", "SDL3_COMMIT"),
+                    (self.TTF_STEP, "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz", "SDL3_TTF_COMMIT"),
+                ):
+                    # The build step runs the hashed recipe and adds nothing to it.
+                    fields = _step_fields(_named_step(job_text, build_step))
+                    self.assertEqual(set(fields), {"if", "run"})
+                    self.assertEqual(fields["run"], f'bash "$RUNNER_TEMP/{self.RECIPES[key_step]}"')
+                    head = f"""cat > "$RUNNER_TEMP/{self.RECIPES[key_step]}" <<'RECIPE'\n"""
+                    recipe = _step_script(_named_step(job_text, key_step)).partition(head)[2].partition("RECIPE\n")[0]
+                    self.assertTrue(recipe.startswith("set -euo pipefail\noptions=(\n"), recipe)
+                    self.assertIn('"${options[@]}"', recipe)
+                    self.assertIn(f'fetch --depth 1 origin "${commit}"', recipe)
+                    self.assertEqual(re.findall(r"(?m)^(\w+)=\S+ ", recipe), ["DESTDIR"],
+                                     "a build setting belongs in the options, not in front of a command")
+                # A variable set for the whole job would reach the library builds but not their keys.
+                self.assertNotRegex(_uncommented(job_text),
+                                    r"(?m)^\s+(?:CC|CXX|C(?:XX|PP)?FLAGS|LDFLAGS|CMAKE_\w+)\s*:")
+
+    def test_only_a_main_run_saves_the_apt_archives(self) -> None:
+        ci = _workflow_text("ci.yml")
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                restore = self._step(self.RESTORE, job)
+                self.assertRegex(restore, r"uses: actions/cache/restore@[0-9a-f]{40} # v\d")
+                self.assertIn("key: ${{ steps.apt-key.outputs.key }}", restore)
+                self.assertIn("            ${{ steps.apt-key.outputs.key }}-\n", restore)
+        # actions/cache (without /restore) saves in its post step on every event.
+        self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*apt-archives")
+        saves = [(job, line) for job, lines in self.blocks.items() for line in lines
+                 if "name: " + self.SAVE in line or "name: " + self.TRIM in line]
+        self.assertEqual([job for job, _ in saves], ["native_tools", "native_tools"])
+        save = self._step(self.SAVE)
+        self.assertRegex(save, r"uses: actions/cache/save@[0-9a-f]{40} # v\d")
+        self.assertIn("key: ${{ steps.apt-archives.outputs.key }}", save)
+        for step in (self._step(self.TRIM), save):
+            condition, = re.findall(r"(?m)^\s+if: (.*)$", step)
+            # tools/test_ci_paths.py proves this output false for every pull request and landing batch.
+            self.assertTrue(condition.startswith("needs.classify.outputs.save_compiler_cache == 'true' && "), condition)
+            self.assertNotIn("||", condition)
+            # The pool's image already has the packages, so a run there would save a smaller set.
+            for environment, main, saved in (
+                ("github-hosted", "true", True), ("self-hosted", "true", False), ("github-hosted", "false", False),
+            ):
+                with self.subTest(step=step.splitlines()[0].strip(), environment=environment, main=main):
+                    self.assertIs(_actions_eval(condition, {
+                        "needs": {"classify": {"outputs": {"save_compiler_cache": main}}},
+                        "matrix": {"part": "core"}, "runner": {"environment": environment},
+                        "steps": {"apt-archives": {"outputs": {"key": "apt-x"}}}}), saved)
+        path = "path: ${{ runner.temp }}/apt-archives"
+        self.assertIn(path, save)
+        self.assertIn(path, self._step(self.RESTORE))
+
+    def test_the_main_save_keeps_the_installed_archives_and_skips_an_unchanged_set(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        # Archives are named package_version_arch.deb; only cmake 2 and xvfb 1 are installed.
+        stubs = textwrap.dedent("""\
+            dpkg-deb() { local name="${!#}"; name="${name%.deb}"; echo "${name//_/ }"; }
+            dpkg-query() { case "${!#}" in cmake:amd64) printf 2 ;; xvfb:all) printf 1 ;; *) return 1 ;; esac; }
+        """)
+        script = stubs + self._script(self.TRIM)
+
+        def run(names: Sequence[str], restored: str) -> tuple[list[str], str]:
+            with tempfile.TemporaryDirectory(prefix="apt archives ") as tmp:
+                archives = Path(tmp) / "apt-archives"
+                archives.mkdir()
+                for name in names:
+                    (archives / name).touch()
+                output = Path(tmp) / "out"
+                output.touch()
+                result = subprocess.run(
+                    [bash or "", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(Path(tmp)), "GITHUB_OUTPUT": _bash_path(output),
+                         "PACKAGES_KEY": "apt-x", "RESTORED_KEY": restored},
+                    capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return sorted(path.name for path in archives.iterdir()), output.read_text(encoding="utf-8").strip()
+
+        current = ["cmake_2_amd64.deb", "xvfb_1_all.deb"]
+        kept, first = run([*current, "cmake_1_amd64.deb", "dropped_1_amd64.deb"], "")
+        self.assertEqual(kept, current)
+        self.assertRegex(first, r"^key=apt-x-[0-9a-f]{16}$")
+        self.assertEqual(run(current, first[len("key="):]), (current, ""), "an unchanged set must not be saved")
+        self.assertEqual(run(current, "apt-x-0123456789abcdef"), (current, first))
+        self.assertNotEqual(run(["cmake_2_amd64.deb"], "")[1], first, "the key must name the archives")
+        self.assertEqual(run([], ""), ([], ""), "nothing to save")
+
+    def test_the_linux_builds_use_every_core(self) -> None:
+        ci = _uncommented(_workflow_text("ci.yml"))
+        builds = re.findall(r"cmake --build [^\n]*", ci)
+        self.assertGreaterEqual(len(builds), 13)
+        for build in builds:
+            self.assertIn('--parallel "$(nproc)"', build)
+        for name, target in (
+            ("Compile host-neutral runtime objects on Linux", "portable-core-objects"),
+            ("Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)",
+             "native-core-tests"),
+        ):
+            with self.subTest(target=target):
+                command, = re.findall(rf"(?m)^\s+run: (.*\b{target})$", self._step(name))
+                self.assertIn('make -j"$(nproc)" ', command)
 
 
 class WindowsCompilerCacheTests(unittest.TestCase):
@@ -2726,9 +3733,10 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         for step in (self.trim, self.save):
             self.assertIn(_WINDOWS_MAIN_SAVE_CONDITION, " ".join(line.strip() for line in step.splitlines()))
         self.assertIn('ccache --evict-older-than "${age}s"', self.trim)
-        # The other save is the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests).
-        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 2,
-                         "the compiler cache and the Gradle dependency store are the only saves")
+        # The others are the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests)
+        # and the native apt archives (NativeCacheKeyTests).
+        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 3,
+                         "the compiler cache, the Gradle dependency store and the apt archives are the only saves")
         self.assertIn(
             "save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}",
             "\n".join(_ci_job_blocks()["classify"]),
@@ -2747,7 +3755,8 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*ccache")
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*gradle")
         writes = {"windows_runtime": [self.TRIM, self.SAVE],
-                  "android_build": [AndroidGradleDependencyStoreTests.SAVE]}
+                  "android_build": [AndroidGradleDependencyStoreTests.SAVE],
+                  "native_tools": [NativeCacheKeyTests.SAVE]}
         for job, lines in _ci_job_blocks().items():
             step = None
             for line in lines:
@@ -3116,6 +4125,7 @@ class PublicExportJobTests(unittest.TestCase):
     FIXTURE_JOB = "guest_fixtures"
     #: The jobs that download a fixture artifact, and the artifact steps they run.
     FIXTURE_CONSUMERS = {
+        "linux_arm64": ("Fetch the profile-zero fixture built from source",),
         "python_tools": ("Fetch the profile-zero fixture built from source",),
         "windows_runtime": ("Fetch the profile-zero fixture built from source",
                             "Fetch the homebrew fixtures built from source"),
@@ -3150,8 +4160,11 @@ class PublicExportJobTests(unittest.TestCase):
         "!(needs.classify.outputs.allow_substantive == 'true' && needs.classify.outputs.run_native == 'true') }}"
     )
     MARKDOWN_STEPS = {
-        "Set up Node.js": 'node-version: "26.13.1"',
-        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.24.1",
+        "Set up Node.js": 'node-version: "26.15.1"',
+        "Install markdownlint from its lock file":
+            "run: npm ci --prefix .github/markdownlint --ignore-scripts --no-audit --no-fund",
+        "Lint repository Markdown":
+            "run: node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs",
     }
     MARKDOWN_CONDITION = "if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}"
     # The steps of the former profile_zero_fixture job, in guest_fixtures after its checkout and
@@ -3242,28 +4255,156 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("    timeout-minutes: 35", hygiene)
 
     def test_betterleaks_history_scan_is_bounded_to_this_change(self) -> None:
-        """A pull request is scanned only for the commits it adds; never with `git log --all`.
-
-        The checkout fetches every branch (fetch-depth: 0), and Betterleaks' default log
-        options are `--all`, so one unrelated branch's finding failed every pull request.
-        Pushes and other events scan all history reachable from HEAD.
-        """
+        for name in ("Run shared all-files checks", "Locate the pinned Betterleaks binary"):
+            self.assertIn("PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit",
+                          "\n".join(_ci_step(self.blocks["hygiene"], name) or []))
         step = _ci_step(self.blocks["hygiene"], "Scan reachable sanitized Git history with Betterleaks")
         self.assertIsNotNone(step)
-        text = "\n".join(step or [])
+        step_text = "\n".join(step or [])
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", step_text)
+        self.assertIn("revision=HEAD", step_text)
+        self.assertIn('if [ -n "$BASE_SHA" ]; then\n            revision="${BASE_SHA}..HEAD"', step_text)
+        self.assertNotIn("continue-on-error", step_text)
+        options = " ".join((*betterleaks_canary.DETECTION_ONLY, *betterleaks_canary.HISTORY_OPTIONS))
         scans = [line.strip() for line in step or [] if '"$BETTERLEAKS_BIN" git .' in line]
-        self.assertEqual(len(scans), 2, text)
-        self.assertTrue(all("--log-opts=" in scan for scan in scans),
-                        "a bare `git .` scan defaults to `git log --all`")
-        self.assertFalse(any("--all" in scan for scan in scans))
-        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", text)
-        self.assertIn('if [ -n "$BASE_SHA" ]; then', text)
-        # The canary proves a merge-only value is found with these exact log options, and
-        # `git log -p` gives a merge commit no patch without `--diff-merges`.
-        options = betterleaks_canary.HISTORY_LOG_OPTIONS
-        self.assertIn("--diff-merges=first-parent", options)
-        self.assertIn(f'--log-opts="{options} ${{BASE_SHA}}..HEAD"', scans[0])
-        self.assertIn(f'--log-opts="{options} HEAD"', scans[1])
+        self.assertEqual(scans, [
+            f'"$BETTERLEAKS_BIN" git . --config "$config" {options} --revision="$revision" 2>&1 | tee -a "$log"',
+        ])
+        self.assertIn("--no-allow-signatures", scans[0].split())
+        self.assertIn("--git-max-blob-mib=100", scans[0].split())
+
+    def test_betterleaks_history_scan_fails_when_content_is_skipped_over_a_limit(self) -> None:
+        """Betterleaks v2 skips a blob over its size limit, or a commit over its tree limits, with a warning, and
+        still reports no leaks with exit 0. Failing-before: the step ran the scanner alone, so a token in a skipped
+        blob passed."""
+        step = _ci_step(self.blocks["hygiene"], "Scan reachable sanitized Git history with Betterleaks")
+        step_text = "\n".join(step or [])
+        self.assertIn('          log="$RUNNER_TEMP/betterleaks-history.log"\n', step_text)
+        self.assertIn("          set -euo pipefail\n", step_text)
+        self.assertIn(
+            f"          if grep -F -q '{betterleaks_canary.LIMIT_SKIP}' \"$log\"; then\n"
+            '            echo "::error::Betterleaks skipped Git content over a size limit, so the history scan is '
+            'incomplete"\n'
+            "            exit 1\n"
+            "          fi",
+            step_text,
+        )
+        self.assertLess(step_text.index('| tee -a "$log"\n          done\n'), step_text.index("if grep -F -q"))
+
+    def test_betterleaks_hook_scans_supplied_files_without_provider_requests(self) -> None:
+        config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        entry = re.search(r"(?m)^        entry: betterleaks (.*)$", config)
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        options = " ".join(betterleaks_canary.DETECTION_ONLY)
+        self.assertEqual(entry[1], f"fs --config .betterleaks.toml {options}")
+        self.assertIn("--no-allow-signatures", entry[1].split())
+        self.assertIn("        pass_filenames: true\n        stages: [pre-commit]", config[entry.end():])
+
+    #: The exceptions each side of the history scan's repository holds, told apart by their bytes.
+    BASE_EXCEPTIONS, HEAD_EXCEPTIONS = b"# the base commit's exceptions\n", b"# the pull request's own exceptions\n"
+
+    def _run_history_scan(self, scanner: str, base: str = "",
+                          ) -> tuple[subprocess.CompletedProcess[str], list[str], list[bytes]]:
+        """Run the history step's own script as the runner does, with a stub scanner, in a repository whose HEAD
+        changed .betterleaks.toml. ``base`` names the commit the pull request starts from (none: another event).
+        Also return the arguments of each scan and the bytes of the configuration it was given. The stub's own
+        ``$exceptions`` holds those bytes."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _named_step("\n".join(self.blocks["hygiene"]), "Scan reachable sanitized Git history with Betterleaks")
+        self.assertEqual(_step_fields(step)["shell"], "bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            repository = scratch / "checkout"
+            repository.mkdir()
+            run_git(["init", "-q"], cwd=repository, check=True, capture_output=True)
+            for name, content in (("before", None), ("base", self.BASE_EXCEPTIONS), ("head", self.HEAD_EXCEPTIONS)):
+                (repository / "note.md").write_text(f"{name}\n", encoding="utf-8")
+                if content is not None:
+                    (repository / ".betterleaks.toml").write_bytes(content)
+                run_git(["-c", "core.autocrlf=false", "add", "."], cwd=repository, check=True, capture_output=True)
+                run_git(["commit", "-qm", name], cwd=repository, check=True)
+                run_git(["tag", name], cwd=repository, check=True, capture_output=True)
+            stub = scratch / "betterleaks"
+            stub.write_bytes((
+                '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$NK_TEST_ARGS"\n'
+                'while [ "$1" != --config ]; do shift; done\n'
+                'exceptions="$(cat "$2")"\nprintf "%s\\n" "$exceptions" >> "$NK_TEST_ARGS.configs"\n'
+                f"{scanner}\n").encode())
+            stub.chmod(0o755)
+            script = scratch / "step.sh"
+            script.write_bytes(_step_script(step).encode("utf-8"))
+            arguments = scratch / "arguments"
+            env = isolated_git_env(root=repository) | {
+                "BASE_SHA": base, "BETTERLEAKS_BIN": _bash_path(stub),
+                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
+            done = subprocess.run(
+                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=repository, env=env,
+                capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+            configs = scratch / "arguments.configs"
+            return (done, arguments.read_text(encoding="utf-8").splitlines() if arguments.is_file() else [],
+                    configs.read_bytes().splitlines(keepends=True) if configs.is_file() else [])
+
+    def test_betterleaks_history_step_passes_only_on_a_complete_clean_scan(self) -> None:
+        """The scan's output goes through tee, so without pipefail the step would end with tee's exit code.
+        Failing-before: with `set +o pipefail` ahead of the scan a leak exited 0 and every test passed."""
+        for base, revision in (("", "HEAD"), ("base", "base..HEAD")):
+            with self.subTest(base=base):
+                done, scans, _ = self._run_history_scan("echo 'INF no leaks found' >&2", base)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("no leaks found", done.stdout)
+                self.assertTrue(scans, "the stub scanner did not run")
+                for arguments in scans:
+                    self.assertIn(f"--revision={revision}", arguments.split())
+        for label, scanner in {
+            "leak": "echo 'WRN leaks found: 1' >&2; exit 1",
+            "scanner error": "echo 'FTL unable to load config' >&2; exit 2",
+            "size-limit warning": f"echo 'WRN {betterleaks_canary.LIMIT_SKIP}' >&2",
+        }.items():
+            with self.subTest(label=label):
+                done, scans, _ = self._run_history_scan(scanner)
+                self.assertTrue(scans, "the stub scanner did not run")
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_betterleaks_history_scan_needs_a_pull_requests_exceptions_on_its_base_too(self) -> None:
+        """#5382. Failing before: the scan read .betterleaks.toml from the pull request's own checkout alone, so an
+        exception added beside a secret excused it. A leak that either file reports fails the step. A base commit
+        without the file, or one that cannot be read, stops it before any scan."""
+        clean = "echo 'INF no leaks found' >&2"
+        own, base_own = self.HEAD_EXCEPTIONS, self.BASE_EXCEPTIONS
+        for base, exceptions in (("base", [own, base_own]), ("", [own])):
+            with self.subTest(base=base):
+                done, _, configs = self._run_history_scan(clean, base)
+                self.assertEqual((done.returncode, configs), (0, exceptions), done.stdout + done.stderr)
+        for refusing in (own, base_own):
+            with self.subTest(refusing=refusing):
+                leak = f'if [ "$exceptions" = "{refusing.decode().strip()}" ]; then echo "WRN leaks found: 1"; exit 1; fi'
+                done, _, configs = self._run_history_scan(leak, "base")
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(configs[-1], refusing)
+        for base in ("before", "0" * 40):
+            with self.subTest(base=base):
+                done, scans, _ = self._run_history_scan(clean, base)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(scans, [], "the scanner ran without the base's exceptions")
+
+    def test_hygiene_runs_its_scanner_checks_from_the_protected_canary(self) -> None:
+        """A pull request can change a test module without a CI-change approval, so one that Hygiene ran could alter
+        the job for the steps after it, and a test there could skip unseen. Failing-before: Hygiene ran two classes
+        of this module before its Markdown lint, and with BETTERLEAKS_BIN blank they skipped and the step passed."""
+        hygiene = _uncommented("\n".join(self.blocks["hygiene"]))
+        self.assertNotRegex(hygiene, r"unittest|pytest|\btest_\w+")
+        step = _named_step(hygiene, "Run Betterleaks synthetic canaries")
+        self.assertEqual(_step_fields(step), {
+            "shell": "bash", "run": 'python tools/betterleaks_canary.py --betterleaks "$BETTERLEAKS_BIN"'})
+        canary = "tools/betterleaks_canary.py"
+        self.assertIn(canary, ci_trust_verdict.protected_paths({canary: "x"}, {}, [_workflow_text("ci.yml")]))
+        # Only the locate step sets the binary, so no later step can blank it.
+        self.assertEqual([line.strip() for line in _uncommented(_workflow_text("ci.yml")).splitlines()
+                          if re.search(r"\bBETTERLEAKS_BIN\s*[:=]", line)],
+                         ['echo "BETTERLEAKS_BIN=$betterleaks_bin" >> "$GITHUB_ENV"'])
 
     def test_pre_commit_bootstrap_uses_a_hash_locked_closure(self) -> None:
         step = _ci_step(self.blocks["hygiene"], "Install pre-commit")
@@ -3272,7 +4413,10 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn('--require-hashes', text)
         self.assertIn('pre-commit-requirements.txt', text)
         locks = re.findall(r"<<'LOCK'\n(.*?)\n\s*LOCK", text, re.DOTALL)
-        self.assertEqual(len(locks), 2, "build tools and pre-commit must each have a hash lock")
+        self.assertEqual(len(locks), 1, "pre-commit must have exactly one hash lock")
+        # PyYAML 6.0.5 ships a cp315 wheel, so the step installs wheels only and builds nothing.
+        self.assertNotIn("--no-binary", text)
+        self.assertNotIn("--no-build-isolation", text)
 
         def versions(lock: str) -> dict[str, str]:
             requirements = [line.strip().rstrip("\\").strip()
@@ -3282,28 +4426,20 @@ class PublicExportJobTests(unittest.TestCase):
                 for line in requirements
             }
 
-        build_lock, lock = locks
-        build_versions = versions(build_lock)
+        (lock,) = locks
         package_versions = versions(lock)
-        self.assertEqual(build_versions, {
-            "cython": "3.3.1",
-            "setuptools": "84.2.1",
-            "packaging": "26.3",
-            "wheel": "0.48.0",
-        })
-        self.assertEqual(build_lock.count("--hash=sha256:"), len(build_versions))
         self.assertEqual(package_versions, {
             "cfgv": "3.5.0",
-            "distlib": "0.4.4",
-            "filelock": "4.2.10",
+            "distlib": "0.4.5",
+            "filelock": "4.7.0",
             "identify": "2.6.20",
             "nodeenv": "1.12.0",
-            "packaging": "26.3",
-            "platformdirs": "4.14.5",
+            "packaging": "26.4",
+            "platformdirs": "4.16.0",
             "pre-commit": "4.7.0",
-            "pyyaml": "6.0.3",
-            "python-discovery": "1.9.5",
-            "virtualenv": "21.15.6",
+            "pyyaml": "6.0.5",
+            "python-discovery": "1.9.15",
+            "virtualenv": "21.19.0",
         })
         self.assertEqual(lock.count("--hash=sha256:"), len(package_versions))
 
@@ -3350,7 +4486,7 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertEqual(export.count('echo "a publication gate failed before the candidate audit ran" >&2'), 3)
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
-        self.assertIn('python-version: "3.15.2"', job)
+        self.assertIn('python-version: "3.15.3"', job)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]
@@ -3407,7 +4543,7 @@ class PublicExportJobTests(unittest.TestCase):
         checkout = [line.strip() for line in _ci_step(block, "Check out repository") or [] if line.strip()]
         self.assertEqual(checkout[-2:], ["with:", "persist-credentials: false"])
         self.assertNotIn("fetch-depth: 0", "\n".join(block))
-        self.assertIn('          python-version: "3.15.2"', _ci_step(block, "Set up Python") or [])
+        self.assertIn('          python-version: "3.15.3"', _ci_step(block, "Set up Python") or [])
         # The same runner as public_export: the classifier's 26.04 choice.
         self.assertIn(f"    runs-on: {SELF_HOSTED_RUNS_ON_2604}", block)
         self.assertNotIn("security_publication", "\n".join(block))
@@ -3476,7 +4612,7 @@ class PublicExportJobTests(unittest.TestCase):
         # Apart again, each job has its former limit: 15 here, 15 in public_export.
         self.assertIn("    timeout-minutes: 15", block)
         self.assertIn("    timeout-minutes: 15", self.blocks["public_export"])
-        for job in ("python_tools", "windows_runtime"):
+        for job in self.FIXTURE_CONSUMERS:
             with self.subTest(job=job):
                 consumer = "\n".join(self.blocks[job])
                 self.assertIn("needs.guest_fixtures.result == 'success'", consumer)
@@ -3513,7 +4649,7 @@ class PublicExportJobTests(unittest.TestCase):
         step = "\n".join(_ci_step(windows, run) or [])
         self.assertIn('NK_HOMEBREW_E2E_REQUIRED: "1"', step)
         self.assertIn("NK_HOMEBREW_EBOOT_DIR: ${{ runner.temp }}/homebrew-fixtures", step)
-        self.assertIn("timeout-minutes: 15", step)
+        self.assertIn("timeout-minutes: 25", step)
         # The tests build the player: without the UCRT64 Vulkan headers that build fails
         # and the route would never run (the bare-OK check below would then fail the step).
         self.assertIn("VULKAN_SDK: /ucrt64", step)
@@ -3538,6 +4674,8 @@ class PublicExportJobTests(unittest.TestCase):
                 "test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
                 "test_prepare_without_build_tools_stops_with_code_3",
                 "test_prepare_build_failure_stops_with_code_4",
+                "test_sealed_disc_goes_from_cso_to_play_through_the_player",
+                "test_sealed_disc_goes_from_psn_to_play_through_the_player",
             )
         ])
         # A skip is not a pass.
@@ -3576,6 +4714,12 @@ def _ci_step_with(block: list[str], needle: str) -> list[str] | None:
         if any(needle in step_line for step_line in step):
             return step
     return None
+
+
+def _inline_runs(text: str) -> list[str]:
+    """YAML folds deeper lines into a plain run value, including a later Make override."""
+    folded = re.sub(r"\n(?: *\n)* {9,}", " ", text)
+    return re.findall(r"^        (run: .+)$", folded, re.M)
 
 
 def _folded_run(step: list[str]) -> str:
@@ -3619,8 +4763,10 @@ class CoverageWiringTests(unittest.TestCase):
     C_SETUP_STEPS = (
         "Check out repository",
         "Set up Python",
+        "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",
@@ -3649,6 +4795,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Run Linux verify selftest": ("verify-selftest",),
         "Run Linux GPU snapshot sync selftest": ("gpu-snapsync-selftest",),
         "Run host present pacing selftest (links SDL3)": ("gui-present-selftest",),
+        _AUDIO_STEP: ("audio-selftest",),
         "Run native player UI regressions headlessly": ("player-ui-regressions",),
         "Run Linux native player UI tests headlessly": ("player-ui-tests",),
         "Verify lavapipe and run GPU capture selftest": ("gpu-capture-selftest",),
@@ -3670,6 +4817,7 @@ class CoverageWiringTests(unittest.TestCase):
     )
     #: Gates that are not C self-tests, or that would measure deliberately broken code.
     C_NOT_MEASURED = {
+        **dict.fromkeys(_SANITIZER_PROOFS.values(), "a proof of the compilers, not a self-test"),
         "Run import-coverage and fake-success audit gate": "a Python audit",
         "Run provenance record and disposition gap check": "a Python check",
         "Compile host-neutral runtime objects on Linux": "compiles only",
@@ -3683,6 +4831,7 @@ class CoverageWiringTests(unittest.TestCase):
                              "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
         _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
+        **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "optimised builds; the same gates are measured at -O0"),
         "Reproduce the FSR 3 shaders with the pinned DXC": "shader bytes, no C",
         "Reproduce the GLSL shaders with the pinned glslc": "shader bytes, no C",
         "Run the parser mutation fuzzers under ASan and UBSan":
@@ -3691,7 +4840,10 @@ class CoverageWiringTests(unittest.TestCase):
             "clang sanitizer builds; native-core-tests measures the same harness",
         "Configure, build, and test CMake Linux player": "an end-to-end player route",
         "Build the CMake Linux Release configuration": "compiles only",
+        "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
+        _CORPUS_SMOKE_STEP: "an end-to-end player route",
+        "Run the Linux player package route": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",
         "Smoke the CMake Linux player headlessly": "an end-to-end player route",
@@ -3708,6 +4860,11 @@ class CoverageWiringTests(unittest.TestCase):
         "Run recompiler codegen gate (Gate B — Allegrex extensions)": "a codegen gate",
         "Run synthetic framebuffer-memory parity checks (A/B framebuffer diffs)": "a codegen gate",
         "Run the analysis IR module gate on the showcase PRXs": "a Python test",
+        "Run the PSPSDK-built symbol and routine tests": "a Python test",
+        _STRICT_COMPILE_STEP: "a syntax-only build",
+        _SDL3_PYTHON_STEP: "Python tests",
+        _SHOWCASE_MOVED_STEP: "a Python test of built packages",
+        _SLOW_SDL3_PYTHON_STEP: "Python tests over builds of their own",
     }
 
     def setUp(self) -> None:
@@ -3726,14 +4883,16 @@ class CoverageWiringTests(unittest.TestCase):
         self.assertIsNotNone(step, "python_tools no longer measures its shards")
         text = _folded_run(step or [])
         # The measured run is the same planner output, the same sys.path and the
-        # same unittest invocation; only the measurement wrapper is added.
+        # same unittest invocation (ci_test_shards --run, which checks the skips after it); only the
+        # measurement wrapper is added.
         self.assertIn("python tools/ci_test_shards.py --shard", text)
         self.assertIn("shard $SHARD received no test modules", text)
         self.assertIn(
-            'PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools -m unittest -v "${mods[@]}"',
+            'PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools '
+            '-m ci_test_shards --run python_tools "${mods[@]}"',
             text,
         )
-        self.assertEqual(text.count("-m unittest -v"), 1, "a shard must run unittest exactly once")
+        self.assertEqual(text.count("-m ci_test_shards --run "), 1, "a shard must run unittest exactly once")
         self.assertIn("python -m coverage combine", text)
         self.assertIn("python -m coverage xml -o coverage-python.xml", text)
         keep = "\n".join(_ci_step(self.blocks["python_tools"], self.ARTIFACTS["python_tools"][0]) or [])
@@ -3747,7 +4906,7 @@ class CoverageWiringTests(unittest.TestCase):
         # The native gates run unprofiled: no instrumented build, no upload in their job.
         self.assertNotIn("--coverage", "\n".join(native))
         self.assertNotIn("codecov", "\n".join(native))
-        self.assertIn("make CC=gcc native-core-tests", "\n".join(_ci_step(
+        self.assertIn('make -j"$(nproc)" CC=gcc native-core-tests', "\n".join(_ci_step(
             native, "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)") or []))
         # It runs when native_tools does, and only on the nightly schedule or a manual run: the
         # Trusted CI verdict waits for the whole CI run, which this job would outlast.
@@ -3821,6 +4980,10 @@ class CoverageWiringTests(unittest.TestCase):
         native = self.blocks["native_tools"]
         measured = _uncommented("\n".join("\n".join(_ci_step(self.blocks[self.C_JOB], name) or [])
                                           for name in self._measure_steps()))
+        # These recipes use sanitizers too. A command-line override wins over the Makefile.
+        for command in ("make CC=gcc native-core-tests",
+                        "make CC=gcc H264_FFMPEG=1 BUILD_ROOT=build/ffmpeg-h264 psmf-media-selftest"):
+            self.assertIn(f"run: {command}", _inline_runs(measured))
         for step, targets in self.C_MEASURED_BY_MAKE.items():
             gate = _uncommented("\n".join(_ci_step(native, step) or []))
             for target in targets:
@@ -3949,7 +5112,7 @@ class CoverageWiringTests(unittest.TestCase):
             sorted({re.sub(r"@.*", "", line[len("uses: "):]) for line in uses}),
             ["actions/checkout", "actions/download-artifact", "codecov/codecov-action"],
         )
-        self.assertIn("    runs-on: ubuntu-24.04", block)
+        self.assertIn("    runs-on: ubuntu-26.04", block)
         self.assertNotIn("defaults:", "\n".join(block))
         self.assertNotIn("working-directory:", "\n".join(block))
         # No candidate byte on the execution path (review of #2891). The pinned wrapper
@@ -4082,10 +5245,10 @@ def _on_block(text: str) -> list[str]:
 #: outputs (tools/ci_paths.py, docs/CI.md "Self-hosted Linux runners").
 SELF_HOSTED_RUNS_ON = """${{ fromJSON(needs.classify.outputs.linux_runner || '"ubuntu-24.04"') }}"""
 SELF_HOSTED_RUNS_ON_2604 = """${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}"""
-#: The jobs that read each: every Linux job of CI except classify, which decides, and
-#: linux_gcc16, a container job that needs Docker on a hosted runner.
-SELF_HOSTED_JOBS = frozenset({"native_tools", "python_tools"})
-SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "ci_required"})
+#: The jobs that read each. classify, which decides, cannot: its own ``runs-on`` restates
+#: the rule for a batch pull request (FirstJobPoolRoutingTests).
+SELF_HOSTED_JOBS = frozenset({"native_tools"})
+SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "python_tools", "ci_required"})
 #: Trusted CodeQL's analyses read the runner its prepare job chose (tools/ci_paths.py
 #: codeql_runner).
 CODEQL_RUNS_ON = """${{ fromJSON(needs.prepare.outputs.analyze_runner || '"ubuntu-26.04"') }}"""
@@ -4172,7 +5335,20 @@ def _job_if(block: list[str]) -> str:
     raise AssertionError("job has no if:")
 
 
-_EXPRESSION_TOKEN = re.compile(r"\s*(\|\||&&|==|!=|!|\(|\)|,|'(?:[^']|'')*'|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_.-]*)")
+def _job_runs_on(block: list[str]) -> str:
+    """A job's ``runs-on:`` value, folded ``>-`` continuation lines joined."""
+    for index, line in enumerate(block):
+        if not line.startswith("    runs-on:"):
+            continue
+        value = line[len("    runs-on:"):].strip()
+        if value != ">-":
+            return value
+        return " ".join(part.strip() for part in itertools.takewhile(
+            lambda continuation: continuation.startswith(" " * 5), block[index + 1:]))
+    raise AssertionError("job has no runs-on:")
+
+
+_EXPRESSION_TOKEN = re.compile(r"\s*(\|\||&&|==|!=|>|!|\(|\)|,|'(?:[^']|'')*'|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_.-]*)")
 
 
 _ACTIONS_LITERALS: dict[str, object] = {"true": True, "false": False, "null": None}
@@ -4186,11 +5362,14 @@ def _actions_eval(expression: str, context: Mapping[str, object]) -> bool:
 def _actions_value(expression: str, context: Mapping[str, object]) -> object:
     """Evaluate the GitHub Actions expression subset the job guards and run names use.
 
-    Supported: ``||``, ``&&``, ``!``, ``==``, ``!=``, parentheses, single-quoted strings, number literals,
-    the ``true``, ``false`` and ``null`` literals, context paths (a missing or null step reads as null), ``startsWith``, ``format`` and ``always``.
+    Supported: ``||``, ``&&``, ``!``, ``==``, ``!=``, ``>``, parentheses, single-quoted strings, number literals,
+    the ``true``, ``false`` and ``null`` literals, context paths (a missing or null step reads as null), ``startsWith``,
+    ``endsWith``, ``contains`` (of a string), ``format``, ``fromJSON``, ``toJSON`` and ``always``.
     As in Actions, ``!`` binds tighter than ``==`` and ``!=``, two strings compare without
     case, operands of different types compare as numbers (null and '' are 0, a non-numeric
-    string is NaN), and ``startsWith`` reads null as the empty string.
+    string is NaN), ``>`` orders two strings by their upper-cased characters (the runner's
+    ``EvaluationResult.AbstractGreaterThan``, OrdinalIgnoreCase), and ``startsWith``,
+    ``endsWith`` and ``contains`` ignore case and read null as the empty string.
     """
     tokens: list[str] = []
     position = 0
@@ -4244,6 +5423,11 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
             return left == right
         return number(left) == number(right)
 
+    def greater(left: object, right: object) -> bool:
+        if isinstance(left, str) and isinstance(right, str):
+            return left.upper() > right.upper()
+        return number(left) > number(right)
+
     def primary() -> object:
         token = take()
         if token == "(":
@@ -4266,12 +5450,19 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
                 return True
             if token == "cancelled" and not arguments:
                 return truthy(context.get("cancelled"))
-            if token == "startsWith" and len(arguments) == 2:
-                text, prefix = (str(value or "").casefold() for value in arguments)
-                return text.startswith(prefix)
+            if token in ("startsWith", "endsWith", "contains") and len(arguments) == 2:
+                text, part = (str(value or "").casefold() for value in arguments)
+                if token == "startsWith":
+                    return text.startswith(part)
+                return text.endswith(part) if token == "endsWith" else part in text
+            if token == "toJSON" and len(arguments) == 1:
+                return json.dumps(arguments[0])
             if token == "format" and arguments:
                 values = ["" if value is None else str(value) for value in arguments[1:]]
                 return re.sub(r"\{(\d+)\}", lambda match: values[int(match.group(1))], str(arguments[0]))
+            if token == "fromJSON" and len(arguments) == 1:
+                decoded: object = json.loads(str(arguments[0]))
+                return decoded
             raise AssertionError(f"unsupported function {token}")
         # Actions reads these three words as literals, never as context names.
         if token in _ACTIONS_LITERALS:
@@ -4290,6 +5481,9 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
             operator = take()
             right = negation()
             return equal(left, right) == (operator == "==")
+        if peek() == ">":
+            take(">")
+            return greater(left, negation())
         return left
 
     def conjunction() -> object:
@@ -4372,6 +5566,19 @@ class ActionsExpressionEvaluatorTests(unittest.TestCase):
         self.assertIs(_actions_value("true", {"true": "a context named true"}), True)
 
     def test_strings_compare_without_case(self) -> None:
+        self.assertTrue(_actions_eval("'2026-12-22T01:45:00Z' > '2026-12-22T01:44:59Z'", {}))
+        self.assertFalse(_actions_eval("'2026-12-22T01:45:00Z' > '2026-12-22T01:45:00Z'", {}))
+        self.assertTrue(_actions_eval("'b' > 'A'", {}))
+        # A string against null compares as numbers, and NaN is never greater.
+        self.assertFalse(_actions_eval("'2026-12-22T01:45:00Z' > missing", {}))
+        self.assertFalse(_actions_eval("missing > '2026-12-22T01:45:00Z'", {}))
+        self.assertTrue(_actions_eval("endsWith('01:45:00Z', 'z') && contains('22T01', 't')", {}))
+        self.assertFalse(_actions_eval("endsWith(missing, 'Z') || contains(missing, 'T')", {}))
+        # null == false holds; only their JSON tells a missing flag from an explicit false.
+        self.assertTrue(_actions_eval("missing == false", {}))
+        self.assertFalse(_actions_eval("toJSON(missing) == 'false'", {}))
+        self.assertTrue(_actions_eval("toJSON(flag) == 'false'", {"flag": False}))
+        self.assertEqual(_actions_value("fromJSON('[\"a\",\"b\"]')", {}), ["a", "b"])
         self.assertTrue(_actions_eval("github.repository == 'jstar269/NAKAGAWA-recomp'",
                                       {"github": {"repository": THIS_REPOSITORY}}))
 
@@ -4850,7 +6057,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         install_name = "Install SDL3 from the Windows prerequisite lock"
         install_index = _ci_step_index(job, install_name)
         self.assertLess(_ci_step_index(job, setup_name), install_index)
-        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
+        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.3)"), install_index)
         self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
         setup = _named_step("\n".join(job), setup_name)
         fields = _step_fields(setup)
@@ -5333,21 +6540,34 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
     def test_no_workflow_names_the_pool_directly(self) -> None:
         for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
             code = _uncommented(path.read_text(encoding="utf-8"))
+            if path.name == "ci.yml":
+                # The one exception: classify's own runs-on, whose rule FirstJobPoolRoutingTests checks.
+                line = f"          '{FIRST_JOB_POOL}' || '\"ubuntu-26.04\"') }}}}"
+                self.assertEqual(code.count(line), 1)
+                self.assertIn(line, "\n".join(_ci_job_blocks()["classify"]))
+                code = code.replace(line, "")
             for label in ("self-hosted", "nk-wsl"):
                 with self.subTest(workflow=path.name, label=label):
                     self.assertNotIn(label, code)
 
     def test_every_runs_on_is_hosted_or_the_classifier_output(self) -> None:
+        folded = []
         for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
             for line in path.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
                 if not stripped.startswith("runs-on:"):
                     continue
                 value = stripped[len("runs-on:"):].strip()
+                if value == ">-":
+                    folded.append(path.name)
+                    continue
                 with self.subTest(workflow=path.name, runs_on=value):
                     if value in POOL_ROUTED.get(path.name, ()):
                         continue
                     self.assertRegex(value, _HOSTED_RUNS_ON)
+        # One folded value in all: classify's (FirstJobPoolRoutingTests).
+        self.assertEqual(folded, ["ci.yml"])
+        self.assertIn("    runs-on: >-", _ci_job_blocks()["classify"])
 
     def test_only_the_listed_jobs_read_the_classifier_runner(self) -> None:
         blocks = _ci_job_blocks()
@@ -5359,8 +6579,8 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         ci = _workflow_text("ci.yml")
         self.assertEqual(ci.count("needs.classify.outputs.linux_runner "), len(SELF_HOSTED_JOBS))
         self.assertEqual(ci.count("needs.classify.outputs.linux_runner_2604 "), len(SELF_HOSTED_JOBS_2604))
-        # The classifier, which decides, and the Windows gates stay hosted.
-        self.assertIn("    runs-on: ubuntu-26.04", "\n".join(blocks["classify"]))
+        # The classifier reads no output of its own, and the Windows gates stay hosted.
+        self.assertNotIn("needs.", _job_runs_on(blocks["classify"]))
         self.assertIn("    runs-on: windows-2025", "\n".join(blocks["windows_runtime"]))
         for job in SELF_HOSTED_JOBS | SELF_HOSTED_JOBS_2604:
             block = "\n".join(blocks[job])
@@ -5392,6 +6612,9 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         step_text = "\n".join(step)
         self.assertIn("          NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}", step_text)
         self.assertIn("          NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}", step_text)
+        self.assertIn(f"          {ci_paths.RUN_TOKEN_VARIABLE}: ${{{{ github.token }}}}", step_text)
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n",
+                      prepare_text)
         self.assertIn('run: python tools/ci_paths.py --codeql-runner --github-output "$GITHUB_OUTPUT"', step_text)
         # The classifier it runs is the default branch's copy: the only checkout before it
         # is the default branch.
@@ -5414,8 +6637,6 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         self.assertIn("          NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}", step_text)
         self.assertIn("          NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}", step_text)
         self.assertIn('run: python tools/ci_paths.py --github-output "$GITHUB_OUTPUT"', step_text)
-        # The classifier, which decides, always runs on a hosted image.
-        self.assertIn("    runs-on: ubuntu-26.04", block)
 
     def test_ci_has_no_trigger_that_runs_a_pull_request_with_base_privileges(self) -> None:
         on_block = "\n".join(_on_block(_workflow_text("ci.yml")))
@@ -5427,9 +6648,149 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
                                     "## Self-hosted Linux runners")
         for fact in ("`NK_SELF_HOSTED_LINUX`", "`NK_SELF_HOSTED_HEARTBEAT`", "`carry/pr-<N>`", "job-started hook",
                      "fork", "`linux_runner`", "`landing`", "`batch`", "The routing is not the security boundary",
-                     "which is the boundary", "`all_external_contributors`", "`gh run rerun <run>`"):
+                     "which is the boundary", "`all_external_contributors`", "`gh run cancel --force <run>`",
+                     "`gh run rerun <run>`",
+                     "`NK_SELF_HOSTED_LEASE`", "`FirstJobPoolRoutingTests`"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
+
+
+#: The pool's labels as classify's ``runs-on`` spells them.
+FIRST_JOB_POOL = json.dumps(list(ci_paths.SELF_HOSTED_LINUX_RUNNER), separators=(",", ":"))
+
+
+class FirstJobPoolRoutingTests(unittest.TestCase):
+    """``classify`` takes the pool for a batch pull request only, by the classifier's own rule.
+
+    Its ``runs-on`` cannot read the classifier's output, so ``ci.yml`` restates the rule.
+    These tests evaluate that expression and compare it with ``tools/ci_paths.py``.
+    """
+
+    REPO = ci_paths.SELF_HOSTED_REPOSITORY
+    OWNER = REPO.split("/", 1)[0]
+    POOL: ClassVar[object] = list(ci_paths.SELF_HOSTED_LINUX_RUNNER)
+    HOSTED = "ubuntu-26.04"
+    UPDATED = "2026-12-22T01:40:39Z"
+    LEASE = "2026-12-22T01:50:00Z"
+    BATCH: ClassVar[dict[str, object]] = {
+        "event_name": "pull_request", "repository": REPO, "head_ref": "batch/desk-20261222T013449Z",
+        "head_repo": REPO, "base_repo": REPO, "fork": False, "user": OWNER, "sender": OWNER,
+        "switch": "batch", "lease": LEASE, "updated_at": UPDATED, "run_attempt": "1",
+    }
+    #: Other values of each field the classifier's rule reads.
+    OTHERS: ClassVar[dict[str, tuple[object, ...]]] = {
+        "event_name": ("push", "merge_group", "schedule", "workflow_dispatch", "pull_request_target"),
+        "repository": ("someone/nakagawa-recomp", "Jstar269/other", "Jstar269/Nakagawa-Recomp"),
+        "head_ref": ("batch", "batches/x", "fix/batch/x", "xbatch/x", "b", "desk/pr-1", "carry/pr-1", "main", "", None),
+        "head_repo": ("someone/nakagawa-recomp", "Jstar269/other", "Jstar269/Nakagawa-Recomp", None),
+        "base_repo": ("someone/nakagawa-recomp", "Jstar269/Nakagawa-Recomp", None),
+        "fork": (True, None, "false", 0),
+        "user": ("someone", "dependabot[bot]", "", None),
+        "sender": ("someone", "claude[bot]", "", None),
+        "switch": ("on", "landing", "off", "", "true", "batches", "o", None),
+    }
+
+    def expression(self) -> str:
+        value = _job_runs_on(_ci_job_blocks()["classify"])
+        return _matched(re.fullmatch(r"\$\{\{(.*)\}\}", value)).group(1).strip()
+
+    def github(self, run: Mapping[str, object]) -> dict[str, object]:
+        event: dict[str, object] = {"sender": {"login": run["sender"]}}
+        if str(run["event_name"]).startswith("pull_request"):
+            event["pull_request"] = {
+                "head": {"ref": run["head_ref"], "repo": {"full_name": run["head_repo"], "fork": run["fork"]}},
+                "base": {"ref": "main", "repo": {"full_name": run["base_repo"]}},
+                "user": {"login": run["user"]}, "draft": False, "updated_at": run["updated_at"],
+            }
+        return {"event_name": run["event_name"], "repository": run["repository"], "run_attempt": run["run_attempt"],
+                "repository_owner": str(run["repository"]).split("/", 1)[0], "event": event}
+
+    def route(self, **changes: object) -> object:
+        run = self.BATCH | changes
+        variables = {"NK_SELF_HOSTED_LINUX": run["switch"], "NK_SELF_HOSTED_LEASE": run["lease"]}
+        return _actions_value(self.expression(), {"github": self.github(run), "vars": variables})
+
+    def classifier(self, **changes: object) -> object:
+        """What the classifier gives the later 26.04 jobs of the same run, with a fresh heartbeat."""
+        run = self.BATCH | changes
+        event = _required_dict(self.github(run)["event"], "the event must be a dictionary")
+        decoded: object = json.loads(ci_paths.linux_runner(
+            str(run["event_name"]), event, repository=str(run["repository"]), ref="refs/pull/1/merge",
+            switch=str(run["switch"] or ""), heartbeat="1000", started=lambda: 1000.0, hosted=ci_paths.HOSTED_LINUX_RUNNER_2604))
+        return decoded
+
+    def test_a_batch_uses_the_pool_while_a_known_switch_value_is_set(self) -> None:
+        for switch in ci_paths.SELF_HOSTED_SWITCHES:
+            for prefix in ci_paths.SELF_HOSTED_LANDING_PREFIXES:
+                with self.subTest(switch=switch, prefix=prefix):
+                    self.assertEqual(self.route(switch=switch, head_ref=f"{prefix}desk-1"), self.POOL)
+                    self.assertEqual(self.classifier(switch=switch, head_ref=f"{prefix}desk-1"), self.POOL)
+
+    def test_every_other_run_keeps_the_hosted_image(self) -> None:
+        for event_name in ("push", "merge_group", "schedule", "workflow_dispatch"):
+            for switch in ci_paths.SELF_HOSTED_SWITCHES:
+                with self.subTest(event=event_name, switch=switch):
+                    self.assertEqual(self.route(event_name=event_name, switch=switch), self.HOSTED)
+        for head_ref in ("fix/thing", "ci/batch/thing", "batches/x", "desk/batch/x", "carry/pr-1"):
+            with self.subTest(head_ref=head_ref):
+                self.assertEqual(self.route(head_ref=head_ref, switch="on"), self.HOSTED)
+        for changes in ({"head_repo": "someone/nakagawa-recomp", "fork": True}, {"fork": True},
+                        {"user": "someone"}, {"sender": "someone"}, {"switch": "off"}, {"switch": None}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.route(**changes), self.HOSTED)
+        # A batch branch of another repository, its owner's own in every other respect.
+        for owner, name in (("someone", "nakagawa-recomp"), (self.OWNER, "other")):
+            repository = f"{owner}/{name}"
+            with self.subTest(repository=repository):
+                self.assertEqual(self.route(repository=repository, head_repo=repository, base_repo=repository,
+                                            user=owner, sender=owner), self.HOSTED)
+
+    def test_the_expression_is_the_classifiers_rule_for_batch_heads(self) -> None:
+        """One and two changed fields at a time: the pool exactly when the classifier gives a batch the pool."""
+        compared = 0
+        for count in (0, 1, 2):
+            for fields in itertools.combinations(self.OTHERS, count):
+                for values in itertools.product(*(self.OTHERS[field] for field in fields)):
+                    changes = dict(zip(fields, values, strict=True))
+                    run = self.BATCH | changes
+                    batch = str(run["head_ref"] or "").startswith(ci_paths.SELF_HOSTED_LANDING_PREFIXES)
+                    expected = self.classifier(**changes) if batch else self.HOSTED
+                    with self.subTest(changes=changes):
+                        self.assertEqual(self.route(**changes), expected)
+                    compared += 1
+        self.assertGreater(compared, 500)
+
+    def test_letter_case_never_admits_an_untrusted_run(self) -> None:
+        """Actions compares strings without case; the classifier compares the branch and logins exactly.
+
+        A capitalised prefix therefore reaches the pool here though the classifier reads it as
+        a task branch. It is still one of the owner's own runs, which ``on`` admits.
+        """
+        for head_ref in ("Batch/x", "BATCH/x"):
+            with self.subTest(head_ref=head_ref):
+                self.assertEqual(self.route(head_ref=head_ref), self.POOL)
+                event = _required_dict(self.github(self.BATCH | {"head_ref": head_ref})["event"], "event")
+                self.assertTrue(ci_paths.trusted_for_self_hosted(
+                    "pull_request", event, repository=self.REPO, ref="refs/pull/1/merge"))
+        for changes in ({"user": "someone"}, {"sender": "someone"}, {"fork": True}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.route(head_ref="Batch/x", **changes), self.HOSTED)
+
+    def test_only_a_lease_that_outlives_the_event_opens_the_pool(self) -> None:
+        self.assertEqual(self.route(lease="2026-12-22T01:40:40Z"), self.POOL)
+        self.assertEqual(self.route(lease="2027-01-01T00:00:00Z"), self.POOL)
+        for lease in (None, "", self.UPDATED, "2026-12-22T01:40:38Z", "2025-12-31T23:59:59Z",
+                      "on", "off", "x", "1797905373", "9999999999", "209", "20z", "2027-01-01", "tonight, 22Z",
+                      "2026-12-22T10:50:00+09:00"):
+            with self.subTest(lease=lease):
+                self.assertEqual(self.route(lease=lease, switch="on"), self.HOSTED)
+        self.assertEqual(self.route(updated_at=None), self.HOSTED)
+
+    def test_a_re_run_is_hosted_whatever_the_lease_says(self) -> None:
+        """A re-run repeats the first event, so a lease that ran out since still beats its time."""
+        for attempt in ("2", "10", None):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.route(run_attempt=attempt, switch="on"), self.HOSTED)
 
 
 def _workflow_env_value(name: str, key: str) -> str:
@@ -5470,7 +6831,17 @@ _APT_STUBS = {
     ),
     "apt-get": (
         '#!/bin/bash\ncase "$1" in\n'
-        '  update) echo "update $(tr \'\\n\' \' \' < "$NK_APT_ROOT/etc/apt/apt-mirrors.txt")" >> "$NK_TEST_LOG" ;;\n'
+        # The sources apt reads: the system's, or those an APT_CONFIG names. NK_TEST_FORBIDDEN is a
+        # host whose index update fails (packages.microsoft.com's 403 of 2026-12-12).
+        '  update) list="$NK_APT_ROOT/etc/apt/sources.list"; parts="$NK_APT_ROOT/etc/apt/sources.list.d"\n'
+        '    if [ -n "${APT_CONFIG:-}" ]; then\n'
+        '      list="$(sed -n \'s/^Dir::Etc::SourceList "\\(.*\\)";$/\\1/p\' "$APT_CONFIG")"\n'
+        '      parts="$(sed -n \'s/^Dir::Etc::SourceParts "\\(.*\\)";$/\\1/p\' "$APT_CONFIG")"; fi\n'
+        '    echo "sources $(cd "$parts" && ls | tr \'\\n\' \' \')" >> "$NK_TEST_SOURCES_LOG"\n'
+        '    if [ -n "${NK_TEST_FORBIDDEN:-}" ] && cat "$list" "$parts"/* 2>/dev/null | grep -qF "$NK_TEST_FORBIDDEN"; then\n'
+        '      echo "E: Failed to fetch https://$NK_TEST_FORBIDDEN/ubuntu/24.04/prod/dists/noble/InRelease  403  Forbidden" >&2\n'
+        '      exit 100; fi\n'
+        '    echo "update $(tr \'\\n\' \' \' < "$NK_APT_ROOT/etc/apt/apt-mirrors.txt")" >> "$NK_TEST_LOG" ;;\n'
         '  install) case " $* " in *" --download-only "*) echo "download ${*:2}" >> "$NK_TEST_LOG"; exit 0 ;; esac\n'
         # A failed install stands for one killed while dpkg unpacked: dpkg stays interrupted,
         # and apt refuses every later install until `dpkg --configure -a` runs.
@@ -5482,6 +6853,93 @@ _APT_STUBS = {
         '  *) exit 64 ;;\nesac\n'
     ),
 }
+
+
+class CmakePinTests(unittest.TestCase):
+    """#5440: every Linux job of ci.yml that runs CMake installs the one pinned release first."""
+
+    STEP = "Install the pinned CMake"
+    #: Each job that runs cmake, itself or through Gradle or a Python test, and a step the pin must precede.
+    FIRST_USE: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "Key the pinned SDL3 install",
+        "quick_python": "Run the Python tests selected for the change",
+        "quick_player_ui": "Key the pinned SDL3 install",
+        "python_tools": "Enforce tools mypy baseline",
+        "native_tools": "Key the pinned SDL3 install",
+        "c_coverage": "Key the pinned SDL3 install",
+        "android_build": "Build the Android launcher APK for arm64-v8a",
+        "static_analysis": "List how the project's own C sources are compiled",
+    }
+
+    def test_docs_name_the_manual_parts_of_a_pin_update(self) -> None:
+        section = _markdown_section((ROOT / "docs/CI.md").read_text(encoding="utf-8"), "### The pinned CMake")
+        for path in ("assets/pypi_tool_metadata_*.json", "assets/third_party_components.json",
+                     "tools/test_sbom.py", "tools/test_sbom_fail_closed.py"):
+            self.assertIn(path, section)
+
+    def test_dependabot_watches_the_cmake_pin(self) -> None:
+        """Dependabot reads requirement files one folder below its directory: with "/" its own commits in pull
+        requests 1181, 1833 and 3516 changed tools/requirements-lock.txt. A second entry for /tools would only
+        repeat them."""
+        _pinned_cmake()
+        config = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+        pip = config.split("package-ecosystem: pip")[1].split("package-ecosystem:")[0]
+        self.assertIn("\n    directory: /\n", pip)
+        self.assertNotIn("ignore:", pip)
+
+    def test_only_a_verified_cmake_reaches_path(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        helper = _workflow_env_value("ci.yml", "NK_CMAKE_INSTALL")
+        # Stand in for pip. Require the whole CMake stanza including the hashes.
+        stub = r"""
+            python() {
+              [[ "$*" == *"-m pip install "*"--require-hashes"* ]] || return 1
+              diff -u <(sed -n '/^cmake==/,/^$/p' tools/requirements-lock.txt | sed '/^$/d') "${!#}" || return 1
+              [[ "$CASE" != hash ]] || return 1
+              bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+              mkdir -p "$bin"
+              printf '#!/bin/sh\necho "cmake version %s"\n' "$CASE" > "$bin/cmake"
+              chmod +x "$bin/cmake"
+            }
+        """
+        pinned = _pinned_cmake()
+        for case in (pinned, "3.31.6", "hash"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="CMake pin ") as tmp:
+                path = Path(tmp) / "path"
+                env = os.environ | {"CASE": case, "RUNNER_TEMP": _bash_path(Path(tmp)), "GITHUB_PATH": _bash_path(path)}
+                done = subprocess.run([bash, "-c", stub + helper], env=env, cwd=ROOT, capture_output=True, text=True,
+                                      timeout=60, check=False)
+                if case == pinned:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(path.read_text().strip(), f"{env['RUNNER_TEMP']}/wheel/cmake/data/bin")
+                else:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertFalse(path.exists())
+
+    def test_every_job_that_runs_cmake_installs_the_pin_first(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        for job, first_use in self.FIRST_USE.items():
+            with self.subTest(job=job):
+                step = _uncommented("\n".join(_ci_step(blocks[job], self.STEP) or []))
+                installed = job in ("quick_python", "python_tools")
+                suffix = " installed" if installed else ""
+                self.assertEqual(_inline_runs(step), ['run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install' + suffix])
+                if installed:
+                    deps = "Install Python tooling dependencies"
+                    self.assertLess(_ci_step_index(blocks[job], deps), _ci_step_index(blocks[job], self.STEP))
+                    command = "--force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt"
+                    self.assertIn(command, "\n".join(_ci_step(blocks[job], deps) or []))
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+                self.assertLess(_ci_step_index(blocks[job], self.STEP), _ci_step_index(blocks[job], first_use))
+        # A job that starts to run cmake itself needs the step too. This reads the workflow only, so it
+        # cannot see a cmake that make, Gradle or a Python test starts.
+        for job, block in blocks.items():
+            if re.search(r"(?m)(^|[\s(;&|])cmake (-|\\$)", _uncommented("\n".join(block))):
+                with self.subTest(runs_cmake=job):
+                    self.assertIn(job, self.FIRST_USE)
 
 
 class AptInstallHelperTests(unittest.TestCase):
@@ -5500,7 +6958,9 @@ class AptInstallHelperTests(unittest.TestCase):
         cls.ALL_MIRRORS = _workflow_env_value("ci.yml", "NK_APT_MIRRORS").split()
 
     def run_helper(self, *args: str, up: Sequence[str] = (), installed: str = "",
-                   install_failures: int = 0) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+                   install_failures: int = 0, forbidden: str = "",
+                   extra_sources: Mapping[str, str] | None = None, ubuntu_sources: bool = True,
+                   ) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -5512,13 +6972,19 @@ class AptInstallHelperTests(unittest.TestCase):
         (root / "etc" / "apt" / "sources.list.d").mkdir()
         (root / "etc" / "os-release").write_text('NAME="Ubuntu"\nVERSION_CODENAME=noble\n', encoding="utf-8")
         # The hosted image's form, and a plain Canonical URI as another image would carry it.
-        (root / "etc" / "apt" / "sources.list.d" / "ubuntu.sources").write_text(
-            "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\n", encoding="utf-8")
-        (root / "etc" / "apt" / "sources.list.d" / "plain.sources").write_text(
-            "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n"
-            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
-            "Types: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\n"
-            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n", encoding="utf-8")
+        if ubuntu_sources:
+            (root / "etc" / "apt" / "sources.list.d" / "ubuntu.sources").write_text(
+                "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\n",
+                encoding="utf-8")
+            (root / "etc" / "apt" / "sources.list.d" / "plain.sources").write_text(
+                "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
+                "Types: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n", encoding="utf-8")
+        for name, body in (extra_sources or {}).items():
+            (root / "etc" / "apt" / "sources.list.d" / name).write_text(body, encoding="utf-8")
+        self.sources_log = scratch / "sources-log"
+        self.sources_log.write_text("", encoding="utf-8")
         stubs = scratch / "bin"
         stubs.mkdir()
         for name, body in _APT_STUBS.items():
@@ -5541,6 +7007,8 @@ class AptInstallHelperTests(unittest.TestCase):
             "NK_TEST_INSTALL_FAILURES": str(install_failures),
             "NK_TEST_TIMEOUT_LOG": _bash_path(self.timeout_log),
             "NK_TEST_DPKG_BROKEN": _bash_path(scratch / "dpkg-interrupted"),
+            "NK_TEST_SOURCES_LOG": _bash_path(self.sources_log),
+            "NK_TEST_FORBIDDEN": forbidden,
         }
         # The steps' own invocation, with the stubs first on PATH.
         wrapper = 'export PATH="$NK_TEST_STUBS:$PATH"; bash -c "$NK_APT_INSTALL" nk-apt-install "$@"'
@@ -5576,6 +7044,32 @@ class AptInstallHelperTests(unittest.TestCase):
                 self.assertIn(f"curl {mirror}dists/noble/InRelease", log)
                 if mirror not in others:
                     self.assertIn(f"{mirror} did not serve dists/noble/InRelease", done.stderr)
+
+    def test_a_failing_source_outside_ubuntu_does_not_fail_the_install(self) -> None:
+        # Failing before: on 2026-12-12 packages.microsoft.com, which the hosted image lists and no
+        # package here comes from, answered 403 to the index update of all three attempts, and the
+        # native job's install failed though every Ubuntu mirror answered.
+        microsoft = "deb [arch=amd64,signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+        done, log, root = self.run_helper("libc6-dev-i386", up=self.ALL_MIRRORS, forbidden="packages.microsoft.com",
+                                          extra_sources={"microsoft-prod.list": microsoft})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([line.split()[0] for line in log if not line.startswith("curl ")],
+                         ["update", "download", "install"])
+        self.assertIn("not reading microsoft-prod.list, which names no Ubuntu mirror", done.stderr)
+        # apt read the Ubuntu sources and nothing else, and the system's own files are as they were.
+        self.assertEqual(self.sources_log.read_text(encoding="utf-8").split(),
+                         ["sources", "plain.sources", "ubuntu.sources"])
+        self.assertEqual((root / "etc" / "apt" / "sources.list.d" / "microsoft-prod.list").read_text(encoding="utf-8"),
+                         microsoft)
+        config = (root / "etc" / "apt" / "nk-apt-ubuntu-only" / "apt.conf").read_text(encoding="utf-8")
+        self.assertRegex(config, r'Dir::Etc::SourceParts ".*/nk-apt-ubuntu-only/sources.list.d";')
+        self.assertNotRegex(config, self._APT_TRUST_WEAKENERS)
+
+    def test_an_image_with_no_ubuntu_source_fails_before_apt_runs(self) -> None:
+        done, log, _root = self.run_helper("libc6-dev-i386", up=self.ALL_MIRRORS, ubuntu_sources=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("::error::nk-apt-install: no apt source names the Ubuntu mirror list", done.stderr)
+        self.assertEqual([line for line in log if not line.startswith("curl ")], [])
 
     def test_no_mirror_answering_fails_before_apt_runs(self) -> None:
         done, log, _ = self.run_helper("libc6-dev-i386")
@@ -5680,13 +7174,99 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertLess(lint_text.index(invocation), lint_text.index("python tools/format_portability_check.py"))
         self.assertIn("set -euo pipefail", lint_text)
         self.assertNotIn("continue-on-error", lint_text)
-        self.assertIn(f"{invocation} build-essential", native_text)
-        self.assertIn("libc6-dev-i386", native_text)
+        self.assertIn(f'{invocation} "${{packages[@]}}"', native_text)
+        self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', native_text)
+        listed = "\n".join(_ci_step(blocks["native_tools"], "Key the native apt packages") or []).split()
+        self.assertIn("build-essential", listed)
+        self.assertIn("libc6-dev-i386", listed)
         self.assertIn("set -euo pipefail", native_text)
+
+    # A line that runs apt itself, outside a comment: apt-get, or apt with an install or index command.
+    _APT_RUN = re.compile(r"(?m)^[^#\n]*(\bapt-get\b|\bapt\s+(-\S+\s+)*(install|update|upgrade|full-upgrade)\b)")
+
+    @staticmethod
+    def _without_the_helper(text: str) -> str:
+        """The file with the workflow-level NK_APT_INSTALL body taken out: that body is the one place that
+        runs apt-get."""
+        lines = text.splitlines()
+        if "  NK_APT_INSTALL: |" not in lines:
+            return text
+        start = lines.index("  NK_APT_INSTALL: |")
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or lines[end].startswith("    ")):
+            end += 1
+        return "\n".join(lines[:start] + lines[end:])
+
+    def test_no_workflow_runs_apt_outside_the_helper(self) -> None:
+        """#4590: the Linux candidate build in provenance-attestation.yml ran apt-get itself, so a slow or
+        failing default mirror failed the release attestation where ci.yml moves on to another mirror. The
+        check used to read ci.yml only; it now reads every workflow and action."""
+        for sample in ("          sudo timeout 900 apt-get install -y --no-install-recommends \\",
+                       "          sudo timeout 300 apt-get update",
+                       "          sudo apt-get install -y --no-install-recommends minisign > /dev/null",
+                       "          sudo apt install -y xvfb", "      run: sudo apt -qq update"):
+            with self.subTest(sample=sample):
+                self.assertRegex(sample, self._APT_RUN)
+        for sample in ("          # apt-get update fails when any source fails", 'bash -c "$NK_APT_INSTALL" nk-apt-install x',
+                       "| sudo tee /etc/apt/apt.conf.d/80-ci-apt-cache >/dev/null"):
+            with self.subTest(sample=sample):
+                self.assertNotRegex(sample, self._APT_RUN)
+        files = sorted((ROOT / ".github").rglob("*.yml")) + sorted((ROOT / ".github").rglob("*.yaml"))
+        self.assertIn(ROOT / ".github" / "workflows" / "provenance-attestation.yml", files)
+        for path in files:
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertIsNone(self._APT_RUN.search(self._without_the_helper(path.read_text(encoding="utf-8"))))
+
+    def test_every_workflow_that_calls_the_helper_carries_ci_yml_s_copy(self) -> None:
+        """A second copy of the helper is ci.yml's, byte for byte, with the same mirror list, so a fix to
+        one cannot leave the other behind."""
+        invocation = 'bash -c "$NK_APT_INSTALL" nk-apt-install'
+        callers = [path.name for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                   if invocation in _uncommented(path.read_text(encoding="utf-8"))]
+        self.assertIn("ci.yml", callers)
+        self.assertIn("provenance-attestation.yml", callers)
+        for name in callers:
+            for key in ("NK_APT_INSTALL", "NK_APT_MIRRORS"):
+                with self.subTest(workflow=name, key=key):
+                    self.assertEqual(_workflow_env_value(name, key), _workflow_env_value("ci.yml", key))
+
+    def test_the_linux_candidate_build_installs_through_the_helper(self) -> None:
+        """#4590: the release's Linux bundle installs its build packages the way ci.yml does."""
+        job = _workflow_job_blocks("provenance-attestation.yml")["candidate_linux_binary_l2"]
+        step = _ci_step(job, "Install the build tools and the desktop development packages")
+        assert step is not None
+        text = "\n".join(step)
+        command = " ".join(line.strip().rstrip("\\").strip() for line in _uncommented(text).splitlines())
+        self.assertIn('bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends build-essential cmake', command)
+        # The packages that decide the SDL3 build's desktop backends (#4055) are all still named.
+        for package in ("libwayland-dev", "libdecor-0-dev", "libpipewire-0.3-dev", "libpulse-dev", "libasound2-dev",
+                        "libudev-dev", "libdbus-1-dev", "libibus-1.0-dev", "libxkbcommon-dev", "libvulkan-dev"):
+            with self.subTest(package=package):
+                self.assertIn(f" {package}", command)
+        self.assertIn("set -euo pipefail", text)
+        self.assertNotIn("continue-on-error", text)
+        # The step's own limit, like the native install's in ci.yml, ends a hung unpack that the
+        # helper's attempts do not bound.
+        self.assertIn("timeout-minutes: 30", text)
+
+
+def _assert_nightly_native_job(case: unittest.TestCase, block: list[str]) -> None:
+    """The job runs when the native gates are routed on the nightly schedule or a manual run, and in no other run:
+    not on a pull request or a landing batch, a merge group or a push to main."""
+    condition = _job_if(block)
+    routed = {"allow_substantive": "true", "run_native": "true"}
+    for event in ("schedule", "workflow_dispatch", "pull_request", "merge_group", "push"):
+        for outputs in (routed, routed | {"run_native": "false"}, routed | {"allow_substantive": "false"}):
+            context = {"github": {"event_name": event, "event": {}},
+                       "needs": {"classify": {"result": "success", "outputs": outputs},
+                                 "guest_fixtures": {"result": "success"}}}
+            with case.subTest(event=event, **outputs):
+                case.assertEqual(_actions_eval(condition, context),
+                                 event in ("schedule", "workflow_dispatch") and outputs == routed)
 
 
 class Gcc16CanaryWiringTests(unittest.TestCase):
-    """linux_gcc16 runs a released GCC 16 beside native_tools, fully pinned, and blocks nothing.
+    """linux_gcc16 runs a released GCC 16 beside native_tools at night, fully pinned, and blocks nothing.
 
     It stays out of ci_required's needs until it is promoted (docs/CI.md, "GCC 16 canary"), and
     it has no continue-on-error, so a failure is red rather than reported green.
@@ -5713,7 +7293,9 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_runs_in_a_digest_pinned_container_on_a_hosted_runner(self) -> None:
         self.assertIn("    name: Linux GCC 16 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04", self.text)
-        self.assertRegex(self.text, r"(?m)^      image: fedora@sha256:[0-9a-f]{64} # fedora:45, ")
+        # Docker's official image through its public.ecr.aws mirror, by digest (InfrastructureRetryTests).
+        self.assertRegex(self.text,
+                         r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64} # fedora:45, ")
         self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
@@ -5723,10 +7305,10 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
         # test_posix_process's process-tree subtest still sees.
         self.assertIn("      options: --init\n    permissions:", self.text)
 
-    def test_runs_when_native_tools_does(self) -> None:
+    def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
+        """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
         self.assertIn("    needs: [classify]", self.text)
-        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
-        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+        _assert_nightly_native_job(self, self.block)
 
     def test_every_named_package_is_pinned_from_the_ga_repository_only(self) -> None:
         packages = self._install_packages()
@@ -5772,7 +7354,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
                 step = _ci_step(self.block, name)
                 self.assertIsNotNone(step)
                 assert step is not None
-                self.assertIn(command, "\n".join(step))
+                self.assertEqual(_inline_runs("\n".join(step)), [command])
 
     def test_is_not_required_and_never_reports_a_failure_green(self) -> None:
         # Until it is promoted, ci_required neither needs nor reads it.
@@ -5789,6 +7371,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### GCC 16 canary")
         for fact in ("`linux_gcc16`", "--repo=fedora", "`gcc-16.2.1-2.fc45.1`", "`--init`", "`SR_SOURCE_COMMIT`",
+                     "The nightly run checks the default branch",
                      "system `safe.directory`", "Not required",
                      "no `continue-on-error`", "steps locally against the new digest", "from any event",
                      "conclusion, with none failed by the container", "libavutil/mem.c:272"):
@@ -5797,7 +7380,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
 
 
 class LinuxArm64CanaryWiringTests(unittest.TestCase):
-    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2), in
+    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2) at night, in
     linux_gcc16's pinned container, and blocks nothing (docs/CI.md, "Linux arm64 canary")."""
 
     INSTALL_STEP = ("Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA "
@@ -5818,8 +7401,8 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
 
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
-        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
-        image = re.compile(r"(?m)^      image: (fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
+        self.assertIn("    runs-on: ubuntu-26.04-arm", self.text)
+        image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
         mine, theirs = image.search(self.text), image.search(self.gcc16)
         assert mine is not None and theirs is not None
         # One digest for both: a multi-architecture index, so a bump moves both canaries together.
@@ -5850,10 +7433,34 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
         self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
 
-    def test_runs_when_native_tools_does(self) -> None:
-        self.assertIn("    needs: [classify]", self.text)
-        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
-        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+    def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
+        """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
+        self.assertIn("    needs: [classify, guest_fixtures]", self.block)
+        self.assertIn("needs.guest_fixtures.result == 'success'", _job_if(self.block))
+        _assert_nightly_native_job(self, self.block)
+
+    def test_builds_and_runs_both_profile_zero_packages_on_arm64(self) -> None:
+        fetch = "Fetch the profile-zero fixture built from source"
+        install = "Install the locked Python tools for profile-zero"
+        route = "Build and run the profile-zero production route on arm64"
+        fixture = self._step_text(fetch)
+        self.assertIn("uses: actions/download-artifact@", fixture)
+        self.assertIn("name: profile-zero-fixture", fixture)
+        self.assertIn("path: tests/fixtures/profile_zero/prebuilt", fixture)
+        tools = self._step_text(install)
+        self.assertIn('python -m venv "$RUNNER_TEMP/profile-zero-venv"', tools)
+        self.assertIn('"$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install '
+                      '--disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt',
+                      tools)
+        self.assertIn('echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"', tools)
+        step = self._step_text(route)
+        self.assertIn('NK_PROFILE_ZERO_REQUIRED: "1"', step)
+        self.assertIn("NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64", step)
+        self.assertEqual(_inline_runs(step), ["run: make --no-print-directory CC=gcc profile-zero-e2e"])
+        for name in (fetch, install, route):
+            self.assertNotIn("        if:", self._step_text(name))
+            if name != route:
+                self.assertLess(_ci_step_index(self.block, name), _ci_step_index(self.block, route))
 
     def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
         self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
@@ -5871,7 +7478,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
             ("Run the headless display smoke on arm64", "run: make -j2 CC=gcc display-smoke-run"),
         ):
             with self.subTest(step=name):
-                self.assertIn(command, self._step_text(name))
+                self.assertEqual(_inline_runs(self._step_text(name)), [command])
 
     def test_the_core_suite_runs_the_asm_coroutine_switch_on_posix(self) -> None:
         # The reason for an arm64 runner: the core suite reaches sr_coro.c's AArch64 switch.
@@ -5887,9 +7494,302 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_docs_describe_the_canary(self) -> None:
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### Linux arm64 canary")
-        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+        for fact in ("`linux_arm64`", "`ubuntu-26.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
+                     "`profile-zero-fixture`", "`NK_PROFILE_ZERO_EXPECT_MACHINE`",
                      "no `continue-on-error`", "#3444", "does not prove the run is native"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
+class WindowsVulkanWiringTests(unittest.TestCase):
+    """windows_vulkan draws with Vulkan on Windows, on MSYS2's lavapipe, and blocks nothing (#5739)."""
+
+    REGISTER = "Register the lavapipe Vulkan driver and the validation layer"
+    DEVICE = "Check for lavapipe and run the launcher's drawing test on it"
+    SELFTESTS = "Run the graphics selftests on lavapipe"
+    DISPLAY = "Run the display smoke on lavapipe"
+    WINDOW = "Show a built package in a Vulkan window"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["windows_vulkan"]
+        self.text = "\n".join(self.block)
+
+    def _step_text(self, name: str) -> str:
+        return "\n".join(_required(_ci_step(self.block, name), f"windows_vulkan lost its step {name!r}"))
+
+    def test_is_nightly_hosted_and_read_by_no_gate(self) -> None:
+        self.assertIn("    runs-on: windows-2025", self.text)
+        self.assertIn("    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("schedule", True), ("workflow_dispatch", True), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true", "run_windows": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "windows_vulkan":
+                self.assertNotIn("windows_vulkan", _uncommented("\n".join(block)), name)
+        self.assertNotIn("windows_vulkan", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_installs_the_windows_jobs_packages_with_the_driver_and_the_layer(self) -> None:
+        def packages(job: list[str]) -> set[str]:
+            step = _required(_ci_step(job, "Set up MSYS2 UCRT64"), "no MSYS2 step")
+            return {line.strip().removeprefix("mingw-w64-ucrt-x86_64-") for line in step
+                    if line.strip().startswith("mingw-w64-ucrt-x86_64-")}
+        runtime = self.blocks["windows_runtime"]
+        self.assertEqual(packages(self.block),
+                         (packages(runtime) - {"ccache"}) | {"mesa", "vulkan-validation-layers"})
+        for name in ("Set up Windows CPython 3.15.3", "Pin the Windows Python toolchain (CPython 3.15.3)"):
+            with self.subTest(step=name):
+                self.assertEqual(_uncommented(self._step_text(name)).strip(), _uncommented("\n".join(
+                    _required(_ci_step(runtime, name), f"windows_runtime has no {name!r}"))).strip())
+
+    def test_the_driver_is_registered_where_an_elevated_process_finds_it(self) -> None:
+        # The Vulkan loader ignores these variables in an elevated process, as a hosted runner's is:
+        # a job that relied on one would find no driver.
+        code = _uncommented(self.text)
+        for variable in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LAYER_PATH", "VK_ADD_DRIVER_FILES"):
+            self.assertNotIn(variable, code)
+        text = self._step_text(self.REGISTER)
+        self.assertIn("driver=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\Drivers' "
+                      "/v \"$driver\" /t REG_DWORD /d 0 /f", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\ExplicitLayers' "
+                      "/v \"$layer\" /t REG_DWORD /d 0 /f", text)
+        self.assertLess(text.index("cygpath -w"), text.index("export MSYS2_ARG_CONV_EXCL='*'"))
+        self.assertLess(text.index("export MSYS2_ARG_CONV_EXCL='*'"), text.index("reg.exe add"))
+
+    def test_the_device_check_comes_first_and_every_skip_fails(self) -> None:
+        order = [self.REGISTER, self.DEVICE, self.SELFTESTS, self.DISPLAY, self.WINDOW]
+        indexes = [_ci_step_index(self.block, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        device = self._step_text(self.DEVICE)
+        self.assertIn("NK_UI_VK_REQUIRE=1 mingw32-make", device)
+        self.assertIn("""grep -E '^nk_ui_vk: device "llvmpipe .*", validation layer on$'""", device)
+        selftests = self._step_text(self.SELFTESTS)
+        self.assertEqual(selftests.count("NK_UI_VK_REQUIRE=1 mingw32-make"), 2)
+        self.assertIn("if grep '^SKIP ' \"$log\"; then", selftests)
+        for name in order:
+            self.assertNotIn("        if:", self._step_text(name), name)
+            self.assertIn("          set -euo pipefail", self._step_text(name), name)
+
+    def test_each_step_fails_on_a_skip_make_calls_green(self) -> None:
+        # Each step's own script, with make replaced by the log it would print: make ends with 0 on a skip,
+        # so only the step's check can fail it.
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        device = 'nk_ui_vk: device "llvmpipe (LLVM 21.1, 256 bits)", validation layer on\n'
+        smoke = ("DISPLAY_SMOKE_VRAMDUMP status=PASS png_pixels=IDENTICAL pipeline_cache_exit=PASS\n",
+                 "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS\n",
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2\n")
+        no_lavapipe = "the drawing test did not run on lavapipe with the validation layer"
+        cases = (
+            (self.DEVICE, device, ""),
+            (self.DEVICE, "SKIP nk-ui-vk-selftest (no Vulkan device)\n", no_lavapipe),
+            (self.DEVICE, device.replace("llvmpipe", "Another GPU"), no_lavapipe),
+            (self.DEVICE, device.replace("layer on", "layer off"), no_lavapipe),
+            (self.SELFTESTS, "PASS fsr1-selftest\n", ""),
+            (self.SELFTESTS, "PASS fsr1-selftest\nSKIP fsr3-pass-selftest (exit 77)\n",
+             "a graphics selftest skipped on lavapipe"),
+            (self.DISPLAY, "".join(smoke), ""),
+            *((self.DISPLAY, "".join(line for line in smoke if line != missing),
+               f"no line '{missing.split(' ', 1)[0]} ") for missing in smoke),
+        )
+        stubs = ('mingw32-make() { cat "$NK_TEST_MAKE_LOG"; }\n'
+                 'cygpath() { printf "%s\\n" "$2"; }\n'
+                 "pwsh() { :; }\n")
+        for name, log, message in cases:
+            with self.subTest(step=name, log=log), tempfile.TemporaryDirectory(prefix="windows vulkan ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8", newline="\n")
+                script = stubs + _step_script(_named_step(self.text, name))
+                done = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_TEST_MAKE_LOG": _bash_path(make_log)})
+                self.assertEqual(done.returncode, 1 if message else 0, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
+
+    def test_runs_every_selftest_that_honours_the_device_switch(self) -> None:
+        # Failing when a new graphics selftest takes NK_UI_VK_REQUIRE and this job does not run it.
+        makefiles = "".join((ROOT / "mk" / name).read_text(encoding="utf-8")
+                            for name in ("native_ui_tests.mk", "selftests.mk"))
+        targets = set(re.findall(r'echo "FAIL ([a-z0-9-]+) \([^"]*NK_UI_VK_REQUIRE=1', makefiles))
+        self.assertEqual(len(targets), 7, targets)
+        ran = self._step_text(self.DEVICE) + self._step_text(self.SELFTESTS)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                self.assertRegex(ran, rf"(?<![\w-]){target}(?![\w-])")
+
+    def test_the_display_smoke_needs_the_three_parts_that_draw_with_vulkan(self) -> None:
+        text = self._step_text(self.DISPLAY)
+        patterns = re.findall(r"^ +'(DISPLAY_SMOKE_[^']+)'", text, re.M)
+        self.assertEqual(len(patterns), 3)
+        passes = ("DISPLAY_SMOKE_VRAMDUMP status=PASS bounded_sidecars=1..8 first_present_vblank=1 "
+                  "present_bytes=IDENTICAL png_pixels=IDENTICAL pipeline_cache_exit=PASS",
+                  "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS",
+                  "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2 event=display-unsupported guest_started=0")
+        skips = (passes[0].replace("exit=PASS", "exit=SKIP"),
+                 passes[1].replace("vulkan=PASS", "vulkan=NOT_RUN(no_vulkan_device_or_window)"),
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window exit=0")
+        for pattern, passed, skipped in zip(patterns, passes, skips, strict=True):
+            with self.subTest(pattern=pattern):
+                self.assertRegex(passed, "^" + pattern)
+                self.assertNotRegex(skipped, "^" + pattern)
+
+    def test_the_shown_window_must_be_the_vulkan_one(self) -> None:
+        text = self._step_text(self.WINDOW)
+        test = re.search(r"test_player_package_route\.TestPlayerPackageRoute\.(\w+)", text)
+        self.assertIn('          NK_REQUIRE_VULKAN_WINDOW: "1"', text)
+        self.assertIn("grep -qx 'OK'", text)
+        source = (ROOT / "tools" / "test_player_package_route.py").read_text(encoding="utf-8")
+        body = source.split(f"    def {_matched(test).group(1)}(self)", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn('os.environ.get("NK_REQUIRE_VULKAN_WINDOW") == "1"', body)
+        self.assertIn('"BOOT_EVENT phase=window_ready backend=vulkan"', body)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Windows drawing on lavapipe")
+        for fact in ("`windows_vulkan`", "`mingw-w64-ucrt-x86_64-mesa`", "`VK_DRIVER_FILES`", "elevated",
+                     "`NK_REQUIRE_VULKAN_WINDOW=1`", "Not required", "#5739"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
+class StaticAnalysisWiringTests(unittest.TestCase):
+    """static_analysis lists what cppcheck and clang-tidy find, on a manual run only, and blocks nothing (#2575)."""
+
+    LIST = "List how the project's own C sources are compiled"
+    RUN = "Run cppcheck and clang-tidy"
+    PLANTED = ("arrayIndexOutOfBounds", "clang-diagnostic-array-bounds", "clang-analyzer-unix.Malloc")
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["static_analysis"]
+        self.text = "\n".join(self.block)
+
+    def run_step(self, name: str, stubs: str, tmp: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        """Run a step's own script in bash, with stubs for the tools it calls."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _required(_ci_step(self.block, name), f"static_analysis lost its step {name!r}")
+        python = f'python() {{ "{_bash_path(Path(sys.executable))}" "$@"; }}\n'
+        script = python + stubs + textwrap.dedent("\n".join(_run_bodies(step)))
+        return subprocess.run([bash, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+                              env={**os.environ, "RUNNER_TEMP": _bash_path(Path(tmp)), **variables})
+
+    def test_runs_on_a_manual_run_only_and_no_gate_reads_it(self) -> None:
+        self.assertIn("    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("workflow_dispatch", True), ("schedule", False), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "static_analysis":
+                self.assertNotIn("static_analysis", _uncommented("\n".join(block)), name)
+        self.assertNotIn("static_analysis", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_docs_match_the_manual_and_nightly_routes(self) -> None:
+        rows = (ROOT / "docs/CI.md").read_text(encoding="utf-8").splitlines()
+        for event in ("Manual", "Nightly", "Merge-queue"):
+            with self.subTest(event=event):
+                row, = (line for line in rows if line.startswith(f"| {event} "))
+                runs, skips = row.lower().split("|")[2:4]
+                self.assertEqual("static analysis" in runs, event == "Manual")
+                self.assertEqual("static analysis" in skips, event != "Manual")
+                self.assertEqual("two linux canaries" in runs, event != "Merge-queue")
+                self.assertEqual("two linux canaries" in skips, event == "Merge-queue")
+        for path, prefix in (("CONTRIBUTING.md", "| Linux GCC 16 canary"), ("docs/PLATFORMS.md", "| Exists | Linux arm64")):
+            with self.subTest(doc=path):
+                row, = (line for line in (ROOT / path).read_text(encoding="utf-8").splitlines() if line.startswith(prefix))
+                self.assertRegex(row.lower(), "nightly.*manual")
+
+    def test_reads_the_projects_own_sources_and_a_planted_file(self) -> None:
+        stubs = """
+            cmake() {
+              [[ " $* " == *" -DBUILD_PLAYER=ON "* ]] || return 1
+              mkdir -p "$RUNNER_TEMP/analysis/cmake"
+              printf '[%s]' "$LISTED" > "$RUNNER_TEMP/analysis/cmake/compile_commands.json"
+            }
+            make() {
+              echo 'mkdir -p out'
+              echo 'gcc -O0 -DSR_SDL3VK -c src/rt/sched.c -o out/sched.o'
+              echo 'gcc -O0 -c src/core/nk_adhoc_net.c -o out/net.o'
+              echo 'gcc -O0 -c src/ui/backend/nk_ui_vk.c -o out/vk.o'
+              echo 'gcc -O2 -c src/rt/atrac3p/libavcodec/atrac.c -o out/atrac.o'
+            }
+        """
+        files = ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "third_party/stb/stb.c", "tests/native/t.c"]
+        listed = [{"directory": str(ROOT), "file": name, "command": f"clang -c {name}"} for name in files]
+        listed[2]["command"] = "clang -DNK_UI_WITH_SDL3 -c src/ui/nk_ui.c"
+        tests = [{"directory": str(ROOT), "file": name, "command": f"clang -DSELFTEST -c {name}",
+                  "output": f"CMakeFiles/{target}.dir/{name}.o"}
+                 for target, name in (("test_nk_ui_core", files[2]), ("test_ui", "src/ui/test_only.c"))]
+        for label, entries, own in (
+            ("every folder", listed, [*files[:3], "src/rt/sched.c", "src/core/nk_adhoc_net.c",
+                                      "src/ui/backend/nk_ui_vk.c", "planted.c"]),
+            ("no launcher source", listed[:1] + listed[2:], None),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
+                done = self.run_step(self.LIST, stubs, tmp, LISTED=json.dumps(tests + entries)[1:-1])
+                self.assertEqual(done.returncode == 0, own is not None, done.stdout + done.stderr)
+                if own is None:
+                    self.assertIn("no compile command of src/player was found", done.stderr)
+                    continue
+                database = json.loads((Path(tmp) / "analysis/compile_commands.json").read_text(encoding="utf-8"))
+                names = [Path(entry["file"]).name if "planted" in entry["file"] else entry["file"] for entry in database]
+                self.assertEqual(names, own)
+                self.assertEqual(database[2], listed[2])
+                self.assertIn("-DSR_SDL3VK", database[3]["arguments"])
+                self.assertIn("return cells[4]", (Path(tmp) / "analysis/planted.c").read_text(encoding="utf-8"))
+
+    def test_findings_pass_and_a_missed_planted_defect_or_a_missing_tool_fails(self) -> None:
+        stubs = """
+            clang() { cat; }
+            cppcheck() { [[ "$BROKEN" != cppcheck ]] || return 127; printf '%s\\n' "$CPPCHECK" >&2; return "$CPP_STATUS"; }
+            run-clang-tidy() { [[ "$BROKEN" != clang-tidy ]] || return 127; printf '%s\\n' "$TIDY"; return "$TIDY_STATUS"; }
+        """
+        real = f"{ROOT}/src/core/nk_iso.c:7:3: warning: a finding of the project's own [uninitvar]"
+        planted = {check: f"{ROOT}/planted.c:2:9: warning: planted [{check}]" for check in self.PLANTED}
+        for label, missing, broken, status, passes in (
+            ("findings and the planted defects", None, "", 0, True),
+            ("cppcheck failed after reporting", None, "late", 17, False),
+            ("run-clang-tidy reports a failed worker", None, "", 1, False),
+            ("clang-tidy failed after reporting", None, "", 2, False),
+            ("clang-tidy killed after reporting", None, "", 137, False),
+            *((f"{check} is missed", check, "", 0, False) for check in self.PLANTED),
+            ("no cppcheck", None, "cppcheck", 0, False),
+            ("no clang-tidy", None, "clang-tidy", 0, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
+                (Path(tmp) / "analysis").mkdir()
+                lines = {check: line for check, line in planted.items() if check != missing}
+                summary = Path(tmp) / "summary.md"
+                done = self.run_step(
+                    self.RUN, stubs, tmp, GITHUB_STEP_SUMMARY=_bash_path(summary), BROKEN=broken,
+                    CPP_STATUS=str(status if broken == "late" else 0), TIDY_STATUS=str(0 if broken == "late" else status),
+                    CPPCHECK="\n".join([real, *(line for check, line in lines.items() if check == self.PLANTED[0])]),
+                    TIDY="\n".join(line for check, line in lines.items() if check != self.PLANTED[0]))
+                self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                if status or broken:
+                    self.assertEqual(done.returncode, status or 127)
+                if passes:
+                    self.assertIn("### cppcheck: 1 findings", summary.read_text(encoding="utf-8"))
+                    self.assertIn("| 1 | `uninitvar` |", summary.read_text(encoding="utf-8"))
+                    self.assertIn("### clang-tidy: 0 findings", summary.read_text(encoding="utf-8"))
+                elif missing:
+                    self.assertIn(f"missed a planted defect: {missing}", done.stderr)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"), "### Static analysis on request")
+        for fact in ("`static_analysis`", "cppcheck", "clang-tidy", "manual run", "planted", "Not required", "#2575"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
 
@@ -5973,7 +7873,8 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", python_tools)
         for job in ("classify", "hygiene", "guest_fixtures", "windows_runtime"):
             with self.subTest(job=job):
-                self.assertNotIn("github.event_name", "\n".join(blocks[job]))
+                # classify names the event once, to choose its runner (FirstJobPoolRoutingTests).
+                self.assertEqual("\n".join(blocks[job]).count("github.event_name"), int(job == "classify"))
         # ci_required names the event once, and not to select anything: it hands GitHub's own event name
         # to the aggregate, which lets only a push count a suppressed gate as passed.
         required = [line.strip() for line in blocks["ci_required"] if "github.event_name" in line
@@ -5983,7 +7884,8 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         # (#1846) and the host twin mutants.
         native_tools = "\n".join(blocks["native_tools"])
         self.assertEqual(native_tools.count("github.event_name"), len(_NIGHTLY_STEPS))
-        nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu"}
+        nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu",
+                         _SLOW_SDL3_PYTHON_STEP: "routes", **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "translation")}
         self.assertEqual(set(nightly_parts), _NIGHTLY_STEPS)
         for name, part in nightly_parts.items():
             with self.subTest(nightly=name):
@@ -6023,6 +7925,17 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         self.assertIn("hle_thread_selftest.exe", exes)
         recipe = makefile[start:makefile.index("\n\n", start)]
         self.assertIn("FAILED on iteration $$i of $(SELFTEST_REPEAT)", recipe)
+
+    def test_the_package_level_steps_compile_at_the_levels_a_package_uses(self) -> None:
+        """#5732: every comparison of translated code with the interpreter ran at -O0, a level no player's
+        game is built at. The steps' levels must follow the package's own."""
+        from nk_core import package_cache
+        steps = "\n".join(_PACKAGE_LEVEL_STEPS.values())
+        self.assertEqual(re.findall(r"RECOMP_OPT=(\S+)", steps), [package_cache.PACKAGE_RECOMP_OPT])
+        self.assertEqual(re.findall(r"RUNTIME_OPT=(\S+)", steps), [package_cache.PACKAGE_RUNTIME_OPT] * 2)
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"\nCOSIM_OPT_LEVEL ?= {package_cache.PACKAGE_RECOMP_OPT}\n", makefile)
+        self.assertIn("COSIM_DIR=$(BUILD_ROOT)/cosim-opt RECOMP_OPT=$(COSIM_OPT_LEVEL)", makefile)
 
     def test_scheduled_and_manual_events_force_full_matrix_and_full_python_tier(self) -> None:
         for event_name in ("schedule", "workflow_dispatch"):
@@ -6083,25 +7996,43 @@ class CiRunHarness(unittest.TestCase):
     #: The jobs of every run, of a light run only, and of every run that is not light.
     QUICK = frozenset({"hygiene", "public_export"})
     LIGHT_ONLY = frozenset({"quick_checks", "ci_quick"})
+    #: The light run's routed jobs, each with the classifier flag that routes it: they run on a
+    #: light run whose paths route them, and on no other run.
+    QUICK_ROUTED: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "run_quick_c", "quick_python": "run_python", "quick_player_ui": "run_quick_player_ui",
+    }
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
-    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
+    HEAVY = frozenset({"python_tools", "native_tools", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
-    NIGHTLY = frozenset({"c_coverage"})
+    #: back a pull request's or a landing batch's verdict, nor a runner from it (c_coverage, docs/CI.md
+    #: "Coverage"; windows_vulkan, "Windows drawing on lavapipe"; the two canaries, "GCC 16 canary").
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+    #: Only a manual run starts it (docs/CI.md, "Static analysis on request").
+    ON_REQUEST = frozenset({"static_analysis"})
+    #: The same for a job that also waits for another job's files (docs/CI.md, "Android emulator smoke").
+    NIGHTLY |= {"android_emulator"}
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
-    JOBS = QUICK | LIGHT_ONLY | FULL_ONLY | HEAVY | NIGHTLY
+    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY | ON_REQUEST
     RESULT_KEYS = {
         "hygiene": "HYGIENE_RESULT", "public_export": "PUBLIC_EXPORT_RESULT",
         "guest_fixtures": "GUEST_FIXTURES_RESULT",
         "python_tools": "PYTHON_RESULT", "native_tools": "NATIVE_RESULT", "android_build": "ANDROID_RESULT",
         "windows_runtime": "WINDOWS_RESULT", "windows_installer": "INSTALLER_RESULT",
         "quick_checks": "QUICK_CHECKS_RESULT",
+        "quick_c_compile": "QUICK_C_RESULT", "quick_python": "QUICK_PYTHON_RESULT",
+        "quick_player_ui": "QUICK_PLAYER_UI_RESULT",
     }
+
+    def _routed_quick(self, outputs: Mapping[str, str]) -> set[str]:
+        """The routed quick jobs a light run with these classifier outputs starts."""
+        if outputs["tier"] != "light":
+            return set()
+        return {job for job, flag in self.QUICK_ROUTED.items() if outputs[flag] == "true"}
 
     def _classify(self, event_name: str, event: Mapping[str, object], ref: str, switch: str = "",
                   paths: Sequence[str] | None = None) -> dict[str, str]:
@@ -6175,7 +8106,7 @@ class CiRunHarness(unittest.TestCase):
         routed = self._jobs_that_run(blocks, event_name, event, dict(outputs, allow_substantive="true")) & self.HEAVY
         required = self._environment(blocks["ci_required"], ran, outputs, event_name)
         for job, key in self.RESULT_KEYS.items():
-            if job not in self.LIGHT_ONLY:
+            if job not in self.LIGHT_ONLY and job not in self.QUICK_ROUTED:
                 self.assertIn(key, required, f"ci_required does not read {job}'s result")
         self.assertEqual((required["DRAFT"], required["TIER"], required["EVENT_NAME"]),
                          (outputs["draft"], outputs["tier"], event_name))
@@ -6233,7 +8164,8 @@ class DraftLightCiWiringTests(CiRunHarness):
         for action in ("opened", "synchronize", "reopened", "converted_to_draft"):
             with self.subTest(action=action):
                 ran, outputs, green = self._run("pull_request", self._pull_request(action, True))
-                self.assertEqual(ran, set(self.LIGHT))
+                self.assertEqual(ran, set(self.LIGHT) | self._routed_quick(outputs))
+                self.assertEqual(self._routed_quick(outputs), {"quick_c_compile", "quick_python"})
                 self.assertFalse(self._profile_zero(outputs))
                 self.assertFalse(green, "a Draft's light run must never be green")
 
@@ -6256,8 +8188,10 @@ class DraftLightCiWiringTests(CiRunHarness):
             for switch in ("", "on"):
                 with self.subTest(event=event_name, switch=switch):
                     ran, outputs, green = self._run(event_name, event, ref="refs/heads/main", switch=switch)
-                    nightly = self.NIGHTLY if event_name in self.NIGHTLY_EVENTS else frozenset()
-                    self.assertEqual(ran, set(self.FULL | self.HEAVY | nightly))
+                    extra = self.NIGHTLY if event_name in self.NIGHTLY_EVENTS else frozenset()
+                    if event_name == "workflow_dispatch":
+                        extra |= self.ON_REQUEST
+                    self.assertEqual(ran, set(self.FULL | self.HEAVY | extra))
                     self.assertEqual(outputs["run_main_smoke"], "true")
                     self.assertTrue(green)
 
@@ -6272,7 +8206,7 @@ class DraftLightCiWiringTests(CiRunHarness):
     def test_heavy_jobs_are_skipped_through_the_classifier_alone(self) -> None:
         """One switch: every heavy job gates on allow_substantive, and none reads the draft flag itself."""
         blocks = _workflow_job_blocks("ci.yml")
-        for job in sorted(self.HEAVY | self.NIGHTLY):
+        for job in sorted(self.HEAVY | self.NIGHTLY | self.ON_REQUEST):
             with self.subTest(job=job):
                 self.assertIn("needs.classify.outputs.allow_substantive == 'true'", _job_if(blocks[job]))
                 self.assertNotIn("draft", _job_if(blocks[job]))
@@ -6417,7 +8351,8 @@ class TwoTierInvariantTests(CiRunHarness):
                 self.assertEqual("ci_required" in run.ran, tier == "full")
                 self.assertEqual(self.LIGHT_ONLY <= run.ran, tier == "light")
                 self.assertEqual(bool(self.LIGHT_ONLY & run.ran), tier == "light")
-                self.assertEqual(run.ran, set(self.LIGHT) if tier == "light" else set(self.FULL | self.HEAVY))
+                self.assertEqual(run.ran, set(self.LIGHT) | self._routed_quick(run.outputs) if tier == "light"
+                                 else set(self.FULL | self.HEAVY))
                 self.assertEqual(run.quick_green, tier == "light")
                 self.assertEqual(run.green, tier == "full")
                 self.assertFalse(run.green and run.quick_green)
@@ -6530,7 +8465,7 @@ class TwoTierInvariantTests(CiRunHarness):
                 self.assertTrue(run.green)
                 self.assertTrue(self._profile_zero(run.outputs))
         light = self._evaluate("pull_request", _tier_pull_request(), switch="on")
-        self.assertEqual(light.ran, set(self.LIGHT))
+        self.assertEqual(light.ran, set(self.LIGHT) | self._routed_quick(light.outputs))
         self.assertFalse(self._profile_zero(light.outputs))
 
     def test_the_tiers_are_inert_until_the_switch_is_on(self) -> None:
@@ -6552,11 +8487,13 @@ class TwoTierInvariantTests(CiRunHarness):
             if not line.startswith("      "):
                 break
             granted.append(line.strip())
-        self.assertEqual(granted, ["contents: read", "pull-requests: read"])
+        self.assertEqual(granted, ["actions: read", "contents: read", "pull-requests: read"])
+        self.assertIn(f"          {ci_paths.RUN_TOKEN_VARIABLE}: ${{{{ github.token }}}}", text)
         # The token and the variable go to the classify step alone.
         ci = _workflow_text("ci.yml")
         self.assertEqual(ci.count("vars.NK_CI_TIERS"), 1)
         self.assertEqual(ci.count(ci_paths.LABEL_TOKEN_VARIABLE), 1)
+        self.assertEqual(ci.count(ci_paths.RUN_TOKEN_VARIABLE), 1)
 
     def test_no_label_event_starts_ci(self) -> None:
         # GitHub cannot filter pull_request events by label name: `labeled` would start a run for every
@@ -6575,13 +8512,15 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertEqual(_matched(re.search(r"^    name: (.+)$", "\n".join(blocks["ci_quick"]), re.M)).group(1),
                          "CI quick checks")
         self.assertIn("run: python tools/ci_required.py --quick", "\n".join(blocks["ci_quick"]))
-        self.assertIn("    needs: [classify, hygiene, public_export, quick_checks]", blocks["ci_quick"])
+        self.assertIn("    needs: [classify, hygiene, public_export, quick_checks, quick_c_compile, quick_python, "
+                      "quick_player_ui]", blocks["ci_quick"])
 
     def test_quick_checks_runs_what_a_light_run_would_otherwise_hide(self) -> None:
         block = _workflow_job_blocks("ci.yml")["quick_checks"]
         text = "\n".join(block)
         for command in (
-            "python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt",
+            "sed '/^cmake==/,/^$/d' tools/requirements-lock.txt > \"$RUNNER_TEMP/tools.txt\"",
+            'python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/tools.txt"',
             "python -m unittest tools.test_lint_docs",
             "python -m unittest tools.test_readme_images",
             "python tools/format_portability_check.py",
@@ -6611,6 +8550,327 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertEqual(bodies[0], bodies[1])
         self.assertIn("python tools/mypy_baseline.py --scope issue-1391", bodies[0])
         self.assertIn("python tools/mypy_baseline.py", bodies[0])
+
+
+class QuickTierJobTests(CiRunHarness):
+    """The quick tier's routed jobs (docs/CI.md, "Quick and full checks"): each runs on a light run
+    only when its flag routes it, holds the quick verdict until it succeeds, and repeats the full
+    tier's own commands for what it checks, so it can only report earlier what the full tier
+    reports at landing."""
+
+    ROUTES: ClassVar[dict[str, set[str]]] = {
+        "src/rt/driver.c": {"quick_c_compile", "quick_python"},
+        "tests/native/test_update_check.c": {"quick_c_compile", "quick_python"},
+        "src/player/player_state.c": {"quick_c_compile", "quick_python", "quick_player_ui"},
+        "tests/native/test_player_screens.c": {"quick_c_compile", "quick_python", "quick_player_ui"},
+        "tools/codegen.py": {"quick_python"},
+        "CMakeLists.txt": {"quick_c_compile", "quick_python"},
+        # A document no tools module names: no quick job, so a documentation change adds no runner.
+        "docs/UNROUTED_DOCUMENT" + ".md": set(),
+    }
+    SETUP_STEPS = (
+        "Check out repository",
+        "Set up Python",
+        "Key the native apt packages",
+        "Restore the native apt package cache",
+        "Install native test dependencies",
+        "Install the pinned CMake",
+        "Key the pinned SDL3 install",
+        "Restore the pinned SDL3 install",
+        "Build pinned SDL3 for headless Linux runtime",
+        "Install the pinned SDL3 into the Linux prefix",
+        "Key the pinned SDL3_ttf install",
+        "Restore the pinned SDL3_ttf install",
+        "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+        "Install and verify pinned SDL3_ttf and shaping libraries",
+    )
+    LIMITS: ClassVar[dict[str, int]] = {"quick_c_compile": 30, "quick_python": 25, "quick_player_ui": 30}
+
+    def setUp(self) -> None:
+        self.blocks = _workflow_job_blocks("ci.yml")
+
+    def test_each_routed_job_runs_on_a_light_run_whose_paths_route_it(self) -> None:
+        for path, expected in self.ROUTES.items():
+            with self.subTest(path=path):
+                light = self._evaluate("pull_request", _tier_pull_request(), switch="on", paths=[path])
+                self.assertEqual(light.outputs["tier"], "light")
+                self.assertEqual(light.ran & set(self.QUICK_ROUTED), expected)
+                self.assertTrue(light.quick_green)
+                full = self._evaluate("pull_request", _tier_pull_request(), switch="", paths=[path])
+                self.assertEqual(full.outputs["tier"], "full")
+                self.assertEqual(full.ran & set(self.QUICK_ROUTED), set(), "a full run starts no quick job")
+        for event_name, payload in (("merge_group", {"merge_group": {"base_sha": "a" * 40, "head_sha": "b" * 40}}),
+                                    ("schedule", {}), ("workflow_dispatch", {}), ("push", {"before": "a" * 40})):
+            with self.subTest(event=event_name):
+                run = self._evaluate(event_name, payload, ref="refs/heads/main")
+                self.assertEqual(run.ran & set(self.QUICK_ROUTED), set())
+
+    def test_a_routed_job_that_did_not_succeed_holds_the_quick_verdict(self) -> None:
+        light = self._evaluate("pull_request", _tier_pull_request(), switch="on",
+                               paths=["src/player/player_state.c"])
+        quick = self._environment(self.blocks["ci_quick"], light.ran, light.outputs, "pull_request")
+        self.assertTrue(ci_required.quick_checks_pass(quick))
+        for job in sorted(self.QUICK_ROUTED):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=job, result=result):
+                    self.assertFalse(ci_required.quick_checks_pass(dict(quick, **{self.RESULT_KEYS[job]: result})))
+        # The aggregate waits for every routed job and reads each one's result and flag.
+        block = "\n".join(self.blocks["ci_quick"])
+        for job, flag in self.QUICK_ROUTED.items():
+            with self.subTest(job=job):
+                self.assertIn(f"      {self.RESULT_KEYS[job]}: ${{{{ needs.{job}.result }}}}", block)
+                self.assertIn(f"      {flag.upper()}: ${{{{ needs.classify.outputs.{flag} }}}}", block)
+        outputs = "\n".join(self.blocks["classify"])
+        for flag in ("run_quick_c", "run_quick_player_ui"):
+            self.assertIn(f"      {flag}: ${{{{ steps.paths.outputs.{flag} }}}}", outputs)
+
+    def test_each_routed_job_is_a_read_only_hosted_job_with_its_own_limit(self) -> None:
+        for job, flag in self.QUICK_ROUTED.items():
+            with self.subTest(job=job):
+                block = self.blocks[job]
+                text = "\n".join(block)
+                self.assertEqual(_job_if(block), "always() && needs.classify.result == 'success' && "
+                                 f"needs.classify.outputs.tier == 'light' && needs.classify.outputs.{flag} == 'true'")
+                runner = "ubuntu-26.04" if job == "quick_python" else "ubuntu-24.04"
+                self.assertIn(f"    runs-on: {runner}", block)
+                self.assertIn("    permissions:\n      contents: read\n    needs: [classify]", text)
+                self.assertIn(f"    timeout-minutes: {self.LIMITS[job]}", block)
+                for word in ("secrets.", "id-token", "continue-on-error", "linux_runner", "pull_request_target"):
+                    self.assertNotIn(word, text)
+
+    def test_the_native_quick_jobs_repeat_native_tools_setup_byte_for_byte(self) -> None:
+        native = self.blocks["native_tools"]
+        for job in ("quick_c_compile", "quick_player_ui"):
+            for name in self.SETUP_STEPS:
+                with self.subTest(job=job, step=name):
+                    ours = _ci_step(self.blocks[job], name)
+                    self.assertIsNotNone(ours, f"{job} lost the setup step {name!r}")
+                    self.assertEqual(_uncommented("\n".join(ours or [])).rstrip(),
+                                     _uncommented("\n".join(_ci_step(native, name) or [])).rstrip())
+
+    def test_the_c_compile_builds_the_full_tiers_two_cmake_configurations(self) -> None:
+        native = self.blocks["native_tools"]
+
+        def configure(step: list[str] | None) -> list[str]:
+            # Each `cmake -S` command with its continuation lines, as one line.
+            folded = _folded_run(step or [])
+            return [part.strip() for part in re.findall(r"cmake -S [^\n]*?(?=\s+cmake --build)", folded, re.S)]
+
+        full = configure(_ci_step(native, "Configure, build, and test CMake Linux player")) + configure(
+            _ci_step(native, "Build the CMake Linux Release configuration"))
+        quick = configure(_ci_step(self.blocks["quick_c_compile"],
+                                   "Build every CMake target in the default and Release configurations"))
+        self.assertEqual(len(full), 2)
+        self.assertEqual(quick, full)
+        build = _folded_run(_ci_step(self.blocks["quick_c_compile"],
+                                     "Build every CMake target in the default and Release configurations") or [])
+        self.assertIn('cmake --build "$player_build" --parallel "$(nproc)"', build)
+        self.assertIn('cmake --build "$release_build" --parallel "$(nproc)"', build)
+        self.assertIn("set -euo pipefail", build)
+        self.assertNotIn("--target", build)
+
+    def test_the_player_ui_job_runs_the_full_tiers_two_player_ui_steps(self) -> None:
+        for name in ("Run native player UI regressions headlessly", "Run Linux native player UI tests headlessly"):
+            with self.subTest(step=name):
+                ours = _ci_step(self.blocks["quick_player_ui"], name)
+                theirs = _ci_step(self.blocks["native_tools"], name)
+                assert ours is not None and theirs is not None
+                run = [line.strip() for line in ours if line.strip().startswith("run:")]
+                self.assertEqual(run, [line.strip() for line in theirs if line.strip().startswith("run:")])
+        self.assertIsNotNone(_ci_step(self.blocks["quick_player_ui"], "Create build directory"))
+
+    def test_the_python_job_runs_the_planned_lanes_and_fails_on_any_failure(self) -> None:
+        block = self.blocks["quick_python"]
+        step = _folded_run(_ci_step(block, "Run the Python tests selected for the change") or [])
+        for text in ('git diff --name-only --no-renames HEAD^1 HEAD > "$changed"',
+                     'plan="$(python tools/ci_test_shards.py --quick "$changed")"',
+                     'git worktree add --quiet --detach "$tree" HEAD',
+                     'PYTHONPATH=tools python -m ci_test_shards --run quick_python "${units[@]}"',
+                     'exit "$status"', '*" TOOLCHAIN_MISSING=0") ;;', "set -euo pipefail"):
+            with self.subTest(text=text):
+                self.assertIn(text, step)
+        # The test step is never retried, and every lane's exit status is waited for.
+        self.assertNotIn("for attempt", step)
+        self.assertIn('if ! wait "${pids[$index]}"; then', step)
+        checkout = "\n".join(_ci_step(block, "Check out repository") or [])
+        self.assertIn("fetch-depth: 2", checkout)
+        self.assertIn("fetch-tags: true", checkout)
+        self.assertIn("      NK_TEST_TIER: pr", "\n".join(block))
+
+
+class AllowedSkipWiringTests(unittest.TestCase):
+    """Every listed skip names a step that runs the test, or says why it stays out (#5731)."""
+
+    entries: ClassVar[tuple[ci_test_shards.AllowedSkip, ...]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.entries = ci_test_shards.load_weight_data().allowed_skips
+
+    @staticmethod
+    def step_of(runs_in: str) -> str:
+        """The step a ``runs_in`` names, comments left out."""
+        where, _, name = runs_in.partition(": ")
+        workflow, _, job = where.rpartition("/")
+        if not workflow:
+            block = _ci_job_blocks()[job]
+        else:
+            text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+            block = re.split(r"(?m)^  (?=\S)", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0].splitlines()
+        return _uncommented("\n".join(_required(_ci_step(block, name), f"no step {runs_in!r}")))
+
+    @staticmethod
+    def runs(step: str, runs_in: str, test: str) -> bool:
+        """Whether a step that calls unittest names ``test`` or a unit that holds it, finds it by a discovery
+        pattern, or reads it from the list."""
+        if re.search(rf"--(?:runs-in|step) '{re.escape(runs_in)}'", step):
+            return True
+        parts = test.split(".")
+        units = [".".join(parts[:count]) for count in range(1, len(parts) + 1)]
+        # A step may name single methods of a listed class or module, so those count too.
+        named = re.findall(r"(?<![\w.])(?:tools\.)?(test_\w+(?:\.\w+){0,2})", step)
+        patterns = re.findall(r"discover -s tools -p '([^']+)'", step)
+        return (any(name in units or name.startswith(test + ".") for name in named)
+                or any(fnmatch.fnmatch(parts[0] + ".py", pattern) for pattern in patterns))
+
+    def test_every_runs_in_names_a_step_that_runs_the_tests(self) -> None:
+        checked = 0
+        for entry in self.entries:
+            if not entry.runs_in:
+                self.assertTrue(entry.why, entry)
+                continue
+            step = self.step_of(entry.runs_in)
+            self.assertNotIn("continue-on-error", step, entry.runs_in)
+            for test in entry.tests:
+                with self.subTest(step=entry.runs_in, test=test):
+                    # A step that makes the test's own check without unittest (a make target, a tool) is
+                    # taken by its name.
+                    if "unittest" in step or "ci_test_shards" in step:
+                        self.assertTrue(self.runs(step, entry.runs_in, test))
+                        checked += 1
+        self.assertGreater(checked, 20)
+
+    def test_a_test_only_the_pool_skips_routes_the_job_that_runs_it(self) -> None:
+        """#5498: on a landing batch the pool skips these tests, so a change to their module alone must start
+        the job runs_in names; without that a broken test landed green."""
+        checked = set()
+        for entry in self.entries:
+            if entry.runner != "self-hosted" or not entry.runs_in:
+                continue
+            job = entry.runs_in.partition(": ")[0]
+            condition = "\n".join(_ci_job_blocks()[job]).split("    steps:", 1)[0]
+            flags = re.findall(r"needs\.classify\.outputs\.(run_\w+) == 'true'", _uncommented(condition))
+            self.assertTrue(flags, job)
+            for module in sorted({test.split(".", 1)[0] for test in entry.tests}):
+                with self.subTest(job=job, module=module):
+                    routed = ci_paths.classify([f"tools/{module}.py"])
+                    self.assertEqual({flag: routed[flag] for flag in flags}, dict.fromkeys(flags, "true"))
+                    checked.add(module)
+        self.assertLessEqual({"test_android_build", "test_android_toolchain"}, checked)
+
+    def test_a_step_that_dropped_the_test_is_caught(self) -> None:
+        step = "run: python -m unittest -v test_other.Case.test_a test_kept.Case"
+        for test, expected in (("test_kept.Case.test_b", True), ("test_kept.Case", True), ("test_kept", True),
+                               ("test_other.Case.test_b", False), ("test_gone", False), ("test_kep", False)):
+            with self.subTest(test=test):
+                self.assertEqual(self.runs(step, "job: step", test), expected)
+        self.assertTrue(self.runs("python3 -m unittest discover -s tools -p 'test_ab_*.py' -v", "", "test_ab_c.D"))
+        self.assertFalse(self.runs("python3 -m unittest discover -s tools -p 'test_ab_*.py' -v", "", "test_ac.D"))
+
+    def listed_steps(self) -> dict[str, str]:
+        """Every ci.yml step that reads its tests from the list: ``job: step`` to its text."""
+        found = {}
+        for job, block in _ci_job_blocks().items():
+            for line in block:
+                if line.startswith("      - name: "):
+                    name = line.removeprefix("      - name: ")
+                    step = "\n".join(_ci_step(block, name) or [])
+                    if "--runs-in " in step:
+                        found[f"{job}: {name}"] = step
+        return found
+
+    def test_each_step_reads_its_own_tests_and_passes_only_on_a_bare_ok(self) -> None:
+        """Each step's script runs with its planner and unittest replaced: an empty or failing list, a skip
+        and a failure each stop it, and the planner is asked for that step."""
+        bash, reason = _step_bash()
+        steps = self.listed_steps()
+        self.assertEqual(set(steps), {entry.runs_in for entry in self.entries
+                                      if entry.runs_in and "--runs-in " in self.step_of(entry.runs_in)})
+        self.assertIn(f"native_tools: {_SDL3_PYTHON_STEP}", steps)
+        for key, step in steps.items():
+            with self.subTest(step=key):
+                self.assertEqual(re.findall(r"--runs-in '([^']+)'", step), [key])
+                self.assertNotIn("continue-on-error", step)
+        if bash is None:
+            self.skipTest(reason)
+        # Stands in for the interpreter however the step names it, and for the tools around it.
+        stub = (
+            'nk_python() {\n'
+            '  case "$*" in\n'
+            '    *--runs-in*) [ -z "$NK_LISTED" ] || printf "%s\\n" $NK_LISTED; return "$NK_PLANNER";;\n'
+            '    *unittest*) echo "RAN $*"; printf "%s\\n" "$NK_LAST"; return "$NK_STATUS";;\n'
+            '  esac\n'
+            '}\n'
+            'python() { nk_python "$@"; }\npython3() { nk_python "$@"; }\n'
+            'make() { :; }\ngit() { mkdir -p "${@: -2:1}"; }\ncommand() { :; }\ncygpath() { printf "%s\\n" "${@: -1}"; }\n'
+            'export PYTHON=nk_python\n'
+        )
+        for key, step in steps.items():
+            script = _step_script(textwrap.dedent(step) + "\n")
+            for label, listed, planner, last, status, passes in (
+                ("bare OK", "test_a.B test_c", 0, "OK", 0, True),
+                ("a skip", "test_a.B test_c", 0, "OK (skipped=1)", 0, False),
+                ("a failure", "test_a.B test_c", 0, "FAILED (failures=1)", 1, False),
+                ("no test listed", "", 2, "OK", 0, False),
+            ):
+                with self.subTest(step=key, case=label), tempfile.TemporaryDirectory(prefix="listed step ") as tmp:
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "GITHUB_WORKSPACE": _bash_path(tmp),
+                           "ANDROID_HOME": _bash_path(tmp), "NK_LISTED": listed, "NK_PLANNER": str(planner),
+                           "NK_LAST": last, "NK_STATUS": str(status)}
+                    done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", stub + script], env=env,
+                                          cwd=tmp, capture_output=True, text=True, timeout=60, check=False)
+                    self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                    self.assertEqual("RAN -m unittest -v test_a.B test_c" in done.stdout, bool(listed),
+                                     done.stdout + done.stderr)
+
+
+class InfrastructureRetryTests(unittest.TestCase):
+    """Bounded retries for the steps that failed a landing batch for want of a network service
+    (2026-12-10 to 2026-12-17), and never for a test step."""
+
+    def setUp(self) -> None:
+        self.blocks = _workflow_job_blocks("ci.yml")
+
+    def test_the_parity_fetch_is_retried_three_times_then_fails(self) -> None:
+        for job in ("python_tools", "quick_python"):
+            with self.subTest(job=job):
+                step = _folded_run(_ci_step(self.blocks[job], "Fetch the real-history parity commits") or [])
+                self.assertIn("for attempt in 1 2 3; do", step)
+                self.assertIn("git fetch --no-tags --depth=3 origin 70a4aec365bd5ffceda504c7c003e4b38db432c2", step)
+                self.assertIn("exit 1", step)
+                self.assertNotIn("|| true", step)
+
+    def test_no_test_step_is_retried(self) -> None:
+        for job, block in self.blocks.items():
+            for line in block:
+                match = re.match(r"^      - name: (.+)$", line)
+                if not match or not re.search(r"\b(Run|run)\b.*\b(tests?|selftests?|suite|regressions)\b",
+                                              match.group(1)):
+                    continue
+                with self.subTest(job=job, step=match.group(1)):
+                    step = _ci_step(block, match.group(1)) or []
+                    self.assertNotIn("for attempt", "\n".join(step))
+
+    def test_the_canaries_pull_the_pinned_digest_from_the_docker_library_mirror(self) -> None:
+        image = re.compile(r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@(sha256:[0-9a-f]{64}) # fedora:45, ")
+        digests = []
+        for job in ("linux_gcc16", "linux_arm64"):
+            with self.subTest(job=job):
+                found = image.findall("\n".join(self.blocks[job]))
+                self.assertEqual(len(found), 1)
+                digests.append(found[0])
+        self.assertEqual(digests[0], digests[1])
+        self.assertNotRegex(_workflow_text("ci.yml"), r"(?m)^      image: fedora@")
 
 
 class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
@@ -6653,6 +8913,74 @@ class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
         self.assertEqual(noted.group(1), pinned.group(1))
 
 
+class MarkdownlintByHashTests(unittest.TestCase):
+    """#5979: what markdownlint is made of comes by hash, and its version stands in one place."""
+
+    FOLDER = ".github/markdownlint"
+
+    def _json(self, name: str) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads((ROOT / self.FOLDER / name).read_text(encoding="utf-8"))
+        return loaded
+
+    def test_the_lock_file_holds_a_hash_for_every_package(self) -> None:
+        # npm ci installs a package whose entry has no hash, so npm itself does not check this.
+        package, lock = self._json("package.json"), self._json("package-lock.json")
+        self.assertEqual(lock["lockfileVersion"], 3)
+        entries = dict(lock["packages"])
+        root = entries.pop("")
+        self.assertEqual(list(package["dependencies"]), ["markdownlint-cli2"])
+        self.assertEqual(root["dependencies"], package["dependencies"])
+        self.assertEqual(entries["node_modules/markdownlint-cli2"]["version"],
+                         package["dependencies"]["markdownlint-cli2"])
+        self.assertGreater(len(entries), 1)
+        for name, entry in entries.items():
+            with self.subTest(package=name):
+                self.assertRegex(entry.get("integrity", ""), r"\Asha512-[A-Za-z0-9+/]{86}==\Z")
+                called = name.rpartition("node_modules/")[2]
+                # The entry's own package at its own version, and not another one with that one's hash.
+                self.assertEqual(entry.get("resolved"), f"https://registry.npmjs.org/{called}/-/"
+                                                        f"{called.rpartition('/')[2]}-{entry['version']}.tgz")
+                self.assertNotIn("name", entry)
+                self.assertNotIn("link", entry)
+
+    def test_the_folder_holds_these_two_files_only(self) -> None:
+        # npm would take an npm-shrinkwrap.json in place of the lock file, and settings from an .npmrc.
+        if not (ROOT / ".git").exists():
+            self.skipTest("SKIP: needs this checkout's Git index")
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", self.FOLDER],
+                                 check=True, capture_output=True, text=True).stdout.split("\0")
+        self.assertEqual(tracked, [f"{self.FOLDER}/package-lock.json", f"{self.FOLDER}/package.json", ""])
+
+    def test_ci_and_the_container_install_from_the_lock_file_only(self) -> None:
+        dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        texts = {path.name: path.read_text(encoding="utf-8")
+                 for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))}
+        texts["Dockerfile"] = dockerfile
+        fetches = {name: re.findall(r"^[^#\n]*?\b((?:npm|npx|yarn|pnpm|corepack) [\w-].*)$", text, re.MULTILINE)
+                   for name, text in texts.items()}
+        self.assertEqual({name: found for name, found in fetches.items() if found}, {
+            "ci.yml": [f"npm ci --prefix {self.FOLDER} --ignore-scripts --no-audit --no-fund"],
+            "Dockerfile": ["npm ci --prefix /opt/markdownlint --ignore-scripts --no-audit --no-fund"],
+        })
+        self.assertIn(f"COPY {self.FOLDER}/package.json {self.FOLDER}/package-lock.json /opt/markdownlint/\n",
+                      dockerfile)
+
+    def test_a_change_of_either_file_needs_approval_and_runs_the_lint(self) -> None:
+        for name in ("package.json", "package-lock.json"):
+            with self.subTest(file=name):
+                path = f"{self.FOLDER}/{name}"
+                self.assertIn(path, ci_trust_verdict.protected_paths({}, {path: "x"}, []))
+                self.assertEqual(ci_paths.classify([f"{self.FOLDER}/{name}"])["run_markdown"], "true")
+
+    def test_the_version_stands_in_package_json_only(self) -> None:
+        pages = [ROOT / ".devcontainer" / "Dockerfile", ROOT / "Makefile", *ROOT.glob("*.md"),
+                 *(ROOT / ".github").rglob("*.yml"), *(ROOT / ".github").glob("*.md"),
+                 *(ROOT / "docs").glob("*.md"), *(ROOT / "mk").glob("*.mk"), *(ROOT / "tools").glob("*.py")]
+        second = [path.relative_to(ROOT).as_posix() for path in pages
+                  if re.search(r"markdownlint(?:-cli2)?@v?[0-9]", path.read_text(encoding="utf-8"))]
+        self.assertEqual(second, [], f"the version belongs in {self.FOLDER}/package.json alone")
+
+
 class ThirdPartyActionPinTests(unittest.TestCase):
     """Every action a workflow runs from another repository is pinned to a full commit SHA.
 
@@ -6684,6 +9012,238 @@ class ThirdPartyActionPinTests(unittest.TestCase):
         self.assertGreater(checked, 0, "no workflow uses an action: the scan reads nothing")
 
 
+class CodeqlJavaLegTests(unittest.TestCase):
+    """The Java leg analyses the candidate's Java sources and Android manifests only, and no build tool runs.
+
+    With build-mode none the Java extractor still runs Gradle or Maven on each build
+    definition it finds, to ask for the dependencies. A build definition is code, and this
+    workflow never executes a candidate file. The extractor also scans the whole working
+    directory, which holds the default-branch checkout beside the candidate's copy: the
+    dispatched run 50521624738 ran that checkout's Gradle project and dropped one of each
+    pair of same-named classes. So before CodeQL starts the working directory must hold no
+    build definition and no Java source but the candidate's.
+    """
+
+    STEP = "Keep only Java sources and Android manifests for the Java analysis"
+    JDK_STEP = "Set up the JDK for the Java analysis"
+    #: What the default-branch checkout tracks in this sample.
+    CHECKOUT = (
+        ".github/workflows/codeql.yml",
+        "Makefile",
+        "android/settings.gradle.kts",
+        "android/build.gradle.kts",
+        "android/app/build.gradle.kts",
+        "android/app/src/main/AndroidManifest.xml",
+        "android/app/src/main/java/io/example/Main.java",
+        "tools/ghidra_scripts/List.java",
+        "tools/ci_paths.py",
+    )
+
+    def setUp(self) -> None:
+        self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
+
+    def _step(self) -> list[str]:
+        step = _ci_step(self.analyze, self.STEP)
+        self.assertIsNotNone(step, "the Java leg must reduce its working directory before CodeQL starts")
+        assert step is not None
+        return step
+
+    def _run(self, copy: Sequence[str], *, checkout: Sequence[str] = CHECKOUT, untracked: Sequence[str] = (),
+             links: Sequence[tuple[str, str]] = (),
+             ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the step's own script where the job runs it; return what it left there.
+
+        The working directory is a checkout that tracks ``checkout``, holding ``copy``
+        under codeql-source/ and ``untracked`` beside it, neither known to git. Each of
+        ``links`` is a symbolic link in the copy: its path there, and what it points to,
+        relative to the link's own folder.
+        """
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script("\n".join(self._step()))
+        # No variable of an enclosing git command (a hook runs these tests) may point this
+        # run at another repository.
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        # Git for Windows' bash rewrites an argument that starts with "/" into a Windows path;
+        # the hosted bash passes the sparse pattern to git as written.
+        env.update({"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            root.mkdir()
+            env["GIT_CEILING_DIRECTORIES"] = _bash_path(temporary)
+
+            def write(relative: str) -> None:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                "-c", "commit.gpgsign=false", *args], cwd=root, env=env, check=True, capture_output=True)
+
+            git("init", "-q", "-b", "main")
+            for relative in checkout:
+                write(relative)
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "the default branch")
+            for relative in untracked:
+                write(relative)
+            for relative in copy:
+                write(f"codeql-source/{relative}")
+            for relative, target in links:
+                link = root / "codeql-source" / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
+                except OSError as error:  # Windows without the right to make one
+                    self.skipTest(f"this host cannot make a symbolic link: {error}")
+            step = Path(temporary) / "step.sh"
+            step.write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            left = sorted(path.relative_to(root).as_posix() + ("/" if path.is_dir() else "")
+                          for path in root.rglob("*") if ".git" not in path.relative_to(root).parts[:1])
+            self.assertTrue((root / ".git" / "HEAD").is_file(), "the checkout's .git must stay")
+            return done, left
+
+    def test_java_is_a_matrix_leg_with_no_build(self) -> None:
+        text = "\n".join(self.analyze)
+        legs = re.findall(r"(?m)^          - language: (\S+)$", text)
+        self.assertEqual(legs, ["actions", "c-cpp", "java-kotlin", "python"])
+        # One init for every leg: the Java leg has no build mode or query set of its own.
+        self.assertEqual(text.count("uses: github/codeql-action/init@"), 1)
+        self.assertEqual(text.count("build-mode:"), 1)
+        self.assertIn("          build-mode: none", text)
+        for word in ("gradle", "gradlew", "mvn", "autobuild"):
+            with self.subTest(word=word):
+                self.assertIsNone(re.search(rf"(?m)^\s*(run|uses):.*\b{word}\b", text))
+
+    def test_the_java_leg_alone_has_a_jdk_of_the_apps_version(self) -> None:
+        """#5826: without a JDK on the machine CodeQL reads the sources with a cut-down one of
+        another version. The extractor takes the java on the PATH, not JAVA_HOME_17_X64."""
+        text = "\n".join(self.analyze)
+        self.assertEqual(text.count("uses: actions/setup-java@"), 1)
+        found = _ci_step(self.analyze, self.JDK_STEP)
+        assert found is not None, "the Java leg must set up a JDK"
+        step = "\n".join(line for line in found if not line.lstrip().startswith("#"))
+        self.assertIn("        if: ${{ matrix.language == 'java-kotlin' }}", step)
+        self.assertIn("        uses: actions/setup-java@", step)
+        gradle = (ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        compiled = re.findall(r"(?m)^\s*(?:source|target)Compatibility = JavaVersion\.VERSION_(\d+)$", gradle)
+        self.assertEqual(len(compiled), 2, "the app's source and target Java versions")
+        # The inputs are exactly these: set-default: false would leave the PATH without the
+        # JDK, and cache: would restore a build tool's files into the job.
+        inputs = dict(re.findall(r"(?m)^          ([a-z-]+): (.+)$", step))
+        for version in compiled:
+            self.assertEqual(inputs, {"distribution": "temurin", "java-version": f'"{version}"'})
+
+    def test_the_reduction_runs_only_on_the_java_leg_and_before_codeql_starts(self) -> None:
+        step = "\n".join(self._step())
+        self.assertIn("        if: ${{ matrix.language == 'java-kotlin' }}", step)
+        names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
+        self.assertEqual(
+            names[: names.index("Initialize CodeQL") + 1],
+            ["Check out trusted default branch", "Download materialized source data", CodeqlOneCopyTests.STEP,
+             self.JDK_STEP, self.STEP, "Initialize CodeQL"],
+        )
+
+    def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:
+        done, left = self._run([
+            "android/settings.gradle.kts",
+            "android/build.gradle.kts",
+            "android/app/build.gradle.kts",
+            "android/gradlew",
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "android/gradle/wrapper/gradle-wrapper.jar",
+            "android/app/src/main/AndroidManifest.xml",
+            "android/app/src/main/java/io/example/Main.java",
+            "android/app/src/main/java/io/example/Other.kt",
+            "android/app/src/main/res/values/strings.xml",
+            "tools/ghidra_scripts/List.java",
+            "legacy/pom.xml",
+            "legacy/build.xml",
+            "legacy/build.gradle",
+            "legacy/settings.gradle",
+            ".mvn/extensions.xml",
+            "src/core/a.c",
+            "Makefile",
+            "Main.java.txt",
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Nothing of the checkout is left beside its .git: no build definition, no Java source.
+        # In the copy, every directory that is left leads to a kept file.
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/AndroidManifest.xml",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                "codeql-source/android/app/src/main/java/io/example/",
+                "codeql-source/android/app/src/main/java/io/example/Main.java",
+                "codeql-source/tools/",
+                "codeql-source/tools/ghidra_scripts/",
+                "codeql-source/tools/ghidra_scripts/List.java",
+            ],
+        )
+        self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
+
+    def test_symbolic_links_in_the_copy_are_never_kept(self) -> None:
+        """#5170: a symlinked Java source, Android manifest and directory are taken out of the
+        copy, though each leads to a file the step keeps. Failing-before (mutants): keeping a
+        symlinked file of either name, or never unlinking a symlinked directory."""
+        example = "android/app/src/main/java/io/example"
+        done, left = self._run(
+            [f"{example}/Main.java"],
+            links=[(f"{example}/Linked.java", "Main.java"),
+                   (f"{example}/AndroidManifest.xml", "Main.java"),
+                   ("android/app/src/main/java/io/linked", "example")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                f"codeql-source/{example}/",
+                f"codeql-source/{example}/Main.java",
+            ],
+        )
+        self.assertIn("kept 1 Java sources and Android manifests, removed 2 other files of the copy", done.stdout)
+
+    def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
+        # The checkout's own Java sources do not count: they are not the candidate's.
+        done, left = self._run(["android/build.gradle.kts", "src/core/a.c"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no Java source or Android manifest is left to analyse", done.stderr)
+        self.assertEqual(left, ["codeql-source/"])
+
+    def test_a_missing_copy_fails_the_leg(self) -> None:
+        done, left = self._run([])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is missing", done.stderr)
+
+    def test_a_file_the_checkout_does_not_track_fails_the_leg_before_the_copy_is_touched(self) -> None:
+        # A leftover of an earlier job on a runner that keeps its working directory: git
+        # does not know it, so it is still there, and the leg must not analyse beside it.
+        copy = ["android/build.gradle.kts", "android/app/src/main/java/io/example/Main.java"]
+        done, left = self._run(copy, untracked=["stale/build.gradle", "stale/src/Old.java"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the working directory still holds other files: stale", done.stderr)
+        self.assertEqual([path for path in left if not path.endswith("/")],
+                         sorted([*(f"codeql-source/{path}" for path in copy), "stale/build.gradle", "stale/src/Old.java"]))
+
+
 class MergeQueueCodeqlWiringTests(unittest.TestCase):
     """Merge groups reach the trusted CodeQL route through the wake; the route itself is unchanged.
 
@@ -6710,7 +9270,7 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
                 "        required: true",
                 "        type: number",
                 "      force_scan:",
-                "        description: Analyse the pull request even when no C/C++, Python or workflow file changed",
+                "        description: Analyse the pull request even when no C/C++, Java, Python or workflow file changed",
                 "        required: false",
                 "        default: false",
                 "        type: boolean",
@@ -6761,12 +9321,12 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         assert step is not None
         step_text = "\n".join(step)
         self.assertIn("if: ${{ needs.prepare.outputs.scan == 'false' }}", step_text)
-        self.assertIn('for language in ("actions", "c-cpp", "python"):', step_text)
+        self.assertIn('for language in ("actions", "c-cpp", "java-kotlin", "python"):', step_text)
         self.assertIn('"results": []', step_text)
         self.assertIn('"id": f"/language:{language}/"', step_text)
         # Both routes end in the one validating, stale-checking upload.
         self.assertEqual(self.text.count("codeScanning.uploadSarif("), 1)
-        self.assertEqual(self.text.count('const expected = ["actions", "c-cpp", "python"];'), 1)
+        self.assertEqual(self.text.count('const expected = ["actions", "c-cpp", "java-kotlin", "python"];'), 1)
 
     def _upload_script(self) -> str:
         step = _ci_step(_workflow_job_blocks("codeql.yml")["upload"], "Upload exact-head CodeQL results")
@@ -6838,6 +9398,322 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         self.assertEqual(out["unknown"]["error"], "Reading it failed after 1 try (no HTTP status): status null")
         self.assertEqual(out["warnings"], 3 + 4)
 
+    def _run_upload(self, cases: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+        """Run the step's whole script against a stub of GitHub's API, once per case."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        lines = self._upload_script().splitlines()
+        body = textwrap.dedent("\n".join(lines[lines.index("          script: |") + 1:]))
+        driver = textwrap.dedent("""
+            const fs = require("fs");
+            const { script, cases } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const AsyncFunction = (async () => {}).constructor;
+            async function run(test) {
+              Object.assign(process.env, test.env);
+              const out = { failed: [], notices: [], summary: "", uploads: [] };
+              const answer = (value) => {
+                if (typeof value !== "number") return { data: value };
+                throw Object.assign(new Error(`status ${value}`), { status: value });
+              };
+              const summary = {
+                addHeading(text) { out.summary += text; return summary; },
+                addRaw(text) { out.summary += text; return summary; },
+                addTable(rows) { out.summary += JSON.stringify(rows); return summary; },
+                async write() {},
+              };
+              const core = { summary, warning() {}, notice: (text) => out.notices.push(text),
+                             setFailed: (text) => out.failed.push(text) };
+              const github = {
+                request: async () => answer(test.now),
+                rest: {
+                  pulls: { get: async () => answer(test.now) },
+                  git: { getRef: async () => answer(test.now) },
+                  codeScanning: {
+                    uploadSarif: async (sent) => {
+                      out.uploads.push([sent.commit_sha, sent.ref]);
+                      return answer({ id: "1" });
+                    },
+                    getSarif: async () => answer({ processing_status: "complete" }),
+                  },
+                },
+              };
+              const context = { repo: { owner: "o", repo: "r" }, payload: { repository: { default_branch: "main" } } };
+              try {
+                await new AsyncFunction("require", "core", "github", "context", script)(require, core, github, context);
+              } catch (error) {
+                out.failed.push(error.message);
+              }
+              return out;
+            }
+            (async () => {
+              const out = {};
+              for (const [name, test] of Object.entries(cases)) out[name] = await run(test);
+              console.log(JSON.stringify(out));
+            })();
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "codeql-sarif").mkdir()
+            for language in ("actions", "c-cpp", "java-kotlin", "python"):
+                document = {"version": "2.1.0", "runs": [
+                    {"tool": {"driver": {"name": "CodeQL"}}, "automationDetails": {"id": f"/language:{language}/"}}]}
+                (root / "codeql-sarif" / f"{language}.sarif").write_text(json.dumps(document), encoding="utf-8")
+            (root / "driver.js").write_text(driver, encoding="utf-8")
+            (root / "input.json").write_text(json.dumps({"script": body, "cases": cases}), encoding="utf-8")
+            done = subprocess.run([node, "driver.js", "input.json"], cwd=root, capture_output=True, text=True,
+                                  timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result: dict[str, dict[str, object]] = json.loads(done.stdout)
+        return result
+
+    def test_a_target_that_moved_uploads_nothing_and_does_not_fail_the_run(self) -> None:
+        """Failing-before (#4742): every stale result ended the run as failed. It must still upload nothing."""
+        head, base, merge, other = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        pull = {"state": "open", "head": {"sha": head}, "base": {"sha": base}, "merge_commit_sha": merge}
+        pull_env = {"TARGET_KIND": "pull-request", "TARGET_REF": "refs/pull/7/merge", "TARGET_SHA": merge,
+                    "PR_NUMBER": "7", "BASE_SHA": base, "HEAD_SHA": head}
+        group_env = {"TARGET_KIND": "merge-group", "TARGET_REF": "refs/heads/gh-readonly-queue/main/pr-7",
+                     "TARGET_SHA": merge}
+        main_env = {"TARGET_KIND": "default-branch", "TARGET_REF": "refs/heads/main", "TARGET_SHA": merge}
+        stale: dict[str, tuple[dict[str, str], object, str]] = {
+            "head": (pull_env, pull | {"head": {"sha": other}}, f"head moved from {head} to {other}"),
+            "base": (pull_env, pull | {"base": {"sha": other}}, f"base moved from {base} to {other}"),
+            "merge": (pull_env, pull | {"merge_commit_sha": other}, f"merge commit moved from {merge} to {other}"),
+            "no merge": (pull_env, pull | {"merge_commit_sha": None}, f"merge commit moved from {merge} to none"),
+            "closed": (pull_env, pull | {"state": "closed"}, "no longer open"),
+            "group": (group_env, {"object": {"sha": other}}, f"moved from {merge} to {other}"),
+            "group gone": (group_env, 404, "the ref is deleted"),
+            "main": (main_env, {"object": {"sha": other}}, f"main moved from {merge} to {other}"),
+        }
+        current = {"pull": (pull_env, pull), "group": (group_env, {"object": {"sha": merge}}),
+                   "main": (main_env, {"object": {"sha": merge}})}
+        broken = {
+            "no head": (pull_env | {"HEAD_SHA": ""}, pull),
+            "no base": (pull_env | {"BASE_SHA": ""}, pull),
+            "pull refused": (pull_env, 403),
+            "group refused": (group_env, 403),
+            "main unreadable": (main_env, 404),
+        }
+        cases: dict[str, dict[str, object]] = {}
+        for prefix, group in (("stale", {name: row[:2] for name, row in stale.items()}),
+                              ("current", current), ("broken", broken)):
+            for name, (env, now) in group.items():
+                cases[f"{prefix} {name}"] = {"env": env, "now": now}
+        out = self._run_upload(cases)
+        for name, row in stale.items():
+            with self.subTest(stale=name):
+                result = out[f"stale {name}"]
+                self.assertEqual((result["failed"], result["uploads"]), ([], []))
+                notices = result["notices"]
+                assert isinstance(notices, list)
+                self.assertEqual(len(notices), 1)
+                self.assertIn(row[2], notices[0])
+                self.assertIn("nothing uploaded", str(result["summary"]))
+                self.assertIn(row[2], str(result["summary"]))
+        for name, (env, _) in current.items():
+            with self.subTest(current=name):
+                result = out[f"current {name}"]
+                self.assertEqual((result["failed"], result["notices"]), ([], []))
+                self.assertEqual(result["uploads"], [[env["TARGET_SHA"], env["TARGET_REF"]]])
+        for name in broken:
+            with self.subTest(broken=name):
+                result = out[f"broken {name}"]
+                failed = result["failed"]
+                assert isinstance(failed, list)
+                self.assertEqual((len(failed), result["uploads"], result["notices"]), (1, [], []))
+
+    def test_prepare_and_upload_end_a_stale_run_with_the_same_code(self) -> None:
+        blocks = [textwrap.dedent(block) for block in re.findall(
+            r"(?ms)^ *// BEGIN stale target\n.*?^ *// END stale target$", self.text)]
+        self.assertEqual(len(blocks), 2, "the prepare and upload jobs each hold the block")
+        self.assertEqual(blocks[0], blocks[1])
+
+    def _run_resolve(self, cases: dict[str, dict[str, object]]) -> dict[str, dict[str, Any]]:
+        """Run the script that resolves the target against a stub of GitHub's API, once per case. A case gives the
+        event, the pull requests GitHub lists when asked for the open ones (``open``) and for all (``all``), and the
+        one it returns by number (``get``); a number in their place is the error status of that call."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["prepare"], "Resolve exact PR or default-branch target")
+        lines = _required(step, "missing resolve step")
+        # The step's lines end with the comment above the next step, which is no part of the script.
+        body = textwrap.dedent("\n".join(itertools.takewhile(
+            lambda line: not line.strip() or line.startswith(" " * 12), lines[lines.index("          script: |") + 1:])))
+        driver = textwrap.dedent("""
+            const fs = require("fs");
+            const { script, cases } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const AsyncFunction = (async () => {}).constructor;
+            async function run(test) {
+              const out = { failed: [], notices: [], outputs: {}, summary: "", lists: [] };
+              const answer = (value) => {
+                if (typeof value !== "number") return { data: value };
+                throw Object.assign(new Error(`status ${value}`), { status: value });
+              };
+              const summary = {
+                addHeading(text) { out.summary += text; return summary; },
+                addRaw(text) { out.summary += text; return summary; },
+                async write() {},
+              };
+              const core = { summary, notice: (text) => out.notices.push(text),
+                             setFailed: (text) => out.failed.push(text),
+                             setOutput: (name, value) => { out.outputs[name] = value; } };
+              const github = { rest: { pulls: {
+                list: async (asked) => { out.lists.push(asked); return answer(test[asked.state]); },
+                get: async () => answer(test.get),
+              } } };
+              const context = { eventName: test.event, repo: { owner: "o", repo: "r" }, sha: "e".repeat(40),
+                                payload: { repository: { default_branch: "main" }, ...test.payload } };
+              try {
+                await new AsyncFunction("core", "github", "context", script)(core, github, context);
+              } catch (error) {
+                out.failed.push(error.message);
+              }
+              return out;
+            }
+            (async () => {
+              const out = {};
+              for (const [name, test] of Object.entries(cases)) out[name] = await run(test);
+              console.log(JSON.stringify(out));
+            })();
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "driver.js").write_text(driver, encoding="utf-8")
+            (root / "input.json").write_text(json.dumps({"script": body, "cases": cases}), encoding="utf-8")
+            done = subprocess.run([node, "driver.js", "input.json"], cwd=root, capture_output=True, text=True,
+                                  timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result: dict[str, dict[str, Any]] = json.loads(done.stdout)
+        return result
+
+    #: The wake of a batch head, and the pull request it ran for.
+    WAKE_HEAD, OTHER_HEAD = "a" * 40, "d" * 40
+    WAKE: ClassVar[dict[str, Any]] = {
+        "event": "pull_request", "head_branch": "batch/desk-1", "head_sha": WAKE_HEAD,
+        "created_at": "2026-12-22T20:33:20Z",
+        "head_repository": {"full_name": "O/R", "name": "R", "owner": {"login": "O"}},
+    }
+    PULL: ClassVar[dict[str, Any]] = {
+        "created_at": "2026-12-22T20:33:20Z",
+        "number": 7, "state": "open", "closed_at": None, "merge_commit_sha": "c" * 40,
+        "head": {"sha": WAKE_HEAD, "ref": "batch/desk-1", "repo": {"full_name": "O/R"}},
+        "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": "O/R"}},
+    }
+
+    def _wake_case(self, *, listed: object = (), known: object = (), get: object = None,
+                   run: Mapping[str, object] | None = None) -> dict[str, object]:
+        return {"event": "workflow_run", "payload": {"workflow_run": self.WAKE | dict(run or {})},
+                "open": listed, "all": known, "get": get}
+
+    def test_a_pull_request_that_closed_or_moved_on_ends_the_run_before_the_analysis(self) -> None:
+        """Failing before (#5781): a run that waited until its pull request had closed or got a new head ended as
+        failed. Of the 50 newest failed runs of 2026-12-27, 9 ended there, each with its pull request closed."""
+        closed = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        moved = self.PULL | {"head": self.PULL["head"] | {"sha": self.OTHER_HEAD}}
+        older = closed | {"number": 5, "closed_at": "2026-12-21T08:00:00Z"}
+        gone = "Pull request 7 is no longer open"
+        went = f"The head of pull request 7 moved from {self.WAKE_HEAD} to {self.OTHER_HEAD}"
+        stale: dict[str, tuple[dict[str, object], list[str]]] = {
+            "closed": (self._wake_case(known=[closed, older]), [gone]),
+            "new head": (self._wake_case(listed=[moved], known=[moved, older]), [went]),
+            "new head, then closed": (self._wake_case(known=[moved | closed | {"head": moved["head"]}]), [gone, went]),
+            "closed after the list": (self._wake_case(listed=[self.PULL], get=closed), [gone]),
+            "new head after the list": (self._wake_case(listed=[self.PULL], get=moved), [went]),
+        }
+        out = self._run_resolve({name: case for name, (case, _) in stale.items()})
+        for name, (_, reasons) in stale.items():
+            with self.subTest(stale=name):
+                result = out[name]
+                self.assertEqual((result["failed"], result["outputs"]), ([], {"stale": "true"}))
+                self.assertEqual(len(result["notices"]), 1)
+                for text in (result["notices"][0], result["summary"]):
+                    self.assertIn("; ".join(reasons) + f". {self.WAKE_HEAD} was not analysed.", text)
+                # A closed pull request cannot be dispatched, so only an open one gets the command.
+                self.assertEqual("pull_request_number=7" in result["notices"][0], gone not in reasons)
+        self.assertEqual([asked["state"] for asked in out["closed"]["lists"]], ["open", "all"])
+        for asked in out["closed"]["lists"]:
+            self.assertEqual((asked["head"], asked["base"]), ("O:batch/desk-1", "main"))
+
+    def test_a_stale_run_skips_every_later_step_and_job(self) -> None:
+        blocks = _workflow_job_blocks("codeql.yml")
+        prepare = blocks["prepare"]
+        condition = "${{ steps.target.outputs.stale != 'true' }}"
+        names = [line.strip()[len("- name: "):] for line in prepare if line.startswith("      - name: ")]
+        later = names[names.index("Resolve exact PR or default-branch target") + 1:]
+        self.assertEqual({name: _step_fields("\n".join(_required(_ci_step(prepare, name), name))).get("if")
+                          for name in later},
+                         {"Fetch and validate the exact source tree": condition,
+                          "Decide whether the change can affect the analysis": condition,
+                          "Retain source data for isolated CodeQL jobs": "${{ steps.scope.outputs.scan == 'true' }}"})
+        # Nothing but the resolve step may say so, and the scope step, which it skips, is what names a scan.
+        self.assertEqual(self.text.count('core.setOutput("stale", "true");'), 1)
+        self.assertIn("      scan: ${{ steps.scope.outputs.scan }}", prepare)
+        context: dict[str, object] = {
+            "github": {"event_name": "workflow_run", "repository": THIS_REPOSITORY, "event": {}},
+            "needs": {"prepare": {"result": "success", "outputs": {"scan": ""}}, "analyze": {"result": "skipped"}}}
+        for job in ("analyze", "upload"):
+            with self.subTest(job=job):
+                self.assertFalse(_actions_eval(_job_if(blocks[job]), context))
+
+    def test_a_target_that_is_not_stale_still_resolves_or_fails(self) -> None:
+        """#5781 is about a pull request that closed or moved on, and nothing else: a run of no pull request, bad
+        input, an API error and a dispatch that names a closed pull request must fail as before."""
+        closed: dict[str, Any] = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        later = self.PULL | {"created_at": "2026-12-22T20:33:21Z"}
+        moved = self.PULL | {"head": self.PULL["head"] | {"sha": self.OTHER_HEAD}}
+        dispatch: dict[str, object] = {"event": "workflow_dispatch", "payload": {"inputs": {"pull_request_number": 7}}}
+        unmapped = "does not map to exactly one open PR"
+        source = "did not identify an exact source repository, branch, and head SHA"
+        broken: dict[str, tuple[dict[str, object], str]] = {
+            "no pull request": (self._wake_case(), unmapped),
+            "later at the same commit": (self._wake_case(listed=[later], get=later), unmapped),
+            "later at another commit": (self._wake_case(known=[later | {"head": moved["head"]}]), unmapped),
+            "opened and closed later": (self._wake_case(known=[closed | {"created_at": later["created_at"]}]), unmapped),
+            "unknown opening time": (self._wake_case(known=[closed | {"created_at": None}]), unmapped),
+            "unknown wake time with a moved head": (self._wake_case(known=[moved], run={"created_at": None}), unmapped),
+            "only one that closed before the wake": (
+                self._wake_case(known=[closed | {"closed_at": "2026-12-22T20:33:19Z"}]), unmapped),
+            "another repository's branch of that name": (
+                self._wake_case(known=[closed | {"head": closed["head"] | {"repo": {"full_name": "x/R"}}}]), unmapped),
+            "a deleted fork's branch of that name": (
+                self._wake_case(known=[closed | {"head": closed["head"] | {"repo": None}}]), unmapped),
+            "no creation time": (self._wake_case(known=[closed], run={"created_at": None}), unmapped),
+            "two at the exact head": (self._wake_case(listed=[self.PULL, self.PULL]), unmapped),
+            "open at the exact head in the second list alone": (self._wake_case(known=[self.PULL]), unmapped),
+            "malformed head SHA": (self._wake_case(known=[closed], run={"head_sha": "abc"}), source),
+            "no head repository": (self._wake_case(known=[closed], run={"head_repository": None}), source),
+            "another event": (self._wake_case(known=[closed], run={"event": "push"}), "did not originate"),
+            "first list refused": (self._wake_case(listed=403, known=[closed]), "status 403"),
+            "second list refused": (self._wake_case(known=403), "status 403"),
+            "second list down": (self._wake_case(known=502), "status 502"),
+            "pull request refused": (self._wake_case(listed=[self.PULL], get=403), "status 403"),
+            "answer without a head SHA": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"head": {}}), "exact merge commit"),
+            "retargeted": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"base": self.PULL["base"] | {"ref": "x"}}),
+                "default branch"),
+            "no merge commit": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"merge_commit_sha": None}), "exact merge commit"),
+            "dispatch names a closed one": (dispatch | {"get": closed}, "pull request 7 is not open"),
+            "dispatch refused": (dispatch | {"get": 404}, "status 404"),
+        }
+        good: dict[str, dict[str, object]] = {
+            "wake": self._wake_case(listed=[self.PULL], get=self.PULL), "dispatch": dispatch | {"get": self.PULL}}
+        out = self._run_resolve({name: case for name, (case, _) in broken.items()} | good)
+        for name, (_, message) in broken.items():
+            with self.subTest(broken=name):
+                result = out[name]
+                self.assertEqual((len(result["failed"]), result["outputs"], result["notices"]), (1, {}, []))
+                self.assertIn(message, result["failed"][0])
+        for name in good:
+            with self.subTest(good=name):
+                self.assertEqual((out[name]["failed"], out[name]["notices"]), ([], []))
+                self.assertEqual(out[name]["outputs"], {
+                    "kind": "pull-request", "ref": "refs/pull/7/merge", "sha": "c" * 40, "pr_number": "7",
+                    "base_sha": "b" * 40, "head_sha": self.WAKE_HEAD})
+
     def test_pull_request_route_text_is_unchanged(self) -> None:
         for fragment in (
             'if (context.eventName === "workflow_run") {',
@@ -6847,7 +9723,6 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
             'if [ "${TARGET_KIND}" = "pull-request" ]; then',
             'core.setOutput("ref", `refs/pull/${number}/merge`);',
             'if (kind === "pull-request") {',
-            "PR base, head, or merge ref changed during CodeQL analysis; refusing a stale upload",
         ):
             with self.subTest(fragment=fragment):
                 self.assertEqual(self.text.count(fragment), 1, fragment)
@@ -6894,6 +9769,245 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         self.assertNotIn("Trusted provenance attestation", self.text)
 
 
+class CodeqlOneCopyTests(unittest.TestCase):
+    """The C/C++ and Python legs analyse the candidate's copy alone, not the default-branch checkout beside it.
+
+    With build-mode none these extractors index the job's whole working directory, not only
+    the source root. The analyze job checks out the default branch there and downloads the
+    candidate's copy into codeql-source/, so the dispatched run 50521624738 indexed every
+    C/C++ file and Python module twice, and a candidate source could be analysed against the
+    checkout's copy of a header (#5132). Before CodeQL starts, these legs must leave only the
+    checkout's .git and the candidate's copy.
+    """
+
+    STEP = "Leave only the candidate's copy in the working directory"
+    #: What the default-branch checkout tracks in this sample.
+    CHECKOUT = (
+        ".github/workflows/codeql.yml",
+        "Makefile",
+        "src/core/nk_a.c",
+        "src/core/nk_a.h",
+        "tools/ci_paths.py",
+    )
+
+    def setUp(self) -> None:
+        self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
+
+    def _step(self) -> list[str]:
+        step = _ci_step(self.analyze, self.STEP)
+        self.assertIsNotNone(step, "the C/C++ and Python legs must empty the checkout before CodeQL starts")
+        assert step is not None
+        return step
+
+    def _run(self, copy: Sequence[str] | None, *, untracked: Sequence[str] = (),
+             ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the step's own script where the job runs it; return what it left there.
+
+        The working directory is a checkout that tracks ``CHECKOUT``, holding ``copy`` under
+        codeql-source/ (no such directory when it is None) and ``untracked`` beside it,
+        neither known to git.
+        """
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script("\n".join(self._step()))
+        # No variable of an enclosing git command (a hook runs these tests) may point this
+        # run at another repository.
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        # Git for Windows' bash rewrites an argument that starts with "/" into a Windows path;
+        # the hosted bash passes the sparse pattern to git as written.
+        env.update({"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            root.mkdir()
+            env["GIT_CEILING_DIRECTORIES"] = _bash_path(temporary)
+
+            def write(relative: str) -> None:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", *args], cwd=root, env=env, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            for relative in self.CHECKOUT:
+                write(relative)
+            git("add", "-A")
+            git("commit", "-q", "-m", "the default branch")
+            head = git("rev-parse", "HEAD")
+            for relative in untracked:
+                write(relative)
+            if copy is not None:
+                (root / "codeql-source").mkdir()
+                for relative in copy:
+                    write(f"codeql-source/{relative}")
+            step = Path(temporary) / "step.sh"
+            step.write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            left = sorted(path.relative_to(root).as_posix() + ("/" if path.is_dir() else "")
+                          for path in root.rglob("*") if ".git" not in path.relative_to(root).parts[:1])
+            # The analysis reads the commit from the checkout's .git, so it must stay whole.
+            self.assertEqual(git("rev-parse", "HEAD"), head, "the checkout's .git must stay")
+            return done, left
+
+    def test_the_c_cpp_and_python_legs_empty_the_checkout_before_codeql_starts(self) -> None:
+        # The actions leg is left out: its extractor reads .github/workflows/ at the top of
+        # the working directory only, so without the checkout it would find no workflow.
+        step = "\n".join(self._step())
+        self.assertIn("        if: ${{ matrix.language == 'c-cpp' || matrix.language == 'python' }}", step)
+        names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
+        self.assertLess(names.index("Download materialized source data"), names.index(self.STEP))
+        self.assertLess(names.index(self.STEP), names.index("Initialize CodeQL"))
+
+    def test_only_the_checkouts_git_and_the_candidates_copy_are_left(self) -> None:
+        done, left = self._run(["src/core/nk_a.c", "src/core/nk_a.h", "src/core/nk_b.c", "tools/ci_paths.py",
+                                ".github/workflows/codeql.yml"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Every file of the copy stays, and nothing of the checkout is left beside it.
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/.github/",
+                "codeql-source/.github/workflows/",
+                "codeql-source/.github/workflows/codeql.yml",
+                "codeql-source/src/",
+                "codeql-source/src/core/",
+                "codeql-source/src/core/nk_a.c",
+                "codeql-source/src/core/nk_a.h",
+                "codeql-source/src/core/nk_b.c",
+                "codeql-source/tools/",
+                "codeql-source/tools/ci_paths.py",
+            ],
+        )
+
+    def test_a_missing_copy_fails_the_leg(self) -> None:
+        done, _ = self._run(None)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is missing", done.stderr)
+
+    def test_an_empty_copy_fails_the_leg(self) -> None:
+        # Once the checkout is out of the way, an empty copy would leave CodeQL nothing at all.
+        done, left = self._run([])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is empty", done.stderr)
+        self.assertEqual(left, ["codeql-source/"])
+
+    def test_a_file_the_checkout_does_not_track_fails_the_leg(self) -> None:
+        # A leftover of an earlier job on a runner that keeps its working directory: git does
+        # not know it, so the sparse checkout leaves it, and the leg must not analyse beside it.
+        done, left = self._run(["src/core/nk_a.c"], untracked=["stale/nk_old.c"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the working directory still holds other files: stale", done.stderr)
+        self.assertIn("stale/nk_old.c", left)
+
+
+class CodeqlReadSourcesTests(unittest.TestCase):
+    """Each source leg names the files of the candidate's copy that CodeQL did not read (#5827).
+
+    The status page's file count leaves out files of 1,000,000 bytes or more although CodeQL
+    analyses them, so it can neither show nor rule out a skipped file. The step compares the
+    copy with the read files the SARIF result lists: a missing source fails the leg, a missing
+    header or fragment is a named warning unless it is known to be unread.
+    """
+
+    STEP = "Require one complete SARIF result for this language"
+
+    def _run(self, language: str, copy: Sequence[str], read: Sequence[str], *,
+             query: str) -> subprocess.CompletedProcess[str]:
+        """Run the step's own script on a copy of ``copy`` and a result that lists ``read`` under ``query``."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["analyze"], self.STEP)
+        assert step is not None
+
+        def listed(descriptor: str, uri: str) -> dict[str, object]:
+            location = {"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}}}
+            return {"descriptor": {"id": descriptor}, "locations": [location]}
+
+        # The status page's own list names every file here: the step must not take it for the read files.
+        notifications = [listed("cpp/baseline/expected-extracted-files", path) for path in copy]
+        notifications += [listed(query, uri) for uri in read]
+        document = {"version": "2.1.0", "runs": [
+            {"results": [], "invocations": [{"toolExecutionNotifications": notifications}]}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            for relative in copy:
+                target = root / "codeql-source" / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+            results = Path(temporary) / "sarif"
+            results.mkdir()
+            (results / "result.sarif").write_text(json.dumps(document), encoding="utf-8")
+            script = Path(temporary) / "step.sh"
+            script.write_text(_step_script("\n".join(step)), encoding="utf-8", newline="\n")
+            env = {**os.environ, "SARIF_DIR": str(results), "LANGUAGE": language}
+            done = subprocess.run([bash, _bash_path(script)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            written = json.loads((root / "codeql-sarif" / f"{language}.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(written["runs"][0]["automationDetails"]["id"], f"/language:{language}/")
+            return done
+
+    LEGS = (
+        ("c-cpp", "cpp/diagnostics/successfully-extracted-files", ("src/a.c", "src/b.cpp")),
+        ("java-kotlin", "java/diagnostics/successfully-extracted-files", ("android/A.java", "android/B.java")),
+        ("python", "py/diagnostics/successfully-extracted-files", ("tools/a.py", "tools/b.py")),
+    )
+
+    def test_a_result_that_read_every_source_passes(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                # A file of another language is not this leg's business.
+                done = self._run(language, [*sources, "README.md", "src/x.S"], sources, query=query)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("CodeQL read all 2 sources", done.stdout)
+                self.assertNotIn("::warning", done.stdout)
+
+    def test_a_source_that_was_not_read_fails_the_leg_by_name(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources[:1], query=query)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"CodeQL did not read these sources:\n  '{sources[1]}'", done.stderr)
+                self.assertNotIn(sources[0], done.stderr)
+
+    def test_a_result_without_the_list_of_read_files_fails_the_leg(self) -> None:
+        for language, _, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources, query="other/diagnostics/renamed")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("does not list the files CodeQL read", done.stderr)
+
+    def test_an_unread_header_is_a_named_warning_unless_it_is_known(self) -> None:
+        query = self.LEGS[0][1]
+        copy = ["src/a.c", "src/a.h", "src/new.h", "src/new.inc", "src/rt/env_registry.h", "third_party/x/gpu.h"]
+        done = self._run("c-cpp", copy, ["src/a.c", "src/a.h"], query=query)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        warned = re.findall(r"(?m)^::warning [^:]*::'([^']+)'", done.stdout)
+        self.assertEqual(warned, ["src/new.h", "src/new.inc"])
+        for known in ("src/rt/env_registry.h", "third_party/x/gpu.h"):
+            self.assertIn(f"not read, as expected: '{known}'", done.stdout)
+
+    def test_names_are_compared_after_uri_decoding(self) -> None:
+        # CodeQL writes "a b%.c" as "a%20b%25.c".
+        done = self._run("c-cpp", ["src/a b%.c"], ["src/a%20b%25.c"], query=self.LEGS[0][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_java_file_without_a_class_is_not_required(self) -> None:
+        done = self._run("java-kotlin", ["p/A.java", "p/package-info.java"], ["p/A.java"], query=self.LEGS[1][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_actions_leg_has_no_source_to_compare(self) -> None:
+        done = self._run("actions", ["src/a.c"], [], query="actions/diagnostics/successfully-extracted-files")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
 class ClusterFuzzLiteWiringTests(unittest.TestCase):
     """The one fuzz target runs on a pull request only when its inputs change, and nightly."""
 
@@ -6937,6 +10051,32 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
             with self.subTest(header=header):
                 self.assertIn(f"src/core/{header}", self._paths())
 
+    def test_a_pull_request_fuzzes_without_an_api_token(self) -> None:
+        """The action's artifact search can page without end and spend the hourly GITHUB_TOKEN budget
+        every workflow shares. A refused token ends each search at its first request. The runs that
+        save and extend the corpus keep the real one."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        step = _named_step(block, "Run changed-code fuzzing")
+
+        def value(name: str, event: str) -> object:
+            found = re.findall(rf"(?m)^ {{10}}{name}: \$\{{\{{ (.+) \}}\}}$", step)
+            self.assertEqual(len(found), 1, name)
+            return _actions_value(
+                found[0], {"github": {"event_name": event}, "secrets": {"GITHUB_TOKEN": "real-token"}})
+
+        for event, token, mode in (
+            # Not empty: an empty value could be read as an anonymous request, which is answered.
+            ("pull_request", "none", "code-change"),
+            ("schedule", "real-token", "batch"),
+            ("workflow_dispatch", "real-token", "batch"),
+        ):
+            with self.subTest(event=event):
+                self.assertEqual(value("github-token", event), token)
+                self.assertEqual(value("mode", event), mode)
+        # No other way in: the action reads the token from this input's environment variable.
+        self.assertNotRegex(step, r"(?m)^ {8}env:")
+        self.assertNotRegex(self.text, r"(?m)^\s*GITHUB_TOKEN:")
+
     def test_the_image_copies_only_the_fuzzed_inputs(self) -> None:
         """Docker uses the checkout as the build context, so `COPY .` bakes whatever a local
         working tree holds (build/, logs/, oracle/, place_game_here/, keys/) into an image
@@ -6964,6 +10104,37 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
         self.assertIn("  schedule:", on_text)
         self.assertIn("  workflow_dispatch:", on_text)
         self.assertIn("mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}", self.text)
+
+    def test_a_hang_ends_at_a_step_limit_and_fails_the_check(self) -> None:
+        """#5444: a hung artifact lookup in `Build fuzzers` ran to the job's old 20-minute limit."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        steps = {name: _named_step(block, name) for name in re.findall(r"(?m)^ {6}- name: (.+)$", block)}
+        self.assertEqual(len(steps), len(re.findall(r"(?m)^ {6}- ", block)), "every step has a name")
+        limits = {}
+        for name, step in steps.items():
+            found = re.findall(r"(?m)^ {8}timeout-minutes: (\d+)$", step)
+            self.assertEqual(len(found), 1, f"{name}: expected one step-level timeout-minutes")
+            limits[name] = int(found[0])
+        self.assertEqual(limits, {"Build fuzzers": 6, "Run changed-code fuzzing": 8})
+        job_limits = [int(value) for value in re.findall(r"(?m)^ {4}timeout-minutes: (\d+)$", block)]
+        self.assertEqual(job_limits, [16])
+        self.assertGreaterEqual(job_limits[0], sum(limits.values()))
+        # The fuzzing step's limit leaves room for the longest configured run.
+        seconds = re.findall(r"(?m)^ {10}fuzz-seconds: .*&& (\d+) \|\| (\d+) \}\}$", block)
+        self.assertEqual(len(seconds), 1)
+        self.assertGreater(limits["Run changed-code fuzzing"] * 60, max(int(value) for value in seconds[0]))
+        # A limit that is reached must turn the check red.
+        self.assertNotIn("continue-on-error", self.text)
+        self.assertNotIn("dry-run", self.text)
+
+    def test_the_build_skips_the_coverage_lookup(self) -> None:
+        # Nothing here uploads a coverage report, so the lookup can only find nothing or hang.
+        # It would choose between targets, and there is one: a second one reopens the choice.
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        self.assertIn("\n          keep-unaffected-fuzz-targets: true\n", _named_step(block, "Build fuzzers"))
+        self.assertNotRegex(self.text, r"(?m)^\s*(mode|sanitizer): .*coverage")
+        build = (ROOT / ".clusterfuzzlite" / "build.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'-o "\$OUT/([^"]+)"', build), ["nk_json_fuzzer"])
 
     def test_the_check_is_not_a_trust_verdict_producer(self) -> None:
         # A pull request that does not start it must not be left waiting on it.
@@ -7367,8 +10538,7 @@ class BetterleaksAllowlistTests(unittest.TestCase):
 
     filter_body: ClassVar[str]
 
-    # Built from pieces so this file itself holds no scanner-shaped literal.
-    ALLOWED = "libadler." + "1951" + "c218" + ".prx"
+    ALLOWED = betterleaks_canary.PLAYER_STATE_ALLOWED
 
     CLAUSE = re.compile(
         r'\(attributes\["path"\] == "(?P<path>[^"]+)" &&\s*'
@@ -7399,37 +10569,9 @@ class BetterleaksAllowlistTests(unittest.TestCase):
                                   "rule": "generic-api-key",
                                   "secret": '"' + self.ALLOWED + '"'}])
 
-    @staticmethod
-    def _betterleaks() -> str | None:
-        home = Path(os.environ.get("PRE_COMMIT_HOME", Path.home() / ".cache" / "pre-commit"))
-        for name in ("betterleaks", "betterleaks.exe"):
-            for path in home.glob(f"*/golangenv-*/bin/{name}"):
-                return str(path)
-        return None
-
-    def test_scanner_allows_the_value_and_still_catches_another(self) -> None:
-        scanner = self._betterleaks()
-        if scanner is None:
-            self.skipTest("the pinned Betterleaks binary is not installed (pre-commit has not run here)")
-        line = '    assert(strcmp(key, "{}") == 0);\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "tests" / "native" / "test_player_state.c"
-            target.parent.mkdir(parents=True)
-            config = Path(tmp) / ".betterleaks.toml"
-            config.write_text((ROOT / ".betterleaks.toml").read_text(encoding="utf-8"), encoding="utf-8")
-
-            def scan(value: str) -> int:
-                target.write_text(line.format(value), encoding="utf-8")
-                return subprocess.run([scanner, "dir", ".", "--config", str(config), "--no-color"],
-                                      cwd=tmp, capture_output=True, text=True, timeout=120).returncode
-
-            self.assertEqual(scan(self.ALLOWED), 0, "the allowed value must pass")
-            self.assertNotEqual(scan("libadler." + "7e3a" + "90d4" + ".prx"), 0,
-                                "a different value at the same path must still be caught")
-
 
 class BetterleaksCanaryExitCodeTests(unittest.TestCase):
-    """tools/betterleaks_canary.py: a positive canary passes only on a detection.
+    """tools/betterleaks_canary.py: a positive canary passes only on a detection, a negative one only on a clean scan.
 
     Betterleaks exits 1 for leaks found and also for a fatal error (a config that does
     not load, a git target that is not a repository). With exit 1 as the positive
@@ -7437,31 +10579,90 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
     """
 
     FAKE = "fake-betterleaks"
+    #: The pinned binary's default inline allow markers.
+    SCANNER_ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
     @staticmethod
-    def _fake_scanner(*, broken_rule_config: bool):
+    def _fake_scanner(*, broken_rule_config: bool, fails: Callable[[list[str]], bool] | None = None,
+                      skips_over_limit: Callable[[list[str]], bool] | None = None,
+                      limit_message: str = "skipped Git content over a limit", loads_any_config: bool = False,
+                      allows_player_state_path: bool = False):
         """A stand-in that answers each canary scan as a working scanner would.
 
         It mirrors the pinned binary's codes: a leak exits with --exit-code (default 1),
         a clean scan exits 0, and a config that fails to load exits 1 whatever
-        --exit-code says.
+        --exit-code says. Like the binary, it drops a finding on a line carrying an
+        allow marker unless the command passes --no-allow-signatures. A command
+        ``fails`` selects ends in a scanner error (exit 1), and one ``skips_over_limit``
+        selects logs the binary's size-limit warning and otherwise answers as usual.
+        A blob over --git-max-blob-mib in the over-limit repository is skipped with
+        ``limit_message``. ``loads_any_config`` accepts a config that is not TOML, and
+        ``allows_player_state_path`` drops every finding in the player-state test.
         """
         import betterleaks_canary
 
         real_run = subprocess.run
-        clean_targets = {("dir", "tools/test_history_audit.py"), ("git", ".")}
+        clean_targets = {("fs", "tools/test_history_audit.py"), ("git", ".")}
+
+        def excepted(command: list[str]) -> bool:
+            """Whether the given configuration names every value that the scanned commits of the
+            exception-origin repository add, as the pinned binary judges an exact exception."""
+            if command[1] != "git" or Path(command[2]).name != "exception-origin-repo":
+                return False
+            revision = next(part.partition("=")[2] for part in command if part.startswith("--revision="))
+            patch = real_run(["git", "log", "-p", "--format=", revision], cwd=command[2], capture_output=True,
+                             text=True, check=True).stdout
+            config = Path(command[command.index("--config") + 1]).read_text(encoding="utf-8")
+            return all(value in config for value in re.findall(r'(?m)^\+api_key = "(\w+)"$', patch))
+
+        def marked(command: list[str], cwd: object) -> bool:
+            path = Path(str(cwd or ".")) / command[2]
+            return (command[1] == "fs" and "--no-allow-signatures" not in command and path.is_file()
+                    and any(marker.encode() in path.read_bytes()
+                            for marker in BetterleaksCanaryExitCodeTests.SCANNER_ALLOW_MARKERS))
+
+        def loads(config: Path) -> bool:
+            try:
+                tomllib.loads(config.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError:
+                return loads_any_config
+            return True
+
+        def allowed(command: list[str], cwd: object) -> bool:
+            if command[1:3] != ["fs", betterleaks_canary.PLAYER_STATE_TEST]:
+                return False
+            text = (Path(str(cwd)) / command[2]).read_text(encoding="utf-8")
+            return allows_player_state_path or betterleaks_canary.PLAYER_STATE_ALLOWED in text
+
+        def over_limit(command: list[str]) -> bool:
+            limit = next((int(part.partition("=")[2]) for part in command
+                          if part.startswith("--git-max-blob-mib=")), 64)
+            blob = Path(command[2]) / "over-limit.txt"
+            return command[1] == "git" and blob.is_file() and blob.stat().st_size > limit << 20
 
         def fake_run(command, *args, **kwargs):
             if not command or command[0] != BetterleaksCanaryExitCodeTests.FAKE:
                 return real_run(command, *args, **kwargs)
             mode, target = command[1], command[2]
             config = Path(command[command.index("--config") + 1])
-            if broken_rule_config and config != betterleaks_canary.CONFIG:
+            if not loads(config) or (broken_rule_config and config != betterleaks_canary.CONFIG):
                 return subprocess.CompletedProcess(command, 1, None, "FTL unable to load config\n")
-            if (mode, target) in clean_targets or (mode == "git" and Path(target).name == "ignored-repo"):
-                return subprocess.CompletedProcess(command, 0, None, "")
+            if fails is not None and fails(command):
+                return subprocess.CompletedProcess(command, 1, None, "FTL failed to scan Git repository\n")
+            if over_limit(command):
+                return subprocess.CompletedProcess(command, 0, None, f"WRN {limit_message}\n")
+            log = ""
+            if skips_over_limit is not None and skips_over_limit(command):
+                log = 'WRN skipped Git content over a limit content="blob size 70000000 exceeds limit 67108864"\n'
+            cwd = kwargs.get("cwd")
+            if marked(command, cwd) or allowed(command, cwd) or excepted(command) or (mode, target) in clean_targets or (
+                mode == "git" and (Path(target).name == "ignored-repo" or
+                                   (Path(target).name == "merge-only-repo" and
+                                    betterleaks_canary.HISTORY_MERGES not in command))
+            ):
+                return subprocess.CompletedProcess(command, 0, None, log)
             leak_exit = int(command[command.index("--exit-code") + 1]) if "--exit-code" in command else 1
-            return subprocess.CompletedProcess(command, leak_exit, None, "WRN leaks found: 1\n")
+            return subprocess.CompletedProcess(command, leak_exit, None, log + "WRN leaks found: 1\n")
 
         return mock.patch.object(betterleaks_canary.subprocess, "run", side_effect=fake_run)
 
@@ -7471,28 +10672,153 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
 
+    def test_history_canary_scans_only_what_head_reaches(self) -> None:
+        """The CI checkout fetches other branches, so pin the canary's revision."""
+        import betterleaks_canary
+
+        commands: list[list[str]] = []
+        with self._fake_scanner(broken_rule_config=False) as fake, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+            commands = [call.args[0] for call in fake.call_args_list
+                        if call.args and call.args[0] and call.args[0][0] == self.FAKE]
+        checkout = [command for command in commands if command[1:3] == ["git", "."]]
+        self.assertEqual(len(checkout), 1, commands)
+        options = [part for part in checkout[0]
+                   if part.startswith(("--include=", "--git-max-blob-mib=", "--revision="))]
+        self.assertEqual(options, [*betterleaks_canary.HISTORY_OPTIONS, "--revision=HEAD"])
+        for command in commands:
+            self.assertTrue(set(betterleaks_canary.DETECTION_ONLY).issubset(command))
+
+    def test_a_scanner_error_fails_a_canary_that_expects_no_leaks(self) -> None:
+        """A canary that expects a clean scan passes only on exit 0. Failing-before: the fake scanner failed only
+        positive canaries, so a guard that let a scanner error pass where no leak was expected passed every test."""
+        import betterleaks_canary
+
+        negatives: dict[str, Callable[[list[str]], bool]] = {
+            "deliberate-history-audit-fixture": lambda command: command[1:3] == ["fs", "tools/test_history_audit.py"],
+            "ignored-untracked-history": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "ignored-repo"),
+            "merge-only-secret-without-merge-patches": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "merge-only-repo"
+                and betterleaks_canary.HISTORY_MERGES not in command),
+            "sanitized-history": lambda command: command[1:3] == ["git", "."],
+        }
+        for label, fails in negatives.items():
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False, fails=fails),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError,
+                                            rf"^{re.escape(label)}: expected exit 0, got 1 \(a scanner error"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_content_skipped_over_a_size_limit_fails_the_canary(self) -> None:
+        """Betterleaks skips content over a size limit with only a warning, and the scan still exits as if it were
+        complete. Failing-before: the canary read the exit code alone, so a skipped blob read as scanned."""
+        import betterleaks_canary
+
+        skipped: dict[str, Callable[[list[str]], bool]] = {
+            "sanitized-history": lambda command: command[1:3] == ["git", "."],
+            "merge-only-secret-reachable-history": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "merge-only-repo"
+                and betterleaks_canary.HISTORY_MERGES in command and "--revision=HEAD" in command),
+        }
+        for label, skips in skipped.items():
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False, skips_over_limit=skips),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError,
+                                            rf"^{re.escape(label)}: the scanner skipped content over a size limit"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_a_reworded_size_limit_warning_fails_the_canary(self) -> None:
+        """The canary and the hosted history scan find a skipped blob only by the scanner's warning text.
+        Failing-before: no canary made the scanner print it, so an upgrade that reworded it disabled both checks
+        and passed."""
+        with (self._fake_scanner(broken_rule_config=False, limit_message="omitted a Git blob above the maximum"),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^over-limit-blob-warning: the scanner did not log"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_only_the_base_commits_exceptions_may_pass_the_canary(self) -> None:
+        """#5382: the canary holds both halves of the hosted scan's rule. It must fail when a pull request's own
+        exception takes effect (its file read instead of the base's) and when the base's has none."""
+        import betterleaks_canary
+
+        real_git = betterleaks_canary.run_git
+        for wrong_commit, label, expected in (("HEAD", "exception-added-by-the-head", "99, got 0"),
+                                              (None, "exception-from-the-base", "0, got 99")):
+            def git(args: list[str], wrong: str | None = wrong_commit, **options: Any) -> Any:
+                if args[0] != "show":
+                    return real_git(args, **options)
+                if wrong is None:
+                    return subprocess.CompletedProcess(args, 0, b"[extend]\nuseDefault = true\n")
+                return real_git([args[0], wrong + args[1][args[1].index(":"):]], **options)
+
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False),
+                  mock.patch.object(betterleaks_canary, "run_git", side_effect=git),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError, rf"^{label}: expected exit {expected}"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_a_config_that_does_not_load_must_be_a_scanner_error(self) -> None:
+        """Failing-before: only a unit test that skips without the binary checked this."""
+        with (self._fake_scanner(broken_rule_config=False, loads_any_config=True),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^config-that-does-not-load: expected a scanner error"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_the_player_state_exception_must_not_cover_another_value(self) -> None:
+        """Failing-before: only a unit test that skips without the binary checked this."""
+        with (self._fake_scanner(broken_rule_config=False, allows_player_state_path=True),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^player-state-path-new-value: expected exit 99, got 0"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_an_inline_allow_marker_cannot_hide_a_canary_secret(self) -> None:
+        """Betterleaks drops a finding whose line carries an allow marker unless --no-allow-signatures is given.
+        Failing-before: no scan passed the flag and no canary planted a marker, so a commit could mark its own
+        secret allowed."""
+        import betterleaks_canary
+
+        self.assertIn("--no-allow-signatures", betterleaks_canary.DETECTION_ONLY)
+        self.assertEqual(betterleaks_canary.ALLOW_MARKERS, self.SCANNER_ALLOW_MARKERS)
+        output = io.StringIO()
+        with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(output):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+        for tool in ("betterleaks", "gitleaks"):
+            self.assertIn(f"inline-allow-marker-{tool}: PASS", output.getvalue())
+        honoured = tuple(flag for flag in betterleaks_canary.DETECTION_ONLY if flag != "--no-allow-signatures")
+        with (mock.patch.object(betterleaks_canary, "DETECTION_ONLY", honoured),
+              self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^inline-allow-marker-betterleaks: expected exit 99, got 0"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_only_linked_checkout_allows_external_git_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for linked in (False, True):
+                with self.subTest(linked=linked):
+                    checkout = Path(tmp) / ("linked" if linked else "standalone")
+                    checkout.mkdir()
+                    git_metadata = checkout / ".git"
+                    if linked:
+                        git_metadata.write_text("gitdir: linked-worktree\n", encoding="utf-8")
+                    else:
+                        git_metadata.mkdir()
+                    with (
+                        mock.patch.object(betterleaks_canary, "ROOT", checkout),
+                        self._fake_scanner(broken_rule_config=False) as scanner,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+                    history = [call.args[0] for call in scanner.call_args_list
+                               if call.args[0][:3] == [self.FAKE, "git", "."]]
+                    self.assertEqual(len(history), 1)
+                    self.assertEqual("--allow-external-objects" in history[0], linked)
+
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary
 
         with self._fake_scanner(broken_rule_config=True), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, r"fixture-secondary-rule: .*got 1 \(a scanner error"):
                 betterleaks_canary.run(self.FAKE)
-
-    def test_pinned_scanner_config_error_is_not_a_detection(self) -> None:
-        import betterleaks_canary
-
-        scanner = BetterleaksAllowlistTests._betterleaks()
-        if scanner is None:
-            self.skipTest("the pinned Betterleaks binary is not installed (pre-commit has not run here)")
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "canary.txt"
-            target.write_text("nothing secret here\n", encoding="utf-8")
-            broken = Path(tmp) / "broken.toml"
-            broken.write_text("[[rules]\nid =\n", encoding="utf-8")
-            result = betterleaks_canary._scan(scanner, "dir", str(target), config=broken)
-            self.assertNotIn(result.returncode, (0, betterleaks_canary.LEAKS_FOUND_EXIT))
-            with self.assertRaisesRegex(RuntimeError, "a scanner error"):
-                betterleaks_canary._require("broken-config", result, leaks=True)
 
 
 if __name__ == "__main__":

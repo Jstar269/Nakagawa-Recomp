@@ -56,7 +56,7 @@ class TestSBOMTooling(unittest.TestCase):
     def test_parse_python_lockfile(self):
         packages = generate_sbom.parse_python_lockfile(
             generate_sbom.ROOT / "tools" / "requirements-lock.txt")
-        self.assertEqual(len(packages), 5)
+        self.assertEqual(len(packages), 6)
         self.assertEqual(packages[0]["name"], "compiledb")
         self.assertEqual(packages[0]["version"], "0.10.7")
         self.assertEqual(
@@ -68,7 +68,7 @@ class TestSBOMTooling(unittest.TestCase):
         by_name = {package["name"]: package for package in packages}
         # The coverage measurement pins its own closure the same way the other tools
         # do: every published wheel and the sdist, for the exact release.
-        self.assertEqual(by_name["coverage"]["version"], "7.17.5")
+        self.assertEqual(by_name["coverage"]["version"], "7.18.0")
         self.assertEqual(len(by_name["coverage"]["declared_sha256"]), 119)
         # License resolution reads installed dist metadata for the exact pins
         # (generate_sbom._resolve_python_package_license).  CI installs
@@ -436,18 +436,19 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
         metadata = self._metadata()
         self.assertEqual(metadata["retrieved_utc"], "2026-09-25")
         ruff_source = next(s for s in metadata["sources"] if s["name"] == "ruff")
-        self.assertEqual(ruff_source["retrieved_utc"], "2026-12-02")
+        self.assertEqual(ruff_source["retrieved_utc"], "2026-12-21")
         # A source added after the document snapshot records its own retrieval date.
         coverage_source = next(s for s in metadata["sources"] if s["name"] == "coverage")
-        self.assertEqual(coverage_source["retrieved_utc"], "2026-12-02")
+        self.assertEqual(coverage_source["retrieved_utc"], "2026-12-21")
         self.assertEqual(
             [source["url"] for source in metadata["sources"]],
             [
                 "https://pypi.org/pypi/bashlex/0.18/json",
                 "https://pypi.org/pypi/click/8.5.1/json",
+                "https://pypi.org/pypi/cmake/4.5.2/json",
                 "https://pypi.org/pypi/compiledb/0.10.7/json",
-                "https://pypi.org/pypi/coverage/7.17.5/json",
-                "https://pypi.org/pypi/ruff/0.17.6/json",
+                "https://pypi.org/pypi/coverage/7.18.0/json",
+                "https://pypi.org/pypi/ruff/0.17.8/json",
             ],
         )
         # PyPI's canonical names differ in case from the lock's (Jinja2, MarkupSafe,
@@ -456,7 +457,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
             generate_sbom._normalize_python_name(source["name"]): source
             for source in metadata["sources"]
         }
-        self.assertEqual(sum(len(source["artifacts"]) for source in sources.values()), 143)
+        self.assertEqual(sum(len(source["artifacts"]) for source in sources.values()), 162)
         self.assertEqual(
             [package["name"] for package in packages],
             [
@@ -465,6 +466,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
                 "click",
                 "bashlex",
                 "coverage",
+                "cmake",
             ],
         )
         for package in packages:
@@ -497,7 +499,7 @@ class TestPythonArtifactHashVerification(unittest.TestCase):
         self.assertIn("malformed SHA-256 hash", str(ctx.exception))
 
     def test_old_sequential_ruff_hash_fails_as_unmatched(self):
-        text = f"ruff==0.17.6 --hash=sha256:{self.OLD_RUFF_HASH}\n"
+        text = f"ruff==0.17.8 --hash=sha256:{self.OLD_RUFF_HASH}\n"
         with self.assertRaises(generate_sbom.LockfileParseError) as ctx:
             self._parse(text)
         self.assertIn("matches no trusted artifact", str(ctx.exception))

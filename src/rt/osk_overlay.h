@@ -5,12 +5,16 @@
  * answer, driven by the same non-blocking request as the native box (osk_text_entry.h).
  *
  * The keyboard is a grid of keys: digits, letters, symbols, then a row with CASE, SPACE,
- * BKSP, CANCEL and OK. A person moves the highlight (d-pad, arrow keys), types the
- * highlighted key (Cross, or Enter on a keyboard) and leaves with Start (OK) or Circle
- * (CANCEL). A physical keyboard also types directly. Every answer is a UTF-16 string of at
- * most cap - 1 units, where cap is the guest's own buffer size (the OSK parameters bound it),
- * and the field's inputtype (SceUtilityOskData.inputtype, public PSPSDK layout) limits which
- * Latin characters the grid and the keyboard accept.
+ * BKSP, CANCEL and OK. A person with a pad moves the highlight (d-pad), types the highlighted
+ * key (Cross) and leaves with Start (OK) or Circle (CANCEL). A physical keyboard types every
+ * letter, digit and sign directly, also those the controls profile sets to PSP buttons. Its
+ * arrows, Home and End move the highlight, Backspace and Delete delete, Tab answers and Esc
+ * cancels. Enter types the highlighted key when the highlight was moved after the last typed
+ * character, and answers otherwise.
+ *
+ * Every answer is a UTF-16 string of at most cap - 1 units, where cap is the guest's own buffer
+ * size (the OSK parameters bound it), and the field's inputtype (SceUtilityOskData.inputtype,
+ * public PSPSDK layout) limits which Latin characters the grid and the keyboard accept.
  *
  * Two layers live here:
  *   - the instance API (osk_overlay_*) is pure C with no host dependency, so the state
@@ -46,10 +50,13 @@ typedef enum {
     OSK_KEY_DOWN,
     OSK_KEY_LEFT,
     OSK_KEY_RIGHT,
-    OSK_KEY_SELECT,    /* type the highlighted key (Cross, Enter) */
+    OSK_KEY_HOME,      /* the first key of the row */
+    OSK_KEY_END,       /* the last key of the row */
+    OSK_KEY_SELECT,    /* type the highlighted key (Cross) */
+    OSK_KEY_ENTER,     /* keyboard Enter: SELECT after the highlight moved, else CONFIRM */
     OSK_KEY_CANCEL,    /* leave without an answer (Circle, Esc) */
     OSK_KEY_CONFIRM,   /* answer with the text so far (Start, Tab) */
-    OSK_KEY_BACKSPACE, /* delete the last character (keyboard Backspace) */
+    OSK_KEY_BACKSPACE, /* delete the last character (keyboard Backspace, Delete) */
     OSK_KEY_CASE       /* switch letter case where both cases are allowed (L, R) */
 } OskKey;
 
@@ -76,6 +83,21 @@ typedef struct {
 #define OSK_OVERLAY_ROWS  7
 #define OSK_OVERLAY_CELLS 65
 
+/* Key caps in the coordinate system of the painter that drew them. A zero
+ * rectangle is empty. Shared edges belong to the key on the right or below. */
+typedef struct OskHitMap {
+    uint64_t field; /* the text request that was drawn */
+    int cell[OSK_OVERLAY_CELLS][4]; /* left, top, exclusive right, exclusive bottom */
+} OskHitMap;
+
+static inline int osk_hit_cell(const OskHitMap *hits, double x, double y) {
+    for (int i = 0; i < OSK_OVERLAY_CELLS; i++) {
+        const int *r = hits->cell[i];
+        if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) return i;
+    }
+    return -1;
+}
+
 typedef enum {
     OSK_OVERLAY_IDLE,      /* no request */
     OSK_OVERLAY_OPEN,      /* waiting for the person */
@@ -85,12 +107,14 @@ typedef enum {
 
 typedef struct {
     OskOverlayStatus status;
+    uint64_t field; /* changes even between adjacent fields in one OSK request */
     int      cap;                            /* the guest buffer, units incl. terminator */
     uint32_t input_type;                     /* SceUtilityOskData.inputtype */
     uint16_t desc[OSK_OVERLAY_DESC_MAX];     /* the guest's description, UTF-16 */
     uint16_t text[OSK_OVERLAY_TEXT_MAX];     /* the text so far, UTF-16, NUL-terminated */
     int      len;                            /* units in text, terminator excluded */
     int      cursor;                         /* index of the highlighted cell */
+    int      moved;                          /* the highlight moved since text was typed or tapped */
     int      lower;                          /* letters are typed in lower case */
     uint32_t pad_prev;                       /* scripted pad bits seen by the last update */
 } OskOverlay;
@@ -130,6 +154,10 @@ int osk_overlay_answer(const OskOverlay *o, uint16_t *out, int cap);
 /* The grid as drawn now: fills up to max entries and returns how many there are. */
 int osk_overlay_cells(const OskOverlay *o, OskCell *out, int max);
 
+/* 1 when the presenter draws the same for both: neither is open, or both are the same field with
+ * the same text, highlighted key and letter case. */
+int osk_overlay_same_picture(const OskOverlay *a, const OskOverlay *b);
+
 /* Whether the input type allows this code point (osk_overlay_type's rule, exposed for
  * tests). */
 int osk_overlay_allows(const OskOverlay *o, uint32_t codepoint);
@@ -155,6 +183,7 @@ int  sr_osk_overlay_active(void);
  * still tracks its held state). */
 void sr_osk_overlay_pad(uint32_t scripted, uint32_t pulses);
 void sr_osk_overlay_key(OskKey key);
+void sr_osk_overlay_tap(uint64_t field, int index);
 void sr_osk_overlay_type(uint32_t codepoint);
 
 /* The session as the presenter draws it. */

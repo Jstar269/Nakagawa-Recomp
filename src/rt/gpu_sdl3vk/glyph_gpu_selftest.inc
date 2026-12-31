@@ -7,7 +7,8 @@
  * Synthetic pages only. The cells, at render scale 2 to 4 (the renderer's range, MAX_SCALE):
  *   sharp      a 1:1 sprite over a glyph cell of an anti-aliased page draws the rebuilt tile: every
  *              device pixel's coverage is the tile's alpha (nk_glyph_rebuild) and the cell beside it does not
- *              change them; without the feature the same draw is not the tile (not vacuous);
+ *              change them; without the feature the same draw is not the tile (not vacuous); a
+ *              sprite that turns its texture by 90 degrees (#5668) draws the turned tile;
  *   refuse     draws that must keep the game's own picture byte for byte, whatever the feature: a page in
  *              VRAM, a hard-edged page, a two-colour page, a magnified sprite, a rectangle too small,
  *              a rectangle past the page;
@@ -177,6 +178,15 @@ static int gst_cell_sharp(void) {
     const int off_a = gst_off_tile(dev, 60, 20, GST_CW, GST_CH, tile);
     const int off_b = gst_off_tile(dev, 100, 20, GST_CW, GST_CH, tile_b);
     const uint64_t bound = s_cnt_gl_bound - bound0, built = s_cnt_gl_built - built0;
+    /* glyph A from its top right corner: u down the sprite, v from right to left (ge_sprite_turned) */
+    static uint32_t tile_t[GST_CW * 6 * GST_CH * 6];
+    for (int ky = 0; ky < GST_CW * s_scale; ky++)
+        for (int kx = 0; kx < GST_CH * s_scale; kx++)
+            tile_t[ky * GST_CH * s_scale + kx] = tile[(GST_CH * s_scale - 1 - kx) * GST_CW * s_scale + ky];
+    ok = gst_sprite(60.0f + GST_CH, 60.0f, -(float)GST_CH, (float)GST_CW, 0.0f, 0.0f, (float)GST_CW, (float)GST_CH);
+    uint32_t *dev_t = ok ? gst_device() : NULL;
+    const int off_t = dev_t ? gst_off_tile(dev_t, 60, 60, GST_CH, GST_CW, tile_t) : -1;
+    free(dev_t);
     /* the same cell beside other content: only its own texels matter */
     gst_page(page, 0, 2, 0x00FFFFFFu);
     gst_put(GST_PAGE, page);
@@ -200,10 +210,27 @@ static int gst_cell_sharp(void) {
         return gst_fail("sharp", "the draw is not the rebuilt tile: %d device pixels of glyph A and %d of glyph B differ "
                         "from nk_glyph_rebuild at scale %d (largest difference %d of 255)", off_a, off_b, s_scale,
                         s_gst_max_diff_seen);
+    if (off_t)
+        return gst_fail("sharp", "%d device pixels of the turned glyph differ from the turned tile at scale %d",
+                        off_t, s_scale);
     if (plain_off == 0)
         return gst_fail("sharp", "vacuous: the draw without the feature is already the tile at scale %d", s_scale);
     if (moved)
         return gst_fail("sharp", "%d device pixels of a glyph changed when the cell beside it did", moved);
+    /* A second level in constant mode still lets Sharp game text rebuild level 0. */
+    s_ge->tex_filter = 0x105u; s_ge->tex_max_level = 1u; s_ge->tex_level_mode = 1u; s_ge->tex_lod_bias = 0.0f;
+    s_ge->tex_mip_addr[0] = GST_PAGE; s_ge->tex_mip_bufw[0] = GST_W;
+    s_ge->tex_mip_wlog2[0] = 4u; s_ge->tex_mip_hlog2[0] = 3u;
+    ge_state_note_external_write();
+    const uint64_t before = s_cnt_gl_bound;
+    uint32_t *level = gst_cell(0, 180.0f, 20.0f) ? gst_device() : NULL;
+    const int matches = level && !gst_off_tile(level, 180, 20, GST_CW, GST_CH, tile);
+    free(level);
+    if (!matches || s_cnt_gl_bound != before + 1u) return gst_fail("constant", "missing rebuilt tile at level 0");
+    s_ge->tex_lod_bias = 1.0f;
+    ge_state_note_external_write();
+    if (!gst_cell(0, 220.0f, 20.0f) || s_cnt_gl_bound != before + 1u)
+        return gst_fail("constant", "level 1 must draw from the chain");
     printf("gpu glyph selftest: PASS %-12s scale %d: the draw is the rebuilt tile (%d device pixels differ without it); "
            "the cell beside it changes nothing\n", "sharp", s_scale, plain_off);
     return 1;
@@ -413,6 +440,59 @@ static int gst_cell_abutting_edge(void) {
                         (unsigned long long)bound, (unsigned long long)decoded, (unsigned long long)images);
     printf("gpu glyph selftest: PASS %-12s scale %d: A unchanged, B changed at %d device pixels, one tile rebuilt\n",
            "abutting-edge", s_scale, changed_b);
+    return 1;
+}
+
+/* A letter between two pixels (#5937). One cut by its box starts half a texel into its cell, so its pixels' texels
+ * are the cell's: it draws the rebuilt tile on those pixels and nothing beside them. Its quad lay half a pixel
+ * further, and drew a line of the letter beside it in the page, whose tile abuts. One that starts on the cell's
+ * edge samples half a texel outside it: no tile fits, and it stays the game's own picture. */
+static int gst_cell_between(void) {
+    enum { X = 10, Y = 20, X2 = 60 };
+    static uint32_t page[GST_W * GST_H], tile[GST_CW * 6 * GST_CH * 6];
+    gst_reset();
+    gst_page(page, 0, 1, 0x00FFFFFFu);
+    for (int y = 0; y < GST_CH; y++) {   /* glyph B in the cell right after A's, with ink in its first column */
+        uint32_t *row = page + y * GST_W;
+        memmove(row + GST_CW, row + 16, GST_CW * sizeof(*row));
+        for (int x = 2 * GST_CW; x < 16 + GST_CW; x++) row[x] = 0x00123456u;
+        if (y >= 3 && y < 11) row[GST_CW] = 0x80FFFFFFu;
+    }
+    gst_put(GST_PAGE, page);
+    gst_state(GST_PAGE, GST_W, GST_H);
+    if (nk_glyph_rebuild(page, GST_W, GST_H, 0, 0, GST_CW, GST_CH, s_scale, tile) != NK_GLYPH_OK)
+        return gst_fail("between", "the synthetic glyph does not rebuild");
+    xst_clear_fb();
+    int ok = gst_cell(GST_CW, 100.0f, Y);   /* B's tile is there before A is drawn */
+    const uint64_t bound0 = s_cnt_gl_bound;
+    ok = ok && gst_sprite(X + 0.5f, Y + 0.5f, GST_CW, GST_CH, 0.5f, 0.5f, GST_CW + 0.5f, GST_CH + 0.5f);
+    const uint64_t bound = s_cnt_gl_bound - bound0;
+    ok = ok && gst_cell(0, X2 + 0.5f, Y);
+    const uint64_t bound_edge = s_cnt_gl_bound - bound0 - bound;
+    uint32_t *dev = ok ? gst_device() : NULL;
+    const int was = s_glyphs;
+    s_glyphs = 0;
+    xst_clear_fb();
+    ok = dev && gst_cell(0, X2 + 0.5f, Y);
+    uint32_t *plain = ok ? gst_device() : NULL;
+    s_glyphs = was;
+    if (!plain) { free(dev); return gst_fail("between", "draw or readback failed"); }
+    const int off = gst_off_tile(dev, X, Y, GST_CW, GST_CH, tile), s = s_scale;
+    int stray = 0;   /* device pixels drawn in the ring of one guest pixel around the letter */
+    for (int y = (Y - 1) * s; y < (Y + GST_CH + 1) * s; y++)
+        for (int x = (X - 1) * s; x < (X + GST_CW + 1) * s; x++)
+            if (x < X * s || x >= (X + GST_CW) * s || y < Y * s || y >= (Y + GST_CH) * s)
+                stray += GST_ALPHA(dev[(size_t)y * SCL_W + (size_t)x]) != 0;
+    const int moved = gst_diff_region(dev, plain, X2 - 1, Y - 1, GST_CW + 3, GST_CH + 2);
+    free(dev); free(plain);
+    if (bound != 1u || bound_edge != 0u)
+        return gst_fail("between", "%llu cut letters and %llu whole ones bound a tile (want 1, 0)",
+                        (unsigned long long)bound, (unsigned long long)bound_edge);
+    if (off || stray || moved)
+        return gst_fail("between", "scale %d: %d device pixels of the cut letter are not its tile, %d are drawn beside "
+                        "it, and %d of the whole letter changed", s, off, stray, moved);
+    printf("gpu glyph selftest: PASS %-12s scale %d: a cut letter at a half pixel is its tile with nothing beside it\n",
+           "between", s);
     return 1;
 }
 
@@ -692,6 +772,28 @@ static int gst_cell_pool(void) {
     return 1;
 }
 
+/* The render scale changed while the game runs (#3391): at each new scale the draw is the tile rebuilt at
+ * that scale, never one of the old, and at 1x nothing is rebuilt. Ends at the scale it began at. */
+static int gst_cell_live_scale(void) {
+    const int was = s_scale, order[5] = { was == 4 ? 2 : 4, 1, 3, 1, was };
+    char err[160] = "";
+    for (int i = 0; i < 5; i++) {
+        if (!gegpu_set_render_scale(order[i], err, sizeof err) || s_scale != order[i])
+            return gst_fail("live-scale", "the change to %dx was refused (%s)", order[i], err);
+        if (order[i] >= NK_GLYPH_MIN_FACTOR) {
+            if (!gst_cell_sharp()) return gst_fail("live-scale", "after the change to %dx", order[i]);
+            continue;
+        }
+        const uint64_t bound = s_cnt_gl_bound, built = s_cnt_gl_built;
+        int ok = 0;
+        (void)gst_scene_hash(&ok);
+        if (!ok || s_cnt_gl_bound != bound || s_cnt_gl_built != built)
+            return gst_fail("live-scale", "at 1x the scene %s", ok ? "drew a rebuilt glyph" : "did not draw");
+    }
+    printf("gpu glyph selftest: PASS %-12s five changes of scale, each drawing glyphs rebuilt at its own\n", "live-scale");
+    return 1;
+}
+
 int gegpu_glyph_selftest(void) {
     /* The renderer clamps the scale it was asked for; a cell that ran at another scale would prove nothing. */
     const char *asked = getenv("SR_GPU_SCALE");
@@ -715,8 +817,8 @@ int gegpu_glyph_selftest(void) {
         return gst_cell_sharp();
     }
     int ok = gst_cell_pool() && gst_cell_sharp() && gst_cell_refuse() && gst_cell_color_test() && gst_cell_rewrite() && gst_cell_rewrite_gap() &&
-             gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_gradient() &&
-             gst_cell_cap();
+             gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_between() && gst_cell_gradient() &&
+             gst_cell_cap() && gst_cell_live_scale();
     if (ok) {
         /* No guest byte moved: the page and the CLUT are what the CPU left. */
         static uint32_t page[GST_W * GST_H];

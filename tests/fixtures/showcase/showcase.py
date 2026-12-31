@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from nk_core import package_cache
 from ge_stat_windows import (WINDOW_VBLANKS, GeStatWindow, GeStatWindowError, first_window,
                              parse_windows)
+from analyze import Elf
 from prxload import Prx
 
 # Where the staged demos live. The defaults are inside the repository's ignored
@@ -83,6 +84,20 @@ PAUSE_HOLD_MS = 1500
 AUDIO_PAUSE_CROSS_PRESS = (12, 0x4000, 4)
 AUDIO_PAUSE_TRIGGER_VCOUNT = 12
 HEADLESS_PAUSE_SCRIPT = "30:500"
+# Breakout's save, started again (#5737). Nothing moves the paddle, so the three lives are lost
+# one after the other and each takes a brick; by the first Start the game is over and the score
+# stands still. The later starts are read at their first statistics window (vblank 60), where the
+# game has begun again and its own score is below the saved one, and end at the second Start.
+RESTART_SAVE_PRESS = (600, 0x0008, 4)
+RESTART_LOAD_PRESS = (90, 0x0008, 4)
+RESTART_TIMEOUT_SECONDS = 60
+# The launcher `make player` builds; the Make targets that run the smoke name it.
+PLAYER = ROOT / (os.environ.get("NK_SHOWCASE_PLAYER")
+                 or f"build/nakagawa_player{'.exe' if os.name == 'nt' else ''}")
+# Where breakout/main.c draws its two numbers (draw_number) and keeps its save.
+BREAKOUT_SCORE_AT = (30, 12, bytes((0xFF, 0xFF, 0xFF)))
+BREAKOUT_BEST_AT = (218, 12, bytes((0x64, 0xE5, 0x72)))
+BREAKOUT_SAVE = Path("PSP") / "SAVEDATA" / "NKGSHOWBREAKOUT"
 
 
 def _pause_timeout_seconds(host_ms: int) -> int:
@@ -257,16 +272,30 @@ def unresolved_libraries(executable: Path, prefix: str = "libSDL3.so") -> list[s
     The system copies are hidden by binding an empty file over each of them inside a private
     mount namespace (no privileges needed, nothing outside the namespace changes), and the
     run starts with no LD_LIBRARY_PATH, so what resolves is what the executable's own run
-    path reaches: the library installed beside it, or nothing. Returns the lines `ldd` could
-    not resolve; raises ShowcaseError where the namespace cannot be made.
+    path reaches: the library installed beside it, or nothing. GitHub's own machines refuse
+    such a namespace to an ordinary program but give the job root without a password, so a
+    GitHub job, and nothing else, makes the namespace as root and runs `ldd` as itself again.
+    Returns the lines `ldd` could not resolve; raises ShowcaseError where the namespace cannot
+    be made.
     """
     hidden = [str(path) for path in system_library_files(prefix)]
-    script = ('for f in "$@"; do mount --bind /dev/null "$f" || exit 97; done; '
-              'ldd "$NK_AUDITED" 2>&1')
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "NK_AUDITED": str(executable)}
-    run = subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", *hidden], check=False,
-                         capture_output=True, text=True, env=env)
-    if run.returncode == 97 or "unshare:" in run.stderr:
+    script = ('target="$1"; as_user="$2"; shift 2; '
+              'for f in "$@"; do mount --bind /dev/null "$f" || exit 97; done; '
+              '$as_user ldd "$target" 2>&1')
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+
+    def attempt(namespace: list[str], as_user: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*namespace, "sh", "-c", script, "sh", str(executable), as_user, *hidden],
+                              check=False, capture_output=True, text=True, env={"PATH": path})
+
+    def refused(run: subprocess.CompletedProcess[str]) -> bool:
+        return run.returncode == 97 or any(name in run.stderr for name in ("unshare:", "sudo:", "setpriv:"))
+
+    run = attempt(["unshare", "-rm"], "")
+    if refused(run) and os.environ.get("GITHUB_ACTIONS") == "true":
+        run = attempt(["sudo", "-n", "env", "-i", f"PATH={path}", "unshare", "-m"],
+                      f"setpriv --reuid={os.getuid()} --regid={os.getgid()} --clear-groups")
+    if refused(run):
         raise ShowcaseError(f"a private mount namespace is not available: {run.stderr.strip()}")
     return [line.strip() for line in run.stdout.splitlines()
             if "not found" in line or "file too short" in line or "cannot open" in line
@@ -513,7 +542,7 @@ def _check_pspdev() -> None:
         where = "WSL" if os.name == "nt" else "this host"
         raise ShowcaseError(
             f"PSPDEV/PSPSDK was not found in {where} at /usr/local/pspdev. "
-            "Install PSPDEV v20261101 there with the steps in docs/SETUP.md (Showcase demos on Windows, "
+            "Install PSPDEV v20261203 there with the steps in docs/SETUP.md (Showcase demos on Windows, "
             "or Linux headless showcase), then rerun the showcase target."
         )
 
@@ -538,19 +567,24 @@ def _build_prx(demo: dict[str, object], out_dir: Path) -> Path:
     return prx
 
 
-def _build_loadexec_prx(out_dir: Path, target: str, define: str) -> Path:
-    """Build one side of the LoadExec chain from the shared PSPSDK source."""
+def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str,
+                        fixed: bool = False) -> Path:
+    """Build one side of the LoadExec chain from the shared PSPSDK source: a relocatable PRX, or
+    with ``fixed`` an executable at PSPSDK's own load address, where the main program is too."""
     source_dir = ROOT / "tests" / "fixtures" / "showcase" / "ge_scene"
     out_dir.mkdir(parents=True, exist_ok=True)
     makefile = _host_path((ROOT / "tests" / "fixtures" / "showcase" / "Makefile").resolve())
     host_out = _host_path(out_dir.resolve())
     host_source = _host_path(source_dir.resolve())
+    defines = " ".join(f"-D{name}" for name in (define, *more))
     command = (
         "export PSPDEV=/usr/local/pspdev; export PATH=\"$PSPDEV/bin:$PATH\"; "
         f"make -B -f '{makefile}' -C '{host_out}' CC=psp-gcc VPATH='{host_source}' "
-        f"TARGET='{target}' SHOWCASE_DEFINES='-D{define}'"
+        f"TARGET='{target}' SHOWCASE_DEFINES='{defines}'"
     )
-    if define == "NK_LOAD_EXEC_B":
+    if fixed:
+        command += (f" BUILD_PRX= SHOWCASE_LDFLAGS='-nostartfiles -Wl,-e,module_start' '{target}.elf'")
+    elif define == "NK_LOAD_EXEC_B":
         exports = out_dir / "loadexec_b_exports.exp"
         exports.write_text(
             "PSP_BEGIN_EXPORTS\n"
@@ -567,15 +601,37 @@ def _build_loadexec_prx(out_dir: Path, target: str, define: str) -> Path:
     if result.returncode:
         raise ShowcaseError(f"PSPDEV build failed for {target} (exit {result.returncode})")
     prx = out_dir / f"{target}.prx"
+    if fixed:
+        # The PSP's loader takes the module info's file offset from the first loadable segment.
+        # PSPSDK's plain executables have their load address there, and a disc's programs do not.
+        data = bytearray((out_dir / f"{target}.elf").read_bytes())
+        phoff = struct.unpack_from("<I", data, 28)[0]
+        while struct.unpack_from("<I", data, phoff)[0] != 1:
+            phoff += 32
+        offset, vaddr = struct.unpack_from("<2I", data, phoff + 4)
+        info = Elf(bytes(data)).sec(".rodata.sceModuleInfo")
+        if info is None:
+            raise ShowcaseError(f"{target} has no module info")
+        struct.pack_into("<I", data, phoff + 12, offset + info["addr"] - vaddr)
+        prx.write_bytes(data)
     if not prx.is_file():
         raise ShowcaseError(f"PSPDEV did not produce the expected PRX: {prx}")
     return prx
 
 
 def loadexec_smoke() -> None:
-    """Build and run project-owned A -> package-local B through production HLE."""
+    """Build and run project-owned A -> package-local B through production HLE, with B declared
+    on the Memory Stick, on the game's disc, and there as an executable linked over A (#5769)."""
     _check_pspdev()
-    root = BUILD_ROOT / "loadexec"
+    _loadexec_smoke_leg("ms0", "ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX")
+    disc_path = "disc0:/PSP_GAME/USRDIR/LOADEXEC_B.PRX"
+    _loadexec_smoke_leg("disc", disc_path, "NK_LOAD_EXEC_DISC")
+    _loadexec_smoke_leg("disc-over-main", disc_path, "NK_LOAD_EXEC_DISC", over_main=True)
+
+
+def _loadexec_smoke_leg(leg: str, guest_path: str, *program_a_defines: str,
+                        over_main: bool = False) -> None:
+    root = BUILD_ROOT / "loadexec" / leg
     program_dir = root / "program-a"
     module_dir = root / "program-b"
     manifest_path = root / "title.json"
@@ -591,7 +647,7 @@ def loadexec_smoke() -> None:
         "required": True,
         "role": "guest-prx",
         "placement": "runtime",
-        "guest_path": "ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX",
+        "guest_path": guest_path,
     }]
     manifest["filesystem"]["memory_stick_root"] = "build/showcase/loadexec/package/memstick"
     manifest["profile_zero"]["source_program"]["source_files"] = [
@@ -605,8 +661,16 @@ def loadexec_smoke() -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    program_a = _build_loadexec_prx(program_dir, "loadexec_a", "NK_LOAD_EXEC_A")
-    program_b = _build_loadexec_prx(module_dir, "loadexec_b", "NK_LOAD_EXEC_B")
+    program_a = _build_loadexec_prx(program_dir, "loadexec_a", "NK_LOAD_EXEC_A",
+                                     *program_a_defines)
+    program_b = _build_loadexec_prx(module_dir, "loadexec_b", "NK_LOAD_EXEC_B", fixed=over_main)
+    if over_main:
+        # The import's own plan has to declare it: with no other file, that is this one module.
+        from nk_core.iso_inspect import plan_guest_module_layout
+        declared, left_out = plan_guest_module_layout(
+            program_a, [("loadexec_b.prx", program_b, guest_path)])
+        if declared != manifest["modules"]:
+            raise ShowcaseError(f"The import does not declare a program linked over A: {left_out}")
     base = int(manifest["executable"]["base"])
     manifest["executable"]["entry"] = validate_psp_prx(program_a, base)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -640,12 +704,14 @@ def loadexec_smoke() -> None:
     if not executable.is_file() or not image.is_file() or not packaged_module.is_file():
         raise ShowcaseError("LoadExec package is missing its executable, image, or B module")
 
-    # Mirror B into the package's virtual Memory Stick tree so the path named by A
-    # is also present in the package filesystem used by the smoke.
+    # Mirror a B on the Memory Stick into the package's virtual Memory Stick tree so the
+    # path named by A is also present in the package filesystem used by the smoke.
     memory_stick_root = package_dir / "memstick"
-    package_guest_path = memory_stick_root / "PSP" / "GAME" / "NAKAGAWA" / "LOADEXEC_B.PRX"
-    package_guest_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(packaged_module, package_guest_path)
+    memory_stick_root.mkdir(parents=True, exist_ok=True)
+    if guest_path.startswith("ms0:/"):
+        package_guest_path = memory_stick_root / guest_path.removeprefix("ms0:/")
+        package_guest_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(packaged_module, package_guest_path)
 
     driver_command = [
         str(executable), "--image", str(image), f"0x{base:08x}",
@@ -671,7 +737,7 @@ def loadexec_smoke() -> None:
         raise ShowcaseError(f"LoadExec did not clear program A's guest RAM:\n{output[-4000:]}")
     if "DRIVER_EXPECT_U32 addr=0x09900000 got=0x4c454d42 expected=0x4c454d42 status=PASS" not in output:
         raise ShowcaseError(f"LoadExec argv marker was not written by B:\n{output[-4000:]}")
-    print("SHOWCASE_LOAD_EXEC: PASS project-built A -> package-local B; argv forwarded; no sockets")
+    print(f"SHOWCASE_LOAD_EXEC: PASS {leg}: project-built A -> package-local B; argv forwarded; no sockets")
 
 
 def validate_psp_prx(path: Path, base: int) -> int:
@@ -804,7 +870,32 @@ def package_game_name(demo: dict[str, object]) -> str:
     return str(title_codegen_plan._package_game_name(manifest, None))
 
 
-def trim_to_runtime_package(package_dir: Path, game_name: str) -> int:
+def font_folder(package_dir: Path) -> Path:
+    """The folder of a demo's fonts: its own (an Android package), else the one the launcher names for every
+    demo (nk_launch_project_font_root): in the demos folder, or beside the player."""
+    demos = package_dir.parent.parent
+    return next((folder for folder in (package_dir / "font", demos / "font") if folder.is_dir()),
+                demos.parent / "font")
+
+
+def _share_fonts(package_dir: Path) -> None:
+    """Leave a demo's fonts to one copy for every demo (#5987): the player's own beside it when it has the same
+    files, as the Windows release does, else one in the demos folder."""
+    own, demos = package_dir / "font", package_dir.parent.parent
+    fonts = {path.name: path.read_bytes() for path in own.iterdir()}
+
+    def holds_them(folder: Path) -> bool:
+        return all((folder / name).is_file() and (folder / name).read_bytes() == data for name, data in fonts.items())
+
+    if holds_them(demos.parent / "font"):
+        _clear_owned(demos / "font", demos)  # the launcher would look there first
+    elif not holds_them(demos / "font"):
+        _clear_owned(demos / "font", demos)
+        shutil.copytree(own, demos / "font")
+    shutil.rmtree(own)
+
+
+def trim_to_runtime_package(package_dir: Path, game_name: str, *, for_desktop: bool = False) -> int:
     """Drop the build's own files from a package folder, as `nk_cli build-package` does (#306).
 
     The planner leaves the build's files beside the runtime: dependency files, objects, the
@@ -816,8 +907,9 @@ def trim_to_runtime_package(package_dir: Path, game_name: str) -> int:
     remains. This does the same, then runs the full package check on the result, so the
     manifest still lists every remaining file and its digest, and a damaged package is
     refused before and after. The generated C that the title runtime route compiles stays
-    (title_runtime_sources). Call it on the copy that is installed, never on the build
-    folder. Returns how many files were removed.
+    (title_runtime_sources), except ``for_desktop``: nothing on a PC reads it there, and the
+    fonts then go to the one copy the demos share. Call it on the copy that is installed, never
+    on the build folder. Returns how many files were removed.
     """
     import nk_cli  # imported here: the module is large and the build route needs it only once
 
@@ -835,8 +927,10 @@ def trim_to_runtime_package(package_dir: Path, game_name: str) -> int:
     if key is None:
         raise ShowcaseError("the package carries no cache key")
     outputs = nk_cli._package_build_output_paths(package_dir)
-    kept = title_runtime_sources({name for name in outputs if "/" not in name})
+    kept = set() if for_desktop else title_runtime_sources({name for name in outputs if "/" not in name})
     removed, _ = nk_cli._remove_package_build_outputs(package_dir, game_name, outputs - kept)
+    if for_desktop:
+        _share_fonts(package_dir)
     for folder in sorted((p for p in package_dir.rglob("*") if p.is_dir()), reverse=True):
         if not any(folder.iterdir()):
             folder.rmdir()
@@ -900,7 +994,7 @@ def _build_one(demo: dict[str, object], license_notice: bytes,
     release_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(package_stage, release_dir)
     # Only the installed copy loses the build's files; the build folder stays whole.
-    trim_to_runtime_package(release_dir, package_game_name(demo))
+    trim_to_runtime_package(release_dir, package_game_name(demo), for_desktop=target == "host")
     image = DEMO_ROOT / "images" / f"{demo['disc_id']}.iso"
     image.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(iso_path, image)
@@ -962,6 +1056,7 @@ def _runtime_command(demo: dict[str, object], padscript: Path | None,
     env.pop("SR_PAUSE_SCRIPT", None)
     env.pop("SR_PADSCRIPT", None)
     env.update({
+        "SR_FONTDIR": str(font_folder(package_dir).resolve()),  # as the launcher names it
         "SR_AUDIOSTAT": "1",
         "SR_AUDIO_BACKEND": "sdl",
         "SR_GESTAT": "1",
@@ -1070,6 +1165,34 @@ def first_frame_checkpoint(demo: dict[str, object], output: str, package_dir: Pa
             f"(vblank {checkpoint.frame}); see {log_path}"
         )
     return checkpoint, ppm
+
+
+#: The PSP's system font list (SR_FONT_REGISTRY_COUNT, src/rt/flash0_font.h).
+SYSTEM_FONT_COUNT = 18
+_FONT_SOURCE_RE = re.compile(
+    r"^flash0: .*registry index=(\d+) requested=\S+ backing=(\S+) source=(\S+)", re.MULTILINE)
+
+
+def check_system_fonts(disc_id: str, output: str, package_dir: Path) -> None:
+    """Fail unless the runtime served every PSP system font, and the package ships each project one.
+
+    The runtime names the file behind each of the 18 fonts when it builds the guest's font list. A
+    project font must come from the demo's ``font_folder``, with its licence text beside it.
+    """
+    served = {int(index): (backing, source)
+              for index, backing, source in _FONT_SOURCE_RE.findall(output)}
+    missing = [index for index in range(SYSTEM_FONT_COUNT)
+               if served.get(index, ("none", "none"))[0] == "none"]
+    if missing:
+        raise ShowcaseError(f"{disc_id} runs without system fonts: no file for registry index "
+                            f"{', '.join(map(str, missing))}")
+    font_dir = font_folder(package_dir)
+    for backing, source in served.values():
+        if source != "project":
+            continue  # an import of the user's own font, on a machine that has one
+        for name in (backing, f"{Path(backing).stem}-OFL.txt"):
+            if not (font_dir / name).is_file():
+                raise ShowcaseError(f"{disc_id} package has no font/{name}")
 
 
 def _padscript(*presses: tuple[int, int, int]) -> str:
@@ -1449,6 +1572,136 @@ def _check_interactive_pause_refusal(output: str, label: str) -> None:
     _check_scripted_pause_refusal(output, label)
 
 
+def read_breakout_number(ppm: Path, at: tuple[int, int, bytes]) -> int:
+    """The five-digit number Breakout drew at `at` (x, y, colour), read off a 480x272 frame.
+
+    draw_digit's seven segments, each read at its middle: a digit no segment pattern of the
+    program matches is an error, never a guess.
+    """
+    width, _height = _ppm_size(ppm)
+    pixels = ppm.read_bytes().split(b"\n", 3)[3]
+    left, top, color = at
+    middles = ((8, 1), (15, 8), (15, 23), (8, 29), (0, 23), (0, 8), (8, 15))
+    segments = (0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F)
+    value = 0
+    for place in range(5):
+        bits = 0
+        for index, (dx, dy) in enumerate(middles):
+            offset = 3 * ((top + dy) * width + left + place * 22 + dx)
+            bits |= (pixels[offset:offset + 3] == color) << index
+        if bits not in segments:
+            raise ShowcaseError(f"digit {place + 1} at x={left} is no digit (segments 0x{bits:02x}); see {ppm}")
+        value = value * 10 + segments.index(bits)
+    return value
+
+
+def breakout_saved_score(memstick: Path) -> int:
+    """The score in Breakout's save on `memstick`, from the save's own files."""
+    save = memstick / BREAKOUT_SAVE
+    score = save / "SCORE.BIN"
+    if not score.is_file() or not (save / "PARAM.SFO").is_file():
+        raise ShowcaseError(f"Breakout did not create its save under {save}")
+    data = score.read_bytes()
+    if len(data) != 4:
+        raise ShowcaseError(f"Breakout's saved score has {len(data)} bytes, not 4: {score}")
+    return int(struct.unpack("<i", data)[0])
+
+
+def check_restart_frame(ppm: Path, saved: int, label: str) -> None:
+    """The frame of a new start must show the saved score as the best one, and its own below it."""
+    best = read_breakout_number(ppm, BREAKOUT_BEST_AT)
+    score = read_breakout_number(ppm, BREAKOUT_SCORE_AT)
+    if best != saved:
+        raise ShowcaseError(f"{label} shows best score {best}, but {saved} was saved; see {ppm}")
+    if score >= saved:
+        raise ShowcaseError(f"{label} already scored {score} itself, so its best score {best} "
+                            f"does not show that the save was loaded; see {ppm}")
+
+
+def _smoke_restart(demo: dict[str, object], smoke_dir: Path) -> int:
+    """Play, save and start Breakout again through the launcher; returns the score kept (#5737).
+
+    The launcher finds the package where an install has it, in demos/ beside the player, and puts
+    the save on the shared Memory Stick. The second start must load it. For the third, the save
+    folder is laid out as v0.0.4 left it, one Memory Stick per game with no record of the shared
+    one: the launcher moves it, and the game must still load it.
+    """
+    disc_id = str(demo["disc_id"])
+    if not PLAYER.is_file():
+        raise ShowcaseError(f"the restart check starts the demo from the launcher, and {PLAYER} "
+                            "is not built; run `make player` first")
+    # Beside the smoke evidence, not in it: the install copy is 40 MB, and CI uploads that folder.
+    root = BUILD_ROOT / "restart"
+    _clear_owned(root, BUILD_ROOT)
+    demos = root / "bin" / "demos"
+    package = demos / "packages" / disc_id
+    shutil.copytree(DEMO_ROOT / "packages" / disc_id, package,
+                    ignore=shutil.ignore_patterns("snap_*.ppm", "frame_v*.ppm"))
+    (demos / "images").mkdir()
+    shutil.copyfile(DEMO_ROOT / "images" / f"{disc_id}.iso", demos / "images" / f"{disc_id}.iso")
+    (demos / "data" / str(demo["id"])).mkdir(parents=True)
+    shutil.copytree(font_folder(DEMO_ROOT / "packages" / disc_id), demos / "font")
+    for file in (PLAYER, *PLAYER.parent.glob("*.dll")):
+        shutil.copy2(file, root / "bin" / file.name)
+    saves = root / "user" / "saves"
+    stick = saves / "Memory Stick"
+
+    def start(name: str, press: tuple[int, int, int]) -> Path:
+        """One start and its first statistics window's frame. The game ends on its own Start."""
+        padscript = root / f"padscript-{name}.txt"
+        padscript.write_text(_padscript(press), encoding="ascii")
+        _command, env, _package = _runtime_command(demo, padscript)
+        for variable in ("SR_MEMSTICK", "SR_EXIT_AT_VBLANK"):
+            env.pop(variable)
+        # The player's own folders all go under --user-data-root, but it still looks for older ones.
+        for variable in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                         "LOCALAPPDATA", "APPDATA"):
+            env[variable] = str(root / "profile")
+        for stale in package.glob("snap_*.ppm"):
+            stale.unlink()
+        log_path = smoke_dir / f"runtime-restart-{name}.log"
+        output = _run_runtime(
+            [str(root / "bin" / PLAYER.name), "--demo", "--launch-index=0", "--headless-launch",
+             f"--user-data-root={root / 'user'}"],
+            env, root, log_path, f"{disc_id} restart ({name})", timeout_seconds=RESTART_TIMEOUT_SECONDS)
+        if f"PLAY NOW available for {disc_id} " not in output:
+            raise ShowcaseError(f"the launcher did not start {disc_id}; see {log_path}")
+        kept = root / "user" / "logs" / f"game-{disc_id}-last.txt"
+        game_log = kept.read_text(encoding="utf-8", errors="replace")
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(game_log)
+        try:
+            check_system_fonts(disc_id, game_log, package)
+        except ShowcaseError as exc:
+            raise ShowcaseError(f"started from the launcher, {exc}; see {log_path}") from exc
+        frame = smoke_dir / f"restart-{name}.ppm"
+        shutil.copyfile(first_frame_checkpoint(demo, game_log, package, log_path)[1], frame)
+        return frame
+
+    start("save", RESTART_SAVE_PRESS)
+    saved = breakout_saved_score(stick)
+    # One brick is what a new start has itself by the frame it is read at.
+    if saved <= 10:
+        raise ShowcaseError(f"Breakout saved {saved}, too low to tell from a new game's own score; "
+                            f"see {smoke_dir / 'runtime-restart-save.log'}")
+    (demos / "font").rename(root / "bin" / "font")  # beside the player, as in a Windows release
+    check_restart_frame(start("again", RESTART_LOAD_PRESS), saved, f"{disc_id} started again")
+    if breakout_saved_score(stick) != saved:
+        raise ShowcaseError(f"{disc_id} started again saved {breakout_saved_score(stick)} over {saved}")
+
+    stick.rename(saves / disc_id)
+    for left in list(saves.iterdir()):
+        if left.name != disc_id:
+            shutil.rmtree(left) if left.is_dir() else left.unlink()
+    check_restart_frame(start("moved", RESTART_LOAD_PRESS), saved,
+                        f"{disc_id} started after the move to the shared Memory Stick")
+    for memstick in (stick, saves / disc_id):  # the move copies: the old folder stays
+        if breakout_saved_score(memstick) != saved:
+            raise ShowcaseError(f"{disc_id} has {breakout_saved_score(memstick)} instead of {saved} in {memstick}")
+    _clear_owned(root, BUILD_ROOT)
+    return saved
+
+
 def smoke_all() -> None:
     SCREENSHOT_ROOT.mkdir(parents=True, exist_ok=True)
     padscript_root = BUILD_ROOT / "smoke"
@@ -1464,6 +1717,10 @@ def smoke_all() -> None:
         command, env, package_dir = _runtime_command(demo, smoke_dir / "padscript.txt")
         log_path = smoke_dir / "runtime.log"
         output = _run_runtime(command, env, package_dir, log_path, f"{disc_id} runtime")
+        try:
+            check_system_fonts(disc_id, output, package_dir)
+        except ShowcaseError as exc:
+            raise ShowcaseError(f"{exc}; see {log_path}") from exc
         checkpoint, ppm = first_frame_checkpoint(demo, output, package_dir, log_path)
         press_note = scripted_press_note(output, main_cross_press)
         if f"-> 0x{main_cross_press[1]:04x}" not in output:
@@ -1528,9 +1785,7 @@ def smoke_all() -> None:
                 _check_savedata_pause_smoke(save_output, f"{disc_id} savedata pause")
             except ShowcaseError as exc:
                 raise ShowcaseError(f"{exc}; see {save_log_path}") from exc
-            save_root = Path(env["SR_MEMSTICK"])
-            if not save_root.exists() or not any(path.is_file() for path in save_root.rglob("*")):
-                raise ShowcaseError(f"Breakout did not create savedata under {save_root}")
+            breakout_saved_score(Path(env["SR_MEMSTICK"]))
             refusal_command, refusal_env, refusal_package = _runtime_command(
                 demo, pause_padscript, "60:1:user")
             refusal_log = smoke_dir / "runtime-pause-refusal.log"
@@ -1542,9 +1797,13 @@ def smoke_all() -> None:
             except ShowcaseError as exc:
                 raise ShowcaseError(f"{exc}; see {refusal_log}") from exc
 
+            restarted = _smoke_restart(demo, smoke_dir)
+            print(f"SHOWCASE_RESTART: PASS {disc_id} score={restarted} loaded again and after the "
+                  "move to the shared Memory Stick")
+
         # The capture run presses nothing, so it names no pad script.
         captures = _smoke_headless_capture(demo, None, smoke_dir, HEADLESS_PAUSE_SCRIPT)
-        print(f"SHOWCASE_SMOKE: PASS {disc_id} frame/input/audio/pause/headless-capture; "
+        print(f"SHOWCASE_SMOKE: PASS {disc_id} fonts/frame/input/audio/pause/headless-capture; "
               f"first frame checkpoint=vblank {checkpoint.frame}; screenshot={screenshot} "
               f"captures={len(captures)} first={captures[0]}")
 

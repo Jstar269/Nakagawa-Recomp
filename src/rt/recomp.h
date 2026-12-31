@@ -105,7 +105,7 @@ static inline void sr_cpu_link_clear(CpuState *s) {
  * PSP-3000 with mfvc at thread entry, before any vrnds (2026-10-24, issue #326):
  * RCX0-3 = 3f800001 3f800002 3f800004 3f800008, RCX4-7 = 3f800000. The measurement
  * cannot tell thread creation from reset, so every thread-entry seed site calls
- * this. Controls 3-7 (CC and the rest) keep whatever the caller left. */
+ * this, through sr_thread_ctrl_init. Controls 3-7 (CC and the rest) keep whatever the caller left. */
 static inline void sr_vfpu_thread_ctrl_init(CpuState *s) {
     s->vfpuCtrl[0] = 0xe4u;
     s->vfpuCtrl[1] = 0xe4u;
@@ -114,6 +114,14 @@ static inline void sr_vfpu_thread_ctrl_init(CpuState *s) {
         s->vfpuCtrl[8 + i] = 0x3f800000u | (1u << i);
         s->vfpuCtrl[12 + i] = 0x3f800000u;
     }
+}
+
+/* FPU and VFPU control state of a new thread. FCR31 holds the enable bits of invalid operation,
+ * division by zero and overflow (SR_FCR31_THREAD_ENTRY); the runtime raises no FPU exception, so
+ * they only show in what the guest reads. */
+static inline void sr_thread_ctrl_init(CpuState *s) {
+    s->fcr31 = SR_FCR31_THREAD_ENTRY;
+    sr_vfpu_thread_ctrl_init(s);
 }
 
 /* One step of the VFPU random unit, as one vrndi.s draw takes it (issue #326). The
@@ -294,6 +302,13 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
  * lands inside the allocation. Keeping SR_RAM_BASE at 0x08000000 means the recompiled code's
  * MEM_* macros are unchanged (no rebuild of the big object). */
 extern uint8_t *g_mem;
+/* The driver binds this once before a VSH session. Games leave it unset. */
+typedef enum SrVshModel {
+    SR_VSH_NONE = 0,
+    SR_VSH_PSP_1000 = 1000,
+    SR_VSH_PSP_2000 = 2000
+} SrVshModel;
+extern SrVshModel sr_vsh_model;
 #define SR_RAM_BASE 0x08000000u
 #define SR_PHYS(a)  ((a) & 0x1FFFFFFFu)
 #define SR_VRAM_CPU_BASE 0x04000000u
@@ -459,7 +474,7 @@ void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width);
  * first/end are canonical VRAM addresses, end exclusive. Zero disables it.
  * Rearming after an accepted present clears the previous write indication. */
 void ge_watch_cpu_scanout(uint32_t first, uint32_t end, uint32_t pitch, uint32_t visible_row);
-int ge_scanout_cpu_written(void);
+int ge_scanout_written(void);
 static inline void sr_guest_vram_read_prepare_bytes(uint32_t addr, uint32_t width);
 
 /* --- Guest-memory span validation (issue #15) --------------------------------
@@ -1322,14 +1337,139 @@ static inline float sr_vfpu_sop(const float *fa, const float *fb, int n) {
     return out;
 }
 
+/* VFPU prefix rules beyond sr_vread/sr_vwrite, shared by the generated code and sr_vfpu_interp
+ * (issue #5706). The words are pspautotests 49ed32cd tests/cpu/vfpu, recorded on a PSP;
+ * check_pspautotests_prefixes in tests/native/vfpu_interp_selftest.c pins them. A prefix keeps
+ * lane i's swizzle in bits 2i..2i+1, abs in bit 8+i, constant in 12+i and negate in 16+i. */
+#define SR_VFPU_PFX_ID    0xe4u
+#define SR_VFPU_PFX_CONST 0xf000u
+
+/* The lanes below n whose swizzle names a lane at or past n (bit i for lane i). */
+static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
+    uint32_t lanes = 0u;
+    if (prefix == SR_VFPU_PFX_ID || n >= 4) return 0u;
+    for (int i = 0; i < n; i++)
+        if (!((prefix >> (12 + i)) & 1u) && ((prefix >> (2 * i)) & 3u) >= (uint32_t)n) lanes |= 1u << i;
+    return lanes;
+}
+
+/* A lane with an operand from outside the width is +0, not a result over 0 and whatever its negate bit says:
+ * vadd, vsub, vmul, vscl, vmov, vabs, vneg, vsat0, vsat1, vmin, vmax, vscmp, vsge, vslt and vcmov, the last column
+ * of vmscl and vmmov, and the last lane of the forms below. Recorded: vadd.s/.p/.t (prefix_ctrl.expected and
+ * prefix_sat.expected) and, at .t, vmov to vslt and vcmovt with conditions 1 and 6 (PSP-VFPU-PREFIX-003; vneg.t is
+ * its one negated lane). PSP-VFPU-PREFIX-004 adds narrow arithmetic, moves and conditional moves.
+ * Unrecorded widths and conditions follow the same rule by extension. */
+static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
+    const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
+    for (int i = 0; i < n && lanes != 0u; i++)
+        if ((lanes >> i) & 1u) d[i] = 0.0f;
+}
+
+/* vrcp, vrsq, vsin, vcos, vexp2, vlog2, vsqrt, vasin, their negated forms, and vdiv: a prefix
+ * reaches only the last lane, by the fields of lane 0 and the rule of .s (prefix_sat.expected,
+ * prefix_consume.expected). The other lanes read and write as with no prefix. The caller applies
+ * sr_vfpu_last_lane_zero before the NaN trap, so a report shows the lane as it is written. */
+static inline void sr_vfpu_last_lane_read(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
+    sr_vread(r, s, idx, n, SR_VFPU_PFX_ID);
+    if (prefix != SR_VFPU_PFX_ID) sr_vread(r + n - 1, s, idx + n - 1, 1, prefix);
+}
+static inline void sr_vfpu_last_lane_zero(float *d, int n, uint32_t sp, uint32_t tp) {
+    sr_vfpu_zero_outside(d + n - 1, 1, sp, tp);
+}
+static inline void sr_vfpu_last_lane_write(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefix) {
+    sr_vwrite(s, idx, d, n - 1, 0u);
+    sr_vwrite(s, idx + n - 1, d + n - 1, 1, dprefix);
+}
+
+/* The product unit sums four lanes at every width n: a constant past the width, or a swizzle there that
+ * names a lane inside it, joins the sum, and a lane with an operand from outside the width adds nothing,
+ * whatever the other operand is (PSP-VFPU-PREFIX-002: vfad, vavg, vdet, vhdp, vqmul, vcrsp, vtfm, vhtfm,
+ * vmmul; prefix_lanes.expected for vdot). sr_vfpu_read4 reads one operand and returns those lanes. */
+static inline uint32_t sr_vfpu_read4(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
+    uint8_t lanes[4];
+    uint32_t outside = 0u;
+    for (int i = 0; i < 4; i++) lanes[i] = idx[i < n ? i : 0];
+    sr_vread(r, s, lanes, 4, prefix);
+    for (int i = 0; i < 4; i++) {
+        if (((prefix >> (12 + i)) & 1u) || ((prefix >> (2 * i)) & 3u) < (uint32_t)n) continue;
+        r[i] = 0.0f;
+        outside |= 1u << i;
+    }
+    return outside;
+}
+static inline float sr_vfpu_dot4(float *a, float *b, const CpuState *s, const uint8_t *si, uint32_t sp,
+                                 const uint8_t *ti, uint32_t tp, int n) {
+    const uint32_t outside = sr_vfpu_read4(a, s, si, n, sp) | sr_vfpu_read4(b, s, ti, n, tp);
+    for (int i = 0; i < 4; i++)
+        if ((outside >> i) & 1u) a[i] = b[i] = 0.0f;
+    return sr_vfpu_sop(a, b, 4);
+}
+
+/* n constant lanes, each the table's entry idx (2 bits a lane, as a swizzle), under the user's abs and
+ * negate bits: 0 with abs is 3 and 1 with abs is 1/3 (PSP-VFPU-PREFIX-002: vmidt, vsgn, vsocp, vfad). */
+static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32_t idx, uint32_t prefix) {
+    static const uint8_t any[4] = {0, 0, 0, 0}; /* a constant lane does not use its register */
+    sr_vread(r, s, any, n, (prefix & 0xf0f00u) | SR_VFPU_PFX_CONST | idx);
+}
+
+/* The T operand of vscl and of vmscl's last column: one register in every lane, under the prefix's abs, constant and
+ * negate bits. The swizzle is the scalar's own row, not the prefix's, so a constant lane is entry `row` of the table:
+ * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). PSP-VFPU-PREFIX-002 and -003 record row 0, -004 rows
+ * 1 to 3. Rows 1 to 3 are derived from hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
+ * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. */
+static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
+    const uint8_t lanes[4] = {idx, idx, idx, idx};
+    const uint32_t row = idx & 3u, constants = (prefix >> 12) & ((1u << n) - 1u);
+    prefix &= ~0xffu;
+    if (row != 0u && constants != 0u) {
+        for (int i = 0; i < n; i++)
+            if ((constants >> i) & 1u) prefix |= row << (2 * i);
+    }
+    sr_vread(r, s, lanes, n, prefix ? prefix : SR_VFPU_PFX_ID);
+}
+
+/* vneg sets every lane's negate bit, so a lane the prefix already negates stays negated, and
+ * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). In a constant lane that
+ * bit selects the other constant, so vabs of the constant 0 is 3 (PSP-VFPU-PREFIX-003, vabs.t). */
+static inline uint32_t sr_vfpu_neg_prefix(uint32_t sp) { return sp | 0xf0000u; }
+static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | 0xf00u; }
+
+/* vcrs.t is vmul.t with both swizzles fixed, S to y,z,x and T to z,x,y; the other fields keep
+ * their lanes (prefix_consume.expected vcrs.t records the S swizzle being ignored and a negate on
+ * every lane; that a constant's index is the fixed swizzle follows vscl.q). */
+static inline uint32_t sr_vfpu_swizzled_prefix(uint32_t prefix, uint32_t swizzle) {
+    return (prefix & ~0xffu) | swizzle;
+}
+#define SR_VFPU_VCRS_S 0xc9u /* y, z, x, w */
+#define SR_VFPU_VCRS_T 0xd2u /* z, x, y, w */
+
+/* The prefixes are as vpfxs/vpfxt/vpfxd leave them once consumed. */
+static inline int sr_vfpu_pfx_none(const CpuState *s) {
+    return s->vfpuCtrl[0] == SR_VFPU_PFX_ID && s->vfpuCtrl[1] == SR_VFPU_PFX_ID && s->vfpuCtrl[2] == 0u;
+}
+/* An integer unpack (vuc2i, vc2i, vus2i, vs2i) whose S swizzle leaves the width replays an earlier
+ * word of the prefix unit (prefix_unpack.expected), which nothing here models: it is refused. */
+static inline int sr_vfpu_unpack_unrecorded(uint32_t sp, int n) { return sr_vfpu_pfx_outside(sp, n) != 0u; }
+
+/* The prefix a form reads where the PSP fixes some of its fields (PSP-VFPU-PREFIX-002). vhdp and
+ * vhtfm: lane k is the constant 1 under the user's abs and negate. vqmul's last lane and z of vcrsp.t:
+ * T's swizzle and negate bits are the form's. vdet: T's lanes 0 and 1 are (y, x), with lane 1's negate
+ * bit always set; the rest is the user's (pspautotests 49ed32cd prefix_lanes.expected has constants in
+ * lanes 2 and 3 of vdet.p; PSP-VFPU-PREFIX-003 has .t and .q). */
+static inline uint32_t sr_vfpu_one_lane(uint32_t prefix, int k) {
+    return (prefix & ~(3u << (2 * k))) | (1u << (2 * k)) | (0x1000u << k);
+}
+static inline uint32_t sr_vfpu_vqmul_t(uint32_t tp) { return (tp & 0xff00u) | 0x700e4u; }
+static inline uint32_t sr_vfpu_vcrsp_t(uint32_t tp) { return (tp & 0xff00u) | 0x200b1u; }
+static inline uint32_t sr_vfpu_vdet_t(uint32_t tp) { return (tp & 0xffff0u) | 0x20001u; }
+
 /* vdet at .p/.t/.q: s.x * t.y - s.y * t.x, plus s.z * t.z and s.w * t.w at .t and .q, as one
  * sum of products, T taken as (t.y, -t.x, t.z, t.w). pspautotests e37443a6 tests/cpu/vfpu
  * (recorded on a PSP): vector.expected's 25 vdet_p rows (s = (1, 2), t = (-0.1, 1000) gives
  * 1000.199951, 0x447a0ccc, where a rounded product and a rounded subtract give 0x447a0ccd),
  * nan_gen.expected's 0x7f800001 for inf * 0 and inf - inf, signed_zero.expected's +0 for every
  * zero sum and 0xc0000000 for 1 - 1, and undefined.expected's one .p, .t and .q word each.
- * Only identity prefixes are modelled; prefix_lanes.expected shows constants in the lanes past
- * .p joining the sum, which the callers refuse rather than model. */
+ * This is the form with no prefix; under one it is sr_vfpu_dot4 with sr_vfpu_vdet_t. */
 static inline float sr_vfpu_det(const float *fs, const float *ft, int n) {
     float t[4];
     uint32_t tx;
@@ -1366,6 +1506,20 @@ static inline float sr_vfpu_from_bits(uint32_t u) {
     memcpy(&x, &u, 4);
     return x;
 }
+/* PSP-VFPU-PREFIX-004. vsbz.s and vlgb.s use the raw bits even for denormals and NaNs. */
+static inline void sr_vfpu_exponent(CpuState *s, uint8_t dst, uint8_t src, int vlgb) {
+    float x;
+    sr_vread(&x, s, &src, 1, s->vfpuCtrl[0]);
+    const uint32_t u = sr_vfpu_bits(x), m = u & 0x7fffffu;
+    const int e = (u >> 23) & 255;
+    if (vlgb) {
+        if (!e) x = sr_vfpu_from_bits(0xff800000u);
+        else if (e == 255) x = sr_vfpu_from_bits((u & 0xff800000u) | ((m & 127u) << 16));
+        else x = (float)(e - 127);
+    } else if (e && (e != 255 || !m)) x = sr_vfpu_from_bits(0x3f800000u | m);
+    sr_vfpu_zero_outside(&x, 1, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+    sr_vwrite(s, &dst, &x, 1, s->vfpuCtrl[2]);
+}
 static inline float sr_vfpu_daz(float x) {
     const uint32_t u = sr_vfpu_bits(x);
     return (u & 0x7f800000u) == 0u ? sr_vfpu_from_bits(u & 0x80000000u) : x;
@@ -1386,6 +1540,12 @@ static inline float sr_vfpu_sub(float a, float b) {
 static inline float sr_vfpu_mul(float a, float b) {
     a = sr_vfpu_daz(a); b = sr_vfpu_daz(b);
     const float r = a * b;
+    /* A product below the smallest normal is a zero before it rounds: 0x80ffffff * 0.5 is -0,
+     * not -0x00800000 (pspautotests 49ed32cd tests/cpu/vfpu/fcr31.expected "vmul denorm"). */
+    if ((sr_vfpu_bits(r) & 0x7fffffffu) == 0x00800000u) {
+        const double exact = (double)a * (double)b;
+        if (exact < 0x1p-126 && exact > -0x1p-126) return sr_vfpu_from_bits(sr_vfpu_bits(r) & 0x80000000u);
+    }
     return r == r ? sr_vfpu_daz(r) : sr_vfpu_nan_signed(a, b);
 }
 static inline float sr_vfpu_div(float a, float b) {
@@ -1418,6 +1578,9 @@ float sr_vfpu_exp2(float x);
 #define SR_VFPU_STATE   2
 #define SR_VFPU_ACCESS_REFUSED 3
 int sr_vfpu_interp(CpuState *s, uint32_t op);
+/* One word of a form whose generated body models no prefix, while one is pending: the rules a PSP
+ * was recorded with (PSP-VFPU-PREFIX-002) live in sr_vfpu_interp alone. */
+static inline int sr_vfpu_prefixed(CpuState *s, uint32_t op) { return sr_vfpu_interp(s, op); }
 
 /* Unverified VFPU forms in the run log (#1877; patterns generated into hle_evidence.h from
  * docs/HLE_COVERAGE.md). sr_vfpu_note_unverified is the interpreter floor's once-per-pattern
@@ -1703,7 +1866,7 @@ typedef struct SrModuleCode {
 typedef enum SrModuleBindResult {
     SR_MODULE_BIND_OK = 0,
     SR_MODULE_BIND_UNSUPPORTED,           /* code->unsupported_reason is set */
-    SR_MODULE_BIND_ALREADY_BOUND,         /* one live instance per translation */
+    SR_MODULE_BIND_ALREADY_BOUND,         /* bound, and it cannot have another image now */
     SR_MODULE_BIND_BAD_BASE,              /* fixed image off its link address, or range overflow */
     SR_MODULE_BIND_OVERLAP,               /* another bound image owns part of the range */
     SR_MODULE_BIND_IMAGE_UNREADABLE,      /* the image range is not guest memory */
@@ -1721,6 +1884,30 @@ void sr_module_code_register(const SrModuleCode *code);   /* from generated sr_r
  * generated sr_register_all() while SR_EXPERIMENTAL_60HZ=1. Returns 0 when it cannot be held. */
 int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha256[32],
                                  const uint8_t *data, uint32_t size);
+/* A sparse patch of one disc file (docs/ENHANCEMENT_CONTRACT.md section 9.6.1): replacement
+ * bytes at offsets of the stock file, whose length stays. The idea of ranges over a digest-checked
+ * stock file was reported from pataport (#3392); this is the project's own implementation. */
+typedef struct {
+    uint32_t offset, size;
+    const uint8_t *bytes;
+} SrFilePatchRange;
+typedef struct {
+    const char *package_id, *file_id;
+    const char *disc_path;            /* from the disc's root: "PSP_GAME/USRDIR/..." */
+    uint32_t stock_size;
+    uint8_t stock_sha256[32];         /* the whole stock file */
+    uint8_t patched_sha256[32];       /* the whole file with the ranges laid over it */
+    const SrFilePatchRange *ranges;   /* in rising offset order, none overlapping */
+    uint32_t range_count;
+} SrFilePatch;
+/* From generated sr_register_all(). The patch is kept by address and changes nothing by itself.
+ * Returns 0, and names the reason on stderr, for one that cannot be held. */
+int sr_file_patch_register(const SrFilePatch *patch);
+/* The driver, once, after sr_register_all() and before any guest instruction. With `wanted`
+ * (files=patch, ace.h) every registered file is found on the disc image, checked against both
+ * digests and laid over the image's reads, all or none. Returns the files patched (0 with
+ * nothing registered or not wanted), or -1 after naming what failed: the run must stop. */
+int sr_file_patches_start(int wanted);
 /* An enhancement build's logic-update counter, registered while SR_EXPERIMENTAL_60HZ=1, and
  * whether that logic has stayed under 60 updates/s long enough to report (section 9.5).
  * sr_enhancement_logic_slowed() may be called from the presenter thread. */
@@ -1745,9 +1932,20 @@ void sr_timing_package_activate(const char *package_id);
  * next VBLANK deadline and then refresh the newest pad sample the guest has not read
  * (docs/ENHANCEMENT_CONTRACT.md section 11.3.9). */
 void sr_enhancement_update_begin(void);
-/* From the scheduler when a thread blocks on a VBLANK wait: the update's work is done if it is
- * the thread that passed the boundary. */
+/* From each display wait a thread reaches, before it blocks (sched_vblank_block), where it returns
+ * at once (sched_wait_vblank in the VBLANK interval, sched_wait_vblank_cb met by a callback) and
+ * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait) or rejects the
+ * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
+ * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
+/* A gated call with runs_on_press (section 9.2). The pad code calls the first when a guest read,
+ * peek or latch call is handed a button that was up in the sample handed before. The second, from
+ * generated code at the site, is nonzero when that happened since the current logic update began:
+ * a title that computes its button edges once per update shows a press in that update only, so the
+ * site makes its call in it even when the gate would skip it. Neither changes anything the guest
+ * reads. */
+void sr_enhancement_pad_press_handed(void);
+int sr_enhancement_pad_press(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
  * returns: the guest pointer `base` plus each of the `count` offsets addresses a column-major 4x4
@@ -1826,11 +2024,62 @@ void sr_module_code_sha256(const void *bytes, size_t size, char out[65]);
  * present, not whose file it is. */
 uint64_t sr_module_code_fnv1a64(const void *bytes, size_t size);
 const char *sr_module_bind_result_name(SrModuleBindResult result);
-/* Bind `code` with its image already laid out in guest memory at `base`. */
+/* Bind `code` with its image already laid out in guest memory at `base`. A relocatable module
+ * the game loads again while it is loaded binds once for each image. */
 SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
                                        SrModuleBindDetail *detail);
+/* Whether `code` can have another image now: it is not bound, or it is relocatable and
+ * SR_MODULE_SHARED_MAX leaves room for one more module loaded twice. */
+int  sr_module_code_admits_image(const SrModuleCode *code);
+/* Unbind the image bound at `base`; the module's other images stay bound. */
+void sr_module_code_unbind_at(const SrModuleCode *code, uint32_t base);
+/* The same for a module with one image: a code overlay, which never has two. */
 void sr_module_code_unbind(const SrModuleCode *code);
+/* Whether the module has an image, and the base of the one bound in the lowest slot. */
 int  sr_module_code_is_bound(const SrModuleCode *code, uint32_t *base_out);
+
+/* ---- Several images of one translation (#3974) -----------------------------
+ * A PSP loads a module that is loaded already a second time, as a new module with an image of
+ * its own. The bodies of a translation name every address of their image through one variable,
+ * *code->base, so it can name one image at a time. With one image it never changes. From the
+ * second one on it belongs to the running guest thread, as its return records do:
+ *  - whatever enters a body from outside its module names the image that holds the body's
+ *    address, and gives the caller's back when the body returns: the dispatcher's native call,
+ *    a tail drain and an import linked to a module's export. A direct call between two bodies
+ *    stays in one module, so in one image;
+ *  - sr_aot_return_boundary_stack_swap, which the scheduler calls around every switch of guest
+ *    threads, swaps the variable's value too.
+ * A run that never loads a module twice pays a test of sr_module_shared_count for each entry and
+ * thread switch, and a test of the saved pointer for each return. */
+#define SR_MODULE_SHARED_MAX 16u
+/* Modules that have had two images at once in this run. A module stays counted after it is back
+ * to one image or none, because a thread may still hold the base of an image that is gone. */
+extern uint32_t sr_module_shared_count;
+/* The first of them, or NULL. */
+const SrModuleCode *sr_module_shared_first(void);
+/* The base variables of those modules, for a guest thread that is switched out. `count` is how
+ * many there were then: a thread switched out before a module's second load ran with its first
+ * image's base. */
+typedef struct SrModuleBases {
+    uint32_t count;
+    uint32_t base[SR_MODULE_SHARED_MAX];
+} SrModuleBases;
+void sr_module_bases_swap(SrModuleBases *other);
+/* What sr_module_leave gives back; NULL when the entry changed nothing. */
+typedef struct SrModuleEntry {
+    uint32_t *base;
+    uint32_t outer;
+} SrModuleEntry;
+SrModuleEntry sr_module_enter_shared(uint32_t target);
+/* Inlined at -O0 too, the runtime's default: every dispatch passes through both. */
+static inline __attribute__((always_inline)) SrModuleEntry sr_module_enter(uint32_t target) {
+    SrModuleEntry entry = {NULL, 0u};
+    if (__builtin_expect(sr_module_shared_count != 0u, 0)) entry = sr_module_enter_shared(target);
+    return entry;
+}
+static inline __attribute__((always_inline)) void sr_module_leave(SrModuleEntry entry) {
+    if (__builtin_expect(entry.base != NULL, 0)) *entry.base = entry.outer;
+}
 /* Dispatch: the native body for pc when a bound image owns pc. *in_bound_image is set
  * whenever pc lies in a bound image, so the caller treats that image as the only
  * authority for its range even when no body exists there. */
@@ -1856,6 +2105,17 @@ void sr_module_code_non_code_register(const SrModuleNonCode *record);
 /* 1 when `pc` lies in a non-code range of a bound module, with the module's name and the link
  * address; 0 otherwise. A transfer that stops there names it (dispatch_run_interp). */
 int  sr_module_code_non_code(uint32_t pc, const char **name_out, uint32_t *link_out);
+/* The functions of a module that a --state-resume build can enter in their middle (#2172), by
+ * link address, in order. The generated sr_register_all() registers one record per module that
+ * has any, after the module itself; it lasts until sr_module_code_reset(). */
+typedef struct SrModuleResume {
+    const SrModuleCode *code;
+    const uint32_t *offsets;
+    uint32_t count;
+} SrModuleResume;
+void sr_module_code_resume_register(const SrModuleResume *record);
+/* 1 when `body` is such a function of a bound module. */
+int  sr_module_code_resumable(uint32_t body);
 /* 1 when a bound image covers pc and that image is the translation of code captures (#1933):
  * tools/code_capture.py names each such image code_capture_<load>_<fnv1a64>. */
 int  sr_module_code_capture_covers(uint32_t pc);
@@ -1912,6 +2172,14 @@ void     dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
  * call's own return boundary, as a direct call has. Returns 1 when the caller must
  * return without running its continuation (sr_aot_return_boundary_end). */
 int      dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc);
+/* The same from a state-resumable body (codegen.py --state-resume, #2172): the call's record also
+ * names the calling body and its entry $sp, and the dispatcher adds the callee once it enters a
+ * translated one, so a thread waiting under the call can be described. */
+int      dispatch_call_checked_at(CpuState *s, uint32_t target, uint32_t resume_pc,
+                                  uint32_t caller_body, uint32_t caller_sp);
+/* Such a call of a restored thread: the callee goes on from its resume point, then the rest of the
+ * dispatch and the end check. */
+int      dispatch_call_resumed(CpuState *s, uint32_t resume_pc);
 /* The interpreter's linked call (guest_interp.c): 1 when the COSIM guest lane refused an
  * import under it, or the call ended in a fatal flow, and the interpreter must return with
  * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
@@ -1977,6 +2245,13 @@ typedef struct SrAotReturnBoundary {
     uint32_t park_pc;          /*   the PC it continues at, */
     uint32_t park_sp;          /*   its entry $sp, */
     uint32_t park_kind;        /*   and which resume point that PC names (SR_RESUME_POINT_*) */
+    uint32_t tail_sp;          /* SR_BOUNDARY_TAIL: the callee's entry $sp (the call's is call_sp), */
+    uint32_t tail_chain;       /*   and the chain so far, as in SrResumeFrame */
+    uint32_t tail_restore_sp;
+    uint32_t tail_release_sp;
+    uint32_t tail_step;        /* SR_BOUNDARY_COMPUTED: the step's own chain, as in SrResumeFrame */
+    uint32_t tail_step_restore_sp;
+    uint32_t tail_step_release_sp;
 } SrAotReturnBoundary;
 
 #define SR_BOUNDARY_CALLEE 0x1u /* the dispatcher or a generated call site named the callee */
@@ -1990,6 +2265,17 @@ typedef struct SrAotReturnBoundary {
  * and handed the call's frame on (dispatch_call_continue), nor when the call was dispatched
  * again for flow its code raised: the frames below then hold what the call still owes. */
 #define SR_BOUNDARY_HOST_ENTRY 0x8u
+/* The callee is not the body the call entered but one its tail chain reached, which the call's own
+ * drain is running (sr_tail_drain_run). The four tail fields are what that drain holds. */
+#define SR_BOUNDARY_TAIL 0x10u
+/* That drain is dispatching a computed target. The callee is named once the dispatcher enters a
+ * translated body; an interpreted one, or a dispatch for flow the body raised, takes the mark back. */
+#define SR_BOUNDARY_COMPUTED 0x20u
+/* The callee is a body the interpreter runs, and not SR_BOUNDARY_CALLEE: a thread switched out in it (at an
+ * import, or at a loop's edge) has the interpreter's own frame on the host stack, which nothing describes.
+ * Only a refusal's text reads this. */
+#define SR_BOUNDARY_INTERPRETED 0x40u
+#define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2001,8 +2287,11 @@ typedef struct {
     size_t capacity;
     size_t floor;
     SrAotReturnBoundary *top;
-    size_t drains_live;        /* tail drains running a body on this fiber (sr_tail_drain_run) */
+    size_t drains_live;        /* tail drains running a body no record describes (sr_tail_drain_run) */
+    uint32_t drain_body;       /* the innermost such body, in a build with resume points */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
+    SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
+    struct SrSuspendedStack *suspended;
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.
@@ -2048,6 +2337,10 @@ uint64_t sr_aot_return_unwind_count(void);
 void sr_aot_return_boundaries_reset(void);
 void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other);
 void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack);
+/* 1 when a live call of a fiber returns into [start, end). `stack` holds the calls of one that is
+ * switched out; NULL names the running fiber. */
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end);
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope);
 int sr_aot_return_boundary_scope_end(CpuState *s,
                                      const SrAotReturnBoundaryScope *scope,
@@ -2060,8 +2353,17 @@ int sr_aot_return_boundary_capture_resume(CpuState *s, uint32_t target);
 
 /* 1 when `target` is the resume PC of a live linked call of `s` above the floor whose callee
  * entry $sp is at or below `sp`: an interpreted `jr $ra` there returns past the call the
- * interpreter runs for, to that call's caller (#2016). */
+ * interpreter runs for, to that call's caller (#2016). A restored suspended
+ * $sp also hands back for the caller to check its PC (#4937). */
 int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_t sp);
+
+/* 1 when a stack switch returns to its parent, or a callback or interrupt
+ * handler runs and `sp` is in a frame of the code it interrupted.
+ * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
+ * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
+ * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
+ * interpreter keeps none for a function the host enters or for a call it makes inline. */
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
 
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as
  * SR_AOT_RETURN_CAPTURE does for a native one, so that call's end check resolves it as it
@@ -2088,13 +2390,31 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
 #define SR_RESUME_POINT_ENTRY 1u /* parked at the body's entry yield: it runs from its first word */
 #define SR_RESUME_POINT_YIELD 2u /* parked at a loop edge's yield: it continues at the edge's target */
 #define SR_RESUME_POINT_CALL  3u /* inside a direct call: it continues when the frame above returns */
+/* Inside an import whose wait is data (sched_state_describe): the frame is the import's stub, whose
+ * whole body is the import, and pc is the import's NID. No generated code is entered for it: the
+ * runtime finishes the import (sr_resume_import) and the call below continues. */
+#define SR_RESUME_POINT_IMPORT 4u
 
 typedef struct SrResumeFrame {
     uint32_t body; /* entry address of the generated body this frame runs in */
-    uint32_t pc;   /* the resume point: the parked PC, or the return PC of the frame's live call */
+    uint32_t pc;   /* the resume point: the parked PC, the return PC of the frame's live call, or
+                    * the NID of the import the frame waits in */
     uint32_t kind; /* SR_RESUME_POINT_*; one PC can be two kinds of point with two continuations */
     uint32_t sp;   /* the body's entry $sp: the $sp of the call that entered it */
+    /* Not 0: the body was not entered by the call itself but by a tail transfer of the body before it,
+     * and the call's drain runs it. Then these hold too, else they are 0. */
+    uint32_t tail;       /* SR_RESUME_TAIL, with SR_TAIL_OWES and SR_TAIL_RELEASES of the chain so far */
+    uint32_t call_sp;    /* the $sp of the call */
+    uint32_t restore_sp; /* what the chain owes: its first restore, and the bound of its release */
+    uint32_t release_sp;
+    /* With SR_RESUME_TAIL_COMPUTED: 0 in the body the computed jump reached, else the same three of the
+     * direct transfers behind it, which that step's own dispatch drains (sr_tail_drain_segment). */
+    uint32_t step;
+    uint32_t step_restore_sp;
+    uint32_t step_release_sp;
 } SrResumeFrame;
+#define SR_RESUME_TAIL 4u
+#define SR_RESUME_TAIL_COMPUTED 8u /* the drain is in one dispatch of a computed target (dispatch_tail_step) */
 
 #define SR_RESUME_MAX_FRAMES 4096u
 
@@ -2121,14 +2441,15 @@ typedef enum SrResumeStatus {
     SR_RESUME_NO_RESUME_POINT,     /* "no-resume-point": the body has no such point */
     SR_RESUME_POINT_KIND,          /* "resume-point-kind": a call point innermost, or a park below a frame */
     SR_RESUME_BUSY,                /* "resume-busy": the fiber already holds call records or a transfer */
+    SR_RESUME_SUSPENDED_STACK,     /* "suspended-stack": a guest coroutine is waiting to resume */
 } SrResumeStatus;
 
 const char *sr_resume_status_name(SrResumeStatus status);
 
 /* The frames of the switched-out thread whose return-boundary stack is `stack` and whose call
  * records name the CpuState `s`, outermost first. Refuses unless the outermost call is a host
- * entry's own dispatch of a body, every other live call was begun by a direct call site of a
- * state-resumable body, each body is the one its call entered, no tail drain, callback or
+ * entry's own dispatch of a body, every other live call was begun by a call site of a
+ * state-resumable body, direct or dispatched to a translated body, each body is the one its call entered, no tail drain, callback or
  * captured return is live, and the innermost body named a resume point before the switch.
  * `detail` (may be NULL) names the frame that refused.
  *
@@ -2140,9 +2461,21 @@ SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const C
                                   SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
                                   char *detail, size_t detail_cap);
 
+/* The same for a thread switched out inside the import `nid`, whose stub the innermost call
+ * entered: every frame but the last is a call point, and the last is the stub's import point. The
+ * stub is checked: its first guest word is `jr $ra`, so finishing the import finishes its body.
+ * Whether the import's wait can be continued from data is the caller's question. */
+SrResumeStatus sr_resume_describe_import(const SrAotReturnBoundaryStack *stack, const CpuState *s,
+                                         uint32_t nid, SrResumeFrame *frames, uint32_t capacity,
+                                         uint32_t *count, char *detail, size_t detail_cap);
+
+/* Finishes the import `nid` a restored thread was waiting in, as its handler and sr_syscall would
+ * have after the wait. NULL (the default) refuses every import point. */
+extern void (*sr_resume_import)(CpuState *s, uint32_t nid);
+
 /* Whether this build can resume `frames`: every body registered, current and state-resumable,
- * every point one the body has, a call point in every frame but the innermost and a parked
- * point there, and each call point's callee the body of the frame above. Asks each body about
+ * every point one the body has, a call point in every frame but the innermost and a parked or an
+ * import point there, and each call point's callee the body of the frame above. Asks each body about
  * its point: the body's first statement takes the question to its switch, so no guest
  * instruction, yield point or host-stack check runs, no guest state changes, and it may be
  * called from any host context. */
@@ -2156,6 +2489,9 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
 SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frames, uint32_t count,
                                          char *detail, size_t detail_cap);
 
+/* The stop event of a RESUME_FAULT, for a caller that ends the run on such a refusal. */
+void dispatch_record_resume_fault(void);
+
 /* The generated side. A state-resumable body tests sr_resume_request at its entry and, when
  * set, takes its frame and jumps to the point's label. */
 typedef struct SrResumeEntry {
@@ -2167,11 +2503,18 @@ typedef struct SrResumeEntry {
 #define SR_RESUME_KEY(kind, pc) (((uint64_t)(kind) << 32) | (uint64_t)(uint32_t)(pc))
 extern const SrResumeFrame *sr_resume_request;
 extern size_t sr_tail_drains_live;
+extern uint32_t sr_tail_drain_body;
+/* 1 once a state-resumable body is registered: only such a build keeps what describing a thread needs
+ * beyond the ordinary call records, so any other pays one untaken branch. */
+extern int sr_resume_build;
 void sr_resume_register_body(uint32_t body, RecompFn fn);
+size_t sr_resume_body_count(void);   /* 0: the program was not translated with --state-resume */
 SrResumeEntry sr_resume_take(CpuState *s, uint32_t body);
 void sr_resume_inner(CpuState *s);
 void sr_resume_probe_hit(uint32_t kind, uint32_t callee);
 void sr_resume_no_point(CpuState *s, uint32_t body, const SrResumeEntry *entry);
+/* What a dispatched call's point reports as its callee: any body. The target was a register's. */
+#define SR_RESUME_ANY_CALLEE 1u
 /* `callee` is the body a call point's call entered, 0 at a parked point. */
 #define SR_RESUME_AT(entry, point_kind, callee) do { \
     if (__builtin_expect((entry).probe != 0u, 0)) { \
@@ -2289,6 +2632,13 @@ extern SrTailTransfer sr_tail_transfer;    /* defined in guest_interp.c */
 void sr_tail_fatal(const char *what, uint32_t target);
 /* Run every pending transfer to completion, then apply the chain's SP restore. */
 void sr_tail_drain(CpuState *s);
+/* The same for a restored thread, from the middle of one body (sr_resume_inner): `enter` goes on in it,
+ * and `chain`, `restore_sp` and `release_sp` are what the chain owed when it was entered. */
+void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                           void (*enter)(CpuState *s));
+/* The same for the direct transfers behind a computed one, inside that step's dispatch. */
+void sr_tail_segment_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                             void (*enter)(CpuState *s));
 /* Inside a computed step's dispatch: run the pending direct transfers, stopping at exception
  * flow or at the next computed transfer, which is left for the enclosing drain. */
 void sr_tail_drain_segment(CpuState *s);
@@ -2312,11 +2662,56 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
 }
 /* The bound of the release a generated body's checked $sp load from `before` to `after` makes
  * (_sp_load_check in tools/codegen.py), given the SP the body named so far, its entry SP or
- * an earlier release's bound: a load below where $sp was leaves every frame, and one at or
- * above the entry SP the frames whose restore is at or below `after` (#1935). */
+ * an earlier release's bound: a load below where $sp was, and below the entry SP, leaves every
+ * frame, and one at or above the entry SP the frames whose restore is at or below `after`
+ * (#1935). */
 static inline uint32_t sr_tail_release_bound(uint32_t named, uint32_t before, uint32_t after) {
-    if (after < before) return SR_TAIL_RELEASES_ALL;
+    if (after < before && after < named) return SR_TAIL_RELEASES_ALL;
     return after > named ? after : named;
+}
+/* The word that a sum or difference of the registers `a` and `b` set $sp from: the one nearer to
+ * `sp`, the result, since the other is the distance. */
+static inline uint32_t sr_sp_sum_from(uint32_t sp, uint32_t a, uint32_t b) {
+    const uint32_t to_a = sp - a < a - sp ? sp - a : a - sp;
+    const uint32_t to_b = sp - b < b - sp ? sp - b : b - sp;
+    return to_a <= to_b ? a : b;
+}
+/* Where a body stands after it set $sp away from its frame (#5961, #5992): the one rule of
+ * generated code (_sp_set_check in tools/codegen.py) and of the interpreter (note_sp_load).
+ *
+ * `*left` is where $sp was when the body left its frame, and 0 in it: the function then does
+ * nothing and returns 0. `entry` is its entry $sp. The write moved $sp from `before` to `after`,
+ * and `from` is the word it set $sp from, a loaded one or another register's, to which an
+ * `addiu $sp, reg, imm` or a sum (sr_sp_sum_from) adds a distance. `loaded` is 0 for a move of a
+ * register that holds no loaded word, an ordinary frame adjustment.
+ *
+ * When that move starts in, lands in or crosses the frame the body kept, from `*left` up to
+ * `entry`, the body is back in it and owes its restore as if it had never left. The frame was
+ * live all along, so no other stack, above it or below, holds those addresses. Anywhere else the
+ * body is still away, and where it stands decides which earlier restores are void: at or above
+ * `entry` those at or below $sp, and on a stack below the frame every one. A body that went up
+ * may have stayed on its own stack, as an alloca free in a piece does, and pushed a frame there
+ * since: the frame it keeps then reaches down to `before`. */
+static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
+                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
+    if (*left == 0u) return 0;
+    if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;
+    if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {
+        *left = 0u;
+        *verdict = SR_TAIL_OWES;
+        *named = entry;
+    } else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {
+        *verdict = SR_TAIL_RELEASES;
+        *named = after >= entry ? after : SR_TAIL_RELEASES_ALL;
+    }
+    return 1;
+}
+/* Whether a body that left its frame and releases the restores up to `named` may be on another
+ * stack, so that a copy of $sp it takes counts as a loaded word (#5961): on a stack below, where
+ * every restore is void, or at or above its entry $sp. One that went up and has pushed its way
+ * back below `entry` never left its own stack, since no stack above reaches down there. */
+static inline int sr_sp_may_be_away(uint32_t entry, uint32_t sp, uint32_t named) {
+    return named == SR_TAIL_RELEASES_ALL || sp >= entry;
 }
 /* A guest exit that returns with no record: `verdict` and `sp` are the body's _sp_kept and
  * _sp_named (#1935). */
@@ -2365,6 +2760,7 @@ void sr_begin_impl(CpuState *s, uint32_t pc, uint32_t op);
 void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size);
 #if PERF_AOT_INSTRUCTIONS
 #define sr_begin(s, pc, op) do { \
+    if (sr_exec_tier == SR_EXEC_TIER_AOT) sr_exec_aot_instructions++; \
     if (__builtin_expect(sr_perf_aot_active, 0)) sr_perf_aot_instruction((pc), (op)); \
     if (__builtin_expect(sr_trace_active, 0)) sr_begin_impl((s), (pc), (op)); \
 } while (0)
@@ -2431,24 +2827,27 @@ extern uint32_t g_ge_stall_addr;
 /* SIGNAL list control (ge.c): how many SIGNAL CALLs the running list may nest (the numStacks
  * its sceGeListEnQueue took), the signal function of the running list's callback (0 when it
  * has none: a callback id of -1, or one registered with a NULL signal function), and the
- * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a CALL with the call stack full
- * or a RET with it empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
+ * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a RET with the call stack
+ * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
+uint32_t ge_signal_stack_depth(void);
 extern uint32_t g_ge_signal_handler;
+typedef struct {
+    uint32_t pending;   /* PAUSE or SYNC word waiting for FINISH */
+    uint32_t after_end;
+    int finish_seen, standing;
+} GeSignalState;
+extern GeSignalState g_ge_signal_state;
 int ge_take_signal_fault(char *detail, size_t size);
-/* A SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) the run met while its list had a
- * signal callback (g_ge_signal_handler != 0): the SIGNAL's 16-bit argument, the behaviour and
- * the address of the word after the END that follows it. The run does not call the guest: it
- * queues these, up to GE_SIGNAL_DISPATCH_MAX a run, and the caller makes the calls once the run
- * has returned (hle_ge.c ge_list_run). A HANDLER_SUSPEND, or the dispatch that fills the queue,
- * stops the run at the word after its END, as a stall does; the run resumes there. */
-enum { GE_SIGNAL_DISPATCH_MAX = 8 };
+/* The caller dispatches the SIGNAL after the run returns. For PAUSE, after_end
+ * follows the FINISH pair and the list pauses even without a handler. */
+enum { GE_SIGNAL_DISPATCH_MAX = 1, GE_SIGNAL_BEFORE_FINISH = 2 };
 typedef struct {
     uint32_t id, behaviour, after_end;
 } GeSignalDispatch;
 /* Move the dispatches the last run queued into out[] (at most `max`) and return how many;
- * *suspended is 1 when the run stopped after one of them rather than at a stall or its END. */
+ * *suspended is nonzero for an interrupt stop, GE_SIGNAL_BEFORE_FINISH at FINISH. */
 unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended);
 /* Diagnostic counters the watchdog and statistics reports print (hle.c). The GE ones
  * are kept by ge.c, the MPEG ones by mpeg.c. */
@@ -2464,10 +2863,24 @@ extern unsigned long g_ge_pixels;
 extern unsigned long g_tex_samples, g_tex_nonzero;
 extern unsigned long g_mpeg_put, g_mpeg_getavc, g_mpeg_avcdec, g_mpeg_nodata;
 uint32_t ge_framebuffer(void);
-/* Last word written for GE command `cmd` (0..0xFF). Callers validate the index first
- * (sceGeGetCmd returns SCE_KERNEL_ERROR_INVALID_VALUE); an out-of-range index yields 0,
- * which is indistinguishable from a stored GE_NOP word. */
+/* The 24 data bits last written for GE command `cmd` (0..0xFF); sceGeGetCmd adds the command byte.
+ * Callers validate the index first (sceGeGetCmd returns 0x80000102); an out-of-range index yields
+ * 0, which is indistinguishable from stored data of 0. */
 uint32_t ge_get_cmd(uint32_t cmd);
+/* The matrix sceGeGetMtx names by `type` (PSPSDK pspge.h PspMatrixType: bones 0 to 7, then these)
+ * as 24-bit float words. Returns the number of words, 12 or 16, or 0 for a type that names none. */
+enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
+uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
+
+/* One run per process. The driver can exit and installs process exit handlers. */
+typedef struct SrRuntimeArgs {
+    int argc;
+    char **argv;
+    size_t stack_required;  /* deepest native guest chain in bytes, before unwind space */
+} SrRuntimeArgs;
+int sr_runtime_run(const SrRuntimeArgs *args);
+
+#define SR_DISPATCH_STACK_SAFETY_MARGIN ((size_t)128u << 10)
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
@@ -2479,7 +2892,8 @@ uint32_t ge_get_cmd(uint32_t cmd);
 /* Window caption for the running game: "<SR_APP_TITLE> - <game title>". The launcher hands the
  * title of the user's own disc (PARAM.SFO TITLE) to the runtime in SR_GAME_TITLE; these turn it
  * into a safe caption. No game names live here: with no title, or one that sanitises to nothing,
- * the caption is the plain SR_APP_TITLE. */
+ * the caption is the plain SR_APP_TITLE. Read SR_GAME_TITLE with sr_window_title_from_env: on Windows
+ * the narrow getenv gives the PC's code page, whose bytes sr_window_title_sanitize drops (#5636). */
 #define SR_WINDOW_TITLE_APP SR_APP_TITLE
 #define SR_WINDOW_TITLE_GAME_MAX 96   /* bytes of game title kept, on a character boundary */
 #define SR_WINDOW_TITLE_CAP (sizeof(SR_WINDOW_TITLE_APP) + 3 + SR_WINDOW_TITLE_GAME_MAX + 1)
@@ -2503,6 +2917,10 @@ static inline size_t sr_window_title_utf8_len(const unsigned char *s) {
     }
     return 0;
 }
+
+/* One environment value as UTF-8, on Windows from the wide environment (src/rt/hle.c). 1 with *value_out
+ * the caller's to free, or NULL when the name is unset; 0 with NULL when it cannot be read. */
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
 
 /* Copy the printable, valid-UTF-8 part of `raw` into out (capacity cap, always terminated): control
  * characters (C0, DEL, C1) and malformed bytes are dropped, whitespace runs collapse to one space,
@@ -2530,6 +2948,17 @@ static inline size_t sr_window_title_sanitize(const char *raw, char *out, size_t
         p += len;
     }
     out[n] = '\0';
+    return n;
+}
+
+/* The launcher's SR_GAME_TITLE as sr_window_title_sanitize leaves it: empty when unset or unreadable.
+ * Returns the byte length. */
+static inline size_t sr_window_title_from_env(char *out, size_t cap) {
+    char *raw = NULL;
+    int present = 0;
+    (void)sr_utf8_env_alloc(L"SR_GAME_TITLE", &raw, &present);
+    size_t n = sr_window_title_sanitize(raw, out, cap);
+    free(raw);
     return n;
 }
 
@@ -2623,12 +3052,47 @@ void     gui_init(const char *title);
  * to open or it is open; 0 when the named channel cannot be used. It opens no network connection. */
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
+/* 1 when gui_init refused the display the game window would open on: it offers no picture mode
+ * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
+ * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
+int      gui_display_refused(void);
+/* 1 when no presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+ * #5083). gui_init named the stop (WINDOW_UNAVAILABLE and its stop event); the driver then ends
+ * the run before the game starts. */
+int      gui_window_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
  * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
  * on first use. */
 int      gui_dialog_host(void);
+/* A short message from the runtime itself, for the person at the window: `head` (a caption)
+ * over `text` (one or two sentences), in the top-right toast the player's own messages use, for
+ * 3 s from its first shown picture. For a refusal the game is told about with a PSP error (a refused save, a protected disc
+ * file that could not be read; #4850, #4948, #4939); the caller's own log line stays the record.
+ * Any thread may call it. The SDL3/Vulkan presenter shows it, making the in-game UI on first use;
+ * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
+ * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
+void     gui_toast(const char *head, const char *text);
+/* Reads the mods SR_MODS names and says why one is not used (hle_io.c, iso_mods.c). Called once,
+ * after gui_init and before the game's first instruction. */
+#define SR_MODS_OFF_HEAD "Mods are off"
+void     sr_mods_start(void);
+/* 1 while this game's ad hoc session is connected to Online play or Local play: `what`, something
+ * that would change the game, must not be switched on then (#5841). The refusal is logged by that
+ * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
+int      sr_net_refuses_during_session(const char *what);
+/* 1 while the game is in a room of Online play or Local play, from the moment it asks for one until
+ * it leaves or the lobby is lost: the others would wait for a game that stops (#5853). 0 for a game
+ * that only looks for rooms, and for an ad hoc group with neither feature on. */
+int      sr_net_in_room(void);
+/* 1 once no room can follow the last one: the online session is over, or its lobby is lost. 0 in a
+ * room and between two: a game leaves the lobby's group for the match's by itself, and the others wait
+ * for it there. */
+int      sr_net_rooms_over(void);
+/* While the game is paused (SrPauseHost.paused_pass): ends its online play when Go offline or Online
+ * play was turned to that in the launcher. The game hears of it when it goes on. */
+void     sr_net_paused_look(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2645,6 +3109,11 @@ void     gui_ace_vblank(uint32_t vcount);        /* Ace Mode's smooth motion: a 
 void     sr_display_note_gpu_present(void);
 /* Returns 1 only when the selected presenter accepted the validated frame. */
 int      gui_present(uint32_t fbaddr, int fmt, uint32_t stride);
+/* Shows the current picture again, when the window does not show a system dialog as it stands. It is no
+ * frame of the title's: it takes no output slot, adds no pacing sleep, and reaches neither the
+ * frame counts, the acceptance count, a capture nor the recording. Returns 1 when the window took
+ * it, 0 when it is to be tried again. Only the SDL3/Vulkan window draws dialogs. */
+int      gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride);
 void     gui_pump(void);                         /* service the window's pending events */
 int      gui_headless_acceptance_requested(void);
 int      gui_headless_acceptance_ready(void);
@@ -2662,6 +3131,9 @@ int      gui_stop_requested(void);
 /* 1 once the person asked to quit, whether or not the stop is due yet: a run the scheduler hands
  * back after that (a LoadExec from the guest's exit callback) is not continued. */
 int      gui_quit_requested(void);
+/* How often the window's graphics device was lost in this run (#5857), and the last loss in words
+ * ("" before the first), for the crash report. */
+unsigned gui_graphics_losses(const char **last);
 /* Releases the presenter, the SR_PERF summary first; idempotent. The driver calls it once the
  * scheduler returns, and gui_init registers it with atexit for a run that ends otherwise. */
 void     gui_shutdown(void);
@@ -2689,14 +3161,32 @@ typedef enum {
     SR_PAUSE_REFUSED_AUTOMATION,
     SR_PAUSE_REFUSED_KEYBOARD,
     SR_PAUSE_REFUSED_DIALOG,      /* the message dialog or the save list is open in the window */
-    SR_PAUSE_REFUSED_STOPPING
+    SR_PAUSE_REFUSED_STOPPING,
+    SR_PAUSE_MENU_OVER_GAME       /* no pause: the menu opened and the game goes on (game_goes_on) */
 } SrPauseVerdict;
 typedef enum {
     SR_PAUSE_SRC_USER = 1,
     SR_PAUSE_SRC_PAD_LOST,
     SR_PAUSE_SRC_SCRIPT,
-    SR_PAUSE_SRC_BACKGROUND
+    SR_PAUSE_SRC_BACKGROUND,
+    SR_PAUSE_SRC_FOCUS_LOST       /* the player went to another window (SR_PAUSE_IN_BACKGROUND) */
 } SrPauseSource;
+/* An interval of host time, [start_ns, end_ns), the app was away (SrPauseHost.take_away_periods). */
+typedef struct SrAwayPeriod {
+    uint64_t start_ns;
+    uint64_t end_ns;
+} SrAwayPeriod;
+/* One game picture, in host time (SDL_GetTicksNS): handed over for the screen, and shown on it. */
+typedef struct SrShown {
+    uint64_t queued_ns;
+    uint64_t shown_ns;
+} SrShown;
+/* The screen the window's pictures reach (SrPauseHost.take_shown). */
+typedef struct SrScreen {
+    uint64_t period_ns;   /* the refresh period its mode names; 0: no screen to pace by */
+    uint32_t epoch;       /* changes with the screen, its mode and the swapchain */
+    uint32_t room;        /* how many pictures can wait for it; one more is dropped. 0: not known */
+} SrScreen;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
     void (*audio_leave)(void);
@@ -2707,8 +3197,58 @@ typedef struct SrPauseHost {
     void (*enter)(void);
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
+    /* The app can be away with or without a menu. Drain events while away and
+     * once before releasing the menu's input claim, then recheck the state.
+     * backgrounded() must turn 0 when the app is closed while away: no return
+     * comes then, and the hold ends only with it (#5929). */
+    int (*backgrounded)(void);
+    void (*drain)(void);
+    /* Moves the finished away periods into out[0..cap) and returns how many (each reported
+     * once), whether or not backgrounded() showed them in between; the scheduler drops one
+     * reported while a pause is open, which covers it. A period is [start_ns, end_ns) on the
+     * host monotonic clock the scheduler reads (SDL_GetTicksNS with SDL3, CLOCK_MONOTONIC or the
+     * performance counter without). One that a single poll took never begins before the end of the
+     * poll before it, because the game ran until then. A trip over two polls is reported by the
+     * second and begins at the edge the first one took. The scheduler excludes the union of these
+     * intervals and of every held pump (#4335) from guest time, so a period that overlaps a hold is
+     * counted once (#4515), and nothing before its last read of the clock (sched.c). */
+    unsigned (*take_away_periods)(SrAwayPeriod *out, unsigned cap);
+    /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
+     * output device where it is, from inside the held pump, and audio_release restarts it once
+     * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
+     * not; release is called only after a hold that stopped it, and a failed restart is tried once
+     * more. Neither touches the queued audio or any guest state. Both or neither: a host that
+     * supplies only one gets neither called. */
+    int (*audio_hold)(void);
+    int (*audio_release)(void);
+    /* The menu over a running game (#5853). While game_goes_on answers 1, a person's request and a
+     * lost controller stop nothing: menu_open shows the menu instead (1 when it is open, 0 when it
+     * cannot be shown, which refuses the request), and guest time, sound and the network go on.
+     * menu_frame then follows each of the scheduler's window pumps, about 60 a second while the
+     * game runs, tracking room changes even with the menu closed. All three or none. An app in the
+     * background and a scripted pause still stop the game. */
+    int (*game_goes_on)(void);
+    int (*menu_open)(SrPauseSource source);
+    void (*menu_frame)(void);
+    /* 1 while another room is possible: a pause the player going to
+     * another window asked for just before it (SR_PAUSE_SRC_FOCUS_LOST, #5865) is then dropped,
+     * without a menu. NULL: never. */
+    int (*online_session)(void);
+    /* Called on each pass of the pause loop, before its frame or while away: what must go on
+     * although the guest stands still. It must not run guest code or wake a guest thread. */
+    void (*paused_pass)(void);
+    /* The pace of an Enhanced or Ace run on a 60 Hz screen (#5856, sched.c pace_follow_screen).
+     * take_shown fills *screen and moves the game pictures shown on it since the last call into
+     * out[0..cap), oldest first; it returns how many. audio_rate has the output play `rate` times
+     * as fast, so that the sound keeps up with guest time. */
+    unsigned (*take_shown)(SrShown *out, unsigned cap, SrScreen *screen);
+    void (*audio_rate)(double rate);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
+/* Called on every turn of an open pause, the app in the background included; NULL when nothing
+ * needs it. An online ad hoc session keeps its connections with it (hle_network.c, #5661). It runs
+ * no guest code and leaves guest memory and the clock alone. */
+extern void (*sr_sched_pause_keep_alive)(void);
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
  * SDL3/Vulkan window can draw the overlay; only then does the driver install enter, frame
  * and leave. busy_reason applies to every presenter. */
@@ -2717,6 +3257,10 @@ int          gui_pause_busy_reason(void);
 void         gui_pause_enter(void);
 SrPauseFrame gui_pause_frame(void);
 void         gui_pause_leave(void);
+/* The same menu over a running game (SrPauseHost.menu_open and menu_frame).
+ * menu_frame asks for a pause after sr_net_rooms_over stays true for two seconds. */
+int          gui_running_menu_open(SrPauseSource source);
+void         gui_running_menu_frame(void);
 /* A player quit request notifies the guest's registered exit callback (src/rt/hle.c, #1392).
  * sr_exit_request_quit returns 1 while the guest has its bounded window to call
  * sceKernelExitGame, 0 when the player should exit now; sr_exit_request_expired is 1 once that
@@ -2726,6 +3270,10 @@ void         gui_pause_leave(void);
 int      sr_exit_request_quit(void);
 int      sr_exit_request_expired(void);
 int      sr_exit_request_stop_due(void);
+/* 1 while the game has an ad hoc session open over Online play or Local play, in a room, between
+ * two or hosting one: a pause would keep the others waiting or log this player out
+ * (src/rt/hle_network.c). */
+int      sr_hle_net_online_session(void);
 SrPauseVerdict sched_pause_request(SrPauseSource source);
 int      sched_pause_active(void);
 /* The source of the pause requested or open now (the presenter opens on the controller
@@ -2733,7 +3281,14 @@ int      sched_pause_active(void);
 SrPauseSource sched_pause_source(void);
 int      sched_pause_pending(void);
 uint64_t sched_pause_total_ns(void);
-uint64_t sched_pause_count(void);                  /* pauses that have ended */
+uint64_t sched_pause_count(void);                  /* pauses that have ended, window holds included */
+/* Host event pumps (#4335): every call that pumps the window's events is bracketed by enter and
+ * leave. held is called from inside a pump when the window system reports it holds the thread.
+ * Guest pause accounting then runs from the outermost pump's entry to its return; audio can only
+ * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time. */
+void     sched_host_pump_enter(void);
+void     sched_host_pump_held(void);
+void     sched_host_pump_leave(void);
 uint32_t sr_display_vcount(void);
 
 typedef uint32_t (*HleFn)(CpuState *s);
@@ -2769,6 +3324,9 @@ extern uint32_t sr_last_nid;
  * import. The flight recorder's thread snapshot reads it at each block. */
 extern uint32_t sr_import_nid;
 extern int sr_import_active;
+/* The recorded service call the running thread is inside (flight_recorder.h SrServiceCall), scoped
+ * and swapped as the pair above is; its id is 0 outside one and while the service class is off. */
+extern SrServiceCall sr_service_call;
 
 /* Late-import resolution contract (src/rt/hle.c, Track B). Runtime-loaded PRX exports are
  * published by module load through sr_hle_register_late_import(); dispatch() queries
@@ -2857,11 +3415,14 @@ int sr_vblank_quantum_due(void);
 int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
- * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
- * host audio device is given no audio. It is off during the pause, and it never runs in an
- * Authentic run or under the deterministic or turbo clocks: there the keys change nothing and
- * pacing is as before. The scheduler applies a change at its next VBLANK. */
-#define SCHED_FAST_FORWARD_SPEED 3u
+ * VBLANKs and timed waits run at the chosen multiple of the host clock's rate, and the
+ * host audio device is given no audio. It is off during the pause and in an online room
+ * (ace_online_room, ace.h), and it never runs in an Authentic run or under the deterministic or
+ * turbo clocks: there the keys change nothing and pacing is as before. The scheduler applies a
+ * change at its next VBLANK. */
+#define SCHED_FAST_FORWARD_SPEED 3u   /* the default; SR_FAST_FORWARD_SPEED chooses MIN to MAX */
+#define SCHED_FAST_FORWARD_MIN 2u
+#define SCHED_FAST_FORWARD_MAX 8u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);
 /* The speed guest time runs at: 1, or the fast-forward speed. */
@@ -2887,6 +3448,15 @@ void sr_profile_dump(void);
  * SR_PROFILE_DUMP_VBLANKS dumps call sr_profile_dump. */
 void sr_profile_dump_final(void);
 void sr_profile_block(uint32_t target_pc);
+/* The blocks entered most often since SR_PROFILE turned the counts on, most first (equal counts by
+ * address), for the pause menu's Profile page (#314). Writes up to `max` and returns how many;
+ * *total gets the entries of every counted block. 0, and a total of 0, with profiling off. Reads
+ * the whole table: call it on the scheduler thread while the guest is stopped. */
+typedef struct SrProfBlock {
+    uint32_t pc;
+    uint64_t count;
+} SrProfBlock;
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total);
 /* Test accessors: defined only in SR_PROFILER_SELFTEST builds (recomp.c), but
  * declared unconditionally so no translation unit ever sees an implicit
  * declaration under any flag combination. */
@@ -2902,7 +3472,8 @@ uint64_t sr_profile_test_lookup_drops(void);
 
 /* The preemption point alone, with no SR_PROFILE block count: for a site whose pc is not a
  * block entry, such as the dispatch core, where s->pc is the last return or yield point and
- * the entered body's own entry SR_YIELD counts the block. */
+ * the entered body's own entry SR_YIELD counts the block, and for the interpreter's loop edges,
+ * which run no generated block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
         if (sr_slice_tick()) { \
@@ -2969,6 +3540,7 @@ size_t sr_host_data_entry_count(void);      /* valid after READY */
 
 void     sched_init(CpuState *cpu);                 /* CpuState the running thread reads/writes */
 void     sched_preempt_timer_start(void);          /* paced runs: a stronger due thread preempts at once; asks for high host priority (#1296) */
+void     sched_preempt_timer_stop(void);           /* ends and joins its host thread; harmless without one. A start after a stop brings no timer back. */
 int      sched_reset_for_loadexec(void);            /* retire the old guest threads after scheduler return */
 void     sched_set_guest_process_gp(uint32_t gp);    /* seed the replacement program's initial $gp */
 /* The module-start thread sched_run creates: priority, stack size (0 = the 256 KiB default),
@@ -2997,6 +3569,10 @@ int      sched_thread_set_gp(uint32_t uid, uint32_t gp);
 int      sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid);
 typedef void (*SrSchedThreadExitHook)(uint32_t uid);
 void     sched_set_thread_exit_hook(SrSchedThreadExitHook hook);
+/* Called when a timed object wait expires, with the object's uid, before any thread runs: a
+ * thread queued behind the expired one may be served now. It readies threads, never switches. */
+typedef void (*SrSchedWaitExpiredHook)(uint32_t object);
+void     sched_set_wait_expired_hook(SrSchedWaitExpiredHook hook);
 /* Watchdog thread-dump detail: hle.c names the kernel object an object wait is on (returns
  * 0 when no object has the uid) and the NID of an import; sr_syscall reports each import's
  * return on the current thread. */
@@ -3016,11 +3592,19 @@ void     sched_set_ge_timing_hooks(SrSchedGeNextDeadline next_deadline, SrSchedG
  * called. */
 void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
 /* VTimer handlers (hle.c): the earliest guest-time deadline of a running VTimer with a
- * handler (UINT64_MAX when none), and the interrupt-service step that runs the most overdue
- * handler once.  With no hooks registered the scheduler behaves as before. */
+ * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
+ * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
+ * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
+#define SR_SCHED_VTIMER_DUE_MAX 64u
+typedef struct {
+    uint64_t deadline;
+    uint32_t uid;
+} SrSchedVtimerDue;
 typedef uint64_t (*SrSchedVtimerNextDeadline)(void);
-typedef void (*SrSchedVtimerServiceOne)(void);
+typedef unsigned (*SrSchedVtimerListDue)(SrSchedVtimerDue *out, unsigned max);
+typedef void (*SrSchedVtimerServiceOne)(uint32_t uid);
 void     sched_set_vtimer_hooks(SrSchedVtimerNextDeadline next_deadline,
+                                SrSchedVtimerListDue list_due,
                                 SrSchedVtimerServiceOne service_one);
 /* hle.c's user-partition overlap test: sched.c refuses a thread stack range it reports. */
 typedef int (*SrSchedStackRangeRefusal)(uint32_t base, uint32_t end);
@@ -3067,6 +3651,9 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+/* Asked inside sr_vblank_tick: whether another VBLANK of the same catch-up follows before any
+ * guest thread runs (#5637). */
+int      sched_vblank_more_owed(void);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
 /* Exact software scanout observation within the current VBLANK service batch. */
 int      sched_scanout_batch_clean(void);
@@ -3080,8 +3667,14 @@ void     sched_scanout_invalidate(void);
 uint32_t sr_ctrl_live_buttons(void);
 /* The guest VBLANK count (hle.c) and the host audio backend's statistics dump. */
 uint32_t sr_audio_vbl(void);
+int      sr_audio_init(void);
+int      sr_audio_queued(int ch);
+int      sr_audio_host_pull_frames(void);
+/* Host refill window in 44100 Hz mixer frames. Zero restores the display-period default. */
+void     sr_audio_set_latency_frames(uint16_t frames);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
+void     sr_audio_cleanup(void);                   /* close the host device even on an immediate exit */
 int      sched_guest_thread_running(void);
 void     sched_request_guest_reset(void);
 void     sched_exit_current(int32_t status);        /* non-delete exit; normalize signed-negative status */
@@ -3095,6 +3688,7 @@ int      sched_interrupts_enabled(void);
 uint32_t sched_suspend_dispatch(void);              /* sceKernelSuspendDispatchThread */
 uint32_t sched_resume_dispatch(uint32_t state);     /* sceKernelResumeDispatchThread */
 int      sched_dispatch_enabled(void);
+int      sched_current_suspended_dispatch(void);    /* 1 when dispatch is off and the running thread turned it off */
 /* State-only query: interrupts enabled AND dispatch enabled. Carries no policy --
  * each blocking handler asks it at its own point, after its own validation. See the
  * definition in sched.c for why a universal pre-handler gate is ruled out. */
@@ -3126,16 +3720,19 @@ void     sched_block_on(uint32_t obj);              /* block current thread unti
  * the scheduler until it is done, so the other threads run meanwhile. usable is true only in a
  * paced run, on a guest thread that may wait; otherwise the caller makes its call itself. run
  * must not touch guest state. The submitter finishes a done item; if its thread ends first the
- * item is abandoned, and drop (may be NULL) releases ctx once the call has returned. */
+ * item is abandoned, and drop (may be NULL) releases ctx once the call has returned or
+ * been cancelled at shutdown. A cancelled item has no result and may only be abandoned. */
 typedef struct SrHostWork SrHostWork;
 typedef void (*SrHostWorkFn)(void *ctx);
 int      sched_host_work_usable(void);
+void     sched_host_work_stop(void);                /* join after the current call and cancel queued calls; on the worker: only cancel */
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx);   /* NULL: make the call yourself */
 int      sched_host_work_done(SrHostWork *work);
 uint64_t sched_host_work_finish(SrHostWork *work);    /* after done: releases the item, not ctx; the host ns run took */
 void     sched_host_work_abandon(SrHostWork *work);   /* the waiting thread ended */
 void     sched_wait_vblank_start(void);             /* sceDisplayWaitVblankStart: always block to the next vblank start edge */
 int      sched_wait_vblank(void);                   /* sceDisplayWaitVblank: 1 if already inside the vblank interval (no block), else blocks and returns 0 */
+int      sched_wait_vblank_periods(uint32_t periods, int callbacks); /* sceDisplayWaitVblankStartMulti[CB]: `periods` after the thread's last vblank wait, at least one; -1 without a current thread */
 int      sched_wait_vblank_cb(int wait_start);       /* callback-aware display wait; wait_start selects WaitVblankStart semantics */
 int      sched_block_on_timeout(uint32_t obj, uint32_t usec);  /* returns 1 if timed out */
 void     sched_wake(uint32_t obj);                  /* ready all threads blocked on obj */
@@ -3143,6 +3740,7 @@ void     sched_wake_with_result(uint32_t obj, uint32_t result); /* sched_wake + 
 int      sched_take_wake_result(uint32_t *result_out); /* 1 + code when a wake result is pending, else 0 */
 int      sched_count_waiters(uint32_t obj);         /* threads currently blocked on obj */
 int      sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t result);
+int      sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result);
 int      sched_wake_one_object_waiter(uint32_t obj, uint32_t thread_uid); /* ready single thread blocked on obj */
 /* Device transfer channel (#303): begin starts the current thread's transfer of
  * duration_us guest microseconds (0 when another thread holds the channel, waiters are
@@ -3172,10 +3770,15 @@ int      sched_wait_notify(SrWaitHandle handle); /* notification, not an object 
 int      sched_wait_complete(SrWaitHandle handle, uint32_t result); /* exact invocation, including callback parents */
 SrWaitHandle sched_wait_begin_join(uint32_t target, uint64_t deadline, int callback_enabled);
 int      sched_wait_take_result(SrWaitHandle handle, uint32_t *result);
+uint32_t sched_wait_time_left(SrWaitHandle handle); /* at the end of the last block */
+int      sched_thread_waits_cb_join(uint32_t uid);
 int      sched_wait_finish(SrWaitHandle handle); /* returns notifications; caller owns preemption */
 void     sched_wait_cancel_object(uint32_t object, uint32_t result);
 void     sched_set_current_wait_kind(int kind); /* latch Refer waitType before blocking */
 int      sched_is_intr_context(void);               /* 1 if running in interrupt context, 0 otherwise */
+typedef struct { int cur, servicing; } SrSchedHandlerFrame;
+SrSchedHandlerFrame sched_interrupt_handler_enter(void); /* run a guest handler as an interrupt episode... */
+void     sched_interrupt_handler_leave(SrSchedHandlerFrame frame); /* ...and back; the caller owns preemption */
 int      sched_servicing_interrupts(void);          /* 1 inside an interrupt episode (handlers run with the CPU's interrupts off on a PSP) */
 void     sr_hle_release_thread_resources(uint32_t thread_uid); /* release HLE resources on thread teardown */
 /* Wait-object ids shared between hle.c (wait side) and sched.c (thread-dump side). */
@@ -3195,6 +3798,7 @@ void     sched_vtime_refresh(void);
 uint32_t sched_display_current_hcount(void);
 uint32_t sched_display_accumulated_hcount(void);
 int      sched_display_is_vblank(void);
+int      sched_display_is_vsync(void);
 /* Advance guest-visible VCOUNT by the number of elapsed display periods the
  * scheduler source just latched.  This is display-period accounting, deliberately
  * separate from deliver_vblank()/sr_vblank_tick(), which runs once per serviced
@@ -3223,6 +3827,9 @@ static inline int sr_vcount_window_crossed(uint32_t vcount, uint32_t period,
 }
 void     sched_set_current_cb_wait(int cb_wait);    /* mark running thread as callback-waiting */
 void     sched_wake_callbacks(uint32_t thread_uid); /* wake thread waiting in CB-wait */
+void     sched_current_callback_enter(void);         /* the running thread starts a callback body */
+void     sched_current_callback_leave(void);         /* ... and returned from it */
+int      sched_current_in_callback(void);            /* 1 while the running thread is inside one */
 uint32_t sched_thread_sleep(void);                  /* sceKernelSleepThread (wakeup-count); 0 or a release result */
 uint32_t sched_thread_sleep_cb(void);               /* sceKernelSleepThreadCB (wakeup-count); 0 or a release result */
 uint32_t sched_thread_wakeup(uint32_t uid);         /* sceKernelWakeupThread (banks if not asleep) */
@@ -3232,7 +3839,8 @@ uint32_t sched_terminate_thread(uint32_t uid);      /* sceKernelTerminateThread 
 uint32_t sched_suspend_thread(uint32_t uid);        /* sceKernelSuspendThread */
 uint32_t sched_resume_thread(uint32_t uid);         /* sceKernelResumeThread */
 uint32_t sched_rotate_thread_ready_queue(int priority); /* sceKernelRotateThreadReadyQueue; 0 = caller's priority */
-uint32_t sched_alarm_set(uint32_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
+uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]);
+uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
 uint32_t sched_alarm_cancel(uint32_t uid);          /* sceKernelCancelAlarm; 0 or UNKNOWN_ALMID */
 uint32_t sched_delete_thread(uint32_t uid);          /* sceKernelDeleteThread object removal */
 int      sched_thread_cancel_wakeup(uint32_t uid);  /* sceKernelCancelWakeupThread; uid 0=current */
@@ -3320,12 +3928,14 @@ typedef void (*SrUidVisitor)(uint32_t uid, void *ctx);
 int      sched_visit_threadman_ids(int tmid, SrUidVisitor visit, void *ctx);
 uint32_t sched_thread_exit_status(uint32_t uid);
 uint32_t sched_thread_stack_free_size(uint32_t uid);  /* sceKernelGetThreadStackFreeSize */
+int      sched_extend_stack(uint32_t size, uint32_t *sp_out);  /* 1; 0 no memory; -1 too deep */
+void     sched_end_stack_extension(void);
 /* The calling thread's user-visible stack range (sceKernelCheckThreadStack); 0 with no thread. */
 int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out);
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most
  * SR_SCHED_ARENA_HIGH_BLOCK_MAX are live at once (hle_internal.h HLE_MAX_PARTITION_BLOCKS); the
  * arena's free-range table is sized from it. */
-#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
+#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 4096
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
 /* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
 int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,

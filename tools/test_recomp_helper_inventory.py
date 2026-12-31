@@ -417,8 +417,8 @@ class RepositoryInventoryTests(unittest.TestCase):
         self.assertTrue(by_name["sr_lwl"]["emitter_direct"])
         self.assertEqual(by_name["sched_init"]["defined_in"], ["src/rt/sched.c"])
         self.assertEqual(by_name["sched_init"]["reach"], "production-runtime-only")
-        self.assertEqual(by_name["SDL_GetTicksNS"]["defined_in"], [])
-        self.assertEqual(by_name["SDL_GetTicksNS"]["home_class"], rhi.DECLARED_ONLY)
+        self.assertEqual(by_name["SR_HOST_CLOCK"]["defined_in"], [])
+        self.assertEqual(by_name["SR_HOST_CLOCK"]["home_class"], rhi.DECLARED_ONLY)
         self.assertEqual(by_name["sr_nan_trap_dump_context"]["reach"], "address-only")
 
     def test_helpers_a_generated_vfpu_body_calls_are_emitter_reached(self) -> None:
@@ -428,7 +428,7 @@ class RepositoryInventoryTests(unittest.TestCase):
 
         by_name = {r["name"]: r for r in self.inv["helpers"]}
         # vadd.q, vsub.q, vdiv.q, vmul.q, vdot.q, vcrsp.t, vqmul.q
-        words = (0x60008080, 0x60808080, 0x63808080, 0x64008080, 0x64808080, 0xF2808000, 0xF2808080)
+        words = (0x60008080, 0x60808080, 0x63808080, 0x64008080, 0x64808080, 0xF2848008, 0xF2808080)
         called: set[str] = set()
         for word in words:
             body, _, _ = codegen.vfpu_effect(0x08900000, word)
