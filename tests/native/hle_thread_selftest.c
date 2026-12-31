@@ -109460,7 +109460,7 @@ static int aot_spawn_self(const char *self, const char *mode) {
  * thread, before the finalizers and _Exit. The child joins through sched_preempt_timer_start and
  * stops with RUN_END_MMCSS_LEFT; the harness presenter's release, which the run end makes after the
  * leave, ends it with RUN_END_MMCSS_STAYED instead when the revert has not run by then. */
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS && !defined(NK_SCHED_HOST_HEADER)
 enum { RUN_END_MMCSS_LEFT = 93, RUN_END_MMCSS_STAYED = 94, RUN_END_MMCSS_NO_JOIN = 95 };
 static int s_run_end_mmcss_child;
 static int s_run_end_mmcss_token;
