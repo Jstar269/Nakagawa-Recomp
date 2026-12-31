@@ -188,7 +188,7 @@ static uint32_t h_CtrlGetSamplingCycle(CpuState *s) {
  * CORROBORATIVE_ONLY: PPSSPP Core/HLE/sceCtrl.cpp __CtrlReadBuffer() returns
  * SCE_KERNEL_ERROR_INVALID_SIZE for nBufs > NUM_CTRL_BUFFERS. Not measured here. */
 #define SCE_CTRL_ERROR_INVALID_SIZE 0x80000104u
-static CtrlSample s_ctrl_ring[CTRL_RING] = { [0 ... CTRL_RING-1] = { 0, 0, 128, 128, 0 } };
+static CtrlSample s_ctrl_ring[CTRL_RING] = { [0 ... CTRL_RING-1] = { 0, 0, 128, 128, 0, 0 } };
 static int s_ctrl_w = 1, s_ctrl_r = 0;   /* start with one sample available */
 /* The latch cursor is independent of the ReadBuffer cursor s_ctrl_r: sceCtrlReadLatch reports the
  * transitions between the sampling cycles since its previous read, so it keeps the button state it
@@ -199,7 +199,7 @@ static uint32_t s_latch_seen_count = 0u;
 
 /* The input the next sample carries: buttons, stick and scripted-input id, latched once per
  * VBLANK by sr_ctrl_sample() (the host's input is polled once per frame). */
-CtrlSample s_ctrl_live = { 0, 0, 128, 128, 0 };
+CtrlSample s_ctrl_live = { 0, 0, 128, 128, 0, 0 };
 uint32_t sr_ctrl_live_buttons(void) { return s_ctrl_live.btn; }
 /* Sampling cycle (#1390): with cycle 0 the controller is sampled once per VBLANK. With a cycle
  * of 5555 to 20000 us it is sampled every `cycle` microseconds of guest time instead, and a
@@ -401,6 +401,11 @@ void hle_ctrl_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_latch_prev_btn);
     SR_STATE_FIELD(io, s_latch_seen_count);
     SR_STATE_FIELD(io, s_ctrl_live);
+    /* The two bytes after the stick used to be compiler padding in CTRL. */
+    if (io->loading && !io->failed) {
+        for (int i = 0; i < CTRL_RING; ++i) s_ctrl_ring[i].reserved = 0;
+        s_ctrl_live.reserved = 0;
+    }
     SR_STATE_FIELD(io, s_ctrl_cycle_next_us);
     SR_STATE_FIELD(io, s_ctrl_live_taps);
     SR_STATE_FIELD(io, s_ctrl_live_keyboard);
@@ -624,14 +629,14 @@ static uint32_t h_CtrlPeekLatch(CpuState *s) { (void)s; return ctrl_latch_comput
 /* Test-build-only: push one sampling cycle with the given button field, as sr_ctrl_sample stores
  * it, without scripted input, the guest-time stamp or the wake. */
 void sr_hle_test_ctrl_push_sample(uint32_t buttons) {
-    const CtrlSample smp = { buttons, 0u, 128u, 128u, 0u };
+    const CtrlSample smp = { buttons, 0u, 128u, 128u, 0u, 0u };
     ctrl_push(&smp, 0u);
 }
 
 /* Test-build-only: the power-on ring (one neutral sample available, no history), so a test that
  * needs an empty or a known ring does not depend on what ran before it in the process. */
 void sr_hle_test_ctrl_ring_reset(void) {
-    for (int i = 0; i < CTRL_RING; i++) s_ctrl_ring[i] = (CtrlSample){ 0, 0, 128, 128, 0 };
+    for (int i = 0; i < CTRL_RING; i++) s_ctrl_ring[i] = (CtrlSample){ 0, 0, 128, 128, 0, 0 };
     s_ctrl_w = 1;
     s_ctrl_r = 0;
     s_ctrl_sample_count = 0u;
@@ -651,7 +656,7 @@ void sr_hle_test_ctrl_ring_reset(void) {
     s_ctrl_newest_remapped = 0;
     s_ctrl_dialog_held = 0u;
     ctrl_taps_drop();
-    s_ctrl_live = (CtrlSample){ 0, 0, 128, 128, 0 };
+    s_ctrl_live = (CtrlSample){ 0, 0, 128, 128, 0, 0 };
     s_ctrl_cycle_next_us = s_ctrl_sampling_cycle ? sched_vtime_us() + s_ctrl_sampling_cycle : 0u;
 }
 

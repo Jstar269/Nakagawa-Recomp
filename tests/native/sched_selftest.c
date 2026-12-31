@@ -34,6 +34,11 @@
 #endif
 
 #include <assert.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <SDL3/SDL.h>
 #include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
@@ -1848,9 +1853,15 @@ static int guest_lane_child(const char *mode) {
 static int run_guest_lane_child(const char *mode, char *log, size_t log_size) {
     char out_path[512], command[2048];
     const char *tmp = getenv("TEMP") ? getenv("TEMP") : getenv("TMPDIR");
-    snprintf(out_path, sizeof out_path, "%s/nk_sched_guest_lane_%s_%lu.txt", tmp ? tmp : ".",
-             mode, (unsigned long)time(NULL));
     log[0] = '\0';
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long)_getpid();
+#else
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    int n = snprintf(out_path, sizeof out_path, "%s/nk_sched_guest_lane_%lu_%s.txt",
+                     tmp ? tmp : ".", pid, mode);
+    if (n < 0 || (size_t)n >= sizeof out_path) return -1;
 #ifdef _WIN32
     snprintf(command, sizeof command, "\"\"%s\" --guest-lane-child %s 2>\"%s\"\"", g_self_path,
              mode, out_path);

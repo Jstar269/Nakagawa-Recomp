@@ -244,6 +244,45 @@ static void write_iso_with_fixture_eboot(const char *path, const uint8_t *clip,
     assert(fclose(file) == 0);
 }
 
+static bool make_sparse(FILE *file) {
+#ifdef _WIN32
+    DWORD returned;
+    return DeviceIoControl((HANDLE)_get_osfhandle(_fileno(file)), FSCTL_SET_SPARSE,
+                           NULL, 0, NULL, 0, &returned, NULL) != 0;
+#else
+    (void)file;
+    return true;
+#endif
+}
+
+static const char *write_failure(int error) {
+    return nk_platform_os_error_is_disk_full(error) ? "The drive is full." : "Write failed.";
+}
+
+/* Check the close too. A buffered write can fill the drive there. */
+static void finish_fixture(FILE *file, const char *path, bool written) {
+    int error = written ? 0 : nk_platform_last_stream_error();
+    const int closed = fclose(file);
+    if (!written || closed) {
+        if (written) error = nk_platform_last_stream_error();
+        fprintf(stderr, "%s: %s (OS error %d)\n", path, write_failure(error), error);
+    }
+    assert(written && closed == 0);
+}
+
+static void finish_sized_file(FILE *file, const char *path, int64_t last, int byte) {
+    if (last >= (int64_t)NK_ZIP_MAX_TOTAL_BYTES) {
+        assert(make_sparse(file));
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION info;
+        assert(GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)), &info));
+        assert(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE);
+#endif
+    }
+    nk_platform_clear_stream_error();
+    finish_fixture(file, path, nk_fseek64(file, last, SEEK_SET) == 0 && fputc(byte, file) == byte);
+}
+
 /* Adds PSP_GAME/INSDIR, what a game installs on the Memory Stick, to a disc of
    write_iso_with_fixture_eboot. Its files of zeros share their sectors, so the image is as big as
    the largest one. */
@@ -278,8 +317,7 @@ static void write_iso_install_folder(const char *path, const IsoInstallFile *fil
            fwrite(game_dir, 1, sizeof(game_dir), file) == sizeof(game_dir));
     assert(nk_fseek64(file, INSTALL_DIR * SECTOR_SIZE, SEEK_SET) == 0 &&
            fwrite(install_dir, 1, sizeof(install_dir), file) == sizeof(install_dir));
-    assert(nk_fseek64(file, INSTALL_DATA * (int64_t)SECTOR_SIZE + largest - 1, SEEK_SET) == 0 &&
-           fputc(0, file) == 0 && fclose(file) == 0);
+    finish_sized_file(file, path, INSTALL_DATA * (int64_t)SECTOR_SIZE + largest - 1, 0);
 }
 
 enum { TEST_SND0_CHUNK_BYTES = 64u * 1024u, TEST_SND0_BYTES = TEST_SND0_CHUNK_BYTES + 37u };
@@ -481,8 +519,8 @@ static void write_text_file(const char *path, const char *text) {
     if (!file) fprintf(stderr, "write_text_file: cannot create %s: %s\n", path, strerror(errno));
     assert(file != NULL);
     size_t length = strlen(text);
-    assert(fwrite(text, 1, length, file) == length);
-    assert(fclose(file) == 0);
+    nk_platform_clear_stream_error();
+    finish_fixture(file, path, fwrite(text, 1, length, file) == length);
 }
 
 static void test_runtime_unreadable(const char *exe, const char *dll);
@@ -1143,6 +1181,15 @@ static void name_kept_folder(const char *path) {
    default action ends the program as before once this returns. */
 static void name_kept_folders_on_abort(int signal_number) {
     (void)signal_number;
+    if (errno == ENOSPC) {
+        static const char full[] = "[PLAYER_STATE_TEST] The drive is full.\n";
+#ifdef _WIN32
+        (void)_write(2, full, sizeof(full) - 1u);
+#else
+        ssize_t written = write(STDERR_FILENO, full, sizeof(full) - 1u);
+        (void)written;
+#endif
+    }
     name_kept_folder(native_test_get_root());
     name_kept_folder(s_run_scratch);
 }
@@ -6774,6 +6821,11 @@ static void test_platform_seam_answers_for_this_host(void) {
         assert(stream_error != 0);
         assert(nk_platform_describe_os_error(stream_error, reason, sizeof(reason)));
         assert(!nk_platform_os_error_is_disk_full(stream_error));
+        assert(strcmp(write_failure(stream_error), "Write failed.") == 0);
+        nk_platform_clear_stream_error();
+        errno = ENOSPC;
+        assert(strcmp(write_failure(nk_platform_last_stream_error()), "The drive is full.") == 0);
+        nk_platform_clear_stream_error();
         assert(!nk_platform_os_error_is_path_too_long(stream_error));
         assert(!nk_platform_os_error_is_disk_full(0));
         assert(!nk_platform_os_error_is_path_too_long(0));
@@ -25569,12 +25621,8 @@ static void saves_test_stop_backups(PlayerNoBackup why, bool stop, const char *b
             removal_test_path(path, sizeof(path), folder, "BIG", name, NULL);
             FILE *file = nk_fopen_utf8(path, "wb");
             assert(file);
-            /* Written at its end alone, so a file system with sparse files stores little. */
-            if (!many) {
-                assert(nk_fseek64(file, (int64_t)NK_ZIP_MAX_TOTAL_BYTES, SEEK_SET) == 0 &&
-                       fputc('x', file) == 'x');
-            }
-            assert(fclose(file) == 0);
+            if (!many) finish_sized_file(file, path, NK_ZIP_MAX_TOTAL_BYTES, 'x');
+            else assert(fclose(file) == 0);
         }
     }
 }
@@ -26541,8 +26589,8 @@ static void stick_test_big_file(const char *root, const char *relative) {
     stick_test_file(root, relative, "");
     stick_test_path(path, sizeof(path), root, relative);
     FILE *file = nk_fopen_utf8(path, "rb+");
-    assert(file && nk_fseek64(file, (int64_t)NK_ZIP_MAX_TOTAL_BYTES, SEEK_SET) == 0 &&
-           fputc(0, file) == 0 && fclose(file) == 0);
+    assert(file);
+    finish_sized_file(file, path, NK_ZIP_MAX_TOTAL_BYTES, 0);
 }
 
 /* #5625: a data install of more than 512 MB in PSP/GAME stopped every backup of the game, its
@@ -27128,8 +27176,10 @@ static void test_saves_own_folder_beside_a_big_install(void) {
         stick_test_path(pick, sizeof(pick), native_test_get_root(), "own-pick-5625/SVA05625GAMEDATA");
         stick_test_sfo(pick, "PARAM.SFO");
         stick_test_file(pick, "DATA.BIN", "a save of that name");
-        assert(player_app_add_save(app, 0, pick, true, false, "20261228-122330", added, sizeof(added),
-                                   error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        PlayerSavesResult result = player_app_add_save(app, 0, pick, true, false, "20261228-122330",
+                                                       added, sizeof(added), error, sizeof(error));
+        assert(nk_remove_utf8(f.iso) == 0);
+        assert(result == PLAYER_SAVES_FAILED);
         player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, beside, expected,
                                sizeof(expected));
         assert(strstr(error, "was not replaced.") != NULL && strstr(error, expected) != NULL);
@@ -27137,6 +27187,8 @@ static void test_saves_own_folder_beside_a_big_install(void) {
                stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BIN"));
         assert(saves_test_entries_containing(backups, "20261228-122330") == 0u);
     }
+
+    assert(!nk_platform_file_exists(f.iso));
 
     /* Only a folder too big for a backup: none is made, and it is named. A restore may go on, since it
        stays where it is. */
@@ -33526,17 +33578,9 @@ static void test_removal_without_a_library_file_deletes_nothing(void) {
 /* A sparse file holding `event` at byte `at`, past what a 32-bit offset reaches, that
  * takes no disk space. False when this folder cannot hold a sparse file. */
 static bool write_sparse_event_file(const char *path, uint64_t at, const char *event) {
-    bool sparse = true;
     FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
-#if defined(_WIN32) || defined(_WIN64)
-    {
-        DWORD returned = 0;
-        sparse = DeviceIoControl((HANDLE)_get_osfhandle(_fileno(file)), FSCTL_SET_SPARSE, NULL,
-                                 0, NULL, 0, &returned, NULL) != 0;
-    }
-#endif
-    if (!sparse) {
+    if (!make_sparse(file)) {
         fclose(file);
         (void)nk_remove_utf8(path);
         return false;

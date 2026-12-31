@@ -3157,7 +3157,9 @@ outside the published repository.
 ## Troubleshooting
 
 - **Preflight diagnostics:** run `.\nk.ps1 Doctor -TitleManifest C:\path\to\manifest.json -GameName game` (or `python tools/nk_doctor.py --title-manifest C:\path\to\manifest.json --game-name game`) to validate the toolchain, build dependencies, and the selected title's local inputs. Without a title selection, Doctor uses the public synthetic manifest.
-- **Missing Vulkan headers:** pass the correct `-VulkanSdk` path or `VULKAN_SDK=...` Make variable.
+- **Missing Vulkan headers:** clear a stale `VULKAN_SDK` or set it to the current SDK folder.
+  The bundle header test uses UCRT64 even with an SDK. If it skips, install
+  `mingw-w64-ucrt-x86_64-vulkan-headers`.
 - **Windows cannot load SDL3.dll or SDL3_ttf.dll (exit 10 or 11), or the launcher cannot start (exit 4):** check the DLLs and the UI fonts in `assets/fonts/ui` beside the player.
   - **From the release ZIP:** the `bin` folder must hold `nakagawa_player.exe` together with `SDL3.dll`, `SDL3_ttf.dll` and the other `.dll` files the ZIP puts there, and the `bin/assets/fonts/ui` folder. Extract the ZIP again, keeping every folder, and start `bin\nakagawa_player.exe` from the extracted folder; do not move the executable out of `bin` on its own.
   - **From a source build:** install the MSYS2 UCRT64 `sdl3-ttf` package and re-run `mingw32-make player`, which stages the whole closure, the fonts and their licence notices beside `build/nakagawa_player.exe`; the workspace doctor reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.

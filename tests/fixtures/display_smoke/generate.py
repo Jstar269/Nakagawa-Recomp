@@ -6070,8 +6070,10 @@ def _direct_waits(payload: bytes) -> set[str]:
 # one of these, each the host's: it decides nothing the guest can observe. A static variable is named with
 # its file. A new name here needs its reason.
 DIRECT_HOST_ONLY = {
+    # lld makes the three hidden globals local to hle_kernel_module.c.
     "the buffer a module's file is laid out in before it goes to guest memory, which each load begins anew": (
-        "hle_kernel_module.c:s_prx_stage s_prx_stage_base s_prx_stage_len s_prx_stage_cap"),
+        "hle_kernel_module.c:s_prx_stage s_prx_stage_base s_prx_stage_len s_prx_stage_cap "
+        "hle_kernel_module.c:s_prx_stage_base hle_kernel_module.c:s_prx_stage_len hle_kernel_module.c:s_prx_stage_cap"),
     "how often code was bound, which only makes the lookup cache forget what it holds": "sr_code_generation",
     "which calls from one module into another the log has named": "hle.c:s_linked_n hle.c:s_linked_seen",
     "the host's sound device and its queue, which starts empty (the whole file)": (
@@ -6163,8 +6165,11 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
         elif len(row) == 4 and row[2] in "bBdD" and int(row[0], 16) >= start:
             name = re.sub(r"\.\d+$", "", row[3])
             if row[2] in "bd":
+                # Clang writes function.variable where GCC writes variable.number.
+                if file in host_only or f"{file}:{name.rsplit('.', 1)[-1]}" in host_only:
+                    continue
                 name = f"{file}:{name}"
-            if name in host_only or name.endswith(("noted", "logged")) or (row[2] in "bd" and file in host_only):
+            if name in host_only or name.endswith(("noted", "logged")):
                 continue   # by their endings: what was said once on stderr
             found.append((int(row[0], 16) - start, int(row[1], 16), name))
     return found
