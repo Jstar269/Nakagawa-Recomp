@@ -2193,6 +2193,255 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_android_touch_geometry(self) -> None:
+        """Retroid Pocket Duo measurements in #6208 and #5861. Keep SDL's scale stale."""
+        src = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8")
+        probe = r"""
+#include "nk_input_profile.h"
+#include <assert.h>
+#include <string.h>
+#define SDL_clamp(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+enum { SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION };
+typedef struct { float x, y; int type; } SDL_TouchFingerEvent;
+typedef struct { int x, y, w, h; } SDL_Rect;
+typedef SDL_Rect Sdl3VkPresentPlan;
+enum { SDL3VK_SCALING_BILINEAR, PSP_W, PSP_H };
+static int s_win = 1, s_host_android = 1, s_touch_dpi = 280, s_retroid;
+static struct { int left; } s_cutout;
+static struct { float w, h; NkTouchArea area; } s_touch_test_window;
+static NkTouchControls s_touch;
+static NkInputProfile profile;
+static const NkInputProfile *sdl3vk_get_input_profile(void) { return &profile; }
+static int touch_pad_active(void) { return 1; }
+static int padscript_active(void) { return 0; }
+static int SDL_GetWindowSize(int win, int *w, int *h) { *w = 1920; *h = 1080; return 1; }
+#define SDL_GetWindowSizeInPixels SDL_GetWindowSize
+static float SDL_GetWindowDisplayScale(int win) { return 280 / 160.f; }
+static int SDL_GetWindowSafeArea(int win, SDL_Rect *a) { *a = (SDL_Rect){64,0,1792,950}; return 1; }
+static SDL_Rect window_picture(int mode, int pw, int ph, int w, int h) { return (SDL_Rect){0,0,w,610}; }
+""" + src[src.index("static void touch_safe_area("):src.index("int sdl3vk_touch_routed(")] + (
+            src[src.index("int sdl3vk_touch_pad_view("):src.index("/* One finger event for the touch controls")]
+            + src[src.index("static int touch_edges("):src.index("#ifdef SDL_PLATFORM_ANDROID",
+                                                                  src.index("static int touch_edges("))]) + r"""
+static void zones(NkTouchZone *z) {
+    NkTouchPadView view;
+    assert(sdl3vk_touch_pad_view(1920, 1080, &view));
+    nk_touch_layout_zones(&view.area, view.layout, z);
+}
+static bool land(float px, float py) {
+    float x, y;
+    float w = s_touch_test_window.w ? s_touch_test_window.w : 1920;
+    float h = s_touch_test_window.h ? s_touch_test_window.h : 1080;
+    NkTouchShape shape;
+    SDL_TouchFingerEvent t = {px / w, py / h, SDL_EVENT_FINGER_DOWN};
+    assert(touch_area_point(&t, &x, &y, &shape));
+    nk_touch_controls_finger_up(&s_touch, 1);
+    nk_touch_controls_finger_down(&s_touch, 1, x, y, shape);
+    return s_touch.fingers[0].is_stick;
+}
+int main(int argc, char **argv) {
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    zones(z);
+    if (!strcmp(argv[1], "density")) {
+        assert((int)(z[NK_TOUCH_ZONE_SELECT].w + .5f) == 143);
+        s_touch_dpi = 369;
+        zones(z);
+        assert((int)(z[NK_TOUCH_ZONE_SELECT].w + .5f) == 171);
+        s_touch_dpi = 0;
+        zones(z);
+        assert((int)(z[NK_TOUCH_ZONE_SELECT].w + .5f) == 143);
+    } else if (!strcmp(argv[1], "handle")) {
+        s_touch_dpi = 369;
+        zones(z);
+        const NkTouchZone *c = &z[NK_TOUCH_ZONE_CIRCLE];
+        assert(c->cy > 402 && c->cy < 678);
+        s_retroid = 1;
+        zones(z);
+        assert(c->y > 678 && c->y + c->h <= 950);
+        land(c->cx, c->cy);
+        assert(s_touch.fingers[0].buttons == NK_PSP_BTN_CIRCLE_BIT);
+        int edges[NK_TOUCH_EDGE_INTS], n = touch_edges(edges), found = 0;
+        for (int i = 0; i < n; i += 4)
+            if (edges[i+2] == 1920 && edges[i+1] <= c->cy && edges[i+3] > c->cy) found++;
+        assert(found == 1);
+        profile.touch[0].button[NK_TOUCH_ZONE_CIRCLE] = (NkTouchButton){700, 500, 100};
+        zones(z);
+        assert(c->cy == 475);
+        assert(!profile.touch[1].button[NK_TOUCH_ZONE_CIRCLE].size);
+        profile.touch[0].button[NK_TOUCH_ZONE_CIRCLE].size = 0;
+        s_touch_test_window.area = (NkTouchArea){64,0,1792,950,0};
+        s_touch_test_window.w = 1920;
+        s_touch_test_window.h = 1200;
+        zones(z);
+        assert(c->cy < 678);
+        s_touch_test_window.w = 1800;
+        s_touch_test_window.h = 1080;
+        zones(z);
+        assert(c->cy < 678);
+    } else {
+        const NkTouchZone *stick = &z[NK_TOUCH_ZONE_STICK];
+        int edges[NK_TOUCH_EDGE_INTS], n = touch_edges(edges);
+        int top = edges[n-3], bottom = edges[n-1];
+        assert(edges[n-4] == 0 && top <= stick->y && bottom >= stick->y + stick->h);
+        assert(!land(0, top - 1) && !land(0, bottom));
+        assert(!land(1900, stick->cy));
+        profile.touch[0].button[NK_TOUCH_ZONE_L] = (NkTouchButton){0, 780, 100};
+        assert(!land(64, stick->cy) && s_touch.fingers[0].buttons == NK_PSP_BTN_LTRIGGER_BIT);
+        profile.touch[0].button[NK_TOUCH_ZONE_L].size = 0;
+        assert(land(0, top) && land(60, bottom - 1) && land(0, stick->cy));
+        NkTouchPadView view;
+        assert(sdl3vk_touch_pad_view(1920, 1080, &view));
+        assert(view.stick_down && view.stick_x > -0.01f && view.stick_x < 0.01f && view.lx == 128);
+        float x, y;
+        NkTouchShape shape;
+        SDL_TouchFingerEvent drag = {0.1f, stick->cy / 1080, SDL_EVENT_FINGER_MOTION};
+        assert(touch_area_point(&drag, &x, &y, &shape));
+        nk_touch_controls_finger_motion(&s_touch, 1, x, y, shape);
+        assert(s_touch.fingers[0].lx == 255);
+        s_cutout.left = 40;
+        assert(!land(39, stick->cy) && land(40, stick->cy));
+        assert(!land(0, stick->cy));
+        s_cutout.left = 0;
+        s_host_android = 0;
+        assert(!land(0, stick->cy));
+        s_host_android = 1;
+        profile.touch[0].button[NK_TOUCH_ZONE_STICK] = (NkTouchButton){500, 780, 100};
+        assert(!land(0, stick->cy));
+        s_touch_test_window.w = 1080;
+        s_touch_test_window.h = 1920;
+        s_touch_test_window.area = (NkTouchArea){64,0,952,1850,0};
+        assert(!land(0, 600));
+        assert(land(0, 1700));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / "touch"
+            subprocess.run(["cc", "-Isrc/core", "-ffunction-sections", "-Wl,--gc-sections",
+                            "src/core/nk_input_profile.c", "-x", "c", "-", "-o", str(exe)],
+                           cwd=ROOT, input=probe, text=True, check=True)
+            for case in ("density", "handle", "edge"):
+                with self.subTest(case=case):
+                    subprocess.run([str(exe), case], check=True)
+
+    def test_launcher_music_focus(self) -> None:
+        """#5861. Android AudioManager focus changes, including an old listener after pause."""
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        self.assertIn('"musicFocus", "(Z)Z"', host)
+        self.assertIn("player_host_music_focus", (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8"))
+        java = shutil.which("java")
+        if not java:
+            self.skipTest("needs Java")
+        probe = """
+class Probe extends Host {
+    static class AudioManager {
+        static final int AUDIOFOCUS_GAIN_TRANSIENT = 2, AUDIOFOCUS_GAIN = 1, AUDIOFOCUS_LOSS = -1;
+        static final int AUDIOFOCUS_REQUEST_GRANTED = 1;
+        interface OnAudioFocusChangeListener { void onAudioFocusChange(int change); }
+        int asks, releases, grant = 1;
+        AudioFocusRequest current;
+        int requestAudioFocus(AudioFocusRequest r) { asks++; current = r; return grant; }
+        int abandonAudioFocusRequest(AudioFocusRequest r) { assert r == current; releases++; return 1; }
+    }
+    static class AudioFocusRequest {
+        AudioManager.OnAudioFocusChangeListener listener;
+        static class Builder {
+            AudioFocusRequest request = new AudioFocusRequest();
+            Builder(int gain) { assert gain == 2; }
+            Builder setOnAudioFocusChangeListener(AudioManager.OnAudioFocusChangeListener l) {
+                request.listener = l;
+                return this;
+            }
+            AudioFocusRequest build() { return request; }
+        }
+    }
+    static class Log { static void w(String tag, String message) {} }
+    static class NakagawaHost { static final String TAG = "test"; }
+    final AudioManager audio = new AudioManager();
+    AudioManager getSystemService(Class<?> type) { return audio; }
+""" + launcher[launcher.index("    private boolean mMusicResumed"):launcher.index("    @Override\n    protected void onDestroy")] + """
+    public static void main(String[] args) {
+        Probe p = new Probe();
+        assert !p.musicFocus(true);
+        p.onResume();
+        p.musicFocus(false);
+        assert p.audio.asks == 0;
+        assert p.musicFocus(true) && p.musicFocus(true) && p.audio.asks == 1;
+        var old = p.audio.current.listener;
+        old.onAudioFocusChange(-2);
+        assert !p.musicFocus(true) && p.audio.asks == 1;
+        old.onAudioFocusChange(1);
+        assert p.musicFocus(true);
+        p.onPause();
+        assert p.audio.releases == 1 && !p.musicFocus(true);
+        p.onResume();
+        assert p.musicFocus(true) && p.audio.asks == 2;
+        old.onAudioFocusChange(-1);
+        assert p.musicFocus(true);
+        p.musicFocus(false);
+        p.musicFocus(false);
+        assert p.audio.releases == 2;
+        p.audio.grant = 0;
+        assert !p.musicFocus(true) && !p.musicFocus(true) && p.audio.asks == 3;
+        p.musicFocus(false);
+        assert p.audio.releases == 2;
+        p.audio.grant = 1;
+        assert p.musicFocus(true);
+        p.audio.current.listener.onAudioFocusChange(-1);
+        assert !p.musicFocus(true) && p.audio.asks == 4;
+    }
+}
+class Host {
+    protected void onPause() {}
+    protected void onResume() {}
+}"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([java, "-ea", str(source)], check=True, timeout=90)
+
+    def test_touch_display_change(self) -> None:
+        """#6208: View.onConfigurationChanged without a surface change."""
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text()
+        native = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text()
+        for field, kind in (("sDensityDpi", "I"), ("sRetroid", "Z")):
+            self.assertIn(f'GetStaticFieldID(env, s_class, "{field}", "{kind}")', native)
+        java = shutil.which("java")
+        if not java:
+            self.skipTest("needs Java")
+        start = host.index("        static final boolean sRetroid")
+        probe = """
+class Probe {
+    static class Build { static String BRAND, MANUFACTURER, MODEL; }
+    static class Configuration { int densityDpi; }
+    static class View { protected void onConfigurationChanged(Configuration c) {} }
+    static class Surface extends View {
+""" + host[start:host.index("\n        }", start) + 10] + """
+    }
+    public static void main(String[] args) {
+        Build.BRAND = args[0];
+        Build.MANUFACTURER = args[1];
+        Build.MODEL = args[2];
+        assert Surface.sRetroid == Boolean.parseBoolean(args[3]);
+        Surface s = new Surface();
+        Configuration c = new Configuration();
+        for (int dpi : new int[] {280, 369}) {
+            c.densityDpi = dpi;
+            s.onConfigurationChanged(c);
+            assert Surface.sDensityDpi == dpi;
+        }
+    }
+}"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.java"
+            source.write_text(probe, encoding="utf-8")
+            for values in ("Other Other Duo false", "RETROID Other Duo true",
+                           "Other Retroid Duo true", "Other Other Retroid_Pocket_Duo true"):
+                subprocess.run([java, "-ea", str(source), *values.split()], check=True, timeout=90)
+
     def test_title_play_state(self) -> None:
         """#5861. Android AudioManager and View contracts, with a fake title surface."""
         title = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java"
@@ -11642,6 +11891,11 @@ _HANDHELD_LANDSCAPE_PROBE = """
         form("touch", 1, false, new InputDevice(pad | dpad, 0, false, false));
         form("touch", 1, false, new InputDevice(pad, a, false, false), new InputDevice(stick, a, false, false));
         form("touch", 1, false, new InputDevice(dpad, a, false, false));
+        // #6208: TV mode and a TV home each win, even with touch and no controller.
+        form("tv", 4, false);
+        form("tv", 1, true);
+        if (!deviceForm(4, false, false, false).equals("tv")) throw new AssertionError("TV without touch");
+        if (!deviceForm(1, true, false, false).equals("tv")) throw new AssertionError("TV home without touch");
         form("tv", 4, false, builtIn);
         form("tv", 1, true, builtIn);
         form("handheld", 1, false, null, attached, builtIn);

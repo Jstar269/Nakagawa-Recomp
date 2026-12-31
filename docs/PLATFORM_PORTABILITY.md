@@ -289,6 +289,8 @@ and nothing is recorded.
 
 While the program runs, the bottom screen names the build, lists which button is which and
 says how to quit. It is drawn once at the start, so it adds nothing to a frame.
+When the program ends on its own, the bottom screen says "The program finished." and waits
+for START. START + SELECT during play and HOME then Close skip this screen (#6288).
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
 available memory and writes frame windows and first-seen HID inputs on exit. Each window

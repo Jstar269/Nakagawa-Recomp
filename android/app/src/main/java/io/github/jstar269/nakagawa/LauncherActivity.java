@@ -11,6 +11,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.graphics.Color;
 import android.os.Binder;
@@ -1181,6 +1183,55 @@ public class LauncherActivity extends SDLActivity {
             .setNegativeButton(R.string.bundled_files_close, (dialog, which) -> finish())
             .setCancelable(false)
             .show();
+    }
+
+    private boolean mMusicResumed, mMusicTried, mMusicAllowed;
+    private AudioFocusRequest mMusicFocus;
+    private int mMusicSession;
+
+    // SDL asks before playing the launcher track. Only the current request can resume it.
+    private synchronized boolean musicFocus(boolean wanted) {
+        if (!wanted || !mMusicResumed) {
+            if (mMusicFocus != null) {
+                getSystemService(AudioManager.class).abandonAudioFocusRequest(mMusicFocus);
+                mMusicFocus = null;
+            }
+            mMusicTried = mMusicAllowed = false;
+        } else if (!mMusicTried) {
+            mMusicTried = true;
+            int session = ++mMusicSession;
+            AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setOnAudioFocusChangeListener(change -> musicFocusChanged(session, change)).build();
+            if (getSystemService(AudioManager.class).requestAudioFocus(request)
+                    == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                mMusicFocus = request;
+                mMusicAllowed = true;
+            } else {
+                Log.w(NakagawaHost.TAG, "Android denied launcher music focus");
+            }
+        }
+        return mMusicAllowed;
+    }
+
+    private synchronized void musicFocusChanged(int session, int change) {
+        if (session != mMusicSession || mMusicFocus == null) return;
+        mMusicAllowed = change == AudioManager.AUDIOFOCUS_GAIN;
+        if (change == AudioManager.AUDIOFOCUS_LOSS) mMusicFocus = null;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        synchronized (this) { mMusicResumed = true; }
+    }
+
+    @Override
+    protected void onPause() {
+        synchronized (this) {
+            mMusicResumed = false;
+            musicFocus(false);
+        }
+        super.onPause();
     }
 
     @Override

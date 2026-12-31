@@ -977,6 +977,7 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     }
     player->sounds = player_ui_sounds_create();
     player->music = player_ui_music_create_beside(base_path);
+    player_ui_music_set_focus(player->music, player_host_music_focus);
     player->music_reported = PLAYER_UI_MUSIC_OFF;
     player->snd0 = player_ui_snd0_create(player_ui_read_snd0, NULL);
     player->snd0_index = SIZE_MAX;

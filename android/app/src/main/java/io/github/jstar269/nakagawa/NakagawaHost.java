@@ -103,6 +103,18 @@ final class NakagawaHost {
          */
         static volatile long sCutoutInsets;
 
+        static final boolean sRetroid = Build.BRAND.equalsIgnoreCase("retroid")
+                || Build.MANUFACTURER.equalsIgnoreCase("retroid")
+                || Build.MODEL.toLowerCase(java.util.Locale.ROOT).contains("retroid");
+        static volatile int sDensityDpi;
+
+        // A display size change can leave the SDL surface the same size (#6208).
+        @Override
+        protected void onConfigurationChanged(Configuration config) {
+            super.onConfigurationChanged(config);
+            sDensityDpi = config.densityDpi;
+        }
+
         /**
          * Without Android's default focus highlight, a gray tint over the whole view (#5342).
          * Android draws it on a view that takes the focus while touch mode is off, and leaves it

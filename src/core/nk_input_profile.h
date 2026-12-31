@@ -986,6 +986,7 @@ typedef struct {
 typedef struct {
     NkTouchFinger fingers[NK_TOUCH_MAX_FINGERS];
     const NkTouchLayout *layout;
+    bool edge_stick;    /* this landing is beside the stick in Android's Back exclusion */
 } NkTouchControls;
 
 void nk_touch_controls_init(NkTouchControls *tc);

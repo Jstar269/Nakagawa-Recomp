@@ -1366,7 +1366,19 @@ needs route B.
   stops and resumes when paused. The game asks for unbuffered touches and asks Android to
   keep Back away from the shoulders, D-pad, stick and Circle while the pad is active. Android
   limits how much of each edge it protects. Try steering from the edge, then hide the pad
-  and try Back there. Check on a device. The host tests use a fake activity.
+  and try Back there. The stick accepts a landing in its left Back exclusion up to the cutout.
+  Try both ends of that strip in each orientation. Measure the time from touch to the first
+  response. The host tests use a fake activity.
+- **Launcher music (#5861).** With another app playing, switch Launcher music on. It asks for
+  audio focus before it plays. Check that it falls silent on loss and resumes on a temporary
+  loss followed by a gain. Switch it off, mute it, open a game and go Home in separate runs.
+  Check that each gives focus back.
+- **Retroid Pocket Duo (#6208).** At 1920 by 1080 the default Circle sits below the right handle
+  when the brand, maker or model identifies a Retroid. Try a swipe there. A saved position wins.
+  Start at `adb shell wm density 280` and run `adb shell wm density reset` during play. Select
+  should grow from 143 to about 171 pixels wide without a resize. The pad uses the new density
+  from Android when SDL still reports the old one. On a TV, even one with touch, the pad starts
+  off. Turn it on in Controls.
 - **Back.** While the demo runs, press Back or swipe in from a free side edge. The pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
@@ -1912,7 +1924,8 @@ release that has this updater and both update keys. Note the version, library, s
 
 ## Limits
 
-The input row describes the default layout. The input profile also accepts `touch_sideways` and
+The input row describes the default layout on a phone. For the Retroid, TV and display size
+exceptions and the stick at the edge, see the device checks above. The input profile also accepts `touch_sideways` and
 `touch_upright` in each mapping (#6169). Each entry holds the button number, its centre in thousandths
 of the safe pad area and its size as a percentage (60 to 150). Older builds ignore these lists and
 drop them if they save. The editor, drawing and touch input use `nk_touch_layout_zones` to fit each
