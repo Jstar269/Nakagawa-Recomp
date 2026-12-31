@@ -2871,7 +2871,7 @@ static void test_mmcss_joins_again_only_in_a_running_game(void) {
     g_mmcss_refuse = 0;
     mmcss_play(4500u, 40u);
     expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2, "it does not ask at every look");
-    mmcss_play(500u, 40u);
+    mmcss_play(500u, 70u);
     expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "and asks again five seconds later");
 
     mmcss_play(500u, 93u);
