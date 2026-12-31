@@ -108,10 +108,16 @@ static bool nk_ui_focus_rect_valid(NkUiRect r) {
 static float nk_ui_focus_cx(NkUiRect r) { return r.x + r.w * 0.5f; }
 static float nk_ui_focus_cy(NkUiRect r) { return r.y + r.h * 0.5f; }
 
-/* Where an up or down move measures entry e: its centre, or the edge the move meets or leaves
-   a list to read by, whose centre can be pages away. */
-static float nk_ui_focus_edge_y(const NkUiFocusEntry *e, bool foot) {
-    if ((e->flags & NK_UI_FOCUS_READS) == 0u) {
+/* A long caption at large type can make even a button taller than the
+   viewport. Read the rest before moving on, retaining Left and Right. */
+static bool nk_ui_focus_has_more(const NkUiFocusEntry *e, const NkUiFocusScroller *s) {
+    return s && ((e->flags & NK_UI_FOCUS_READS) || e->rect.h > s->viewport.h);
+}
+
+/* Measure a tall control at the edge a vertical move meets or leaves.
+   Its centre may lie beyond a fixed header or footer. */
+static float nk_ui_focus_edge_y(const NkUiFocusEntry *e, bool foot, const NkUiFocusScroller *s) {
+    if (!(e->flags & NK_UI_FOCUS_READS) && !nk_ui_focus_has_more(e, s)) {
         return nk_ui_focus_cy(e->rect);
     }
     return foot ? e->rect.y + e->rect.h : e->rect.y;
@@ -261,8 +267,10 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
                                 const NkUiFocusScroller *scrollers, size_t scroller_count) {
     const NkUiFocusEntry *from = &entries[current];
     float from_cx = nk_ui_focus_cx(from->rect);
-    float from_cy = nk_ui_focus_edge_y(from, dir == NK_UI_DIR_DOWN);
     bool horizontal = dir == NK_UI_DIR_LEFT || dir == NK_UI_DIR_RIGHT;
+    const NkUiFocusScroller *a = horizontal ? NULL :
+        nk_ui_focus_scroller(scrollers, scroller_count, from->scroller);
+    float from_cy = nk_ui_focus_edge_y(from, dir == NK_UI_DIR_DOWN, a);
     long best = -1;
     float best_score = 0.0f;
     size_t i;
@@ -282,7 +290,9 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
             continue;
         }
         dx = nk_ui_focus_cx(cand->rect) - from_cx;
-        dy = nk_ui_focus_edge_y(cand, dir == NK_UI_DIR_UP) - from_cy;
+        const NkUiFocusScroller *b = horizontal || from->scroller == cand->scroller ? NULL :
+            nk_ui_focus_scroller(scrollers, scroller_count, cand->scroller);
+        dy = nk_ui_focus_edge_y(cand, dir == NK_UI_DIR_UP, b) - from_cy;
         switch (dir) {
         case NK_UI_DIR_RIGHT: in_half_plane = dx > NK_UI_FOCUS_EPS; break;
         case NK_UI_DIR_LEFT: in_half_plane = dx < -NK_UI_FOCUS_EPS; break;
@@ -294,7 +304,11 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
         }
         if (horizontal) {
             bool same_row = nk_ui_focus_same_row(from, cand, scrollers, scroller_count);
-            if (!same_row && (from->flags & NK_UI_FOCUS_ROW_MEMBER) != 0u) {
+            /* If only the clipped part overlaps, this is not a diagonal
+               neighbour either, even for a narrow button between tabs. */
+            if (!same_row && ((from->flags & NK_UI_FOCUS_ROW_MEMBER) ||
+                nk_ui_focus_overlap(from->rect.y, from->rect.y + from->rect.h,
+                                    cand->rect.y, cand->rect.y + cand->rect.h))) {
                 continue;
             }
             /* A control on another row that sits under or over the source is reached
@@ -307,15 +321,14 @@ static long nk_ui_focus_nearest(const NkUiFocusEntry *entries, size_t count,
             main_axis = fabsf(dx);
             cross = same_row ? 0.0f : fabsf(dy);
         } else {
-            /* Parallel scrolling columns (the Settings index and its body)
-               have independent rows. Move between them with Left and Right. */
-            if (from->scroller != cand->scroller) {
-                const NkUiFocusScroller *a = nk_ui_focus_scroller(scrollers, scroller_count, from->scroller);
-                const NkUiFocusScroller *b = nk_ui_focus_scroller(scrollers, scroller_count, cand->scroller);
-                if (a && b && !nk_ui_focus_overlap(a->viewport.x, a->viewport.x + a->viewport.w,
-                                                    b->viewport.x, b->viewport.x + b->viewport.w))
-                    continue;
-            }
+            /* Left and Right cross parallel columns, whether they share
+               a page or scroll independently. Stacked panels stay connected. */
+            if ((from->flags & NK_UI_FOCUS_COLUMN_MASK) && (cand->flags & NK_UI_FOCUS_COLUMN_MASK) &&
+                ((from->flags ^ cand->flags) & NK_UI_FOCUS_COLUMN_MASK)) continue;
+            if (a && b && nk_ui_focus_overlap(a->viewport.y, a->viewport.y + a->viewport.h,
+                                              b->viewport.y, b->viewport.y + b->viewport.h) &&
+                !nk_ui_focus_overlap(a->viewport.x, a->viewport.x + a->viewport.w,
+                                     b->viewport.x, b->viewport.x + b->viewport.w)) continue;
             bool same_col = nk_ui_focus_overlap(from->rect.x, from->rect.x + from->rect.w,
                                                 cand->rect.x, cand->rect.x + cand->rect.w);
             /* Different button heights can put two centres on the same row
@@ -403,7 +416,8 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
         cut = nk_ui_focus_nearest(entries, count, current, dir, container, scrollers,
                                   scroller_count);
         if (cut >= 0 && (dir == NK_UI_DIR_UP
-                ? entries[cut].scroller == container && entries[cut].rect.y < s->viewport.y - NK_UI_FOCUS_EPS
+                ? (entries[cut].scroller == container || nk_ui_focus_in_viewport(entries[cut].rect, s)) &&
+                  entries[cut].rect.y < s->viewport.y - NK_UI_FOCUS_EPS
                 : entries[cut].rect.y + entries[cut].rect.h >
                   s->viewport.y + s->viewport.h + NK_UI_FOCUS_EPS)) {
             return cut;
@@ -1178,12 +1192,6 @@ static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id, unsigne
     return count;
 }
 
-/* A long caption at large type can make even a button taller than the
-   viewport. Read the rest before moving on, retaining Left and Right. */
-static bool nk_ui_focus_has_more(const NkUiFocusEntry *e, const NkUiFocusScroller *s) {
-    return s && ((e->flags & NK_UI_FOCUS_READS) || e->rect.h > s->viewport.h);
-}
-
 /* Whether the focused entry can be read a step at a time and is in view. */
 static bool nk_ui_focus_reading(const NkUiFocusGraph *graph) {
     long idx = nk_ui_focus_find(graph->entries, graph->count, graph->focused);
@@ -1276,13 +1284,14 @@ static long nk_ui_focus_over_list(const NkUiFocusGraph *graph, long idx) {
     return best;
 }
 
-/* An up move landed on entry idx: a list to read taller than its container shows its end, the
-   part the move came from, and not its top. */
-static void nk_ui_focus_read_from_end(NkUiFocusGraph *graph, long idx) {
+/* Coming up from a footer, show the end of a tall button first.
+   Within the page only a reading list changes the usual top reveal. */
+static void nk_ui_focus_read_from_end(NkUiFocusGraph *graph, long idx, NkUiId from_scroller) {
     const NkUiFocusEntry *e = &graph->entries[idx];
     const NkUiFocusScroller *s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
                                                       e->scroller);
-    if ((e->flags & NK_UI_FOCUS_READS) == 0u || s == NULL ||
+    if (!nk_ui_focus_has_more(e, s) ||
+        (from_scroller == e->scroller && !(e->flags & NK_UI_FOCUS_READS)) ||
         e->rect.h + 2.0f * graph->reveal_margin <= s->viewport.h) {
         return;
     }
@@ -1447,7 +1456,7 @@ NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction) {
     }
     nk_ui_focus_commit(graph, graph->entries[next].id, top, NK_UI_FOCUS_SHOW_BY_MOVE);
     if (direction == NK_UI_DIR_UP) {
-        nk_ui_focus_read_from_end(graph, next);
+        nk_ui_focus_read_from_end(graph, next, graph->entries[cur].scroller);
         nk_ui_focus_leave_up(graph, cur, graph->focused);
     }
     return graph->focused;

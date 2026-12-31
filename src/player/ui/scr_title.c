@@ -1281,6 +1281,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
                 result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, model->title_index, PLAYER_UI_PRIMARY_NONE);
             }
+            if (model->import_line && *model->import_line) above = PLAYER_UI_ID_IMPORT_CANCEL;
             if (!player_ui_host_is_pc(model->host)) {
                 /* The page asks for the exported file, not for this folder, so only Developer
                    mode shows its path (#5509). */

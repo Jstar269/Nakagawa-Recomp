@@ -186,9 +186,12 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 - A focusable control calls `nk_ui_register_button` and, when focused, `nk_ui_focus_ring(ui, id, radius)`. A focused
   secondary button also fills with `surface_high`; a focused card's edge becomes `line_strong`.
 - Up and Down on the D-pad or arrow keys take the next row first, then use alignment and distance to choose a
-  control on it. They visit the rows clipped at either end of a scrolling list before leaving it. Left and Right
-  can cross between parallel lists. A row scrolled partly behind a tab strip counts as beside a tab only where
-  the two are visible together.
+  control on it. They visit the rows clipped at either end of a scrolling list before leaving it. For a button
+  taller than the viewport they start at the near edge and scroll through to the other edge.
+  Left and Right cross between parallel lists. Cards that scroll together, as in Settings and Controls, mark
+  their buttons with `NK_UI_BUTTON_LEFT_COLUMN` or `NK_UI_BUTTON_RIGHT_COLUMN`. Vertical moves stay in that
+  card until they reach a shared row, including the first row of actions when the buttons wrap.
+  A row scrolled partly behind a tab strip counts as beside a tab only where the two are visible together.
 - A named neighbour (`nk_ui_register_button_between`, `nk_ui_button_between`) takes precedence when it can take
   focus, even out of view. The move scrolls it in. For example, Down from each Enhanced tab enters the first
   row of the list (`NkUiSection.down`). On a game's page, Up from the next card visits the last line of actions

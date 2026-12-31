@@ -211,18 +211,16 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
         }
     }
     controller_glyph(ui, model, control);
-    /* The stick card ends before the adjacent bindings. Its next row is
-       the mouse action below the card, not a binding in the other card. */
-    bool last_key = control == PLAYER_UI_CONTROLLER_STICK_KEY + PLAYER_UI_CONTROLLER_STICK_KEYS - 1;
-    if (nk_ui_button_between(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control),
+    uint32_t column = control >= PLAYER_UI_CONTROLLER_STICK_KEY
+        ? NK_UI_BUTTON_RIGHT_COLUMN : NK_UI_BUTTON_LEFT_COLUMN;
+    if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control),
                      controller_button_label(ui, capturing ? (model->keyboard ? NK_UI_STR(CONTROLLER_PRESS_A_KEY)
                                                                               : NK_UI_STR(CONTROLLER_PRESS_A_BUTTON))
                                                            : safe_text(model->bindings[control],
                                                                        NK_UI_STR(CONTROLLER_NONE)),
                                              button_width),
-                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW |
-                         (capturing ? NK_UI_BUTTON_PRIMARY : 0u), 0,
-                         last_key ? PLAYER_UI_ID_CONTROLLER_AIM_OPEN : 0)) {
+                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | column |
+                         (capturing ? NK_UI_BUTTON_PRIMARY : 0u))) {
         *result = controller_op(PLAYER_UI_CONTROLLER_REBIND, control);
     }
     access_row(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control), name,
@@ -260,9 +258,9 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
             nk_ui_end_container(ui);
         }
     }
-    if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE),
-        NK_UI_BUTTON_SMALL)) *result = controller_op(down_op, 0u);
-    if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL)) *result = controller_op(up_op, 0u);
+    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_RIGHT_COLUMN;
+    if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE), flags)) *result = controller_op(down_op, 0u);
+    if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), flags)) *result = controller_op(up_op, 0u);
     access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
     access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
     nk_ui_focus_changes(ui, down);
@@ -305,7 +303,7 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
                              controller_button_label(ui, model->stick_right ? NK_UI_STR(CONTROLLER_RIGHT_STICK)
                                                                             : NK_UI_STR(CONTROLLER_LEFT_STICK),
                                                      button),
-                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW)) {
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_RIGHT_COLUMN)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_STICK, 0u);
             }
             access_row(ui, PLAYER_UI_ID_CONTROLLER_STICK, NK_UI_STR(CONTROLLER_PSP_STICK),
@@ -557,8 +555,11 @@ static void controller_actions(NkUi *ui, const PlayerUiControllerModel *model, b
             NkUiId above = model->keyboard
                 ? PLAYER_UI_ID_CONTROLLER_BUTTON(PLAYER_UI_CONTROLLER_STICK_KEY + PLAYER_UI_CONTROLLER_STICK_KEYS - 1)
                 : PLAYER_UI_ID_CONTROLLER_CALIBRATE;
+            /* When the actions wrap, the last button before the break
+               sits under the stick card. The second row goes Up by position. */
+            bool under_stick = two ? i + 1 < count && !list[i].end && list[i + 1].end : list[i].end;
             if (nk_ui_button_between(ui, list[i].id, list[i].label, NK_UI_BUTTON_ROW,
-                                     list[i].end && !two ? above : 0, 0)) {
+                                     under_stick ? above : 0, 0)) {
                 *result = controller_op(list[i].op, 0u);
             }
         }
@@ -800,9 +801,8 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                                PLAYER_UI_ID_CONTROLLER_TRIGGER_UP,
                                PLAYER_UI_CONTROLLER_TRIGGER_DOWN,
                                PLAYER_UI_CONTROLLER_TRIGGER_UP, result);
-            if (nk_ui_button_between(ui, PLAYER_UI_ID_CONTROLLER_CALIBRATE, NK_UI_STR(CONTROLLER_CALIBRATE_STICK),
-                                     NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW, 0,
-                                     PLAYER_UI_ID_CONTROLLER_SECOND_OPEN)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_CALIBRATE, NK_UI_STR(CONTROLLER_CALIBRATE_STICK),
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_RIGHT_COLUMN)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_CALIBRATE, 0u);
             }
             nk_ui_eyebrow(ui, PAD_ID_TEXT + 0x21u, NK_UI_STR(CONTROLLER_LIVE_INPUT));

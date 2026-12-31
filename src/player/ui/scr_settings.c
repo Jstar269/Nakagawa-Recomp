@@ -111,6 +111,7 @@ static bool settings_online_switch(NkUi *ui, const PlayerUiSettingsModel *model,
 /* The main page's rows: what they share, and what the line above the prompt bar says about
    one of them (#4546). Every row gives its own sentence, so no row can go without one. */
 typedef struct {
+    uint32_t column;
     float row_width;
     float name_width;
     float help_width;       /* the line's own width */
@@ -250,7 +251,7 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     }
     /* Left and Right stay in the row, so Right from a GAME row reaches the
        LAUNCHER AND SOUND row beside it (Controls among them), not the top bar. */
-    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
+    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW | rows->column;
     pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC ||
                       button == PLAYER_UI_ID_SETTINGS_UI_SOUNDS ||
                       button == PLAYER_UI_ID_SETTINGS_GAME_MUSIC
@@ -285,7 +286,7 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_text_role(ui, base + 2u, name, NK_UI_TYPE_BODY, theme->paper);
             nk_ui_end_container(ui);
         }
-        lowered = nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL);
+        lowered = nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL | rows->column);
         if (lowered) *result = settings_op(down_op);
         access_row(ui, down, name, value, NK_UI_STR(SHARED_ACCESS_DECREASE));
         cell.width = sizing_fixed(52.0f);
@@ -294,7 +295,7 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_text_role(ui, text_id, value, NK_UI_TYPE_DATA, theme->paper);
             nk_ui_end_container(ui);
         }
-        raised = nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL);
+        raised = nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL | rows->column);
         if (raised) *result = settings_op(up_op);
         access_row(ui, up, name, value, NK_UI_STR(SHARED_ACCESS_INCREASE));
         nk_ui_focus_changes(ui, down);
@@ -435,6 +436,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
     if (nk_ui_begin_container(ui, SET_ID_CARDS, &layout, NULL)) {
         if (nk_ui_card_begin(ui, SET_ID_GAME, sizing_fixed(card), sizing_grow(), NK_UI_SPACE_2)) {
+            rows->column = NK_UI_BUTTON_LEFT_COLUMN;
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x10u, NK_UI_STR(SETTINGS_GAME));
             if (settings_row(ui, 0u, PLAYER_UI_ID_SETTINGS_RESOLUTION, NK_UI_STR(SETTINGS_RESOLUTION),
                              NK_UI_STR(SETTINGS_HELP_RESOLUTION), resolution, false, rows)) {
@@ -501,6 +503,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
                              NK_UI_SPACE_2)) {
+            rows->column = NK_UI_BUTTON_RIGHT_COLUMN;
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x20u, NK_UI_STR(SETTINGS_LAUNCHER_AND_SOUND));
             char volume[16];
             snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), model->volume);

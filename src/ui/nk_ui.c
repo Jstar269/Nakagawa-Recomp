@@ -3321,6 +3321,7 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     entry.rect = rect;
     entry.flags = (flags & NK_UI_BUTTON_DISABLED) != 0u
         ? NK_UI_FOCUS_DISABLED : 0u;
+    entry.flags |= flags & NK_UI_FOCUS_COLUMN_MASK;
     if ((flags & NK_UI_BUTTON_ROW) != 0u) {
         entry.flags |= NK_UI_FOCUS_ROW_MEMBER;
     }

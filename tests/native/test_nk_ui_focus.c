@@ -228,6 +228,67 @@ static int test_list_to_read(void) {
     return 1;
 }
 
+/* Rebuild after each press, including those that only scroll the caption. */
+static int test_tall_button_between_bars(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScroller page = {10, {0, 60, 100, 100}, 0, 0, 100, 320, 0};
+    NkUiFocusScrollRequest request;
+    CHECK(g, "create graph");
+    for (int step = 0; step <= 14; ++step) {
+        while (nk_ui_focus_take_scroll(g, &request)) page.scroll_y = request.scroll_y;
+        nk_ui_focus_begin_frame(g);
+        CHECK(nk_ui_focus_register_scroller(g, &page), "register the short viewport");
+        reg(g, 1, 0, 0, 100, 40, 0, 0, 0);
+        reg(g, 2, 0, 60 - page.scroll_y, 100, 320, 0, 0, 10);
+        reg(g, 3, 0, 180, 100, 40, 0, 0, 0);
+        nk_ui_focus_end_frame(g);
+        NkUiId expected = step == 0 || step >= 13 ? 1 : step == 6 || step == 7 ? 3 : 2;
+        if (nk_ui_focus_current(g) != expected)
+            fprintf(stderr, "Step %d at %.0f expected %u got %u\n", step, page.scroll_y, expected, nk_ui_focus_current(g));
+        CHECK(nk_ui_focus_current(g) == expected, "visit header, tall button, footer and back in order");
+        if (step == 5) CHECK(page.scroll_y == 220, "read to the foot before leaving");
+        if (step == 12) CHECK(page.scroll_y == 0, "read back to the top before leaving");
+        (void)nk_ui_focus_move(g, step < 7 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP);
+    }
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+static int test_diagonal_panels(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScroller a = {10, {0, 0, 100, 100}, 0, 0, 100, 100, 0};
+    NkUiFocusScroller b = {11, {110, 120, 100, 100}, 0, 0, 100, 100, 0};
+    CHECK(g, "create graph");
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &a) && nk_ui_focus_register_scroller(g, &b),
+          "register two offset panels");
+    reg(g, 1, 0, 0, 100, 40, NK_UI_FOCUS_ROW_MEMBER, 0, 10);
+    reg(g, 2, 110, 120, 100, 40, NK_UI_FOCUS_ROW_MEMBER, 0, 11);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 2 && nk_ui_focus_move(g, NK_UI_DIR_UP) == 1,
+          "vertical moves connect panels entirely above and below one another");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+static int test_partly_visible_child(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScroller outer = {10, {0, 100, 200, 200}, 0, 100, 200, 400, 0};
+    NkUiFocusScroller inner = {11, {0, 0, 200, 150}, 0, 0, 200, 150, 10};
+    CHECK(g, "create graph");
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &outer) && nk_ui_focus_register_scroller(g, &inner),
+          "register nested panels");
+    reg(g, 1, 0, 40, 80, 40, 0, 0, 0);
+    reg(g, 2, 110, 10, 80, 100, 0, 0, 11);
+    reg(g, 3, 0, 120, 80, 40, 0, 0, 10);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 3) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 2,
+          "visit the partly visible nested row before the fixed header");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 /* A page of option rows under a tab strip (Settings > Enhanced): each row owns left and
    right and holds pointer-only choices, and the rows beside the strip name its active tab.
    Ids: 1 the play mode row; 11 to 14 the tabs, 11 active; 21 and 22 the rows, with the
@@ -923,6 +984,15 @@ static int test_ragged_row(void) {
               nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 1u,
           "the clipped part of a row cannot take a sideways move between tabs");
     CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 3u, "Down still reaches the visible row");
+    panel.viewport.w = panel.content_w = 300;
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &panel), "register a wider list");
+    reg(g, 1, 10, 0, 80, 40, 0, 0, 0);
+    reg(g, 2, 200, 0, 80, 40, 0, 0, 0);
+    reg(g, 3, 100, 20, 20, 40, 0, 0, 10);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 1) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 2 &&
+          nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 1, "a narrow clipped button cannot steal a tab move");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -3536,10 +3606,14 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
+    int tall = test_tall_button_between_bars();
+    int diagonal = test_diagonal_panels();
+    int nested = test_partly_visible_child();
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
         !test_list_to_read() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
-        !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
+        !test_ragged_row() || !tall || !diagonal || !nested ||
+        !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
         !test_press_at_the_foot_moves_nothing() ||
         !test_press_stays_in_a_shrinking_view() || !test_a_page_opens_at_its_top() ||

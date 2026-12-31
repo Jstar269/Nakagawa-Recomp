@@ -22108,17 +22108,22 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_enhanced_options_do_nothing_while_a_game_runs(self) -> None:
         """#2055: while a game runs, the title page's Enhanced options and Play mode change
         nothing (NK_UI_TEST_GAME_RUNNING fakes the running game)."""
+        # Disabled buttons are skipped by the pad. Click each by its laid-out ID.
+        def click(control: str) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+                    "MOUSE_UP", "WAIT_MS=200")
+
         run = self.next_ui_run(
             "library",
-            (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, "KEY_RETURN", "WAIT_MS=120",
-             *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200", "CLOSE", "CLOSE"),
+            (*self.OPEN_FIRST, *click(self.TITLE_PLAY_MODE), *click(self.TITLE_PLAY_OPTIONS),
+             "CLOSE", "CLOSE"),
             wait_background=True,
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
                        "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertTrue(all(frame["game_running"] == "1" for frame in frames))
-        self.assertEqual({view for view, _ in self.screens(run)}, {"library"},
+        self.assertEqual(self.screens(run), [("library", "1"), ("library", "2")],
                          "Enhanced options opens nothing while a game runs")
         self.assertEqual([mode for _, mode in self.play_badges(run, "TEST00005")],
                          ["Library default"], "Play mode changes nothing while a game runs")
