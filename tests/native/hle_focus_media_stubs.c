@@ -207,7 +207,7 @@ void unload_prx_image(uint32_t base) { (void)base; focus_fail("unload_prx_image"
 void sr_dump_calls(void) { focus_fail("sr_dump_calls", "hle.c"); }
 int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, uint32_t interrupted_sp, const char *owner,
                               uint32_t *fatal_target) {
-    (void)s; (void)fn; (void)owner; (void)fatal_target;
+    (void)s; (void)fn; (void)interrupted_sp; (void)owner; (void)fatal_target;
     focus_fail("hle_dispatch_guest_scoped", "hle.c guest callbacks"); return 0;
 }
 uint64_t sr_savedata_stamp_tick(void) { focus_fail("sr_savedata_stamp_tick", "hle_rtc.c"); return 0; }
