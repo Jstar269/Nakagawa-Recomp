@@ -89,7 +89,7 @@ class TestTitleBuild(unittest.TestCase):
             prefix = Path(temporary) / "msys64/ucrt64"
             case = TestWindowsCompiler()
             case.prefix = prefix
-            with self.assertRaisesRegex(unittest.SkipTest, "TOOLCHAIN_MISSING: .*mingw-w64-ucrt-x86_64-vulkan-headers"):
+            with self.assertRaisesRegex(unittest.SkipTest, "mingw-w64-ucrt-x86_64-vulkan-headers"):
                 case.test_every_header_a_title_build_reads_is_carried()
             header = prefix / "include/vulkan/vulkan.h"
             header.parent.mkdir(parents=True)
@@ -200,7 +200,7 @@ class TestWindowsCompiler(unittest.TestCase):
 
     def test_every_header_a_title_build_reads_is_carried(self) -> None:
         if not (self.prefix / "include/vulkan/vulkan.h").is_file():
-            raise unittest.SkipTest("TOOLCHAIN_MISSING: install mingw-w64-ucrt-x86_64-vulkan-headers")
+            raise unittest.SkipTest("needs the package mingw-w64-ucrt-x86_64-vulkan-headers")
         root = self.prefix.parents[1]
         headers = [path.relative_to(root).as_posix() for folder in ("include", "lib/gcc/x86_64-w64-mingw32")
                    for path in (self.prefix / folder).rglob("*") if path.is_file()]
