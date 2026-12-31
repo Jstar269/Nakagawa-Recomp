@@ -3177,12 +3177,11 @@ static int coherence_run_uv_edge_clamp(void) {
                 double u = coh_edge_coord(e->ul, e->ur, (uint32_t)n, turned ? dy : dx, s, separable);
                 double v = turned ? coh_edge_coord(e->vb, e->vt, (uint32_t)n, dx, s, separable)
                                   : coh_edge_coord(e->vt, e->vb, (uint32_t)n, dy, s, separable);
-                /* PSP-GE-EXACT-008, 16 on 12. This strip's diagonal runs from top left to bottom right.
-                 * Below it the mirrored rows count up from the bottom, above it they keep the higher texel. */
+                /* 16 on 12: a column on an edge takes the lower texel (PSP-GE-EXACT-008). Rows mirrored in v keep the
+                 * higher one on both sides of this strip's diagonal (ge-texel-edges, te-skew-u-18, #6244). */
                 if (s == 1 && nearest && !e->sprite && separable) {
                     static const int forward[] = {0,1,3,4,5,7,8,9,11,12,13,15};
                     u = forward[dx];
-                    if (dy > dx) v = forward[n - 1 - dy];
                 }
                 if (!separable) u += (((double)dy + 0.5) / (double)s) * (double)e->shear / (double)n;
                 const float wr = coh_edge_sample(v, nearest, clampwrap);   /* red: the row */
@@ -5580,7 +5579,9 @@ typedef struct ParityTally {
     unsigned max_gpu_vs_sw, max_gpu_vs_r6, max_sw_vs_r6;
 } ParityTally;
 
-static int coherence_run_blend_parity(void) {
+/* `exact` is blend_exact's answer: every sum and difference equals ge.c's, or only those the shader has to draw do and
+ * the pipeline's stay within PARITY_FF_BOUND. */
+static int blend_parity_matrix(int exact) {
     const uint32_t fba = 0x00140000u;
     const uint32_t base = 0x04000000u | fba;
     const uint32_t vaddr = 0x00101000u;
@@ -5600,7 +5601,9 @@ static int coherence_run_blend_parity(void) {
                 const uint32_t mode = sfp | (dfp << 4) | (eq << 8);
                 const uint32_t list = parity_list(base, vaddr, mode, fixa, fixb, sprites, 0);
                 /* Only min and max ignore both products on the pipeline. */
-                const int shader_path = eq != 3u && eq != 4u;
+                const int minmax = eq == 3u || eq == 4u;
+                const int shader_path = exact ? !minmax : blend_needs_shader(sfp, dfp, eq, fixa, fixb);
+                const unsigned bound = shader_path || minmax ? 0u : PARITY_FF_BOUND;
                 ParityTally *tally = shader_path ? &shader : &ff;
 
                 /* Vulkan path */
@@ -5656,7 +5659,7 @@ static int coherence_run_blend_parity(void) {
                 if (max_gr > tally->max_gpu_vs_r6) tally->max_gpu_vs_r6 = max_gr;
                 if (max_sr > tally->max_sw_vs_r6) tally->max_sw_vs_r6 = max_sr;
 
-                if (max_gs || max_sr) {
+                if (max_gs > bound || max_sr) {
                     /* first deviating pixel, with its inputs, for the failure report */
                     for (uint32_t i = 0; i < sprites * 16u; i++) {
                         uint32_t sprite = i / 16u, px = i % 4u, py = (i / 4u) % 4u;
@@ -5682,12 +5685,32 @@ static int coherence_run_blend_parity(void) {
     if (!ok) return 0;
     printf("gpu coherence selftest: PASS %-22s combos=%u max_delta_vs_ge_c=0 (shader blend, exact)\n",
            "blend-parity-shader", shader.combos);
-    printf("gpu coherence selftest: PASS %-22s combos=%u max_delta_vs_ge_c=%u (min/max, exact)\n",
-           "blend-parity-ff", ff.combos, ff.max_gpu_vs_sw);
+    printf("gpu coherence selftest: PASS %-22s combos=%u max_delta_vs_ge_c=%u (%s)\n",
+           "blend-parity-ff", ff.combos, ff.max_gpu_vs_sw, exact ? "min/max, exact" : "fixed function, at most 2");
     printf("gpu coherence selftest: INFO r6-reference shader gpu_vs_r6=%u sw_vs_r6=%u "
            "ff gpu_vs_r6=%u sw_vs_r6=%u\n",
            shader.max_gpu_vs_r6, shader.max_sw_vs_r6, ff.max_gpu_vs_r6, ff.max_sw_vs_r6);
     return 1;
+}
+
+static int coherence_run_blend_parity(void) {
+    const int ace = g_ace_on, chosen = s_exact_blend;
+    s_exact_blend = -1;
+    g_ace_on = 1;
+    const int enhanced = blend_exact();
+    g_ace_on = 0;
+    const int authentic = blend_exact();
+    g_ace_on = ace;
+    int ok = !enhanced && authentic == s_dst_interlock;
+    if (!ok) fprintf(stderr, "gpu coherence selftest [blend-parity]: FAIL exact products in Enhanced %d, in Authentic %d with the "
+                             "interlock %d\n", enhanced, authentic, s_dst_interlock);
+    for (s_exact_blend = 0; s_exact_blend < 2 && ok; s_exact_blend++) {
+        s_tmpl_ok = 0;
+        ok = blend_parity_matrix(s_exact_blend);
+    }
+    s_exact_blend = chosen;
+    s_tmpl_ok = 0;
+    return ok;
 }
 
 /* ---- submission granularity (#827, issue #323) --------------------------------------------
@@ -15639,8 +15662,9 @@ static int coherence_run_pipeline_minmax(void) {
 
     parity_vertices(vaddr, sprites);
     ge_set_gpu_hooks(&k_hooks);
-    const int shared = s_dyn_state;
+    const int shared = s_dyn_state, exact = s_exact_blend;
     s_dyn_state = 0;   /* a pipeline per state (#4076): pipe-shared has the other way */
+    s_exact_blend = 0; /* the pipeline blends ADD here */
     for (size_t op = 0; op < sizeof equations / sizeof equations[0]; op++) {
         const uint32_t eq = equations[op];
         const unsigned variants = eq == 4u ? 3u : 2u;
@@ -15665,6 +15689,7 @@ static int coherence_run_pipeline_minmax(void) {
                         s_replay_stats.fallback_prims - fallback0, s_replay_stats.snapshot_requests - snapshots0);
                 coherence_reset_targets();
                 s_dyn_state = shared;
+                s_exact_blend = exact;
                 return 0;
             }
             const unsigned long creates = s_pcache_creates - creates0;
@@ -15711,6 +15736,7 @@ static int coherence_run_pipeline_minmax(void) {
         }
     }
     s_dyn_state = shared;
+    s_exact_blend = exact;
     coherence_reset_targets();
     if (!coherence_run_minmax_routes()) ok = 0;
     if (ok) printf("gpu coherence selftest: PASS %-22s MIN/MAX reused both factor pairs; ADD and the mask "
@@ -24114,7 +24140,7 @@ static int special_first_from_cache(const char *name) {
     return 1;
 }
 
-static int coherence_run_special_first(void) {
+static int special_first_cases(void) {
     const char *name = "special-first";
     if (s_special_mode != 1 || !s_special_thread || s_dyn_state == 2) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL mode %d, shared state %d (run with --special 1 and --dynamic-state 0, or "
@@ -24198,6 +24224,15 @@ static int coherence_run_special_first(void) {
            "the next new state drew with it at once; a state that came while the worker was at one waited for that, and nobody waited for one "
            "out of a cache\n", name, waits, (double)s_special_wait_ns / 1e6);
     return 1;
+}
+
+/* Its states are the pipeline's own blends, one pipeline each. */
+static int coherence_run_special_first(void) {
+    const int exact = s_exact_blend;
+    s_exact_blend = 0;
+    const int ok = special_first_cases();
+    s_exact_blend = exact;
+    return ok;
 }
 
 static int pcs_create(uint64_t ns);
@@ -33929,6 +33964,7 @@ static int coherence_run_image_failure_restart(void) {
 }
 
 static int coherence_selftest_cases(void) {
+    s_exact_blend = 1;   /* compare with a PSP to the last step; the cases about the pipeline's own blend turn it off */
     /* SR_GPU_COHERENCE_CASE=scaled-upload (the harness's --case) runs that case alone, as the
      * recipe does at render scales 2 and 4: the other fixtures expect 1x pixels (a filtered sample
      * lands on other device pixels at a higher scale). Any other value fails. */

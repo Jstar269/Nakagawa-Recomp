@@ -123,9 +123,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c` (`ram_fb`), and so does a draw
   into one that textures, at any level, from rows of it inside the scissor, where `ge.c` samples pixels the
   same draw has stored. A blend into an 8888 RAM framebuffer that fixed function can express uses the
-  fixed-function blend, as one in VRAM does, so guest memory may then differ from `ge.c`'s by up to 2 a colour
-  channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in `gpu-coherence-selftest`
-  compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
+  fixed-function blend where one in VRAM does (`blend_exact`), so guest memory may then differ from `ge.c`'s by up
+  to 2 a colour channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in
+  `gpu-coherence-selftest` compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
 - A write mask that keeps some bits of a channel and writes others (#3294) is applied in
   `psp.frag`, as the last step of the pixel, from the destination it reads (`BL_WMASK`); the
   Vulkan colour write mask takes the channels that are kept or written whole, judged on the bits
@@ -140,7 +140,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
   `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
   triangle's three corners. Higher scales still interpolate in floating point.
-  At 1x the nearest 2D pictures in #6244 use the PSP's texel edges even at quarter positions.
+  At 1x the nearest 2D pictures in #6244 use the PSP's texel edges even a quarter of a pixel off the grid. Half a
+  pixel off isn't measured and keeps the plain pixel-centre rule.
   A nonzero region start still sends the draw to `ge.c`.
   A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
 - A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
@@ -152,8 +153,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   blends differ from the software blender's truncating integer products by at most 2 LSB
   (analytic bound: truncation of two products plus round-to-nearest). Shader blends are
   bit-exact to `ge.c` for non-overlapping primitives. Measured by the
-  `gpu-coherence-selftest` blend-parity matrix (726 factor/equation states on synthetic
-  draws). Overlapping primitives inside one batch (#2109) depend on the destination-read
+  `gpu-coherence-selftest` blend-parity matrix (968 factor/equation states on synthetic
+  draws). In Authentic on the interlock path below, sums and differences on an 8888 target blend in
+  the shader too (`blend_exact`): the PSP cuts each product before it adds. Overlapping primitives inside one batch (#2109) depend on the destination-read
   path below.
 - Destination reads (shader blends and the stencil test, #2109). On the snapshot path every
   primitive of a batch reads one copy of the target taken before the batch, so a primitive

@@ -1946,9 +1946,12 @@ One console is one data point; see §11. Nothing here closes issue #70
   *What this does not say.*
 
   - The PSP did not run Vulkan. At 1x `psp-raster` checks PSP-GE-RASTER-001 directly. In the separate
-    8888 blend matrix, `--case blend-parity` checks 726 shader combinations and 242 pipeline min/max
-    combinations against `ge.c` and the R6 rule. All must agree. The matrix leaves stencil off.
-    Blends with a fixed stencil write can use the pipeline and differ by two steps per channel.
+    8888 blend matrix, `--case blend-parity` checks 968 combinations against `ge.c` and the R6 rule, twice.
+    With the integer products in the shader all must agree, 242 pipeline min/max combinations among them.
+    With the pipeline's own blend, 582 shader combinations must agree and 386 pipeline ones stay within two
+    steps per channel. The matrix leaves stencil off. Authentic uses the integer products on a card with
+    ordered destination reads (`blend_exact` in `ge_gpu.c`). Enhanced, and a card without them, use the pipeline.
+    Blends with a fixed stencil write can use the pipeline too.
     Texture functions use integers in Authentic and at 1x. Enhanced above 1x keeps fractional colour
     steps except where a colour test or partial mask needs integers.
   - `ge-cpu-profile-validate-selftest` draws all eight `quad-*` pictures through `ge.c`. At 1x, `bilinear-exact` checks both renderers

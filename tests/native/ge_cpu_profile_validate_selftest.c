@@ -5721,10 +5721,20 @@ static void test_picture_unchanged(void) {
     for (unsigned i = 0; i < 4; i++) {
         *coords[i] = 0.125f;
         expect(!ge_picture_triangle(&g, &a, &b, &c), "triangle edges", "accepted an eighth");
+        /* Only a corner's place is refused at a half: a texel coordinate may have one. */
+        *coords[i] = 0.5f;
+        expect(ge_picture_triangle(&g, &a, &b, &c) == (i >= 2), "triangle edges", "wrong answer at a half");
         *coords[i] = 0;
     }
     /* Test the active filter and the level-zero boundary on each path. */
     const GeVtx end = { .x = 12, .y = 12, .u = 8, .v = 8, .rw = 1 };
+    for (int q = 0; q < 4; q++) {
+        GeVtx from = a, to = end;
+        from.x += q * 0.25f;
+        to.x += q * 0.25f;
+        expect((ge_sprite_step(&g, &from, &to, 0, 12, 12, 0, 8, 0, 8, 1).span != 0) == (q != 2), "sprite edges",
+               "a half is not measured, a quarter is");
+    }
     static const struct { unsigned filter, mode; float bias; int want; } filters[] = {
         { 1, 0, 0, 1 }, { 0x100, 0, 0, 0 }, { 4, 0, 0, 1 }, { 4, 1, 0, 1 },
         { 4, 1, 0.4375f, 1 }, { 4, 1, 0.5f, 0 }, { 6, 1, 0.0625f, 0 }, { 4, 2, 0, 0 },

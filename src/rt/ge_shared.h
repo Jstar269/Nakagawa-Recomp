@@ -647,6 +647,9 @@ static inline int ge_picture_nearest(const GeState *g, int minify, float rho) {
 }
 
 static inline int ge_quarter(float x) { return 4 * x == floorf(4 * x); }
+/* Where a corner may lie: the recording has whole pixels and a quarter. At a half the first pixel's centre is on
+ * the picture's own edge, where the lower texel would be one outside it; that is not measured. */
+static inline int ge_quarter_corner(float x) { return ge_quarter(x) && (x == floorf(x) || 2 * x != floorf(2 * x)); }
 
 static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, const GeVtx *b, int persp,
                                          int width, int height, float left, float right, float top, float bottom,
@@ -660,7 +663,7 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
     const int span = columns ? width : height;
     if (!g->tex_enable || g->clear || width <= 0 || height <= 0 || c0 == c1 ||
         (persp && (!ge_sprite_on_grid(a, b) || x0 != floorf(x0))) ||
-        fabsf(x1 - x0) != span || !ge_quarter(x0) || !ge_quarter(x1) ||
+        fabsf(x1 - x0) != span || !ge_quarter_corner(x0) || !ge_quarter_corner(x1) ||
         !ge_quarter(c0) || !ge_quarter(c1) || fabsf(c0) > 16777216.0f || fabsf(c1) > 16777216.0f)
         return (GeSpriteStep){0};
     const float rho = fmaxf(fabsf(right - left) / width, fabsf(bottom - top) / height);
@@ -685,7 +688,7 @@ static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const Ge
     int aligned = 0;
     for (int i = 0; i < 3; i++) {
         const GeVtx *p = v[i], *q = v[(i + 1) % 3];
-        if (p->rw != 1.0f || !ge_quarter(p->x) || !ge_quarter(p->y) ||
+        if (p->rw != 1.0f || !ge_quarter_corner(p->x) || !ge_quarter_corner(p->y) ||
             !ge_quarter(p->u) || !ge_quarter(p->v)) return 0;
         if (p->x == q->x || p->y == q->y) aligned = 1;
     }

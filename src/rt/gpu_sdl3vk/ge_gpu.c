@@ -56,8 +56,9 @@
  *    so the RGBA8 target image round-trips guest VRAM bit-exactly — no color or
  *    depth drift across consecutive frames.
  *  - Blending: min/max map exactly to Vulkan because both ignore the factors.
- *    Ordinary 8888 sums and differences cut each product in the shader. They split
- *    overlapping primitives on the snapshot path. Everything fixed function cannot
+ *    Ordinary 8888 sums and differences cut each product in the shader where
+ *    blend_exact says so, and split overlapping primitives on the snapshot path.
+ *    Elsewhere the pipeline blends them, within two steps. Everything fixed function cannot
  *    express — every doubled alpha factor, absdiff, equations 6 and 7, two distinct FIX
  *    constants, and any blend onto a 16-bit target
  *    (the hardware quantizes/dithers the blend RESULT on store) — runs as SHADER
@@ -4562,6 +4563,11 @@ static SnapRect pending_box(void) {
  * close to a PSP as it can be, at every scale. Enhanced is the same game looking better: exact at 1x, where the pixels are
  * a PSP's, and above it as fine as the card filters. */
 static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
+/* Are ordinary 8888 sums and differences a PSP's own, which cuts each product before it adds (PSP-GE-EXACT-001)? The shader
+ * needs the pixel below for that, one overlapping primitive after another. Authentic does it where the card orders those reads
+ * by itself. On any other card every overlap would cost a copy of the picture, for one or two steps of a colour. */
+static int s_exact_blend = -1;   /* -1: that rule. 0 or 1: a selftest's choice */
+static int blend_exact(void) { return s_exact_blend >= 0 ? s_exact_blend : !g_ace_on && s_dst_interlock; }
 /* psp.frag's own texel reads (whole_index, ct_place) wrap at a power of two, as every side of a texture is. An image a
  * texture pack draws over part of a texture (s_tex_bound_cover) can have any side: such a draw keeps the sampler. */
 static int pc_tex_wraps(const PushPC *pc) {
@@ -11811,7 +11817,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
      * blends there too. */
     const int logic = ge_logic_active(g);
 
-    /* Blending: prefer the integer products for add and subtract. */
+    /* Blending: the integer products for add and subtract where blend_exact asks for them. */
     int shblend = 0;
     b->bconst[3] = 1.0f;
     if (!clear && g->blend_enable) {
@@ -11832,7 +11838,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         /* PSP-GE-EXACT-001 cuts both products before add or subtract. Keep the
          * fixed stencil path above and preserve primitive order for the blends
          * that move from the pipeline to the shader. */
-        if (!shblend && sfix == SFIX_NONE && eq <= 2u) {
+        if (!shblend && sfix == SFIX_NONE && eq <= 2u && blend_exact()) {
             b->ordered_blend = 1;
             shblend = 1;
         }
