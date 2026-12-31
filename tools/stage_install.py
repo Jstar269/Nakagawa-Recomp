@@ -1530,11 +1530,30 @@ def _aes_tables() -> dict[str, bytes]:
     return tables
 
 
+def _library_texts() -> dict[str, bytes]:
+    """Texts that common libraries put into every program that links them, laid out as a 32-bit compiler does."""
+
+    def laid_out(*texts: str) -> bytes:  # each with its zero byte, the next one at a multiple of four
+        return b"".join(text.encode("ascii") + bytes(4 - len(text) % 4) for text in texts)
+    traits = "std::char_traits<char>"
+    return {
+        "messages of the C++ runtime's last handler (GNU libstdc++, vterminate.cc)":
+            laid_out("terminate called recursively\n", "terminate called after throwing an instance of '"),
+        "short names and full names of the standard strings and streams (GNU libiberty, cp-demangle.c)":
+            laid_out("std::string", f"std::basic_string<char, {traits}, std::allocator<char> >",
+                     *(text for name in ("istream", "ostream", "iostream")
+                       for text in (f"std::{name}", f"std::basic_{name}<char, {traits} >"))),
+        "messages of inflate for a damaged block (zlib, inflate.c)":
+            laid_out("invalid block type", "invalid stored block lengths", "too many length or distance symbols",
+                     "invalid code lengths set", "invalid bit length repeat"),
+    }
+
+
 def _public_tables() -> dict[str, bytes]:
     """The reviewed exceptions of the original bytes scan, by their public source.
 
     C runtimes and common libraries carry these tables, so a game and this package can both hold one.
-    Each is computed from its definition or written as numbers, never copied from a game. Add one only
+    Each is computed from its definition or written from that source, never copied from a game. Add one only
     when the scan has reported it and a public source defines every byte of it.
     """
     crc = list(range(256))
@@ -1601,6 +1620,7 @@ def _public_tables() -> dict[str, bytes]:
             struct.pack("<4Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65),
         "section names of a PSP module (PSPSDK's linkfile.prx)":
             b"".join(b"." + name.encode("ascii") + b"\0" for name in sections),
+        **_library_texts(),
     }
 
 

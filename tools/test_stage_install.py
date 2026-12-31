@@ -3373,11 +3373,30 @@ class OriginalBytesTests(unittest.TestCase):
             "00f9e0a8d0a09aee", "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e",
             "a9bec6bc6dbfe7e4", "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "a376766054f7ba10",
             "555a5cf4dd430d6c", "ec3438eea867cafc", "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+            "8bfd3517a9123f38", "82b863ee154fb4a7", "6e497ba9d0086c60",
         )
         found = {label: hashlib.sha256(table).hexdigest()[:16]
                  for label, table in stage_install._public_tables().items()}
         self.assertEqual({label: digest for label, digest in found.items() if digest not in reviewed}, {})
         self.assertEqual(tuple(found.values()), reviewed)
+
+    def test_the_inflate_messages_are_what_zlib_says(self):
+        """Python's zlib refuses five damaged blocks with the five messages, in the order of inflate.c."""
+        table, = (table for label, table in stage_install._public_tables().items() if "zlib, inflate.c" in label)
+        said = [text.decode("ascii") for text in table.split(b"\0") if text]
+        dynamic = "101" + "00000" + "00000" + "0000"  # last block, own codes, the smallest counts
+        for text, bits in zip(said, (
+            "111",  # a block type that does not exist
+            "100" + "0" * 37,  # a stored block whose two lengths do not match
+            "101" + "1" * 14,  # own codes, more than there can be
+            dynamic + "100" * 4,  # four codes of one bit
+            dynamic + "100" * 2 + "000" * 2 + "000",  # a repeat before there is a length
+        ), strict=True):
+            with self.subTest(text):
+                bits = bits.ljust(-(-len(bits) // 8) * 8, "0")
+                block = bytes(int(bits[at:at + 8][::-1], 2) for at in range(0, len(bits), 8))
+                with self.assertRaisesRegex(zlib.error, f"{text}$"):
+                    zlib.decompress(block + bytes(8), -15)
 
     def test_the_deflate_tables_read_and_write_what_zlib_does(self):
         """zlib's own stream of fixed codes, decoded with inflate's tables and written again with deflate's, gives
