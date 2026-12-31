@@ -296,7 +296,7 @@ def _outside_path_end(text: str, start: int, body: int) -> int:
         break
     if text.startswith('"', end):
         size = end - len(text[start:end].rstrip("\\")) - start
-        # In "D:\\" the backslash is the drive's own, unless the quote before it is escaped too. Then
+        # After a drive alone the backslash is the drive's, unless the quote before it is escaped too. Then
         # this is a drive without a folder, which is no path, and the end is before ``body``.
         if size % 2 and (doubled or size > 1 or text[end - 2] != ":" or text.endswith('\\"', 0, start)):
             end = line_end = end - 1

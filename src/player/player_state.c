@@ -11114,7 +11114,7 @@ static const char *player_report_outside_end(const char *start, const char *p, c
     if (*end == '"') {
         size_t run = 0;
         while (end - run > p && end[-1 - (ptrdiff_t)run] == '\\') ++run;
-        /* In "D:\" the backslash is the drive's own, unless the quote before it is escaped too. Then
+        /* After a drive alone the backslash is the drive's, unless the quote before it is escaped too. Then
            this is a drive without a folder, which is no path, and the end is before `body`. */
         if (run % 2u == 1u && (doubled > 0 || run > 1u || end[-2] != ':' ||
                                (p - start >= 2 && p[-1] == '"' && p[-2] == '\\'))) line_end = --end;
