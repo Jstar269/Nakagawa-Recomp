@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **692** (declared in `recomp.h`: 582)
-- reach class: emitter-reached 120, production-runtime-only 533, selftest-only 0, address-only 7, none 32
-- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 586
+- helpers: **693** (declared in `recomp.h`: 583)
+- reach class: emitter-reached 120, production-runtime-only 534, selftest-only 0, address-only 7, none 32
+- provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 587
 
 ## Helpers
 
@@ -215,6 +215,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_host_pump_enter` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
 | `sched_host_pump_held` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
 | `sched_host_pump_leave` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
+| `sched_host_thread_end` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_abandon` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_done` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_finish` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |

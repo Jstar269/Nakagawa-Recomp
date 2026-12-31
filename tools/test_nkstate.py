@@ -472,7 +472,10 @@ class WalkedVariableTests(unittest.TestCase):
             "s_twin_px s_twin_refused_report s_twin_show_authentic s_twin_slot s_twin_units_copied "
             "s_wide_d s_wide_epochs s_wide_last s_wide_slot s_wing s_wing_x0 s_wing_x1"),
         "the user's or the host's: quitting, pausing, fast forward, pacing to the host's clock or screen, "
-        "headphones, battery, the keyboard as the window showed it, whether it could draw the last dialog": (
+        "headphones, battery, the keyboard as the window showed it, whether it could draw the last dialog, "
+        "whether Windows schedules the paced thread as a game's": (
+            "s_av_revert s_av_set s_last_error s_mmcss_handle s_mmcss_heavy s_mmcss_look_cpu_ns "
+            "s_mmcss_look_ns s_mmcss_out s_mmcss_wanted s_mmcss_was_in s_thread_times "
             "s_dialog_draw_failed s_osk_shown s_pace_follows s_pace_period3 s_screen "
             "s_ms0_renames_kept s_flip_unshown s_flip_unshown_read_seq s_host_long_sleep "
             "s_ff_setting "

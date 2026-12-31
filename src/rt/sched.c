@@ -112,6 +112,9 @@ void sched_liveness_set_starvation_limit(unsigned limit);
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#ifdef _WIN32
+#include <SDL3/SDL_loadso.h>   /* avrt.dll, for the MMCSS task (#4275) */
+#endif
 #define NK_THREAD_CALL SDLCALL
 #define nk_high_priority() SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)
 #define nk_thread_join(t) SDL_WaitThread(t, NULL)
@@ -3264,12 +3267,15 @@ static void det_host_pace(void) {
     }
 }
 
+static void sched_mmcss_look(uint64_t now);
+
 static void deliver_vblank(void) {
     sched_pause_assert_no_guest("deliver_vblank");
     /* Reset the host-clock quantum so the OOB source check in sr_yield won't double-fire. */
     vblank_pace_quantum_init();
     vblank_clock_reset();
     s_vbl_count++;
+    sched_mmcss_look(s_last_vblank_ns);
     if (g_ace_on) {
         const int normal_epoch = s_readout_old_vblanks == 0;
         if (!normal_epoch) s_readout_old_vblanks--;
@@ -5139,6 +5145,197 @@ static void sched_preempt_timer_spend(void) {
 /* A fast-forward speed change: the same guest deadline now falls at another host time. */
 static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
 
+/* ---- MMCSS: the "Games" task for the scheduler's thread (#4275) ----------------------------
+ * On Windows the paced scheduler's thread also registers with the Multimedia Class Scheduler
+ * Service under the task "Games" (AvSetMmThreadCharacteristicsW, avrt.dll), the standard way for a
+ * game's main thread to keep its timing on a busy PC. MMCSS raises the thread while its window is
+ * in the foreground and lowers it when the thread has used its share of the CPU (the
+ * SystemResponsiveness reserve), so other programs keep running. Nothing persistent changes, the
+ * process's priority class is left alone and no privilege is needed; a refusal is logged once
+ * and the thread keeps the priority sched_host_thread_raise gave it. A pause leaves the task and
+ * the resume joins it again, unless the run is stopping; the end of the run leaves it on the same
+ * thread (sched_host_thread_end). When the system refuses to take the thread out, the handle is
+ * kept: the thread is still in the task, so nothing joins it a second time and the next leave
+ * tries again. A thread that was in the task and is refused later asks again five seconds after,
+ * while it needs no more than three quarters of a core. One refused at the start doesn't ask again.
+ * SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and leaves it
+ * off). Linux is unchanged.
+ *
+ * The lowering costs a heavy game more than the task gives it. With a load on every core, frames of
+ * 6 and 13 ms of work kept their length in the task, and frames of 15.5 ms took 19 ms instead of 15.
+ * So the thread's own CPU time is read twice a second: a thread that used more than three quarters
+ * of a core leaves the task, and it joins again no sooner than five seconds later, once it needs
+ * less than two thirds. CPU time, not elapsed time: a thread that waits for its core is not busy.
+ * A half second counts only between two readings with no pause and no missing time in it.
+ *
+ * The selftests replace SCHED_MMCSS_SET, SCHED_MMCSS_REVERT and SCHED_MMCSS_CPU_NS before they
+ * include this file. */
+#if NK_HOST_THREADS && !defined(NK_SCHED_HOST_HEADER) && (defined(_WIN32) || defined(SR_SCHED_MMCSS_TEST))
+#ifndef SCHED_MMCSS_SET
+typedef void *(__stdcall *SchedAvSetFn)(const wchar_t *task, unsigned long *index);
+typedef int (__stdcall *SchedAvRevertFn)(void *handle);
+typedef unsigned long (__stdcall *SchedLastErrorFn)(void);
+typedef int (__stdcall *SchedThreadTimesFn)(void *thread, uint64_t *made, uint64_t *ended,
+                                            uint64_t *kernel, uint64_t *user);
+static SchedAvSetFn s_av_set;
+static SchedAvRevertFn s_av_revert;
+static SchedLastErrorFn s_last_error;
+static SchedThreadTimesFn s_thread_times;
+
+static int sched_mmcss_load(void) {
+    static int loaded = -1;
+    if (loaded >= 0) return loaded;
+    SDL_SharedObject *avrt = SDL_LoadObject("avrt.dll");
+    SDL_SharedObject *kernel = SDL_LoadObject("kernel32.dll");
+    if (avrt) {
+        s_av_set = (SchedAvSetFn)SDL_LoadFunction(avrt, "AvSetMmThreadCharacteristicsW");
+        s_av_revert = (SchedAvRevertFn)SDL_LoadFunction(avrt, "AvRevertMmThreadCharacteristics");
+    }
+    if (kernel) {
+        s_last_error = (SchedLastErrorFn)SDL_LoadFunction(kernel, "GetLastError");
+        s_thread_times = (SchedThreadTimesFn)SDL_LoadFunction(kernel, "GetThreadTimes");
+    }
+    loaded = s_av_set && s_av_revert;
+    return loaded;
+}
+
+/* The task handle, or NULL with the system's error code (0 when avrt.dll is missing). */
+static void *sched_mmcss_system_set(unsigned long *error) {
+    *error = 0;
+    if (!sched_mmcss_load()) return NULL;
+    unsigned long index = 0;   /* 0 on the first call, as the API asks */
+    void *handle = s_av_set(L"Games", &index);
+    if (!handle && s_last_error) *error = s_last_error();
+    return handle;
+}
+
+/* 1 when the thread left the task; 0 with the system's error code when it did not. */
+static int sched_mmcss_system_revert(void *handle, unsigned long *error) {
+    *error = 0;
+    if (s_av_revert(handle)) return 1;
+    if (s_last_error) *error = s_last_error();
+    return 0;
+}
+
+/* The CPU time this thread has used; 0 when the system does not say. */
+static uint64_t sched_mmcss_system_cpu_ns(void) {
+    uint64_t made, ended, kernel = 0, user = 0;   /* FILETIMEs: 100 ns units, in steps of a tick */
+    if (!s_thread_times || !s_thread_times((void *)(intptr_t)-2, &made, &ended, &kernel, &user))
+        return 0;   /* -2 is GetCurrentThread() */
+    return (kernel + user) * 100u;
+}
+#define SCHED_MMCSS_SET sched_mmcss_system_set
+#define SCHED_MMCSS_REVERT sched_mmcss_system_revert
+#define SCHED_MMCSS_CPU_NS sched_mmcss_system_cpu_ns
+#endif
+
+#define SCHED_MMCSS_LOOK_NS 500000000u
+#define SCHED_MMCSS_LOOKS_OUT 10
+static void *s_mmcss_handle;
+static int s_mmcss_wanted = -1;   /* -1 until the scheduler's thread first asks */
+static int s_mmcss_was_in;        /* it has been in the task in this run */
+static int s_mmcss_out;           /* out for its load or a later refusal; the looks left before it may join */
+static int s_mmcss_heavy;         /* out for its load: back only under two thirds of a core */
+static uint64_t s_mmcss_look_ns, s_mmcss_look_cpu_ns;   /* the last look; no CPU time: nothing to compare with */
+
+static void sched_mmcss_join(void) {
+    if (s_mmcss_wanted < 0) {
+        const char *v = getenv("SR_MMCSS");
+        s_mmcss_wanted = !v || !v[0] || strcmp(v, "1") == 0;
+        if (v && strcmp(v, "0") != 0 && !s_mmcss_wanted)
+            fprintf(stderr, "sched: SR_MMCSS=%s is neither 0 nor 1; the scheduler's thread does not "
+                            "join MMCSS\n", v);
+        fflush(stderr);
+    }
+    if (!s_mmcss_wanted || s_mmcss_handle || s_mmcss_out) return;
+    static int s_said[2];
+    unsigned long error = 0;
+    s_mmcss_handle = SCHED_MMCSS_SET(&error);
+    const int in = s_mmcss_handle != NULL;
+    s_mmcss_heavy = 0;
+    if (in) s_mmcss_was_in = 1;
+    else if (s_mmcss_was_in) s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
+    else s_mmcss_wanted = 0;
+    if (s_said[in]) return;
+    s_said[in] = 1;
+    if (in)
+        fprintf(stderr, "sched: the scheduler's thread joined the MMCSS task Games (SR_MMCSS=0 turns "
+                        "this off)\n");
+    else
+        fprintf(stderr, "sched: MMCSS refused the task Games for the scheduler's thread (error %lu); "
+                        "it keeps the priority it has\n", error);
+    fflush(stderr);
+}
+
+static int sched_mmcss_run_is_ending(void) {
+    return sr_sched_stop_requested && sr_sched_stop_requested();
+}
+
+static void sched_mmcss_leave(void) {
+    if (!s_mmcss_handle) return;
+    unsigned long error = 0;
+    if (SCHED_MMCSS_REVERT(s_mmcss_handle, &error)) {
+        s_mmcss_handle = NULL;
+        return;
+    }
+    static int s_said;
+    if (s_said) return;
+    s_said = 1;
+    fprintf(stderr, "sched: MMCSS did not take the scheduler's thread out of the task Games (error "
+                    "%lu); the thread stays in it and does not join again\n", error);
+    fflush(stderr);
+}
+
+/* After a pause: only a thread that asked before asks again. A pause that ends the run does not,
+ * and neither does one the player resumed in the same frame that asked for the stop. */
+static void sched_mmcss_rejoin(int pause_exit_reason) {
+    if (s_mmcss_wanted <= 0 || pause_exit_reason != SR_PAUSE_EXIT_RESUME) return;
+    if (sched_mmcss_run_is_ending()) return;
+    sched_mmcss_join();
+}
+
+/* An interval in which no guest ran says nothing about the game's load. */
+static void sched_mmcss_forget_look(void) { s_mmcss_look_cpu_ns = 0; }
+
+/* At every VBLANK, on the scheduler's thread. */
+static void sched_mmcss_look(uint64_t now) {
+    if (s_mmcss_wanted <= 0 || now - s_mmcss_look_ns < SCHED_MMCSS_LOOK_NS) return;
+    const uint64_t before = s_mmcss_look_cpu_ns, cpu = SCHED_MMCSS_CPU_NS();
+    const uint64_t span = now - s_mmcss_look_ns, used = cpu - before;
+    s_mmcss_look_ns = now;
+    s_mmcss_look_cpu_ns = cpu;
+    if (!before || cpu < before || span > 2u * SCHED_MMCSS_LOOK_NS) return;
+    if (s_mmcss_handle && used * 4u > span * 3u) {
+        sched_mmcss_leave();
+        if (s_mmcss_handle) return;   /* still in the task: the next look tries again */
+        s_mmcss_heavy = 1;
+        s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
+        static int s_said;
+        if (s_said) return;
+        s_said = 1;
+        fprintf(stderr, "sched: this game needs most of a core; the scheduler's thread is out of "
+                        "the MMCSS task Games while it does\n");
+        fflush(stderr);
+    } else if (s_mmcss_out > 1) {
+        s_mmcss_out--;
+    } else if (s_mmcss_out && (s_mmcss_heavy ? used * 3u < span * 2u : used * 4u <= span * 3u) &&
+               !sched_mmcss_run_is_ending()) {
+        s_mmcss_out = 0;
+        sched_mmcss_join();
+    }
+}
+#else
+static void sched_mmcss_look(uint64_t now) { (void)now; }
+static inline void sched_mmcss_forget_look(void) {}
+static inline void sched_mmcss_join(void) {}
+static inline void sched_mmcss_leave(void) {}
+static inline void sched_mmcss_rejoin(int pause_exit_reason) { (void)pause_exit_reason; }
+#endif
+
+/* The run has ended; called on the scheduler's thread, by the driver once its last sched_run has
+ * returned and by sr_run_end before its _Exit. Does nothing when the thread is in no task. */
+void sched_host_thread_end(void) { sched_mmcss_leave(); }
+
 /* The two host threads that keep guest time (#1296): the scheduler's, which runs every guest
  * thread and sleeps until the next deadline when none is ready, and the preemption timer's. At
  * normal priority a busy host keeps either one from its core after its sleep ends: with every
@@ -5261,6 +5458,7 @@ void sched_preempt_timer_start(void) {
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
 #if NK_HOST_THREADS
     s_host_long_sleep = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+    sched_mmcss_join();
 #if defined(__3DS__)
     s32 own = 0x30;   /* the main thread's usual priority, if the call below fails */
     (void)svcGetThreadPriority(&own, CUR_THREAD_HANDLE);
@@ -8049,6 +8247,7 @@ static uint64_t sched_pause_begin(void) {
     const uint64_t latency_us = t0 >= s_pause_request_ns
         ? (t0 - s_pause_request_ns) / 1000u : 0u;
     s_pause_active = 1;
+    sched_mmcss_leave();
     s_away_pending_ns = 0u;
     if (g_ace_on) ace_pause_readout();
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
@@ -8096,6 +8295,7 @@ static void sched_pause_exclude(uint64_t host_delta_ns, uint64_t pace_delta_ns) 
         abort();
     }
     s_pause_total_ns += host_delta_ns;
+    sched_mmcss_forget_look();
 }
 
 static void sched_pause_end(uint64_t t0, int reason) {
@@ -8127,6 +8327,7 @@ static void sched_pause_end(uint64_t t0, int reason) {
     s_pause_count++;
     s_pause_exit_reason = reason;
     s_pause_active = 0;
+    sched_mmcss_rejoin(reason);
     s_pause_requested = 0;
     s_pause_requested_duration_ms = 0;
     s_pause_script_timed = 0;
