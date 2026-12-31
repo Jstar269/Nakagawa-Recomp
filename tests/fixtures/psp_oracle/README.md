@@ -646,6 +646,29 @@ publishes their words.
 
 | Case | Test id | Measurements |
 | --- | --- | --- |
+| `hle-mpeg-atrac` | `PSP-HLE-310` | PLANNED |
+| `hle-printf` | `PSP-HLE-314` | PLANNED |
+| `hle-callback-nids` | `PSP-HLE-315` | PLANNED |
+| `sas-grain-step` | `PSP-HLE-316` | PLANNED |
+| `hle-mpeg-size` | `PSP-HLE-317` | PLANNED |
+| `hle-atrac-end` | `PSP-HLE-318` | PLANNED |
+| `hle-icache` | `PSP-HLE-319` | PLANNED |
+| `hle-icache-range` | `PSP-HLE-320` | PLANNED |
+| `hle-loadexec` | `PSP-HLE-321` | PLANNED |
+| `hle-module-id` | `PSP-HLE-322` | PLANNED, stage case 197 on host0 |
+| `hle-mpeg-restart` | `PSP-HLE-323` | PLANNED |
+| `hle-mpeg-unreg` | `PSP-HLE-324` | PLANNED, crash-prone |
+| `hle-printf-null` | `PSP-HLE-325` | PLANNED, crash-prone |
+| `hle-printf-bad` | `PSP-HLE-326` | PLANNED, crash-prone |
+| `hle-kprintf-null` | `PSP-HLE-327` | PLANNED, crash-prone |
+| `hle-kprintf-bad` | `PSP-HLE-328` | PLANNED, crash-prone |
+| `hle-mpeg-size-header` | `PSP-HLE-329` | PLANNED, crash-prone |
+| `hle-mpeg-size-out` | `PSP-HLE-330` | PLANNED, crash-prone |
+| `hle-icache-null` | `PSP-HLE-331` | PLANNED, crash-prone |
+| `hle-icache-odd` | `PSP-HLE-332` | PLANNED, crash-prone |
+| `hle-icache-end` | `PSP-HLE-333` | PLANNED, crash-prone |
+| `hle-loadexec-null` | `PSP-HLE-334` | PLANNED, crash-prone |
+| `hle-loadexec-size` | `PSP-HLE-335` | PLANNED, crash-prone |
 | `rtc-zero` | `PSP-RTC-ZERO-001` | **MEASURED** (2026-12-31 UTC, PSP-3000, `d5791322d5`). Case 313, XMB or game context. Eight RTC calls for #6326. Each row records the return code and, for calls with output, the output and one guard word preset to `0xa5a5a5a5`. |
 | `kernel-alarm` | `PSP-ALARM-001` | `SetAlarm` with a null handler and zero clock, alarm-table exhaustion count and error (capped at 1024 pending alarms; `out2` is the cap), cancellation after firing/cancel/unknown UID, handler-return re-arm timing, and a bounded semaphore wait from an alarm handler with interrupt state. |
 | `thread-scheduler` | `PSP-THREAD-003` | Suspend UID 0 and self, resume UID 0, out-of-range ready-queue rotation, ready order after rotation (bounded wait; `TIMEOUT` if the third thread never runs), and timeout of a waiting thread while suspended. |

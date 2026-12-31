@@ -2268,6 +2268,35 @@ _register_campaign_probe(
     "hle-adhoc-pdp", "PSP-HLE-ADHOC-PDP-001", HLE_ADHOC_PDP_ROWS,
 )
 
+# #6301. A known control precedes each observation, including the isolated fault cases.
+PENDING_HLE = (
+    (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),
+    (314, "hle-printf", ("answer",)),
+    (315, "hle-callback-nids", ("answer",)),
+    (316, "sas-grain-step", ("init64", "init96", "init128", "set64", "set96", "set128")),
+    (317, "hle-mpeg-size", ("answer",)),
+    (318, "hle-atrac-end", ("answer",)),
+    (319, "hle-icache", ("answer",)),
+    (320, "hle-icache-range", ("answer",)),
+    (321, "hle-loadexec", ("answer",)),
+    (322, "hle-module-id", ("answer",)),
+    (323, "hle-mpeg-restart", ("first", "reopen", "stop", "flush")),
+    (324, "hle-mpeg-unreg", ("answer",)),
+    (325, "hle-printf-null", ("answer",)),
+    (326, "hle-printf-bad", ("answer",)),
+    (327, "hle-kprintf-null", ("answer",)),
+    (328, "hle-kprintf-bad", ("answer",)),
+    (329, "hle-mpeg-size-header", ("answer",)),
+    (330, "hle-mpeg-size-out", ("answer",)),
+    (331, "hle-icache-null", ("answer",)),
+    (332, "hle-icache-odd", ("answer",)),
+    (333, "hle-icache-end", ("answer",)),
+    (334, "hle-loadexec-null", ("answer",)),
+    (335, "hle-loadexec-size", ("answer",)),
+)
+for _number, _case, _cells in PENDING_HLE:
+    _register_campaign_probe(_case, f"PSP-HLE-{_number}", {"control": 0, **dict.fromkeys(_cells, 8)})
+
 # hle-mpeg-lifecycle (260, probe_hle_measure.c): #6094's sceMpegInit and sceMpegFinish. A row is SKIP
 # when the library was not linked or an earlier call did not return (that call's row is TIMEOUT).
 HLE_MPEG_LIFECYCLE_ROWS = (
@@ -5286,6 +5315,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 #: two io-seek cases' ms cleanup row, that the probe's ms0: directory is still there afterwards; a
 #: stream with either is not a measurement of the cells it names.
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
+                                   *(case for _, case, _ in PENDING_HLE),
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "hle-io-names", "cpu-edges", "hle-intr-order", "cpu-costs",

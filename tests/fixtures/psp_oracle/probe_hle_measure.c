@@ -334,6 +334,8 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-async-pools"
 #define HLE_TEST_ID "PSP-HLE-ASYNC-POOLS-001"
 #define HLE_LOG "host0:/hle_async_pools_log.txt"
+#elif defined(HLE_PENDING)
+/* The Makefile supplies the case, test and host0 log names. */
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -9752,9 +9754,16 @@ static int hle_run(void)
 #endif /* HLE_CASE_IO_TRUNC */
 
 /* ------------------------------------------------------------------------- */
+#ifdef HLE_PENDING
+#define PENDING_MOVIE (PSP_ORACLE_CASE == 310 || PSP_ORACLE_CASE == 317 || PSP_ORACLE_CASE == 323 || \
+                       PSP_ORACLE_CASE == 324 || PSP_ORACLE_CASE == 329 || PSP_ORACLE_CASE == 330)
+#else
+#define PENDING_MOVIE 0
+#endif
+/* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
-    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING)
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9905,7 +9914,16 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+#if !defined(HLE_PENDING) || PENDING_MOVIE
+#if PSP_ORACLE_CASE == 310
+#define MV_REST_STUBS \
+        MV_STUB("mv_sceMpeg", 0xF8DCB679, nkMpegQueryAtracEsSize) \
+        MV_STUB("mv_sceMpeg", 0xE1CE83A7, nkMpegGetAtracAu) \
+        MV_STUB("mv_sceMpeg", 0x800C44DF, nkMpegAtracDecode) \
+        MV_STUB("mv_sceMpeg", 0x0558B075, nkMpegAvcCopyYCbCr)
+#elif PSP_ORACLE_CASE == 323
+#define MV_REST_STUBS MV_STUB("mv_sceMpeg", 0x4571CC64, nkMpegAvcDecodeFlush)
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
 /* sceMpeg: every case loads it. 260, 262, 263, 301 and 305 call it, the last four with the calls below the first
    eight, and 301 with eight more. */
 #define MV_REST_STUBS \
@@ -9922,7 +9940,7 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
 #endif
 /* Cases 262, 263, 301 and 305 share the direct decode path. */
 #if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED && \
-    PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16 && PSP_ORACLE_CASE != HLE_CASE_MPEG_REST
+    PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16 && PSP_ORACLE_CASE != HLE_CASE_MPEG_REST && !PENDING_MOVIE
 #define MV_MORE_STUBS
 #else
 #define MV_MORE_STUBS \
@@ -10000,7 +10018,11 @@ static void mv_unload_mpeg(const char *case_id)
 #define MV_PICTURES 4u
 #define MV_GROUP 4u
 #else
+#if PSP_ORACLE_CASE == 310
+#define MV_PICTURES 210u
+#else
 #define MV_PICTURES 60u
+#endif
 #define MV_GROUP 15u
 #endif
 #define MV_FIRST_PTS 90000u
@@ -10312,6 +10334,7 @@ static void mv_build_movie(void)
 /* PP_MOVIE_END */
 #endif
 
+#endif /* sceMpeg imports */
 #endif /* the movie cases' shared part */
 
 /* ------------------------------------------------------------------------- */
@@ -10462,7 +10485,7 @@ static int hle_run(void)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
-    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || PENDING_MOVIE
 
 /* What hle-mpeg-ycbcr (262), hle-mpeg-feed (263), hle-mpeg-csc16 (305) and hle-mpeg-rest (301) share: the ring, the
    handle, the stream and the decode of the project's own movie, and, for all but 263, the YCbCr buffer. */
@@ -14182,6 +14205,480 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_ASYNC_POOLS */
+
+#ifdef HLE_PENDING
+/* #6301. PSPSDK declares the print and cache calls void. Read $v0 as
+   misc-printf does (PSP-HLE-USER-MISC-001). BAD is outside PSP RAM. */
+#define BAD ((void *)0x0C000000u)
+extern int kernel_print(const char *, ...) __asm__("sceKernelPrintf");
+
+#if PSP_ORACLE_CASE == 314 || PSP_ORACLE_CASE == 315
+#include <systemctrl.h>
+#include <kubridge.h>
+#elif PSP_ORACLE_CASE == 325 || PSP_ORACLE_CASE == 326
+/* Never pass a bad pointer through the kernel bridge. Require a user stub. */
+__asm__(MV_LIBRARY("print", "StdioForUser")
+        MV_STUB("print", 0xCAB439DF, user_print)
+        MV_STUB("print", 0x172D316E, sceKernelStdin)
+        MV_STUB("print", 0xA6BAB2E9, sceKernelStdout)
+        MV_STUB("print", 0xF78BA90A, sceKernelStderr) ".text\n");
+int user_print(const char *, ...);
+#elif PSP_ORACLE_CASE == 316
+#include <pspsascore.h>
+/* src/rt/hle_audio.c h_SasInit and h_SasSetGrain. Accept 96 only
+   where it works. A rounded or unchanged length changes the grain stored.
+   PSP-SAS-002 supplies the silent stereo setup. No mix on a rejected core. */
+static int grains(void)
+{
+    static struct { SceSasCore core __attribute__((aligned(64))); } cores[6];
+    static short mix[2048 * 2] __attribute__((aligned(64)));
+    static const char *names[] = {"init64", "init96", "init128", "set64", "set96", "set128"};
+    int ok = 1;
+    for (int i = 0; i < 6; i++) {
+        SceSasCore *core = &cores[i].core;
+        int n = 64 + i % 3 * 32;
+        uint32_t w[8] = {n};
+        memset(mix, 0xA5, sizeof(mix));
+        hle_step(names[i]);
+        w[1] = __sceSasInit(core, i < 3 ? n : 256, 32, PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE);
+        w[2] = w[3] = w[4] = HLE_SENTINEL;
+        if (!w[1]) {
+            if (i >= 3) w[2] = __sceSasSetGrain(core, n);
+            w[3] = __sceSasGetGrain(core);
+            w[4] = __sceSasCore(core, mix);
+            for (unsigned j = 0; j < 2048; j++)
+                if (mix[2*j] != (short)0xA5A5 || mix[2*j+1] != (short)0xA5A5) w[5] = j + 1;
+        }
+        w[6] = 2166136261u;
+        for (unsigned j = 0; j < sizeof(mix); j++) w[6] = (w[6] ^ ((uint8_t *)mix)[j]) * 16777619u;
+        if (i % 3 != 1 && (w[1] || (i >= 3 && w[2]) || w[3] != w[0] || w[4] || w[5] != w[0])) ok = 0;
+        hle_record(names[i], "PASS", i < 3 ? w[1] : w[2], w, 8);
+    }
+    return ok;
+}
+#elif PSP_ORACLE_CASE == 318
+#include <pspatrac3.h>
+extern int end_entry(void) __asm__("sceAtracEndEntry");
+#elif PSP_ORACLE_CASE == 319
+__asm__(MV_LIBRARY("cache", "UtilsForUser")
+        MV_STUB("cache", 0x79D1C3FA, sceKernelDcacheWritebackAll)
+        MV_STUB("cache", 0xB435DEC5, sceKernelDcacheWritebackInvalidateAll)
+        MV_STUB("cache", 0x920F104A, invalidate_all)
+        MV_STUB("cache", 0xD8779AC6, clear_all) ".text\n");
+int invalidate_all(void);
+int clear_all(void);
+#elif PSP_ORACLE_CASE == 320 || (PSP_ORACLE_CASE >= 331 && PSP_ORACLE_CASE <= 333)
+extern int invalidate(const void *, unsigned) __asm__("sceKernelIcacheInvalidateRange");
+#elif PSP_ORACLE_CASE == 321 || PSP_ORACLE_CASE >= 334
+#include <psploadexec.h>
+#endif
+
+#if PENDING_MOVIE
+/* #6301. Only this worker calls the movie library. Its one deadline covers setup,
+   sampling and release. PSP-MPEG-REST-001 supplies the mode, copy order and full range. */
+static uint32_t rgb[YC_PIXELS] __attribute__((aligned(64)));
+
+static int fill_ring(void)
+{
+    uint32_t room = yc_available(NULL);
+    uint32_t left = (s_mv_movie_bytes - s_yc_cursor) / MV_PACK;
+    uint32_t put = room < left ? room : left;
+    return room <= YC_PACKETS && (!put || nkMpegRingbufferPut(s_yc_ring, put, room) == put);
+}
+
+#if PSP_ORACLE_CASE == 310
+uint32_t nkMpegQueryAtracEsSize(void **, int *, int *);
+uint32_t nkMpegGetAtracAu(void **, void *, uint32_t *, int *);
+uint32_t nkMpegAtracDecode(void **, uint32_t *, void *, int);
+uint32_t nkMpegAvcCopyYCbCr(void **, void *, void *);
+static uint8_t es[4096] __attribute__((aligned(64)));
+static uint8_t pcm[8192] __attribute__((aligned(64)));
+static uint8_t copy[YC_BUFFER_CAP] __attribute__((aligned(64)));
+static uint32_t au[16] __attribute__((aligned(64)));
+static void *audio;
+
+/* Prepend one private-stream pack to mv_build_movie. The stereo units and
+   PES prefix come from tests/native/psmf_media_selftest.c, build_psmf_av.
+   Leave two more units after the hundredth for a decoder that reads ahead. */
+static void add_audio(void)
+{
+    uint8_t *p = s_mv_movie + MV_PACK;
+    memmove(p + MV_PACK, p, s_mv_movie_bytes - MV_PACK);
+    memset(p, 0, MV_PACK);
+    mv_pack_header(p, 0);
+    mv_be32(p + 14, 0x1BD);
+    const unsigned end = 32 + 102 * 16;
+    p[18] = (end - 20) >> 8;
+    p[19] = (uint8_t)(end - 20);
+    p[20] = p[21] = 0x80;
+    p[22] = 5;
+    mv_stamp(p + 23, 0x20, MV_FIRST_PTS);
+    for (unsigned i = 32; i < end; i += 16) {
+        mv_be32(p + i, 0x0FD02800);
+        p[i + 8] = 0x60;
+    }
+    mv_be32(p + end, 0x1BE);
+    p[end + 4] = (MV_PACK - end - 6) >> 8;
+    p[end + 5] = (uint8_t)(MV_PACK - end - 6);
+    memset(p + end + 6, 0xFF, MV_PACK - end - 6);
+    s_mv_movie_bytes += MV_PACK;
+    mv_be32(s_mv_movie + 12, s_mv_movie_bytes - MV_PACK);
+    s_mv_movie[0x81] = 2;
+    s_mv_movie[0x92] = 0xBD;
+    s_mv_movie[0xA0] = s_mv_movie[0xA1] = 2;
+}
+
+enum { EMPTY, AVC, ATRAC, RGB, YUV, AUDIO, CSC, COPY };
+typedef struct {
+    uint32_t us[100], count, ran, rc, hash, first;
+} Samples;
+static Samples samples[8];
+static volatile int ran;
+static SceUID peer = -1;
+
+static int witness(SceSize size, void *arg)
+{
+    (void)size;
+    (void)arg;
+    ran = 1;
+    return 0;
+}
+
+/* src/rt/hle_mpeg.c, h_MpegGetAvcAu, h_MpegGetAtracAu (dry and ready),
+   h_MpegAvcDecode, h_MpegAvcDecodeYCbCr, h_MpegAtracDecode, h_MpegAvcCsc
+   and h_MpegAvcCopyYCbCr. Charge the median as a wait if the peer runs,
+   as CPU time if it never runs. Mixed results need a separate condition.
+   A refusal is evidence for that return alone, never a decode time. */
+static int sample(int op)
+{
+    Samples *s = &samples[op];
+    static const int range[] __attribute__((aligned(16))) = {0, 0, YC_W, YC_H};
+    sceKernelDcacheWritebackInvalidateAll();
+    ran = 0;
+    if (sceKernelStartThread(peer, 0, NULL) < 0) return 0;
+    uint32_t start = sceKernelGetSystemTimeLow();
+    switch (op) {
+    case EMPTY:
+    case ATRAC: s->rc = nkMpegGetAtracAu(&s_yc_mpeg, audio, au, &s_yc_value); break;
+    case AVC: s->rc = yc_get_au(NULL); break;
+    case RGB: s->rc = yc_decode_direct(NULL); break;
+    case YUV: s->rc = yc_decode_ycbcr(NULL); break;
+    case AUDIO: s->rc = nkMpegAtracDecode(&s_yc_mpeg, au, pcm, !s->count); break;
+    case CSC: s->rc = nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, range, YC_STRIDE, rgb); break;
+    case COPY: s->rc = nkMpegAvcCopyYCbCr(&s_yc_mpeg, copy, s_yc_buffer); break;
+    }
+    uint32_t elapsed = sceKernelGetSystemTimeLow() - start;
+    s->ran += ran;
+    SceUInt limit = 100000;
+    if (sceKernelWaitThreadEnd(peer, &limit) < 0 || !ran) return 0;
+    sceKernelDcacheWritebackInvalidateAll();
+    if (!s->count) s->first = s->rc;
+    if (op == EMPTY ? !s->rc || s->rc != s->first : s->rc != 0) return 0;
+    if (op == AVC || op == ATRAC || op == EMPTY) {
+        const uint32_t *unit = op == AVC ? s_yc_au : au;
+        s->hash = yc_hash(unit, 16) ^ unit[5]; /* timestamps and length, omit the pointer */
+    }
+    uint32_t i = s->count++;
+    for (; i && s->us[i - 1] > elapsed; i--) s->us[i] = s->us[i - 1];
+    s->us[i] = elapsed;
+    return 1;
+}
+
+static int timing(void)
+{
+    int in, out;
+    if (mv_linked(nkMpegQueryAtracEsSize, 0xF8DCB679) != 1 || mv_linked(nkMpegGetAtracAu, 0xE1CE83A7) != 1 ||
+        mv_linked(nkMpegAtracDecode, 0x800C44DF) != 1 || mv_linked(nkMpegAvcCopyYCbCr, 0x0558B075) != 1)
+        return 0;
+    if (nkMpegQueryAtracEsSize(&s_yc_mpeg, &in, &out) || in <= 0 || in > (int)sizeof(es) ||
+        out <= 0 || out > (int)sizeof(pcm)) return 0;
+    audio = nkMpegRegistStream(&s_yc_mpeg, 1, 0);
+    if (!audio || nkMpegInitAu(&s_yc_mpeg, es, au)) return 0;
+    peer = sceKernelCreateThread("nk-witness", witness, 0x50, 0x1000, 0, NULL);
+    if (peer < 0) return 0;
+    hle_step("empty");
+    for (int i = 0; i < 100; i++) if (!sample(EMPTY)) return 0;
+    hle_step("atrac-au");
+    if (!fill_ring()) return 0;
+    for (int i = 0; i < 100; i++) {
+        if (!sample(ATRAC) || !sample(AUDIO)) return 0;
+    }
+    samples[AUDIO].hash = yc_hash(pcm, out);
+    if (nkMpegUnRegistStream(&s_yc_mpeg, audio)) return 0;
+    audio = NULL;
+    int bytes;
+    if (nkMpegAvcQueryYCbCrSize(&s_yc_mpeg, 1, YC_W, YC_H, &bytes) ||
+        bytes <= 128 || bytes > YC_BUFFER_CAP ||
+        nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, s_yc_buffer) ||
+        nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, copy)) return 0;
+    hle_step("rgb");
+    for (int i = 0; i < 100; i++) {
+        s_yc_pointer = rgb;
+        if (!fill_ring() || !sample(AVC) || !sample(RGB)) return 0;
+    }
+    samples[RGB].hash = yc_hash(rgb, sizeof(rgb));
+    if (yc_stop_direct(NULL)) return 0;
+    hle_step("yuv");
+    for (int i = 0; i < 100; i++) {
+        s_yc_pointer = s_yc_buffer;
+        if (!fill_ring() || yc_get_au(NULL) || !sample(YUV)) return 0;
+    }
+    if (!s_yc_pictures) return 0;
+    hle_step("csc");
+    for (int i = 0; i < 100; i++) if (!sample(CSC) || !sample(COPY)) return 0;
+    samples[CSC].hash = yc_hash(rgb, sizeof(rgb));
+    samples[YUV].hash = yc_hash(s_yc_buffer + 128, bytes - 128);
+    samples[COPY].hash = yc_hash(copy + 128, bytes - 128);
+    return samples[YUV].hash == samples[COPY].hash && !yc_stop_ycbcr(NULL);
+}
+#endif
+
+#if PSP_ORACLE_CASE == 323
+uint32_t nkMpegAvcDecodeFlush(void **);
+/* src/rt/mpeg.c mpeg_avc_decode. Zero pictures and intact pixels mean
+   prime again. A picture means keep output live across that boundary.
+   Compare both calls with PSP-MPEG-YCBCR-001, yc-direct-1. */
+static int pair(const char *name, int boundary)
+{
+    uint32_t w[8] = {boundary};
+    hle_step(name);
+    for (int i = 0; i < 2; i++) {
+        if (!fill_ring() || yc_get_au(NULL)) return 0;
+        s_yc_pointer = rgb;
+        memset(rgb, 0x5A, sizeof(rgb));
+        s_yc_pictures = -1;
+        sceKernelDcacheWritebackInvalidateAll();
+        w[1 + i * 3] = yc_decode_direct(NULL);
+        sceKernelDcacheWritebackInvalidateAll();
+        w[2 + i * 3] = s_yc_pictures;
+        w[3 + i * 3] = yc_hash(rgb, sizeof(rgb));
+        if (w[1 + i * 3]) break;
+    }
+    hle_record(name, "PASS", w[1], w, 8);
+    return !w[1] && !w[4];
+}
+#endif
+
+static int movie_cells(uint32_t *w)
+{
+    mv_build_movie();
+#if PSP_ORACLE_CASE == 310
+    add_audio();
+#endif
+    if (mv_linked(nkMpegInit, 0x682A619B) != 1 || nkMpegInit()) return 0;
+    int ok = 0;
+    int size = -1;
+    if (nkMpegQueryStreamSize(s_mv_movie, &size) || size != (int)(s_mv_movie_bytes - MV_PACK)) goto finish;
+#if PSP_ORACLE_CASE == 317 || PSP_ORACLE_CASE == 329 || PSP_ORACLE_CASE == 330
+    /* src/rt/hle_mpeg.c h_MpegQueryStreamSize. Model the returned error
+       and any store separately. Keep the named stop on a fault. */
+    w[0] = size;
+    size = -1;
+    hle_step("answer");
+    w[1] = nkMpegQueryStreamSize(PSP_ORACLE_CASE == 329 ? BAD : s_mv_movie,
+                                 PSP_ORACLE_CASE == 330 ? BAD : &size);
+    w[2] = size;
+    ok = PSP_ORACLE_CASE != 317 || (!w[1] && w[2] == w[0]);
+#else
+    s_yc_ring_size = nkMpegRingbufferQueryMemSize(YC_PACKETS);
+    s_yc_mpeg_size = nkMpegQueryMemSize(0);
+    if (!s_yc_ring_size || s_yc_ring_size > YC_RING_CAP || !s_yc_mpeg_size || s_yc_mpeg_size > YC_MPEG_CAP)
+        goto finish;
+    for (int pass = 0; pass <= (PSP_ORACLE_CASE == 323); pass++) {
+        s_yc_cursor = MV_PACK;
+        memset(s_yc_ring, 0, sizeof(s_yc_ring));
+        s_yc_mpeg = s_yc_stream = s_yc_es = NULL;
+        if (yc_construct(NULL)) { ok = 0; break; }
+        int created = !yc_create(NULL);
+        ok = created && !yc_offset(NULL) && s_yc_value == MV_PACK && !yc_regist(NULL);
+#if PSP_ORACLE_CASE == 324
+        /* src/rt/mpeg.c mpeg_unregist_stream. A stale stream may
+           return zero again, report an error or fault. Never invent a pointer. */
+        if (ok && !yc_unregist(NULL)) {
+            hle_step("answer");
+            w[1] = yc_unregist(NULL);
+            s_yc_stream = NULL;
+        } else ok = 0;
+#else
+        ok = ok && !yc_es_buffer(NULL) && !yc_init_au(NULL) && !yc_decode_mode(&s_yc_format);
+#if PSP_ORACLE_CASE == 310
+        ok = ok && timing();
+        if (audio && nkMpegUnRegistStream(&s_yc_mpeg, audio)) ok = 0;
+        static const char *names[] = {"empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy"};
+        for (int i = 0; i < 8; i++) {
+            Samples *s = &samples[i];
+            uint32_t row[] = {s->count, s->us[0], s->us[49] + s->us[50], s->us[99], s->ran,
+                              yc_hash(s->us, sizeof(s->us)), s->hash, s->first};
+            hle_record(names[i], s->count == 100 ? "PASS" : "FAIL", s->rc, row, 8);
+        }
+#else
+        ok = ok && mv_linked(nkMpegAvcDecodeFlush, 0x4571CC64) == 1 && pair(pass ? "reopen" : "first", 0);
+        if (pass) {
+            ok = ok && !yc_stop_direct(NULL) && pair("stop", s_yc_value) &&
+                 !nkMpegAvcDecodeFlush(&s_yc_mpeg) && pair("flush", 0);
+        }
+        if (ok && yc_stop_direct(NULL)) ok = 0;
+#endif
+        if (s_yc_es) yc_free(NULL);
+#endif
+        if (s_yc_stream && yc_unregist(NULL)) ok = 0;
+        if (created) yc_delete(NULL);
+        yc_destruct(NULL);
+        if (!ok) break;
+    }
+#endif
+finish:
+    nkMpegFinish();
+    return ok;
+}
+#endif
+
+static int observe(uint32_t *w)
+{
+#if PENDING_MOVIE
+    return movie_cells(w);
+#elif PSP_ORACLE_CASE == 316
+    return grains();
+#elif PSP_ORACLE_CASE == 314
+    /* src/rt/hle_kernel_utils.c h_KernelStdioPrintf. Keep lengths for
+       3,4,0 or return the observed constant. Never treat a lookup miss as zero.
+       PSPSDK StdioForKernel.S and the hle-issues-batch bridge. */
+    static const char *formats[] = {"nk\n", "%d %s\n", ""};
+    uint32_t addr = sctrlHENFindFunction("sceIOFileManager", "StdioForKernel", 0xCAB439DF);
+    if (!addr) addr = sctrlHENFindFunction("sceSystemMemoryManager", "StdioForKernel", 0xCAB439DF);
+    if (addr < 0x88000000 || addr >= 0x8C000000) return 0;
+    for (int i = 0; i < 3; i++) {
+        KernelCallArg arg = {0};
+        arg.arg1 = (uint32_t)(uintptr_t)formats[i];
+        arg.arg2 = 7;
+        arg.arg3 = (uint32_t)(uintptr_t)"x";
+        arg.ret1 = HLE_SENTINEL;
+        w[4+i] = kuKernelCall((void *)(uintptr_t)addr, &arg);
+        w[1+i] = arg.ret1;
+        if (w[4+i] || arg.ret1 == HLE_SENTINEL) return 0;
+    }
+#elif PSP_ORACLE_CASE == 315
+    /* src/rt/hle_kernel_thread.c h_CreateNotifyCallback and h_DeleteNotifyCallback.
+       A bit identifies a library to investigate. Even a hit leaves the stop until
+       the signature is known. Check CreateCallback first (PSPSDK ThreadManForUser). */
+    const char *modules[] = {"sceThreadManager", "sceThreadManager", "sceSystemMemoryManager", "sceLoadExec"};
+    const char *libs[] = {"ThreadManForUser", "ThreadManForKernel", "SysMemUserForUser", "LoadExecForUser"};
+    const uint32_t ids[] = {0xE81CAF8F, 0x9F9B46B9, 0x0ED48FE2};
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 4; i++)
+            if (sctrlHENFindFunction(modules[i], libs[i], ids[j])) w[j] |= 1u << i;
+    return w[0] & 1;
+#elif PSP_ORACLE_CASE == 318
+    /* src/rt/hle_audio_codec.c h_AtracEndEntry. If release loses the ID,
+       clear the slot. Otherwise keep it and distinguish busy from idle. */
+    int id = sceAtracGetAtracID(PSP_ATRAC_AT3PLUS);
+    w[0] = id;
+    if (id < 0) return 0;
+    w[1] = end_entry();
+    w[2] = sceAtracReleaseAtracID(id);
+    w[3] = end_entry();
+    int next = sceAtracGetAtracID(PSP_ATRAC_AT3PLUS);
+    w[4] = next;
+    if (next < 0) return 0;
+    w[5] = sceAtracReleaseAtracID(next);
+    return !w[5];
+#elif PSP_ORACLE_CASE == 319
+    /* src/rt/hle_cache_dma.c h_CacheInvalidateAllOther. Split on differing
+       returns. An absent ClearAll gives no evidence for zero. */
+    if (mv_linked(invalidate_all, 0x920F104A) != 1) return 0;
+    w[1] = invalidate_all();
+    if (mv_linked(clear_all, 0xD8779AC6) != 1) return 0;
+    w[2] = clear_all();
+#elif PSP_ORACLE_CASE == 320 || (PSP_ORACLE_CASE >= 331 && PSP_ORACLE_CASE <= 333)
+    /* src/rt/hle_cache_dma.c h_CacheInvalidateRangeOther. Record each accepted
+       shape or its error separately. A fault needs a named stop. */
+    static char line[128] __attribute__((aligned(64)));
+    const void *p = PSP_ORACLE_CASE == 331 ? NULL : PSP_ORACLE_CASE == 333 ?
+                    (void *)0x0BFFFFC0 : line + (PSP_ORACLE_CASE == 332);
+    w[1] = invalidate(p, PSP_ORACLE_CASE == 333 ? 128 : 64);
+#elif PSP_ORACLE_CASE == 321 || PSP_ORACLE_CASE >= 334
+    /* src/rt/hle_kernel_module.c h_LoadExec. Match only the observed
+       refusals. Equal errors leave the order of checks open. */
+    const char *missing = "ms0:/nk-6301-absent.prx";
+    SceIoStat st;
+    SceKernelLoadExecParam param = {0};
+    param.size = PSP_ORACLE_CASE == 335 ? 1 : sizeof(param);
+    hle_step("answer");
+    if ((uint32_t)sceIoGetstat(missing, &st) != 0x80010002u) return 0;
+    w[1] = sceKernelLoadExec(PSP_ORACLE_CASE == 334 ? NULL : missing, &param);
+    return (int)w[1] < 0;
+#elif PSP_ORACLE_CASE == 322
+    /* src/rt/hle_kernel_module.c h_LoadModuleByID. A UID supports the path model.
+       Match any rejection and whether the descriptor remains open. */
+    int fd = sceIoOpen("host0:/hle_nostart_helper.prx", PSP_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    int id = sceKernelLoadModuleByID(fd, 0, NULL);
+    w[1] = id;
+    if (id >= 0) w[2] = sceKernelUnloadModule(id);
+    w[3] = sceIoClose(fd);
+    return !w[2] && !w[3];
+#else
+    /* src/rt/hle_kernel_utils.c h_KernelStdioPrintf and h_KernelPrintf.
+       Model a return only for that format. A fault keeps a named stop. */
+    const char *format = PSP_ORACLE_CASE % 2 ? NULL : BAD;
+#if PSP_ORACLE_CASE <= 326
+    if (mv_linked(user_print, 0xCAB439DF) != 1) return 0;
+    w[1] = user_print(format);
+#else
+    w[1] = kernel_print(format);
+#endif
+#endif
+    return 1;
+}
+
+static int pending_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[8] = {0};
+    int control = kernel_print("nk\n");
+    hle_record("control", control ? "FAIL" : "PASS", control, NULL, 0);
+    if (control) return 1;
+    hle_step("answer");
+#if PENDING_MOVIE || PSP_ORACLE_CASE == 316 || PSP_ORACLE_CASE == 318
+    int module = PSP_ORACLE_CASE == 316 ? PSP_AV_MODULE_SASCORE :
+                 PSP_ORACLE_CASE == 318 ? PSP_AV_MODULE_ATRAC3PLUS : PSP_AV_MODULE_MPEGBASE;
+    if (sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC)) return 1;
+    int loaded = !sceUtilityLoadAvModule(module);
+    int ok = loaded && observe(w);
+    if (loaded && sceUtilityUnloadAvModule(module)) ok = 0;
+    if (sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)) ok = 0;
+#else
+    int ok = observe(w);
+#endif
+#if PSP_ORACLE_CASE != 310 && PSP_ORACLE_CASE != 316 && PSP_ORACLE_CASE != 323
+    hle_record("answer", ok ? "PASS" : "FAIL", w[1], w, 8);
+#endif
+    return !ok;
+}
+
+static int hle_run(void)
+{
+    SceUID id = sceKernelCreateThread("nk-observe", pending_worker, 0x28, 0x10000, 0, NULL);
+    if (id < 0) return 0;
+    int ok = 0;
+    if (!sceKernelStartThread(id, 0, NULL)) {
+        SceUInt limit = 50000000;
+        if (sceKernelWaitThreadEnd(id, &limit) < 0) {
+            if (sceKernelTerminateDeleteThread(id) < 0) s_hle_main_thread = -1;
+            hle_step("worker-timeout");
+            id = -1;
+        } else ok = sceKernelGetThreadExitStatus(id) == 0;
+    }
+#if PSP_ORACLE_CASE == 310
+    if (peer >= 0 && sceKernelDeleteThread(peer) < 0) {
+        if (sceKernelTerminateDeleteThread(peer) < 0) s_hle_main_thread = -1;
+        ok = 0;
+    }
+#endif
+    return id >= 0 && !sceKernelDeleteThread(id) && ok;
+}
+#endif /* HLE_PENDING */
 
 /* ------------------------------------------------------------------------- */
 

@@ -746,6 +746,52 @@ else ifeq ($(CASE),safe-scalar)
 CASE_ID = 141
 else ifeq ($(CASE),rtc-zero)
 CASE_ID = 313
+else ifeq ($(CASE),hle-mpeg-atrac)
+CASE_ID = 310
+else ifeq ($(CASE),hle-printf)
+CASE_ID = 314
+else ifeq ($(CASE),hle-callback-nids)
+CASE_ID = 315
+else ifeq ($(CASE),sas-grain-step)
+CASE_ID = 316
+else ifeq ($(CASE),hle-mpeg-size)
+CASE_ID = 317
+else ifeq ($(CASE),hle-atrac-end)
+CASE_ID = 318
+else ifeq ($(CASE),hle-icache)
+CASE_ID = 319
+else ifeq ($(CASE),hle-icache-range)
+CASE_ID = 320
+else ifeq ($(CASE),hle-loadexec)
+CASE_ID = 321
+else ifeq ($(CASE),hle-module-id)
+CASE_ID = 322
+else ifeq ($(CASE),hle-mpeg-restart)
+CASE_ID = 323
+else ifeq ($(CASE),hle-mpeg-unreg)
+CASE_ID = 324
+else ifeq ($(CASE),hle-printf-null)
+CASE_ID = 325
+else ifeq ($(CASE),hle-printf-bad)
+CASE_ID = 326
+else ifeq ($(CASE),hle-kprintf-null)
+CASE_ID = 327
+else ifeq ($(CASE),hle-kprintf-bad)
+CASE_ID = 328
+else ifeq ($(CASE),hle-mpeg-size-header)
+CASE_ID = 329
+else ifeq ($(CASE),hle-mpeg-size-out)
+CASE_ID = 330
+else ifeq ($(CASE),hle-icache-null)
+CASE_ID = 331
+else ifeq ($(CASE),hle-icache-odd)
+CASE_ID = 332
+else ifeq ($(CASE),hle-icache-end)
+CASE_ID = 333
+else ifeq ($(CASE),hle-loadexec-null)
+CASE_ID = 334
+else ifeq ($(CASE),hle-loadexec-size)
+CASE_ID = 335
 # 200: #3908's partition placement cells (probe_kernel_semantics.c): where Low, High,
 # LowAligned and HighAligned blocks land in the user partition, and the refused alignments.
 else ifeq ($(CASE),partition-place)
@@ -980,6 +1026,11 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-savedata-nodata)
 TARGET = $(BUILD_DIR)/hle_savedata_nodata
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifneq ($(filter 310 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335,$(CASE_ID)),)
+STEM = $(subst -,_,$(CASE))
+TARGET = $(BUILD_DIR)/$(STEM)
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+CFLAGS += -DHLE_PENDING -DHLE_TEST_ID=\"PSP-HLE-$(CASE_ID)\" -DHLE_CAMPAIGN_ID=\"$(CASE)\" -DHLE_LOG=\"host0:/$(STEM)_log.txt\"
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1381,6 +1432,20 @@ endif
 PSP_EBOOT_TITLE = Nakagawa PSP Oracle
 PSP_EBOOT_ICON = NULL
 LIBS = -lpspdmac -lpsppower -lpspge -lpspaudio
+ifneq ($(filter 310 316 317 318 323 324 329 330,$(CASE_ID)),)
+LIBS += -lpsputility
+endif
+ifeq ($(CASE),sas-grain-step)
+LIBS += -lpspsascore
+else ifeq ($(CASE),hle-atrac-end)
+LIBS += -lpspatrac3
+else ifeq ($(CASE),hle-callback-nids)
+LIBS += -lpspsystemctrl_user
+USER_MODE_IMPORT_GATE_ARGS += --exact-library SystemCtrlForUser=0x159AF5CC
+else ifeq ($(CASE),hle-printf)
+LIBS += -lpspkubridge -lpspsystemctrl_user
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D --exact-library SystemCtrlForUser=0x159AF5CC
+endif
 ifneq ($(filter ge-nan vram-mirror ge-timing cpu-timing,$(CASE)),)
 LIBS := -lpspgum -lpspgu $(LIBS)
 endif

@@ -4188,6 +4188,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303, 309}
                          | {260, 261, 262, 263, 301, 304, 305, 311}
+                          | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -8932,6 +8933,9 @@ class HleMeasureProbeTests(unittest.TestCase):
     def _shared_section(self) -> str:
         """Probe text outside every family section (common helpers and main)."""
         text = self.probe
+        # #6301 has its own build switch. Its worker is absent from every older PRX.
+        start = text.index("#ifdef HLE_PENDING\n/* #6301")
+        text = text[:start] + text[text.index("#endif /* HLE_PENDING */", start):]
         spans = sorted({self._family_span(text, macro)
                         for _case, _cid, _stem, _block, macro, _test in self.ALL_FAMILIES})
         for start, end in reversed(spans):
@@ -8948,6 +8952,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
         # are built from their own sources, not families.
         registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-intr-order", 216),
+                      *((case, n) for n, case, _ in parse_golden.PENDING_HLE if case.startswith("hle-")),
                       ("hle-self-stop-helper", 172),
                       ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
                       ("hle-nostart-lib-helper", 199), ("hle-module-calls-helper", 242),
@@ -10800,9 +10805,13 @@ class HleIssuesProbeTests(unittest.TestCase):
         self.assertIn("ifneq ($(filter $(BUILD_DIR)/probe_hle_issues.o,$(OBJS)),)\n"
                       "PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp\nendif\n", self.makefile)
         self.assertIn("int module_stop(SceSize args, void *argp)", self.probe)
-        # The bridge libraries are linked by the model-getter case only.
+        # The callback probe can only look up exports. It never imports kuKernelCall.
+        lookup = "LIBS += -lpspsystemctrl_user"
+        bridge = "LIBS += -lpspkubridge -lpspsystemctrl_user"
         self.assertEqual(re.findall(r"^LIBS \+= .*pspsystemctrl_user.*$", self.makefile,
-                                    re.MULTILINE), ["LIBS += -lpspkubridge -lpspsystemctrl_user"])
+                                    re.MULTILINE), [lookup, bridge, bridge])
+        self.assertIn("else ifeq ($(CASE),hle-callback-nids)\n" + lookup + "\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),hle-printf)\n" + bridge + "\n", self.makefile)
         self.assertIn("LIBS += -lpspkubridge -lpspsystemctrl_user",
                       self._case_block("hle-issues-batch"))
 
@@ -20040,6 +20049,92 @@ class HleHprmKeysProbeTests(unittest.TestCase):
             ("sceKernelUtilsMt19937Init", "&ctx, seed"), ("sceKernelUtilsMt19937UInt", "&ctx")})
         self.assertIn("const int rc = call(latch);", self.section)
         self.assertNotIn("NULL", self.section)
+
+
+class PendingHleTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_movie_times_only_held_units_and_counts_the_weaker_thread(self) -> None:
+        # Exercise the actual worker with case 263's host library. These times are synthetic.
+        c = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_hle_measure.c")
+        shared = c[c.index("#ifdef HLE_PENDING"):c.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n")]
+        worker = c[c.index("#if PENDING_MOVIE\n"):c.index("static int observe(uint32_t *w)")]
+        source = HleMovieProbeTests.FEED_LIBRARY.replace("#define PSP_ORACLE_CASE 263", "#define PSP_ORACLE_CASE 310")
+        source = source.replace("*size = 4 * 2048", "*size = __builtin_bswap32(((uint32_t *)header)[3])")
+        # The first pack is audio. Then each 13 packs hold 15 pictures, unlike case 263.
+        source = source.replace("s_held--;", "static int pic; if (pic++ % 15 < 13) s_held--;")
+        source += "#define HLE_PENDING\nint s_hle_main_thread;\n"
+        source += re.sub(r"#include <psputility_\w+\.h>\n", "", shared)
+        source += r"""
+static unsigned tick;
+static int audio_ready;
+static unsigned sceKernelGetSystemTimeLow(void) { return tick++; }
+uint32_t nkMpegQueryAtracEsSize(void **m, int *in, int *out) { *in = 2112; *out = 8192; return 0; }
+uint32_t nkMpegGetAtracAu(void **m, void *s, uint32_t *a, int *p) {
+    if (!s_held) return 0x80618001;
+    if (audio_ready++) exit(2);
+    return 0;
+}
+uint32_t nkMpegAtracDecode(void **m, uint32_t *a, void *p, int init) {
+    if (!audio_ready--) exit(3);
+    return mode("reject") ? 1 : 0;
+}
+uint32_t nkMpegAvcQueryYCbCrSize(void **m, int mode, int w, int h, int *n) { *n = 256; return 0; }
+uint32_t nkMpegAvcInitYCbCr(void **m, int mode, int w, int h, void *p) { return 0; }
+uint32_t nkMpegAvcDecodeYCbCr(void **m, uint32_t *a, void **p, int *n) { *n = 1; return 0; }
+uint32_t nkMpegAvcDecodeStopYCbCr(void **m, void **p, int *n) { return 0; }
+uint32_t nkMpegAvcCsc(void **m, void *p, const int *r, int w, void *d) { return 0; }
+uint32_t nkMpegAvcCopyYCbCr(void **m, void *d, void *s) { return 0; }
+#define mv_linked(fn, nid) 1
+"""
+        source += worker + r"""
+int main(int argc, char **argv) {
+    s_mode = argv[1];
+    uint32_t w[8];
+    return !movie_cells(w);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp, "times")
+            subprocess.run(["gcc", "-std=c11", "-x", "c", "-", "-o", str(exe)], input=source.encode(), check=True)
+            result = subprocess.run([exe, "ok"], capture_output=True, text=True, timeout=10, check=True)
+            rows = [line.split() for line in result.stdout.splitlines() if " PASS " in line]
+            self.assertEqual([r[0] for r in rows], list(CAMPAIGN_PROBE_CASES["hle-mpeg-atrac"][0].semantic_cases[1:]))
+            for row in rows:
+                self.assertEqual(row[3:8], ["64", "1", "2", "1", "64"])
+            bad = subprocess.run([exe, "reject"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("audio FAIL 1", bad.stdout)
+
+    def test_single_launch_contracts(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests/fixtures/psp_oracle"
+        make = (fixture / "Makefile").read_text(encoding="utf-8")
+        rows = json.loads((root / "tools/psp_oracle/manifest.json").read_text(encoding="utf-8"))["tests"]
+        pending = {row["id"]: row for row in rows if 6301 in row.get("issues", [])}
+        self.assertIn("hle-mpeg-atrac", CAMPAIGN_PROBE_CASES)
+        for number in (310, *range(314, 336)):
+            row = pending[f"PSP-HLE-{number}"]
+            case, = row["diagnostic_case_ids"]
+            with self.subTest(case=case):
+                self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", make)
+                self.assertEqual(row["status"], "PLANNED")
+                self.assertEqual(row["hardware_evidence"], "NOT_RUN")
+                self.assertEqual("crash-prone" in row["evidence_note"], number >= 324)
+                self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+                self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+                spec, counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(spec.test_id, row["id"])
+                self.assertEqual(list(spec.ordered_cases), row["case_ids"])
+                self.assertEqual(spec.semantic_cases[0], "control")
+                if number >= 324:
+                    self.assertEqual(spec.semantic_cases, ("control", "answer"))
+                meta = META.format(source="psp", model="synthetic", firmware="test", binary="0" * 64, commit="0" * 40)
+                lines = [f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={name} status=PASS result=0x00000000"
+                         + "".join(f" out{i}=0x{len(spec.semantic_cases) if name == spec.terminal_case else 0:08x}"
+                                   for i in range(counts[name])) + "\n" for name in spec.ordered_cases]
+                parse_campaign_probe_output(meta + "".join(lines), case)
+                with self.assertRaises(ProtocolError):
+                    parse_campaign_probe_output(meta + "".join(lines[:-1]), case)
 
 
 class HleMovieProbeTests(unittest.TestCase):

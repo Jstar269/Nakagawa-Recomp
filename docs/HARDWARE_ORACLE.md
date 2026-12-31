@@ -6872,7 +6872,48 @@ not expected PSP values.
 
 ### Proposed HLE probes for #2807
 
-These cases have no runner and no record id yet, and none has run on a PSP. Record faults separately from returns.
+#6301 adds the following single launches. All are PLANNED. None has a PSP result.
+Use game context on a fresh boot. Leave out 324 through 335 when unattended.
+Each starts with the known zero of `misc-printf`. A missing answer, timeout or fault is no return.
+
+| Case | Evidence id | Hardware status | Question |
+| --- | --- | --- | --- |
+| `hle-mpeg-atrac` | `PSP-HLE-310` | `PLANNED` | Time both AU getters, both video decoders, ATRAC decode, CSC and copy. |
+| `hle-printf` | `PSP-HLE-314` | `PLANNED` | Compare three formats with misc-printf. |
+| `hle-callback-nids` | `PSP-HLE-315` | `PLANNED` | Look up both NIDs without calling them. |
+| `sas-grain-step` | `PSP-HLE-316` | `PLANNED` | Compare Init and SetGrain at 64, 96 and 128 samples. |
+| `hle-mpeg-size` | `PSP-HLE-317` | `PLANNED` | Check the size word of the RAM movie. |
+| `hle-atrac-end` | `PSP-HLE-318` | `PLANNED` | Check a live ID across EndEntry and repeat when idle. |
+| `hle-icache` | `PSP-HLE-319` | `PLANNED` | Read both whole-cache returns. |
+| `hle-icache-range` | `PSP-HLE-320` | `PLANNED` | Invalidate one aligned line. |
+| `hle-loadexec` | `PSP-HLE-321` | `PLANNED` | Ask for a missing file. |
+| `hle-module-id` | `PSP-HLE-322` | `PLANNED` | Load hle_nostart_helper.prx by descriptor and unload without starting. |
+| `hle-mpeg-restart` | `PSP-HLE-323` | `PLANNED` | Count pictures after reopen, stop and decoder flush. |
+| `hle-mpeg-unreg` | `PSP-HLE-324` | `PLANNED` | Crash-prone. Unregister the same stream twice on a live handle. |
+| `hle-printf-null` | `PSP-HLE-325` | `PLANNED` | Crash-prone. NULL format on a linked user export only. |
+| `hle-printf-bad` | `PSP-HLE-326` | `PLANNED` | Crash-prone. Unmapped format on a linked user export only. |
+| `hle-kprintf-null` | `PSP-HLE-327` | `PLANNED` | Crash-prone. NULL kernel print format. |
+| `hle-kprintf-bad` | `PSP-HLE-328` | `PLANNED` | Crash-prone. Unmapped kernel print format. |
+| `hle-mpeg-size-header` | `PSP-HLE-329` | `PLANNED` | Crash-prone. Unmapped header. |
+| `hle-mpeg-size-out` | `PSP-HLE-330` | `PLANNED` | Crash-prone. Unmapped size word. |
+| `hle-icache-null` | `PSP-HLE-331` | `PLANNED` | Crash-prone. NULL start. |
+| `hle-icache-odd` | `PSP-HLE-332` | `PLANNED` | Crash-prone. Odd start in owned memory. |
+| `hle-icache-end` | `PSP-HLE-333` | `PLANNED` | Crash-prone. Range across the end of RAM. |
+| `hle-loadexec-null` | `PSP-HLE-334` | `PLANNED` | Crash-prone. NULL path. |
+| `hle-loadexec-size` | `PSP-HLE-335` | `PLANNED` | Crash-prone. Short parameter size and a missing file. |
+
+310 adds the project's synthetic stereo frames to the RAM movie. Each row gives the last return,
+count, minimum, twice the median, maximum (microseconds), calls in which the weaker thread ran,
+FNV-1a of the sorted times, an output checksum and the first return. Halve out2 to keep half microseconds.
+Only a complete set of 100 counts. `empty` is GetAtracAu before any put. No decode uses an empty unit.
+
+314 uses the same bridge as case 106 for valid text. PSPSDK lists printf in StdioForKernel.
+325 and 326 require a user export. If absent, those inputs cannot safely be tested through the bridge.
+315 tests four libraries. A miss says nothing about other exports. 321 and 335 use the same missing path,
+so identical errors cannot establish whether the parameter size was checked. 322 needs case 197 on host0.
+324 uses a released stream whose storage still belongs to the live handle.
+
+The original questions follow.
 
 | Case | Contract being measured |
 | --- | --- |

@@ -12701,6 +12701,167 @@
       "reset": "one launch per boot"
     },
     {
+      "id": "PSP-HLE-310", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Time both AU getters, both video decoders, ATRAC decode, CSC and copy.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_atrac.prx",
+      "apis": ["sceMpegGetAvcAu", "sceMpegGetAtracAu", "sceMpegAvcDecode", "sceMpegAvcDecodeYCbCr", "sceMpegAtracDecode", "sceMpegAvcCsc", "sceMpegAvcCopyYCbCr"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-atrac"], "case_ids": ["control", "empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy", "hle-mpeg-atrac-done"]
+    },
+    {
+      "id": "PSP-HLE-314", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Compare three formats with misc-printf.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf.prx",
+      "apis": ["printf", "sceKernelPrintf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-printf"], "case_ids": ["control", "answer", "hle-printf-done"]
+    },
+    {
+      "id": "PSP-HLE-315", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Look up both NIDs without calling them.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_callback_nids.prx",
+      "apis": ["sctrlHENFindFunction"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-callback-nids"], "case_ids": ["control", "answer", "hle-callback-nids-done"]
+    },
+    {
+      "id": "PSP-HLE-316", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Compare Init and SetGrain at 64, 96 and 128 samples.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "sas_grain_step.prx",
+      "apis": ["__sceSasInit", "__sceSasSetGrain", "__sceSasGetGrain", "__sceSasCore"], "issues": [6301],
+      "diagnostic_case_ids": ["sas-grain-step"], "case_ids": ["control", "init64", "init96", "init128", "set64", "set96", "set128", "sas-grain-step-done"]
+    },
+    {
+      "id": "PSP-HLE-317", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Check the size word of the RAM movie.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_size.prx",
+      "apis": ["sceMpegQueryStreamSize"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-size"], "case_ids": ["control", "answer", "hle-mpeg-size-done"]
+    },
+    {
+      "id": "PSP-HLE-318", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Check a live ID across EndEntry and repeat when idle.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_atrac_end.prx",
+      "apis": ["sceAtracGetAtracID", "sceAtracEndEntry", "sceAtracReleaseAtracID"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-atrac-end"], "case_ids": ["control", "answer", "hle-atrac-end-done"]
+    },
+    {
+      "id": "PSP-HLE-319", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Read both whole-cache returns.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache.prx",
+      "apis": ["sceKernelIcacheInvalidateAll", "sceKernelIcacheClearAll"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache"], "case_ids": ["control", "answer", "hle-icache-done"]
+    },
+    {
+      "id": "PSP-HLE-320", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Invalidate one aligned line.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_range.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-range"], "case_ids": ["control", "answer", "hle-icache-range-done"]
+    },
+    {
+      "id": "PSP-HLE-321", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Ask for a missing file.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec.prx",
+      "apis": ["sceKernelLoadExec"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-loadexec"], "case_ids": ["control", "answer", "hle-loadexec-done"]
+    },
+    {
+      "id": "PSP-HLE-322", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Load hle_nostart_helper.prx by descriptor and unload without starting.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_module_id.prx",
+      "apis": ["sceKernelLoadModuleByID", "sceKernelUnloadModule"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-module-id"], "case_ids": ["control", "answer", "hle-module-id-done"]
+    },
+    {
+      "id": "PSP-HLE-323", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Count pictures after reopen, stop and decoder flush.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_restart.prx",
+      "apis": ["sceMpegAvcDecode", "sceMpegAvcDecodeStop", "sceMpegAvcDecodeFlush"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-restart"], "case_ids": ["control", "first", "reopen", "stop", "flush", "hle-mpeg-restart-done"]
+    },
+    {
+      "id": "PSP-HLE-324", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unregister the same stream twice on a live handle.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_unreg.prx",
+      "apis": ["sceMpegUnRegistStream"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-unreg"], "case_ids": ["control", "answer", "hle-mpeg-unreg-done"]
+    },
+    {
+      "id": "PSP-HLE-325", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL format on a linked user export only.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf_null.prx",
+      "apis": ["printf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-printf-null"], "case_ids": ["control", "answer", "hle-printf-null-done"]
+    },
+    {
+      "id": "PSP-HLE-326", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped format on a linked user export only.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_printf_bad.prx",
+      "apis": ["printf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-printf-bad"], "case_ids": ["control", "answer", "hle-printf-bad-done"]
+    },
+    {
+      "id": "PSP-HLE-327", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL kernel print format.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_kprintf_null.prx",
+      "apis": ["sceKernelPrintf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-kprintf-null"], "case_ids": ["control", "answer", "hle-kprintf-null-done"]
+    },
+    {
+      "id": "PSP-HLE-328", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped kernel print format.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_kprintf_bad.prx",
+      "apis": ["sceKernelPrintf"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-kprintf-bad"], "case_ids": ["control", "answer", "hle-kprintf-bad-done"]
+    },
+    {
+      "id": "PSP-HLE-329", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped header.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_size_header.prx",
+      "apis": ["sceMpegQueryStreamSize"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-size-header"], "case_ids": ["control", "answer", "hle-mpeg-size-header-done"]
+    },
+    {
+      "id": "PSP-HLE-330", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Unmapped size word.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_size_out.prx",
+      "apis": ["sceMpegQueryStreamSize"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-mpeg-size-out"], "case_ids": ["control", "answer", "hle-mpeg-size-out-done"]
+    },
+    {
+      "id": "PSP-HLE-331", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL start.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_null.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-null"], "case_ids": ["control", "answer", "hle-icache-null-done"]
+    },
+    {
+      "id": "PSP-HLE-332", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Odd start in owned memory.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_odd.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-odd"], "case_ids": ["control", "answer", "hle-icache-odd-done"]
+    },
+    {
+      "id": "PSP-HLE-333", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Range across the end of RAM.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_icache_end.prx",
+      "apis": ["sceKernelIcacheInvalidateRange"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-icache-end"], "case_ids": ["control", "answer", "hle-icache-end-done"]
+    },
+    {
+      "id": "PSP-HLE-334", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. NULL path.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec_null.prx",
+      "apis": ["sceKernelLoadExec"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-loadexec-null"], "case_ids": ["control", "answer", "hle-loadexec-null-done"]
+    },
+    {
+      "id": "PSP-HLE-335", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "crash-prone. Short parameter size and a missing file.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_loadexec_size.prx",
+      "apis": ["sceKernelLoadExec"], "issues": [6301],
+      "diagnostic_case_ids": ["hle-loadexec-size"], "case_ids": ["control", "answer", "hle-loadexec-size-done"]
+    },
+    {
       "id": "PSP-MPEG-FEED-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
