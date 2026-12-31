@@ -51394,6 +51394,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_STOP_AT_FLOOR", "a check: the run ends by name, and one that left it out silently would prove nothing"},
     {"SR_EXE_DIR", "where Nakagawa's files are"},
     {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
+    {"SR_MMCSS", "when Windows wakes the game's thread; the PSP's clock doesn't follow it"},
     /* They act only in Enhanced or Ace. */
     {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
     /* They change the game, and nothing calls such a run Authentic (player_run_changes). */

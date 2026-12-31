@@ -216,6 +216,7 @@
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
     X("SR_MISS_SEEDS", "path", "unset (no file written)", "perf.c", "File to which the run's distinct dispatch-miss targets are written at exit, one guest address per line, for tools/miss_seeds.py.") \
+    X("SR_MMCSS", "string", "empty or 1 (on)", "sched.c", "Windows, paced runs: empty or 1 puts the scheduler thread in the MMCSS task Games, except while it needs most of a core; anything else keeps it out.") \
     X("SR_MODS", "string", "unset (no mods)", "hle_io.c,iso_mods.c", "The mods that are on, by folder name below SR_MODS_DIR, separated by a slash, the uppermost first; their files are read in place of the disc's (#6047).") \
     X("SR_MODS_DIR", "path", "unset (no mods)", "iso_mods.c", "Folder that holds the game's mods, each a folder with files under the disc's own paths.") \
     X("SR_MODULE_DIR", "path", "place_game_here/EXTRACTED/decrypted", "hle_kernel_module.c,hle_thread_selftest.c", "Directory holding the decrypted guest modules the runtime loads.") \
