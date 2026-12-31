@@ -531,6 +531,12 @@
     "name": "sceKernelReferThreadStatus",
     "status": "partial"
   },
+  "0x180f7b62": {
+    "classification": "dedicated",
+    "handler": "h_GamedataDialogAbort",
+    "name": "sceUtilityGamedataInstallAbort",
+    "status": "partial"
+  },
   "0x18260574": {
     "classification": "dedicated",
     "handler": "h_ReceiveMbx",

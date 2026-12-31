@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **894** (dedicated **861**, fake_success **2**, controlled_unsupported **31**).
-Semantic handler census: **827** handlers across **34** API families, covering **868** handler-associated NID registrations.
+Registered NIDs: **895** (dedicated **862**, fake_success **2**, controlled_unsupported **31**).
+Semantic handler census: **828** handlers across **34** API families, covering **869** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 18 | 29 |
-| `partial` | 789 | 816 |
+| `partial` | 790 | 817 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 5 | 7 |
 | `unreviewed` | 14 | 15 |
@@ -89,11 +89,11 @@ Semantic handler census: **827** handlers across **34** API families, covering *
 | `sceSas` | 0 | 30 | 0 | 1 | 0 | 31 | 32 |
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
-| `sceUtility` | 0 | 43 | 0 | 0 | 0 | 43 | 43 |
+| `sceUtility` | 0 | 44 | 0 | 0 | 0 | 44 | 44 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **18** | **789** | **1** | **5** | **14** | **827** | **868** |
+| **Total** | **18** | **790** | **1** | **5** | **14** | **828** | **869** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -3614,8 +3614,11 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Limitation: this savedata ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-savedata)
   - Evidence: tests/native/hle_thread_selftest.c:test_savedata_calls_with_no_dialog_started
+- **`h_GamedataDialogAbort`** (`sceUtility`): `sceUtilityGamedataInstallAbort` (0x180f7b62)
+  - Limitation: Abort during copying keeps the progress and cancels the install (#3387, PSP-3000, comment 8195154905). Wrong-state errors and aborts outside mode 0 are unmeasured.
+  - Evidence: tests/native/hle_thread_selftest.c:test_gamedata_install
 - **`h_GamedataDialogInit`** (`sceUtility`): `sceUtilityGamedataInstallInitStart` (0x24ac31eb)
-  - Limitation: the recorded sizes and the one dialog slot are reproduced; the parameter block's fields and the refusal while another dialog is active are not measured for this dialog
+  - Limitation: the recorded sizes and the one dialog slot are reproduced; a busy slot is unmeasured for this dialog
   - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x590 and 0x598 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
   - Evidence: tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
@@ -3628,7 +3631,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-gamedata)
   - Evidence: tests/native/hle_thread_selftest.c:test_gamedata_install_calls_with_no_dialog_started
 - **`h_GamedataDialogUpdate`** (`sceUtility`): `sceUtilityGamedataInstallUpdate` (0x4aecd179)
-  - Limitation: this gamedata install Update covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its one call in the sequence, Update(1) after the first GetStatus, returns 0x80110005 (WRONG_TYPE); an Update with any other argument is not in the record; PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807); after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog model, UNMEASURED for this dialog (selftest: test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)
+  - Limitation: this gamedata install Update covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its one call in the sequence, Update(1) after the first GetStatus, returns 0x80110005 (WRONG_TYPE); an Update with any other argument is not in the record; PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807). After InitStart, modes 0 and 1 copy flat PSP_GAME/INSDIR files and write PARAM.SFO (#3387, PSP-3000, comment 8195154905, test_gamedata_install). The window asks before copying in mode 1. Decline and Abort give result 1. Timing is approximate. The SFO lacks PSP hashes. Access and space errors are UNMEASURED.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-gamedata)
   - Evidence: tests/native/hle_thread_selftest.c:test_gamedata_install_calls_with_no_dialog_started
 - **`h_GetSystemParamInt`** (`sceUtility`): `sceUtilityGetSystemParamInt` (0xa5da2406)

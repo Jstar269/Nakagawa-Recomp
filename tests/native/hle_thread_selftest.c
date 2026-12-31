@@ -1362,9 +1362,21 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
 /* One module file on the disc, by its path and its first bytes (test_player_library_unload_closes_its_players). */
 #define DISC_MODULE_LBA 0x2f00u
 static const char *s_disc_module_path;
+#define GDI_DISC "disc0:/PSP_GAME/INSDIR"
+static IsoDirEntry s_install_files[2];
+static int s_install_count = -1;
 static uint8_t s_disc_module_head[0x80];
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
+    for (int i = 0; i < s_install_count; i++) {
+        char path[300];
+        snprintf(path, sizeof(path), GDI_DISC "/%s", s_install_files[i].name);
+        if (guest_path && !strcmp(path, guest_path)) {
+            *out_lba = s_install_files[i].lba;
+            *out_size = s_install_files[i].size;
+            return 0;
+        }
+    }
     if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
         if (out_lba) *out_lba = DISC_MODULE_LBA;
         if (out_size) *out_size = 2048u;
@@ -1512,6 +1524,12 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     return -1;
 }
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
+    if (guest_path && !strcmp(guest_path, GDI_DISC)) {
+        if (s_install_count < 0) return -1;
+        if (index >= (unsigned)s_install_count) return 0;
+        *out = s_install_files[index];
+        return 1;
+    }
     if (s_disc_image_enabled) return disc_image_list(guest_path, index, out);
     if (s_umd_io_synthetic_enabled && guest_path && index == 0u &&
         (strcmp(guest_path, "disc0:/") == 0 ||
@@ -26643,9 +26661,8 @@ static int osk_guest_out_is(int field, const uint16_t *units, int count) {
     return MEM_R16(out + (uint32_t)count * 2u) == 0;
 }
 
-/* One frame of a polling title: GetStatus, then the frame's vblank. A dialog's start-up and
- * shutdown complete on the vblank after they begin (#1386), never on a GetStatus call, so a
- * title that polls once per frame sees every state. */
+/* One frame of a polling title: GetStatus, then the frame's vblank. Startup and
+ * shutdown advance on vblanks, never on GetStatus calls. */
 static void utility_end_frame(void) {
     sr_display_advance_vcount(1u);
 }
@@ -27384,10 +27401,20 @@ static uint32_t utility_status(CpuState *cpu, uint32_t nid) {
     utility_end_frame();
     return status;
 }
+/* Poll at the start and advance to the frame of the next transition (#3387). */
+static uint32_t utility_transition(CpuState *cpu, uint32_t nid) {
+    uint32_t status = utility_status(cpu, nid);
+    if (nid == NID_GAMEDATA_DIALOG_STATUS) {
+        if (status == 1) sr_display_advance_vcount(46);
+        if (status == 4) sr_display_advance_vcount(2);
+    }
+    return status;
+}
+
 static int utility_poll_to_finished(CpuState *cpu, uint32_t update, uint32_t status);
 
-/* A zeroed parameter block whose common result field (+0x1c) holds a sentinel: an InitStart
- * that takes the block writes 0 there, so a refused one is visible by the sentinel staying. */
+/* A zeroed block with a sentinel in common.result. A refused InitStart leaves it alone.
+ * Gamedata also leaves it alone on success until FINISHED. */
 static void utility_param_block(uint32_t addr, uint32_t size) {
     for (uint32_t off = 0; off < size; off += 4u) MEM_W32(addr + off, 0u);
     MEM_W32(addr, size);
@@ -27602,9 +27629,10 @@ static void test_utility_dialog_single_slot(void) {
                  "and ShutdownStart during INIT and RUNNING returns INVALID_STATUS",
                  dialogs[i].name);
         expect(utility_call(&cpu, init, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) ==
+                       (init == NID_GAMEDATA_DIALOG_INIT ? UTILITY_RESULT_UNTOUCHED : 0u) &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
-                   utility_status(&cpu, dialogs[i].status) == 1u &&
+                   utility_transition(&cpu, dialogs[i].status) == 1u &&
                    utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0x80110005u &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
@@ -27626,7 +27654,7 @@ static void test_utility_dialog_single_slot(void) {
         expect(MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
                "sceUtilityNetconf with no network finishes CANCEL, not 0 (connected)");
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
-                   utility_status(&cpu, dialogs[i].status) == 4u &&
+                   utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
     }
@@ -27951,10 +27979,10 @@ static void utility_savedata_block(void) {
 }
 
 /* Poll a started dialog the way a game does, GetStatus and then Update while RUNNING, until it
- * reports FINISHED. Eight frames bound the test, not the dialog. */
+ * reports FINISHED. The install skips the remaining start-up frames. */
 static int utility_poll_to_finished(CpuState *cpu, uint32_t update, uint32_t status) {
     for (int frame = 0; frame < 8; frame++) {
-        const uint32_t st = utility_status(cpu, status);
+        const uint32_t st = utility_transition(cpu, status);
         if (st == 3u) return 1;
         if (st == 2u) (void)utility_call(cpu, update, 0u);
         else if (st != 1u) return 0;
@@ -28101,7 +28129,7 @@ static void test_utility_dialog_refused_cancel(void) {
                  "and still moves on to RUNNING", dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].init, block) == 0u &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
-                   utility_status(&cpu, dialogs[i].status) == 1u &&
+                   utility_transition(&cpu, dialogs[i].status) == 1u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
         if (works) (void)utility_call(&cpu, dialogs[i].update, 0u); /* its work has started */
@@ -28126,7 +28154,7 @@ static void test_utility_dialog_refused_cancel(void) {
                  "to NONE after ShutdownStart", dialogs[i].name);
         expect(utility_poll_to_finished(&cpu, dialogs[i].update, dialogs[i].status) &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
-                   utility_status(&cpu, dialogs[i].status) == 4u &&
+                   utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
         /* Nothing may write into the block once the dialog is back at NONE. */
@@ -28732,7 +28760,7 @@ static void test_utility_dialog_status_sequence(void) {
                  "still reports INIT, then RUNNING", dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].init, block) == 0u &&
                    utility_call(&cpu, dialogs[i].update, 0u) == 0x80110001u &&
-                   utility_status(&cpu, dialogs[i].status) == 1u &&
+                   utility_transition(&cpu, dialogs[i].status) == 1u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
         sr_hle_test_osk_slot_reset();
@@ -28754,7 +28782,7 @@ static void test_utility_dialog_status_sequence(void) {
         snprintf(what, sizeof(what), "%s: ShutdownStart at FINISHED, then SHUTDOWN and NONE",
                  dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
-                   utility_status(&cpu, dialogs[i].status) == 4u &&
+                   utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
         sr_hle_test_osk_slot_reset();
@@ -28876,8 +28904,8 @@ static void test_utility_dialog_frame_driven_status(void) {
                    utility_call(&cpu, dialogs[i].status, 0u) == 1u &&
                    utility_call(&cpu, dialogs[i].status, 0u) == 1u,
                what);
-        utility_end_frame();
-        snprintf(what, sizeof(what), "%s: after a vblank with no poll the dialog is RUNNING",
+        sr_display_advance_vcount(dialogs[i].init == NID_GAMEDATA_DIALOG_INIT ? 47u : 1u);
+        snprintf(what, sizeof(what), "%s: after startup with no poll the dialog is RUNNING",
                  dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].status, 0u) == 2u, what);
         sr_hle_test_osk_slot_reset();
@@ -30660,7 +30688,7 @@ static void test_played_recording_dialogs_and_date(void) {
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u,
            "played recording: the next program starts a gamedata install");
-    for (int frame = 0; frame < 4 && utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
+    for (int frame = 0; frame < 4 && utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
     (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
     expect(sr_dialog_ui_active(), "played recording: the gamedata notice opens in the window");
     sr_hle_test_exit_request_reset();
@@ -34472,7 +34500,7 @@ static void test_utility_dialog_wrong_states_unmeasured_types(void) {
                  dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u, what);
         snprintf(what, sizeof(what), "%s reports SHUTDOWN, then NONE", dialogs[i].name);
-        expect(utility_status(&cpu, dialogs[i].status) == 4u &&
+        expect(utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
         snprintf(what, sizeof(what), "%s Update at NONE is INVALID_STATUS", dialogs[i].name);
@@ -94074,7 +94102,7 @@ static void test_html_viewer_notice_gives_way(void) {
         const int started = utility_call(&cpu, other[i][0], block) == 0u;
         expect(shown && started && !sr_msgdialog_overlay_active(), "viewer: the notice gives way to every other dialog");
         if (i == 0) {
-            (void)utility_status(&cpu, other[i][2]);
+            (void)utility_transition(&cpu, other[i][2]);
             expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
                    "viewer: the game data install shows its own notice");
             expect(html_viewer_ends(&cpu) && sr_msgdialog_overlay_active(), "viewer: and keeps it when the viewer ends");
@@ -115451,12 +115479,7 @@ static void gamedata_block_fill(uint32_t addr, uint32_t size) {
     MEM_W32(addr, size);
     for (uint32_t off = 4u; off < size; off += 4u) MEM_W32(addr + off, gamedata_block_word(off));
 }
-/* The words of the block other than the common result word (+0x1c) that no longer hold what
- * gamedata_block_fill wrote (the size word included). Only +0x1c may change: InitStart clears it and FINISHED writes the result
- * there. A PSP's cancel writes nothing else that any source records: PPSSPP's Abort writes only
- * common.result (PSPGamedataInstallDialog::Abort, rev 22ceb12c0afa); its install writes the
- * progress and file-count words (+0x55c, +0x560, +0x564), which a declined install must not. The
- * first changed offset goes to *first. */
+/* An unsupported mode changes only the common result word at FINISHED. */
 static unsigned gamedata_block_changed(uint32_t addr, uint32_t size, uint32_t *first) {
     unsigned changed = 0u;
     *first = 0u;
@@ -115580,8 +115603,7 @@ static int run_texdump_stop_child(const char *arg) {
             gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, size);
             if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u)
                 return 95;
-            /* InitStart cleared the result word; any later write by the dialog replaces this. */
-            MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+            if (MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) != gamedata_block_word(0x1cu)) return 95;
             uint32_t update = 0xffffffffu, shutdown = 0xffffffffu;
             for (int frame = 0; frame < 16; frame++) {
                 const int update_first = strcmp(route, "gamedata-update") == 0 && frame > 0;
@@ -115589,7 +115611,7 @@ static int run_texdump_stop_child(const char *arg) {
                     const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
                     if (update == 0xffffffffu) update = u;
                 }
-                const uint32_t st = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+                const uint32_t st = utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS);
                 if (st != last && used + 4u < sizeof(seen))
                     used += (size_t)snprintf(seen + used, sizeof(seen) - used, "%s%u",
                                              used ? "," : "", (unsigned)st);
@@ -115862,15 +115884,8 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
     closedir(d);
 }
 
-/* #3387: sceUtilityGamedataInstall neither reports an install it did not perform nor stops the
- * run. A gamedata install dialog that reached RUNNING used to finish with result 0 after creating
- * PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR (fake success), and then stopped
- * the run by name at that Update (GAMEDATA_INSTALL_UNMEASURED, status 7), which ended a game whose
- * player chose to install. Now the install is declined on the production NID path, with the
- * scheduler on: each dialog goes INIT, RUNNING, FINISHED, SHUTDOWN, NONE with result 1 (CANCEL,
- * PPSSPP-derived, not PSP-measured) in the common result word, the child carries on to a second
- * dialog and exits normally, each decline is named once, the emulator-derived result once per
- * run, no stop event is written, and the Memory Stick is byte for byte as it was. */
+/* #3387: the patterned blocks ask for an unknown mode. Each refusal is visible.
+ * Neither attempt writes to the stick or stops the game. */
 static void test_gamedata_install_declines_and_run_goes_on(const char *self, const char *route) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
@@ -115923,8 +115938,8 @@ static void test_gamedata_install_declines_and_run_goes_on(const char *self, con
     expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
                                    "declined the install of PSP_GAME/INSDIR") == 2,
            "each declined install is named in the log, once per dialog");
-    expect(count_occurrences(text, "CANCEL), PPSSPP-derived, not PSP-measured") == 1,
-           "the emulator-derived result is named once per run");
+    expect(count_occurrences(text, "finishes CANCELLED (result 1)") == 2,
+           "both unsupported requests log the cancellation result");
     expect(strstr(text, "nobody at the window to tell, no notice shown") != NULL,
            "with nobody at the window the log says no notice was shown");
     expect(strstr(logged, "phase=stop") == NULL && strstr(text, "stopped the run") == NULL,
@@ -115945,10 +115960,195 @@ static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
     (void)utility_call(cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
     return utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS);
 }
+/* #3387, PSP-3000 6.61, issue comment 8195154905. Request offsets are from
+ * probe_hle_measure.c::hle_ud_fill_gamedata. Failure codes are UNMEASURED. */
+#define GDI_ROOT HLE_BUILD_ROOT "/hle_install"
+#define GDI_SLOT GDI_ROOT "/PSP/SAVEDATA/NKORACLE0GDI1"
+static void install_start(CpuState *cpu, unsigned mode, uint32_t size) {
+    const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
+    sr_hle_test_osk_slot_reset();
+    utility_param_block(p, 0x598u);
+    MEM_W32(p, size);
+    MEM_W32(p + 0x30, mode);
+    strcpy((char *)SR_HOST(p + 0x34), "NKORACLE0");
+    strcpy((char *)SR_HOST(p + 0x44), "GDI1");
+    strcpy((char *)SR_HOST(p + 0x58), "Test disc");
+    strcpy((char *)SR_HOST(p + 0xd8), "Test data");
+    strcpy((char *)SR_HOST(p + 0x158), "Test detail");
+    MEM_W8(p + 0x558, 5);
+    MEM_W32(p + 0x55c, ~0u);
+    MEM_W32(p + 0x594, ~0u);
+    expect(utility_call(cpu, NID_GAMEDATA_DIALOG_INIT, p) == 0u &&
+           utility_call(cpu, NID_GAMEDATA_DIALOG_STATUS, 0) == 1u &&
+           MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED && !MEM_R32(p + 0x55c),
+           "install starts at zero percent without reporting a result");
+    sr_display_advance_vcount(46u);
+    expect(utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+           utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u, "install starts after about 0.78 s");
+}
+
+static int install_bytes(const char *path, uint32_t lba, uint32_t size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint32_t i = 0;
+    while (i < size && fgetc(f) == umd_synthetic_byte(lba * 2048u + i)) i++;
+    int ok = i == size && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    return ok;
+}
+
+static void test_gamedata_install(void) {
+    const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    CpuState cpu;
+    char *old = sdt_root_begin(GDI_ROOT);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    s_install_count = 2;
+    s_install_files[0] = (IsoDirEntry){.name = "DATA.BIN", .lba = 20, .size = 32785};
+    s_install_files[1] = (IsoDirEntry){.name = "ICON0.PNG", .lba = 40, .size = 2048};
+    s_test_dialog_host = 1;
+    install_start(&cpu, 1, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && view->yesno && view->text[0] == 'T',
+           "install asks about the requested title");
+    sr_dialog_ui_shown_whole();
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2 &&
+           gamedata_ui_frame(&cpu, 0) == 3 && MEM_R32(p + 0x1c) == 1 &&
+           !MEM_R32(p + 0x55c) && !nk_platform_dir_exists(GDI_SLOT), "Circle declines before copying");
+
+    s_test_dialog_host = 0;
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && MEM_R32(p + 0x55c) == 94 &&
+           MEM_R32(p + 0x560) && MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED &&
+           !sr_msgdialog_overlay_active(), "silent install reports bytes copied within the first file");
+    {
+        char why[128];
+        expect(!hle_dialog_state_quiet(why, sizeof(why)) && strstr(why, "install"),
+               "a state waits for the copy");
+        expect(utility_call(&cpu, 0x180f7b62u, 0) == 0, "install Abort accepted");
+        sr_display_advance_vcount(29);
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 3 &&
+               MEM_R32(p + 0x1c) == 1 && MEM_R32(p + 0x55c) == 94 && MEM_R32(p + 0x560) &&
+               MEM_R32(p + 0x594) == ~0u && !nk_platform_dir_exists(GDI_SLOT),
+               "Abort keeps progress and removes the unfinished install");
+    }
+    install_start(&cpu, 1, 0x598);
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == 1 && !nk_platform_dir_exists(GDI_SLOT), "no window means no consent");
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && sdt_live_bookkeeping(GDI_SLOT),
+           "a copy has started before reset");
+    sr_hle_test_osk_slot_reset();
+    expect(!nk_platform_dir_exists(GDI_SLOT), "reset discards the partial copy");
+    for (int fault = 0; fault < 20; fault++) {
+        IsoDirEntry good = s_install_files[1];
+        install_start(&cpu, 0, 0x598);
+        switch (fault) {
+        case 0: s_install_count = -1; break;
+        case 1: s_install_count = 0; break;
+        case 2: s_install_files[1].size = 50000; break; /* short read at sector 64 */
+        case 3: sr_hle_test_set_memstick_card_clusters(2); break;
+        case 4: s_install_files[1].is_dir = 1; break;
+        case 5: s_install_files[1].is_symlink = 1; break;
+        case 6: strcpy(s_install_files[1].name, "param.sfo"); break;
+        case 7: strcpy(s_install_files[1].name, "data.bin"); break;
+        case 8: strcpy(s_install_files[1].name, "../OUT"); break;
+        case 9: strcpy((char *)SR_HOST(p + 0x44), "../BAD"); break;
+        case 10: s_install_files[1].incomplete = 1; break;
+        case 11: strcpy(s_install_files[1].name, ".nakagawa-prev"); break;
+        case 12: strcpy(s_install_files[1].name, "ABCDEFGHIJKLMNOP"); break;
+        case 13: memset(SR_HOST(p + 0x34), 'X', 16); break;
+        case 14: memset(SR_HOST(p + 0x44), 'Y', 20); break;
+        case 15: MEM_W8(p + 0x44, 0); break;
+        case 16: sr_hle_test_set_memstick_free_bytes(2, 0); break;
+        case 17: sr_savedata_test_fault(SDT_FAULT_ONCE, 1); break; /* SFO */
+        case 18: sr_savedata_test_fault(SDT_FAULT_ONCE, 5); break; /* second rename */
+        case 19:
+            expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
+                   sdt_write(GDI_SLOT "/.nakagawa-stage-0", "short", 5),
+                   "truncate the first staged file before the last Update");
+            break;
+        }
+        char what[128];
+        snprintf(what, sizeof(what), "install fault %d reports an error and leaves no slot", fault);
+        expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+               MEM_R32(p + 0x1c) == (fault == 3 ? 0x80110383u : 0x80110385u) &&
+               MEM_R32(p + 0x55c) < 100 && MEM_R32(p + 0x594) == ~0u &&
+               !nk_platform_dir_exists(GDI_SLOT), what);
+        if (fault == 2) expect(MEM_R32(p + 0x55c) > 0, "the read fell short after the first file");
+        if (fault == 3) expect(!strcmp((char *)SR_HOST(p + 0x570), "64 KB"), "two clusters short");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        sr_hle_test_set_memstick_free_bytes(0, 0);
+        s_install_count = 2;
+        s_install_files[1] = good;
+        sr_hle_test_set_memstick_card_clusters(0);
+    }
+    s_test_dialog_host = 1;
+    install_start(&cpu, 1, 0x598);
+    (void)gamedata_ui_frame(&cpu, 0);
+    sr_dialog_ui_shown_whole();
+    (void)gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && sr_msgdialog_overlay_active() &&
+           MEM_R32(p + 0x55c) == 94 && view->installing && view->text[0] == '9',
+           "Yes starts the visible copy");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2 && sr_msgdialog_overlay_active() &&
+           MEM_R32(p + 0x55c) == 94, "the progress window has no OK button");
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
+           sr_msgdialog_overlay_active() && !view->yesno && MEM_R32(p + 0x55c) == 100 &&
+           !MEM_R32(p + 0x560) && !MEM_R32(p + 0x564) && MEM_R32(p + 0x594) == 2 &&
+           !strcmp((char *)SR_HOST(p + 0x570), "0 KB") && MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED,
+           "a completed copy waits for OK before writing the result");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2 && gamedata_ui_frame(&cpu, 0) == 3 &&
+           !MEM_R32(p + 0x1c), "OK finishes the install");
+    expect(install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+           install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048), "both disc files match in full");
+    SrStateIo save = {0};
+    hle_dialog_state_walk(&save);
+    expect(!save.failed, "a finished install can be saved");
+    free(save.out);
+    const char *sfo = GDI_SLOT "/PARAM.SFO";
+    char image[4913], zeros[3168] = {0};
+    expect(hle_test_host_file_size(sfo) == 4912 && sdt_read(sfo, image, sizeof(image)) &&
+           !memcmp(image, "\0PSF", 4) && image[16] == 8 && !strcmp(image + 264, "MS") &&
+           image[268] == 5 && !strcmp(image + 272, "Test detail") &&
+           !strcmp(image + 1296, "NKORACLE0GDI1") && !memcmp(image + 1360, zeros, sizeof(zeros)) &&
+           image[4528] == 0x41 && !strcmp(image + 4656, "Test data") && !strcmp(image + 4784, "Test disc"),
+           "the 4912-byte SFO has all eight fields and an empty file list");
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0) == 0 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0, "shutdown releases the slot on frame three");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_set_memstick_card_clusters(4);
+    s_install_files[0].lba = 21;
+    for (int fail = 1; fail >= 0; fail--) {
+        install_start(&cpu, 0, 0x590);
+        sr_savedata_test_fault(fail ? SDT_FAULT_ONCE : SDT_FAULT_OFF, 6);
+        expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+               MEM_R32(p + 0x1c) == (fail ? 0x80110385u : 0u) &&
+               (fail ? MEM_R32(p + 0x55c) < 100 : MEM_R32(p + 0x55c) == 100) &&
+               MEM_R32(p + 0x594) == ~0u && !sdt_live_bookkeeping(GDI_SLOT) &&
+               MEM_R32(p + 0x578) == 4 * 32768 && !strcmp((char *)SR_HOST(p + 0x580), "128 KB") &&
+               install_bytes(GDI_SLOT "/DATA.BIN", fail ? 20 : 21, 32785),
+               "a failed replacement rolls back and a retry reuses the old space with the short block");
+    }
+    sr_hle_test_set_memstick_card_clusters(0);
+    expect(sdt_write(sfo, "other save", 10), "plant an unrelated SFO");
+    install_start(&cpu, 0, 0x598);
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == 0x80110385u && sdt_file_has(sfo, "other save") &&
+           install_bytes(GDI_SLOT "/DATA.BIN", 21, 32785), "a different save is left alone");
+    s_install_count = -1;
+    s_umd_io_synthetic_enabled = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(GDI_ROOT, old);
+}
+
 static void test_gamedata_install_notice_in_window(void) {
-    static const char notice[] = "This game asked to install data to the Memory Stick. Installing "
-                                 "game data is not supported yet. The game was told the install was "
-                                 "cancelled.";
+    static const char notice[] = "This install request is not supported.";
     CpuState cpu;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
     sr_hle_init();
@@ -115958,7 +116158,7 @@ static void test_gamedata_install_notice_in_window(void) {
     uint32_t first = 0u;
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u,
            "a gamedata install dialog starts and reaches RUNNING");
     expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
@@ -115971,7 +116171,7 @@ static void test_gamedata_install_notice_in_window(void) {
     for (int frame = 0; frame < 120; frame++)
         if (gamedata_ui_frame(&cpu, frame == 10 ? NK_PSP_BTN_CIRCLE_BIT : 0u) != 2u) left_running++;
     expect(left_running == 0 && sr_msgdialog_overlay_active() &&
-               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u,
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == gamedata_block_word(0x1cu),
            "the notice waits for the person (Circle does not close an OK notice); no result yet");
     expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active(),
            "Cross confirms the notice");
@@ -115981,7 +116181,7 @@ static void test_gamedata_install_notice_in_window(void) {
            "confirming the notice writes no other word of the block: no button answer at +0x240, "
            "no progress or file count");
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
-               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
+               utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0u,
            "it shuts down to NONE as every dialog does");
 
@@ -115989,7 +116189,7 @@ static void test_gamedata_install_notice_in_window(void) {
     s_test_dialog_host = 0;
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u &&
                gamedata_ui_frame(&cpu, 0u) == 2u && !sr_msgdialog_overlay_active() &&
                gamedata_ui_frame(&cpu, 0u) == 3u &&
@@ -116012,7 +116212,7 @@ static void test_gamedata_install_notice_in_window(void) {
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
     const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     const int started = utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+                        utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                         utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u;
     const uint32_t declined = gamedata_ui_frame(&cpu, 0u);
     const uint32_t finished = gamedata_ui_frame(&cpu, 0u);
@@ -116846,6 +117046,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msg_dialog_in_window();
     test_long_message_stick();
     test_gamedata_install_notice_in_window();
+    test_gamedata_install();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
     test_msg_dialog_abort_rows();

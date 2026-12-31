@@ -880,6 +880,7 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
          (iso_resolve(path, NULL, folder) && iso_directory(path, folder[0], folder[1])))) {
         const IsoMember *member = iso_listed(index);
         rc = !member ? 0 : iso_list_member(member, out) ? 1 : -1;
+        if (rc == 1) out->incomplete = s_folder->dir.damaged != 0;
     }
     ISO_UNLOCK();
     return rc;

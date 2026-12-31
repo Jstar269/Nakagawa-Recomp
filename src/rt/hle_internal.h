@@ -1507,6 +1507,7 @@ extern unsigned s_dlg_work_started, s_dlg_work_done;
 extern UtilityDialog s_msg_dialog;
 extern UtilityDialog s_net_dialog;
 extern UtilityDialog s_gamedata_dialog;
+void hle_gamedata_reset_locked(void);
 extern UtilityDialog s_sharing_dialog;
 void utility_dialogs_reset_locked(void);
 void hle_htmlviewer_reset_locked(void);

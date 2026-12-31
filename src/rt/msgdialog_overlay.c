@@ -50,7 +50,7 @@ static int move_cursor(MsgDialogOverlay *d, int dir) {
 }
 
 int msgdialog_overlay_press(MsgDialogOverlay *d, MsgDialogKey key) {
-    if (d->status != MSGDIALOG_OVERLAY_OPEN) return 0;
+    if (d->status != MSGDIALOG_OVERLAY_OPEN || d->installing) return 0;
     switch (key) {
     case MSGDIALOG_KEY_LEFT:
     case MSGDIALOG_KEY_UP:    return move_cursor(d, -1);
@@ -133,6 +133,19 @@ int sr_msgdialog_overlay_poll(void) {
     default:
         return 0;
     }
+}
+
+void sr_msgdialog_overlay_progress(const char *line, unsigned percent) {
+    if (!sr_msgdialog_overlay_active()) return;
+    s_session.installing = 1;
+    int n = 0;
+    while (*line && n < MSGDIALOG_TEXT_MAX - 25) s_session.text[n++] = (unsigned char)*line++;
+    s_session.text[n++] = '\n';
+    s_session.text[n++] = '[';
+    for (unsigned i = 0; i < 20; i++) s_session.text[n++] = i * 5 < percent ? '#' : '-';
+    s_session.text[n++] = ']';
+    s_session.text[n] = 0;
+    s_session.len = n;
 }
 
 void sr_msgdialog_overlay_abandon(void) { session_idle(); }

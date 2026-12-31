@@ -28,6 +28,7 @@
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "recomp.h"
 #include "vfs_path.h"
+#include "iso.h"
 #include "dialog_ui.h"      /* SaveListEntry: the rows the in-window list shows (#3389) */
 #include "../core/nk_shared_helpers.h"
 #include "../ui/nk_ui_text.h"
@@ -942,7 +943,7 @@ static int is_system_file(const char *n);  /* below, with FILES */
 #define SAVEDATA_JOURNAL_NAME SAVEDATA_RESERVED_PREFIX "journal"
 #define SAVEDATA_COMMIT_NAME  SAVEDATA_RESERVED_PREFIX "commit"
 #define SAVEDATA_LOCK_NAME    SAVEDATA_RESERVED_PREFIX "savedata-lock"
-#define SAVEDATA_STAGE_MAX 6u      /* data file, PARAM.SFO, ICON0, ICON1, PIC1, SND0 */
+#define SAVEDATA_STAGE_MAX (SAVEDATA_MAX_FILE_ENTRIES + 1) /* disc files and PARAM.SFO */
 #define SAVEDATA_KEPT_MAX 1000u
 #define SAVEDATA_REPLACED_NEWEST 3u          /* the newest R numbers that stay, beside the lowest */
 #define SAVEDATA_REPLACED_NUMBER_MAX 999999u /* past it a copy goes to a K name */
@@ -996,6 +997,7 @@ static int sd_is(const SdContent *c, uint64_t size, uint64_t hash) {
 typedef struct SavedataDir {
     char dir[PATH_MAX];
     int open;
+    int install; /* card space admitted for the whole install */
 #ifdef _WIN32
     wchar_t canonical_root[SR_VFS_WIDE_CAP];
     wchar_t final_dir[SR_VFS_WIDE_CAP];     /* the directory's own verified final path */
@@ -1157,7 +1159,7 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
     /* The new file must fit the card (#3745), as a full host volume would refuse it: nothing is
      * created. */
     uint64_t need = 0, avail = 0;
-    const int fits = io_memstick_card_admits(0u, n, &need, &avail);
+    const int fits = d->install ? 1 : io_memstick_card_admits(0u, n, &need, &avail);
     if (fits < 0) return 0;
     if (fits == 0) {
         fprintf(stderr, "savedata: MEMSTICK_FULL: %s needs %llu 32 KiB clusters; the card has "
@@ -1772,9 +1774,9 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
     } else if (jst == SD_REC_INVALID) {
         /* Renames start only after J is whole on disk, so a damaged J with no P means nothing
          * was moved: its stage files are uncommitted bytes. With a P, fail closed. */
-        char names[16][40];
-        int has_prev = 0, n = sd_scan(d, names, 16, &has_prev);
-        if (n < 0 || n > 16 || has_prev) {
+        char names[SAVEDATA_STAGE_MAX][40];
+        int has_prev = 0, n = sd_scan(d, names, SAVEDATA_STAGE_MAX, &has_prev);
+        if (n < 0 || n > (int)SAVEDATA_STAGE_MAX || has_prev) {
             fprintf(stderr, "savedata: %s has a damaged journal beside a previous copy; every file "
                     "is kept\n", d->dir);
             return SD_RECOVER_FAILED;
@@ -1790,9 +1792,9 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
         result = SD_RECOVER_COMMITTED;
     }
     if (jst == SD_REC_ABSENT && cst == SD_REC_ABSENT) {
-        char names[16][40];
-        int has_prev = 0, n = sd_scan(d, names, 16, &has_prev);
-        if (n < 0 || n > 16) return SD_RECOVER_FAILED;
+        char names[SAVEDATA_STAGE_MAX][40];
+        int has_prev = 0, n = sd_scan(d, names, SAVEDATA_STAGE_MAX, &has_prev);
+        if (n < 0 || n > (int)SAVEDATA_STAGE_MAX) return SD_RECOVER_FAILED;
         for (int i = 0; i < n; i++) {
             if (strncmp(names[i], SAVEDATA_PREV_PREFIX, sizeof(SAVEDATA_PREV_PREFIX) - 1u) != 0)
                 continue;
@@ -1817,8 +1819,8 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
     }
     if (require_empty) {
         SdContent j, c;
-        char names[16][40];
-        int has_prev = 0, n = sd_scan(d, names, 16, &has_prev);
+        char names[SAVEDATA_STAGE_MAX][40];
+        int has_prev = 0, n = sd_scan(d, names, SAVEDATA_STAGE_MAX, &has_prev);
         if (n != 0 || !sd_content(d, SAVEDATA_JOURNAL_NAME, &j) || j.present ||
             !sd_content(d, SAVEDATA_COMMIT_NAME, &c) || c.present) {
             fprintf(stderr, "savedata: %s still holds bookkeeping files a SAVE would collide "
@@ -2098,7 +2100,10 @@ static SfoEnt sfo_str_entry(const char *key, const char *val, uint32_t maxlen) {
 static uint8_t *sfo_build(const char *title, const char *saveTitle, const char *detail,
                           const char *saveDir, uint32_t parental, const char *fileName,
                           uint32_t *size_out) {
-    static uint8_t params[128], filelist[3168];   /* zeroed secure blocks */
+    uint8_t params[128] = {0};
+    static uint8_t filelist[3168];
+    /* Only an install passes NULL. Its console-specific hashes are unavailable (#3387). */
+    if (!fileName) params[0] = 0x41;
     /* FILE_LIST entry 0: {char name[13]; u8 hash[16]; u8 pad[3]} -- records the data file
      * (hash left zero; we don't encrypt). */
     memset(filelist, 0, sizeof(filelist));
@@ -2590,6 +2595,45 @@ int sr_savedata_stop_deferred(uint64_t now_us) {
     return 0;
 }
 
+/* SAVE and disc installs publish a complete set of staged files the same way. */
+static int sd_publish(SavedataDir *d, SdRecord *rec, int64_t when, int ok, int *nospace, int *recovery) {
+    int committed = 0;
+    char sn[40], pn[40];
+    /* 4-6. Journal, publish, commit. */
+    if (ok) {
+        if (!d->install) savedata_preempt_point(d, NULL);
+        uint8_t b[SD_RECORD_MAX];
+        const uint32_t len = sd_record_encode(rec, b);
+        ok = sd_write_new(d, SAVEDATA_JOURNAL_NAME, b, len, when, nospace) && sd_metadata_checkpoint(d);
+    }
+    for (unsigned i = 0; ok && i < rec->n; i++) {
+        if (!d->install) savedata_preempt_point(d, NULL);
+        ok = stage_name(sn, sizeof(sn), i) && prev_name(pn, sizeof(pn), rec->s[i].name) &&
+             (!rec->s[i].prev || sd_rename(d, rec->s[i].name, pn, 0)) &&
+             sd_rename(d, sn, rec->s[i].name, 0);
+    }
+    if (!d->install) savedata_preempt_point(d, NULL);
+    if (ok) ok = sd_metadata_checkpoint(d);
+    if (ok) committed = sd_rename(d, SAVEDATA_JOURNAL_NAME, SAVEDATA_COMMIT_NAME, 0);
+    if (committed && !sd_metadata_checkpoint(d))
+        fprintf(stderr, "savedata: SAVE %s committed, but the host could not confirm it is on disk\n", d->dir);
+    /* 7. Clean up, or undo, from what is on disk. */
+    if (!d->install) savedata_preempt_point(d, NULL);
+    *recovery = sd_recover(d, 0);
+    if (!committed && *recovery == SD_RECOVER_COMMITTED)
+        fprintf(stderr, "savedata: the commit was reported as failed but took effect\n");
+    return committed || *recovery == SD_RECOVER_COMMITTED;
+}
+
+static void sd_remove_empty(const char *game, const char *save) {
+    char rel[SR_CD_REL_MAX];
+    sr_cd_root root;
+    if (save_rel(rel, sizeof(rel), game, save) && sr_cd_root_open(ms_root(), &root) == SR_CD_OK) {
+        (void)sr_cd_remove_dir_empty(&root, rel);
+        sr_cd_root_close(&root);
+    }
+}
+
 /* SAVE (and AUTOSAVE, LISTSAVE, MAKEDATA, WRITEDATA): one transaction over the members (see
  * "the SAVE transaction"). keep_previous: an automatically confirmed list overwrite keeps the
  * version it replaces under R names (resolve_save). */
@@ -2676,8 +2720,8 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     rec.n = n;
     rec.flags = keep_previous ? SD_RECORD_FLAG_KEEP_PREVIOUS : 0u;
     const int64_t when = savedata_stamp_unix_seconds();
-    int nospace = 0, committed = 0, ok = 1;
-    char sn[40], pn[40];
+    int nospace = 0, ok = 1;
+    char sn[40];
     /* 2. Stage every member. */
     for (unsigned i = 0; ok && i < n; i++) {
         savedata_preempt_point(&d, sfo);
@@ -2697,42 +2741,15 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         rec.s[i].old_hash = c.hash;
         if (!ok) fprintf(stderr, "savedata: SAVE %s: %s is not a readable regular file\n", dir, mem[i].name);
     }
-    /* 4-6. Journal, publish, commit. */
-    if (ok) {
-        savedata_preempt_point(&d, NULL);
-        uint8_t b[SD_RECORD_MAX];
-        const uint32_t len = sd_record_encode(&rec, b);
-        ok = sd_write_new(&d, SAVEDATA_JOURNAL_NAME, b, len, when, &nospace) && sd_metadata_checkpoint(&d);
-    }
-    for (unsigned i = 0; ok && i < n; i++) {
-        savedata_preempt_point(&d, NULL);
-        ok = stage_name(sn, sizeof(sn), i) && prev_name(pn, sizeof(pn), rec.s[i].name) &&
-             (!rec.s[i].prev || sd_rename(&d, rec.s[i].name, pn, 0)) &&
-             sd_rename(&d, sn, rec.s[i].name, 0);
-    }
-    savedata_preempt_point(&d, NULL);
-    if (ok) ok = sd_metadata_checkpoint(&d);
-    if (ok) committed = sd_rename(&d, SAVEDATA_JOURNAL_NAME, SAVEDATA_COMMIT_NAME, 0);
-    if (committed && !sd_metadata_checkpoint(&d))
-        fprintf(stderr, "savedata: SAVE %s committed, but the host could not confirm it is on disk\n", dir);
-    /* 7. Clean up, or undo, from what is on disk. */
-    savedata_preempt_point(&d, NULL);
-    const int r = sd_recover(&d, 0);
+    int r;
+    const int committed = sd_publish(&d, &rec, when, ok, &nospace, &r);
     sd_dir_close(&d);
-    if (committed || r == SD_RECOVER_COMMITTED) {
-        if (!committed)
-            fprintf(stderr, "savedata: SAVE %s: the commit was reported as failed but took effect\n", dir);
+    if (committed) {
         if (sdlog()) fprintf(stderr, "savedata: SAVE %s/%s (%" PRIu32 " bytes)\n", dir, fileName, dataSize);
         return 0;
     }
     if (!existed) {
-        /* A first SAVE that failed leaves no empty directory that LIST would show as a save. */
-        char rel[SR_CD_REL_MAX];
-        sr_cd_root root;
-        if (save_rel(rel, sizeof(rel), game, save) && sr_cd_root_open(ms_root(), &root) == SR_CD_OK) {
-            (void)sr_cd_remove_dir_empty(&root, rel);
-            sr_cd_root_close(&root);
-        }
+        sd_remove_empty(game, save);
     }
     fprintf(stderr, "savedata: SAVE %s failed (%s); the previous save is kept\n", dir,
             nospace ? "the volume is full" : r == SD_RECOVER_FAILED ? "recovery is incomplete"
@@ -3300,6 +3317,190 @@ static int savedata_free_space(SavedataFree *f) {
     f->bytes = sectors * CLUSTER;
     savedata_space_text(f->bytes, 0, f->text, sizeof(f->text));
     return 1;
+}
+
+/* #3387: one utility slot, one install. Keep the directory lock between Updates.
+ * Only stage names exist until the last byte has reached disk. */
+typedef struct {
+    SavedataDir dir;
+    SdRecord record;
+    char game[17], save[21];
+    unsigned index;
+    uint32_t offset;
+    int lock, created, staging;
+#ifdef _WIN32
+    HANDLE file;
+#else
+    FILE *file;
+#endif
+} SdInstall;
+static SdInstall s_install;
+
+static int install_close(SdInstall *in) {
+    if (!in->file) return 1;
+#ifdef _WIN32
+    int ok = FlushFileBuffers(in->file) != 0;
+    if (!CloseHandle(in->file)) ok = 0;
+#else
+    int ok = fflush(in->file) == 0 && fsync(fileno(in->file)) == 0;
+    if (fclose(in->file)) ok = 0;
+#endif
+    in->file = NULL;
+    return ok;
+}
+
+void sr_savedata_install_cancel(void) {
+    SdInstall *in = &s_install;
+    (void)install_close(in);
+    if (in->staging && sd_recover(&in->dir, 0) == SD_RECOVER_FAILED)
+        fprintf(stderr, "savedata: install cleanup needs recovery\n");
+    sd_dir_close(&in->dir);
+    if (in->created) sd_remove_empty(in->game, in->save);
+    savedata_unlock(in->lock);
+    memset(in, 0, sizeof(*in));
+}
+
+uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
+                                   char game[17]) {
+    SdInstall *in = &s_install;
+    char dir[PATH_MAX], leaf[64], title[128], subtitle[128], detail[1024], sn[40];
+    SdRecord *r = &in->record;
+    if (s_sd_flight.active || !count || count >= SAVEDATA_STAGE_MAX) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    rd_cstr(param + 0x34, in->game, sizeof(in->game));
+    rd_cstr(param + 0x44, in->save, sizeof(in->save));
+    if (strlen(in->game) == 16 || strlen(in->save) == 20 || !*in->save ||
+        !save_leaf(leaf, sizeof(leaf), in->game, in->save) ||
+        !save_dir(dir, sizeof(dir), in->game, in->save)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    strcpy(game, in->game);
+    r->n = count + 1;
+    uint64_t needed = CLUSTER; /* PARAM.SFO */
+    for (unsigned i = 0; i < count; i++) {
+        const char *name = files[i].name;
+        if (!path_sanitize(name) || strlen(name) >= sizeof(r->s[i].name) ||
+            savedata_is_reserved_name(name) || !sd_stricmp(name, "PARAM.SFO"))
+            return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        for (unsigned j = 0; j < i; j++)
+            if (!sd_stricmp(name, r->s[j].name)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        strcpy(r->s[i].name, name);
+        r->s[i].new_hash = SD_FNV_OFFSET;
+        r->s[i].new_size = files[i].size;
+        needed += (r->s[i].new_size + CLUSTER - 1) / CLUSTER * CLUSTER;
+    }
+    SdSlot *meta = &r->s[count];
+    strcpy(meta->name, "PARAM.SFO");
+    in->lock = savedata_lock(1);
+    if (in->lock == SD_LOCK_BUSY) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    int state = save_dir_state(dir);
+    if (state < 0 || !mkdirs(dir)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    in->created = !state;
+    if (!sd_dir_open(&in->dir, dir) || sd_recover(&in->dir, 1) == SD_RECOVER_FAILED)
+        return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    uint64_t available, replaced = 0;
+    if (!sr_hle_memstick_free_bytes(&available)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    for (unsigned i = 0; i < r->n; i++) {
+        SdContent c;
+        SdSlot *slot = &r->s[i];
+        if (!sd_content(&in->dir, slot->name, &c)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        slot->prev = (uint8_t)c.present;
+        slot->old_size = c.size;
+        slot->old_hash = c.hash;
+        if (c.present) {
+            if (strcmp(c.disk_name, slot->name)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+            replaced += (c.size + CLUSTER - 1) / CLUSTER * CLUSTER;
+        }
+    }
+    available += replaced;
+    char text[24];
+    savedata_space_text(available, 0, text, sizeof(text));
+    MEM_W32(param + 0x578, (uint32_t)available);
+    wr_fixed(param + 0x580, available ? text : "0 KB", 8);
+    uint64_t missing = needed > available ? needed - available : 0;
+    savedata_space_text(missing, 1, text, sizeof(text));
+    wr_fixed(param + 0x570, missing ? text : "0 KB", 8);
+    /* The PSP counts the old install as free. Charge the card once for the net growth.
+     * The host still needs space for the staged copy and its journal. */
+    if (missing) return ERR_SAVE_NOSPACE_UNMEASURED;
+    int fits = io_memstick_card_admits(replaced, needed, NULL, NULL);
+    if (fits <= 0) return fits ? ERR_SAVE_ACCESS_ERROR_UNMEASURED : ERR_SAVE_NOSPACE_UNMEASURED;
+    in->dir.install = 1;
+
+    rd_cstr(param + 0x58, title, sizeof(title));
+    rd_cstr(param + 0xd8, subtitle, sizeof(subtitle));
+    rd_cstr(param + 0x158, detail, sizeof(detail));
+    uint32_t size;
+    uint8_t *sfo = sfo_build(title, subtitle, detail, leaf, MEM_R8(param + 0x558), NULL, &size);
+    if (!sfo) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    meta->new_size = size;
+    meta->new_hash = sd_fnv1a64(SD_FNV_OFFSET, sfo, size);
+    /* Only replace our own install. Never overwrite a save or a PSP's signed PARAM.SFO. */
+    int nospace = 0;
+    in->staging = 1;
+    int ok = (!state || (meta->prev && meta->old_size == size && meta->old_hash == meta->new_hash)) &&
+             stage_name(sn, sizeof(sn), count) &&
+             sd_write_new(&in->dir, sn, sfo, size, savedata_stamp_unix_seconds(), &nospace);
+    free(sfo);
+    if (!ok) return nospace ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    return 0;
+}
+
+/* A disc file can be hundreds of MB. Stream it to one verified handle. */
+uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n) {
+    SdInstall *in = &s_install;
+    SdSlot *slot = &in->record.s[in->index];
+    if (!in->staging || n > slot->new_size - in->offset) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    if (!in->file) {
+        char sn[40];
+        if (!stage_name(sn, sizeof(sn), in->index)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        sr_savestate_user_write("savedata-write");
+#ifdef _WIN32
+        DWORD err;
+        if (!sd_win_open(&in->dir, sn, GENERIC_READ | GENERIC_WRITE, FILE_ATTRIBUTE_NORMAL,
+                         CREATE_NEW, FILE_SHARE_READ | FILE_SHARE_DELETE, &in->file, &err))
+            return err == ERROR_DISK_FULL ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
+        if (sr_cd_open_file(&in->dir.root, in->dir.rel, sn, SR_CD_FILE_READ_WRITE_NEW, &in->file) != SR_CD_OK)
+            return errno == ENOSPC ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#else
+        return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#endif
+    }
+#ifdef _WIN32
+    DWORD wrote;
+    if (!WriteFile(in->file, bytes, n, &wrote, NULL) || wrote != n)
+        return GetLastError() == ERROR_DISK_FULL ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#else
+    if (fwrite(bytes, 1, n, in->file) != n)
+        return errno == ENOSPC ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#endif
+    slot->new_hash = sd_fnv1a64(slot->new_hash, bytes, n);
+    in->offset += n;
+    if (in->offset < slot->new_size) return 0;
+    if (!install_close(in)) {
+#ifdef _WIN32
+        return GetLastError() == ERROR_DISK_FULL ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#else
+        return errno == ENOSPC ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+#endif
+    }
+    in->offset = 0;
+    if (++in->index < in->record.n - 1) return 0;
+    /* Other Updates ran between writes. Check the whole set before the first rename. */
+    for (unsigned i = 0; i < in->record.n; i++) {
+        char sn[40];
+        SdContent staged;
+        const SdSlot *member = &in->record.s[i];
+        if (!stage_name(sn, sizeof(sn), i) || !sd_content(&in->dir, sn, &staged) ||
+            !sd_is(&staged, member->new_size, member->new_hash))
+            return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    }
+    int nospace = 0, recovery;
+    in->staging = 0;
+    if (!sd_publish(&in->dir, &in->record, savedata_stamp_unix_seconds(), 1, &nospace, &recovery) ||
+        recovery == SD_RECOVER_FAILED)
+        return nospace ? ERR_SAVE_NOSPACE_UNMEASURED : ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    in->created = 0;
+    sr_savedata_install_cancel();
+    return 0;
 }
 
 #define SAVEDATA_MSFREE_BYTES   20u     /* SceUtilitySavedataMsFreeInfo */

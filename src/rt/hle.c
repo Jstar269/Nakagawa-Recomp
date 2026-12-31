@@ -3480,6 +3480,7 @@ int sr_savedata_pause_busy(void) {
 /* Forget every dialog and free the slot. A new generation drops a result whose work is still
  * running outside the lock. Caller holds dialog_lock. */
 void utility_dialogs_reset_locked(void) {
+    hle_gamedata_reset_locked();
     UtilityDialog *const dialogs[] = { &s_msg_dialog, &s_net_dialog, &s_gamedata_dialog,
                                        &s_sharing_dialog };
     s_dlg_status = 0;

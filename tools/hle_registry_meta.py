@@ -1179,7 +1179,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes",
             "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
         ],
-        "limitation": "the recorded sizes and the one dialog slot are reproduced; the parameter block's fields and the refusal while another dialog is active are not measured for this dialog",
+        "limitation": "the recorded sizes and the one dialog slot are reproduced; a busy slot is unmeasured for this dialog",
     },
     "h_SharingDialogInit": {
         "status": "partial",
@@ -6806,21 +6806,19 @@ for _kind, _oracle_cell, _selftest_cell, *_kind_handlers in _UTILITY_NONE_KINDS:
             ),
         }
 
-# The gamedata install's first Update while RUNNING declines the install (#3387): nothing is copied
-# from PSP_GAME/INSDIR and nothing is created on the Memory Stick, and the dialog finishes with the
-# common result 1 (CANCEL) instead of the result 0 it once gave after copying nothing.
+# The later game-context run is separate from the idle calls above.
 HANDLER_METADATA["h_GamedataDialogUpdate"]["limitation"] += (
-    "; after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is "
-    "copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on "
-    "stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the "
-    "dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that "
-    "stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from "
-    "hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, "
-    "Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status "
-    "sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog "
-    "model, UNMEASURED for this dialog (selftest: "
-    "test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)"
+    ". After InitStart, modes 0 and 1 copy flat PSP_GAME/INSDIR files and write PARAM.SFO "
+    "(#3387, PSP-3000, comment 8195154905, test_gamedata_install). The window asks before "
+    "copying in mode 1. Decline and Abort give result 1. Timing is approximate. The SFO lacks "
+    "PSP hashes. Access and space errors are UNMEASURED."
 )
+HANDLER_METADATA["h_GamedataDialogAbort"] = {
+    "status": "partial",
+    "evidence": ["tests/native/hle_thread_selftest.c:test_gamedata_install"],
+    "limitation": "Abort during copying keeps the progress and cancels the install (#3387, PSP-3000, "
+                  "comment 8195154905). Wrong-state errors and aborts outside mode 0 are unmeasured.",
+}
 
 # Opt-in online ad hoc handlers (#1139): PPSSPP-derived, not PSP-measured; fail closed with
 # 0x80010086 unless SR_ADHOC_ENABLED=1.

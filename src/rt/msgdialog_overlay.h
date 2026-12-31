@@ -65,6 +65,7 @@ typedef struct {
     int      len;                      /* units in text, terminator excluded */
     int      error_mode;               /* PSPSDK MODE_ERROR (0): the message is the code */
     uint32_t error_code;               /* SceUtilityMsgDialogParam.errorNum */
+    int      installing;              /* progress only, no buttons */
     int      yesno;                    /* options bit 0x10: YES/NO buttons, not OK only */
     int      cursor;                   /* 0: YES (or OK), 1: NO; starts on the default */
     int      pressed;                  /* once answered: 1 YES/OK, 2 NO (pspUtilityMsgDialogPressed) */
@@ -113,6 +114,7 @@ int  sr_msgdialog_overlay_poll(void);
 /* Close a request without an answer (the title aborted or shut the dialog down); a late
  * answer is discarded. */
 void sr_msgdialog_overlay_abandon(void);
+void sr_msgdialog_overlay_progress(const char *line, unsigned percent);
 
 /* 1 while a request is open and waiting for the person. */
 int  sr_msgdialog_overlay_active(void);

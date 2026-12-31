@@ -25,11 +25,11 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 169 |
-| `ppsspp-derived` | 264 | 87 |
+| `ppsspp-derived` | 263 | 87 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 538 | 176 |
+| `synthetic` | 540 | 176 |
 | `unverified` | 28 | 12 |
-| total | 894 | 444 |
+| total | 895 | 444 |
 
 The VFPU census also lists 296 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -187,6 +187,7 @@ a title that translates none has generated code unchanged.
 | `0x17768e14` | `sceRegSetKeyValue` | system | `synthetic` | HLE selftest dispatch |
 | `0x17943399` | `sceNetInetInit` | network | `synthetic` | HLE selftest dispatch |
 | `0x17c1684e` | `sceKernelReferThreadStatus` | kernel_thread | `synthetic` | HLE selftest dispatch |
+| `0x180f7b62` | `sceUtilityGamedataInstallAbort` | utility | `synthetic` | HLE selftest dispatch |
 | `0x18260574` | `sceKernelReceiveMbx` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
 | `0x1839852a` | `sceKernelMemcpy` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x1909c99b` | `sceRtcSetTime64_t` | rtc | `synthetic` | HLE selftest dispatch |
@@ -379,7 +380,7 @@ a title that translates none has generated code unchanged.
 | `0x4a9e5e29` | `sceUmdWaitDriveStatCB` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x4aa9ead6` | `__sceSasSetVoiceATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x4ac57943` | `sceKernelRegisterExitCallback` | kernel_module | `synthetic` | HLE selftest dispatch |
-| `0x4aecd179` | `sceUtilityGamedataInstallUpdate` | utility | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
+| `0x4aecd179` | `sceUtilityGamedataInstallUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x4b1b5e82` | `sceRtcCheckValid` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x4b85c861` | `sceUtilityOskUpdate` | utility | `synthetic` | HLE selftest dispatch |
 | `0x4c06e472` | `sceGeContinue` | ge | `hardware-measured` | PSP oracle PSP-GE-CONTROL-001 |

@@ -49,6 +49,7 @@ typedef struct IsoDirEntry {
     uint32_t size;
     int is_dir;
     int is_symlink;
+    int incomplete; /* iso_list skipped damaged entries in this folder */
 } IsoDirEntry;
 
 /* Return one cached child of a directory.  1=entry, 0=end, -1=invalid/not a directory. */
