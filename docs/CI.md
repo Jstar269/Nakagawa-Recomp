@@ -108,7 +108,7 @@ The jobs:
 | `hygiene` ("Hygiene and security") | 3 jobs: `hygiene` 2.2 min, `markdown` 0.4 min, `main_smoke` (pushes to `main` and full-matrix events only) | 1 job, about 2.5 min: hygiene's steps, then the main smoke steps, then the Markdown lint |
 | `public_export` ("Public export audit") | 2 jobs: `public_export` 0.2 min, `profile_zero_fixture` 0.4 min | 1 job: the export audit. The fixture builds were its later steps (the merged job's median 0.7 min) until they became `guest_fixtures` again |
 | `guest_fixtures` ("Guest fixtures built from source") | the `profile_zero_fixture` job above | 1 job again, on the Python, Windows and installer routes: the profile-zero, Nakagawa Font Copy and homebrew builds |
-| `linux_gcc16` ("Linux GCC 16 canary") | 1 job, 3.3 min | 1 job, on the nightly schedule and a manual run only (not required, a container job on a hosted runner; [GCC 16 canary](#gcc-16-canary)) |
+| `linux_gcc16` ("Linux GCC 16 canary") | 1 job, 3.3 min | 1 job, on the nightly schedule and a manual run only (not required, Docker on a hosted runner; [GCC 16 canary](#gcc-16-canary)) |
 | `linux_arm64` ("Linux arm64 canary") | not present | 1 job, added later, on the nightly schedule and a manual run only: `linux_gcc16`'s container on a hosted arm64 runner (not required; [Linux arm64 canary](#linux-arm64-canary)) |
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
@@ -137,8 +137,9 @@ The jobs:
   classifier routes `security_publication` (a path output) or on a manual dispatch. From
   #2198 the profile-zero steps followed it in the same job; they are the `guest_fixtures` job
   again, so that no gate waits for the export audit (see
-  [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)). Its limit is
-  its former 15 minutes again.
+  [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)). Its 30-minute limit is twice the
+  longest completed run on the shared machine in #6268 (893 seconds). Each check logs its start
+  and elapsed time. The step streams the log and checks the same lines for the required refusal.
 - **Guest fixtures.** The job runs under the former job's condition (`allow_substantive` and
   `run_python` or `run_windows`) plus `run_installer`, the condition its steps carried in
   `public_export` as `BUILD_PROFILE_ZERO` and still carry. It builds the profile-zero fixture
@@ -706,7 +707,10 @@ gate runs in exactly one part with the command it had in the serial job:
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the utility dialog renderer selftest
   (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
-  refusal. The OpenGL tests use the pinned SDL3 offscreen driver and Mesa llvmpipe: the presenter
+  refusal. The FSR 1 and Anime4K checks (`display-smoke-fsr1` and `display-smoke-anime4k`)
+  run offscreen on lavapipe. Both must print PASS. A local run without a Vulkan window or
+  compute queue reports `NOT_RUN`.
+  The OpenGL tests use the pinned SDL3 offscreen driver and Mesa llvmpipe: the presenter
   (#3612), and the GE's own shader against the software GE (#3493). The step
   runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
   Changes to those test modules route the native matrix on a full pull request run. The step
@@ -1467,12 +1471,10 @@ three. That took 8 minutes on the arm64 runner and more than 11 on this one on 2
 75 minutes.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
-  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
-  from Docker's own official-image mirror on Amazon ECR Public
-  (`public.ecr.aws/docker/library/fedora`), which serves the same digest as Docker Hub: on
-  2026-12-16 Docker Hub refused anonymous pulls ("authentication required") and failed both
-  canaries in five landing batches. The digest pin makes the registry irrelevant to what runs. A container job
-  needs Docker on the runner, so it does not use the self-hosted pool. `dnf --repo=fedora`
+  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. Both canaries try Amazon ECR Public and
+  then Docker Hub, twice at most, with the same digest. If neither pull works, the job fails.
+  The runner checks out the source. Each shell step after the pull runs once in the same Fedora
+  container through `docker exec`. `dnf --repo=fedora`
   installs from Fedora 45's GA repository only. That repository never changes after release,
   and the `updates` repository is never enabled.
   - Every package the job names is pinned to an exact version: `gcc-16.2.1-2.fc45.1` (Red Hat's
@@ -1495,8 +1497,8 @@ three. That took 8 minutes on the arm64 runner and more than 11 on this one on 2
     `test_player_state`'s #511 git-clean check can run `git status` on it. That test points
     `HOME` at its own temporary folder, so a user (`--global`) entry would not reach it. Without
     the entry the check could not run, the test exits 77, and `native-core-tests` fails.
-  - The job needs network access to the image registry and Fedora's mirrors. A registry or
-    mirror outage can fail it without any code change.
+  - The job needs network access to the image registry and Fedora's mirrors. It fails if both
+    registries refuse the pull or Fedora cannot supply the packages.
 - **Not required.** `ci_required` does not need the job, so `CI required` never reads it, and the
   Trusted CI verdict, which judges `CI required`, does not judge the job either. A failure shows red
   on this job and on the nightly run without blocking a merge. The job has no `continue-on-error`, so a
@@ -2211,8 +2213,8 @@ whenever their jobs run; neither can change a gate's result.
   - The OpenGL presenter test, whose Python harness compiles the presenter in a temporary directory.
   - The utility dialog renderer self-test, `hle-thread-selftest` rebuilt with the GUI dialog fixture;
     the HLE thread step measures that self-test without the fixture.
-  - End-to-end routes: the CMake player build, test and smokes, the showcase, the installed
-    player smoke, the profile-zero route, and the codegen gates (run_elf, the MIPS
+  - End-to-end routes: the FSR 1 and Anime4K display smokes, the CMake player build, test and smokes,
+    the showcase, the installed player smoke, the profile-zero route, and the codegen gates (run_elf, the MIPS
     microtests, their golden traces and the framebuffer parity checks).
   - The nightly selftest repeat, which reruns binaries already measured.
 

@@ -480,8 +480,8 @@ jobs:
     runs-on: ${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}
     needs: classify
     if: ${{ always() && needs.classify.result == 'success' }}
-    # Its own limit from before the fixture steps joined it (docs/CI.md, "Jobs per run").
-    timeout-minutes: 15
+    # Twice the slowest completed run on the shared runner (#6268).
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -515,11 +515,14 @@ jobs:
         run: |
           set -euo pipefail
           export_dir="${RUNNER_TEMP:?}/public-export-candidate"
+          log="$(mktemp "$RUNNER_TEMP/export.XXXXXXXX")"
           set +e
-          output="$(python tools/build_public_export.py --export-dir "$export_dir" --public-safe-profile 2>&1)"
-          rc=$?
+          python tools/build_public_export.py --export-dir "$export_dir" --public-safe-profile 2>&1 | tee "$log"
+          status=("${PIPESTATUS[@]}")
           set -e
-          printf '%s\n' "$output"
+          test "${status[1]}" -eq 0
+          rc="${status[0]}"
+          output="$(cat "$log")"
           if [ "$rc" -eq 0 ]; then
             echo "export cleared without the trusted ledger; the candidate audit must fail closed" >&2
             exit 1
@@ -2294,6 +2297,24 @@ jobs:
             fi
           done
 
+      - name: Run fsr1 display smoke on lavapipe
+        if: matrix.part == 'gpu'
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD" SDL_VIDEO_DRIVER=offscreen
+          log="$RUNNER_TEMP/fsr1.log"
+          make -j4 CC=gcc display-smoke-fsr1 2>&1 | tee "$log"
+          grep -q '^DISPLAY_SMOKE_FSR1 status=PASS ' "$log"
+
+      - name: Run anime4k display smoke on lavapipe
+        if: matrix.part == 'gpu'
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD" SDL_VIDEO_DRIVER=offscreen
+          log="$RUNNER_TEMP/anime4k.log"
+          make -j4 CC=gcc display-smoke-anime4k 2>&1 | tee "$log"
+          grep -q '^DISPLAY_SMOKE_ANIME4K status=PASS ' "$log"
+
       # The Vulkan backend's coherence selftest (src/rt/gpu_sdl3vk/ge_gpu.c): render-target
       # coherence, the texture cache, the per-draw state template, filtering and blend parity
       # against the software GE. It ran on no hosted job, so a regression from #1481 went
@@ -2926,18 +2947,11 @@ jobs:
     # blocking a merge (docs/CI.md, "GCC 16 canary", has the criteria for making it required).
     # Like c_coverage, it runs only on the nightly schedule and on a manual run. On a pull
     # request that routed native checks it held one of the account's 20 runners for 15 minutes and could stop nothing.
-    # A hosted runner, not the nk-wsl pool: a container job needs Docker on the runner.
+    # A hosted runner, not the nk-wsl pool: the canaries need Docker on the runner.
     runs-on: ubuntu-26.04
-    container:
-      # Docker's official image through its public.ecr.aws mirror, by the same digest, so the bytes
-      # are Docker Hub's: on 2026-12-16 the runner's Docker Hub pulls failed with "authentication
-      # required" and took five landing batches down. The runner retries a failed pull itself.
-      image: public.ecr.aws/docker/library/fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
-      # A container job's PID 1 is otherwise `tail -f /dev/null`, which never reaps orphans: a
-      # process killed after its parent exits stays a zombie that kill(pid, 0) still finds, so
-      # test_posix_process's process-tree subtest fails. --init makes Docker's init PID 1 and
-      # reaps them, as systemd does on a hosted runner.
-      options: --init
+    defaults:
+      run:
+        shell: docker exec fedora bash -eo pipefail {0}
     permissions:
       contents: read
     needs: [classify]
@@ -2955,7 +2969,28 @@ jobs:
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
     steps:
-      # git-core comes first so the checkout below is a real git checkout.
+      - name: Start Fedora 45
+        shell: bash
+        timeout-minutes: 8
+        run: &start_fedora |
+          digest=sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45
+          for attempt in 1 2; do
+            for registry in public.ecr.aws/docker docker.io; do
+              image="$registry/library/fedora@$digest"
+              if docker pull "$image"; then
+                # Mount the checkout and the runner's step scripts at their host paths.
+                # Docker's init reaps orphans for test_posix_process.
+                docker run --init --pull=never -d --rm --name fedora \
+                  -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+                  -v "$RUNNER_TEMP:$RUNNER_TEMP" -e GITHUB_WORKSPACE -e RUNNER_TEMP \
+                  -e SR_SOURCE_COMMIT -e GITHUB_EVENT_NAME -e GITHUB_ACTIONS -e CI "$image" tail -f /dev/null
+                exit $?
+              fi
+            done
+          done
+          exit 1
+
+      # The runner checks out the repository. The tests also need git inside Fedora.
       - name: Install GCC 16.2 and the native test dependencies from Fedora 45's GA repository
         timeout-minutes: 8
         run: |
@@ -2998,13 +3033,11 @@ jobs:
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
     # (docs/CI.md, "Linux arm64 canary"). It runs only on the nightly schedule and on a manual
-    # run, for linux_gcc16's reason. A hosted runner: a container job needs Docker.
+    # run, for linux_gcc16's reason. A hosted runner: the canaries need Docker.
     runs-on: ubuntu-26.04-arm
-    container:
-      # The same mirror and digest as linux_gcc16's.
-      image: public.ecr.aws/docker/library/fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
-      # As linux_gcc16: --init reaps orphans, which test_posix_process's process-tree subtest needs.
-      options: --init
+    defaults:
+      run:
+        shell: docker exec -e NK_PROFILE_ZERO_REQUIRED -e NK_PROFILE_ZERO_EXPECT_MACHINE fedora bash -eo pipefail {0}
     permissions:
       contents: read
     needs: [classify, guest_fixtures]
@@ -3019,6 +3052,11 @@ jobs:
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
     steps:
+      - name: Start Fedora 45
+        shell: bash
+        timeout-minutes: 8
+        run: *start_fedora
+
       # The runs-on label is what selects a native arm64 machine. The machine check comes first
       # and fails the job if the container does not see aarch64 (an x86-64 image or machine); an
       # AArch64 emulator reports aarch64 too, so it does not prove the run is native.
@@ -3071,13 +3109,14 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/profile-zero-venv"
           "$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt
-          echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build and run the profile-zero production route on arm64
         env:
           NK_PROFILE_ZERO_REQUIRED: "1"
           NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64
-        run: make --no-print-directory CC=gcc profile-zero-e2e
+        run: |
+          source "$RUNNER_TEMP/profile-zero-venv/bin/activate"
+          make --no-print-directory CC=gcc profile-zero-e2e
 
   c_coverage:
     name: C coverage (informational)

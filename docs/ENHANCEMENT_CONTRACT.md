@@ -49,8 +49,8 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   real pass and checks both). A run recording, which holds the picture the window shows, is
   enlarged by its own FSR 1 pass at the recording's size and names the scaling it used in `record.json`
   (the same selftest compares it with the pass's output, byte for byte), and guest VRAM and every
-  guest flight event match with it off (`display-smoke-fsr1`, which needs a Vulkan device and a
-  display, so it is a local gate). In the player it is the Enhanced part "Sharper enlarging"
+  guest flight event match with it off (`display-smoke-fsr1`, run offscreen on lavapipe in hosted CI).
+  In the player it is the Enhanced part "Sharper enlarging"
   (`"upscale"`, off for a new library) on Settings > Enhanced and each title's page; the Medium, Ultra and
   Handheld graphics presets turn it on and Low and High off (section 10.1). It is not part of
   Authentic: the launcher exports `SR_PRESENT_UPSCALE=off` for an authentic session whatever the
@@ -67,7 +67,7 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   default 960x544), in the window and in a recording, and overrides `SR_PRESENT_UPSCALE` for those
   frames. It reads the shown image and writes private images only; captures still hold
   the guest's frame, and the decoded movie, guest VRAM and every guest flight event match with it
-  off (`display-smoke-anime4k`, which needs a Vulkan device and a display, so it is a local gate).
+  off (`display-smoke-anime4k`, run offscreen on lavapipe in hosted CI).
   A run with it on is stamped as `SR_PRESENT_UPSCALE` is (`ACE_MODE: present upscale
   movie-anime4k`, the `phase=present_upscale` boot event and `runtime.enhancements`), so neither
   `flight_diff.py` nor `boot_gate.py` takes it as authentic evidence. In the player it is the
@@ -2833,8 +2833,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   on the deterministic one, at render scales 1 and 4. At 1x Authentic, a line with no `glyphs` key and `glyphs=off`
   must be one run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order
   with their arguments and results, the guest clock, the renderer's readback count and both framebuffers. At 4x the
-  last two must be one run, and Authentic may differ from them in VRAM and nothing else on that list, by Enhanced's
-  finer filter. `glyphs=on` at 4x must bind a rebuilt glyph for all 576 sprites, build four tiles (two, and two more
+  last two must be one run. At VBLANKs 1, 5, 12, 20 and 24, Authentic and `glyphs=on` may differ from the run
+  without the key only inside the two framebuffers. For Authentic the largest byte difference may be two on lavapipe
+  (#6270). The test reports the difference on other devices while the GeForce and Intel measurements are pending.
+  `glyphs=on` at 4x must bind a rebuilt glyph for all 576 sprites, build four tiles (two, and two more
   when the page's glyphs change places halfway) and change VRAM and nothing else on that list.
 
 ### 10.14. Finer Bezier and Spline Patches

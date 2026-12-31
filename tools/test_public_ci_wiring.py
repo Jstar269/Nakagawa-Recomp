@@ -2154,6 +2154,8 @@ _NATIVE_SERIAL_GATES = {
         "run: SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests",
     "Verify lavapipe and run GPU capture selftest": "make CC=gcc gpu-capture-selftest",
     _GL_PRESENT_STEP: "python3 -m unittest discover -s tools -p 'test_gl_*.py' -v",
+    "Run fsr1 display smoke on lavapipe": "make -j4 CC=gcc display-smoke-fsr1",
+    "Run anime4k display smoke on lavapipe": "make -j4 CC=gcc display-smoke-anime4k",
     "Run GPU coherence selftest on lavapipe": "make CC=gcc gpu-coherence-selftest vram-view-identity-selftest",
     "Run GPU texture scaling selftest on lavapipe": "make CC=gcc gpu-texscale-selftest gpu-texscale-mutant",
     _GPU_ACE_MIPS_STEP: "make CC=gcc gpu-ace-selftest gpu-mips-selftest gpu-mips-mutant tex-scale-gate-mutant "
@@ -2621,6 +2623,15 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertRegex(required, r"needs: \[[^\]]*\bnative_tools\b[^\]]*\]")
         self.assertIn("NATIVE_RESULT: ${{ needs.native_tools.result }}", required)
 
+    def test_upscalers_must_run_offscreen_on_lavapipe(self) -> None:
+        for mode in ("fsr1", "anime4k"):
+            step = _named_step("\n".join(self.block), f"Run {mode} display smoke on lavapipe")
+            run = _step_script(step)
+            self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD" SDL_VIDEO_DRIVER=offscreen', run)
+            self.assertIn("set -euo pipefail", run)
+            self.assertIn(f'make -j4 CC=gcc display-smoke-{mode} 2>&1 | tee "$log"', run)
+            self.assertIn(f"grep -q '^DISPLAY_SMOKE_{mode.upper()} status=PASS '", run)
+
     def test_gpu_and_routes_parts_run_exactly_their_steps_after_the_setup_they_need(self) -> None:
         """#3166: the GPU steps left translation for gpu and the two routes left player for routes.
         Each of the two runs exactly its named steps, player keeps its own, and the setup they
@@ -2630,6 +2641,8 @@ class NativeToolsPartitionTests(unittest.TestCase):
             "Run Linux GPU snapshot sync selftest",
             "Verify lavapipe and run GPU capture selftest",
             _GL_PRESENT_STEP,
+            "Run fsr1 display smoke on lavapipe",
+            "Run anime4k display smoke on lavapipe",
             "Run GPU coherence selftest on lavapipe",
             "Run GPU texture scaling selftest on lavapipe",
             _GPU_ACE_MIPS_STEP,
@@ -4468,7 +4481,10 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("security_publication == 'true' ||", export)
         self.assertIn("github.event_name == 'workflow_dispatch'", export)
         self.assertIn("python tools/build_public_export.py --export-dir", export)
-        self.assertIn("--public-safe-profile 2>&1", export)
+        self.assertIn('--public-safe-profile 2>&1 | tee "$log"', export)
+        self.assertIn('status=("${PIPESTATUS[@]}")', export)
+        self.assertIn('rc="${status[0]}"', export)
+        self.assertIn('test "${status[1]}" -eq 0', export)
         self.assertIn("PROVENANCE_UNVERIFIED", export)
         # Review 2387-0087347807fa N-A: a failed gate whose text named PROVENANCE_UNVERIFIED passed.
         # The gates' part must hold no [FAIL] line, and the token is searched only after the last pass line.
@@ -4487,6 +4503,27 @@ class PublicExportJobTests(unittest.TestCase):
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
         self.assertIn('python-version: "3.15.3"', job)
+
+    @unittest.skipUnless(shutil.which("bash"), "the export step uses bash")
+    def test_export_accepts_only_the_candidate_refusal_with_a_complete_log(self) -> None:
+        script = _step_script(_named_step("\n".join(self.blocks["public_export"]), self.EXPORT_STEP))
+        passed = "[ALL GATES PASSED] Public-export gates verified.\n"
+        refused = passed + "[FAIL] Candidate-Tree Audit: PROVENANCE_UNVERIFIED"
+        stub = """
+        python() { echo "$report"; return "$rc_export"; }
+        tee() { command tee "$@"; return "$rc_tee"; }
+        """
+        for report, export, tee, ok in (
+            (refused, 1, 0, True), (refused, 0, 0, False), (refused, 1, 1, False),
+            ("[FAIL] Publication Audit\n" + refused, 1, 0, False),
+            ("PROVENANCE_UNVERIFIED\n" + passed + "other error", 1, 0, False),
+        ):
+            with self.subTest(report=report, export=export, tee=tee), tempfile.TemporaryDirectory() as temp:
+                result = subprocess.run(["bash", "-c", stub + script], text=True, capture_output=True,
+                                        env=dict(os.environ, RUNNER_TEMP=temp, report=report,
+                                                 rc_export=str(export), rc_tee=str(tee)))
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertIn(report, result.stdout)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]
@@ -4509,8 +4546,7 @@ class PublicExportJobTests(unittest.TestCase):
             self._conditions(block, self.EXPORT_STEP),
             ["if: >-"],
         )
-        # The merged job's limit was the two former jobs' 15 + 15; apart, each has its 15 again.
-        self.assertIn("    timeout-minutes: 15", block)
+        self.assertIn("    timeout-minutes: 30", block)
 
     def test_guest_fixtures_run_under_the_condition_their_steps_had(self) -> None:
         """The fixture job runs exactly when BUILD_PROFILE_ZERO held in public_export, and its steps
@@ -4609,9 +4645,8 @@ class PublicExportJobTests(unittest.TestCase):
         app = "\n".join(_ci_step(block, "Build Nakagawa Font Copy") or [])
         self.assertIn("make --no-print-directory -C src/psp_companion "
                       'BUILD_DIR="$RUNNER_TEMP/fontcopy"', app)
-        # Apart again, each job has its former limit: 15 here, 15 in public_export.
         self.assertIn("    timeout-minutes: 15", block)
-        self.assertIn("    timeout-minutes: 15", self.blocks["public_export"])
+        self.assertIn("    timeout-minutes: 30", self.blocks["public_export"])
         for job in self.FIXTURE_CONSUMERS:
             with self.subTest(job=job):
                 consumer = "\n".join(self.blocks[job])
@@ -4829,6 +4864,8 @@ class CoverageWiringTests(unittest.TestCase):
         _GPU_TWIN_MUTANTS_STEP: "mutants",
         _DIALOG_RENDER_STEP: "a presenter route: hle-thread-selftest rebuilt with the GUI dialog fixture "
                              "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
+        "Run fsr1 display smoke on lavapipe": "an end-to-end display route",
+        "Run anime4k display smoke on lavapipe": "an end-to-end display route",
         _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
         **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "optimised builds; the same gates are measured at -O0"),
@@ -7293,9 +7330,8 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_runs_in_a_digest_pinned_container_on_a_hosted_runner(self) -> None:
         self.assertIn("    name: Linux GCC 16 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04", self.text)
-        # Docker's official image through its public.ecr.aws mirror, by digest (InfrastructureRetryTests).
-        self.assertRegex(self.text,
-                         r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64} # fedora:45, ")
+        self.assertNotIn("    container:", self.text)
+        self.assertIn("run: &start_fedora |", self.text)
         self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
@@ -7303,7 +7339,9 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_the_container_has_an_init_that_reaps_orphans(self) -> None:
         # Without it PID 1 is `tail -f /dev/null`, and a killed grandchild stays a zombie that
         # test_posix_process's process-tree subtest still sees.
-        self.assertIn("      options: --init\n    permissions:", self.text)
+        self.assertIn("docker run --init --pull=never", self.text)
+        self.assertIn("shell: docker exec fedora bash -eo pipefail {0}", self.text)
+        self.assertIn("-e SR_SOURCE_COMMIT -e GITHUB_EVENT_NAME", self.text)
 
     def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
         """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
@@ -7402,12 +7440,11 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04-arm", self.text)
-        image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
-        mine, theirs = image.search(self.text), image.search(self.gcc16)
-        assert mine is not None and theirs is not None
-        # One digest for both: a multi-architecture index, so a bump moves both canaries together.
-        self.assertEqual(mine.group(1), theirs.group(1))
-        self.assertIn("      options: --init\n    permissions:\n      contents: read\n    needs:", self.text)
+        self.assertNotIn("    container:", self.text)
+        self.assertIn("run: *start_fedora", self.text)
+        self.assertIn("shell: docker exec -e NK_PROFILE_ZERO_REQUIRED -e NK_PROFILE_ZERO_EXPECT_MACHINE "
+                      "fedora bash -eo pipefail {0}", self.text)
+        self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
 
@@ -7425,11 +7462,12 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         self.assertNotIn("--enablerepo", self.text)
 
     def test_fails_unless_the_machine_is_aarch64(self) -> None:
-        # The first command of the first step: a container that sees x86-64 never passes. An
+        # The first command inside Fedora: a container that sees x86-64 never passes. An
         # emulated AArch64 process reports aarch64 too; the runs-on label selects the native runner.
         first = next(line.strip()[len("- name: "):] for line in self.block
                      if line.strip().startswith("- name: "))
-        self.assertEqual(first, self.INSTALL_STEP)
+        self.assertEqual(first, "Start Fedora 45")
+        self.assertLess(_ci_step_index(self.block, first), _ci_step_index(self.block, self.INSTALL_STEP))
         run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
         self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
 
@@ -7452,11 +7490,11 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         self.assertIn('"$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install '
                       '--disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt',
                       tools)
-        self.assertIn('echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"', tools)
         step = self._step_text(route)
         self.assertIn('NK_PROFILE_ZERO_REQUIRED: "1"', step)
         self.assertIn("NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64", step)
-        self.assertEqual(_inline_runs(step), ["run: make --no-print-directory CC=gcc profile-zero-e2e"])
+        self.assertEqual(_step_script(step).splitlines(), [
+            'source "$RUNNER_TEMP/profile-zero-venv/bin/activate"', "make --no-print-directory CC=gcc profile-zero-e2e"])
         for name in (fetch, install, route):
             self.assertNotIn("        if:", self._step_text(name))
             if name != route:
@@ -8861,16 +8899,37 @@ class InfrastructureRetryTests(unittest.TestCase):
                     step = _ci_step(block, match.group(1)) or []
                     self.assertNotIn("for attempt", "\n".join(step))
 
-    def test_the_canaries_pull_the_pinned_digest_from_the_docker_library_mirror(self) -> None:
-        image = re.compile(r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@(sha256:[0-9a-f]{64}) # fedora:45, ")
-        digests = []
-        for job in ("linux_gcc16", "linux_arm64"):
-            with self.subTest(job=job):
-                found = image.findall("\n".join(self.blocks[job]))
-                self.assertEqual(len(found), 1)
-                digests.append(found[0])
-        self.assertEqual(digests[0], digests[1])
-        self.assertNotRegex(_workflow_text("ci.yml"), r"(?m)^      image: fedora@")
+    @unittest.skipUnless(shutil.which("bash"), "the canaries use bash")
+    def test_canaries_retry_only_pulls_and_keep_the_digest(self) -> None:
+        name = "Start Fedora 45"
+        gcc, arm = ("\n".join(self.blocks[job]) for job in ("linux_gcc16", "linux_arm64"))
+        step = _named_step(gcc, name)
+        self.assertIn("run: &start_fedora |", step)
+        self.assertEqual(_step_fields(_named_step(arm, name))["run"], "*start_fedora")
+        script = _step_script(step.replace("&start_fedora ", ""))
+        digest = "sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c"
+        mirrors = [f"{host}/library/fedora@{digest}" for host in ("public.ecr.aws/docker", "docker.io")]
+        stub = """
+        docker() {
+          echo "$@"
+          if [[ $1 == run ]]; then return "$start_rc"; fi
+          (( ++pulls == success ))
+        }
+        pulls=0
+        """
+        for success, start_rc in ((1, 0), (2, 0), (3, 0), (4, 0), (0, 0), (1, 7)):
+            with self.subTest(success=success, start_rc=start_rc):
+                done = subprocess.run(["bash", "-ec", stub + script], capture_output=True, text=True,
+                                      env=dict(os.environ, success=str(success), start_rc=str(start_rc),
+                                               GITHUB_WORKSPACE="/repo", RUNNER_TEMP="/tmp"))
+                expected = (mirrors * 2)[:success or 4]
+                lines = done.stdout.splitlines()
+                self.assertEqual(lines[:len(expected)], ["pull " + image for image in expected])
+                self.assertEqual(len(lines), len(expected) + bool(success))
+                if success:
+                    self.assertIn("run --init ", lines[-1])
+                    self.assertIn(expected[-1], lines[-1])
+                self.assertEqual(done.returncode, start_rc if success else 1, done.stderr)
 
 
 class MergeQueueDependencyReviewWiringTests(unittest.TestCase):

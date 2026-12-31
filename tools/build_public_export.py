@@ -46,6 +46,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -288,8 +289,16 @@ def run_sbom_verification(repo_root: Path = ROOT) -> GateResult:
     return GateResult("SBOM Verification", False, res.stdout.strip() or res.stderr.strip())
 
 
-def run_all_publication_gates(public_safe_profile: bool = False, repo_root: Path = ROOT) -> list[GateResult]:
-    """Execute all public-export verification gates."""
+def _timed_gate(name: str, check: Callable[[], GateResult]) -> GateResult:
+    print(f"[START] {name}", flush=True)
+    start = time.monotonic()
+    result = check()
+    status = "PASS" if result.passed else ("INFO" if not result.blocking else "FAIL")
+    print(f"[{status}] {result.name} elapsed={time.monotonic() - start:.2f}s: {result.detail}", flush=True)
+    return result
+
+
+def _history_gate(repo_root: Path, public_safe_profile: bool) -> GateResult:
     history = run_history_audit(repo_root)
     if (
         public_safe_profile
@@ -306,13 +315,17 @@ def run_all_publication_gates(public_safe_profile: bool = False, repo_root: Path
             ),
             blocking=False,
         )
-    results = [
-        check_unresolved_legal_blockers(public_safe_profile),
-        run_publish_audit(repo_root),
-        history,
-        run_sbom_verification(repo_root),
+    return history
+
+
+def run_all_publication_gates(public_safe_profile: bool = False, repo_root: Path = ROOT) -> list[GateResult]:
+    """Execute all public-export verification gates."""
+    return [
+        _timed_gate("Legal Blockers", lambda: check_unresolved_legal_blockers(public_safe_profile)),
+        _timed_gate("Publication Audit", lambda: run_publish_audit(repo_root)),
+        _timed_gate("Full-History Audit", lambda: _history_gate(repo_root, public_safe_profile)),
+        _timed_gate("SBOM Verification", lambda: run_sbom_verification(repo_root)),
     ]
-    return results
 
 
 def load_public_safe_profile() -> tuple[dict, Path]:
@@ -705,8 +718,7 @@ def export_sanitized_public_tree(
         # the staging tree to a *.not-cleared sibling of the requested path
         # (or removes it), so the requested path stays absent.
         if audit_candidate is not None:
-            gate = audit_candidate(staging)
-            print(f"[{'PASS' if gate.passed else 'FAIL'}] {gate.name}: {gate.detail}")
+            gate = _timed_gate("Candidate-Tree Audit", lambda: audit_candidate(staging))
             if not gate.passed:
                 try:
                     quarantined = _quarantine_failed_export(staging, export_dir)
@@ -798,22 +810,17 @@ def main() -> int:
     print("=== Nakagawa Recomp Public-Export Gate Verifier ===", flush=True)
     results = run_all_publication_gates(public_safe_profile=args.public_safe_profile)
 
-    all_passed = True
-    for res in results:
-        status_str = "[PASS]" if res.passed else ("[INFO]" if not res.blocking else "[FAIL]")
-        print(f"{status_str} {res.name}: {res.detail}")
-        if not res.passed and res.blocking:
-            all_passed = False
-
-    if not all_passed:
+    if any(not res.passed and res.blocking for res in results):
         print("\n[FAILED CLOSED] Public-export gates failed. Cannot proceed to public export.")
         return 1
 
-    print("\n[ALL GATES PASSED] Public-export gates verified.")
+    print("\n[ALL GATES PASSED] Public-export gates verified.", flush=True)
 
     if args.verify_only or not args.export_dir:
         return 0
 
+    print("[START] Public export", flush=True)
+    start = time.monotonic()
     success = export_sanitized_public_tree(
         export_dir=args.export_dir,
         public_safe_profile=args.public_safe_profile,
@@ -826,6 +833,7 @@ def main() -> int:
             root, trusted_ledger=args.trusted_ledger
         ),
     )
+    print(f"[END] Public export elapsed={time.monotonic() - start:.2f}s", flush=True)
     if not success:
         return 1
 

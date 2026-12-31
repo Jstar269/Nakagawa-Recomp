@@ -2031,6 +2031,12 @@ class _GeSceneRun(NamedTuple):
     video: tuple[bytes, ...] = ()   # each recorded picture's digest, when the run recorded
 
 
+def _offscreen_if_headless(env: dict[str, str]) -> None:
+    if os.name != "nt" and not any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER",
+                                                            "SDL_VIDEO_DRIVER")):
+        env["SDL_VIDEODRIVER"] = "offscreen"   # SDL's own no-display driver still gives a Vulkan surface
+
+
 def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, str], title: str = "") -> _GeSceneRun:
     """Run one scene at render scale 4 in a hidden window, with checkpoints and a flight bundle.
 
@@ -2043,9 +2049,7 @@ def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, st
         executable = (build_dir / stem).resolve()
     work.mkdir(parents=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
-    if os.name != "nt" and not any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER",
-                                                            "SDL_VIDEO_DRIVER")):
-        env["SDL_VIDEODRIVER"] = "offscreen"   # SDL's own no-display driver still gives a Vulkan surface
+    _offscreen_if_headless(env)
     env.update({
         "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
         "NK_GE_SCENE": scene,
@@ -2133,13 +2137,46 @@ def _ge_scene_same_guest(what: str, base: _GeSceneRun, other: _GeSceneRun, pictu
         raise RuntimeError(f"{what} {'changed' if picture_same else 'did not change'} the picture")
 
 
+# The scene checks guest memory at 1, 12 and 24. Include #6270's two samples too.
+_GLYPH_VBLANKS = (1, 5, 12, 20, 24)
+
+
+def _glyph_vram(dirs: dict[str, Path], at: str, lavapipe: bool) -> str:
+    end = 2 * 512 * 272 * 4   # FB(0) and FB(1) in ge_scene_title_source, adjacent from VRAM offset 0
+    peaks = {"authentic": 0, "key-on": 0}
+    for frame in _GLYPH_VBLANKS:
+        dumps = {}
+        for name, folder in dirs.items():
+            path = folder / f"vram_{frame}.bin"
+            try:
+                dumps[name] = path.read_bytes()
+            except OSError as exc:
+                raise RuntimeError(f"{name} {at} could not read {path.name}") from exc
+            if len(dumps[name]) != 2 * 1024 * 1024:
+                raise RuntimeError(f"{name} {at} wrote the wrong VRAM size at VBLANK {frame}")
+        base = dumps["no-key"]
+        if dumps["key-off"] != base:
+            raise RuntimeError(f"glyphs=off {at} changed VRAM at VBLANK {frame}")
+        for name in peaks:
+            other = dumps[name]
+            if other[end:] != base[end:]:
+                raise RuntimeError(f"{name} {at} changed VRAM outside the framebuffers at VBLANK {frame}")
+            if other != base:
+                peak = max(abs(a - b) for a, b in zip(base[:end], other[:end], strict=True))
+                peaks[name] = max(peaks[name], peak)
+                if name == "authentic" and lavapipe and peak > 2:
+                    raise RuntimeError(f"Authentic {at} pixel difference {peak} exceeds 2 at VBLANK {frame}")
+    return (f"authentic_max={peaks['authentic']} limit={'2' if lavapipe else 'unmeasured'} "
+            f"glyphs_max={peaks['key-on']}")
+
+
 def glyph_scene(build_dir: Path) -> int:
     """Sharp game text (#2110) through the whole runtime: glyphs=on changes the picture and nothing else.
 
     On the turbo clock (SR_NOVBPACE=1) and on the deterministic one, the glyphs scene runs Authentic,
     in an Enhanced run without the glyphs key and with glyphs=off. At render scale 1 the three must be
     the same run, VRAM included. At 4x the two Enhanced ones must be, and Authentic may differ from
-    them in VRAM alone, since Enhanced filters finer there (docs/ENHANCEMENT_CONTRACT.md, section
+    them only in the framebuffers, since Enhanced filters finer there (docs/ENHANCEMENT_CONTRACT.md, section
     11.1). With glyphs=on at 4x it must draw rebuilt glyphs, before and after the page changes, and be
     the run without the key but for the picture (see _ge_scene_same_guest).
     """
@@ -2152,9 +2189,16 @@ def glyph_scene(build_dir: Path) -> int:
             env = {"SR_NOVBPACE" if clock == "turbo" else "SR_DETERMINISTIC_CLOCK": "1",
                    "SR_RESOLUTION_SCALE": str(scale)}
             at = f"on the {clock} clock at {scale}x"
+            env_sets = {name: {"SR_ACE": line, **env} for name, line in lines.items() if name != "key-on" or scale > 1}
+            dirs = {}
+            if scale > 1:
+                for name, settings in env_sets.items():
+                    folder = Path(temp) / f"{clock}-{name}"
+                    folder.mkdir()
+                    dirs[name] = folder
+                    settings.update(SR_VRAMDUMP=",".join(map(str, _GLYPH_VBLANKS)), SR_VRAMDUMP_DIR=str(folder))
             try:
-                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), f"{clock}-{scale}x", {
-                    name: {"SR_ACE": line, **env} for name, line in lines.items() if name != "key-on" or scale > 1})
+                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), f"{clock}-{scale}x", env_sets)
             except _NoVulkanGe as reason:
                 print(f"DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason={reason}")
                 return 0
@@ -2172,7 +2216,9 @@ def glyph_scene(build_dir: Path) -> int:
                 if not drawn or int(drawn.group(1)) != 24 * GE_SCENE_FRAMES or int(drawn.group(2)) != 4:
                     raise RuntimeError(f"glyphs=on {at} drew {drawn.group(0) if drawn else 'no glyph'}")
                 _ge_scene_same_guest(f"glyphs=on {at}", base, runs["key-on"], False)
-                result += f" bound={drawn.group(1)}"
+                # Only lavapipe has a measured limit for the finer filter (#6270).
+                lavapipe = "sdl3vk: using llvmpipe " in base.log
+                result += f" bound={drawn.group(1)} " + _glyph_vram(dirs, at, lavapipe)
             results.append(f"{clock}-{scale}x[{result}]")
     print(f"DISPLAY_SMOKE_GLYPHS status=PASS {' '.join(results)} 1x:authentic=no-key=key-off:IDENTICAL "
           "4x:no-key=key-off:IDENTICAL authentic:PICTURE_AT_MOST key-on:PICTURE_ONLY")
@@ -3278,9 +3324,9 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
     runs on every present: off, then on. Each records the flight bundle, the first presented guest
     frame and VRAM at a set of VBLANKs. The on run must say it upscaled presents (`banner`, then
     a count above zero matching `count`) and carry the stamp `stamp`; the off run must
-    not. The flight bundles must match after the host-paced present events are projected out, the
+    not. The flight bundles must match after the host present events are projected out, the
     first frames must be the exact stripe pixels and equal, every VRAM dump's framebuffer must be
-    exactly the guest frame it names, and the dumps of a guest frame both runs captured must hold
+    exactly the guest frame it names, and the dumps at each of the eight VBLANKs must hold
     the same VRAM bytes.
 
     `both_keys` (environment, stamp) adds a third run with those variables set as well as `key`: its
@@ -3300,24 +3346,21 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}",
         "none", "none", "--gui", f"--expect-u32=0x{FRAMEBUFFER:08x}:0x{expected:08x}",
     ]
-    # SR_VRAMDUMP takes at most 8 VBLANKs (SR_VRAMDUMP_MAX_VBLANKS): eight in a row early in the run,
-    # where two runs' host pacing has drifted least, so they share guest frames.
-    vblanks = ",".join(str(v) for v in range(6, 14))
+    # The guest fills the live buffer. A host tick during that fill can capture a torn frame.
+    vblanks = range(6, 14)
 
-    def launch(work: Path, upscale: str | None, extra: dict[str, str] | None = None) -> tuple[dict, str]:
+    def launch(work: Path, upscale: str | None, extra: dict[str, str] | None = None) -> tuple[dict, str] | None:
         (work / "capture").mkdir(parents=True)
-        env = os.environ.copy()
-        for name in ("SR_VIDEO", "SR_FBDUMP", "SR_EXIT_AT_VBLANK", "SR_FLIGHT_TRIGGER", "SR_WATCH",
-                     "SR_PRESENT_UPSCALE", "SR_MOVIE_UPSCALE", "SR_PRESENT_SCALING"):
-            env.pop(name, None)
+        env = {key: val for key, val in os.environ.items() if not key.startswith("SR_")}
+        _offscreen_if_headless(env)
         env.update({
             "SR_WINDOW_HIDDEN": "1",
             "SR_FLIGHT": "ge,present;4096",
-            "SR_NOVBPACE": "0",
+            "SR_DETERMINISTIC_CLOCK": "1",
             "SR_FLIGHT_OUTPUT": str(work / "flight.json"),
             "SR_FIRST_FRAME_DUMP": "1",
-            "SR_FPS_CAP": "30",
-            "SR_VRAMDUMP": vblanks,
+            "SR_FPS_CAP": "0",
+            "SR_VRAMDUMP": ",".join(map(str, vblanks)),
             "SR_VRAMDUMP_DIR": str(work / "capture"),
         })
         if upscale:
@@ -3334,6 +3377,15 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
             raise RuntimeError(f"{value} smoke ({upscale or 'off'}) missed its guest check: {combined[-2000:]}")
         if "VRAMDUMP enabled selections=8" not in combined:
             raise RuntimeError(f"the {upscale or 'off'} run refused its VRAM dump selection: {combined[-2000:]}")
+        if "phase=window_ready backend=vulkan" not in combined:
+            if "gui_init: SDL3/Vulkan init failed" in combined and (
+                    "phase=window_unavailable" in combined or "phase=window_ready backend=gdi" in combined):
+                print(f"DISPLAY_SMOKE_{value.upper()} status=NOT_RUN reason=no_vulkan_device_or_window")
+                return None
+            raise RuntimeError(f"the {value} smoke did not report a Vulkan window")
+        if upscale and "this GPU's queue has no compute" in combined:
+            print(f"DISPLAY_SMOKE_{value.upper()} status=NOT_RUN reason=no_compute_queue")
+            return None
         bundle = json.loads((work / "flight.json").read_text(encoding="utf-8"))
         _require_vblank_progress(bundle, upscale or "off")
         return bundle, combined
@@ -3343,7 +3395,10 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         runs = {}
         for label in ("off", value):
             work = root / label
-            bundle, combined = launch(work, None if label == "off" else value)
+            launched = launch(work, None if label == "off" else value)
+            if launched is None:
+                return 0
+            bundle, combined = launched
             runs[label] = (work, bundle, combined)
         off_log, on_log = runs["off"][2], runs[value][2]
         upscaled = re.search(count, on_log)
@@ -3373,7 +3428,10 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
             raise RuntimeError(f"flight bundle enhancements are {stamps}, not none and {stamp}")
         if both_keys:
             extra, combined_stamp = both_keys
-            both, _log = launch(root / "combined", value, extra)
+            launched = launch(root / "combined", value, extra)
+            if launched is None:
+                return 0
+            both, _log = launched
             seen = both["runtime"].get("enhancements")
             if seen != {"present_upscale": combined_stamp}:
                 raise RuntimeError(f"the combined run's flight bundle enhancements are {seen}, "
@@ -3381,7 +3439,7 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         paths = []
         for label in ("off", value):
             target = root / f"{label}.projected.json"
-            projected = _without_host_present_events(runs[label][1])
+            projected = _without_host_present_events(runs[label][1], keep_vblank_count=True)
             # Compared for the guest's events only: the stamp marks the window, not the guest.
             projected["runtime"].pop("enhancements", None)
             target.write_text(json.dumps(projected, sort_keys=True), encoding="utf-8")
@@ -3393,28 +3451,21 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         if match.returncode != 0 or "MATCH:" not in match.stdout:
             raise RuntimeError(f"{tag} changed the guest's flight events: {match.stdout}{match.stderr}")
 
-        # Which guest frame a VBLANK shows depends on host pacing, which differs from run to run. So
-        # every dump of both runs must hold, in its framebuffer, exactly the guest frame its first
-        # pixel names (VRAM offset 0 is the framebuffer), and every dump of a frame both runs
-        # captured must match the other run's byte for byte, the whole of VRAM.
-        held = []
-        for label in ("off", value):
-            by_frame: dict[bytes, list[tuple[str, bytes]]] = {}
-            for dump in sorted((runs[label][0] / "capture").glob("vram_*.bin")):
+        # The deterministic clock and uncapped presenter give both runs the same eight VBLANKs.
+        for frame in vblanks:
+            dumps = []
+            for label in ("off", value):
+                dump = runs[label][0] / "capture" / f"vram_{frame}.bin"
+                if not dump.is_file() or dump.stat().st_size != 2 * 1024 * 1024:
+                    raise RuntimeError(f"{label} missing or incomplete {dump.name}")
                 data = dump.read_bytes()
                 _require_exact_vram_frame(data, f"{label} {dump.name}")
-                by_frame.setdefault(data[:4], []).append((dump.name, data))
-            held.append(by_frame)
-        common = sorted(set(held[0]) & set(held[1]))
-        if not common:
-            raise RuntimeError("the two runs captured no common guest frame in VRAM")
-        changed = [f"{a} (off) vs {b} (on)" for key in common for a, x in held[0][key]
-                   for b, y in held[1][key] if x != y]
-        if changed:
-            raise RuntimeError(f"{tag} changed guest VRAM: {changed}")
+                dumps.append(data)
+            if dumps[0] != dumps[1]:
+                raise RuntimeError(f"{tag} changed guest VRAM at VBLANK {frame}")
     print(
         f"DISPLAY_SMOKE_{value.upper()} status=PASS upscaled_presents={upscaled.group(1)} guest=MATCH "
-        f"first_frame=EXACT vram_frames={len(common)} vram=IDENTICAL framebuffers=EXACT"
+        f"first_frame=EXACT vram_frames={len(vblanks)} vram=IDENTICAL framebuffers=EXACT"
     )
     return 0
 

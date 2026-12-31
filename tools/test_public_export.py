@@ -280,6 +280,28 @@ class TestPublicExport(unittest.TestCase):
         res = run_sbom_verification()
         self.assertTrue(res.passed, f"sbom_verification gate failed: {res.detail}")
 
+    def test_export_reports_each_gate_before_starting_the_next(self):
+        out = io.StringIO()
+        names = ("Legal Blockers", "Publication Audit", "Full-History Audit", "SBOM Verification")
+
+        def check(name):
+            def run(_):
+                self.assertTrue(out.getvalue().endswith(f"[START] {name}\n"), out.getvalue())
+                self.assertEqual(out.getvalue().count("elapsed="), names.index(name))
+                return build_public_export.GateResult(name, name != names[1], "checked")
+            return run
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(mock.patch.object(sys, "argv", ["export", "--verify-only"]))
+            for func, name in zip(("check_unresolved_legal_blockers", "run_publish_audit",
+                                   "run_history_audit", "run_sbom_verification"), names, strict=True):
+                stack.enter_context(mock.patch.object(build_public_export, func, check(name)))
+            self.assertEqual(build_public_export.main(), 1)
+        self.assertEqual(out.getvalue().count("elapsed="), 4)
+        self.assertIn("[FAIL] Publication Audit", out.getvalue())
+        self.assertIn("[FAILED CLOSED]", out.getvalue())
+
     @nightly_tier
     def test_run_all_publication_gates(self):
         results = run_all_publication_gates(public_safe_profile=True)
