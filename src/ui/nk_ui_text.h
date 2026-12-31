@@ -73,7 +73,6 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LIBRARY_SELECTED "Selected"
 #define NK_UI_EN_LIBRARY_ACE_GAMES "Using Ace"
 
-#define NK_UI_EN_GAME_BUILDER "Built with Nakagawa %s"
 #define NK_UI_EN_GAME_UPDATE_SETTING "Update the game to use this."
 #define NK_UI_EN_GAME_PREVIOUS_FAILED "Couldn't change the previous version."
 #define NK_UI_EN_GAME_PREVIOUS "Previous version"

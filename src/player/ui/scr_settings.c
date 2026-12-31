@@ -5825,6 +5825,7 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
             if (scr_command(ui, PLAYER_UI_ID_SETTINGS_SEARCH, &p, SCR_FIND,
                             NK_UI_STR(STEAM_ART_SEARCH), span, NK_UI_BUTTON_NOT_DEFAULT, false))
                 result.kind = PLAYER_UI_ACTION_FIND_OPEN;
+            nk_ui_spacer(ui, nk_ui_child_id(SET_ID_SEARCH, 5), sizing_fixed(1), sizing_fixed(NK_UI_SPACE_2));
             settings_index(ui, &p, span, group, &result);
             nk_ui_end_container(ui);
         }

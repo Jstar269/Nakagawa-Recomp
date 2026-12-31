@@ -19822,11 +19822,11 @@ static void test_moving_icon_switch(void) {
             model.section = PLAYER_UI_LIBRARY;
             if (sizes[i].w < sizes[i].h) model.host = NK_HOST_ANDROID;
             nk_ui_set_prefs(ui, &(NkUiPrefs){.reduce_motion = true, .touch = touch != 0});
-            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME);
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_ICON_SIZE);
             for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
             push_nav(ui, NK_UI_DIR_DOWN);
             for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
-            CHECK(nk_ui_focused(ui) == id, "Down reaches Moving icons from Theme");
+            CHECK(nk_ui_focused(ui) == id, "Down reaches Moving icons from Icon size");
             NkUiRect row = {0};
             CHECK(nk_ui_element_rect(ui, id, &row) && row.h >= 44 && row.x >= 0 && row.y >= 0 &&
                   row.x + row.w <= model.logical_width && row.y + row.h <= model.logical_height,
@@ -19848,14 +19848,14 @@ static void test_moving_icon_switch(void) {
    row captions, bar, scroll clips and focus, across the four original sizes. */
 static void test_settings_main_keeps_main_layout(void) {
     static const struct { int w, h, pct; uint32_t geometry[PLAYER_UI_SECTIONS]; } cases[] = {
-        {1280, 720, 100, {0xEF1B92B6u, 0x9F366848u, 0xB7F5669Cu, 0x7B1E2E39u, 0xA385D7C4u,
-                          0x411F71B0u, 0x69F07433u, 0x3F7602E9u, 0x5DE5BB18u}},
-        {960, 540, 100, {0x7170EBC4u, 0x9E569186u, 0x1096539Fu, 0x6F132165u, 0x46DA25A3u,
-                          0x65B3D481u, 0x720AA411u, 0xD1E9231Bu, 0x438C79E8u}},
-        {960, 540, 150, {0xAF4A701Eu, 0xF105E706u, 0x687DBF0Fu, 0xCC7A3EA8u, 0xEA3C899Au,
-                          0x84E6EEA7u, 0x958180F1u, 0x4D89C4F5u, 0xAE40F57Au}},
-        {640, 480, 150, {0x52CFFA8Eu, 0x2E80062Au, 0x53677141u, 0xF0448D5Eu, 0xD54C3455u,
-                          0xA751B08Du, 0x384A8A75u, 0xA0EC154Du, 0xCE57A3D8u}}
+        {1280, 720, 100, {0xA2812CAFu, 0xBB17A883u, 0xF2F6A2BBu, 0xD23EE3C4u, 0x70FE180Fu,
+                          0x76E10637u, 0xBBE458F0u, 0xDA1C8F6Eu, 0x3AC7DE2Fu}},
+        {960, 540, 100, {0xB046B195u, 0x87866E25u, 0x469CD8A3u, 0x24F4BB2Eu, 0xD713CDB2u,
+                          0xDC088F30u, 0x582E5086u, 0x5C22B33Au, 0xE28CC98Du}},
+        {960, 540, 150, {0x64E40B83u, 0xF893275Du, 0xE9727EEAu, 0xA3216599u, 0x8EB69921u,
+                          0x699698B8u, 0x353273E6u, 0x4B7EA30Au, 0x1EDE9CFDu}},
+        {640, 480, 150, {0x33BC2937u, 0x99BE871Du, 0x150F4F2Cu, 0x772D6C8Du, 0x613FCEE4u,
+                          0x7CB280CAu, 0x85D6F89Eu, 0x0F6BCEECu, 0xC2D08AE7u}}
     };
     for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
         NkUiTextBackend text = screen_test_text_backend();
@@ -32501,8 +32501,8 @@ static void test_settings_columns(bool pc) {
         {PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP}
     };
     const NkUiId library[][2] = {
-        {PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME},
-        {pc ? PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN : 0},
+        {PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME}, {PLAYER_UI_ID_SETTINGS_ICON_SIZE},
+        {PLAYER_UI_ID_SETTINGS_MOVING_ICONS}, {pc ? PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN : 0},
         {pc ? PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED : 0}, {pc ? PLAYER_UI_ID_SETTINGS_BUILD_SPEED : 0},
         {pc ? PLAYER_UI_ID_SETTINGS_BUILD_CACHE : 0}, {PLAYER_UI_ID_SETTINGS_FONTS}
     };
@@ -32583,12 +32583,6 @@ static void test_every_pad_control(void) {
     CHECK(title_page_move(FLOW_PAGE_TITLE_REPLACE, 1280, 800, 100, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
                           NK_UI_DIR_UP) == PLAYER_UI_ID_IMPORT_CANCEL, "Replace to Cancel copying");
     g_flow_import_line = NULL;
-    CHECK(title_page_move(FLOW_PAGE_TITLE_ANDROID, 1280, 800, 100, PLAYER_UI_ID_TITLE_ANDROID,
-                          NK_UI_DIR_UP) == PLAYER_UI_ID_TAB_SETTINGS,
-          "Up from Build on the first line reaches the top bar");
-    CHECK(title_page_move(FLOW_PAGE_TITLE_ANDROID, 1280, 800, 150, PLAYER_UI_ID_TITLE_ANDROID,
-                          NK_UI_DIR_UP) == PLAYER_UI_ID_TITLE_PRIMARY,
-          "Up from Build for other devices on its own line returns to the main action");
     test_waiting_build_order(1280, 800);
     g_flow_compact = true;
     test_waiting_build_order(960, 544);

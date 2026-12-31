@@ -895,6 +895,13 @@ static void game_title(NkUi *ui, const char *name, const NkUiPageSize *p, float 
     scr_name(ui, GAME_ID(11), name, width, p->game_name, 24, theme->paper, false);
 }
 
+static void game_result(NkUi *ui, const PlayerUiTitleModel *m, const char *none, float room,
+                        const NkUiPageSize *p) {
+    uint32_t color = nk_ui_theme(ui)->muted;
+    game_text(ui, GAME_ID(18), m->device_result ? m->device_result : none, room, p->caption, color);
+    game_text(ui, GAME_ID(19), m->earlier_run, room, p->caption, color);
+}
+
 static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
                                   const NkUiPageSize *p, float room, float name_room) {
     const PlayerUiTitle *game = m->title;
@@ -922,7 +929,7 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
     game_text(ui, GAME_ID(12), facts, room, p->caption+1, theme->muted);
     if (m->builder && *m->builder) {
         char line[128];
-        snprintf(line, sizeof(line), NK_UI_STR(GAME_BUILDER), m->builder);
+        snprintf(line, sizeof(line), NK_UI_STR(GAME_BUILT), m->builder);
         game_text(ui, GAME_ID(70), line, room, p->caption, theme->muted);
     }
     game_text(ui, GAME_ID(13), m->copy_label, room, p->caption, theme->muted);
@@ -930,9 +937,10 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
         game_text(ui, TITLE_ID_STATUS_PILL, game->library_status, room, p->caption, theme->muted);
     game_text(ui, GAME_ID(14), game_status(ui, m, status, sizeof(status)), room, p->body, theme->paper);
 
-    game_text(ui, GAME_ID(18), m->device_result ? m->device_result : NK_UI_STR(TITLE_NO_TEST),
-              room, p->caption, theme->muted);
-    game_text(ui, GAME_ID(19), m->earlier_run, room, p->caption, theme->muted);
+    /* Play stays whole on a low screen: the test result follows the buttons there, and nothing is
+       said when there is none. */
+    bool low = m->logical_height / nk_ui_text_scale(ui) <= 600;
+    if (!low) game_result(ui, m, stall ? NULL : NK_UI_STR(TITLE_NO_TEST), room, p);
     if (game->setting_up && game->setup_percent >= 0)
         nk_ui_progress_bar(ui, GAME_ID(16), room, game->setup_percent / 100.f, 0);
     if (m->startup_stop) {
@@ -987,6 +995,7 @@ static PlayerUiAction game_intro(NkUi *ui, const PlayerUiTitleModel *m,
             result = game_page(m, PLAYER_UI_GAME_OPTIONS);
         nk_ui_end_container(ui);
     }
+    if (low) game_result(ui, m, NULL, room, p);
     if (m->disc_number) {
         char label[64];
         snprintf(label, sizeof(label), NK_UI_STR(GAME_DISC), m->disc_number == 1 ? "2" : "1");
