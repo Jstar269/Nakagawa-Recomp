@@ -19285,12 +19285,14 @@ static int coherence_run_twin_key(void) {
  * not require it, and 127.5 is a tie) gives the same edge.
  * The edge stays on a plateau across a Q device pixel's run of columns and climbs one Q device
  * pixel, 4 device rows, in a ramp of the 4 columns where the filter blends two Q device columns:
- * so every ramp rises exactly 4 rows at 1x, 2x and 4x. (At 3x a device texel is 16/3 sixteenths,
- * the ramps are uneven, and the recipe does not run this case there.) Decoded at 1x, a Q texel is
+ * so every ramp rises exactly 4 rows at 1x, 2x and 4x. At 3x a device texel is 16/3 sixteenths, so
+ * the snapped weights are uneven and some climbs split in two ramps: there no ramp rises more than
+ * 4 rows, and all of them together rise as far as at the other scales. Decoded at 1x, a Q texel is
  * 4S device pixels and the same climb is 4S rows (16 at 4x), here split in uneven ramps (1, 13
  * and 2 rows at 4x).
  * The case asserts that every ramp rises exactly 4 rows and that there are about 10 * S of them
- * (10 Q-guest rows, S device rows each, over the columns scanned); at scale 1 the two routes
+ * (10 Q-guest rows, S device rows each, over the columns scanned), at 3x that none rises more and
+ * that the rows they rise together are as many; at scale 1 the two routes
  * agree, and the same 4 rows are the 1x lattice. The picture is also checked against the
  * software renderer running the same list: guest VRAM of M holds the top-left device sample of
  * each guest pixel (as sprite-scaled) and equals the software picture within 2 per channel,
@@ -19498,7 +19500,10 @@ static int coherence_run_rtt_scale_at(int offset) {
         /* Q rises 10 rows over its 128 columns: over columns 4S..508S of M (Q columns 1..127 of 128)
          * that is 10 * 126 / 128 Q guest rows, each S Q device rows, each one step. */
         steps_want = (10u * 126u * s) / 128u;
-        if (e.bad || e.minjump != 4u || e.maxjump != 4u || e.steps + 1u < steps_want || e.steps > steps_want + 1u) {
+        const uint32_t rise = e.y_last - e.y_first;             /* the edge never moves up, or e.bad */
+        const int even = e.minjump == 4u && e.maxjump == 4u && e.steps + 1u >= steps_want && e.steps <= steps_want + 1u;
+        const int split = s == 3u && e.maxjump == 4u && rise + 4u >= 4u * steps_want && rise <= 4u * steps_want + 4u;
+        if (e.bad || !(even || split)) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL scale=%u: M's edge (first row per device "
                     "column with red at least 125, a weight of one half) %s: %u ramps rising %u..%u device rows "
                     "(rows %u to %u), want about "
