@@ -123,7 +123,7 @@ _SHARED_STORAGE = re.compile(
     r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
     r'/(?:sdcard|storage/(?:emulated/[0-9]+|(?!emulated/)[^/:"\r\n\t]+))/'
     r"(?!Android/data/io\.github\.jstar269\.nakagawa(?:\.nightly)?(?:/|\Z))"
-    r'(?:[^"\\\r\n]|\\+(?!["\\]))*')
+    r'(?:[^\\"\r\n]|\\+(?!["\\]))*')
 _OUTSIDE_PATH_START = re.compile(
     r"/nk-disc/|"
     # A folder below the profile folder, JSON-escaped ("~\\AppData\\Local"): its double backslashes
