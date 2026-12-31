@@ -383,7 +383,8 @@ float scr_flow_title(NkUi *ui, const char *text) {
         nk_ui_text_role(ui, FLOW_ID_EYEBROW, nk_ui_frame_text(ui, s_flow.eyebrow), NK_UI_TYPE_EYEBROW,
                         s_flow.eyebrow_rgba);
         s_flow.eyebrow[0] = '\0';
-        used += scr_text_height(ui, "A", NK_UI_TYPE_EYEBROW, s_flow.inner) + NK_UI_DIALOG_GAP;
+        const NkUiTextStyle eyebrow = nk_ui_type(NK_UI_TYPE_EYEBROW, theme->ink);
+        used += nk_ui_line_height(ui, &eyebrow) + NK_UI_DIALOG_GAP;
     }
     if (s_flow.notice) {
         const char *notice = s_flow.notice;
