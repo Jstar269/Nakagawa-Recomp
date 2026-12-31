@@ -2496,8 +2496,8 @@ static FILE *fail_one_open(const char *path, const char *mode) {
 #endif
 
 static void test_fixture_open(const char *base, char sep) {
-    char path[NK_MAX_PATH], why[NK_MAX_PATH + 512] = "";
-    snprintf(path, sizeof(path), "%s%cmissing%cgame.exe", base, sep, sep);
+    char path[NK_MAX_PATH + 32], why[sizeof(path) + 512] = "";
+    snprintf(path, sizeof(path), "%.*s%cmissing%cgame.exe", NK_MAX_PATH - 1, base, sep, sep);
     assert(!open_fixture(path, nk_fopen_utf8, UINT64_MAX, why, sizeof(why)));
     assert(strstr(why, path) && strstr(why, "OS error"));
 #ifdef _WIN32

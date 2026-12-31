@@ -806,6 +806,42 @@ static int overlay_resident(const SrModuleCode *code) {
                               code->overlay_check_len / 4u) == code->overlay_check_fnv1a64;
 }
 
+static int module_code_is_capture(const SrModuleCode *code) {
+    return code->name != NULL && strncmp(code->name, "code_capture_", 13u) == 0;
+}
+
+/* tools/codegen.py registers a joint translation of several captures before the ones it keeps of
+ * the captures that did not hold all of its code (translate_captures). Those give way to it. */
+static uint32_t unbind_later_captures(size_t first, const SrModuleCode *code) {
+    uint32_t changed = 0;
+    for (size_t i = first + 1u; i < s_module_code_count; i++) {
+        const SrModuleCode *later = s_module_codes[i];
+        if (!module_code_is_capture(later) || module_binding_slot(later) < 0 ||
+            later->link_high <= code->link_low || later->link_low >= code->link_high)
+            continue;
+        sr_module_code_unbind(later);
+        fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
+                later->name, later->link_low, later->link_high);
+        NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, later->link_low, later->link_high - later->link_low, later->name);
+        changed++;
+    }
+    return changed;
+}
+
+/* Whether a capture registered before this one is bound and translated all of its code. */
+static int earlier_capture_covers(size_t index, const SrModuleCode *code) {
+    for (size_t i = 0; i < index; i++) {
+        const SrModuleCode *earlier = s_module_codes[i];
+        if (!module_code_is_capture(earlier) || module_binding_slot(earlier) < 0) continue;
+        uint32_t at = 0;
+        for (uint32_t n = 0; n < earlier->nspans && at < code->nspans; n++)
+            while (at < code->nspans && earlier->spans[n].start <= code->spans[at].start &&
+                   code->spans[at].end <= earlier->spans[n].end) at++;
+        if (at == code->nspans) return 1;
+    }
+    return 0;
+}
+
 uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
     uint32_t changed = 0;
     /* Unbind first, so the overlay now in memory can take the range the old one held. */
@@ -824,6 +860,10 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
         const SrModuleCode *code = s_module_codes[i];
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
         if (module_binding_slot(code) >= 0 || !overlay_resident(code)) continue;
+        if (module_code_is_capture(code)) {
+            if (earlier_capture_covers(i, code)) continue;
+            changed += unbind_later_captures(i, code);
+        }
         SrModuleBindDetail detail;
         SrModuleBindResult result = sr_module_code_bind(code, 0u, &detail);
         if (result == SR_MODULE_BIND_OK) {
@@ -842,8 +882,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
 
 int sr_module_code_capture_covers(uint32_t pc) {
     const SrModuleBinding *binding = module_binding_for(pc);
-    return binding != NULL && binding->code->name != NULL &&
-           strncmp(binding->code->name, "code_capture_", 13u) == 0;
+    return binding != NULL && module_code_is_capture(binding->code);
 }
 
 int sr_module_code_fetch_authority(uint32_t pc) {

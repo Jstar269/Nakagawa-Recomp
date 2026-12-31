@@ -1850,17 +1850,24 @@ static int guest_lane_child(const char *mode) {
 }
 
 /* Runs this executable as `--guest-lane-child <mode>`; returns its exit code and its stderr. */
-static int run_guest_lane_child(const char *mode, char *log, size_t log_size) {
-    char out_path[512], command[2048];
-    const char *tmp = getenv("TEMP") ? getenv("TEMP") : getenv("TMPDIR");
-    log[0] = '\0';
+/* A file of this process alone: two runs of the test may share a folder. */
+static const char *own_file(char *out, size_t size, const char *name) {
 #ifdef _WIN32
     const unsigned long pid = (unsigned long)_getpid();
 #else
     const unsigned long pid = (unsigned long)getpid();
 #endif
-    int n = snprintf(out_path, sizeof out_path, "%s/nk_sched_guest_lane_%lu_%s.txt",
-                     tmp ? tmp : ".", pid, mode);
+    snprintf(out, size, "sched_selftest_%lu_%s", pid, name);
+    return out;
+}
+
+static int run_guest_lane_child(const char *mode, char *log, size_t log_size) {
+    char out_path[512], command[2048];
+    const char *tmp = getenv("TEMP") ? getenv("TEMP") : getenv("TMPDIR");
+    log[0] = '\0';
+    char name[64];
+    int n = snprintf(out_path, sizeof out_path, "%s/%s_guest_lane.txt", tmp ? tmp : ".",
+                     own_file(name, sizeof name, mode));
     if (n < 0 || (size_t)n >= sizeof out_path) return -1;
 #ifdef _WIN32
     snprintf(command, sizeof command, "\"\"%s\" --guest-lane-child %s 2>\"%s\"\"", g_self_path,
@@ -2654,7 +2661,8 @@ static void test_a_handler_may_resume_a_suspended_thread(void) {
 }
 
 static void test_deadlock_records_the_boot_event(void) {
-    const char *path = "sched_selftest_deadlock.events";
+    char name[64];
+    const char *path = own_file(name, sizeof(name), "deadlock.events");
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
     char *saved = NULL;
     if (prior) {
@@ -5935,7 +5943,8 @@ static void flight_threads_body(CpuState *s) {
 }
 
 static void test_flight_recorder_thread_snapshot(void) {
-    const char *output = "flight_recorder_sched_threads_selftest.json";
+    char name[64];
+    const char *output = own_file(name, sizeof(name), "threads.json");
     static char bundle[16384];
     char needle[512];
     FILE *file;

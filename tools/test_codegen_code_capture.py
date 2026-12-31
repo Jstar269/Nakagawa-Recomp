@@ -500,6 +500,54 @@ int main(void) {
         for c in saved:
             self.assertEqual((c.load, c.end), (LOAD, LOAD + WINDOW))
 
+    def test_a_longer_capture_keeps_what_the_shorter_one_could_run(self):
+        # The short capture ends before EXTRA, so it does not say that EXTRA was in memory with it.
+        from test_miss_seeds import RUNTIME_SOURCES
+
+        extra = TARGET + 0x2C0
+        subprocess.run([sys.executable, "tools/title_runtime_config.py",
+                        "--output", str(self.root / "sr_title_config.h")], cwd=ROOT, check=True)
+        driver = f"#define EXTRA 0x{extra:08x}u" + r"""
+#define main capture_selftest_main
+#include "tests/native/code_capture_selftest.c"
+#undef main
+void sr_main_module_register(const SrMainModuleRecord *record) { (void)record; }
+void sr_register_all(void);
+int main(void) {
+    guest_setup();
+    sr_register_all();
+    for (unsigned i = 0; i < 4; i++) {
+        install_routine(LEAF_ADDIU, 42u);
+        MEM_W32(EXTRA, i & 1u ? 0x03e00008u : 0u);
+        MEM_W32(EXTRA + 4u, 0x24020007u);
+        sr_module_code_sync_overlays(0u, 0xffffffffu);
+        Call first = call_routine(), second = call_at(EXTRA);
+        if (first.result < 0 || first.v0 != 0x35u) return 10 + i;
+        if (i & 1u ? second.result < 0 || second.v0 != 7u
+                   : second.result != SR_GUEST_INTERP_NOT_EXECUTABLE) return 20 + i;
+    }
+    return 0;
+}
+"""
+        words = {extra: 0x03E00008, extra + 4: 0x24020007}
+        # Windows that agree byte for byte, then two of one slot whose data differ (#6296).
+        for slots, data in (((), {}), ((WINDOW,), {DATA: 1})):
+            with self.subTest(slots=slots):
+                self.piece_main(slots=slots)
+                pieces = capture(size=0x900), capture(words | data, target=extra)
+                main, _, _ = self.build_pieces(*pieces)
+                self.assertEqual(main.count("sr_module_code_register("), 2)
+                exe = self.root / "run.exe"
+                build = subprocess.run(
+                    ["gcc", "-O0", "-DSR_PUBLIC_SAFE", "-DSR_FLIGHT_RECORDER_LINKED",
+                     "-I.", "-Isrc/rt", "-Isrc/core", f"-I{self.root}", "-o", exe, "-x", "c", "-",
+                     *self.root.glob("game_recomp*.c"), *(ROOT / "src/rt" / s for s in RUNTIME_SOURCES), "-lm"],
+                    cwd=ROOT, input=driver, capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run([exe], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("CODE_OVERLAY_BIND_FAILED", run.stderr)
+
     def test_extra_frame_needs_a_complete_body(self):
         addr = LOAD + WINDOW - 20
         self.piece_main(addr)

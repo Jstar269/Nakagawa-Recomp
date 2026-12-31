@@ -86,6 +86,7 @@ class CaptureImage:
     slot: tuple | None = None
     calls: set | None = None
     snapshots: list = field(default_factory=list)
+    parts: list = field(default_factory=list)  # the captures it was made from
 
     @property
     def end(self):
@@ -219,6 +220,7 @@ def group_captures(captures):
             images.append(image)
         image.targets.add(capture.target)
         image.sources.append(capture.source)
+        image.parts.append(capture)
     return images
 
 
@@ -280,7 +282,26 @@ def join_code(left, right, spans):
                 return None
     return CaptureImage(left.load, left.data + right.data[left.end - right.load:],
                         left.targets | right.targets, left.sources + right.sources,
-                        left.slot, left.calls | right.calls, snapshots + [right])
+                        left.slot, left.calls | right.calls, snapshots + [right],
+                        left.parts + right.parts)
+
+
+def partial_images(image, spans):
+    """The captures that did not hold all of ``spans``, the image's code, each on its own.
+
+    An image binds only while memory holds all of its code. A capture whose window ends before
+    that code does says nothing about the rest, so the moment it was made in may never hold it,
+    and a call that worked before the longer capture was added would stop. These images have no
+    ``sources``: their captures are counted with the whole image."""
+    found = {}
+    for part in image.parts:
+        if all(part.load <= start and end <= part.end for start, end in spans):
+            continue
+        partial = found.setdefault((part.load, part.data), CaptureImage(
+            part.load, bytearray(part.data), slot=image.slot,
+            calls=None if image.calls is None else {a for a in image.calls if part.load <= a < part.end}))
+        partial.targets.add(part.target)
+    return list(found.values())
 
 
 def image_overlay_elf(image):

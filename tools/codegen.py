@@ -7789,7 +7789,17 @@ def translate_captures(images, first_index=0, **kwargs):
                 break
         else:
             pairs.append((image, module))
-    return pairs
+    # After the images: where both could bind, the runtime takes the one registered first.
+    partial = []
+    for image, module in pairs:
+        for part in code_capture.partial_images(image, module.spans):
+            alone = translate_code_capture(first_index + len(pairs) + len(partial), part, **kwargs)
+            if isinstance(alone, int):
+                return alone
+            identity = alone.spans, alone.overlay_check_fnv1a64
+            if alone.spans and all(identity != (m.spans, m.overlay_check_fnv1a64) for _, m in partial):
+                partial.append((part, alone))
+    return pairs + partial
 
 
 def capture_outcomes(image, module):
@@ -9842,12 +9852,13 @@ def _translate(argv):
     if isinstance(pairs, int):
         return pairs
     for image, translated in pairs:
-        if image.slot:
+        if image.slot and image.sources:
             count = sum(length > 0 for _, length in translated.functions)
             sys.stderr.write(f"codegen: translated {count} functions at 0x{image.load:08x} "
                              f"({len(image.sources)} captures, {len(image.targets)} called addresses).\n")
-        captures.extend(capture_outcomes(image, translated).values())
-        captures.extend(["known"] * (len(image.sources) - len(image.targets)))
+        if image.sources:
+            captures.extend(capture_outcomes(image, translated).values())
+            captures.extend(["known"] * (len(image.sources) - len(image.targets)))
         module_translations.append(translated)
         func_texts.extend(translated.texts)
 

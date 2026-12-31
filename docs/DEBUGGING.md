@@ -737,7 +737,9 @@ while memory holds exactly those words (`CODE_OVERLAY_BOUND`). The data around t
 matter. When one of those words differs, the translation is unbound, and a call there stops again and
 writes a capture of the new bytes. Captures of the same address with different code stay separate
 images, and they swap as memory changes. A captured target the build cannot translate is named
-(`captured target 0x... has no translation`), and a call to it still stops by name.
+(`captured target 0x... has no translation`), and a call to it still stops by name. A capture whose window ends before all of its image's code also
+keeps a translation of its own, because nothing shows that the rest was in memory with it. The
+runtime uses that one while only its own code is there.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
 repository ignores `*.nkcap`, and a capture is never committed or published.
