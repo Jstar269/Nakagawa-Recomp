@@ -14601,7 +14601,7 @@ static int observe(uint32_t *w)
        refusals. Equal errors leave the order of checks open. */
     const char *missing = "ms0:/nk-6301-absent.prx";
     SceIoStat st;
-    SceKernelLoadExecParam param = {0};
+    struct SceKernelLoadExecParam param = {0};
     param.size = PSP_ORACLE_CASE == 335 ? 1 : sizeof(param);
     hle_step("answer");
     if ((uint32_t)sceIoGetstat(missing, &st) != 0x80010002u) return 0;
