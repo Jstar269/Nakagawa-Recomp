@@ -502,6 +502,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_audio_window"),
         "set up again in every process before the first guest instruction, from the program, the settings or "
         "the first use": (
+            "ge_hd_double_uv s_hd_disc "
             "s_var_fixed_tables s_route_legacy s_vtimer_list_due s_wait_expired_hook "
             "g_ge_signal_handler s_alloc_max_req s_arena_release_hook s_callbacks_cap s_console s_cpu "
             "s_fpl_table s_ge_timing s_ge_timing_drawing s_ge_timing_model s_ge_timing_next "
@@ -534,6 +535,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_tr_world_drop sr_ge_texture_sample_hook sr_test_scanout_comparisons"),
         "counts, reports, captures and switches of the developer's tools, and tables or buffers filled before "
         "each use": (
+            "s_exdata_missing "
             "s_atex s_tnl_window g_cc sr_service_call s_zbuf_refused_base s_zbuf_refused_stride "
             "s_atrac_aa3_named s_prim_last s_prim_uv s_texcache s_texcache_clock s_texcache_n s_texcache_on "
             "s_texcache_prim_held s_texcache_prim_ram s_texcache_prim_sure s_texcache_prim_vram s_texcache_vram "
