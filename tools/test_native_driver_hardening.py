@@ -255,6 +255,7 @@ static int g_gui_shutdown_calls = 0;
 /* Both scheduler threads must end before the presenter shuts down. */
 static int g_timer_stop_calls = 0;
 static int g_worker_stop_calls = 0;
+static int g_install_cancel_calls = 0;
 static int g_threads_stopped_at_gui_shutdown = 0;
 static int g_trace_close_calls = 0;
 
@@ -394,7 +395,8 @@ int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
 void gui_shutdown(void) {{
     g_gui_shutdown_calls++;
-    g_threads_stopped_at_gui_shutdown = g_timer_stop_calls == 1 && g_worker_stop_calls == 1;
+    g_threads_stopped_at_gui_shutdown = g_timer_stop_calls == 1 && g_worker_stop_calls == 1 &&
+                                      g_install_cancel_calls == 1;
 }}
 int ge_capture_exit_due(void) {{ return 0; }}
 int g_ge_thread_busy;
@@ -446,6 +448,7 @@ int sched_clock_deterministic(void) {{ return 0; }}
 void sched_preempt_timer_start(void) {{ g_audio_init_calls_at_timer_start = g_audio_init_calls; }}
 void sched_preempt_timer_stop(void) {{ g_timer_stop_calls++; }}
 void sched_host_work_stop(void) {{ g_worker_stop_calls++; }}
+void sr_savedata_install_cancel(void) {{ g_install_cancel_calls++; }}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
  * reports none and the loop ends, and the rest refuse instead of pretending a replacement
  * program booted. An armed restart boots the same synthetic entry again, with no arguments. */
