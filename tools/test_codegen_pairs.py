@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import importlib
+import json
 import os
 import shutil
 import struct
@@ -815,6 +816,51 @@ class RoutinePairTests(unittest.TestCase):
                      and (run.args[2] % 4 or (run.args[0] | run.args[1]) % 4)]
         self.assertEqual([what.split(":")[0] for what in found], [run.label for run in byte_loop])
         self.assertTrue(all(": m" in what for what in found), found)
+
+
+class ExtendedRamTests(unittest.TestCase):
+    """A guest of a game with more RAM than 32 MiB reaches its last byte and no further."""
+
+    def test_extended_ram_guest(self) -> None:
+        # Run translated sb/lbu at the last byte. Limits from #6278 and #6282.
+        import prxload
+        import title_codegen_plan
+        from nk_core import iso_inspect
+        from test_iso_parity import build_custom_param_sfo, build_plain_mips_elf, create_test_iso_with_executables
+
+        temporary = scratch_dir.TemporaryDirectory(prefix="codegen_ram_")
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
+        for disc, request, image_end, mib, end in (
+            ("ULUS99991", True, 0x08A00000, 64, 0x0C000000),
+            ("ULUS99992", False, 0x0A285200, 64, 0x0C000000),
+            ("ULJM05277", False, 0x0C010000, 76, 0x0CC00000),
+        ):
+            with self.subTest(disc=disc):
+                work = folder / disc
+                work.mkdir()
+                elf = work / "main.elf"
+                words = struct.pack("<4I", 0xA0850000, 0x90820000, 0x03E00008, 0)
+                elf.write_bytes(build_plain_mips_elf(
+                    vaddr=BASE, memsz=image_end - BASE, filesz=len(words))[:84] + words)
+                iso = work / "game.iso"
+                entries = [("DISC_ID", 0x0204, disc.encode() + b"\0")]
+                if request:
+                    entries.append(("MEMSIZE", 0x0404, struct.pack("<I", 1)))
+                umd = b"ULJM-05277|0E8D71AFAA4F62D8|0001|G" if mib == 76 else b""
+                create_test_iso_with_executables(iso, elf.read_bytes(), sfo=build_custom_param_sfo(entries), umd=umd)
+                path = iso_inspect.write_experimental_profile(iso, work)
+                manifest = json.loads(path.read_text(encoding="utf-8"))["manifest"]
+                plan = title_codegen_plan.build_plan(manifest, game_name="ram", game_elf=elf, build_dir=work)
+                selected = int(plan["environment"]["GAME_RAM_MIB"])
+                self.assertEqual(selected, mib)
+                self.assertEqual(iso_inspect.package_ram_mib(iso, elf, BASE), mib)
+                guest = Fixture(Runtime(work, ram_mib=selected), "ram", [], linked=elf)
+                guest.image.write_bytes(prxload.Prx(elf, BASE).mem)
+                self.assertEqual(guest.image.stat().st_size, image_end - BASE)
+                for addr, expected in ((end - 1, 0x5A), (end, 0)):
+                    [(state, _)] = guest.lane("aot", [(BASE, 0, 0, addr, 0x5A, 0)])
+                    self.assertIn(f"rc=0 r1=a5a50001 r2={expected:08x}", state)
 
 
 if __name__ == "__main__":

@@ -4819,43 +4819,6 @@ int main(int argc, char **argv) {
             header.write_bytes(raw)
             self.assertEqual(iso_inspect.package_ram_mib(iso, elf, 0x08800000, header), mib)
 
-    def test_extended_ram_guest(self) -> None:
-        # Run translated sb/lbu at the last byte. Limits from #6278 and #6282.
-        import prxload
-        import title_codegen_plan
-        from test_codegen_pairs import BASE, Fixture, Runtime
-
-        for disc, request, image_end, mib, end in (
-            ("ULUS99991", True, 0x08A00000, 64, 0x0C000000),
-            ("ULUS99992", False, 0x0A285200, 64, 0x0C000000),
-            ("ULJM05277", False, 0x0C010000, 76, 0x0CC00000),
-        ):
-            with self.subTest(disc=disc):
-                work = self.temp_dir / disc
-                work.mkdir()
-                elf = work / "main.elf"
-                words = struct.pack("<4I", 0xA0850000, 0x90820000, 0x03E00008, 0)
-                elf.write_bytes(build_plain_mips_elf(
-                    vaddr=BASE, memsz=image_end - BASE, filesz=len(words))[:84] + words)
-                iso = work / "game.iso"
-                entries = [("DISC_ID", 0x0204, disc.encode() + b"\0")]
-                if request:
-                    entries.append(("MEMSIZE", 0x0404, struct.pack("<I", 1)))
-                umd = b"ULJM-05277|0E8D71AFAA4F62D8|0001|G" if mib == 76 else b""
-                create_test_iso_with_executables(iso, elf.read_bytes(), sfo=build_custom_param_sfo(entries), umd=umd)
-                path = write_experimental_profile(iso, work)
-                manifest = json.loads(path.read_text(encoding="utf-8"))["manifest"]
-                plan = title_codegen_plan.build_plan(manifest, game_name="ram", game_elf=elf, build_dir=work)
-                selected = int(plan["environment"]["GAME_RAM_MIB"])
-                self.assertEqual(selected, mib)
-                self.assertEqual(iso_inspect.package_ram_mib(iso, elf, BASE), mib)
-                guest = Fixture(Runtime(work, ram_mib=selected), "ram", [], linked=elf)
-                guest.image.write_bytes(prxload.Prx(elf, BASE).mem)
-                self.assertEqual(guest.image.stat().st_size, image_end - BASE)
-                for addr, expected in ((end - 1, 0x5A), (end, 0)):
-                    [(state, _)] = guest.lane("aot", [(BASE, 0, 0, addr, 0x5A, 0)])
-                    self.assertIn(f"rc=0 r1=a5a50001 r2={expected:08x}", state)
-
     def test_experimental_zero_based_exec_requires_a_load_binding(self) -> None:
         iso_file = self.temp_dir / "zero-based-exec.iso"
         create_test_iso_with_executables(
