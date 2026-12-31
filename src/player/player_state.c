@@ -8652,7 +8652,8 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (app->removal.running) return NK_UI_STR(REMOVE_OTHER_RUNNING);
     /* Last: player_app_removal_offered tells the one reason that passes by itself. The worker of a
        cancelled disc check may be decrypting a file into the folder that would go (#6154). */
-    if (app->build_disc_worker || package_builder_is_alive(&app->build_session)) {
+    if (app->build_disc_worker || app->program_check.program ||
+        package_builder_is_alive(&app->build_session)) {
         const char *stopping = player_app_build_stopping_text(app);
         return stopping ? stopping : "Wait for the package build to finish first.";
     }
@@ -8661,7 +8662,7 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
 
 const char *player_app_build_stopping_text(const PlayerApp *app) {
     if (!app || app->build_session.is_building) return NULL;
-    if (app->build_disc_worker) return NK_UI_STR(BUILD_STOPPING);
+    if (app->build_disc_worker || app->program_check.program) return NK_UI_STR(BUILD_STOPPING);
     if (!package_builder_is_alive(&app->build_session)) return NULL;
     return app->build_session.stop_overdue ? NK_UI_STR(BUILD_STOP_OVERDUE)
                                            : NK_UI_STR(BUILD_STOPPING);
@@ -9725,6 +9726,11 @@ static bool player_view_is_online_card(PlayerView view) {
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    if (app->active_view == VIEW_INSPECTING && view != VIEW_INSPECTING &&
+        app->program_check.program != PLAYER_PROGRAM_NONE) {
+        app->program_check.program = PLAYER_PROGRAM_NONE;
+        app->stage_after_check = false;
+    }
     if (app->active_view == VIEW_ONLINE_PLAY_CARD) player_app_discovery_stop(app);
     /* Play online's game waits only between the card and its picker, so a card opened later
        from Settings starts nothing. */
@@ -16493,7 +16499,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         player_app_set_build_refusal(app, game, false, NK_UI_STR(ADAPTER_TITLE_ENHANCEMENT_MISSING));
         return false;
     }
-    const bool wait = !android_apk && !checked && player_build_needs_disc_check(app, game, entry);
+    const bool wait = !checked && (android_apk ? app->defer_program_checks
+                                               : player_build_needs_disc_check(app, game, entry));
     if (checked ? !checked->preflight.passed
                 : !wait && !player_app_build_package_preflight(app, game_index, true)) {
         const PlayerPreflightCheck *blocker =
@@ -28443,7 +28450,8 @@ void player_app_finish_content_import(PlayerApp *app, bool committed) {
 
 void player_app_content_import_inspected(PlayerApp *app) {
     if (!app->pending_content_import || app->psn_conversion_active) return;
-    if (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+    if (app->active_view == VIEW_INSPECTING ||
+        app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
         app->active_view == VIEW_UNSUPPORTED_TITLE ||
         (app->active_view == VIEW_SETUP_WIZARD && app->wizard.iso_selected)) {
         if (player_app_content_import_matches(app, app->inspecting_game.iso_path) ||
@@ -29006,6 +29014,9 @@ static bool player_hash_disc_member(NkIsoReader *reader, const char *member_path
     nk_sha256_init(&hash);
     for (uint32_t at = 0; ok && at < size;) {
         uint32_t take = size - at < CHUNK ? size - at : CHUNK;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (nk_title_manifest_test_media_read) nk_title_manifest_test_media_read();
+#endif
         ok = !nk_title_manifest_thread_cancelled() &&
              nk_iso_reader_read(reader, lba, at, chunk, take) == (int)take;
         if (ok) nk_sha256_update(&hash, chunk, take);
@@ -31146,6 +31157,7 @@ static bool player_check_guest_modules(const GameRecord *game,
     first_detail[0] = '\0';
     for (size_t i = 0; i < total; i++) {
         PlayerModuleCandidate *module = &modules[i];
+        if (nk_title_manifest_thread_cancelled()) break;
         char module_path[NK_MAX_PATH * 2 + 320];
         int written = snprintf(module_path, sizeof(module_path), "%s%c%s",
                                decrypted_dir, nk_platform_path_separator(),
@@ -32046,16 +32058,13 @@ static void player_classify_input(const GameRecord *game, const char *runtime_ro
     }
 }
 
-/* renew_copies: a decrypted copy made from another disc's file is made again from this one
-   (#5583). Only the check that starts a build asks for it: a disc that is just looked at must
-   not take the copies of the game in the library, which a build may be reading.
-   build_root: only what a build needs. The other rows say what playing needs and stop no build,
-   and the package's reads all of the package and the disc's program again (#6154). */
+/* renew_copies: a build or Check again can renew copies from another disc (#5583).
+   A build skips the rows about playing. A worker gets its roots from the request. */
 static void player_build_compatibility_preflight_for_game(
     PlayerApp *app, const GameRecord *game,
     PlayerCompatibilityPreflight *preflight, bool disc_readable,
     bool param_sfo_parsed, const NkIsoExecutableReport *executables, bool renew_copies,
-    const char *build_root) {
+    const char *build_root, const NkLaunchEnhancementSources *inspection) {
     if ((!app && !build_root) || !game || !preflight) return;
     memset(preflight, 0, sizeof(*preflight));
     char root[NK_MAX_PATH];
@@ -32075,11 +32084,6 @@ static void player_build_compatibility_preflight_for_game(
     /* Taken only when a decrypted copy has to change; released once the copies are checked. */
     PlayerCopiesLock copies;
     player_copies_lock_init(&copies, runtime_root, game->disc_id);
-    /* The PSP fonts page reads the user's imports from the per-user font root; the project fonts
-     * come from the folder the launch names as SR_FONTDIR: under the runtime root, else the
-     * app's bundled files (player_project_font_root). */
-    char font_root[NK_MAX_PATH];
-    if (!player_app_font_root(font_root, sizeof(font_root))) font_root[0] = '\0';
     /* What the disc's program input is (#308): counted below, as the EXECUTABLE
        and GUEST_MODULES checks look at each program file. */
     PlayerInputReport *input = &preflight->input;
@@ -32293,23 +32297,26 @@ static void player_build_compatibility_preflight_for_game(
         }
     }
 
-    if (disc_readable &&
+    if (disc_readable && !nk_title_manifest_thread_cancelled() &&
         !player_check_guest_modules(game, preflight, runtime_root, renew_copies, &copies)) {
         input_unsupported = true;
     }
     player_copies_lock_release(&copies);
     player_classify_input(game, runtime_root, input, input_unsupported);
-    if (build_root) return;
+    if ((build_root && !inspection) || nk_title_manifest_thread_cancelled()) return;
 
+    char font_root[NK_MAX_PATH];
+    if (!player_app_font_root(font_root, sizeof(font_root))) font_root[0] = '\0';
     if (!game->title_id[0]) {
         player_preflight_add(preflight, "RUNTIME_PACKAGE", PREFLIGHT_UNSUPPORTED,
                              "This game isn't in Nakagawa's list of supported games yet.",
                              NULL, 0);
     } else {
         char package_reason[2048] = "";
-        NkRuntimePackageStatus package_status = player_app_validate_runtime_package(
-            app, game, NULL, package_reason,
-            sizeof(package_reason));
+        NkRuntimePackageStatus package_status = inspection
+            ? nk_launch_validate_runtime_package_for_launch(runtime_root, game, inspection, NULL,
+                                                            package_reason, sizeof(package_reason))
+            : player_app_validate_runtime_package(app, game, NULL, package_reason, sizeof(package_reason));
         PlayerPreflightStatus status = PREFLIGHT_MISSING;
         if (package_status == NK_RUNTIME_PACKAGE_OK) status = PREFLIGHT_OK;
         else if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) status = PREFLIGHT_INCOMPATIBLE;
@@ -32322,9 +32329,9 @@ static void player_build_compatibility_preflight_for_game(
     if (game->title_id[0]) {
         char data_root_path[NK_MAX_PATH] = "";
         char data_root_reason[1024] = "";
-        NkLaunchDataRootStatus data_root_status = player_app_game_data_root_status(
-            app, game, data_root_path, sizeof(data_root_path),
-            data_root_reason, sizeof(data_root_reason));
+        NkLaunchDataRootStatus data_root_status = nk_launch_game_data_root_status(
+            inspection ? runtime_root : player_package_root(app, game), game, data_root_path,
+            sizeof(data_root_path), data_root_reason, sizeof(data_root_reason));
         if (data_root_status == NK_LAUNCH_DATA_ROOT_READY ||
             data_root_status == NK_LAUNCH_DATA_ROOT_NOT_REQUIRED) {
             player_preflight_add(preflight, "DATA_ROOT", PREFLIGHT_OK,
@@ -32398,14 +32405,7 @@ static void player_build_compatibility_preflight_for_game(
                          NULL, 0);
 }
 
-void player_app_build_compatibility_preflight(
-    PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
-    const NkIsoExecutableReport *executables) {
-    if (!app) return;
-    app->input_files.note[0] = '\0';
-    player_build_compatibility_preflight_for_game(
-        app, &app->inspecting_game, &app->wizard.preflight,
-        disc_readable, param_sfo_parsed, executables, false, NULL);
+static void player_log_inspection(PlayerApp *app) {
     player_dev_log_add(app, "disc", "%.16s program input: %s, %u of %u encrypted files have "
                        "a decrypted copy, %u still to supply",
                        app->inspecting_game.disc_id[0] ? app->inspecting_game.disc_id : "disc",
@@ -32413,6 +32413,43 @@ void player_app_build_compatibility_preflight(
                        (unsigned)app->wizard.preflight.input.encrypted_ready,
                        (unsigned)app->wizard.preflight.input.encrypted_total,
                        (unsigned)app->wizard.preflight.input.files_needed);
+}
+
+/* A page asks every frame. Only a new action can replace its pending check. The serial
+   distinguishes even two picks of the same image separated by Cancel. */
+static void player_program_begin(PlayerApp *app, const GameRecord *game, const char *root,
+                                 PlayerProgramCheck kind) {
+    PlayerBuildDiscRequest *request = &app->program_check;
+    request->session_generation++;
+    request->program = kind;
+    request->image = *game;
+    snprintf(request->root, sizeof(request->root), "%s", root);
+    app->program_taken = false;
+    app->input_files.note[0] = '\0';
+    if (kind != PLAYER_PROGRAM_PAGE) {
+        app->program_return = app->active_view;
+        player_app_set_view(app, VIEW_INSPECTING);
+    }
+}
+
+void player_app_build_compatibility_preflight(
+    PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
+    const NkIsoExecutableReport *executables) {
+    if (!app) return;
+    char root[NK_MAX_PATH];
+    if (app->defer_program_checks && disc_readable && executables &&
+        player_app_data_root(app, root, sizeof(root))) {
+        player_program_begin(app, &app->inspecting_game, root, PLAYER_PROGRAM_INSPECT);
+        app->program_check.executables = *executables;
+        app->program_check.param_sfo_parsed = param_sfo_parsed;
+        player_app_enhancement_sources(app, &app->program_check.sources);
+        return;
+    }
+    app->input_files.note[0] = '\0';
+    player_build_compatibility_preflight_for_game(
+        app, &app->inspecting_game, &app->wizard.preflight,
+        disc_readable, param_sfo_parsed, executables, false, NULL, NULL);
+    player_log_inspection(app);
 }
 
 /* Each listed file's size in the input folder, -1 when it is absent. */
@@ -32472,6 +32509,7 @@ bool player_app_recheck_inspected_disc(PlayerApp *app) {
     player_app_build_compatibility_preflight(app, inspected.success,
                                              inspected.param_sfo_parsed,
                                              &inspected.executables);
+    if (app->active_view == VIEW_INSPECTING) return false;
     return player_preflight_blocking_check(&app->wizard.preflight) == NULL;
 }
 
@@ -32881,6 +32919,12 @@ static bool player_package_preflight_for_game(PlayerApp *app, const GameRecord *
                       source_size, profile_size, decrypted_size)) {
         return preflight->passed;
     }
+    if (app && app->defer_program_checks && source_size >= 0 && have_runtime_root) {
+        if (force || (app->program_check.program == PLAYER_PROGRAM_NONE && !app->removal.running))
+            player_program_begin(app, game, runtime_root,
+                                 force ? PLAYER_PROGRAM_AGAIN : PLAYER_PROGRAM_PAGE);
+        return false;
+    }
 
     memset(preflight, 0, sizeof(*preflight));
     if (app) app->input_files.note[0] = '\0';
@@ -32992,7 +33036,10 @@ static bool player_package_preflight_for_game(PlayerApp *app, const GameRecord *
 
     player_build_compatibility_preflight_for_game(
         app, game, &checks, inspected.success, inspected.param_sfo_parsed,
-        &inspected.executables, force && (!app || !app->build_session.is_building), runtime_root);
+        &inspected.executables, force && (!app || !app->build_session.is_building), runtime_root, NULL);
+    /* The check itself may have supplied the program. Cache what it left behind. */
+    if (decrypted_elf[0])
+        preflight->decrypted_executable_size_bytes = nk_platform_get_file_size(decrypted_elf);
     preflight->input = checks.input;
     player_input_file_sizes(&preflight->input, preflight->input_file_sizes);
     blocking = player_preflight_blocking_check(&checks);
@@ -34390,7 +34437,7 @@ static void player_added_games_step(PlayerApp *app) {
         player_added_games_keep(app, 0);
         return;
     }
-    if (app->library_not_loaded) return;
+    if (app->library_not_loaded || app->removal.running) return;
     int left = 0;
     for (int i = 0; i < app->added_game_count; i++) {
         const PlayerRebuildEntry added = app->added_games[i];
@@ -34415,6 +34462,10 @@ static void player_added_games_step(PlayerApp *app) {
         }
         if (check->status != NK_RUNTIME_PACKAGE_MISSING) continue;
         if (!player_app_build_package_preflight(app, index, false)) {
+            if (app->program_check.program != PLAYER_PROGRAM_NONE) {
+                app->added_games[left++] = added;
+                continue;
+            }
             player_dev_log_add(app, "rebuild", "%s: its build inputs are not complete; not queued",
                                game->disc_id);
             continue;
@@ -34854,6 +34905,8 @@ static bool player_build_needs_disc_check(const PlayerApp *app, const GameRecord
     char root[NK_MAX_PATH], folder[NK_MAX_PATH * 2], elf[NK_MAX_PATH * 2];
     /* A missing image gets the usual Try again card before a session opens. */
     if (!player_game_image_there(game) || !player_app_data_root(app, root, sizeof(root))) return false;
+    /* Even a plain executable can have encrypted modules with no copies yet. */
+    if (app->defer_program_checks) return true;
     const char *variant = entry && entry->pinned ? entry->variant : game->enhancement_package_id;
     if (nk_title_manifest_aot_package_records_disc(root, game->disc_id, variant)) return true;
     if (!player_decrypted_eboot_paths(root, game->disc_id, folder, sizeof(folder), elf, sizeof(elf)) ||
@@ -34977,9 +35030,15 @@ bool player_app_build_disc_check_take(PlayerApp *app, PlayerBuildDiscRequest *ou
     PlayerBuildDiscCheck *check = &app->build_disc_check;
     const PackageBuildSession *build = &app->build_session;
     memset(out, 0, sizeof(*out));
-    if (check->taken || !player_app_build_disc_check_waits(app, check->session_generation)) {
-        return false;
+    if (!player_app_build_disc_check_waits(app, check->session_generation)) {
+        if (app->program_check.program == PLAYER_PROGRAM_NONE || app->program_taken ||
+            app->removal.running) return false;
+        app->program_taken = true;
+        *out = app->program_check;
+        out->renew = out->program == PLAYER_PROGRAM_AGAIN && !build->is_building;
+        return true;
     }
+    if (check->taken) return false;
     const int count = check->choose ? player_app_count_games_with_disc_id(app, build->disc_id) : 0;
     if (check->choose) {
         out->images = (GameRecord *)calloc((size_t)count + 1u, sizeof(*out->images));
@@ -34988,6 +35047,7 @@ bool player_app_build_disc_check_take(PlayerApp *app, PlayerBuildDiscRequest *ou
     check->taken = true;
     check->library = app->runtime_package_cache_generation;
     out->session_generation = build->session_generation;
+    out->android_export = player_app_build_session_is_android_export(app);
     out->choose = check->choose;
     if (!player_outdated_package_root(app, out->root, sizeof(out->root))) out->root[0] = '\0';
     snprintf(out->disc_id, sizeof(out->disc_id), "%s", build->disc_id);
@@ -35086,20 +35146,30 @@ void player_build_disc_read(const PlayerBuildDiscRequest *request,
     PlayerBuildDiscResult result = PLAYER_BUILD_DISC_UNRECORDED;
     const GameRecord *image = &request->image;
     nk_title_manifest_set_thread_cancel_check(cancelled, user);
-    if (request->choose) {
+    out->program = request->program;
+    if (request->program == PLAYER_PROGRAM_INSPECT) {
+        out->files = player_build_disc_file(image->iso_path);
+        if (!nk_title_manifest_thread_cancelled())
+            player_build_compatibility_preflight_for_game(
+                NULL, image, &out->inspection, true, request->param_sfo_parsed,
+                &request->executables, false, request->root, &request->sources);
+    } else if (request->choose) {
         image = player_build_disc_choose(request, cancelled, user, out, &result);
         /* The readiness below is this one file's, not the other images'. */
         if (result == PLAYER_BUILD_DISC_UNRECORDED) out->files = player_build_disc_file(image->iso_path);
     } else {
         bool matches = false;
         out->files = player_build_disc_file(image->iso_path);
-        if (player_build_disc_compare(request, image, &matches)) {
+        if (!request->android_export && !request->program &&
+            player_build_disc_compare(request, image, &matches)) {
             result = matches ? PLAYER_BUILD_DISC_MATCHES : PLAYER_BUILD_DISC_DIFFERS;
         }
     }
-    if (image && (result == PLAYER_BUILD_DISC_MATCHES || result == PLAYER_BUILD_DISC_UNRECORDED) &&
-        !(cancelled && cancelled(user))) {
-        player_package_preflight_for_game(NULL, image, request->root, true, &out->preflight);
+    if (image && request->program != PLAYER_PROGRAM_INSPECT &&
+        (result == PLAYER_BUILD_DISC_MATCHES || result == PLAYER_BUILD_DISC_UNRECORDED) &&
+        !nk_title_manifest_thread_cancelled()) {
+        player_package_preflight_for_game(NULL, image, request->root,
+                                         !request->program || request->renew, &out->preflight);
     }
     nk_title_manifest_set_thread_cancel_check(NULL, NULL);
     out->session_generation = request->session_generation;
@@ -35174,6 +35244,7 @@ static void player_build_disc_answer_queued(PlayerApp *app, const PlayerBuildDis
 static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscAnswer *answer,
                                           bool stands) {
     const PackageBuildSession *build = &app->build_session;
+    const char *apk = player_app_build_session_is_android_export(app) ? app->android_export.apk_path : NULL;
     const bool card_open = app->active_view == VIEW_ERROR;
     ErrorState open_card;
     if (card_open) open_card = app->last_error;
@@ -35190,21 +35261,53 @@ static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscA
                player_package_preflight_is_for(&answer->preflight, &app->games[game])) {
         app->package_build_preflight = answer->preflight;
         app->input_files.note[0] = '\0';
-        if (answer->result == PLAYER_BUILD_DISC_MATCHES && answer->preflight.passed) {
-            (void)player_app_run_package_build(app, game, show, NULL, entry, false);
+        if ((apk || answer->result == PLAYER_BUILD_DISC_MATCHES) && answer->preflight.passed) {
+            (void)player_app_run_package_build(app, game, show, apk, entry, false);
         } else {
-            (void)player_app_start_package_build_view(app, game, show, NULL, entry, false, answer);
+            (void)player_app_start_package_build_view(app, game, show, apk, entry, false, answer);
         }
     } else if (!stands || answer->result == PLAYER_BUILD_DISC_MATCHES ||
                answer->result == PLAYER_BUILD_DISC_UNRECORDED) {
         /* The file or the game's card changed since the read, if only its date or rights: it is
            read again. */
-        (void)player_app_start_package_build_view(app, game, show, NULL, entry, false, NULL);
+        (void)player_app_start_package_build_view(app, game, show, apk, entry, false, NULL);
     } else {
         player_app_set_build_refusal(app, &app->games[game], false,
             "The game's program on this disc has changed. Add the disc again before building.");
     }
     if (card_open) player_app_defer_background_result(app, &open_card);
+}
+
+static bool player_program_finish(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
+    PlayerBuildDiscRequest *request = &app->program_check;
+    if (!app->program_taken || request->program != answer->program ||
+        request->session_generation != answer->session_generation) return false;
+    request->program = PLAYER_PROGRAM_NONE;
+    if (answer->program != PLAYER_PROGRAM_PAGE) {
+        if (app->active_view != VIEW_INSPECTING) return false;
+        player_app_set_view(app, app->program_return);
+    }
+    if (answer->result == PLAYER_BUILD_DISC_CANCELLED) return false;
+    const GameRecord *game = &request->image;
+    if (answer->files != player_build_disc_file(game->iso_path)) {
+        if (answer->program == PLAYER_PROGRAM_INSPECT)
+            (void)player_app_recheck_inspected_disc(app);
+        return false;
+    }
+    if (answer->program == PLAYER_PROGRAM_INSPECT) {
+        app->wizard.preflight = answer->inspection;
+        player_log_inspection(app);
+        if (app->stage_after_check) player_app_wizard_begin_extraction(app);
+        app->stage_after_check = false;
+    } else {
+        int index = player_app_find_named_game(app, game->disc_id, game->iso_path);
+        if (index < 0 || !player_package_preflight_is_for(&answer->preflight, &app->games[index]))
+            return false;
+        app->package_build_preflight = answer->preflight;
+        player_dev_log_add(app, "build preflight", "%s: %s", game->disc_id,
+                           answer->preflight.passed ? "input checks passed" : "still waiting for files");
+    }
+    return true;
 }
 
 static bool player_build_disc_check_end(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
@@ -35247,6 +35350,7 @@ static bool player_build_disc_check_end(PlayerApp *app, const PlayerBuildDiscAns
    of the tools that is gone again is named, and a card for the queue's build waits for the library,
    unless that build's own screen is open. */
 bool player_app_build_disc_check_finish(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
+    if (app && answer && answer->program) return player_program_finish(app, answer);
     if (!app || !answer || !app->build_disc_check.after_unpack) {
         return player_build_disc_check_end(app, answer);
     }

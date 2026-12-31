@@ -2783,7 +2783,9 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
     if (player_ui_nk_saves_job_runs(g_ui_test_next_ui)) late |= PLAYER_UI_TEST_LATE_SAVES;
     if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
-    if (app->build_disc_worker && !player_ui_test_build_disc_held()) late |= PLAYER_UI_TEST_LATE_DISC_READER;
+    /* The title page can request a check one frame before its worker starts. */
+    if ((app->build_disc_worker || app->program_check.program) && !player_ui_test_build_disc_held())
+        late |= PLAYER_UI_TEST_LATE_DISC_READER;
     return late;
 }
 

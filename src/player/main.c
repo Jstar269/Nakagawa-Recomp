@@ -238,9 +238,6 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             return;
         }
         if (player_app_open_showcase_image(app, &app->inspecting_game)) return;
-        player_app_build_compatibility_preflight(app, res.success,
-                                                  res.param_sfo_parsed,
-                                                  &res.executables);
         app->inspecting_game.is_prepared = false;
         app->inspecting_game.prepared_root[0] = '\0';
 
@@ -263,6 +260,8 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
         } else {
             player_app_set_view(app, VIEW_UNSUPPORTED_TITLE);
         }
+        player_app_build_compatibility_preflight(app, res.success, res.param_sfo_parsed,
+                                                  &res.executables);
     } else {
         const bool named_boundary = res.boundary_code[0] != '\0';
         const char *message = res.error_message[0]
@@ -5626,9 +5625,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         /* The title page's Check again (#308): the same build check, now,
            whatever its cache holds; the disc is not added again. */
         if (action->title_index < (size_t)app->game_count) {
-            bool passed = player_app_build_package_preflight(app, (int)action->title_index, true);
-            player_dev_log_add(app, "build preflight", "check again: %s",
-                               passed ? "input checks passed" : "still waiting for files");
+            (void)player_app_build_package_preflight(app, (int)action->title_index, true);
         }
         return;
     }
@@ -7039,8 +7036,10 @@ static void destroy_build_disc_job(PlayerBuildDiscJob **job_slot) {
 static void player_build_disc_tick(PlayerApp *app, PlayerBuildDiscJob **job_slot) {
     PlayerBuildDiscJob *job = *job_slot;
     if (job) {
-        const bool waits =
-            player_app_build_disc_check_waits(app, job->request.session_generation);
+        const bool waits = job->request.program
+            ? app->program_check.program == job->request.program &&
+              app->program_check.session_generation == job->request.session_generation
+            : player_app_build_disc_check_waits(app, job->request.session_generation);
         if (!waits) SDL_SetAtomicInt(&job->cancel, 1);
         /* The answer starts a build from the library, which a removal is changing and a launch
            is reading: it waits for both. */
@@ -7064,11 +7063,15 @@ static void player_build_disc_tick(PlayerApp *app, PlayerBuildDiscJob **job_slot
         }
         free(job);
     }
-    /* No thread to be had: the window waits for the check, which is never left out. */
-    PlayerBuildDiscAnswer answer;
-    player_build_disc_read(&request, NULL, NULL, &answer);
+    /* Never fall back to reading the disc on the window thread. */
+    if (request.program) {
+        app->program_check.program = PLAYER_PROGRAM_NONE;
+        app->stage_after_check = false;
+    } else player_app_cancel_package_build(app);
     player_build_disc_request_free(&request);
-    (void)player_app_build_disc_check_finish(app, &answer);
+    player_app_set_error(app, "INTERNAL_ERROR", NK_UI_STR(DISC_CHECKING_HEADING),
+                         NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_STARTED),
+                         NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
 }
 
 /* Size labels are snapshots, never work for a draw or an expose. Each tree
@@ -11567,8 +11570,11 @@ static int player_load_library(PlayerRun *run) {
                        game->disc_id);
                 return run->prepare ? player_prepare_build(app) : 0;
             }
-            if (!demo) player_app_build_compatibility_preflight(
-                app, res.success, res.param_sfo_parsed, &res.executables);
+            const bool interactive = !run->launch_now && !run->stage_only;
+            app->defer_program_checks = interactive;
+            if (!demo && !interactive && !(res.is_supported && run->stage_initial_iso))
+                player_app_build_compatibility_preflight(
+                    app, res.success, res.param_sfo_parsed, &res.executables);
 
             if (run->stage_only && !res.is_supported) {
                 /* The inspection above has already written the disc's experimental
@@ -11600,7 +11606,8 @@ static int player_load_library(PlayerRun *run) {
                     if (staged != 0 || !run->prepare) return staged;
                     return player_prepare_build(app);
                 }
-                player_app_wizard_begin_extraction(app);
+                if (app->active_view == VIEW_INSPECTING) app->stage_after_check = true;
+                else player_app_wizard_begin_extraction(app);
             } else {
             /* Catalogued titles and structurally identified experimental discs
                are offered on their card. The card's ADD TO LIBRARY stores them,
@@ -11693,6 +11700,9 @@ static int player_load_library(PlayerRun *run) {
                 }
                 player_app_set_view(app, VIEW_UNSUPPORTED_TITLE);
             }
+            if (!demo && interactive)
+                player_app_build_compatibility_preflight(
+                    app, res.success, res.param_sfo_parsed, &res.executables);
             }
         } else {
             fprintf(stderr, "[PLAYER] Failed to inspect ISO: %s\n", run->initial_iso_path);
@@ -12782,6 +12792,7 @@ static void player_pad_close_all(PlayerRun *run) {
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
     app->declines_on_worker = true; /* content_import_discard_poll */
+    app->defer_program_checks = true;
     player_pad_mappings_load();
     player_ui_test_attach_start_pads(&run->ui_test);
     player_pad_rescan(run, 0);
@@ -14004,10 +14015,10 @@ static int player_shutdown(PlayerRun *run) {
     texpack_zip_shutdown();
     player_release_save_folder(run->next_ui);
     player_poll_save_copy(run->next_ui, app, false);
+    destroy_build_disc_job(&run->build_disc_job);
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);
-    destroy_build_disc_job(&run->build_disc_job);
     /* Closing waits for the measurement to end, and frees the reset question's folders. */
     if (run->storage.thread) {
         SDL_SetAtomicInt(&run->storage.cancel, 1);

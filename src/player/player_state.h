@@ -1676,9 +1676,19 @@ typedef struct {
     bool after_unpack;
 } PlayerBuildDiscCheck;
 
+/* Checks that share the build's reader but never start a build. */
+typedef enum {
+    PLAYER_PROGRAM_NONE, PLAYER_PROGRAM_PAGE, PLAYER_PROGRAM_AGAIN, PLAYER_PROGRAM_INSPECT
+} PlayerProgramCheck;
+
 /* What the worker needs, so that it never reads the app. */
 typedef struct {
     uint64_t session_generation;
+    PlayerProgramCheck program;
+    bool renew, android_export;
+    bool param_sfo_parsed;
+    NkIsoExecutableReport executables;
+    NkLaunchEnhancementSources sources;
     char root[NK_MAX_PATH];         /* the folder that holds packages/ */
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
@@ -1705,6 +1715,8 @@ typedef struct {
        iso_path, or all of the disc ID's, added up, when none of several is the package's. */
     uint64_t files;
     PlayerBuildDiscResult result;
+    PlayerProgramCheck program;
+    PlayerCompatibilityPreflight inspection;
     PlayerPackageBuildPreflight preflight;   /* for the chosen image only */
 } PlayerBuildDiscAnswer;
 
@@ -2516,6 +2528,11 @@ struct PlayerApp {
     PlayerOutdatedState outdated;
     PlayerRebuildQueue rebuild_queue;
     PlayerBuildDiscCheck build_disc_check;
+    bool defer_program_checks;   /* the window has a frame loop to take the answer */
+    PlayerBuildDiscRequest program_check;
+    PlayerView program_return;
+    bool program_taken;
+    bool stage_after_check;      /* --stage */
     bool build_disc_worker;     /* its worker still runs, a cancelled one too (main.c) */
     /* Games just added, in the order their setup ended, until their package check says whether
        they need a build (Settings > Build games when added, #4009). */
@@ -5198,8 +5215,8 @@ void player_app_build_compatibility_preflight(
     PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
     const NkIsoExecutableReport *executables);
 /* Recheck the selected library title's current ISO and title profile before a
-   build. force=true bypasses the title-page cache; a refusal leaves its plain
-   blocking check in package_build_preflight. */
+   build. force=true bypasses the title-page cache. In the window a cache miss
+   returns false while the reader works. Only a refusal sets a blocker. */
 bool player_app_build_package_preflight(PlayerApp *app, int game_index, bool force);
 const PlayerPreflightCheck *player_app_package_build_preflight_blocker(
     const PlayerApp *app, int game_index);

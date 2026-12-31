@@ -18170,6 +18170,41 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(held, list(range(held[0], held[-1] + 1)), "one check, never started again")
         return frames[held[0]:held[-1] + 1], frames[held[-1] + 1:]
 
+    def test_cancel_while_checking_a_picked_program(self) -> None:
+        """#6234: hold the first check of a synthetic encrypted disc, then cancel before release."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import build_psp_container, create_test_iso_with_executables
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso_with_executables(scratch / "game.iso", build_psp_container(),
+                                             disc_id="ULUS99998", title="Needs Files")
+            run = self.run_player(
+                "library", ("WAIT_MS=500", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
+                            "WAIT_VIEW=inspecting|experimental,15000", "WAIT_LAID_OUT=5000",
+                            "KEY_ESCAPE", "WAIT_VIEW=library,5000", "RELEASE_BUILD_DISC", "WAIT_MS=100"),
+                wait_background=True, library_titles=1,
+                env_extra=self.content_env(scratch, NK_UI_TEST_BUILD_DISC_HOLD="1"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("build_disc_check held main_thread=0", str(run["stdout"]))
+        self.assertGreater(sum(frame["view"] == "inspecting" for frame in frames), 1)
+        self.assertEqual(frames[-1]["view"], "library")
+        self.assertNotIn("experimental", {frame["view"] for frame in frames})
+
+    def test_title_checks_program_once_per_request(self) -> None:
+        """#6234: opening the page and Check again each send one check to the reader."""
+        run = self.run_player(
+            "build-preflight-encrypted",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "RELEASE_BUILD_DISC", "WAIT_MS=200",
+             "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x2007}", *self.CLICK, "WAIT_MS=200"),
+            build_preflight="encrypted", env_extra=self.HOLD_BUILD_DISC)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(str(run["stdout"]).count("build_disc_check held main_thread=0"), 2)
+        self.assertEqual(frames[-1]["next_preflight_code"], "EXECUTABLE")
+        self.assertEqual({frame["package_building"] for frame in frames}, {"0"})
+
     def test_rebuild_all_keeps_drawing_while_the_disc_is_checked(self) -> None:
         """#6154: the rebuild's disc check runs on a worker. While its reader waits for the drive
         the launcher draws, and the game's card says what goes on; the build starts after it.
@@ -20677,15 +20712,18 @@ class NativePlayerUiTests(unittest.TestCase):
             (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
             (scratch / "notes.txt").write_bytes(b"synthetic")
             # Choose files is pressed twice: as with the other pickers (#5923) one opens, and it answers.
-            ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
-                   "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
+            ask = ("WAIT_MS=1000", "RELEASE_BUILD_DISC", "KEY_O",
+                   "PICK_FILE=content://com.example/document/game.iso", "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
                    "KEY_RETURN", "KEY_RETURN", "WAIT_MS=200")
             answer = ("PICK_FILES=content://com.example/document/eboot.ELF|"
                       "content://com.example/document/notes.txt")
             added, late = (self.run_player(
                 "library", (*ask, *steps, "WAIT_MS=1000", "WAIT_LAID_OUT=5000"),
                 wait_background=True, library_titles=1, timeout=120.0,
-                env_extra=self.content_env(scratch)) for steps in ((answer,), ("KEY_ESCAPE", answer)))
+                env_extra=self.content_env(scratch, NK_UI_TEST_BUILD_DISC_HOLD="1"))
+                for steps in ((answer,), ("KEY_ESCAPE", answer)))
+        self.assertEqual(str(added["stdout"]).count("build_disc_check held main_thread=0"), 2)
+        self.assertEqual(str(late["stdout"]).count("build_disc_check held main_thread=0"), 1)
         texts = self.content_page_texts(added)
         guide = [text for text in texts if "NEEDS YOUR FILES" in text.upper()]
         self.assertTrue(guide, texts[-1])

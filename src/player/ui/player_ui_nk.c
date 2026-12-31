@@ -1418,7 +1418,8 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
 static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
                                             NkUiScale scale, double now_s) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
-    const GameRecord *game = &app->inspecting_game;
+    const GameRecord *game = app->program_check.program == PLAYER_PROGRAM_AGAIN
+        ? &app->program_check.image : &app->inspecting_game;
     const PlayerCompatibilityPreflight *preflight = &app->wizard.preflight;
     const PlayerPreflightCheck *blocking = player_preflight_blocking_check(preflight);
     PlayerUiDiscModel model;
@@ -7023,6 +7024,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     package_status = player_app_cached_runtime_package_status(app, game);
     package_ready = player_app_cached_game_has_runtime(app, game);
     checking = player_app_runtime_package_check_pending(app, game);
+    if (on_title_page && can_build && !package_ready &&
+        app->program_check.program == PLAYER_PROGRAM_PAGE &&
+        (!player_app_package_build_input(app, index) ||
+         !strcmp(app->program_check.image.iso_path, game->iso_path))) checking = true;
     check_failed = player_app_runtime_package_check_failed(app, game);
     reason = player_app_runtime_package_reason(app, game);
     /* This title is the game being started or the one that runs now. A game

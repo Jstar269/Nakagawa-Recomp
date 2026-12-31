@@ -14108,8 +14108,15 @@ static void test_android_export_beside_build_queue(PlayerApp *app, const char *u
     write_text_file(app->android_export.apk_path, "fixture\n");
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", app->android_export.apk_path);
+    app->defer_program_checks = queue_first;
     assert(player_app_start_android_export(app, 0));
     const uint64_t export_generation = app->build_session.session_generation;
+    if (queue_first) {
+        assert(app->build_session.checking_disc && !app->build_session.process.is_active);
+        player_app_build_disc_check_run(app);
+        assert(!app->build_session.checking_disc && app->build_session.process.is_active);
+        app->defer_program_checks = false;
+    }
     /* The export reports its own compile progress; no queue card may show it. */
     app->build_session.current_stage = PACKAGE_BUILD_STAGE_COMPILE;
     app->build_session.parts_completed = 2;
@@ -16381,6 +16388,33 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
     assert(app->build_session.is_complete);
     player_app_rebuild_queue_build_checked(app, true);
     /* A package without a disc record can still have copies to check. */
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, NULL);
+    /* #6234: only the copy's note calls for a read. Hold it while the queue takes Pause.
+       The synthetic EBOOT.BIN is one chunk. Starting the build must not read it again. */
+    reset_build_queue(app, queue_path);
+    app->active_view = VIEW_LIBRARY;
+    app->defer_program_checks = true;
+    const char key[] = "\"sha256\":\"";
+    const char *digest = strstr(source_media_json, key);
+    assert(digest);
+    snprintf(record, sizeof(record), "sha256:%.64s sha256:%s", digest + strlen(key), hash);
+    write_text_file(note, record);
+    assert(player_app_build_queue_add(app, 1));
+    (player_app_rebuild_queue_step)(app);
+    assert(app->build_session.checking_disc);
+    answer = read_blocked_disc(app, pause_queue_while_disc_is_read);
+    assert(answer.result == PLAYER_BUILD_DISC_UNRECORDED && answer.preflight.passed);
+    nk_title_manifest_test_media_read = blocked_disc_read;
+    assert(player_app_build_disc_check_finish(app, &answer));
+    nk_title_manifest_test_media_read = NULL;
+    assert(s_blocked_disc.reads == 1 && app->build_session.process.is_active);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete);
+    player_app_rebuild_queue_build_checked(app, true);
+    reset_build_queue(app, queue_path);
+    app->defer_program_checks = false;
     write_runtime_package_fixture_with_source_media(
         user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
         FIXTURE_SHA256, NULL, NULL);
@@ -41794,6 +41828,34 @@ static void test_each_dump_builds_from_its_own_copies(void) {
 
     SELECT_DUMP(0);
     app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso[0]);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* #6234, docs/SETUP.md, Encrypted executables. The synthetic program and module
+       are first processed by the reader. Cancel during the first hash publishes neither. */
+    app->defer_program_checks = true;
+    app->active_view = VIEW_EXPERIMENTAL_TITLE;
+    app->inspecting_game = app->games[0];
+    assert(!player_app_recheck_inspected_disc(app));
+    assert(app->active_view == VIEW_INSPECTING && nk_platform_path_missing(elf));
+    PlayerBuildDiscAnswer late = read_blocked_disc(app, cancel_disc_worker);
+    assert(late.result == PLAYER_BUILD_DISC_CANCELLED && s_blocked_disc.reads == 1);
+    assert(nk_platform_path_missing(elf) && nk_platform_path_missing(prx));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_build_package_preflight(app, 0, true));
+    assert(!player_app_build_disc_check_finish(app, &late));
+    PlayerBuildDiscAnswer checked = read_blocked_disc(app, NULL);
+    assert(checked.preflight.input.encrypted_ready == 2 && s_blocked_disc.reads == 2);
+    assert(player_app_build_disc_check_finish(app, &checked));
+    assert(!player_app_build_disc_check_finish(app, &checked));
+    assert(app->active_view == VIEW_LIBRARY && player_app_build_package_preflight(app, 0, false));
+    /* Check again rehashes both files. A late answer for this same image cannot
+       satisfy the next press, even when the file itself did not change. */
+    assert(!player_app_build_package_preflight(app, 0, true));
+    assert(!player_app_build_disc_check_finish(app, &checked));
+    checked = read_blocked_disc(app, NULL);
+    assert(s_blocked_disc.reads == 2 && checked.preflight.passed);
+    assert(player_app_build_disc_check_finish(app, &checked));
+    app->defer_program_checks = false;
+#endif
     assert(player_app_build_package_preflight(app, 0, true));
     expect_file_bytes(elf, program[0], sizeof(program[0]));
     expect_file_bytes(prx, module[0], sizeof(module[0]));
@@ -62661,6 +62723,7 @@ static int run_player_state_test(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
         native_test_create_root("bc");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
+        test_each_dump_builds_from_its_own_copies();
         test_cancel_after_package_pass();
         test_download_cancel_question();
         test_build_outcome_is_shown_once_per_session();
