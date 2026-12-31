@@ -5716,6 +5716,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-THROUGHZ-001", "PSP-VFPU-RESERVED-001",
                 # The 2026-11-17 (UTC) acceptance-eligible safe-scalar (#2640, boot 221, XMB context)
                 # run of 86279e852.
+                "PSP-RTC-ZERO-001",
                 "PSP-SAFE-SCALAR-001",
                 # The 2026-12-08 hle-module-nostart (#3939, boot 302, XMB context) run of
                 # ef9efd3df.
@@ -26802,7 +26803,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-mpeg-rest", "PSP-MPEG-REST-001", "MEASURED"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
-            ("rtc-zero", "PSP-RTC-ZERO-001", "NOT_RUN"),
+            ("rtc-zero", "PSP-RTC-ZERO-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
