@@ -739,6 +739,8 @@ CASE_ID = 137
 # dialog, GE or radio call and no handler.
 else ifeq ($(CASE),safe-scalar)
 CASE_ID = 141
+else ifeq ($(CASE),rtc-zero)
+CASE_ID = 313
 # 200: #3908's partition placement cells (probe_kernel_semantics.c): where Low, High,
 # LowAligned and HighAligned blocks land in the user partition, and the refused alignments.
 else ifeq ($(CASE),partition-place)
@@ -1230,6 +1232,9 @@ OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports
 else ifeq ($(CASE),safe-scalar)
 TARGET = $(BUILD_DIR)/safe_scalar
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/kernel_library_tls_imports.o
+else ifeq ($(CASE),rtc-zero)
+TARGET = $(BUILD_DIR)/rtc_zero
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),null-code-registration)
 TARGET = $(BUILD_DIR)/null_code_registration
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1541,6 +1546,10 @@ endif
 # registry, GE, display, audio, power or UMD library, nothing from the bridge.
 ifneq ($(filter hle-thread-time-calls hle-thread-time-calls-sdk6,$(CASE)),)
 LIBS += -lpsprtc
+endif
+ifeq ($(CASE),rtc-zero)
+LIBS += -lpsprtc
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceRtc=0x27C4594C,0xE1C93E47,0x6FF40ACC,0x4B1B5E82,0x36075567
 endif
 ifeq ($(CASE),safe-scalar)
 LIBS += -lpsprtc

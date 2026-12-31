@@ -470,8 +470,8 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
    ([`DEBUGGING.md`](DEBUGGING.md#the-hle-lines-on-stderr)):
    - `HLE: unimplemented nid 0x<nid> (<name>)` means the game called an import with no handler; the
      next line names where to add one: the subsystem's own `src/rt/hle_<subsystem>.c`.
-   - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` is an unmodelled stop: a handler
-     met a case the runtime does not model. The run exits with code 7 and the player shows an
+   - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here` is an unmodelled stop: a handler
+     met a case the runtime does not model. An issue number can follow. The run exits with code 7 and the player shows an
      `unsupported-import-<name>` card. Model the case; never work around the stop.
    - `controlled refusal`, `compatibility exception` and `unverified` lines say how far to trust what
      ran; the exit summary lists them again.

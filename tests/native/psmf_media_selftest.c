@@ -2511,6 +2511,47 @@ static void test_psmf_contract_fragmentation_and_malformed_rejection(void) {
         CHECK(sr_hle_test_psmf_stream_contract(bytes + 2048u, size - 2048u, 1u,
                                                NULL, FIX_PICTURES),
               "a valid PSMF stream split byte-by-byte reaches its video AUs through the player demux");
+        /* #4937: a game that reads its movie file round and round feeds the file's header after the last pack. */
+        static const uint8_t program_end[4] = {0x00u, 0x00u, 0x01u, 0xB9u};
+        const uint32_t whole = size - 2048u;
+        const uint32_t stream = whole - (memcmp(bytes + size - 4u, program_end, 4u) == 0 ? 4u : 0u);  /* its movie has none */
+        uint8_t *round = (uint8_t *)malloc(2u * (size_t)size);
+        CHECK(round != NULL, "the repeated movie is allocated");
+        if (round) {
+            memcpy(round, bytes + 2048u, stream);
+            memcpy(round + stream, bytes, size);
+            CHECK(sr_hle_test_psmf_stream_contract(round, stream + 2048u, 1u, NULL, FIX_PICTURES),
+                  "the movie's header after its last pack is stepped over");
+            SrPsmfProducer *p = sr_psmf_producer_open_stream(0);
+            uint32_t pictures = 0;
+            for (uint32_t at = 0; p && at <= stream + size; at += 777u) {
+                const uint32_t left = stream + size - at;
+                sr_psmf_producer_feed_stream(p, round + at, left < 777u ? left : 777u, left <= 777u);
+                for (int again = 1; again;) {
+                    again = sr_psmf_producer_pump(p, 16) > 0;
+                    SrPsmfAu au;
+                    while (sr_psmf_producer_pop(p, SR_PSMF_AU_AUDIO, &au)) { sr_psmf_au_release(&au); again = 1; }
+                    while (sr_psmf_producer_pop(p, SR_PSMF_AU_VIDEO, &au)) { sr_psmf_au_release(&au); pictures++; again = 1; }
+                }
+            }
+            CHECK(p && !sr_psmf_producer_failed(p) && sr_psmf_producer_eof(p) && pictures == 2u * FIX_PICTURES,
+                  "the packs behind a repeated header are read on");
+            sr_psmf_producer_close(p);
+            CHECK(sr_hle_test_psmf_stream_contract(round + stream, 2047u, 1u, "psmf-header-truncated", 0u),
+                  "a header that is cut off is refused by name");
+            /* Apply the file reader's PSMF bounds to a repeated header (#4937). */
+            uint8_t bad[2052] = { 'P', 'S', 'M', 'F', [10] = 8, [2050] = 1, [2051] = 0xb9 };
+            CHECK(sr_hle_test_psmf_stream_contract(bad, sizeof bad, sizeof bad, "psmf-header-invalid", 0u),
+                  "a repeated header must declare a nonempty stream");
+            be32_at(bad + 12, 4u);
+            bad[0x81] = 120;  /* 0x82 + 120 descriptors exceeds 2048 bytes. */
+            CHECK(sr_hle_test_psmf_stream_contract(bad, sizeof bad, sizeof bad, "psmf-header-invalid", 0u),
+                  "the stream descriptors must fit in the repeated header");
+            be32_at(round + stream + 8u, 4096u);
+            CHECK(sr_hle_test_psmf_stream_contract(round + stream, 12u, 1u, "psmf-header-size", 0u),
+                  "a header of another size is refused by name");
+            free(round);
+        }
     }
     free(bytes);
 
@@ -2599,6 +2640,7 @@ static void test_mpeg_ycbcr_measured_contract(void) {
         YM_FULL = 0x08230000u,                       /* 480x272: 195968 bytes */
         YM_SMALL = 0x08260000u, YM_COPY = 0x08262000u, /* 64x32: 3200 bytes each */
         YM_DEST = 0x08270000u,                       /* 64x32 RGBA8888 */
+        YM_MANY = 0x08280000u,                       /* 40 of 64x32 */
     };
     const uint32_t full_size = 195968u, small_size = 3200u, dest_bytes = 64u * 32u * 4u;
     MEM_W32(YM_DESC, 0u);
@@ -2656,6 +2698,15 @@ static void test_mpeg_ycbcr_measured_contract(void) {
           "ycbcr: InitYCbCr refuses modes 0 and 4, an odd strip count (not measured), a size past "
           "the mode-1 limits and an unaligned buffer");
     CHECK(MEM_R32(YM_FULL + 16u) == YM_FULL + 0x80u, "ycbcr: a refused InitYCbCr writes nothing");
+    /* A movie player that decodes ahead sets up many buffers (#4937: at least 17). Each stays the game's own. */
+    int many = 1;
+    for (uint32_t i = 0; i < 40u; i++) {
+        const uint32_t buf = YM_MANY + i * small_size;
+        if (guest_mpeg_import(NID_INIT_YCBCR, YM_DESC, 1u, 64u, 32u, buf) != 0u || !ycbcr_find(YM_DESC, buf) ||
+            MEM_R32(buf + 16u) != buf + 0x80u) many = 0;
+    }
+    CHECK(many, "ycbcr: InitYCbCr sets up 40 buffers at once");
+    memset(SR_HOST(YM_MANY), 0, 40u * small_size);
 
     MEM_W32(YM_MODE, 0u);
     MEM_W32(YM_MODE + 4u, 3u);
@@ -9182,6 +9233,14 @@ static void test_mpeg_get_avc_au_refusals(void) {
     CHECK(mpeg_get_avc_au(GA_DESC, 0xfffffff0u, GA_AU, 0u) == SCE_MPEG_ERROR_INVALID_VALUE &&
               guest_bytes_are(GA_AU, 32u, 0xa5u),
           "mpeg-avc-au: a stream id never issued is refused and nothing is written");
+    /* The attribute word is optional, but one that can't be written refuses the call before the unit. */
+    uint32_t atrac = mpeg_regist_stream(GA_DESC, MPEG_ATRAC_STREAM, 0u);
+    static const uint32_t attributes[] = { GA_AU + 26u, SR_GUEST_RAM_END };
+    for (unsigned i = 0; i < 2u; i++)
+        CHECK(mpeg_get_avc_au(GA_DESC, avc, GA_AU, attributes[i]) == 0xffffffffu &&
+                  mpeg_get_atrac_au(GA_DESC, atrac, GA_AU, attributes[i]) == 0xffffffffu &&
+                  guest_bytes_are(GA_AU, 32u, 0xa5u),
+              "mpeg-avc-au: an attribute pointer that isn't four writable bytes is refused and nothing is written");
     CHECK(mpeg_unregist_stream(GA_DESC, avc) == 0u &&
               mpeg_get_avc_au(GA_DESC, avc, GA_AU, 0u) == SCE_MPEG_ERROR_NO_DATA,
           "mpeg-avc-au: an id this context unregistered is still answered, as ChangeGetAuMode answers it");
@@ -10614,6 +10673,8 @@ static uint32_t atrac_fuzz_rand(void) {
     return (uint32_t)((z ^ (z >> 31)) >> 32);
 }
 
+/* One draw to a statement: C leaves open which of two draws in one expression comes first, and a seed must give the
+ * same track with every compiler. */
 static uint32_t atrac_fuzz_pick(uint32_t low, uint32_t high) {
     return low + atrac_fuzz_rand() % (high - low + 1u);
 }
@@ -10763,7 +10824,8 @@ static void mutate_atrac_track(uint8_t *t, AtracFuzzTrack *track) {
     default: { /* bytes anywhere in the header region */
         uint32_t header = track->data_at + 8u;
         for (unsigned n = atrac_fuzz_pick(1u, 4u); n > 0u; n--) {
-            t[atrac_fuzz_rand() % header] = (uint8_t)atrac_fuzz_rand();
+            uint32_t at = atrac_fuzz_rand() % header;
+            t[at] = (uint8_t)atrac_fuzz_rand();
         }
         break;
     }
@@ -10878,8 +10940,9 @@ static int atrac_fuzz_drive(uint32_t id, uint32_t track_size, uint32_t buffer_si
                 uint32_t second = second_max > second_min ? atrac_fuzz_pick(second_min, second_max) : second_min;
                 (void)atrac_fuzz_call(NID_ATRAC_RESET_PLAY_POSITION, id, sample, first, second, 0u);
             } else {
-                (void)atrac_fuzz_call(NID_ATRAC_RESET_PLAY_POSITION, id, sample,
-                                      atrac_fuzz_rand() % 0x20000u, atrac_fuzz_rand() % 0x20000u, 0u);
+                uint32_t first = atrac_fuzz_rand() % 0x20000u;
+                uint32_t second = atrac_fuzz_rand() % 0x20000u;
+                (void)atrac_fuzz_call(NID_ATRAC_RESET_PLAY_POSITION, id, sample, first, second, 0u);
             }
             break;
         }
@@ -10888,8 +10951,9 @@ static int atrac_fuzz_drive(uint32_t id, uint32_t track_size, uint32_t buffer_si
             break;
         case 9: {
             uint32_t second = ATRAC_FUZZ_TRACK + atrac_fuzz_pick(0u, track_size);
-            (void)atrac_fuzz_call(NID_ATRAC_SET_SECOND_BUFFER, id, atrac_fuzz_rand() & 1u ? second : 0u,
-                                  atrac_fuzz_pick(0u, buffer_size), 0u, 0u);
+            if (atrac_fuzz_rand() & 1u) second = 0u;
+            uint32_t bytes = atrac_fuzz_pick(0u, buffer_size);
+            (void)atrac_fuzz_call(NID_ATRAC_SET_SECOND_BUFFER, id, second, bytes, 0u, 0u);
             break;
         }
         case 10:
@@ -10897,10 +10961,12 @@ static int atrac_fuzz_drive(uint32_t id, uint32_t track_size, uint32_t buffer_si
             (void)atrac_fuzz_call(NID_ATRAC_GET_BITRATE, id, w + 4u, 0u, 0u, 0u);
             (void)atrac_fuzz_call(NID_ATRAC_GET_MAX_SAMPLE, id, w + 8u, 0u, 0u, 0u);
             break;
-        default:
+        default: {
             /* Refill the fed track from the guest's side: the ring is guest memory. */
-            ((uint8_t *)SR_HOST(ATRAC_FUZZ_TRACK))[atrac_fuzz_rand() % buffer_size] = (uint8_t)atrac_fuzz_rand();
+            uint32_t at = atrac_fuzz_rand() % buffer_size;
+            ((uint8_t *)SR_HOST(ATRAC_FUZZ_TRACK))[at] = (uint8_t)atrac_fuzz_rand();
             break;
+        }
         }
         int32_t changed_at = 0;
         int words_intact = atrac_guard_intact(w, 32u, &changed_at);

@@ -2704,6 +2704,24 @@ One console is one data point; see §11. Nothing here closes issue #70
   - A callback that was deleted while it was registered, or whose thread has ended, can still be taken out once, with 0.
     Registering it again gives `0x80000100`. Whether another one can be registered before it is taken out wasn't asked.
   - A refused call leaves the callback and its waiting notifications as they were.
+- **PSP-3000 run of `ge-region` (2026-12-29 UTC)**: one PSP-3000, one launch on boot 505 in the game context, case 304 in
+  `tests/fixtures/psp_oracle/probe_ge_sample.c` at `66c2337765be`. It is complete and acceptance-eligible: 469 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-REGION-001` | `8888-512-0-0`, `565-512-0-0`, `8888-128-0-4`, `8888-128-8-0`, `8888-128-17-3`, `8888-128-18-0`, `8888-128-19-9`, `8888-256-0-4`, `8888-256-8-0`, `8888-256-17-3`, `8888-256-18-0`, `8888-256-19-9`, `8888-512-0-4`, `8888-512-8-0`, `8888-512-17-3`, `8888-512-18-0`, `8888-512-19-9`, `8888-64-18-3`, `8888-64-19-9`, `8888-128-66-16`, `8888-512-70-20`, `8888-512-131-33`, `8888-512-1-17`, `8888-192-19-9`, `8888-480-18-3`, `565-64-8-4`, `565-64-18-0`, `565-64-19-9`, `565-128-8-4`, `565-128-18-0`, `565-128-19-9`, `565-256-8-4`, `565-256-18-0`, `565-256-19-9`, `565-512-8-4`, `565-512-18-0`, `565-512-19-9`, `565-480-17-5`, `5551-64-18-3`, `5551-512-19-9`, `4444-64-18-3`, `4444-512-19-9`, `tri-8888-64-18-3`, `tri-8888-512-19-9`, `dot-8888-512-19-9`, `add-8888-64-18-3`, `add-8888-512-19-9`, `z512-8888-512-0-0`, `z512-565-512-0-0`, `z512-8888-512-19-9`, `z512-565-512-19-9`, `z512-8888-256-18-3`, `z256-565-256-8-4`, `z64-8888-64-18-3`, `c64-8888-64-18-3`, `c512-8888-512-19-9`, `t64-8888-64-18-3`, `t512-8888-512-19-9`, `ge-region-done` | lines, textures, primitives larger than the buffer; another console | MEASURED: 469 records and the done record, all PASS |
+
+  What it establishes (#5717), for a region that starts at (rx, ry), with L as rx rounded up to a multiple of 4:
+
+  - A pixel with x < rx or y < ry isn't drawn. Every other one lands ry rows further up and L columns further left.
+  - With an odd rx the four pixels of each group (x 0 to 3, 4 to 7 and so on) also swap their places: the first with the
+    fourth, the second with the third.
+  - A column below 0 wraps at 1,024: column -1 becomes column 1,023 of the same row. In a buffer 64 pixels wide that is
+    column 63, 15 rows further down.
+  - As a formula: `x' = ((rx odd ? x ^ 3 : x) - L) & 1023`, `y' = y - ry`, and the place is `y' * width + x'`.
+  - Depth moves the same way, by the width of its own buffer. A blend and the depth test read at the moved place.
+  - The rule is the same in 8888, 5650, 5551 and 4444, at widths 64 to 512, for sprites, triangles, points and clear mode.
 - **PSP-3000 runs of `ge-depth-views` (2026-12-28 UTC)**: one PSP-3000, two launches, on boot 457 in the XMB context and
   on boot 480 in the game context, case 294 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `32809c9d22d0`. The
   second is complete and acceptance-eligible: 68 records and the done record, all PASS. In the first the 7 cells that
@@ -2966,9 +2984,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
     the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
     tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
-    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells. Both renderers also draw
-    those lists directly. They apply the rule to 64x32 8888 colour draws without depth and keep wrapped writes
-    inside that buffer. Other layouts and depth are unmeasured. The runtime notes when it ignores REGION1.
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells. `ge.c` also draws those lists
+    directly. The Vulkan renderer leaves every draw under a start to it.
   - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
     outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
     interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
@@ -6641,7 +6658,7 @@ vfpu-prefix-rest-done
 
 ## Pending PSP-3000 measurement campaign
 
-The following fifty source-owned cases are in the PSP-3000 / 6.61 measurement
+The following source-owned cases are in the PSP-3000 / 6.61 measurement
 registry; the status column distinguishes measured, captured-only and pending evidence.
 Six were measured by the 2026-10-10 campaign on `f6ccfb33`; `ge-break-continue`
 was measured by its acceptance-eligible 2026-10-15 re-run on `c642039a` after two
@@ -6658,13 +6675,14 @@ built from `probe_hle_issues.c`, were observed from `da97b2c0` on 2026-10-24
 without a runner envelope, so they were not acceptance-eligible; `hle-intr-cells`
 was measured on 2026-10-29 from `77a1a5e3`, together with the new `intr-cause` (120), and
 `hle-issues-batch` on 2026-11-10 from `979c6a1dd`.
-These ten probes run as single launches outside the campaign queue
+These probes and `rtc-zero` (313) run as single launches outside the campaign queue
 (`CAMPAIGN_QUEUE_CASES`); the manifest distinguishes measured, captured and
 not-run states. Their parsers check record order, scalar fields and completion,
 not expected PSP values.
 
 | Case | Evidence id | Hardware status | Contract being measured |
 | --- | --- | --- | --- |
+| `rtc-zero` | `PSP-RTC-ZERO-001` | `NOT_RUN` | #6326, case 313. `sceRtcGetTime_t` for 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 at 12:34:56. The all-zero date also goes to Time64, GetTick, CheckValid and GetDosTime. pspautotests `tests/rtc/convert.expected` already records GetWin32FileTime for that date. |
 | `kernel-alarm` | `PSP-ALARM-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Alarm creation with a null handler and zero clock; alarm-table exhaustion capped at 1024 pending alarms; cancel after one-shot fire, repeat cancel, unknown UID; handler-return re-arm base; interrupt state and a bounded blocking call in an alarm handler. |
 | `thread-scheduler` | `PSP-THREAD-003` | `MEASURED` (2026-10-10, `f6ccfb33`) | Suspend UID 0 and self; resume UID 0; invalid ready-queue priority; ready-thread ordering after rotation; a timed wait expiring while its thread is suspended. |
 | `wait-outcomes` | `PSP-WAIT-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Semaphore and event-flag signal/cancel before the timeout deadline, followed by dispatch after that deadline. |
@@ -6710,7 +6728,7 @@ not expected PSP values.
 | `ge-exact-steps` | `PSP-GE-EXACT-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 446, game context, `3ed18538d26b`; 1,195 records and the done record, all PASS, acceptance-eligible) | #6099: how a colour and a texture in perspective step over a triangle and a line, where `ge-exact-rest` leaves it open: large ratios of w, coordinates outside 0 to 1, the corner the steps start from, other line directions, the rounding of 1/w. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-exact-prims` | `PSP-GE-EXACT-008` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 452, XMB context, `06475bfa4f91`; 991 records, all PASS, acceptance-eligible) | #5776, #6088, #6057, #3249: what a strip does that goes on after a light, material, fog, texture or shade change; which texels mirrored 2D pictures show; the pixels of lines at 45 degrees; lines and points in clear mode. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-depth-views` | `PSP-GE-DEPTHMAP-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 457, XMB context, with 7 SKIP, and boot 480, game context, `32809c9d22d0`; 68 records and the done record, all PASS, acceptance-eligible) | Where the GE keeps each depth value beside a 5650, 5551, 4444 and 8888 picture, and which bytes its texture unit, a picture address and a depth address reach through the views `0x04200000`, `0x04400000` and `0x04600000`. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
-| `ge-region` | `PSP-GE-REGION-001` | `NOT_RUN` | #5717: where a drawing region that does not start at 0 puts pixels and their depth, in the picture widths and formats that `PSP-GE-FAMILY-002` does not have, and what a blend and the depth test read there. Case 304, 58 cells; it draws only in the game context. No hardware result is claimed. |
+| `ge-region` | `PSP-GE-REGION-001` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 505, game context, `66c2337765be`; 469 records and the done record, all PASS, acceptance-eligible) | #5717: where a drawing region that does not start at 0 puts pixels and their depth, in the picture widths and formats that `PSP-GE-FAMILY-002` does not have, and what a blend and the depth test read there. Case 304, 58 cells; it draws only in the game context. A pixel left of or above the start isn't drawn. Every other one moves up by the start's y and left by its x rounded up to a multiple of 4; with an odd x the four pixels of a group also swap their places, and a column below 0 wraps at 1,024. Depth moves the same way in its own buffer. `ge.c` puts every pixel of the 58 pictures where the PSP put it. |
 | `ge-exact-filter` | `PSP-GE-EXACT-003` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-exact-target` | `PSP-GE-EXACT-004` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-exact-raster` | `PSP-GE-EXACT-005` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |

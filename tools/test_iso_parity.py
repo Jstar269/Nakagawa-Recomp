@@ -1608,7 +1608,7 @@ int main(int argc, char **argv) {
                 # The bring-up report keeps the refusal's name and the file it names.
                 self.assertEqual(
                     nk_cli._bringup_import_failure(refused.exception, {}),
-                    ("GUEST_MODULE_DISCOVERY_FAILED", [308], str(refused.exception)),
+                    ("GUEST_MODULE_DISCOVERY_FAILED", [], str(refused.exception)),
                 )
 
     def test_prx_images_totalling_twice_their_disc_file_are_still_declared(self) -> None:
@@ -2191,15 +2191,15 @@ int main(int argc, char **argv) {
             ["sdk.prx"],
         )
 
-    def test_nonexperimental_bringup_keeps_module_boundary_detail_and_issue(self) -> None:
+    def test_nonexperimental_bringup_keeps_module_boundary_detail_without_issue(self) -> None:
         failure, issues, detail = nk_cli._bringup_import_failure(
             nk_cli.PackageBuildError(
                 "DUPLICATE_DISC_MODULE_BASENAME: shared.prx occurs twice"
             ),
-            {"EXECUTABLE": {"issue_numbers": [308]}},
+            {"EXECUTABLE": {"issue_numbers": []}},
         )
         self.assertEqual(failure, "GUEST_MODULE_DISCOVERY_FAILED")
-        self.assertEqual(issues, [308])
+        self.assertEqual(issues, [])
         self.assertEqual(
             detail, "DUPLICATE_DISC_MODULE_BASENAME: shared.prx occurs twice"
         )
@@ -4201,7 +4201,8 @@ int main(int argc, char **argv) {
         """#5703: a very long data folder is one reason for the work folder; the files in it
         were written through a shorter name and are past the limit through the real one."""
         folder = self.temp_dir / ".build-package-abcd1234"
-        deep = "\\\\?\\" + str(folder.resolve()) + ("\\" + "d" * 100) * 3
+        # MSYS2's Python writes forward slashes, which Windows refuses behind this prefix.
+        deep = "\\\\?\\" + str(folder.resolve()).replace("/", "\\") + ("\\" + "d" * 100) * 3
         os.makedirs(deep)
         with open(deep + "\\chunk.o", "wb") as handle:
             handle.write(b"synthetic")
@@ -4609,10 +4610,10 @@ int main(int argc, char **argv) {
         )
         self.assertTrue(preflight["is_experimental"])
         by_code = {check["code"]: check for check in preflight["checks"]}
-        self.assertEqual(by_code["EXPERIMENTAL"]["issues"], [308])
+        self.assertEqual(by_code["EXPERIMENTAL"]["issues"], [])
         self.assertIn("Compatibility is unknown", by_code["EXPERIMENTAL"]["message"])
         self.assertEqual(by_code["RUNTIME_PACKAGE"]["status"], "MISSING")
-        self.assertEqual(by_code["RUNTIME_PACKAGE"]["issues"], [308])
+        self.assertEqual(by_code["RUNTIME_PACKAGE"]["issues"], [])
 
         python_root = self.temp_dir / "python-user-data"
         python_profile_path = write_experimental_profile(

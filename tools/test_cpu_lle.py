@@ -1347,7 +1347,7 @@ class IntcLleTests(unittest.TestCase):
                                 "static int sr_cpu_mtc0_safe_point(CpuState *s, uint32_t instr_pc)")
         delay = body.split("if (s->in_delay_slot != 0u) {", 1)[1].split("return -2;", 1)[0]
         self.assertIn("SR_FLOW_FATAL", delay)
-        self.assertIn("issue #325", delay)
+        self.assertIn("the delay-slot safe point is not modeled", delay)
         self.assertIn("sr_cpu_take_interrupt(s, instr_pc + 4u)", body)
 
     def test_generated_delivery_fixture_uses_the_lle_helpers(self):

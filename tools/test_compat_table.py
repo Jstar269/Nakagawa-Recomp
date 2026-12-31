@@ -100,10 +100,10 @@ class TierRuleTests(unittest.TestCase):
         self.assertEqual(summary["left_out"], {"not_built_yet": 2, "copies": 1})
         causes = {(row["tier"], row["cause"]): (row["discs"], row["issue"])
                   for row in summary["causes"]}
-        self.assertEqual(causes[(compat_table.NOT_BUILT, "COMPILE_FAILED")], (1, 1730))
-        self.assertEqual(causes[(compat_table.NO_FRAME, "UNSUPPORTED_IMPORT")], (1, 308))
+        self.assertEqual(causes[(compat_table.NOT_BUILT, "COMPILE_FAILED")], (1, None))
+        self.assertEqual(causes[(compat_table.NO_FRAME, "UNSUPPORTED_IMPORT")], (1, 6266))
         # A cause outside the failure-code taxonomy is never printed by name.
-        self.assertEqual(causes[(compat_table.DRAWS_FRAMES, compat_table.OTHER_CAUSE)], (1, 308))
+        self.assertEqual(causes[(compat_table.DRAWS_FRAMES, compat_table.OTHER_CAUSE)], (1, None))
         self.assertEqual(summary["settings"], [{"title_timeout_seconds": 2400,
                                                 "launch_timeout_seconds": 30,
                                                 "source_commit": COMMIT[:12], "decrypt": None,
@@ -944,7 +944,6 @@ class UnguardedTierRuleTests(unittest.TestCase):
         ])
         self.assertEqual([row["discs"] for row in summary["settings"]], [5, 1])
         self.assertEqual(summary["settings"][0]["title_timeout_seconds"], 2400)
-        # docs/COMPATIBILITY.md ties the unsupported-instruction stops to #326.
         issues = {row["cause"]: row["issue"] for row in summary["causes"]}
         self.assertEqual(issues["UNSUPPORTED_INSTRUCTION"], 326)
 
@@ -968,19 +967,21 @@ class UnguardedRenderTests(unittest.TestCase):
                 self.assertEqual(line.count("|"), group[0].count("|"), line)
 
     def test_each_cause_row_links_its_issue_and_the_block_is_closed_by_a_blank_line(self) -> None:
-        """The issue column is a link, the rows for no cause and an unlisted one say so in
-        words, and the block ends with its marker after a blank line."""
+        """The issue column is a link or, for a cause without an issue of its own, "none"; the
+        rows for no cause and an unlisted one say so in words, and the block ends with its
+        marker after a blank line."""
         block = self.render(SAMPLE)
         self.assertIn("[#326](https://github.com/Jstar269/nakagawa-recomp/issues/326)",
                       self.render(manifest([record("TEST75001", "Link Probe", "BUILD_FAILED",
                                                    failure="UNSUPPORTED_INSTRUCTION")])))
-        self.assertIn("| `COMPILE_FAILED` | 1 | [#1730](https://github.com/Jstar269/"
-                      "nakagawa-recomp/issues/1730) |", block)
+        self.assertIn("| `UNSUPPORTED_IMPORT` | 1 | [#6266](https://github.com/Jstar269/"
+                      "nakagawa-recomp/issues/6266) |", block)
+        self.assertIn("| `COMPILE_FAILED` | 1 | none |", block)
         self.assertTrue(block.startswith(compat_table.DOC_BEGIN + "\n"))
         self.assertTrue(block.endswith(f"\n\n{compat_table.DOC_END}\n"))
         clean = self.render(manifest([record("TEST75002", "Clean Probe", "BUILT", frames=1)]))
-        self.assertIn("| Draws frames | none named | 1 | [#308]", clean)
-        self.assertIn("| Draws frames | other | 1 | [#308]", self.render(manifest([
+        self.assertIn("| Draws frames | none named | 1 | none |", clean)
+        self.assertIn("| Draws frames | other | 1 | none |", self.render(manifest([
             record("TEST75003", "Other Probe", "BUILT", frames=1, failure="NOT_A_FAILURE_CODE")])))
 
     def test_the_datafile_and_copy_sentences_follow_the_counts(self) -> None:

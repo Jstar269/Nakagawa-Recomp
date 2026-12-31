@@ -2466,6 +2466,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_NpDrmClearLicenseeKey": {
         "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_npdrm_licensee_key",
+            "tests/native/hle_thread_selftest.c:test_npdrm_edata_setup",
+        ],
         "limitation": "forgets the recorded key and returns 0; not hardware measured",
     },
     # sceMpegAvcDecodeDetail, and the ATRAC3+ access units a guest PSMF player decodes through
@@ -4087,7 +4091,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-time-1969, rtc-time-1601, rtc-time-2106-past, rtc-time-9999 and the seven one-field-out-of-range cells, rtc-time-month-0 to rtc-time-second-60)",
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117",
         ],
-        "limitation": "converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert",
+        "limitation": "converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; the all-zero date alone returns 0 and writes 0x7e0209ed (PPSSPP-derived, not PSP-measured); every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert",
     },
     "h_RtcSetTime_t": {
         "status": "partial",
@@ -5460,6 +5464,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # overlap behaviour is unmeasured, and bad spans are refused through the runtime's out-of-range path.
     "h_Memcpy": {
         "status": "partial",
+        "evidence": ["tests/native/hle_thread_selftest.c:test_bulk_guest_span_atomicity"],
         "limitation": "copies with memmove semantics for overlapping spans, which the PSP's memcpy does not promise and whose overlap behaviour is unmeasured; bad guest spans are refused through the runtime's out-of-range path, not a PSP error code",
     },
     # ---- #341 Route-A batch 11: measured getters, GE sync, UMD state, thread waits ----
@@ -6874,14 +6879,10 @@ HANDLER_LIMITATIONS = {
 }
 
 #: Partial or compatibility handlers whose status predates the rule that every such
-#: status cites evidence (#341). The list may only shrink: `validate_meta` rejects a
-#: partial/compatibility handler with no `evidence` that is not named here, and rejects
-#: an entry here that has since gained evidence or left those statuses. Graduating one
-#: means adding its evidence and deleting its line.
-PARTIAL_WITHOUT_EVIDENCE = frozenset({
-    "h_Memcpy",
-    "h_NpDrmClearLicenseeKey",
-})
+#: status cites evidence (#341). None is left: every one names its sources (#2807).
+#: `validate_meta` refuses a partial or compatibility handler with no `evidence` that is
+#: not named here, and an entry here that has evidence or left those statuses.
+PARTIAL_WITHOUT_EVIDENCE: frozenset[str] = frozenset()
 
 # Alias-consistency rules: every static registration whose *registered name*
 # starts with `name_prefix` must route to `required_handler`. This is how the

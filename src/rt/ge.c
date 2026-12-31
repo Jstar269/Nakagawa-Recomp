@@ -1313,7 +1313,7 @@ static uint32_t encode_float24(float value) {
 /* The drawing region's end (REGION2) bounds what is drawn as the scissor's does: cell rg-end of
  * PSP-GE-FAMILY-001 (#5717, PSP-3000). ge.scis_x2 and scis_y2 hold the nearer of the two ends, so
  * both renderers stop there; the ends as the list wrote them are kept here. Until a list writes
- * REGION2 only the scissor bounds. REGION1 also moves the destination (ge_region_column). */
+ * REGION2 only the scissor bounds. REGION1 also moves the destination (region_move). */
 #define GE_REGION_END_NONE 0xFFFFFu
 static uint32_t s_scissor_end, s_region_end = GE_REGION_END_NONE;
 
@@ -1778,13 +1778,13 @@ static inline int raster_columns(void);
  * read and written in guest VRAM, at the address the same rule gives (ge_zbuf_guest_address),
  * through the guest accessors so the coherence hooks and the GE capture see it as they see a
  * colour pixel. Every index formed is in range of s_zbuf: zbuf_write_px and ztest_compare_px
- * take x below 512 and y below 272 (raster_columns, the 272-row clamp) at a stride of at most 512
- * (ge_zbuf_layout_valid refuses a wider one), so y * zbw + x is at most 271 * 512 + 511, and
+ * take x below 1024 (region_move; else below 512, raster_columns) and y below 272 at a stride of at
+ * most 512 (ge_zbuf_layout_valid refuses a wider one), so y * zbw + x is at most 271 * 512 + 1023, and
  * s_zbuf itself is indexed only below rows * zbw. */
 static int zbuf_past_block_address(uint32_t idx, uint32_t *addr) {
     static int reported;
-    if (idx < 272u * 512u) {
-        /* s_zbuf_guest_base lies in VRAM and 2 * idx is below 0x44000: no overflow. */
+    if (idx < 273u * 512u) {
+        /* s_zbuf_guest_base lies in VRAM and 2 * idx is below 0x44400: no overflow. */
         const uint32_t a = ge_zbuf_guest_address(idx, 0u, s_zbuf_guest_base, s_zbuf_guest_stride);
         if (a >= SR_VRAM_CPU_BASE && a <= SR_VRAM_CPU_BASE + 0x00200000u - 2u) {
             *addr = a;
@@ -1815,7 +1815,7 @@ static __attribute__((noinline)) int zbuf_past_block_load(uint32_t idx, uint16_t
 /* A depth write of pixel (x, y) to the current surface (prepared by the caller). */
 static inline void zbuf_write_px(int x, int y, uint16_t z) {
     const uint32_t stride = zbuf_stride();
-    const uint32_t cols = s_raster_mutant == GE_RASTER_MUTANT_DEPTH_STOPS_AT_ZBW ? stride : 512u;
+    const uint32_t cols = s_raster_mutant == GE_RASTER_MUTANT_DEPTH_STOPS_AT_ZBW ? stride : 1024u;
     if ((uint32_t)x >= cols || (uint32_t)y >= 272u || stride > 512u) return;
     const uint32_t idx = (uint32_t)y * stride + (uint32_t)x;
     if (__builtin_expect(idx < s_zbuf_guest_rows * stride, 1)) {
@@ -3784,10 +3784,12 @@ static inline void ge_blend_rgb(int *r, int *g, int *b, int src_a, int dr, int d
  * draw the same way: column x of row y is guest address (y * stride + x), so a column past the
  * stride would land in the next row, or past the buffer's last row, and never in the target
  * the draw was given (#2193). The Vulkan backend clamps its scissor to the same columns
- * (build_state). Stopping at the stride, at any width, is unmeasured on a PSP. */
+ * (build_state). A PSP does not stop there: a column past the stride is drawn, in the next row
+ * (PSP-GE-RASTER-002). Under a region start, which moves a picture to other columns, neither does
+ * this rasteriser (region_move). */
 static inline int raster_columns(void) {
     const uint32_t stride = ge.fbw ? ge.fbw : 512u;
-    return stride < 512u ? (int)stride : 512;
+    return ge.region_start ? 1024 : stride < 512u ? (int)stride : 512;
 }
 
 static int pixel_in_bounds(int x, int y) {
@@ -3814,24 +3816,27 @@ static void pixel_bounds_rect(int *x0, int *y0, int *x1, int *y1) {
     }
     *y0 = ge.scis_y1 > 0 ? ge.scis_y1 : 0;
     *y1 = ge.scis_y2 < 271 ? ge.scis_y2 : 271;
-    if (!s_wing) ge_region_clip(ge_region_start(&ge), x0, y0);
 }
 
 /* Sprite pixels whose colour was computed (selftest only: the scissor clamp of #3407). */
 static uint64_t s_sprite_shaded_px;
 uint64_t ge_sprite_selftest_shaded_pixels(void) { return s_sprite_shaded_px; }
 
+/* A drawing region that does not start at 0 (REGION1, #5717; PSP-GE-REGION-001). Nothing is drawn above or left of
+ * its start. Every other pixel, and its depth, lands as many rows further up and columns further left, the columns
+ * rounded up to a multiple of 4; an odd start also mirrors each group of four. A column left of 0 becomes 1023 and
+ * down: the pixel's place is still its row times the buffer's width plus the column, so it lies in a later row. */
+static int region_move(int *x, int *y) {
+    const int sx = (int)(ge.region_start & 1023u), sy = (int)(ge.region_start >> 10);
+    if (*x < sx || *y < sy) return 0;
+    *x = ((*x ^ (sx & 1 ? 3 : 0)) - ((sx + 3) & ~3)) & 1023;
+    *y -= sy;
+    return 1;
+}
+
 /* Test coverage in drawing coordinates before moving the destination. */
 static int drawing_pixel(int *x, int *y) {
-    if (!pixel_in_bounds(*x, *y)) return 0;
-    if (!ge.region_start || s_wing) return 1;
-    const uint32_t start = ge_region_start(&ge);
-    if (!start) return 1;
-    if (*x < (int)(start & 1023u) || *y < (int)(start >> 10)) return 0;
-    int dy;
-    *x = ge_region_column(start, *x, &dy);
-    *y += dy;
-    return *y < 32;
+    return pixel_in_bounds(*x, *y) && (!ge.region_start || region_move(x, y));
 }
 
 static uint32_t read_fb_raw(int x, int y) {
@@ -4248,12 +4253,12 @@ static void put_px_rgba(int x, int y, int r, int g, int b, int a) {
 
 /* PSP-GE-EXACT-008 (#3249). Clear skips the fragment tests, but keeps the scissor and pixel masks. */
 static void clear_px(int x, int y, float z, int r, int g, int b, int a) {
-    if (!pixel_in_bounds(x, y)) return;
+    if (!drawing_pixel(&x, &y)) return;
     if (ge.clear_mode & 0x400) {
         if (s_wing) s_wing->depth[WING_PX(x, y)] = clamp_z(z);
         else zbuf_write_px(x, y, clamp_z(z));
     }
-    if (ge.clear_mode & 0x300) put_px_rgba(x, y, r, g, b, a);
+    if (ge.clear_mode & 0x300) compose_px_rgba(x, y, r, g, b, a, a);
 }
 
 /* Ordered PSP stencil/depth commit. Alpha/color tests and fog have already run in shade(). */
@@ -6191,12 +6196,12 @@ static void vertex_cache_begin_draw(int repeats) {
 #if SR_GE_VERTEX_CACHE_MUTANT != 4
     /* The software rasterizer writes the colour target during the draw (ge_fb_store); in
      * RAM it may overlap the vertices, which are cached only in plain RAM. A target in the
-     * VRAM window must also end below main RAM: pixels reach (271 * stride +
-     * raster_columns() - 1) (pixel_in_bounds: column 511 at most), and a garbage width could
-     * carry the last rows to SR_RAM_BASE. */
+     * VRAM window must also end below main RAM: pixels reach column 1023 of row 271 at most
+     * (pixel_in_bounds, region_move), and a garbage width could carry the last rows to
+     * SR_RAM_BASE. */
     uint32_t fb = ge_fb_addr();
     uint64_t stride = ge.fbw ? ge.fbw : 512u;
-    uint64_t fb_end = (uint64_t)fb + (271u * stride + (uint64_t)raster_columns()) * ((ge.fbfmt & 3) == 3 ? 4u : 2u);
+    uint64_t fb_end = (uint64_t)fb + (271u * stride + 1024u) * ((ge.fbfmt & 3) == 3 ? 4u : 2u);
 #if SR_GE_VERTEX_CACHE_MUTANT == 5
     fb_end = SR_RAM_BASE;
 #endif
@@ -6880,9 +6885,9 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &ya, &yb, &v_top, &v_bottom);
 
     if (ge.clear) {
-        const uint32_t start = wing ? 0u : ge_region_start(&ge);   /* each pixel moves (drawing_pixel) */
+        const int moved = ge.region_start != 0u;   /* each pixel moves (region_move) */
         /* Clear-mode: bit 10 clears depth (to the sprite's z), bits 8/9 colour/alpha. */
-        if (ge.clear_mode & 0x400)
+        if ((ge.clear_mode & 0x400) && !moved)
             zbuf_fill_rect(xa, ya, xb - 1, yb - 1, (uint16_t)p1->z);
         who_init();
         if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
@@ -6891,23 +6896,25 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
                     s_ge_frame, ge.clear_mode, p1->z, xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
         }
         int wc = (ge.clear_mode & 0x100) != 0, wa = (ge.clear_mode & 0x200) != 0;
-        if (!wc && !wa) return;
+        if (!wc && !wa && !moved) return;
         /* Clear mode still dithers and still honours the pixel masks (PSP-GE-RASTER-001
          * clr-ca-dth565, clr-ca-dth8888, clr-ca-msk); only an unmasked, undithered full
          * clear writes one constant value. */
-        if (!start && wc && wa && !ge.dither_enable && fb_write_mask_native() == 0u) {
+        if (!moved && wc && wa && !ge.dither_enable && fb_write_mask_native() == 0u) {
             fill_rect_clear_fast(xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
             return;
         }
-        if (!start && wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
+        if (!moved && wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
             fill_rect_clear_rgb8888(xa, ya, xb, yb, p1))
             return;
         int cx0, cy0, cx1, cy1;
         pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
         int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
         int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
-        for (int y=cya; y<cyb; y++) for (int x=cxa; x<cxb; x++)
-            put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
+        for (int y=cya; y<cyb; y++) for (int x=cxa; x<cxb; x++) {
+            if (moved) clear_px(x, y, p1->z, p1->r, p1->g, p1->b, p1->a);
+            else put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
+        }
         return;
     }
 
@@ -7000,9 +7007,10 @@ static GeWideSlot *wide_slot_for(uint32_t fb) {
 
 /* The canvas the current draw may reach: Fill is on, the target is a display framebuffer,
  * and the guest scissor spans the screen's width. A narrower scissor is a viewport or a UI
- * clip, and what lies outside it is not the scene's. */
+ * clip, and what lies outside it is not the scene's. A region start moves the picture, but not
+ * the canvas. */
 static GeWideSlot *wide_target(void) {
-    if (ge.scis_x1 > 0 || ge.scis_x2 < 479) return NULL;
+    if (ge.scis_x1 > 0 || ge.scis_x2 < 479 || ge.region_start) return NULL;
     return wide_slot_for(ge_fb_addr());
 }
 
@@ -10960,12 +10968,6 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_ge_command[cmd] = data;
         g_ge_list_commands++;
         if (s_cpu_profile) s_cpu_profile_stats.commands++;
-        if (ge.region_start && (cmd == GE_PRIM || cmd == GE_BEZIER || cmd == GE_SPLINE || cmd == GE_VAP) &&
-            !ge_region_start(&ge)) {
-            static int noted;
-            if (!noted) fprintf(stderr, "GE: REGION1 ignored outside 64x32 8888 colour draws without depth (#5717)\n");
-            noted = 1;
-        }
         sig=sig*1000003ul+op;
         switch (cmd) {
             case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */

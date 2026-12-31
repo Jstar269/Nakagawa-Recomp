@@ -53,6 +53,10 @@ UI_SHADERS = (
 # glslc -D defines of an embedding, by embedded path; the manifest records them on its entry.
 # psp_frag_rmw.inc is psp.frag's ordered destination-read variant (#2109).
 DEFINES: dict[Path, tuple[str, ...]] = {Path("psp_frag_rmw.inc"): ("SR_DST_INTERLOCK",)}
+# glslc options of an embedding beyond the target environment, recorded the same way. The variant is
+# optimised because NVIDIA's compiler (driver 621.47) now and then crashes while it builds the one
+# glslc writes without -O (#6291).
+OPTIONS: dict[Path, tuple[str, ...]] = {Path("psp_frag_rmw.inc"): ("-O",)}
 WORD_RE = re.compile(r"0x([0-9a-fA-F]{8})")
 
 
@@ -85,11 +89,12 @@ def glslc_version(glslc: str) -> str:
 
 
 def compile_shader(
-    glslc: str, source: Path, output: Path, gpu_dir: Path, defines: tuple[str, ...] = ()
+    glslc: str, source: Path, output: Path, gpu_dir: Path, defines: tuple[str, ...] = (),
+    options: tuple[str, ...] = ()
 ) -> bytes:
     relative_source = source.relative_to(gpu_dir)
     subprocess.run(
-        [glslc, f"--target-env={TARGET_ENV}", *(f"-D{d}" for d in defines),
+        [glslc, f"--target-env={TARGET_ENV}", *options, *(f"-D{d}" for d in defines),
          str(relative_source), "-o", str(output)],
         cwd=gpu_dir,
         check=True,
@@ -186,7 +191,9 @@ def regenerate(
         for stage, source_rel, embedded_rel in shaders:
             source = gpu_dir / source_rel
             defines = DEFINES.get(embedded_rel, ())
-            spirv = compile_shader(glslc, source, temp / f"{source.stem}.{stage}.spv", gpu_dir, defines)
+            options = OPTIONS.get(embedded_rel, ())
+            spirv = compile_shader(
+                glslc, source, temp / f"{source.stem}.{stage}.spv", gpu_dir, defines, options)
             embedded = format_embedding(spirv).encode("ascii")
             entries.append(
                 {
@@ -201,6 +208,8 @@ def regenerate(
             )
             if defines:
                 entries[-1]["defines"] = list(defines)
+            if options:
+                entries[-1]["options"] = list(options)
             staged.append((gpu_dir / embedded_rel, embedded))
 
     manifest = {
@@ -296,6 +305,8 @@ def verify_glslc(
             continue
         if tuple(entry.get("defines", ())) != DEFINES.get(Path(entry.get("embedded", "")), ()):
             errors.append(f"{entry.get('embedded', '?')}: recorded defines differ from the build contract")
+        if entry.get("options", []) != list(OPTIONS.get(Path(entry.get("embedded", "")), ())):
+            errors.append(f"{entry.get('embedded', '?')}: recorded options differ from the build contract")
         checks = (
             ("source SHA-256", sha256(source_data), entry.get("source_sha256")),
             ("embedded SHA-256", sha256(embedded_data), entry.get("embedded_sha256")),
@@ -333,7 +344,7 @@ def verify_glslc(
                 rebuilt = compile_shader(
                     glslc, gpu_dir / source_rel,
                     temp / f"{source_rel.stem}.{stage}.spv", gpu_dir,
-                    DEFINES.get(embedded_rel, ())
+                    DEFINES.get(embedded_rel, ()), OPTIONS.get(embedded_rel, ())
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 errors.append(f"{stage}: reproducibility compile failed: {exc}")

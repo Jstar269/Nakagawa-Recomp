@@ -566,7 +566,7 @@ static int atrac_no_frame_size(const Atrac *a) {
     if (a->bytesPerFrame != 0u) return 0;
     (void)hle_unmodelled_stop(hle_import_name(sr_last_nid), "ID %u: the track has no frame size "
                               "(no fmt chunk, or no track), so its frame arithmetic is not "
-                              "defined (#322)", (unsigned)(a - s_atrac));
+                              "defined", (unsigned)(a - s_atrac));
     return 1;
 }
 static uint32_t atrac_remaining_frames(const Atrac *a) {
@@ -1299,7 +1299,7 @@ static int atrac_ctx_pull(Atrac *a, uint32_t id) {
     if (state != held) {
         (void)hle_unmodelled_stop(hle_import_name(sr_last_nid), "ID %u: the context's state is "
                                   "0x%x where the runtime holds 0x%x; honouring a state the game "
-                                  "writes is unmeasured (#322)", id, state, held);
+                                  "writes is unmeasured", id, state, held);
         return 0;
     }
     const int loops = (int)MEM_R32(info + ATRAC_CTX_LOOP_NUM);
@@ -1347,7 +1347,7 @@ static uint32_t h_AtracGetContextAddress(CpuState *s) {
             if (!table)
                 return hle_unmodelled_stop(hle_import_name(sr_last_nid), "ATRAC_CONTEXT_NO_MEMORY: "
                                            "ID %u: the user partition cannot hold the 0x%x bytes "
-                                           "of ATRAC contexts (#322)", id, 8u * ATRAC_CTX_SIZE);
+                                           "of ATRAC contexts", id, 8u * ATRAC_CTX_SIZE);
             s_atrac_ctx_uid = uid;
             for (uint32_t i = 0; i < 8u; i++) {
                 s_atrac[i].ctxAddr = 0u;
@@ -1490,7 +1490,7 @@ static uint32_t atrac_aa3_refusal(uint32_t buf, uint32_t readSize, uint32_t bufS
     fprintf(stderr,
             "ATRAC_AA3_UNSUPPORTED: %s buf=0x%08x readSize=%u bufSize=%u fileSize=%u "
             "codec byte %u: the OMA/AA3 container is not modelled; refused with "
-            "ATRAC_ERROR_UNKNOWN_FORMAT (#1379).\n",
+            "ATRAC_ERROR_UNKNOWN_FORMAT.\n",
             call, buf, readSize, bufSize, fileSize, codec);
     return ATRAC_ERROR_UNKNOWN_FORMAT;
 }
@@ -1802,7 +1802,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
         if (!a->dataOverrun && !a->riffTooSmall && !atrac_missing_frame_can_refill(a)) {
             return hle_unmodelled_stop(hle_import_name(sr_last_nid),
                                        "ATRAC3PLUS_FRAME_NOT_REFILLABLE: ID %u cannot supply "
-                                       "a complete next frame in buffer state %d (#2875)",
+                                       "a complete next frame in buffer state %d",
                                        (unsigned)(a - s_atrac), a->bufferState);
         }
         /* Derived-translated, PPSSPP-derived, not PSP-measured (#2875).
@@ -3190,7 +3190,7 @@ static uint32_t h_Mp3LowLevelDecode(CpuState *s) {
         return hle_unmodelled_stop(hle_import_name(sr_last_nid),
                                    "handle 0x%x: the %d-byte frame at window offset %u runs past "
                                    "the 4096-byte window; the reference decodes it truncated, "
-                                   "which is not modelled (#2640)",
+                                   "which is not modelled",
                                    handle, h.frame_bytes, skipped);
     } else {
         int took = 0, samples = 0;

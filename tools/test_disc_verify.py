@@ -392,6 +392,38 @@ class BringupLibraryTests(unittest.TestCase):
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "--iso-path"):
             self.nk_cli._load_library_entry(self.root, "TEST70001", self.root / "other.iso")
 
+    def test_staging_and_checking_a_moved_disc_leave_one_card(self) -> None:
+        self.write("old.iso", RETAIL)
+        (self.root / "old.iso").rename(self.root / "new.iso")
+        library = self.root / "library.json"
+        old, = self.games()
+        old.update(last_played="yesterday", prepared_root="old", extracted_asset_count=9)
+        facts = dict(prepared_root="new", assets_staged=True, extracted_asset_count=4,
+                     extracted_audio_count=0, extracted_visual_count=2, extracted_layout_count=1)
+        staged = dict(disc_id="TEST70001", iso_path=str(self.root / "new.iso"), **facts)
+        for records in ([old, staged], [staged, old], [staged]):
+            with self.subTest(records=records):
+                library.write_text(json.dumps({"schema_version": 1, "games": records}), encoding="utf-8")
+                self.write("new.iso", None)
+                game = self.nk_cli._load_library_entry(self.root, "TEST70001")
+                self.assertEqual(game["content_sha1"], digest(RETAIL).sha1)
+                self.assertEqual(game["iso_path"], staged["iso_path"])
+                self.assertEqual({key: game.get(key) for key in facts}, facts)
+                if old in records:
+                    self.assertEqual(game["last_played"], "yesterday")
+
+    def test_a_move_keeps_other_images_and_unknown_files(self) -> None:
+        self.write("old.iso", RETAIL)
+        self.write("translation.iso", MODIFIED)
+        (self.root / "old.iso").unlink()
+        self.write("other.iso", OTHER, hashed=False)
+        self.write("gone.iso", None, hashed=False)
+        self.write("new.iso", RETAIL, hashed=False)
+        self.write("new.iso", None)
+        self.assertEqual(len(self.games()), 4)
+        self.assertEqual(set(self.by_file()), {"new.iso", "translation.iso", "other.iso", "gone.iso"})
+        self.assertEqual(self.by_file()["translation.iso"]["content_sha1"], digest(MODIFIED).sha1)
+
     def test_a_bring_up_of_the_same_image_keeps_the_players_fields(self) -> None:
         """The player's prepare state belongs to the image; a bring-up write of the same
         image keeps it, and one of other bytes in the same file starts the record again."""

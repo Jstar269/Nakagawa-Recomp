@@ -19,7 +19,6 @@ import java.io.FileNotFoundException;
 
 /** The test APK owns the export and the grant. The launcher has neither until the user picks it. */
 public final class ExportProvider extends DocumentsProvider {
-    static final String AUTHORITY = "io.github.jstar269.nakagawa.test.exports";
     static final String TITLE = "Nakagawa exports";
     private static final String[] DOCUMENT = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE};
@@ -72,7 +71,7 @@ public final class ExportProvider extends DocumentsProvider {
 
     @Override public Bundle call(String method, String arg, Bundle extras) {
         if (!"revoke".equals(method)) return super.call(method, arg, extras);
-        getContext().revokeUriPermission(DocumentsContract.buildDocumentUri(AUTHORITY, "game"),
+        getContext().revokeUriPermission(DocumentsContract.buildDocumentUri(getContext().getPackageName() + ".exports", "game"),
                 Intent.FLAG_GRANT_READ_URI_PERMISSION);
         return Bundle.EMPTY;
     }

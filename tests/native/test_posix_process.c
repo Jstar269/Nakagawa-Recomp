@@ -1738,7 +1738,8 @@ int main(int argc, char **argv) {
 
     bool grandchild_dead = false;
     for (int i = 0; i < 200; i++) {
-        if (kill(grandchild_pid, 0) != 0 && errno == ESRCH) {
+        /* In a container whose first process doesn't clear up, the dead one still answers kill. */
+        if (stop_process_ended(grandchild_pid)) {
             grandchild_dead = true;
             break;
         }

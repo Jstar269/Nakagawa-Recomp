@@ -2447,6 +2447,7 @@ class LiveManifestTests(unittest.TestCase):
         "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
                                     "0x%08x (0x%08x, not PSP-measured)",
         "h_RtcGetDosTime": "PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year outside 1980-2107",
+        "h_RtcGetTime_t": "PPSSPP-derived, not PSP-measured: sceRtcGetTime_t with the all-zero date",
         "h_RtcParseDateTime": "PPSSPP-derived, not PSP-measured: sceRtcParseDateTime with a fraction, an RFC 2822 "
                               "time zone or a first word that is no weekday",
         "h_HtmlViewerInit": "PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "
@@ -3604,7 +3605,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-EXACT-008", "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
                 "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-PIXEL-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
-                "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
+                "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-REGION-001", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001", "PSP-GE-SIGNAL-002",
                 "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001",
                 "PSP-GE-TIME-001", "PSP-GE-TIME-002", "PSP-GE-TIME-004", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",

@@ -112,26 +112,6 @@ typedef struct {
     uint32_t region_start;                   /* REGION1, before the destination shift */
 } GeState;
 
-/* PSP-GE-FAMILY-002 measured colour draws into a 64x32 8888 target. */
-static inline uint32_t ge_region_start(const GeState *g) {
-    if (!g->region_start || g->fbw != 64 || g->fbfmt != 3 || g->scis_y2 >= 32) return 0;
-    if (g->clear ? (g->clear_mode & 0x400u) != 0 : g->ztest_enable) return 0;
-    return g->region_start;
-}
-
-static inline void ge_region_clip(uint32_t start, int *x, int *y) {
-    if (*x < (int)(start & 1023u)) *x = (int)(start & 1023u);
-    if (*y < (int)(start >> 10)) *y = (int)(start >> 10);
-}
-
-/* After clipping against the start, mirror groups of four for odd starts. The partial
- * group wraps to the right edge 15 rows down. Keep writes inside the measured target. */
-static inline int ge_region_column(uint32_t start, int x, int *dy) {
-    const int sx = (int)(start & 1023u), left = (sx + 3) & ~3;
-    *dy = -(int)(start >> 10) + (x < left ? 15 : 0);
-    return ((x ^ (sx & 1 ? 3 : 0)) - left) & 63;
-}
-
 /* Mip levels are sampled (#1373) when TEXFILTER's minification field names a mipmap filter
  * (bit 2: GU_{NEAREST,LINEAR}_MIPMAP_{NEAREST,LINEAR}) and TEXMODE's highest level is above
  * 0, in every TEXLEVEL mode: automatic (0), constant (1), slope (2), and the unused mode 3,
@@ -671,7 +651,7 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
  * can use the same planes as transform mode. ge_tri_grid starts at the left end
  * of its horizontal edge and ge_uvq cuts each step towards zero. */
 static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
-    if ((g->tex_filter & 0x101u) || ge_tex_mip_active(g) || ge_region_start(g)) return 0;
+    if ((g->tex_filter & 0x101u) || ge_tex_mip_active(g)) return 0;
     const GeVtx *v[] = { a, b, c };
     int horizontal = 0, vertical = 0;
     for (int i = 0; i < 3; i++) {

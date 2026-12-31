@@ -32,7 +32,7 @@ import publication_policy
 import publish_audit
 import nk_cli
 import title_codegen_plan
-from nk_core import decrypt_tool, disc_expand_tool, package_cache, plain_names
+from nk_core import decrypt_tool, disc_expand_tool, package_cache
 from nk_doctor_checks import check_runtime_package_cache
 from nk_doctor_core import Report
 from makefile_text import read_makefile  # noqa: E402
@@ -55,7 +55,7 @@ def _per_module_import_rows(module_count: int, nid_count: int,
             "name": name,
             "classification": "missing",
             "status": "in the works",
-            "tracking_issue": 308,
+            "tracking_issue": None,
         }
         for module in range(module_count)
         for nid in range(0x200000, 0x200000 + nid_count)
@@ -1391,7 +1391,7 @@ class PackageCacheTests(unittest.TestCase):
                                             "status", "tracking_issue")},
             {"boundary": "PSP import main:0x00200000", "library": "main", "nid": "0x00200000",
              "name": "sceSyntheticName", "classification": "controlled_unsupported",
-             "status": "in the works", "tracking_issue": 308},
+             "status": "in the works", "tracking_issue": None},
         )
         self.assertEqual(
             [(row["classification"], row["module_count"]) for row in listed[:2]],
@@ -3307,7 +3307,7 @@ class PackageCacheTests(unittest.TestCase):
 
         # The launcher and the planner agree on the paths that Make can build in.
         suits = source.split("static bool package_folder_suits_make(", 1)[1].split("\n}\n", 1)[0]
-        special = re.search(r'strchr\("([^"]*)", \*c\)', suits)
+        special = re.search(r'strchr\("((?:[^"\\]|\\.)*)", \*c\)', suits)
         room = re.search(r"strlen\(path\) \+ (\d+)u >= (\d+)u", suits)
         assert special is not None and room is not None
         with mock.patch.object(os, "name", "nt"), mock.patch.object(sys, "platform", "win32"):
@@ -3316,7 +3316,8 @@ class PackageCacheTests(unittest.TestCase):
             others = [title_codegen_plan._make_unsafe("C:/d" + char) for char in (" ", "\t", "\u00e9")]
             last = int(room[2]) - int(room[1]) - 1
             long = [title_codegen_plan._too_long_for_make("d" * length) for length in (last, last + 1)]
-        self.assertEqual(set(special[1]), unsafe)
+        self.assertEqual(set(special[1].replace('\\"', '"')), unsafe)
+        self.assertEqual(set(title_codegen_plan._MAKE_UNSAFE_PATH_CHARS), unsafe)
         self.assertEqual(others, [True] * 3)
         self.assertEqual(long, [False, True])
 
@@ -5442,7 +5443,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         os.environ.pop("CODEGEN_USER_ARGS", None)
         self.entry: dict[str, Any] = {}
 
-    def _build(self, **extra: Any) -> dict[str, Any]:
+    def _build(self, *, translate=None, **extra: Any) -> dict[str, Any]:
         import argparse
         import contextlib
         import io
@@ -5455,11 +5456,17 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
             st.code_captures = nk_cli._package_code_captures(st, user_root)
             st.entry = self.entry
             st.user_root = user_root
+            st.cache_dir = user_root / "cache" / "packages" / self.DISC
 
         def cache_check(st: Any) -> int:
             seen["cache_checks"] += 1
             seen["user_args"] = os.environ.get("CODEGEN_USER_ARGS")
             seen["options"] = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
+            if seen["user_args"] and "--code-capture-list=" in seen["user_args"]:
+                listing = Path(seen["user_args"].split("--code-capture-list=")[1].split()[0])
+                seen["listed"] = listing.read_text(encoding="utf-8").splitlines()
+            if translate:
+                translate()
             return 0
 
         progress = self.root / f"progress-{len(list(self.root.iterdir()))}.jsonl"
@@ -5490,6 +5497,86 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
     @staticmethod
     def _codegen_args(paths: list[Path]) -> str:
         return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
+
+    def test_make_translates_200_captures_with_the_old_key(self):
+        self._translate_captures("Jane $HOME # & 雪")
+
+    def test_make_translates_captures_under_parentheses(self):
+        self._translate_captures("Jane(2)")
+
+    def _translate_captures(self, folder):
+        # #6307, the project's display-smoke guest and synthetic capture format.
+        from test_player_package_route import display_smoke_generator
+
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("needs make")
+        self.user_root = self.root / folder
+        self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
+        captures = [_write_synthetic_capture(self.folder, 0x08A10000 + i * 16, (0x03E00008, 0))
+                    for i in range(200)]
+        self.entry["learn_from_play"] = True
+        manifest = ROOT / "assets" / "titles" / "synthetic.json"
+        base = json.loads(manifest.read_bytes())["executable"]["base"]
+        (self.folder.parent / "miss-1.txt").write_text(f"0x{base:x}\n")
+        elf = self.user_root / "game.elf"
+        elf.write_bytes(display_smoke_generator.build_prx())
+        out = self.user_root / "stage"
+
+        def translate() -> None:
+            result = subprocess.run(
+                [sys.executable, "tools/title_codegen_plan.py", str(manifest), "--package", "--aot-stage",
+                 "--game-elf", str(elf), "--output-dir", str(out), "--python-command", sys.executable,
+                 "--make-command", make], cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            command, = [line for line in result.stdout.splitlines() if "codegen.py --env-elf" in line]
+            self.assertLess(len(command), 8191)
+            coverage = json.loads((out / "synthetic_recomp_coverage.json").read_bytes())["total"]
+            self.assertEqual(coverage["code_captures"]["applied"], 200)
+            self.assertEqual(coverage["miss_seeds"]["known"], 1)
+            stage = json.loads((out / package_cache.COMPLETION_MANIFEST).read_bytes())
+            # The old spelling needs a folder Make can read.
+            old = shutil.copytree(self.folder.parent, self.root / "old")
+            legacy = " ".join(f'--code-capture="{old.as_posix()}/captures/{p.name}"' for p in captures)
+            legacy += f' --miss-seeds="{old.as_posix()}/seeds.txt"'
+
+            def key():
+                return nk_cli._current_package_cache_key(
+                    json.loads(manifest.read_bytes()), manifest, package_cache.sha256_file(elf),
+                    None, None, stage["title_input_identity"])
+
+            self.assertEqual(key(), stage["cache_key"])
+            with mock.patch.object(nk_cli, "_runtime_build_environment",
+                                   return_value=dict(os.environ, CODEGEN_USER_ARGS=legacy)):
+                self.assertEqual(key(), stage["cache_key"])
+            captures[0].write_bytes(captures[1].read_bytes())
+            self.assertNotEqual(key(), stage["cache_key"])
+
+        seen = self._build(translate=translate)
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["listed"], [path.as_posix() for path in captures])
+
+    def test_bad_capture_lists_stop_the_key_and_translation(self):
+        import codegen
+
+        listing = self.root / "captures.txt"
+        option = f"--code-capture-list={listing.as_posix()}"
+        piece = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        gone = self.root / "gone.nkcap"
+        for data, name in ((None, listing.name), (b"\xff", listing.name), (b"", listing.name),
+                           (b"relative.nkcap\n", listing.name), (f"{piece}\n\n{piece}\n".encode(), listing.name),
+                           (f"{gone}\n".encode(), gone.name), ("directory", listing.name)):
+            with self.subTest(data=data):
+                if data == "directory":
+                    listing.unlink()
+                    listing.mkdir()
+                elif isinstance(data, bytes):
+                    listing.write_bytes(data)
+                with self.assertRaisesRegex(package_cache.CodeCaptureCacheError, name):
+                    package_cache.code_capture_options(f'"{option}"', repository_root=ROOT)
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(codegen.main(["codegen", "game.elf", "out.c", option]), 2)
+                self.assertIn(name, errors.getvalue())
 
     def test_play_seeds_are_private_sorted_and_opt_in(self):
         folder = self.folder.parent
@@ -5613,68 +5700,24 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         (self.folder / "code_capture_08a30000_0000000000000000.nkcap.part").write_bytes(b"partial")
         seen = self._build()
         self.assertEqual(seen["status"], 0, seen["stderr"])
-        self.assertEqual(seen["user_args"], self._codegen_args(sorted([later, first])))
+        self.assertEqual(seen["listed"], [first.as_posix(), later.as_posix()])
         self.assertEqual(seen["options"]["code_captures"], 2)
         self.assertIn(f"CODE_CAPTURES: translating 2 recorded code capture(s) of {self.DISC}",
                       seen["log"])
 
-    def test_captures_below_a_folder_with_a_space_reach_the_generator(self) -> None:
-        # #5959: a folder with a space and no 8.3 name stopped every build after a run that
-        # recorded a capture. The recipe's own shell must get each file as one argument.
-        self.user_root = self.root / "Jane Doe" / "user-data"
-        self.user_root.mkdir(parents=True)
+    def test_private_paths_stay_out_of_the_recipe(self) -> None:
+        self.user_root = self.root / "Jane `id` Doe" / "user-data"
         self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
         captures = [_write_synthetic_capture(self.folder, target, (0x03E00008, 0))
                     for target in (0x08A10000, 0x08A20000)]
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
-            seen = self._build()
+        self.entry["learn_from_play"] = True
+        (self.folder.parent / "miss-1.txt").write_text("0x10028\n")
+        seen = self._build()
         self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["listed"], [path.as_posix() for path in captures])
         self.assertEqual(seen["options"]["code_captures"], 2)
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if make is None:
-            self.skipTest("the recipe half needs make")
-        makefile = self.root / "Makefile"
-        makefile.write_text(
-            'all:\n\t@"$(PYTHON)" show.py $(CODEGEN_USER_ARGS)\n', encoding="utf-8")
-        (self.root / "show.py").write_text(
-            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
-        shown = subprocess.run(
-            [make, "--no-print-directory", "-f", makefile.name], cwd=self.root, capture_output=True,
-            text=True, check=True, env={**os.environ, "PYTHON": sys.executable.replace("\\", "/"),
-                                        "CODEGEN_USER_ARGS": seen["user_args"]})
-        self.assertEqual(json.loads(shown.stdout),
-                         [f"--code-capture={path.as_posix()}" for path in captures])
-
-    def test_a_capture_path_the_quotes_cannot_carry_is_refused_by_name(self) -> None:
-        # #5959 review: inside the recipe's quotes a double quote ends them and a backtick runs a
-        # command, so neither passes, with or without a space. No file is made: Windows takes no
-        # double quote in a name.
-        name = "code_capture_08a10000_0123456789abcdef.nkcap"
-        base = Path("/nk-synthetic")
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
-            for folder in ('Jane "D" Doe', "Jane `id` Doe", 'Jane"D', "Jane`id`"):
-                with self.subTest(folder=folder), \
-                        self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
-                    nk_cli._bringup_make_safe_captures([base / folder / name])
-                self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-            # The capture's own name is checked too: quotes carry the folder's space, not this.
-            for own in ("code&capture.nkcap", 'code"capture.nkcap', "code`capture.nkcap"):
-                with self.subTest(name=own), \
-                        self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
-                    nk_cli._bringup_make_safe_captures([base / "Jane Doe" / own])
-                self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-            spaced = base / "Jane Doe" / name
-            self.assertEqual(nk_cli._bringup_make_safe_captures([spaced]), [spaced])
-
-    def test_a_backtick_folder_with_a_short_name_is_named_by_it(self) -> None:
-        name = "code_capture_08a10000_0123456789abcdef.nkcap"
-        short = Path("/nk-synthetic/JANEDO~1")
-        # On Windows plain_names picks the name for a backtick, elsewhere title_codegen_plan does; both
-        # ask this function.
-        with mock.patch.object(plain_names, "windows_short_path", return_value=short):
-            self.assertEqual(
-                nk_cli._bringup_make_safe_captures([Path("/nk-synthetic/Jane `D` Doe") / name]),
-                [short / name])
+        self.assertEqual(seen["options"]["miss_seeds"], 1)
+        self.assertNotIn("Jane", seen["user_args"])
 
     def test_a_title_without_captures_builds_exactly_as_before(self) -> None:
         stock = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
@@ -5732,7 +5775,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         (self.folder / "code_capture_08a20000_0123456789abcdef.nkcap").write_bytes(b"damaged")
         seen = self._build(code_captures=[given])
         self.assertEqual(seen["status"], 0, seen["stderr"])
-        self.assertEqual(seen["user_args"], self._codegen_args([given]))
+        self.assertEqual(seen["listed"], [given.as_posix()])
 
     def test_the_callers_own_codegen_arguments_are_kept_and_restored(self) -> None:
         # A value the caller set (here an --omit-aot) stays in front of the captures during the
@@ -5745,7 +5788,8 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
         seen = self._build()
         self.assertEqual(seen["status"], 0, seen["stderr"])
-        self.assertEqual(seen["user_args"], f"{callers} {self._codegen_args([capture])}")
+        self.assertTrue(seen["user_args"].startswith(f"{callers} --code-capture-list="))
+        self.assertEqual(seen["listed"], [capture.as_posix()])
         self.assertEqual(seen["options"]["code_captures"], 1)
         self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
 
@@ -5755,8 +5799,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEGEN_USER_ARGS": callers}):
             with self.assertRaises(RuntimeError):
                 with nk_cli._code_captures_in_codegen_args([capture]):
-                    self.assertEqual(os.environ["CODEGEN_USER_ARGS"],
-                                     f"{callers} {self._codegen_args([capture])}")
+                    self.assertTrue(os.environ["CODEGEN_USER_ARGS"].startswith(f"{callers} --code-capture-list="))
                     raise RuntimeError("the build stopped")
             self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
         os.environ.pop("CODEGEN_USER_ARGS", None)

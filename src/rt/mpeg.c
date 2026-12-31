@@ -621,7 +621,7 @@ static uint32_t call_guest3(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, 
     }
     if (!sr_nested_frame_acquire(sched_current_uid(), &frame_sp, &frame)) {
         fprintf(stderr, "MPEG_CALL_GUEST: fn=0x%08" PRIx32 " refused -- no nested guest-call frame "
-                        "available (cur_uid=0x%" PRIx32 "); the run stops here (#308)\n",
+                        "available (cur_uid=0x%" PRIx32 "); the run stops here\n",
                 fn, sched_current_uid());
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fn;
@@ -1493,6 +1493,11 @@ static int mpeg_direct_picture(Mpeg *ctx, int eos, const SrH264FrameTarget *targ
 }
 #endif
 
+/* The attribute word of a unit is optional; a pointer the game does give must reach four bytes it owns. */
+static int mpeg_attribute_pointer_ok(uint32_t attrAddr) {
+    return !attrAddr || (!(attrAddr & 3u) && sr_guest_span_writable(attrAddr, 4u));
+}
+
 uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint32_t attrAddr) {
     g_mpeg_getavc++;
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -1503,6 +1508,8 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * ChangeGetAuMode checks it: one this context holds, or one it unregistered. */
     if (!auAddr || (auAddr & 3u) || !sr_guest_span_writable(auAddr, 24u))
         return mpeg_contract_error("sceMpegGetAvcAu", "invalid AU pointer", (uint32_t)-1);
+    if (!mpeg_attribute_pointer_ok(attrAddr))
+        return mpeg_contract_error("sceMpegGetAvcAu", "invalid attribute pointer", (uint32_t)-1);
     if (mpeg_stream_index(ctx, sid) < 0 && !mpeg_stream_retired(ctx, sid))
         return mpeg_contract_error("sceMpegGetAvcAu", "unknown stream", SCE_MPEG_ERROR_INVALID_VALUE);
     if (ctx->h264DemuxFailed) return h264_demux_error(ctx, auAddr);
@@ -1644,6 +1651,8 @@ uint32_t mpeg_get_atrac_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uin
     if (!ring) return (uint32_t)-1;
     if (!auAddr || (auAddr & 3u) || !sr_guest_span_writable(auAddr, 24u))
         return mpeg_contract_error("sceMpegGetAtracAu", "invalid AU pointer", (uint32_t)-1);
+    if (!mpeg_attribute_pointer_ok(attrAddr))
+        return mpeg_contract_error("sceMpegGetAtracAu", "invalid attribute pointer", (uint32_t)-1);
     int num = au_stream_num(ctx, sid);
     /* PSP/PPSSPP's libmpeg clock uses the PSMF presentation origin for ATRAC AUs.  In
      * particular, PPSSPP's sceMpeg implementation documents audioFirstTimestamp as 90000,
@@ -1892,7 +1901,7 @@ uint32_t mpeg_avc_decode_detail(uint32_t mpegAddr, uint32_t detailAddr) {
 #define YCBCR_HEADER_BYTES 128u
 #define YCBCR_ALIGNMENT 16u
 #define YCBCR_MODE2_PLANE 2u    /* what a mode-2 header holds where mode 1 has its plane pointers */
-#define YCBCR_SLOT_COUNT 16
+#define YCBCR_SLOT_COUNT 64    /* the buffers are the game's memory, so the PSP has no such limit; one game sets up over 16 (#4937) */
 #define YCBCR_MODE1_MAX_W 480u
 #define YCBCR_MODE1_MAX_H 272u
 #define YCBCR_SCRATCH_W 512u   /* wide enough to see a picture past the mode-1 limit */

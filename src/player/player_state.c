@@ -321,7 +321,7 @@ void player_app_init_data(PlayerApp *app) {
     snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
              app->achievements_store_available
                  ? "Sign in to connect."
-                 : "Sign-in needs Windows Credential Manager, which this device doesn't have.");
+                 : player_achievements_unavailable());
 
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
@@ -7035,11 +7035,17 @@ void player_app_toggle_discord_presence(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
+const char *player_achievements_unavailable(void) {
+    return nk_platform_host_kind() == NK_HOST_WINDOWS
+        ? NK_UI_STR(SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE)
+        : NK_UI_STR(SHARED_ACHIEVEMENTS_SIGN_IN_UNAVAILABLE);
+}
+
 void player_app_set_achievements_enabled(PlayerApp *app, bool enabled) {
     if (!app) return;
     if (enabled && !app->achievements_store_available) {
-        snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
+        snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
+                 player_achievements_unavailable());
         return;
     }
     if (app->settings.achievements_enabled == enabled) return;
@@ -7054,8 +7060,8 @@ void player_app_set_achievements_enabled(PlayerApp *app, bool enabled) {
 bool player_app_open_achievements_card(PlayerApp *app) {
     if (!app) return false;
     if (!app->achievements_store_available) {
-        snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
+        snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
+                 player_achievements_unavailable());
         return false;
     }
     if (app->settings.achievements_enabled) return false;
@@ -7088,8 +7094,9 @@ bool player_app_open_achievements_sign_in(PlayerApp *app) {
     if ((!app->settings.achievements_enabled && !app->achievements_preview) ||
         !app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Turn RetroAchievements on first. Sign-in also needs Windows Credential "
-                 "Manager.");
+                 "%s", nk_platform_host_kind() == NK_HOST_WINDOWS
+                     ? "Turn RetroAchievements on first. Sign-in also needs Windows Credential Manager."
+                     : player_achievements_unavailable());
         return false;
     }
     player_app_set_view(app, VIEW_ACHIEVEMENTS_SIGN_IN);
@@ -11433,6 +11440,14 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
                     chunk[--len] = '\0';
                 }
                 player_boot_event_renderer(chunk, renderer, sizeof(renderer));
+                /* The report names the current issue above. Keep package numbers in the log only. */
+                char *issue = strstr(chunk, " issue=");
+                if (issue) {
+                    char *end = issue + 7;
+                    end += strspn(end, "0123456789");
+                    memmove(issue, end, strlen(end) + 1u);
+                    len = strlen(chunk);
+                }
                 /* Keep the last eight: a ring, read back oldest first. */
                 memcpy(events[event_next], chunk, len + 1u);
                 event_next = (event_next + 1u) % 8u;
@@ -11524,24 +11539,12 @@ static const struct {
     bool prefix;            /* every boundary that starts with it */
     unsigned int issue;
 } k_known_causes[] = {
-    /* An import with no handler (hle_record_unsupported_import_stop, src/rt/hle.c), by the
-       issue hle_import_stop_issue there gives it: ad hoc play, then the other network
-       imports (#4317), before the catch-all. */
-    {"unsupported-import-scenetadhoc", true, 1139u},
+    /* Ad hoc calls are outside the infrastructure issue. */
+    {"unsupported-import-scenetadhoc", true, 0u},
     {"unsupported-import-scenet", true, 4323u},
     {"unsupported-import-scehttp", true, 4323u},
     {"unsupported-import-scessl", true, 4323u},
-    {"unsupported-import-", true, 308u},
-    /* The dispatcher's and interpreter's boundaries (dispatch_semantic_boundary_name,
-       src/rt/recomp.c), which the runtime files under #308. */
-    {"target-not-executable", false, 308u},
-    {"misaligned-control-target", false, 308u},
-    {"incomplete-executable-span", false, 308u},
-    {"unsupported-interpreter-form", false, 308u},
-    {"invalid-guest-memory-access", false, 308u},
-    {"misaligned-guest-memory-access", false, 308u},
-    {"invalid-control-flow", false, 308u},
-    {"interpreter-rejection", false, 308u},
+    {"resume-fault", false, 2172u},
 };
 
 unsigned int player_known_issue_for_boundary(const char *boundary) {
@@ -12029,6 +12032,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                      "stopped. %s",
                      player_runtime_stop_feature(boundary), progress);
         }
+        /* An older package can name a closed or unrelated issue. */
+        issue = player_known_issue_for_boundary(boundary);
         bool startup = app->startup_stop[0] && boundary && strcmp(boundary, app->startup_stop) == 0;
         player_app_set_error(app, code, startup ? NK_UI_STR(TITLE_STARTUP_STOP) : "Game stopped early",
                              message, startup ? NK_UI_STR(OVERLAY_MENU_QUIT) : "Back to library",
@@ -12037,14 +12042,11 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
             nk_disc_id_is_non_retail_key(disc_id)) {
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s: a jump outside the code Nakagawa found before the run "
-                     "started. Tracked in issue %u.", where, issue != 0 ? issue : 308u);
+                     "started.", where);
         } else if (issue != 0) {
-            /* An older package gave every import stop issue=308 (#4442); the issue its
-               boundary maps to now is the one Copy details names as the known issue. */
-            unsigned int known = player_known_issue_for_boundary(boundary);
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s (not supported yet). A known gap, tracked in issue %u.",
-                     where, issue == 308u && known != 0u ? known : issue);
+                     where, issue);
         } else {
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                      "Stopped at %s (not supported yet).", where);
@@ -20013,14 +20015,17 @@ static bool player_saves_list_one(const char *name, void *ctx) {
     return true;
 }
 
-size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
-                                    size_t cap, size_t *out_total) {
+/* player_app_list_save_backups. *unread: the folder is there and could not be listed whole, so there
+   may be backups that were not found (#6241). */
+static size_t player_saves_list_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
+                                        size_t cap, size_t *out_total, bool *unread) {
     char folder[NK_MAX_PATH];
     PlayerSavesListing list;
-    if (out_total) *out_total = 0;
+    *out_total = 0;
+    *unread = false;
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !player_app_save_backup_folder(&app->games[game_index], folder, sizeof(folder)) ||
-        !nk_platform_dir_exists(folder)) {
+        nk_platform_path_missing(folder)) {
         return 0;
     }
     memset(&list, 0, sizeof(list));
@@ -20029,9 +20034,18 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
     list.folder = folder;
     list.out = out;
     list.cap = out ? cap : 0;
-    (void)nk_platform_list_files(folder, player_saves_list_one, &list);
-    if (out_total) *out_total = list.total;
+    *unread = !nk_platform_list_files(folder, player_saves_list_one, &list);
+    *out_total = list.total;
     return list.count;
+}
+
+size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
+                                    size_t cap, size_t *out_total) {
+    size_t total;
+    bool unread;
+    const size_t count = player_saves_list_backups(app, game_index, out, cap, &total, &unread);
+    if (out_total) *out_total = total;
+    return count;
 }
 
 /* Whether the folder may hold anything: true unless it lists whole with nothing in it.
@@ -26848,8 +26862,8 @@ void player_saves_page_run(PlayerSavesPage *page) {
                 app, index, page->refused, PLAYER_SAVES_PAGE_LINES, &page->refused_total);
     }
     if (player_saves_go_on(app, 0u))
-        page->backup_count = player_app_list_save_backups(
-            app, index, page->backups, PLAYER_SAVES_PAGE_BACKUPS, &page->backup_total);
+        page->backup_count = player_saves_list_backups(app, index, page->backups, PLAYER_SAVES_PAGE_BACKUPS,
+                                                       &page->backup_total, &page->backups_unread);
     (void)player_saves_go_on(app, 0u);
     app->saves_watch = NULL;
 }
@@ -27630,7 +27644,7 @@ void player_app_start_setup_wizard(PlayerApp *app) {
     app->wizard.name = !app->settings.nickname_asked && !app->settings_newer_schema;
     app->wizard.updates = !app->settings.update_question_asked && !app->settings.check_updates_at_start &&
                           !app->settings_newer_schema && !app->settings_unreadable && !nk_offline() &&
-                          !app->update_question_held && nk_platform_host_kind() != NK_HOST_ANDROID;
+                          !app->update_question_held;
     app->wizard.extraction_result = NK_OK;
     app->wizard.iso_selected = (app->inspecting_game.iso_path[0] != '\0');
     /* The status line stays empty until something happens: the Game step
@@ -30926,11 +30940,10 @@ static bool player_check_guest_modules(const GameRecord *game,
     modules = (PlayerModuleCandidate *)calloc(PLAYER_MAX_GUEST_MODULES,
                                                sizeof(*modules));
     if (modules == NULL) {
-        static const unsigned int issues[] = { 308 };
         player_preflight_add(preflight, "GUEST_MODULES", PREFLIGHT_UNSUPPORTED,
                              "DISC_MODULE_SCAN_ALLOCATION_FAILED: module discovery "
                              "could not allocate its bounded scan table.",
-                             issues, 1);
+                             NULL, 0);
         return false;
     }
     scan_status = player_scan_disc_modules(
@@ -30938,12 +30951,11 @@ static bool player_check_guest_modules(const GameRecord *game,
         modules, PLAYER_MAX_GUEST_MODULES, &total, discovery_message,
         sizeof(discovery_message));
     if (scan_status != PLAYER_MODULE_SCAN_OK) {
-        static const unsigned int issues[] = { 308 };
         player_preflight_add(preflight, "GUEST_MODULES", PREFLIGHT_UNSUPPORTED,
                              discovery_message[0] ? discovery_message :
                                  "DISC_MODULE_SCAN_FAILED: module discovery failed "
                                  "closed.",
-                             issues, 1);
+                             NULL, 0);
         free(modules);
         return false;
     }
@@ -31074,7 +31086,6 @@ static bool player_check_guest_modules(const GameRecord *game,
                  (unsigned)(not_ready - 1));
     }
     {
-        static const unsigned int issues[] = { 308 };
         if (first_encrypted) {
             snprintf(message, sizeof(message),
                      "Guest modules: %u of %u ready; ENCRYPTED_MODULE: %.200s "
@@ -31083,7 +31094,7 @@ static bool player_check_guest_modules(const GameRecord *game,
                      (unsigned)ready, (unsigned)total, first_name, first_status,
                      first_detail, more, first_name, decrypted_dir);
             player_preflight_add(preflight, "GUEST_MODULES", PREFLIGHT_MISSING,
-                                 message, issues, 1);
+                                 message, NULL, 0);
             player_preflight_set_plain(preflight,
                 "Nakagawa couldn't decrypt one of the game's program files (%.120s): %s. "
                 "You can put a decrypted copy from your own disc in %.300s.",
@@ -31095,7 +31106,7 @@ static bool player_check_guest_modules(const GameRecord *game,
                      (unsigned)ready, (unsigned)total, first_name, first_detail,
                      more, decrypted_dir);
             player_preflight_add(preflight, "GUEST_MODULES", PREFLIGHT_UNSUPPORTED,
-                                 message, issues, 1);
+                                 message, NULL, 0);
             player_preflight_set_plain(preflight,
                 "One of the game's program files (%.120s) can't be used yet. Put a "
                 "working decrypted copy from your own disc in %.300s.",
@@ -31901,10 +31912,9 @@ static void player_build_compatibility_preflight_for_game(
     bool input_unsupported = !disc_readable;
 
     if (game->is_experimental) {
-        static const unsigned int issues[] = { 308 };
         player_preflight_add(preflight, "EXPERIMENTAL", PREFLIGHT_IN_PROGRESS,
                              "Experimental: this game has not been verified. Compatibility is unknown. Verifying other games and starting any disc image aren't supported yet.",
-                             issues, 1);
+                             NULL, 0);
     }
 
     if (device_path) {
@@ -31939,7 +31949,6 @@ static void player_build_compatibility_preflight_for_game(
                              "BOOT.BIN selected for analysis because EBOOT.BIN is encrypted.", NULL, 0);
     } else if (eboot == NK_ISO_EXEC_PSP_ENCRYPTED ||
                eboot == NK_ISO_EXEC_SCE_WRAPPER || eboot == NK_ISO_EXEC_PBP) {
-        static const unsigned int issues[] = { 308 };
         char decrypted_dir[NK_MAX_PATH * 2];
         char decrypted_elf[NK_MAX_PATH * 2];
         PlayerCopyRenewal renewal = PLAYER_COPY_KEPT;
@@ -32028,20 +32037,19 @@ static void player_build_compatibility_preflight_for_game(
                 "%.300s.",
                 decrypt_status, decrypt_detail, decrypted_dir);
             player_preflight_add(preflight, "EXECUTABLE", PREFLIGHT_UNSUPPORTED,
-                                 message, issues, 1);
+                                 message, NULL, 0);
             player_preflight_set_plain(preflight,
                 "Nakagawa couldn't decrypt the game's program: %s. You can put a "
                 "decrypted EBOOT.elf from your own copy in %.300s.",
                 player_decrypt_plain_reason(decrypt_status), decrypted_dir);
         } else {
-            static const unsigned int path_issues[] = { 308 };
             char message[512];
             snprintf(message, sizeof(message),
                 "Encrypted executable: the per-title decrypted-data path could "
                 "not be resolved safely. Correct the user-data path and retry; "
                 "starting games straight from an ISO isn't supported yet.");
             player_preflight_add(preflight, "EXECUTABLE", PREFLIGHT_UNSUPPORTED,
-                                 message, path_issues, 1);
+                                 message, NULL, 0);
             player_preflight_set_plain(preflight,
                 "Nakagawa couldn't find a safe folder for this game's files. Check that "
                 "your user folder can be written to.");
@@ -32054,18 +32062,16 @@ static void player_build_compatibility_preflight_for_game(
                                    "The game's program on this disc is empty, so the disc "
                                    "image may be damaged.");
     } else {
-        static const unsigned int issues[] = { 308 };
         input_unsupported = true;
         player_preflight_add(preflight, "EXECUTABLE", PREFLIGHT_UNSUPPORTED,
                              "Unknown or malformed executable; this game isn't supported yet.",
-                             issues, 1);
+                             NULL, 0);
         player_preflight_set_plain(preflight,
                                    "Nakagawa doesn't recognize the game's program on this "
                                    "disc.");
     }
 
     {
-        static const unsigned int issues[] = { 308 };
         char profile_reason[512] = "";
         bool profile_valid = player_title_profile_is_valid(
             game, runtime_root, executables, profile_reason,
@@ -32079,8 +32085,7 @@ static void player_build_compatibility_preflight_for_game(
                                  ? "The current title manifest matches the library identity."
                                  : (profile_reason[0] ? profile_reason
                                      : "TITLE_PROFILE_INVALID: title manifest validation failed."),
-                             profile_valid ? NULL : issues,
-                             profile_valid ? 0u : 1u);
+                             NULL, 0);
         if (!profile_valid) {
             player_preflight_set_plain(preflight,
                 "The title settings for this disc are missing or out of date. Add the disc again.");
@@ -32098,15 +32103,13 @@ static void player_build_compatibility_preflight_for_game(
         if (nk_title_manifest_identify_build(game->disc_id, game->iso_path, build_executable,
                                              &build) &&
             build.status != NK_BUILD_UNTRACKED) {
-            static const unsigned int issues[] = { 2140 };
             PlayerPreflightStatus build_status =
                 build.status == NK_BUILD_KNOWN_BAD ? PREFLIGHT_UNSUPPORTED
                 : build.status == NK_BUILD_UNLISTED ? PREFLIGHT_IN_PROGRESS
                                                     : PREFLIGHT_OK;
             nk_title_manifest_describe_build(&build, build_text, sizeof(build_text));
             player_preflight_add(preflight, "GAME_BUILD", build_status, build_text,
-                                 build_status == PREFLIGHT_OK ? NULL : issues,
-                                 build_status == PREFLIGHT_OK ? 0u : 1u);
+                                 NULL, 0);
             player_preflight_set_plain(preflight, "%s", build_text);
         }
     }
@@ -32120,24 +32123,21 @@ static void player_build_compatibility_preflight_for_game(
     if (build_root) return;
 
     if (!game->title_id[0]) {
-        static const unsigned int issues[] = { 308 };
         player_preflight_add(preflight, "RUNTIME_PACKAGE", PREFLIGHT_UNSUPPORTED,
                              "This game isn't in Nakagawa's list of supported games yet.",
-                             issues, 1);
+                             NULL, 0);
     } else {
         char package_reason[2048] = "";
         NkRuntimePackageStatus package_status = player_app_validate_runtime_package(
             app, game, NULL, package_reason,
             sizeof(package_reason));
-        static const unsigned int issues[] = { 308 };
         PlayerPreflightStatus status = PREFLIGHT_MISSING;
         if (package_status == NK_RUNTIME_PACKAGE_OK) status = PREFLIGHT_OK;
         else if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) status = PREFLIGHT_INCOMPATIBLE;
         else if (package_status == NK_RUNTIME_PACKAGE_STALE) status = PREFLIGHT_STALE;
         player_preflight_add(preflight, "RUNTIME_PACKAGE", status,
             package_reason[0] ? package_reason : "Runtime package validation did not complete.",
-            status == PREFLIGHT_OK ? NULL : issues,
-            status == PREFLIGHT_OK ? 0 : 1);
+            NULL, 0);
     }
 
     if (game->title_id[0]) {
@@ -32146,7 +32146,6 @@ static void player_build_compatibility_preflight_for_game(
         NkLaunchDataRootStatus data_root_status = player_app_game_data_root_status(
             app, game, data_root_path, sizeof(data_root_path),
             data_root_reason, sizeof(data_root_reason));
-        static const unsigned int issues[] = { 308 };
         if (data_root_status == NK_LAUNCH_DATA_ROOT_READY ||
             data_root_status == NK_LAUNCH_DATA_ROOT_NOT_REQUIRED) {
             player_preflight_add(preflight, "DATA_ROOT", PREFLIGHT_OK,
@@ -32160,11 +32159,10 @@ static void player_build_compatibility_preflight_for_game(
                     ? PREFLIGHT_MISSING : PREFLIGHT_UNSUPPORTED,
                 data_root_reason[0] ? data_root_reason
                     : "This game's data folder could not be checked.",
-                issues, 1);
+                NULL, 0);
         }
     }
 
-    static const unsigned int font_issues[] = { 313 };
     char font_message[NK_FONT_TEXT_MAX] = "";
     NkFontManifestProblem problem;
     NkFontStatus font_status = nk_font_check_cache_with_problem(
@@ -32172,7 +32170,7 @@ static void player_build_compatibility_preflight_for_game(
     if (font_status == NK_FONT_STATUS_INVALID) {
         player_preflight_add(preflight, "SYSTEM_FONTS", PREFLIGHT_INVALID,
                              font_message[0] ? font_message : "PSP font cache is invalid; run fonts import <folder>.",
-                             font_issues, 1);
+                             NULL, 0);
         if (problem.message) {
             player_preflight_set_plain(preflight, "%s", problem.message);
             player_dev_log_add(app, "fonts", "%s", problem.cause);
@@ -32208,8 +32206,7 @@ static void player_build_compatibility_preflight_for_game(
             player_font_missing_sentence(missing, sizeof(missing), states, latin_states);
             font_preflight = !every_slot ? PREFLIGHT_MISSING
                 : missing[0] ? PREFLIGHT_SYNTHETIC : PREFLIGHT_OK;
-            player_preflight_add(preflight, "SYSTEM_FONTS", font_preflight, summary, font_issues,
-                                 font_preflight == PREFLIGHT_OK ? 0 : 1);
+            player_preflight_add(preflight, "SYSTEM_FONTS", font_preflight, summary, NULL, 0);
             if (missing[0]) player_preflight_set_plain(preflight, "%s", missing);
         }
     }
@@ -35482,7 +35479,11 @@ bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {
 }
 
 bool player_app_update_question_visible(const PlayerApp *app) {
-    return app && !nk_offline() && !app->settings.update_question_asked &&
+    if (!app) return false;
+    /* A library with only bundled demos still says "Add your first game". */
+    int i = 0;
+    while (i < app->game_count && player_game_is_showcase(&app->games[i])) ++i;
+    return i < app->game_count && !nk_offline() && !app->settings.update_question_asked &&
            !app->settings.check_updates_at_start && !app->update_question_held &&
            !app->settings_newer_schema && !app->settings_unreadable &&
            !player_app_nickname_prompt_visible(app) &&

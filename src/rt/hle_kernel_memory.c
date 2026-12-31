@@ -1446,7 +1446,7 @@ static uint32_t h_CreateTlspl(CpuState *s) {
     if (partition != 2 && partition != 6) {
         if (partition == 1 || partition == 3 || partition == 4) return TLSPL_BAD_PARTITION_A;
         if (partition <= 0 || (partition >= 7 && partition <= 10)) return TLSPL_BAD_PARTITION_B;
-        fprintf(stderr, "TLSPL_PARTITION_UNMODELED: sceKernelCreateTlspl partition=%u; in the works (#339)\n", A1);
+        fprintf(stderr, "TLSPL_PARTITION_UNMODELED: sceKernelCreateTlspl partition=%u\n", A1);
         return TLSPL_BAD_ID;
     }
     if (A2 & ~(TLSPL_ATTR_WAIT_PRIORITY | TLSPL_ATTR_MEM_BOTTOM | 1u)) return TLSPL_ILLEGAL_ATTR;
@@ -1461,7 +1461,7 @@ static uint32_t h_CreateTlspl(CpuState *s) {
     if ((alignment & (alignment - 1u)) != 0u) return TLSPL_BAD_PARTITION_B;
     if (alignment < 4u) alignment = 4u;
     if (alignment > 0x10000u) {
-        fprintf(stderr, "TLSPL_ALIGNMENT_UNMODELED: sceKernelCreateTlspl alignment=%u; in the works (#339)\n", alignment);
+        fprintf(stderr, "TLSPL_ALIGNMENT_UNMODELED: sceKernelCreateTlspl alignment=%u\n", alignment);
         return TLSPL_ILLEGAL_SIZE;
     }
 
@@ -1606,7 +1606,7 @@ static uint32_t h_GetTlsAddr(CpuState *s) {
     if (!p) return tlspl_held_by_slot_number(A0);
     uint32_t thread_uid = sched_current_uid();
     if (!thread_uid) {
-        fprintf(stderr, "TLSPL_CURRENT_THREAD_UNAVAILABLE: sceKernelGetTlsAddr (0xfa835cde); in the works (#339)\n");
+        fprintf(stderr, "TLSPL_CURRENT_THREAD_UNAVAILABLE: sceKernelGetTlsAddr (0xfa835cde)\n");
         return 0u;
     }
 

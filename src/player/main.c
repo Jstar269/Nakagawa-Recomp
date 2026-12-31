@@ -10526,8 +10526,8 @@ static void player_achievements_start(PlayerRun *run) {
     player_achievements_sync_transport(run);
     if (!app->settings.achievements_enabled || nk_offline()) return;
     if (!app->achievements_store_available) {
-        snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
+        snprintf(app->achievements_status, sizeof app->achievements_status, "%s",
+                 player_achievements_unavailable());
         return;
     }
     if (!player_achievements_create(run)) {
@@ -10566,7 +10566,9 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     } else if (!run->app.settings.achievements_enabled ||
                !run->app.achievements_store_available) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "Turn RetroAchievements on first. Sign-in also needs Windows Credential Manager.");
+                 "%s", nk_platform_host_kind() == NK_HOST_WINDOWS
+                     ? "Turn RetroAchievements on first. Sign-in also needs Windows Credential Manager."
+                     : player_achievements_unavailable());
     } else if (run->achievements_login_pending) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
                  "Sign-in is already in progress.");
@@ -13145,18 +13147,11 @@ static void player_build_host_tick(PlayerRun *run) {
     }
     bool setup = nk_platform_host_kind() == NK_HOST_ANDROID && app->active_view == VIEW_SETUP_WIZARD &&
                  app->wizard.extraction_complete && !strcmp(app->build_session.disc_id, app->inspecting_game.disc_id);
-    if (setup) {
-        bool running = now.running;
-        if (!running && !app->wizard.updates_answered) app->wizard.updates = false;
-        else if (running && !app->wizard.notifications) {
-            app->wizard.notifications = true;
-            app->wizard.updates = player_host_setup_notifications(false);
-        }
-        if (app->wizard.step == WIZARD_STEP_UPDATES) {
-            if (running && app->wizard.updates) player_host_setup_notifications(true);
-            app->wizard.updates_answered = app->wizard.updates;
-            player_app_wizard_next(app);
-        }
+    /* Ask on Play, once Android knows the build is running. Updates has its own question. */
+    if (setup && now.running && run->build_host_state.running &&
+        app->wizard.step == WIZARD_STEP_PLAY && !app->wizard.notifications) {
+        app->wizard.notifications = true;
+        player_host_setup_notifications(true);
     }
     if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;
     player_host_build_state(now.running, now.title, now.percent, now.process_id, setup);
@@ -14203,6 +14198,9 @@ int main(int argc, char *argv[]) {
             run.app.settings.nickname_asked || strcmp(run.app.settings.nickname, NK_NICKNAME_DEFAULT));
         if (early && player_ui_nk_last_presented(run.next_ui)) opening->welcome = start.welcome;
         else *opening = start;
+        if (PLAYER_UI_TEST_BUILD && run.test_view && !strcmp(run.test_view, "first-start") &&
+            getenv("NK_UI_TEST_START_PICTURE"))
+            opening->start = true;
         if (run.test_view && !strcmp(run.test_view, "first-start") && !run.app.settings.nickname_asked &&
             !run.app.settings.welcome_done)
             opening->welcome = true;

@@ -750,8 +750,11 @@ build again. The file is never skipped or removed for you. The
 build log says how many captures it translates (`CODE_CAPTURES:`), and the package's cache metadata in
 `package.json` and `build-report.json` records the count as `codegen_options.code_captures`, which a
 build without captures leaves out. `nk_cli.py bringup` uses the same folder and the same check,
-always, and loops: every build translates each capture the folder holds (one `--code-capture=<file>` per capture in
-`CODEGEN_USER_ARGS`, so the package cache key changes with the set). When a launch stops at a capture
+on every round. Before the cache check, the build writes the checked set in name order to a private
+UTF-8 list, one absolute file path per line. Make passes `--code-capture-list=<file>` to the translator.
+The cache key is the same as for one `--code-capture=<file>` per piece. A new piece waits for the
+next build. The build also copies the merged seed file into its work folder for `--miss-seeds`.
+When a launch stops at a capture
 the build did not translate, it builds and launches again, up to `--capture-rounds N` rounds
 (default 4, at most 16). The report's `code_capture` field and the summary list every round. It
 gives counts and outcomes, never capture names. A title whose folder holds no capture and whose run
@@ -916,7 +919,7 @@ observations.
 | `HLE: controlled refusal: <name> (NID 0x<nid>) returned 0x<code>; in the works (#341)` | `hle_note_unsupported()` (`src/rt/hle.c`) | Once per NID. The handler is registered only to answer a fixed error code (`0x8...`), because the function is not modelled yet. The game gets that error, not an invented success. Find the handler with the "Find an HLE handler" recipe in [Quick recipes](#quick-recipes). |
 | `HLE: compatibility exception: <name> (NID 0x<nid>) keeps result 0; semantics in the works (<issue>)` | `hle_note_success_exception()` (`src/rt/hle.c`) | Once per NID, after the handler ran. The handler returns 0 so the game can go on, but the real semantics are not modelled; `<issue>` is the tracking issue. If the game misbehaves near this call, start from that issue. |
 | `HLE unimplemented summary: <name> (NID 0x<nid>) -> 0x<code>; in the works (#341)` or `HLE unimplemented summary: <name> (NID 0x<nid>) kept compatibility result 0; in the works (<issue>)` | `hle_unsupported_summary()` (`src/rt/hle.c`), registered by `hle_register_unsupported_summary()` | Printed once at process exit (registered with `atexit`), one line for each NID that earlier printed a controlled refusal or a compatibility exception. It is the same information gathered at the end of the log. A run that ends with `_Exit`, such as the stop below, does not print it. |
-| `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. `<issue>` is 1139 for a `sceNetAdhoc` import, 4323 for another `sceNet`, `sceHttp` or `sceSsl` import, and 308 for any other (`hle_import_stop_issue()`). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
+| `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. Only an infrastructure import (sceNet except sceNetAdhoc, sceHttp or sceSsl) adds (#4323). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
 | `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in its subsystem's src/rt/hle_<subsystem>.c: sr_hle_register(0x<nid>u, "<regname>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all. Both names come from the NID name table; for a NID not in it, `<name>` is `unknown` and `<regname>` is `sceUnknown`. The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
 | `PRX_IMPORT_UNLINKED: <name> (0x<nid>) answers 0x8002013a: ...` | `unlinked_import_answers()` (`src/rt/hle.c`) | The game called into a module that was unloaded because its `module_start` returned something other than 0. The call answers as an unlinked import does on a PSP, and the run goes on. Said once for each import. |
 
@@ -3365,7 +3368,7 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 ## Game imports without handlers
 
 A game that calls a system function we don't have stops with its name, or with its number if no name is known.
-This command lists every call that PPSSPP has and we don't, with its number and source file (#5680):
+This command lists every call that PPSSPP has and we don't, with its number and source file (#6266):
 
 ```bash
 python tools/hle_manifest.py --ppsspp-gaps /path/to/ppsspp

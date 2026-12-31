@@ -1058,7 +1058,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         )
         self.assertEqual(regions[0]["boundary"], f"AOT function at 0x{generator.HELPER:08x}")
         self.assertEqual(regions[0]["status"], "in the works")
-        self.assertEqual(regions[0]["tracking_issue"], 118)
+        self.assertIsNone(regions[0]["tracking_issue"])
         self.assertEqual(instructions[0]["address"], f"0x{instruction_address:08x}")
         self.assertTrue(instructions[0]["word"].startswith("0x"))
         self.assertEqual(instructions[0]["status"], "in the works")
@@ -1463,7 +1463,7 @@ class TestProductionSmokePackage(unittest.TestCase):
                 "name": None,
                 "classification": "missing",
                 "status": "in the works",
-                "tracking_issue": 308,
+                "tracking_issue": None,
             }
             for module in range(59)
             for nid in range(0x200000, 0x200000 + 2364)
@@ -1900,7 +1900,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         # #1730: the package level, and no unit holds a body over the fallback budget.
         self.assertEqual(report.get("optimization"),
                          {"recomp_opt": package_cache.PACKAGE_RECOMP_OPT, "fallback_units": []})
-        self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)", report.get("limits", []))
+        self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs", report.get("limits", []))
         # #5096: the runtime reads PGD-protected files of the disc by itself, so nothing about them is a limit.
         self.assertNotIn("PGD", " ".join(report.get("limits", [])))
 
@@ -4108,7 +4108,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["reached_stage"], "inspect")
                 self.assertEqual(report["stages"]["inspect"]["status"], "FAIL")
                 self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
 
     def test_pbp_package_keeps_its_named_boundary_in_the_report(self):
         from test_iso_parity import build_pbp_package
@@ -4253,7 +4253,7 @@ class TestSanitizedBringup(unittest.TestCase):
             "backend": "unknown",
         })
         self.assertEqual(report["failure_class"], "NO_FRAME_SUBMISSIONS")
-        self.assertIn(308, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertIn("no validated framebuffer was submitted",
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
@@ -4268,8 +4268,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["runtime_output_kind"], "UNSUPPORTED_INSTRUCTION")
         self.assertEqual(report["failure_class"], "UNSUPPORTED_INSTRUCTION")
-        self.assertIn(118, report["issue_numbers"])
-        self.assertEqual(sorted(report["issue_numbers"]), [118, 308])
+        self.assertEqual(report["issue_numbers"], [])
 
     def test_dummy_video_driver_message_remains_headless_fallback(self):
         output = "Vulkan support is not available in current SDL video driver (dummy)\n"
@@ -4300,17 +4299,17 @@ class TestSanitizedBringup(unittest.TestCase):
 
         self.assertEqual(env["TRACE"], "1")
 
-    def test_zero_exit_before_first_hle_is_a_named_in_works_boundary(self):
+    def test_zero_exit_before_first_hle_is_a_named_boundary(self):
         status, report = self._run_case(flight_events=[])
 
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "EXITED_ZERO_BEFORE_HLE")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("before its first PSP kernel import", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -4336,7 +4335,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["failure_class"], "RUN_BUDGET_ENDED_BEFORE_FRAMEBUFFER_SETUP")
         self.assertEqual(report["exit_classification"], "RUN_BUDGET_ENDED")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("run budget ended", summary)
         self.assertNotIn("exited zero", summary.casefold())
@@ -4406,7 +4405,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "GUEST_ACTIVITY_UNVERIFIED")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertIn("telemetry did not verify a PSP kernel import",
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
@@ -4437,7 +4436,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["exit_classification"], "EXITED_ZERO")
                 self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
                 self.assertEqual(report["presentation"]["status"], "FRAME_SUBMITTED")
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
                 summary = nk_cli._bringup_human_summary(report)
                 self.assertIn(words, summary)
                 self.assertNotRegex(summary, r"#[0-9]+")
@@ -4516,10 +4515,10 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["failure_class"], "EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("before PSP display framebuffer setup", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -4531,11 +4530,10 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP")
         self.assertEqual(report["exit_classification"], "EXITED_ZERO")
-        self.assertIn(280, report["issue_numbers"])
-        self.assertEqual(sorted(report["issue_numbers"]), [280, 308])
+        self.assertEqual(report["issue_numbers"], [])
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("unloaded itself before PSP display framebuffer setup", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertIn("still needs investigation", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
@@ -4549,7 +4547,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["failure_class"], "DISPLAY_PROGRESS_UNVERIFIED")
         self.assertEqual(report["stages"]["launch"]["status"], "FAIL")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertIn("did not verify PSP display framebuffer setup",
                       nk_cli._bringup_human_summary(report))
         nk_cli.validate_bringup_report(report)
@@ -4781,8 +4779,8 @@ class TestSanitizedBringup(unittest.TestCase):
                 if error is full:  # its reason, without the path, and nothing after what stopped (#6165)
                     self.assertEqual(printed[-2:], [
                         "No space left on device",
-                        "Bring-up stopped at prepare_import: GUEST_MODULE_STAGE_FAILED; related support is in the "
-                        "works. Nakagawa couldn't set up the game's program files."])
+                        "Bring-up stopped at prepare_import: GUEST_MODULE_STAGE_FAILED. "
+                        "Nakagawa couldn't set up the game's program files."])
 
     def test_disc_whose_modules_the_runtime_serves_translates_no_guest_module(self):
         """A disc module the runtime replaces completely is left out of translation.
@@ -4843,7 +4841,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["reached_stage"], "inspect")
         self.assertEqual(report["failure_class"], "MODIFIED_DUMP_CFW_LOADER")
-        self.assertIn(308, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertEqual(report["stages"]["prepare_import"]["status"], "NOT_RUN")
         self.assertIn(
             "MODIFIED_DUMP_CFW_LOADER",
@@ -4876,6 +4874,19 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertIn("does not provide decrypted executables", summary)
         self.assertIn("unmodified copy of your disc", summary)
         nk_cli.validate_bringup_report(report)
+
+    def test_invalid_program_stays_invalid_without_an_issue(self):
+        for name, program, decrypted in (("empty", bytes(512), None),
+                                    ("invalid-copy", build_psp_container(), b"not an ELF")):
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                iso = root / "invalid.iso"
+                create_test_iso_with_executables(iso, program, disc_id="ULUS99998", title="Invalid")
+                status, report = self._run_module_fixture(iso, root, user_decrypted_eboot=decrypted)
+                self.assertEqual(status, 1)
+                self.assertEqual(report["failure_class"], "INVALID_ISO")
+                self.assertEqual(report["issue_numbers"], [])
 
     def test_encrypted_disc_bringup_advice_works_with_the_players_data_folder(self):
         """The advice for an encrypted program is true: --user-data-root finds the decrypted file.
@@ -5346,7 +5357,7 @@ class TestSanitizedBringup(unittest.TestCase):
             "the fixed main image is refused before disc-module discovery",
         )
         self.assertEqual(report["stages"]["analyze"]["status"], "NOT_RUN")
-        self.assertIn(308, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         nk_cli.validate_bringup_report(report)
 
     def test_encrypted_iso_module_is_counted_at_crypto_boundary(self):
@@ -5365,7 +5376,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(report["reached_stage"], "prepare_import")
         self.assertEqual(report["failure_class"], "GUEST_MODULE_DECRYPTION_REQUIRED")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertEqual(report["counts"]["modules"], 2)
         self.assertEqual(report["counts"]["encrypted_modules"], 1)
         nk_cli.validate_bringup_report(report)
@@ -5429,7 +5440,7 @@ class TestSanitizedBringup(unittest.TestCase):
         # A still-encrypted "decrypted" copy is not a usable module, and
         # and the command-line build decrypts nothing (#308).
         self.assertEqual(report["failure_class"], "GUEST_MODULE_DECRYPTION_REQUIRED")
-        self.assertEqual(report["issue_numbers"], [308])
+        self.assertEqual(report["issue_numbers"], [])
         nk_cli.validate_bringup_report(report)
 
     def test_catalog_bringup_stages_user_decrypted_prx(self):
@@ -5752,8 +5763,8 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotIn("08800000", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("UNSUPPORTED_IMPORT (sceSynthetic, NID 0x12345678)", summary)
-        self.assertIn("related support is in the works", summary)
-        self.assertIn(308, report["issue_numbers"])
+        self.assertNotIn("related support is in the works", summary)
+        self.assertEqual(report["issue_numbers"], [])
         self.assertNotRegex(summary, r"#[0-9]+")
         self.assertNotIn("#71", summary)
         nk_cli.validate_bringup_report(report)
@@ -5773,16 +5784,17 @@ class TestSanitizedBringup(unittest.TestCase):
         cases = (
             ("named-stop", [], refusal("sceNetInetInit", 4323), "sceNetInetInit", [4323]),
             ("known-nid", [], missing_http, None, [4323]),
-            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", [1139]),
+            ("adhoc", [], refusal("sceNetAdhocctlInit", 1139), "sceNetAdhocctlInit", []),
             ("unrelated", [], refusal("sceKernelAllocMemoryBlock", 4323),
-             "sceKernelAllocMemoryBlock", [308]),
+             "sceKernelAllocMemoryBlock", []),
             ("network-analysis", http_imports, refusal("sceSslInit", 308), "sceSslInit", [4323]),
             ("mixed-analysis", http_imports + other_imports, refusal("sceNetAdhocctlInit", 9999),
-             "sceNetAdhocctlInit", [308, 1139, 4323]),
+             "sceNetAdhocctlInit", [4323]),
             ("mixed-runtime", [], missing_http * 2 + missing_other + refusal("sceNetAdhocctlInit", 4323),
-             "sceNetAdhocctlInit", [308, 1139, 4323]),
-            ("legacy-nid", [], "HLE: unknown nid\n", None, [308]),
-            ("legacy-import", [], "HLE: unimplemented import\n", None, [308]),
+             "sceNetAdhocctlInit", [4323]),
+            ("untracked", [], "UNSUPPORTED_IMPORT: sceExample unsupported; the run stops here\n", "sceExample", []),
+            ("legacy-nid", [], "HLE: unknown nid\n", None, []),
+            ("legacy-import", [], "HLE: unimplemented import\n", None, []),
         )
         for case, imports, output, boundary, issues in cases:
             with self.subTest(case=case):
@@ -5797,7 +5809,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["stages"]["launch"]["status"], "FAIL", report["failure_class"])
                 self.assertEqual(report["failure_class"], "UNSUPPORTED_IMPORT")
                 self.assertEqual(report["runtime_boundary"], boundary)
-                self.assertIn({"code": "EXPERIMENTAL", "status": "IN_PROGRESS", "issue_numbers": [308]},
+                self.assertIn({"code": "EXPERIMENTAL", "status": "IN_PROGRESS", "issue_numbers": []},
                               report["preflight_checks"])
                 self.assertEqual(
                     report["unsupported_imports"],
@@ -5807,6 +5819,8 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertNotIn("08800000", json.dumps(report))
                 nk_cli.validate_bringup_report(report)
                 self.assertEqual(report["issue_numbers"], issues)
+                self.assertEqual("related support is in the works" in nk_cli._bringup_human_summary(report),
+                                 bool(issues))
 
     def test_missing_runtime_entry_is_named_without_reporting_address(self):
         status, report = self._run_case(
@@ -5823,7 +5837,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["process_exit_code"], 2)
         self.assertNotIn("08800000", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5846,7 +5860,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["runtime_output_kind"], "DRIVER_INPUT_READ_FAILURE")
         self.assertNotIn("synthetic/private-title", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5861,7 +5875,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["runtime_output_kind"], "DRIVER_TRACE_INPUT_FAILURE")
         self.assertNotIn("reference.trace", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5880,7 +5894,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotIn("08800000", json.dumps(report))
         self.assertNotIn("private retail detail", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -5899,11 +5913,11 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertEqual(report["failure_class"], "UNRESOLVED_DISPATCH_TARGET")
         self.assertEqual(report["runtime_output_kind"], "DISPATCH_MISS")
-        self.assertIn(118, report["issue_numbers"])
+        self.assertEqual(report["issue_numbers"], [])
         self.assertNotIn("08800000", json.dumps(report))
         summary = nk_cli._bringup_human_summary(report)
         self.assertIn("unresolved dispatch target", summary)
-        self.assertIn("related support is in the works", summary)
+        self.assertNotIn("related support is in the works", summary)
         self.assertNotRegex(summary, r"#[0-9]+")
         nk_cli.validate_bringup_report(report)
 
@@ -6742,7 +6756,7 @@ class TestSanitizedBringup(unittest.TestCase):
              "synthesize readiness, so the run stops at libfont-startup-unavailable\n",
              "RUNTIME_SEMANTIC_BOUNDARY", "LIBFONT_STARTUP_UNAVAILABLE"),
             ("UNSUPPORTED_IMPORT: sceKernelAllocMemoryBlock placement kind 1 is not supported "
-             "yet; the run stops here (#308)\n", "UNSUPPORTED_IMPORT", "sceKernelAllocMemoryBlock"),
+             "yet; the run stops here\n", "UNSUPPORTED_IMPORT", "sceKernelAllocMemoryBlock"),
         )
         for index, (output, failure, boundary) in enumerate(cases):
             with self.subTest(boundary=boundary):
@@ -6754,7 +6768,7 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["failure_class"], failure)
                 self.assertEqual(report["runtime_output_kind"], "SEMANTIC_BOUNDARY")
                 self.assertEqual(report["runtime_boundary"], boundary)
-                self.assertEqual(report["issue_numbers"], [308])
+                self.assertEqual(report["issue_numbers"], [])
                 self.assertNotIn("08800000", json.dumps(report))
                 summary = nk_cli._bringup_human_summary(report)
                 self.assertIn(boundary, summary)
@@ -6784,7 +6798,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(nk_cli.runtime_stop(
             "SEMANTIC_BOUNDARY: VRAM_DEPTH_STRIDE_UNSUPPORTED; depth stride is not supported yet.\n"
             "VTIMER_HANDLER: fn=0x08800000 uid=0x10 has no nested guest-call frame; "
-            "the run stops here (#308)\n"),
+            "the run stops here\n"),
             ("BOUNDARY", "VTIMER_HANDLER"))
 
     def test_an_adhocctl_handler_fault_is_a_named_boundary(self):
@@ -6886,7 +6900,9 @@ class TestBringupCaptureRounds(unittest.TestCase):
                                        reporter=argparse.Namespace(log=lambda _text: None))
             captures = nk_cli._package_code_captures(build, build_args.user_data_root)
             with nk_cli._code_captures_in_codegen_args(captures):
-                self.build_user_args.append(os.environ.get("CODEGEN_USER_ARGS"))
+                args = os.environ.get("CODEGEN_USER_ARGS")
+                listing = Path(args.removeprefix("--code-capture-list=")) if args else None
+                self.build_user_args.append(listing.read_text(encoding="utf-8").splitlines() if listing else None)
             stage_observer("codegen", "START", 0)
             stage_observer("codegen", "PASS", 3)
             build_args.aot_stage_result = {"status": "REUSED", "reason": "NONE"}
@@ -6964,9 +6980,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
         return status, report
 
     def _translated(self, build_index):
-        user_args = self.build_user_args[build_index] or ""
-        return sorted(token.removeprefix("--code-capture=") for token in user_args.split()
-                      if token.startswith("--code-capture="))
+        return self.build_user_args[build_index] or []
 
     def test_a_run_without_a_capture_takes_one_round_unchanged(self):
         status, report = self._run([None])
@@ -7051,36 +7065,12 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(report["code_capture"]["stop"], "BRINGUP_CAPTURE_MISSING")
         self.assertIn("BRINGUP_CAPTURE_MISSING: round 1 stopped at", self.printed)
 
-    def test_a_capture_folder_with_a_space_is_named_by_its_short_form(self):
-        """CODEGEN_USER_ARGS reaches the codegen recipe unquoted, so a capture under a data
-        folder with a space is named by its 8.3 short form, never word-split."""
-        case_root = self.root / "data root" / "case"
-        capture_dir = (case_root / "work" / "user-data" / "cache" / "bringup" / "ULUS99998"
-                       / "captures")
-        short_dir = self.root / "DATARO~1" / "captures"
-
-        def short_form(path):
-            self.assertEqual(Path(path).resolve(), capture_dir.resolve())
-            return short_dir
-
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", side_effect=short_form):
+    def test_a_capture_folder_needs_no_short_name(self):
+        case_root = self.root / "data $x & # 雪" / "case"
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
             status, report = self._run([("wrote", self.CAPTURE_A), None], case_root=case_root)
         self.assertEqual(status, 0, report)
-        self.assertEqual(self.build_user_args[1], f"--code-capture={(short_dir / self.CAPTURE_A).as_posix()}")
-        self.assertEqual(self._translated(1), [(short_dir / self.CAPTURE_A).as_posix()])
-
-    def test_a_capture_folder_with_no_safe_name_is_a_named_codegen_failure(self):
-        # A space alone is quoted (test_package_cache); quotes do not help every other character.
-        case_root = self.root / "data & root" / "case"
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None), \
-                mock.patch.object(title_codegen_plan, "_plain_name", side_effect=lambda path: path):
-            status, report = self._run([("wrote", self.CAPTURE_A)], case_root=case_root)
-        self.assertEqual(status, 1)
-        # Round 2 never built with a split argument: only round 1's build ran.
-        self.assertEqual(self.build_user_args, [None])
-        self.assertEqual(report["failure_class"], "CODEGEN_FAILED")
-        self.assertEqual(report["stages"]["codegen"]["status"], "FAIL")
-        self.assertIn("PACKAGE_UNSUPPORTED_PATH: code-capture folder", self.printed)
+        self.assertEqual(self._translated(1), [(self.capture_dir / self.CAPTURE_A).as_posix()])
 
     def test_a_damaged_capture_is_a_named_codegen_failure_not_a_build(self):
         """Bring-up checks its captures with the player's build rule (#4010): a file that does
@@ -7214,7 +7204,7 @@ class TestBringupReportOpcodeNames(unittest.TestCase):
         report = nk_cli._new_bringup_report()
         report["counts"]["functions"] = 4
         report["counts"]["unsupported_opcodes"] = {"REGIMM-OTHER": 1}
-        nk_cli._fail_bringup(report, "codegen", "CODEGEN_FAILED", [308], 12)
+        nk_cli._fail_bringup(report, "codegen", "CODEGEN_FAILED", [4323], 12)
         report_path = self.root / "schema-invalid.json"
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -7229,7 +7219,7 @@ class TestBringupReportOpcodeNames(unittest.TestCase):
         self.assertEqual(payload["reached_stage"], "codegen")
         self.assertEqual(payload["stages"]["codegen"], {"status": "FAIL", "duration_ms": 12})
         self.assertEqual(payload["failure_class"], "CODEGEN_FAILED")
-        self.assertEqual(payload["issue_numbers"], [308])
+        self.assertEqual(payload["issue_numbers"], [4323])
 
     def test_each_stage_has_its_own_fallback(self):
         expected = {
@@ -7399,7 +7389,7 @@ class TestProductStatusCopy(unittest.TestCase):
         report_source = self._source("tools/title_codegen_plan.py")
         self.assertIn(
             "fonts: import your own PSP fonts; the public PGF reader is "
-            "available for supported inputs (#474)",
+            "available for supported inputs",
             report_source,
         )
         self.assertNotIn("PGD-protected data: unavailable", report_source)

@@ -2681,17 +2681,13 @@ void sr_hle_test_sysreg_reset(void) {
 
 static void hle_record_unsupported_import_stop(uint32_t, const char *);
 
-/* The open issue a stop at an import cites, in its UNSUPPORTED_IMPORT line and its boot event
- * (#4317): the ad hoc stack's design (#1139) for sceNetAdhoc, the offline infrastructure calls
- * (#4323) for the rest of sceNet, sceHttp and sceSsl, and the path from a disc to Play (#308) for
- * everything else. The native player's known causes (src/player/player_state.c) match it. */
+/* Only offline infrastructure calls have an open tracker. */
 unsigned hle_import_stop_issue(const char *import_name) {
-    if (!import_name) return 308u;
-    if (strncmp(import_name, "sceNetAdhoc", 11) == 0) return 1139u;
+    if (!import_name || strncmp(import_name, "sceNetAdhoc", 11) == 0) return 0u;
     if (strncmp(import_name, "sceNet", 6) == 0 || strncmp(import_name, "sceHttp", 7) == 0 ||
         strncmp(import_name, "sceSsl", 6) == 0)
         return 4323u;
-    return 308u;
+    return 0u;
 }
 
 /* A handler that meets an argument shape this runtime does not model stops the run by name,
@@ -2711,8 +2707,11 @@ uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(detail, sizeof(detail), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here (#%u)\n", import_name, detail,
-            hle_import_stop_issue(import_name));
+    unsigned issue = hle_import_stop_issue(import_name);
+    if (issue)
+        fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here (#%u)\n", import_name, detail, issue);
+    else
+        fprintf(stderr, "UNSUPPORTED_IMPORT: %s %s; the run stops here\n", import_name, detail);
 #ifdef SR_HLE_THREAD_SELFTEST
     s_hle_unmodelled_stops++;
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
@@ -3826,7 +3825,7 @@ static uint32_t vtimer_call_handler(CpuState *s, const VTimer *t, uint64_t sched
     if (!sr_nested_frame_acquire(sched_current_uid(), &frame_sp, &frame) || frame_sp < 0x40u ||
         !sr_guest_span_writable((frame_sp - 16u) & ~7u, 16u)) {
         fprintf(stderr, "VTIMER_HANDLER: fn=0x%08x uid=0x%x has no nested guest-call frame; "
-                        "the run stops here (#308)\n", t->handler, t->uid);
+                        "the run stops here\n", t->handler, t->uid);
         if (frame >= 0) (void)sr_nested_frame_release(frame);
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = t->handler;
@@ -5353,9 +5352,11 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
     }
     FILE *events = fopen(path, "ab");
     if (!events) return;
-    fprintf(events,
-            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
+    unsigned issue = hle_import_stop_issue(name);
+    if (issue)
+        fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n", boundary, issue);
+    else
+        fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s\n", boundary);
     fclose(events);
 }
 

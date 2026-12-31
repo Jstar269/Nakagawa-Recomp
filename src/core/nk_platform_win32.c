@@ -462,26 +462,6 @@ bool nk_platform_remove_empty_dir(const char *path) {
     return RemoveDirectoryW(wpath) != 0;
 }
 
-bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
-    if (!dir || !*dir || !fn) return false;
-    char pattern[32768];
-    int written = snprintf(pattern, sizeof(pattern), "%s\\*", dir);
-    if (written < 0 || (size_t)written >= sizeof(pattern)) return false;
-    WCHAR wpattern[32768];
-    if (!file_path(pattern, wpattern, sizeof(wpattern) / sizeof(WCHAR))) return false;
-    WIN32_FIND_DATAW data;
-    HANDLE find = FindFirstFileW(wpattern, &data);
-    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
-    do {
-        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-        char name[1024];
-        if (!wide_to_utf8(data.cFileName, name, sizeof(name))) continue;
-        if (!fn(name, ctx)) break;
-    } while (FindNextFileW(find, &data));
-    FindClose(find);
-    return true;
-}
-
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static char s_test_broken_listing[256];
 
@@ -508,6 +488,30 @@ static bool listing_next(HANDLE find, WIN32_FIND_DATAW *data, const char *dir, s
     (void)listed;
 #endif
     return FindNextFileW(find, data) != 0;
+}
+
+bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
+    if (!dir || !*dir || !fn) return false;
+    char pattern[32768];
+    int written = snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+    if (written < 0 || (size_t)written >= sizeof(pattern)) return false;
+    WCHAR wpattern[32768];
+    if (!file_path(pattern, wpattern, sizeof(wpattern) / sizeof(WCHAR))) return false;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(wpattern, &data);
+    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool stopped = false;
+    size_t listed = 0u;
+    do {
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        ++listed;
+        char name[1024];
+        if (!wide_to_utf8(data.cFileName, name, sizeof(name))) continue;
+        stopped = !fn(name, ctx);
+    } while (!stopped && listing_next(find, &data, dir, listed));
+    const bool whole = stopped || GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(find);
+    return whole;
 }
 
 /* Count or report skipped entries only for strict walks. */
