@@ -81,7 +81,7 @@ Each row is something you are about to do. Find yours and read what it points to
   the public `gu-cube` sample as the example, and how names and entries come back to the build.
 - [`PLATFORMS.md`](PLATFORMS.md) covers platform support tiers, the host contract and how to add a target.
 - [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — portability plan.
-- [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) — Linux/WSL development commands and gate inventory (issue #306).
+- [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) — Linux/WSL development commands and gate inventory.
 - [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) — building and running the Android app (issue #360).
 - [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md) — authentic-vs-enhanced
   boundary, declarative frame-rate rescale packages, fail-closed stock-digest verification,
@@ -257,7 +257,7 @@ Every substantial document carries one status.
 | `TITLE_CODEGEN_PLAN.md` | CURRENT | Manifest-to-build ownership chain |
 | `PLATFORMS.md` | CURRENT | Platform support tiers, host contract and bring-up order |
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
-| `LINUX_DEVELOPMENT.md` | CURRENT | Linux/WSL dev commands and gate inventory (issue #306) |
+| `LINUX_DEVELOPMENT.md` | CURRENT | Linux/WSL dev commands and gate inventory |
 | `ANDROID_DEVELOPMENT.md` | CURRENT | Android build, emulator run and status (issue #360) |
 | `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch; the three play modes |
 | `STATIC_VERIFY.md` | CURRENT | Oracle-free verification and blocked external-input gates |

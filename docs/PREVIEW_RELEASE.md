@@ -16,7 +16,9 @@ maintainer's candidate specification and reproduction procedure.
 
 ## What this release contains
 
-The release is a Windows public-source and reproducibility package built from the sanitized source tree:
+A release holds the player for Windows 11 x64 (a portable ZIP and an installer), an Experimental Linux x64
+archive and an Experimental Android app ([asset names](#release-asset-names)), all built from the sanitized source
+tree. These parts and gates of that tree go into it:
 
 - **Synthetic production smoke:** `mingw32-make production-smoke` generates a synthetic PSP PRX fixture from checked-in generator source into `build/`, statically translates MIPS to C, compiles native code, and verifies and runs the AOT result.
 - **Fail-closed dispatch floor:** `mingw32-make production-smoke-gap` runs the same synthetic workload with one function deliberately omitted from AOT emission, exercising the production dispatch seam.
@@ -36,10 +38,10 @@ The package also includes the public documentation selected by the packaging com
 
 This is the limitations section, not a footnote:
 
-- **Not every disc goes from image to Play.** This release is an experimental preview. The player takes a disc image you own through setup, **BUILD GAME** and **PLAY**, and few titles are playable yet. How far games get is in [`COMPATIBILITY.md`](COMPATIBILITY.md#whole-library).
+- **Not every disc goes from image to Play.** The player takes a disc image you own through setup, **BUILD GAME** and **PLAY**, and few titles are playable yet. How far games get is in [`COMPATIBILITY.md`](COMPATIBILITY.md#whole-library).
 - **Generic raw-ISO to Play coverage is limited.** The player decrypts the encrypted executable and modules of a UMD disc image you own, locally ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); one it can't decrypt fails closed by name. PGD-protected data files on that disc are read in memory while the game runs, automatically and with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). Game files locked to one PSP also need [that PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id). The in-product staging wizard and **BUILD GAME** action are connected ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). The release ZIP carries the build tools under `prereqs/`, so **BUILD GAME** downloads nothing. A source build without them offers one consent to download and verify the pinned build prerequisites from their declared official hosts ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)); unsupported title profiles and imports stop at named boundaries.
 - **Audio output requires a connected audio device.** Public builds drive one SDL3 audio stream per sceAudio channel ([#301](https://github.com/Jstar269/nakagawa-recomp/issues/301), [#411](https://github.com/Jstar269/nakagawa-recomp/pull/411)); with no audio device the game runs silently after one message.
-- **Windows 11 x64 only.** Verified on Windows 11 x64 only. It makes no Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)), macOS ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)), or Android ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) support claim.
+- **Windows 11 x64 is the supported platform.** The Linux archive ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)) and the Android app ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) are Experimental. Nothing runs on macOS yet ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)).
 - **Synthetic executables prove synthetic contracts only.** They do not prove commercial-title compatibility, complete Allegrex interpreter coverage, software/Vulkan agreement with a PSP, or physical PSP correctness.
 - **No proprietary content.** No retail executable, ISO, asset, decrypted module, generated retail C, save, key, private trace/capture, private route, private path, or firmware font is shipped.
 - **Local passes are not hosted-CI or publication authority.** The final publication requires maintainer-controlled provenance refresh, green hosted CI, and the gates described in [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md).

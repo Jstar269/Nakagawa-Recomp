@@ -63,10 +63,9 @@ first N bytes at a measured boundary; the probe reports success in the record's
 overrun on the reading side; a cell that cannot be recorded in user mode is a `SKIP`
 row with its reason.
 
-Bounded follow-up cases for issues #69, #311, and #303 are `CASE=ge-nan`,
-`CASE=audio-query`, and `CASE=dma-cells`; these remain `NOT_RUN`. The
-`CASE=delay-zero` records were measured on the accepted 2026-10-01 PSPLink
-campaign and are indexed in `docs/HARDWARE_ORACLE.md`.
+`CASE=ge-nan` (#69), `CASE=audio-query` (#311), `CASE=dma-cells` (#303) and
+`CASE=delay-zero` were measured on a PSP-3000; `docs/HARDWARE_ORACLE.md` indexes
+their records.
 
 ## Checking a built probe before it is loaded
 
@@ -319,8 +318,9 @@ and try. Every cell must keep `P`, payload mutations, and all guards at zero.
 Tier B emits four records for each existing launch, with deltas 1, 4, `0x1000`,
 and `0x2000`; destination overrun bytes are classified separately in the
 post-guard and overflow band. These are bounded declared-payload controls,
-not actually invalid physical spans. All Tier S/B hardware results remain
-`NOT_RUN`; the K3/K4 invalid-span distinction remains in the works under #303.
+not actually invalid physical spans. Both tiers were measured in November 2026
+(`docs/HARDWARE_ORACLE.md`). K3 and K4 are not told apart: a copy past the end of
+memory can hang the console, so it is not run (#303).
 
 Terminal outcomes are deliberately distinct:
 
@@ -568,8 +568,8 @@ The five `CASE=dma-invalid-tail-*` launches remain one case per launch. Tier S
 uses only size-zero requests. Tier B keeps the complete requested source and
 destination spans inside the probe-owned scratch block or module-owned array;
 it measures bounded overrun classification and never treats `K` as a physical
-invalid boundary. An unowned destination tail remains `SKIP`; invalid-span
-validation and K3/K4 remain `NOT_RUN` under #303.
+invalid boundary. An unowned destination tail remains `SKIP`; invalid spans, which
+would tell K3 from K4, are not run on purpose (#303).
 
 ## Allegrex and syscall timing (`CASE=cpu-timing`; [issue #1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296))
 

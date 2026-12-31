@@ -964,16 +964,15 @@ make CC=gcc showcase-linux   # needs PSPDEV at /usr/local/pspdev, as above
 ```
 
 The smoke selects SDL's dummy video and audio drivers and runs without a desktop or
-GPU. This confirms the Linux runtime builds and runs the showcase fixtures; general
-consumer ISO compatibility and interactive Linux presentation are not supported
-([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+GPU. It shows that the Linux runtime builds and runs the showcase fixtures. It does not check a
+commercial game, or a window, sound and controllers on a real Linux desktop ([#6166](https://github.com/Jstar269/nakagawa-recomp/issues/6166)).
 
 ## Linux portable archive (Experimental)
 
 `make linux-portable` writes a `.tar.gz` of the native player that a Linux user can unpack and
 start without a compiler ([#4257](https://github.com/Jstar269/nakagawa-recomp/issues/4257)). It is
-Experimental and not a release: the release asset contract refuses its name, and the Windows ZIP is
-still the only player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+Experimental and not a release: the release asset contract refuses its name. A release carries its own
+[Linux x64 archive](#linux-x64-archive-experimental), which is Experimental too.
 
 Build it on a Linux checkout with the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 built as in
 [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md), and `objdump` from binutils (on Debian and Ubuntu,
@@ -2587,9 +2586,8 @@ in `tools/test_prereq_fetcher.py` refuses `NOASSERTION`; the consent card would 
 entry as under review.
 
 This automatic prerequisite flow currently targets Windows x64 with the
-UCRT64 package set. Linux prerequisite installation is not supported
-([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)); the wider
-distribution and update contract remains tracked by [#324](https://github.com/Jstar269/nakagawa-recomp/issues/324).
+UCRT64 package set. On Linux, install the build tools yourself, or build
+[in a container](#build-games-on-a-read-only-system).
 
 ### Network use
 

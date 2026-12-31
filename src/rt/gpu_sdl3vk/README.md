@@ -197,10 +197,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   source colour, and min/max with those src factors) go through the shader or drop the
   premultiply, because fixed-function blending would otherwise read the premultiplied
   colour that `ge.c` never uses.
-- The R6 colour product in `ge_raster_ref.c` (SPEC_ASSUMPTION until the #343 P8/P9 oracle
-  cells run) is not the software blender's product. On the same synthetic draws both the
-  GPU and `ge.c` differ from R6 by at most 2 LSB, so R6 is not a parity target until a
-  hardware cell settles which product the PSP uses.
+- A PSP multiplies a colour by a blend factor as `((2v + 1)(2f + 1)) >> 10`, the R6 product of
+  `ge_raster_ref.c`. `ge.c` does the same and matches all 189 `PSP-GE-RASTER-001` cells
+  (`docs/HARDWARE_ORACLE.md`). Fixed-function blending on the GPU may differ from it by at most
+  2 per channel; [#2808](https://github.com/Jstar269/nakagawa-recomp/issues/2808) is to make it exact.
 - A/B harness: run twice with `SR_FBSNAP=1` (once `SR_GPU_GE=0`), then
   `python tools/ppmdiff.py dirA dirB`. Title/menu sequence matches pixel-exactly
   except dithering. Measured GE cost on the intro: ~1700ms/60-frames software →

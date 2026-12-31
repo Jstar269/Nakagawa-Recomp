@@ -1375,8 +1375,8 @@ every test exactly once; each test already uses its own temporary data roots. Th
 and smokes run from that tree. A second step builds every target in the CMake `Release`
 configuration, in its own tree: `-O3` under the top-level `-Wall -Wextra -Werror` reports warnings
 the default build type does not, and such a break went unseen until #3134. That step compiles and
-links only; it runs no test from the Release tree. Consumer ISO compatibility on Linux is not supported
-(#306); these checks do not establish PSP hardware acceptance or interactive desktop presentation.
+links only; it runs no test from the Release tree. These checks run no commercial
+game and establish neither PSP hardware acceptance nor a window on a real Linux desktop (#6166).
 
 ### Android emulator smoke
 

@@ -7381,8 +7381,8 @@ shares with the 2026-11-12 run equal that run's. The raw envelope stays private.
 The cells are described by their arguments, not by case ids, because the public stream registers none of them.
 Each used a core of grain 256 and 32 voices initialised fresh. The caller's buffer held a known ramp before the
 call and was read in three 32-sample windows; "untouched" means those windows. Only the `__sceSasCoreWithMix` cells
-are published here; the run's other cells (`__sceSasSetVolume` rounding, PCM pitch, and the argument checks of
-other SAS calls) wait for their own change under #2807.
+are described here; the volume and pitch answers are under
+[the 2026-11-07 capture](#psp-sas-003-capture-2026-11-07).
 
 - *One side out of range,* output mode 0, no voice keyed: (-0x1000, 0x1000), (-1, 0x1000), (0x1000, -1),
   (-0xfff, 0x1000), (0, -0x2000), (0x1001, 0x1000), (0x1000, 0x1001), (0x1000, 0x1fff), (0x2000, 0x1000) and
