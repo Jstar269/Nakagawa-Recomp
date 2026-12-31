@@ -2231,7 +2231,9 @@ class BuildTreeTests(unittest.TestCase):
 
     def _run(self, out: Path | None = None) -> dict[str, tuple[int, str]]:
         inc = self.root / "inc"
-        return toolchain.write_build_tree(out or self.out, self.repo, inc, inc)
+        written: dict[str, tuple[int, str]] = toolchain.write_build_tree(
+            out or self.out, self.repo, inc, inc)
+        return written
 
     @staticmethod
     def _names(archive: Path) -> dict[str, tarfile.TarInfo]:
