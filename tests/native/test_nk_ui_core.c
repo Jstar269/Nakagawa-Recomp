@@ -3855,35 +3855,43 @@ static int test_access_press_keeps_its_control(void) {
     nk_ui_focus(ui, 4u);
     CHECK(draw_access_page(ui) == 4u, "a page that opens takes a waiting press to its first control");
     {
-        /* A press, then input that a screen acts on, in one frame: the press comes first. */
-        static const NkUiEventType after[] = {NK_UI_EV_PAGE, NK_UI_EV_EDGE, NK_UI_EV_WHEEL, NK_UI_EV_TAB,
-                                              NK_UI_EV_BACK, NK_UI_EV_MENU, NK_UI_EV_OPTIONS, NK_UI_EV_DETAILS};
-        size_t kind;
-        for (kind = 0u; kind < sizeof(after) / sizeof(after[0]); ++kind) {
-            NkUiEvent next = {0};
-            next.type = after[kind];
-            next.dir = NK_UI_DIR_RIGHT;
-            next.down = true;
-            nk_ui_push_event(ui, &enter);
-            nk_ui_push_event(ui, &next);
-            nk_ui_push_event(ui, &enter);
-            CHECK(draw_access_page(ui) == 4u && nk_ui_wait_s(ui, 37.0, 1.0) == 0.0,
-                  "the press acts, and the next frame comes at once");
-            nk_ui_begin(ui, 37.0);
-            CHECK(nk_ui_take_event(ui, after[kind], NULL) && nk_ui_take_activation(ui, 4u) &&
-                  !nk_ui_take_event(ui, after[kind], NULL), "what came after it is there then, once");
-            (void)nk_ui_end(ui);
-            nk_ui_focus(ui, 4u);
-            (void)draw_access_page(ui);
-            nk_ui_push_event(ui, &next);
-            nk_ui_begin(ui, 37.0);
-            CHECK(nk_ui_take_event(ui, after[kind], NULL), "alone it does not wait");
-            (void)nk_ui_end(ui);
-            nk_ui_focus(ui, 4u);
-            (void)draw_access_page(ui);
+        /* What a host asks before it takes more input. */
+        NkUiEvent up = enter, again = enter, finger = {0}, lift, cancelled;
+        up.down = false;
+        again.repeat = true;
+        finger.type = NK_UI_EV_POINTER;
+        finger.x = finger.y = 5.0f;
+        finger.down = true;
+        lift = cancelled = finger;
+        lift.down = cancelled.down = false;
+        cancelled.cancelled = true;
+        const struct {
+            const NkUiEvent *input[2];
+            bool waits;
+        } rows[] = {{{NULL, NULL}, false}, {{&enter, NULL}, true}, {{&enter, &up}, true}, {{&up, NULL}, false},
+                    {{&again, NULL}, false}, {{&down, NULL}, false}, {{&finger, NULL}, false},
+                    {{&finger, &lift}, true}, {{&finger, &cancelled}, false}, {{&lift, NULL}, false}};
+        size_t row;
+        for (row = 0u; row < sizeof(rows) / sizeof(rows[0]); ++row) {
+            nk_ui_drop_input(ui);
+            if (rows[row].input[0] != NULL) nk_ui_push_event(ui, rows[row].input[0]);
+            if (rows[row].input[1] != NULL) nk_ui_push_event(ui, rows[row].input[1]);
+            CHECK(nk_ui_press_waits(ui) == rows[row].waits, "a press waits from its input to its frame");
         }
+        nk_ui_drop_input(ui);
+        CHECK(!nk_ui_press_waits(NULL) && !nk_ui_focus_moved(NULL), "nothing without a UI");
     }
-    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back again");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u && !nk_ui_focus_moved(ui),
+          "back again, and not by input");
+    {
+        NkUiEvent back = down;
+        back.dir = NK_UI_DIR_UP;
+        nk_ui_push_event(ui, &down);
+        nk_ui_push_event(ui, &back);
+        CHECK(draw_access_page(ui) == 0u && nk_ui_focused(ui) == 3u && nk_ui_focus_moved(ui),
+              "a move away and back in one frame is still a move");
+        CHECK(draw_access_page(ui) == 0u && !nk_ui_focus_moved(ui), "for that frame only");
+    }
     nk_ui_push_event(ui, &down);
     nk_ui_push_event(ui, &enter);
     CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 4u &&

@@ -1132,6 +1132,10 @@ bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app) {
            player_ui_nk_draws_view(app->active_view);
 }
 
+bool player_ui_nk_press_waits(const PlayerUiNk *player) {
+    return player != NULL && player->ready && nk_ui_press_waits(player->ui);
+}
+
 void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s) {
     if (player == NULL || !isfinite(now_s)) return;
     player->clock_held = true;

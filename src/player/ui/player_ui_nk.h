@@ -2788,6 +2788,8 @@ bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);
    for one frame at most (#2810). False, with "" copied, when there is none. */
 bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
+/* nk_ui_press_waits: the next frame comes before the next press. */
+bool player_ui_nk_press_waits(const PlayerUiNk *player);
 /* How long the host's loop may wait for input, at most idle_ms, before it
    draws the next frame (nk_ui_wait_s): the rest of the display frame while something on
    screen still moves (a drag's momentum, a ring, rule or fill easing), until

@@ -817,6 +817,7 @@ static bool title_primary_focus(NkUi *ui, const PlayerUiTitleModel *model, bool 
             title_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
         }
         focus->pending = false;
+        if (nk_ui_focus_moved(ui)) focus->pressed = false;   /* also when it came back */
         if (checking && nk_ui_take_activation(ui, PLAYER_UI_ID_TITLE_PRIMARY)) focus->pressed = true;
         focus->pressed = focus->pressed && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY;
         pressed = focus->pressed && !checking;

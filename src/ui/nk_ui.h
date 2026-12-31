@@ -745,6 +745,12 @@ void nk_ui_set_layout_debug(NkUi *ui, bool enabled);
    this after nk_ui_end, so it does not turn the panel on again. */
 bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
+/* Whether the input of this frame moved the focus, also when it came back to the same control. */
+bool nk_ui_focus_moved(const NkUi *ui);
+/* Whether a press (a key, a button, a click or a tap) waits for the next frame to act. A host that
+   answers input itself draws that frame before it takes more: what Back, a shortcut or a page turn
+   shows does not have the control the press was made on. */
+bool nk_ui_press_waits(const NkUi *ui);
 /* Whether the mouse button or a finger is down. A page that scrolls a list by itself, to show
    the row that took the focus or to settle it, waits until this is false: under a held press the
    row would leave the pointer and lose its click, and a drag would be pulled back. Focus that

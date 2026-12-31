@@ -4371,15 +4371,36 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_enter_just_before_another_page_or_game_opens_the_game_it_was_pressed_on(self) -> None:
         """#6276: Enter on the second game, then Home, End or Page Down before the next frame. The second
         game opens. Failing before: another one did, or none where the page turned."""
-        for key, titles in (("KEY_HOME", 3), ("KEY_END", 3), ("KEY_END", 40), ("KEY_PAGEDOWN", 40)):
-            with self.subTest(key, titles=titles):
+        enter = ("KEY_RIGHT", "WAIT_MS=200", "WITH_NEXT", "KEY_RETURN")
+        click = (f"MOUSE_ON={0x10001}", "MOUSE_DOWN", "WAIT_MS=60", "WITH_NEXT", "MOUSE_UP")
+        for press, key, titles in ((enter, "KEY_HOME", 3), (enter, "KEY_END", 3), (enter, "KEY_END", 40),
+                                   (enter, "KEY_PAGEDOWN", 40), (click, "KEY_END", 40),
+                                   (click, "KEY_PAGEDOWN", 40), (click, "MOUSE_WHEEL=-1", 40),
+                                   (click, "KEY_ESCAPE", 40)):
+            with self.subTest(press[-1], after=key, titles=titles):
                 run = self.next_ui_run(
-                    "library", ("WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=200", "WITH_NEXT", "KEY_RETURN",
-                                key, "WAIT_MS=300", "WAIT_LAID_OUT=5000"), library_titles=titles)
+                    "library", ("WAIT_LAID_OUT=5000", *press, key, "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                    library_titles=titles)
                 frames = run["frames"]
                 assert isinstance(frames, list)
                 opened = [frame["selected_disc"] for frame in frames if frame["next_route"] == "2"]
                 self.assertEqual(set(opened), {"SCAL00001"}, run["stdout"])
+
+    def test_a_press_in_settings_just_before_back_starts_no_game(self) -> None:
+        """#6276: Settings over a playable game's page, then Confirm and Back before the next frame. Confirm
+        is Settings' own, and Back shows the game's page. Failing before: the game started."""
+        for confirm, back in (("KEY_RETURN", "KEY_ESCAPE"), ("PAD_SOUTH", "PAD_EAST")):
+            with self.subTest(confirm):
+                run = self.run_player(
+                    "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "KEY_F1", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                              "WITH_NEXT", confirm, back, "WAIT_MS=500"),
+                    post_build_ready=True, wait_background=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("settings", {frame["view"] for frame in frames}, run["stdout"])
+                self.assertEqual({frame["launch_pending"] for frame in frames}, {"0"}, run["stdout"])
+                self.assertEqual((frames[-1]["view"], frames[-1]["next_route"]), ("library", "2"), run["stdout"])
 
     def test_the_launcher_lets_the_display_sleep(self) -> None:
         """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
@@ -15730,6 +15751,31 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "problem_report")
 
+    def test_problem_report_that_fails_after_its_list_says_why(self) -> None:
+        """#6191: the tool prints the report's files, then can't give the ZIP its name. The page shows the
+        reason, which stands after the list. Failing before: only the command to run by hand."""
+        with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
+            tools = Path(tmp) / "install" / "tools"
+            tools.mkdir(parents=True)
+            (tools / "nk_cli.py").write_text(
+                "import json, sys\n"
+                "files = [{'name': f'settings/file-{i:02d}.json', 'bytes': 10} for i in range(40)]\n"
+                "print(json.dumps({'path': None if '--preview' in sys.argv else 'x.zip', 'files': files}, indent=2),"
+                " flush=True)\n"
+                "if '--preview' not in sys.argv:\n"
+                "    sys.exit('Report error: The report could not be written: in use.\\nAn unfinished file was left.')\n",
+                encoding="utf-8")
+            run = self.next_ui_run(
+                "problem-report", ("WAIT_REPORT=2|6,60000", "KEY_RETURN", "WAIT_REPORT=5|6,60000"),
+                env_extra={"NK_INSTALL_ROOT": str(tools.parent), "NK_UI_TEST_REPORT_DATA_ROOT": tmp})
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        steps, _ = self.problem_report_steps(stdout)
+        if steps[-1]["problem_report"] == "6":
+            self.skipTest("no Python interpreter on this host, so the page shows the command")
+        self.assertIn("[PLAYER_UI_TEST] problem_report_message=The report could not be written: in use. Run this",
+                      stdout)
+
     def test_android_settings_open_what_works_there(self) -> None:
         """#5924: with the host set to Android, Settings' Third-party notices opens the notices, as
         About does, and Problem report copies the log's newest lines without starting a report.
@@ -18865,8 +18911,10 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_enter_during_the_package_check_waits_for_play(self) -> None:
         """#6276: Enter while the page says that the game's build is checked starts the game once the
-        check ends, and not when the focus went to Saves first. Failing before: it opened Saves."""
-        for name, keys, launches in (("stays", (), True), ("moves", ("KEY_RIGHT", "WAIT_MS=100"), False)):
+        check ends, and not when the focus left the button first, also when it came back at once. Failing
+        before: it opened Saves."""
+        for name, keys, launches in (("stays", (), True), ("moves", ("KEY_RIGHT", "WAIT_MS=100"), False),
+                                     ("comes back", ("WITH_NEXT", "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100"), False)):
             with self.subTest(name):
                 run = self.run_player(
                     "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_ONLY_MS=200", "KEY_RETURN",

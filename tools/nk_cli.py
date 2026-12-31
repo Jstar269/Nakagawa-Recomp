@@ -6109,6 +6109,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         # The player's output file may be on the same full drive (#6191).
         cause = exc.__cause__ if isinstance(exc, report_bundle.ReportError) else exc
         if args.json and isinstance(cause, OSError) and _is_disk_full_error(cause):
+            with contextlib.suppress(OSError):   # the exit code is the answer; this line may not fit
+                sys.stderr.write(f"Report error: {exc}\n")
+                sys.stderr.flush()
             # What the streams still hold must not fail again when Python ends.
             empty = os.open(os.devnull, os.O_WRONLY)
             os.dup2(empty, 2)

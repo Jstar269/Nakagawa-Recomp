@@ -1104,7 +1104,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         return 1;
     }
     if (strcmp(token, "WITH_NEXT") == 0) {
-        /* The key or pad press after it and the input after that one come in the same frame. */
+        /* The key or pad press, or the end of a click, after it and the input after that one come
+           together, before the next frame. */
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WITH_NEXT;
         return 1;
@@ -2825,6 +2826,7 @@ static const char *player_ui_test_cover_art_busy(const PlayerApp *app) {
 /* A key's or button's whole tap, now. */
 static bool player_ui_test_tap(const SDL_Event *press) {
     SDL_Event event = *press;
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) return SDL_PushEvent(&event);   /* the end of a click */
     if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN) return false;
     if (!SDL_PushEvent(&event)) return false;
     if (event.type == SDL_EVENT_KEY_DOWN) {

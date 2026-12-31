@@ -4622,7 +4622,8 @@ static bool player_report_read_answer(const char *path, PlayerReportState *out) 
     return out->file_count > 0;
 }
 
-/* The tool's own refusal ("Report error: ..."), when it printed one. */
+/* The tool's own refusal ("Report error: ..."), when it printed one. It comes last: the answer
+   with the list of files can stand before it. */
 static void player_report_error_line(const char *path, char *out, size_t size) {
     static const char prefix[] = "Report error: ";
     char text[1024];
@@ -4631,6 +4632,7 @@ static void player_report_error_line(const char *path, char *out, size_t size) {
     size_t used;
     if (size > 0u) out[0] = '\0';
     if (!file) return;
+    if (fseek(file, -(long)(sizeof(text) - 1u), SEEK_END) != 0) rewind(file);   /* a shorter file */
     used = fread(text, 1u, sizeof(text) - 1u, file);
     fclose(file);
     text[used] = '\0';
@@ -9296,6 +9298,7 @@ struct PlayerRun {
     SDL_JoystickID gamepad_logged;   /* the pad the log last named as in use */
     uint64_t gamepad_name_retry;
     uint64_t gamepad_name_deadline;
+    bool press_drawn;   /* the last pass took no press, so that a waiting one acts first */
     /* The pad a guided calibration reads, the one in use as Calibrate was chosen (0: none).
        Another pad used meanwhile never joins its samples. */
     SDL_JoystickID calibration_pad;
@@ -13041,6 +13044,27 @@ static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
     return true;
 }
 
+/* The next event that is already there. After a press it is never another press: the frame in
+   which the first one acts comes before it, or what a key answers at once (Back, a shortcut, a
+   page turn) would put another control under that press. */
+static bool player_next_event(PlayerRun *run, SDL_Event *event) {
+    if (!player_ui_nk_press_waits(run->next_ui)) return SDL_PollEvent(event);
+    SDL_PumpEvents();
+    if (SDL_PeepEvents(event, 1, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) != 1) return false;
+    switch (event->type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_PEN_DOWN:
+        return false;
+    default:
+        return SDL_PeepEvents(event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1;
+    }
+}
+
 /* Waits for and dispatches the frame's input and worker events. */
 static void player_frame_events(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -13055,8 +13079,13 @@ static void player_frame_events(PlayerRun *run) {
                               ? player_ui_nk_wait_ms(run->next_ui, 50u) : 50u;
     uint64_t *wait_ns = player_host_wait_ns();
     uint64_t start = wait_ns ? SDL_GetTicksNS() : 0;
-    bool event_available = SDL_WaitEventTimeout(
-        &event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
+    bool event_available;
+    /* A press can wait from the last frame, whose controls had no place yet: it acts in the next
+       one. Once only, so that a launcher that draws nothing still hears everything. */
+    run->press_drawn = !run->press_drawn && player_ui_nk_press_waits(run->next_ui);
+    event_available = run->press_drawn
+        ? player_next_event(run, &event)
+        : SDL_WaitEventTimeout(&event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
     if (wait_ns) *wait_ns += SDL_GetTicksNS() - start;
     if (event_available) {
         /* Input, a window or device change, or a worker's result: this pass's frame is
@@ -13134,7 +13163,7 @@ static void player_frame_events(PlayerRun *run) {
                 }
             }
             player_ui_test_event_handled(&run->ui_test, &event);
-        } while (SDL_PollEvent(&event));
+        } while (player_next_event(run, &event));
     }
     if (run->gamepad_name_retry && SDL_GetTicks() >= run->gamepad_name_retry)
         player_pad_refresh_name(run, false);

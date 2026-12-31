@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
 import datetime as dt
 import errno
@@ -1547,7 +1548,8 @@ class CliTests(unittest.TestCase):
                 args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data), *extra]
                 with (mock.patch.object(sys, "argv", args),
                       mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
-                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", Full())):
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", Full()),
+                      mock.patch.object(sys, "stderr")):
                     self.assertEqual(nk_cli.main(), 28)
                 os.close(dup2.call_args.args[0])
                 self.assertEqual(dup2.call_args.args[1], 1)
@@ -1563,18 +1565,27 @@ class CliTests(unittest.TestCase):
                 raise OSError(errno.ENOSPC, "write")
 
         locked = PermissionError(errno.EACCES, "in use")
-        for name, out, held, expected in (("answer", Full(), "unlink", 28), ("name", io.StringIO(), "replace", 1)):
+        for name, out, held, expected in (("answer", Full(), ("unlink",), 28), ("name", io.StringIO(), ("replace",), 1),
+                                          ("both", io.StringIO(), ("replace", "unlink"), 1)):
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
                 fx = Fixture(Path(tmp))
                 args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
                 with (mock.patch.object(sys, "argv", args), mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
                       mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", out),
-                      mock.patch.object(sys, "stderr", io.StringIO()),
-                      mock.patch.object(Path if held == "unlink" else os, held, side_effect=locked)):
+                      mock.patch.object(sys, "stderr", io.StringIO()) as said, contextlib.ExitStack() as stack):
+                    for call in held:
+                        stack.enter_context(mock.patch.object(Path if call == "unlink" else os, call,
+                                                              side_effect=locked))
                     self.assertEqual(nk_cli.main(), expected)
                 for fd in {call.args[0] for call in dup2.call_args_list}:
                     os.close(fd)
-                self.assertEqual(list((fx.data / "reports").glob("*.zip")), [])
+                # Nothing stands there but an unfinished file that something else holds, and that is said.
+                left = [path.name for path in (fx.data / "reports").iterdir()]
+                self.assertEqual([path.endswith(".zip.partial") for path in left], [True] * ("unlink" in held))
+                lines = said.getvalue().splitlines()
+                self.assertRegex(lines[0], r"^Report error: The report could not be written: [^\n]+\.$")
+                self.assertEqual(lines[1:], [f"An unfinished file was left in the reports folder: {path}"
+                                             for path in left])
 
     @unittest.skipUnless(os.path.exists("/dev/full"), "needs a full device")
     def test_answer_on_a_full_device(self) -> None:

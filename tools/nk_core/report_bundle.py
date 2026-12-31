@@ -1200,9 +1200,11 @@ def write_bundle(plan: BundlePlan, output_dir: Path, now: _dt.datetime | None = 
             answer(final)
         os.replace(partial, final)
     except OSError as exc:
+        reason = f"The report could not be written: {exc.strerror or exc}."
         try:
-            partial.unlink()
+            partial.unlink(missing_ok=True)
         except OSError:
-            pass
-        raise ReportError(f"The report could not be written: {exc.strerror or exc}.") from exc
+            # On a line of its own: the player shows the first one (player_report_error_line).
+            reason += f"\nAn unfinished file was left in the reports folder: {partial.name}"
+        raise ReportError(reason) from exc
     return final
