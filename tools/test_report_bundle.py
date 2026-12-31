@@ -324,7 +324,7 @@ class OutsideProfilePathTests(unittest.TestCase):
                 self.assertEqual(rb.redact_text(text, rb.Identity()), expected)
 
     def test_android_storage_in_a_log(self) -> None:
-        app = "/sdcard/Android/data/org.example.app/files/log.txt"
+        app = "/sdcard/Android/data/io.github.jstar269.nakagawa/files/log.txt"
         text = (f"read {app}\nbackup /storage/ABCD-1234/My Saves/x.zip failed\n"
                 "open /storage/emulated/0/Android/database/Morgan/x\n"
                 "Use /storage or /sdcard for shared files.")

@@ -10959,9 +10959,41 @@ static size_t player_report_match_unc_host(const char *p) {
     return share != NULL ? (size_t)(share - p) : 0;
 }
 
-/* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
-static size_t player_report_match_outside_start(const char *start, const char *p) {
-    if (!strncmp(p, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1)) return sizeof(NK_DISC_DOCUMENT) - 1;
+/* Only the release and nightly application IDs from android/app/build.gradle.kts. */
+static size_t player_report_android_start(const char *p) {
+    static const char app[] = "Android/data/io.github.jstar269.nakagawa";
+    const char *cur = p;
+    if (!strncmp(cur, "/sdcard/", 8)) {
+        cur += 8;
+    } else if (!strncmp(cur, "/storage/", 9)) {
+        cur += 9;
+        if (!strncmp(cur, "emulated/", 9)) {
+            cur += 9;
+            if (!isdigit((unsigned char)*cur)) return 0;
+            while (isdigit((unsigned char)*cur)) ++cur;
+        } else {
+            /* A card label can contain spaces and non-ASCII characters. */
+            size_t card = strcspn(cur, "/\r\n\t\"");
+            if (!card) return 0;
+            cur += card;
+        }
+        if (*cur != '/') return 0;
+        ++cur;
+    } else {
+        return 0;
+    }
+    if (!strncmp(cur, app, sizeof(app) - 1u)) {
+        const char *end = cur + sizeof(app) - 1u;
+        if (!strncmp(end, ".nightly", 8)) end += 8;
+        if (!*end || *end == '/') return 0;
+    }
+    return (size_t)(cur - p);
+}
+
+/* Android storage is matched before the general profile shapes, other paths afterwards. */
+static size_t player_report_match_outside_start(const char *start, const char *p, bool android) {
+    if (!android && !strncmp(p, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1))
+        return sizeof(NK_DISC_DOCUMENT) - 1;
     if (p > start) {
         char prev = p[-1];
         bool escaped_break = (p - start >= 2) && p[-2] == '\\' &&
@@ -10969,6 +11001,10 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         bool word_before = isalnum((unsigned char)prev) || prev == '_' ||
                            prev == '.' || prev == '\\' || prev == '-';
         if (word_before && !escaped_break) return 0;
+    }
+    if (android) {
+        if (p > start && (unsigned char)p[-1] >= 0x80u) return 0;
+        return player_report_android_start(p);
     }
     const char *cur = p;
     size_t device = player_report_match_device_prefix(cur);
@@ -10985,32 +11021,6 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         cur += 2;
     } else if (strncmp(cur, "/mnt/", 5) == 0 && isalpha((unsigned char)cur[5])) {
         cur += 6;
-    } else if (*cur == '/') {
-        if (strncmp(cur, "/sdcard/", 8) == 0) {
-            cur += 8;
-        } else if (strncmp(cur, "/storage/", 9) == 0) {
-            cur += 9;
-            if (strncmp(cur, "emulated/", 9) == 0) {
-                cur += 9;
-                if (!isdigit((unsigned char)*cur)) return 0;
-                while (isdigit((unsigned char)*cur)) ++cur;
-            } else {
-                const char *card = cur;
-                while (isalnum((unsigned char)*cur) || *cur == '_' || *cur == '-' || *cur == '.') ++cur;
-                if (cur == card) return 0;
-            }
-            if (*cur != '/') return 0;
-            ++cur;
-        } else {
-            return 0;
-        }
-        /* Keep Android/data/<package>/ only directly under the storage root. */
-        if (strncmp(cur, "Android/data/", 13) == 0 && isalpha((unsigned char)cur[13])) {
-            const char *end = cur + 14;
-            while (isalnum((unsigned char)*end) || *end == '_' || *end == '.') ++end;
-            if (*end == '/' || !*end) return 0;
-        }
-        return (size_t)(cur - p);
     } else {
         size_t host = player_report_match_unc_host(cur);
         if (host == 0) return 0;
@@ -11060,10 +11070,33 @@ static size_t player_report_match_file_suffix(const char *p) {
 
 /* Where the outside path at p ends, its drive or server ending at `body`; the rule and its
    reasons are report_bundle._outside_path_end's. */
-static const char *player_report_outside_end(const char *p, const char *body) {
+static const char *player_report_outside_end(const char *in, const char *p,
+                                              const char *body, bool android) {
     const char *end = body;
-    while (*end != '\0' && (strchr("\r\n\t\"'<>|*,;", *end) == NULL ||
-                            player_report_is_apostrophe(end))) {
+    while (*end) {
+        /* The log may already have replaced a component with an identity marker. */
+        if (!strncmp(end, "<user>", 6) || !strncmp(end, "<host>", 6)) {
+            end += 6;
+            continue;
+        }
+        if (android && strchr(" ,;'", *end)) {
+            const char *next = end + 1;
+            if (*end != ' ') next += strspn(next, " ");
+            if (!strncmp(next, "/sdcard/", 8) || !strncmp(next, "/storage/", 9) ||
+                player_report_is_next_path(p, next)) break;
+            /* Commas and apostrophes inside a folder belong to it. A closing quote
+               still ends a quoted path even if the following text contains a slash. */
+            if (*end != ' ') {
+                const char *slash = next + strcspn(next, "/\"\r\n\t");
+                bool quoted = *end == '\'' && p > in && p[-1] == '\'';
+                if (*slash == '/' && strncmp(slash, "/sdcard/", 8) && strncmp(slash, "/storage/", 9) &&
+                    (!quoted || slash[strcspn(slash, "'\"\r\n\t")] == '\'')) {
+                    ++end;
+                    continue;
+                }
+            }
+        }
+        if (strchr("\r\n\t\"'<>|*,;", *end) && !player_report_is_apostrophe(end)) break;
         /* A question mark between backslashes is the next "\\?\", and a colon after a lone letter
            and before a slash the next drive. */
         if (*end == '?' && (end[-1] != '\\' || end[1] != '\\')) break;
@@ -11071,7 +11104,7 @@ static const char *player_report_outside_end(const char *p, const char *body) {
                              player_report_is_sep(end[1]))) break;
         ++end;
     }
-    const char *line_end = end + strcspn(end, "\r\n\"");
+    const char *line_end = android ? end : end + strcspn(end, "\r\n\"");
     size_t doubled = 0;
     for (const char *q = p; q < end;) {
         size_t run = strspn(q, "\\");
@@ -11175,27 +11208,30 @@ static void player_report_redact_posix_home(const char *in, char *out, size_t ou
     out[used] = '\0';
 }
 
-static void player_report_redact_outside_paths(const char *in, char *out, size_t out_size) {
+static void player_report_redact_outside_paths(const char *in, char *out, size_t out_size,
+                                               bool android) {
     size_t used = 0;
     const char *p = in;
     if (out_size == 0) return;
     while (*p != '\0') {
-        size_t below_len = player_report_match_below_home(p);
-        if (below_len > 0) {
-            if (!player_report_buf_append(out, out_size, &used, p, below_len)) break;
-            p += below_len;
+        size_t keep = android ? 0u : player_report_match_below_home(p);
+        if (android && (player_report_ci_prefix(p, "https://") || player_report_ci_prefix(p, "http://")))
+            keep = strcspn(p, " \t\r\n\"<>");
+        if (keep > 0) {
+            if (!player_report_buf_append(out, out_size, &used, p, keep)) break;
+            p += keep;
             continue;
         }
-        size_t start_len = player_report_match_outside_start(in, p);
+        size_t start_len = player_report_match_outside_start(in, p, android);
         if (start_len > 0) {
             bool is_generic = false;
-            size_t shape_len = player_report_match_users_dir(p, &is_generic);
+            size_t shape_len = android ? 0u : player_report_match_users_dir(p, &is_generic);
             if (shape_len > 0 && is_generic) {
                 if (!player_report_buf_append(out, out_size, &used, p, shape_len)) break;
                 p += shape_len;
                 continue;
             }
-            const char *end = player_report_outside_end(p, p + start_len);
+            const char *end = player_report_outside_end(in, p, p + start_len, android);
             if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
             p = end;
             continue;
@@ -11264,15 +11300,17 @@ static bool player_report_redact(const char *in, const char *profile, const char
     const int longer = homes.length[1] > homes.length[0];
     player_report_redact_home(buf_b, homes.length[longer] ? homes.text[longer] : NULL, buf_a, cap);
     player_report_redact_home(buf_a, homes.length[!longer] ? homes.text[!longer] : NULL, buf_b, cap);
-    player_report_redact_users_dir(buf_b, buf_a, cap);
-    player_report_redact_posix_home(buf_a, buf_b, cap);
-    player_report_redact_outside_paths(buf_b, buf_a, cap);
-    player_report_redact_onedrive(buf_a, buf_b, cap);
-    (void)player_dev_log_redact(buf_b, NULL, user, buf_a, cap);
-    (void)player_redact_whole_word(buf_a, host, "<host>", out, out_size);
+    /* A Users component inside shared storage must not turn the path into /sdcard~. */
+    player_report_redact_outside_paths(buf_b, buf_a, cap, true);
+    player_report_redact_users_dir(buf_a, buf_b, cap);
+    player_report_redact_posix_home(buf_b, buf_a, cap);
+    player_report_redact_outside_paths(buf_a, buf_b, cap, false);
+    player_report_redact_onedrive(buf_b, buf_a, cap);
+    (void)player_dev_log_redact(buf_a, NULL, user, buf_b, cap);
+    bool fits = player_redact_whole_word(buf_b, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
-    return true;
+    return fits;
 }
 
 /* The report being written: each quoted value is redacted on its own, so the report's own
@@ -11473,13 +11511,18 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     return strlen(out);
 }
 
-size_t player_app_format_log_report(const PlayerApp *app, const char *version,
-                                    char *out, size_t out_size) {
-    static const char heading[] = "Latest log lines:\n";
+bool player_report_log_line(const PlayerApp *app, size_t index, char *out, size_t out_size) {
     PlayerUserIdentity identity;
     const char *profile, *user, *host;
     player_dev_log_identity(&identity, &profile, &user, &host);
-    size_t used = player_app_format_error_report_for(app, version, profile, user, host, out, out_size);
+    return index < player_dev_log_count(app) &&
+           player_report_redact(player_dev_log_line(app, index), profile, user, host, out, out_size);
+}
+
+size_t player_app_format_log_report(const PlayerApp *app, const char *version,
+                                    char *out, size_t out_size) {
+    static const char heading[] = "Latest log lines:\n";
+    size_t used = player_app_format_error_report(app, version, out, out_size);
     const size_t count = player_dev_log_count(app);
     if (!used || !count || out_size - used < sizeof(heading)) return used;
 
@@ -11487,9 +11530,8 @@ size_t player_app_format_log_report(const PlayerApp *app, const char *version,
     const size_t start = used + sizeof(heading) - 1u;
     size_t first = out_size - 1u;
     for (size_t i = 0; i < count && i < PLAYER_LOG_REPORT_LINES; ++i) {
-        char shown[PLAYER_DEV_LOG_LINE_MAX * 5u + 64u];
-        const char *line = player_dev_log_line(app, count - 1u - i);
-        if (!player_report_redact(line, profile, user, host, shown, sizeof(shown))) break;
+        char shown[PLAYER_LOG_REPORT_LINE_MAX];
+        if (!player_report_log_line(app, count - 1u - i, shown, sizeof(shown))) break;
         size_t length = strlen(shown);
         if (length + 3u > first - start) break;
         first -= length + 3u;

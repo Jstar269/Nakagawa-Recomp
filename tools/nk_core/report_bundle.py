@@ -117,7 +117,16 @@ _POSIX_HOME = re.compile(
 # _outside_path_end says where it ends.
 _UNC_HOST = r"(?:\\\\){1,2}(?:[A-Za-z0-9_$]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")" \
             r"(?:[A-Za-z0-9._$-]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")*"
+# Match Android storage before Users can replace a component with "~". Only the two
+# application IDs from android/app/build.gradle.kts keep their own data folder.
+_ANDROID_PATH_START = re.compile(
+    r'(?P<web>(?i:https?://)[^ \t\r\n"<>]*)|'
+    r"(?:(?<![-A-Za-z0-9_.\x80-\U0010ffff\\])|(?<=\\[nrt]))"
+    r'/(?:sdcard|storage/(?:emulated/[0-9]+|(?!emulated/)[^/\r\n\t"]+))/'
+    r"(?!Android/data/io\.github\.jstar269\.nakagawa(?:\.nightly)?(?:/|\Z))"
+)
 _OUTSIDE_PATH_START = re.compile(
+    r"/nk-disc/|"
     # A folder below the profile folder, JSON-escaped ("~\\AppData\\Local"): its double backslashes
     # are no UNC share (#5960). No folder name ends in a space, so after one a share can start.
     r"(?P<below>~(?:\\\\(?!\\)(?:(?:[^\\/\r\n\t\"'<>|:*?,;]|" + _ESCAPED_CHAR + r")*"
@@ -127,9 +136,6 @@ _OUTSIDE_PATH_START = re.compile(
     r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))(?:"
     r"(?:(?:" + _DEVICE_PREFIX + r"|file:/+)?[A-Za-z]:|" + _DEVICE_PREFIX + r"[Uu][Nn][Cc]|"
     r"/mnt/[A-Za-z]|" + _UNC_HOST + r")[\\/]+"
-    # Shared storage, except the app's own folder directly under the storage root.
-    r"|/(?:sdcard|storage/(?:emulated/[0-9]+|(?!emulated/)[A-Za-z0-9_.-]+))/"
-    r"(?!Android/data/[A-Za-z][A-Za-z0-9_.]*(?:/|\Z))"
     # A user folder directly on the server is "\\NAS~" by now.
     r"|" + _UNC_HOST + r"(?=~))"
 )
@@ -137,14 +143,20 @@ _OUTSIDE_PATH_START = re.compile(
 # question mark between backslashes the next "\\?\".
 _OUTSIDE_PATH_END = re.compile(r"(?!" + _APOSTROPHE + r")[\r\n\t\"'<>|*,;]|(?<!\\)\?|\?(?!\\)|"
                                r"(?<![^A-Za-z0-9][A-Za-z]):|:(?![\\/])")
+# A second path is separate, but commas and apostrophes can be part of a folder.
+_ANDROID_PATH_END = re.compile(
+    r" (?=(?:/sdcard/|/storage/|" + _NEXT_PATH + r"))|" + _OUTSIDE_PATH_END.pattern)
+_FOLDER_CONTINUES = re.compile(
+    r"""[,;'] *+(?!""" + _NEXT_PATH + r""")[^/"\r\n\t]*/(?!sdcard/|storage/)""")
+_CLOSING_QUOTE = re.compile(r"""[^'"\r\n\t]*'""")
 _BACKSLASHES = re.compile(r"\\+")
 # What a doubled separator follows; after a space, two backslashes start a share.
 _FOLDER_END = re.compile(r"[A-Za-z0-9_:)\]\x80-\U0010ffff]")
 _FILE_SUFFIX = r"\.(?:iso|cso|chd|zip|7z|pbp|prx|elf|bin|exe|dll|jsonl?|txt|log|py)"
-_FILE_THEN_TEXT = re.compile(_FILE_SUFFIX + r"(?= )", re.IGNORECASE)
+_FILE_THEN_TEXT = re.compile(_FILE_SUFFIX + r"(?= )", re.IGNORECASE | re.ASCII)
 # What comes first after a file: the end of its line or quoted text, or more of a path.
 _LINE_END_OR_PATH = re.compile(
-    r"(?P<line_end>[\r\n\"])|[\\/]|" + _FILE_SUFFIX + r"(?![A-Za-z0-9])", re.IGNORECASE)
+    r"(?P<line_end>[\r\n\"])|[\\/]|" + _FILE_SUFFIX + r"(?![A-Za-z0-9])", re.IGNORECASE | re.ASCII)
 # The company in One Drive's folder name, after " - " (after "-" on macOS). In pieces, as the
 # publication audit refuses the folder's name in source.
 _ONEDRIVE_COMPANY = re.compile(
@@ -246,7 +258,7 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
     return re.compile(rf"(?:(?<!{word})|{_AFTER_ESCAPE}){_literal(name)}(?!{word})", re.IGNORECASE)
 
 
-def _outside_path_end(text: str, start: int, body: int) -> int:
+def _outside_path_end(text: str, start: int, body: int, android: bool) -> int:
     """Where the outside path at ``start`` ends; ``body`` is past its drive or server. It runs to
     the end of its line or to a character no Windows file name has, so a folder name with spaces
     or brackets is hidden whole. It ends sooner only where the text shows it (#5960):
@@ -255,9 +267,21 @@ def _outside_path_end(text: str, start: int, body: int) -> int:
       line break two of them must be: one can come from joining a drive's root to a folder, and the
       escape can then be the start of the next folder's name;
     - after a file's suffix and a space, when nothing after it on the line is part of a path."""
-    found = _OUTSIDE_PATH_END.search(text, body)
+    pattern = _ANDROID_PATH_END if android else _OUTSIDE_PATH_END
+    found = pattern.search(text, body)
+    while found:
+        at = found.start()
+        if text.startswith(("<user>", "<host>"), at):
+            found = pattern.search(text, at + 6)
+        elif android and (folder := _FOLDER_CONTINUES.match(text, at)):
+            quoted = text[at] == "'" and start > 0 and text[start - 1] == "'"
+            if quoted and not _CLOSING_QUOTE.match(text, folder.end()):
+                break
+            found = pattern.search(text, at + 1)
+        else:
+            break
     end = found.start() if found is not None else len(text)
-    line_end = len(text)
+    line_end = end if android else len(text)
     doubled = 0
     for run in _BACKSLASHES.finditer(text, start, end):
         size = run.end() - run.start()
@@ -278,22 +302,23 @@ def _outside_path_end(text: str, start: int, body: int) -> int:
     return end
 
 
-def _redact_outside_paths(text: str) -> str:
+def _redact_outside_paths(text: str, *, android: bool = False) -> str:
     """Replace outside paths with ``<path>`` and keep generic profile folders readable."""
     parts: list[str] = []
     copied = 0
     search_from = 0
-    while (start := _OUTSIDE_PATH_START.search(text, search_from)) is not None:
-        if start.group("below") is not None:
+    pattern = _ANDROID_PATH_START if android else _OUTSIDE_PATH_START
+    while (start := pattern.search(text, search_from)) is not None:
+        if start.group("web" if android else "below") is not None:
             search_from = start.end()
             continue
-        shape = _USERS_DIR.match(text, start.start())
+        shape = None if android else _USERS_DIR.match(text, start.start())
         if shape is not None and shape.group("name").lower() in GENERIC_PROFILE_NAMES:
             # Resume inside the diagnostic so another path on this line can still be redacted.
             search_from = shape.end()
             continue
         parts.extend((text[copied:start.start()], "<path>"))
-        copied = search_from = _outside_path_end(text, start.start(), start.end())
+        copied = search_from = _outside_path_end(text, start.start(), start.end(), android)
     parts.append(text[copied:])
     return "".join(parts)
 
@@ -351,6 +376,7 @@ def redact_text(text: str, identity: Identity) -> str:
         # would touch the "~" and look like a JSON-escaped folder below it.
         return "~" + name[-1] if name[-1] in " =" else "~"
 
+    text = _redact_outside_paths(text, android=True)
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
     text = _redact_outside_paths(text)

@@ -397,6 +397,7 @@ struct PlayerUiNk {
     char update_data_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
     char report_lines[PLAYER_UI_REPORT_LINES][112];
+    char report_log[PLAYER_UI_REPORT_LOG_LINES][PLAYER_LOG_REPORT_LINE_MAX];
     char update_notice[96];
     char pad_bindings[PLAYER_UI_CONTROLLER_CONTROLS][128];
     PlayerUiTouchEditor touch_editor;
@@ -2668,10 +2669,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             const size_t count = player_dev_log_count(app);
             const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
             model.report_copied = report->copied;
+            model.report_line_count = 0u;
             for (size_t i = 0u; i < shown; ++i) {
-                model.report_lines[i] = player_dev_log_line(app, count - shown + i);
+                if (player_report_log_line(app, count - shown + i, player->report_log[i],
+                                           sizeof(player->report_log[i]))) {
+                    model.report_lines[model.report_line_count++] = player->report_log[i];
+                }
             }
-            model.report_line_count = model.report_file_total = shown;
+            model.report_file_total = model.report_line_count;
         }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         {
