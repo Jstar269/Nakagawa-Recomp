@@ -42868,6 +42868,44 @@ static void assert_cull_build_matches_line(const PlayerApp *app, int index) {
     assert(line_cull == player_app_title_cull_on(app, index));
 }
 
+/* PlayerTitlePlay in player_state.h: test each saved choice on its own. */
+static void test_game_settings_mark(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    const char *id = "TEST90001";
+    input_settings_init(&app->input_settings);
+    PlayerTitlePlay *play = &app->settings.title_play[0];
+    strcpy(play->key, id);
+    play->logic_60 = -1;
+    for (int i = 0; i < PLAYER_PART_COUNT; ++i) play->part[i] = -1;
+    app->settings.title_play_count = 1;
+    play->ace_offer = PLAYER_ACE_OFFER_SHOWN;
+    assert(!player_app_has_game_settings(app, id));
+    play->ace_offer = PLAYER_ACE_OFFER_NONE;
+    play->mode = PLAYER_PLAY_AUTHENTIC;
+    assert(player_app_has_game_settings(app, id));
+    play->mode = PLAYER_PLAY_LIBRARY;
+    play->logic_60 = 0;
+    assert(player_app_has_game_settings(app, id));
+    play->logic_60 = -1;
+    play->render_scale = 2;
+    assert(player_app_has_game_settings(app, id));
+    play->render_scale = 0;
+    play->part[PLAYER_PART_WIDE] = 0;
+    assert(player_app_has_game_settings(app, id));
+    app->settings.title_play_count = 0;
+    app->settings.title_pack_count = 1;
+    strcpy(app->settings.title_packs[0].key, id);
+    strcpy(app->settings.title_packs[0].path, "pack");
+    assert(player_app_has_game_settings(app, id));
+    app->settings.title_pack_count = 0;
+    assert(!player_app_has_game_settings(app, id));
+    assert(input_settings_set_scope(&app->input_settings, id));
+    assert(player_app_has_game_settings(app, id));
+    assert(!player_app_has_game_settings(app, "TEST90002"));
+    free(app);
+}
+
 static void test_play_mode_settings(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800], line[192];
@@ -63590,6 +63628,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_package_cache_digest_ignores_key_order();
     test_package_cache_android_sdl3_library();
     test_package_case_sibling_is_outside();
+    test_game_settings_mark();
     test_play_mode_settings();
     test_play_mode_settings_mapping();
     test_play_mode_settings_malformed_enhanced();

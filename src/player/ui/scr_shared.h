@@ -16,7 +16,22 @@
 #include "nk_ui_widgets.h"
 #include "nk_achievements.h" /* NK_ACH_HOST, NK_ACH_BADGE_HOST: the consent card's hosts */
 
+#include <ctype.h>
 #include <string.h>
+
+/* Whether `text` holds `query`, ignoring ASCII case. */
+static inline bool player_ui_contains(const char *text, const char *query) {
+    size_t length = strlen(query);
+    for (const char *start = text; *start != '\0'; ++start) {
+        size_t i = 0u;
+        while (i < length && start[i] != '\0' &&
+               tolower((unsigned char)start[i]) == tolower((unsigned char)query[i])) {
+            ++i;
+        }
+        if (i == length) return true;
+    }
+    return length == 0u;
+}
 
 static inline NkUiSizing sizing_grow(void) {
     NkUiSizing sizing = {NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
@@ -76,6 +91,7 @@ typedef enum {
 } ScrSymbol;
 
 NkUiTextStyle scr_type(int font, int size, uint32_t color);
+NkUiShapeArt scr_symbol_art(ScrSymbol symbol);
 void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color);
 /* Format a local library timestamp against the host calendar. */
 const char *scr_date_label(NkUi *ui, const char *stamp);

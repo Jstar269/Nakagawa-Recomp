@@ -4204,6 +4204,7 @@ bool player_run_is_authentic(PlayerPlayMode mode, unsigned changes);
 /* The run's name in the log: player_play_mode_name, or "with cheats, so not Authentic", or the
  * same with mods. */
 const char *player_run_log_name(PlayerPlayMode mode, unsigned changes);
+bool player_app_has_game_settings(const PlayerApp *app, const char *disc_id);
 /* The title's saved choice for a disc, or NULL when it follows the library everywhere. */
 const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings,
                                                  const char *disc_id);

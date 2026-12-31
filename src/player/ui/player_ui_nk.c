@@ -204,6 +204,9 @@ struct PlayerUiNk {
     Uint64 clock_minute;
     size_t library_page;
     PlayerUiSection settings_section;
+    UiKeyboard settings_search;
+    char settings_query[64];
+    UiKeyboardPaste settings_paste;
     bool settings_portrait;
     NkUiId settings_return;
     NkUiId section_focus, game_focus;
@@ -1703,6 +1706,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         snprintf(player->enhanced_title, sizeof(player->enhanced_title), "%s",
                  game->title_name[0] ? game->title_name : game->disc_id);
         model->enhanced_title = player->enhanced_title;
+        player_ui_art_get(player->art, game->iso_path, false, &model->enhanced_icon, NULL);
         model->enhanced_on = play.on;
         /* A title's page steps Library, Authentic, Enhanced and (with a package) Ace. */
         snprintf(player->enhanced_mode, sizeof(player->enhanced_mode), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE),
@@ -2093,10 +2097,35 @@ static void player_ui_choose_section(PlayerUiNk *player, PlayerUiSection section
     player->section_focus = focus;
 }
 
+static UiKeyboardPaste player_ui_paste_clipboard(UiKeyboard *keyboard);
+
+static void player_ui_settings_search(PlayerUiNk *player, bool open) {
+    player->text_box_press = false;
+    player->settings_query[0] = '\0';
+    player->settings_paste = UI_KEYBOARD_PASTE_WHOLE;
+    if (open) {
+        ui_keyboard_init(&player->settings_search, player->settings_query,
+                         sizeof(player->settings_query) - 1, player_ui_find_accepts, NULL);
+        player->section_focus = PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE + UI_KEYBOARD_KEY_DEFAULT;
+    } else {
+        player->settings_search.text = NULL;
+        player->section_focus = player->settings_portrait && player->settings_section != PLAYER_UI_SECTIONS
+            ? player_ui_section_first(player->settings_section) : PLAYER_UI_ID_SETTINGS_SEARCH;
+    }
+}
+
+static void player_ui_settings_edited(PlayerUiNk *player, UiKeyboardPaste paste, bool hardware) {
+    player->settings_paste = paste;
+    nk_ui_scroll_to(player->ui, PLAYER_UI_ID_SETTINGS_RESULTS, 0);
+    if (hardware) player->section_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
+}
+
 bool player_ui_nk_settings_back(PlayerUiNk *player) {
     if (!player || player->last_view != VIEW_SETTINGS ||
         player->last_move_page || player->last_performance_page) return false;
-    if (player->settings_section == PLAYER_UI_DISPLAY)
+    if (player->settings_search.text)
+        player_ui_settings_search(player, false);
+    else if (player->settings_section == PLAYER_UI_DISPLAY)
         player_ui_choose_section(player, PLAYER_UI_GAMES);
     else if (player->settings_portrait && player->settings_section != PLAYER_UI_SECTIONS)
         player_ui_choose_section(player, PLAYER_UI_SECTIONS);
@@ -2776,9 +2805,25 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         PlayerUiAction action;
         model.enhanced_tab_chosen = &chosen_tab;
         model.section = player->settings_section;
+        if (player->settings_search.text) {
+            model.search = &player->settings_search;
+            model.search_paste = player->settings_paste;
+        }
         action = player_ui_screen_settings(player->ui, &model);
-        if (action.kind == PLAYER_UI_ACTION_SETTINGS_SECTION) {
+        if (action.kind == PLAYER_UI_ACTION_FIND_OPEN) {
+            player_ui_settings_search(player, true);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_FIND_KEY) {
+            if (action.title_index == PLAYER_UI_FIND_CANCEL) player_ui_settings_search(player, false);
+            else player_ui_settings_edited(player, action.title_index == PLAYER_UI_FIND_PASTE
+                ? player_ui_paste_clipboard(&player->settings_search) : UI_KEYBOARD_PASTE_WHOLE, false);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_SETTINGS_SECTION) {
             player_ui_choose_section(player, (PlayerUiSection)action.choice_index);
+            if (action.title_index) {
+                player->settings_search.text = NULL;
+                player->section_focus = (NkUiId)action.title_index;
+            }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_SETTINGS && model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
             player->settings_return = nk_ui_focused(player->ui);
@@ -4006,7 +4051,7 @@ const char *player_ui_nk_test_paste(const PlayerUiNk *player) {
     if (player != NULL && player->nickname_open) {
         paste = player->nickname_paste;
     } else if (player_ui_nk_find_open(player)) {
-        paste = player->find_paste;
+        paste = player->settings_search.text ? player->settings_paste : player->find_paste;
     } else {
         return NULL;
     }
@@ -4015,7 +4060,8 @@ const char *player_ui_nk_test_paste(const PlayerUiNk *player) {
 }
 
 const char *player_ui_nk_test_find(const PlayerUiNk *player) {
-    return player_ui_nk_find_open(player) ? player->find_query : NULL;
+    if (!player_ui_nk_find_open(player)) return NULL;
+    return player->settings_search.text ? player->settings_query : player->find_query;
 }
 
 const char *player_ui_nk_test_library_notice(const PlayerUiNk *player) {
@@ -5882,6 +5928,10 @@ static UiKeyboardPaste player_ui_paste_clipboard(UiKeyboard *keyboard) {
 
 /* Ctrl+V (Cmd+V on a Mac) or the on-screen keyboard's PASTE in the find box. */
 static void player_ui_find_paste(PlayerUiNk *player) {
+    if (player->settings_search.text) {
+        player_ui_settings_edited(player, player_ui_paste_clipboard(&player->settings_search), true);
+        return;
+    }
     player->find_paste = player_ui_paste_clipboard(&player->find_keyboard);
     if (player->find_paste != UI_KEYBOARD_PASTE_NOTHING) player_ui_library_start(player);
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
@@ -5891,6 +5941,11 @@ static void player_ui_find_paste(PlayerUiNk *player) {
    filter and cap (player_ui_find_accepts): control characters and bytes that are not
    a whole UTF-8 character are left out. */
 static void player_ui_find_type(PlayerUiNk *player, const char *text) {
+    if (player->settings_search.text) {
+        ui_keyboard_type(&player->settings_search, text);
+        player_ui_settings_edited(player, UI_KEYBOARD_PASTE_WHOLE, true);
+        return;
+    }
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
     if (ui_keyboard_type(&player->find_keyboard, text)) player_ui_library_start(player);
     /* As in a box opened from the keyboard: Enter after typing moves on to the
@@ -5900,6 +5955,11 @@ static void player_ui_find_type(PlayerUiNk *player, const char *text) {
 
 /* Removes the last character, all of its UTF-8 bytes. */
 static void player_ui_find_delete(PlayerUiNk *player) {
+    if (player->settings_search.text) {
+        ui_keyboard_delete(&player->settings_search);
+        player_ui_settings_edited(player, UI_KEYBOARD_PASTE_WHOLE, true);
+        return;
+    }
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
     if (ui_keyboard_delete(&player->find_keyboard)) player_ui_library_start(player);
     player->find_focus = PLAYER_UI_ID_LIBRARY_FIND_DONE;
@@ -6062,6 +6122,7 @@ static bool player_ui_route_shown(const PlayerUiNk *player, PlayerUiRoute route,
 
 /* The find box is open and on the screen: only then does it take keys and text input. */
 static bool player_ui_find_shown(const PlayerUiNk *player, PlayerView view) {
+    if (view == VIEW_SETTINGS) return player->settings_search.text != NULL;
     return player->find_open && !player->library_menu && !player->library_filters &&
            player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, view);
 }
@@ -6309,6 +6370,12 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+               player->last_view == VIEW_SETTINGS && !player->last_move_page && !player->last_performance_page &&
+               (event->key.key == SDLK_SLASH ||
+                (event->key.key == SDLK_F && (event->key.mod & SDL_KMOD_CTRL) != 0))) {
+        player_ui_settings_search(player, true);
+        return true;
+    } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
                /* Only on the library itself, not under Settings or a card (#5024). */
                player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view) &&
                player->library_game_total > 0u &&
@@ -6352,7 +6419,10 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                    player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view)) {
             if (translated[i].down) player->library_menu = false;
         } else if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_find_open(player)) {
-            if (translated[i].down) player_ui_find_close(player);
+            if (translated[i].down) {
+                if (player->settings_search.text) player_ui_settings_search(player, false);
+                else player_ui_find_close(player);
+            }
         } else if (translated[i].type == NK_UI_EV_BACK &&
                    nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_CHEATS && player->cheats_details) {
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
@@ -6639,6 +6709,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     out->with_cheats = (changes & PLAYER_RUN_CHEATS) != 0u;
     out->with_mods = (changes & PLAYER_RUN_MODS) != 0u;
     out->ace_shown = !out->is_demo;
+    out->own_settings = !out->is_demo && player_app_has_game_settings(app, game->disc_id);
     out->ace_in_effect = play.on;
     out->play_badge = out->is_demo ? NULL
                     : play.mode == PLAYER_PLAY_ACE ? NK_UI_STR(ADAPTER_MODE_ACE)
@@ -7493,20 +7564,6 @@ static int player_ui_compare_added(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-/* Whether `text` holds `query`, ignoring ASCII case. */
-static bool player_ui_contains(const char *text, const char *query) {
-    size_t length = strlen(query);
-    for (const char *start = text; *start != '\0'; ++start) {
-        size_t i = 0u;
-        while (i < length && start[i] != '\0' &&
-               tolower((unsigned char)start[i]) == tolower((unsigned char)query[i])) {
-            ++i;
-        }
-        if (i == length) return true;
-    }
-    return length == 0u;
-}
-
 static void player_ui_library_order(PlayerUiNk *player, const PlayerApp *app, size_t count) {
     bool matches[PLAYER_UI_TITLE_CAP] = {false};
     for (size_t i = 0u; i < count; ++i) {
@@ -8076,6 +8133,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     (void)SDL_GetWindowSize(window, &window_w, &window_h);
+    if (app->active_view != VIEW_SETTINGS || app->move.open || app->performance_page)
+        player->settings_search.text = NULL;
     const bool text_input = player_ui_find_shown(player, app->active_view) || player_ui_nk_nickname_open(player);
     if (text_input != player->find_text_input) {
         /* SDL's text input is on while the find box or the nickname editor is on the
@@ -8227,7 +8286,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         unsigned flow = player_ui_flow_screen(app);
         route = nk_ui_router_current(player->router);
         unsigned part = 0;
-        if (app->active_view == VIEW_SETTINGS) part = player->settings_section;
+        if (app->active_view == VIEW_SETTINGS)
+            part = player->settings_search.text ? PLAYER_UI_SECTIONS + 1 : player->settings_section;
         else if (!flow && route == PLAYER_UI_ROUTE_TITLE) part = player->game_page;
         else if (!flow && route == PLAYER_UI_ROUTE_CHEATS) part = player->cheats_details != 0;
         else if (!flow && route == PLAYER_UI_ROUTE_LIBRARY)
@@ -8300,7 +8360,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->game_focus = 0;
     }
     if (player->section_focus) {
-        if (app->active_view == VIEW_SETTINGS) nk_ui_focus(player->ui, player->section_focus);
+        /* A search hit can be below the fold on the section's first frame. */
+        if (app->active_view == VIEW_SETTINGS) nk_ui_focus_return(player->ui, player->section_focus);
         player->section_focus = 0;
     }
     if (route == PLAYER_UI_ROUTE_LEAVE && player_ui_nk_flow_view(app->active_view)) {

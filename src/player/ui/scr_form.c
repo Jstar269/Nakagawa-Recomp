@@ -591,14 +591,19 @@ static const NkUiShape signs[][14] = {
 #undef DOT
 #undef RING
 
+NkUiShapeArt scr_symbol_art(ScrSymbol symbol) {
+    NkUiShapeArt art = {0, 0, 24, 24, signs[symbol], 0};
+    while (art.count < 14 && art.shapes[art.count].kind) ++art.count;
+    return art;
+}
+
 void scr_symbol(NkUi *ui, NkUiId id, ScrSymbol symbol, float size, uint32_t color) {
     if (symbol == SCR_NONE) return;
     if (symbol == SCR_SPACE) {
         nk_ui_spacer(ui, id, sizing_fixed(size), sizing_fixed(1));
         return;
     }
-    NkUiShapeArt art = {0, 0, 24, 24, signs[symbol], 0};
-    while (art.count < 14 && art.shapes[art.count].kind) ++art.count;
+    NkUiShapeArt art = scr_symbol_art(symbol);
     nk_ui_symbol(ui, id, &art, size, color);
 }
 

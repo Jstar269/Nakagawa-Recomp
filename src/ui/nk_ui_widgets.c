@@ -717,6 +717,21 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *tile) {
             nk_ui_text(ui, nk_ui_child_id(id, 3),
                        nk_ui_text_clamp(ui, tile->title, &text, width - NK_UI_SPACE_1, lines), &text);
         }
+        if (tile->mark.count) {
+            NkUiLayout corner = nk_ui_row(nk_ui_fixed(width), nk_ui_fixed(h), 0);
+            corner.align_x = NK_UI_ALIGN_END;
+            corner.align_y = NK_UI_ALIGN_START;
+            if (nk_ui_begin_decoration(ui, nk_ui_child_id(id, 19), &corner)) {
+                NkUiLayout badge = nk_ui_row(nk_ui_fixed(24), nk_ui_fixed(24), 0);
+                badge.align_x = badge.align_y = NK_UI_ALIGN_CENTER;
+                style = nk_ui_fill(theme->art_scrim, 0, NK_UI_RADIUS_CONTROL);
+                if (nk_ui_begin_container(ui, nk_ui_child_id(id, 18), &badge, &style)) {
+                    nk_ui_symbol(ui, nk_ui_child_id(id, 20), &tile->mark, 18, theme->paper);
+                    nk_ui_end_container(ui);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
         if (tile->note_badge || (tile->needs_setup && !tile->building)) {
             NkUiLayout tags = nk_ui_row(nk_ui_fixed(width), nk_ui_fixed(h), 3);
             tags.align_y = NK_UI_ALIGN_END;

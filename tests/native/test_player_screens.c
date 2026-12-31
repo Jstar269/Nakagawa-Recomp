@@ -326,14 +326,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xFFDA87FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK, "◆", 0xC29AF4FFu,
@@ -341,35 +341,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "?", 0xB5C5DAFFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      "It doesn't start yet.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xFFDA87FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xFFDA87FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -381,28 +381,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xFFDA87FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -413,14 +413,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -869,6 +869,8 @@ static PlayerUiSection settings_test_section(NkUiId id) {
 }
 
 static int g_settings_section = -1;
+static UiKeyboard *g_settings_search;
+static const NkUiImage *g_settings_icon;
 static const char *g_settings_warning;
 static bool g_settings_pad;
 
@@ -884,6 +886,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.host = g_flow_host;
+    settings.search = g_settings_search;
+    settings.enhanced_icon = g_settings_icon;
     settings.update_check_available = true;
     settings.build_unavailable = !title_page_can_build_here(g_flow_host);
     settings.tools_packed = g_tools_packed;
@@ -6557,6 +6561,224 @@ static void test_online_count_host_sentence(void) {
     CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT,
                                count_host, 1u), "and its name is whole in a small window");
     g_online_play_host = NULL;
+}
+
+static PlayerUiAction settings_search_press(NkUi *ui, PlayerUiSettingsModel *model, NkUiEventType type) {
+    NkUiEvent event = {.type = type, .down = true};
+    nk_ui_push_event(ui, &event);
+    nk_ui_begin(ui, 0);
+    PlayerUiAction action = player_ui_screen_settings(ui, model);
+    CHECK(end_frame(ui), "finish a Settings keyboard press");
+    return action;
+}
+
+static bool settings_has_hit(NkUi *ui, NkUiId target) {
+    NkUiRect box;
+    return nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_SETTINGS_SEARCH, target), &box);
+}
+
+/* docs/PLAYER_UI_DESIGN.md: the same rows and focus targets for every input. */
+static void test_settings_search(void) {
+    static const struct {
+        const char *query, *name, *group;
+        PlayerUiSection section;
+        NkUiId target;
+    } cases[] = {
+        {"eNhAnCeD OpTiOnS", "Enhanced options", "Games", PLAYER_UI_GAMES, PLAYER_UI_ID_SETTINGS_ENHANCED},
+        {"tearing", "VSync", "Display options", PLAYER_UI_DISPLAY, PLAYER_UI_ID_SETTINGS_VSYNC},
+        {"mute", "Game volume", "Sound", PLAYER_UI_SOUND, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN},
+        {"remap", "Controller and keyboard", "Controls", PLAYER_UI_CONTROLS, PLAYER_UI_ID_SETTINGS_CONTROLLER},
+        {"Theme", "Theme", "Library", PLAYER_UI_LIBRARY, PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME},
+        {"Text size", "Text size", "Accessibility", PLAYER_UI_ACCESS, PLAYER_UI_ID_SETTINGS_TEXT_SIZE},
+        {"backup", "Auto save backups", "Saves", PLAYER_UI_SAVES, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN},
+        {"network", "Online and developer", "Connections", PLAYER_UI_CONNECTIONS, PLAYER_UI_ID_SETTINGS_ONLINE},
+        {"defaults", "Factory reset", "This device", PLAYER_UI_DEVICE, PLAYER_UI_ID_SETTINGS_FACTORY_RESET}
+    };
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER};
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui, "create Settings search");
+    if (!ui) return;
+    PlayerUiSettingsModel m = {.logical_width = 1280, .logical_height = 800, .host = NK_HOST_WINDOWS};
+    set_test_viewport(ui, 1280, 800);
+    NkUiEvent press = {.type = NK_UI_EV_ACTIVATE, .down = true};
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    NkUiRect box;
+    CHECK(end_frame(ui) && nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_SEARCH, &box),
+          "Settings has a search field");
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_SEARCH);
+    nk_ui_push_event(ui, &press);
+    nk_ui_begin(ui, 0);
+    CHECK(player_ui_screen_settings(ui, &m).kind == PLAYER_UI_ACTION_FIND_OPEN, "open search");
+    (void)end_frame(ui);
+    char query[64] = "";
+    UiKeyboard search;
+    ui_keyboard_init(&search, query, sizeof(query) - 1, player_ui_find_accepts, NULL);
+    m.search = &search;
+    nk_ui_open_page(ui);
+    nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE + UI_KEYBOARD_KEY_DEFAULT);
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_ACE_OPEN) &&
+          !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_DONE), "an empty search lists settings only");
+    PlayerUiAction key = settings_search_press(ui, &m, NK_UI_EV_ACTIVATE);
+    CHECK(key.kind == PLAYER_UI_ACTION_FIND_KEY && key.title_index == PLAYER_UI_FIND_EDITED &&
+          !strcmp(query, "q") && settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_RESOLUTION) &&
+          !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_ACE_OPEN), "the pad types and filters the rows");
+    key = settings_search_press(ui, &m, NK_UI_EV_OPTIONS);
+    CHECK(key.kind == PLAYER_UI_ACTION_FIND_KEY && key.title_index == PLAYER_UI_FIND_EDITED &&
+          !*query && settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_ACE_OPEN), "the pad erases a letter");
+    nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE + UI_KEYBOARD_KEY_PASTE);
+    key = settings_search_press(ui, &m, NK_UI_EV_ACTIVATE);
+    CHECK(key.kind == PLAYER_UI_ACTION_FIND_KEY && key.title_index == PLAYER_UI_FIND_PASTE,
+          "the keyboard asks the host to paste into Settings");
+    CHECK(ui_keyboard_paste(&search, "mute") == UI_KEYBOARD_PASTE_WHOLE, "paste a search");
+    key = settings_search_press(ui, &m, NK_UI_EV_MENU);
+    CHECK(key.kind == PLAYER_UI_ACTION_NONE &&
+          nk_ui_focused(ui) == nk_ui_child_id(PLAYER_UI_ID_SETTINGS_SEARCH, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN),
+          "Start focuses the first match without leaving search");
+    key = settings_search_press(ui, &m, NK_UI_EV_BACK);
+    CHECK(key.kind == PLAYER_UI_ACTION_FIND_KEY && key.title_index == PLAYER_UI_FIND_CANCEL,
+          "Back leaves the search without picking a match");
+
+    /* Make each host or preference change alone. Search must not offer
+       controls the destination page would leave out. */
+    strcpy(query, "full screen");
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_FULLSCREEN) &&
+          settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN),
+          "one query finds both Display and Library controls");
+    m.host = NK_HOST_ANDROID;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_FULLSCREEN) &&
+          !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN),
+          "Android has neither fullscreen choice by default");
+    m.launcher_fullscreen_choice = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_FULLSCREEN) &&
+          settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN),
+          "an optional launcher choice does not add the game choice");
+    m.host = NK_HOST_WINDOWS;
+    m.launcher_fullscreen_choice = false;
+    query[0] = 0;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_PERFORMANCE) &&
+          settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_BUILD_CACHE), "default performance and build choices");
+    m.performance_mode = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_PERFORMANCE),
+          "What turns off appears in Performance mode");
+    m.performance_mode = false;
+    m.build_unavailable = true;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && !settings_has_hit(ui, PLAYER_UI_ID_SETTINGS_BUILD_CACHE),
+          "a device without builds has no build cache result");
+    m.build_unavailable = false;
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        query[0] = 0;
+        CHECK(ui_keyboard_type(&search, cases[i].query), "type a search");
+        nk_ui_begin(ui, 0);
+        (void)player_ui_screen_settings(ui, &m);
+        CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) &&
+              strstr(dump, cases[i].name) && strstr(dump, cases[i].group),
+              "a name, description or everyday word finds the row with its section");
+        NkUiId row = nk_ui_child_id(PLAYER_UI_ID_SETTINGS_SEARCH, cases[i].target);
+        CHECK(nk_ui_element_rect(ui, row, &box), "the result has its own target");
+        nk_ui_focus(ui, row);
+        nk_ui_push_event(ui, &press);
+        nk_ui_begin(ui, 0);
+        PlayerUiAction hit = player_ui_screen_settings(ui, &m);
+        CHECK(end_frame(ui) && hit.kind == PLAYER_UI_ACTION_SETTINGS_SECTION &&
+              hit.choice_index == (int)cases[i].section && hit.title_index == cases[i].target,
+              "selecting a match asks to focus the setting without changing it");
+    }
+    /* The last row needs a scroll on the handheld. Done takes the
+       first match, and a click or tap picks it without a second press. */
+    for (int touch = 0; touch <= 1; ++touch) {
+        int w = touch ? 412 : 960, h = touch ? 915 : 544;
+        m.logical_width = w;
+        m.logical_height = h;
+        nk_ui_set_viewport(ui, &(NkUiViewport){w, h, 1, 100, 150, 0, 0});
+        nk_ui_set_prefs(ui, &(NkUiPrefs){.touch = touch, .reduce_motion = true});
+        nk_ui_open_page(ui);
+        nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_FIND_DONE);
+        nk_ui_begin(ui, 0);
+        (void)player_ui_screen_settings(ui, &m);
+        (void)end_frame(ui);
+        nk_ui_push_event(ui, &press);
+        nk_ui_begin(ui, 0);
+        (void)player_ui_screen_settings(ui, &m);
+        NkUiId row = nk_ui_child_id(PLAYER_UI_ID_SETTINGS_SEARCH, PLAYER_UI_ID_SETTINGS_FACTORY_RESET);
+        CHECK(end_frame(ui) && nk_ui_focused(ui) == row && nk_ui_element_rect(ui, row, &box) &&
+              box.y + box.h <= h, "Done reaches the first result at larger text sizes");
+        NkUiEvent tap = {.type = NK_UI_EV_POINTER, .x = box.x + box.w/2, .y = box.y + box.h/2,
+                         .finger = touch, .down = true};
+        nk_ui_push_event(ui, &tap);
+        nk_ui_begin(ui, 0);
+        (void)player_ui_screen_settings(ui, &m);
+        (void)end_frame(ui);
+        tap.down = false;
+        nk_ui_push_event(ui, &tap);
+        nk_ui_begin(ui, 0);
+        PlayerUiAction hit = player_ui_screen_settings(ui, &m);
+        CHECK(end_frame(ui) && hit.kind == PLAYER_UI_ACTION_SETTINGS_SECTION &&
+              hit.choice_index == PLAYER_UI_DEVICE && hit.title_index == PLAYER_UI_ID_SETTINGS_FACTORY_RESET,
+              "click or tap a result");
+        m.search = NULL;
+        m.section = (PlayerUiSection)hit.choice_index;
+        nk_ui_open_page(ui);
+        nk_ui_focus_return(ui, (NkUiId)hit.title_index);
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0);
+            CHECK(player_ui_screen_settings(ui, &m).kind == PLAYER_UI_ACTION_NONE, "the result only moves focus");
+            (void)end_frame(ui);
+        }
+        CHECK(nk_ui_focused(ui) == hit.title_index && nk_ui_element_rect(ui, hit.title_index, &box) &&
+              box.y > 0 && box.y + box.h <= h, "the selected control comes into view");
+        m.search = &search;
+    }
+    set_test_viewport(ui, 1280, 800);
+    m.logical_width = 1280;
+    m.logical_height = 800;
+    m.host = NK_HOST_ANDROID;
+    strcpy(query, "Game fullscreen");
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) && strstr(dump, "No matching settings"),
+          "Android search hides PC controls");
+    static uint8_t pixels[144 * 80 * 4];
+    NkUiImage icon = {144, 80, pixels, 1};
+    m.page = PLAYER_UI_SETTINGS_PAGE_ACE;
+    m.enhanced_title = "Test Game";
+    m.enhanced_icon = &icon;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    NkUiRect lead;
+    bool clipped;
+    CHECK(drawn_text_rect(ui, end_frame(ui), 1280, FLOW_ID_LEAD, &lead, &clipped) && !clipped &&
+          nk_ui_element_rect(ui, nk_ui_child_id(FLOW_ID_LEAD, 1), &box) &&
+          box.x + box.w <= lead.x && box.y < lead.y + lead.h, "the game icon sits beside its scope");
+    m.enhanced_title = NULL;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(end_frame(ui) && !nk_ui_element_rect(ui, nk_ui_child_id(FLOW_ID_LEAD, 1), &box),
+          "the library scope never shows a game icon");
+    m.enhanced_title = "Test Game";
+    m.enhanced_icon = NULL;
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_settings(ui, &m);
+    CHECK(drawn_text_rect(ui, end_frame(ui), 1280, FLOW_ID_LEAD, &lead, &clipped) && !clipped &&
+          !nk_ui_element_rect(ui, nk_ui_child_id(FLOW_ID_LEAD, 1), &box) &&
+          !nk_ui_element_rect(ui, nk_ui_child_id(FLOW_ID_LEAD, 2), &box),
+          "a game with no art keeps the whole width for its scope line");
+    nk_ui_destroy(ui);
 }
 
 static void test_settings_sections(void) {
@@ -22068,7 +22290,19 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         if (shot->w >= shot->h)
             nk_ui_focus(rig.ui, PLAYER_UI_ID_SETTINGS_SECTION +
                         (shot->count == PLAYER_UI_DISPLAY ? PLAYER_UI_GAMES : shot->count));
+        UiKeyboard search;
+        char query[64] = "volume";
+        if (strstr(shot->name, "prefs-search")) {
+            ui_keyboard_init(&search, query, sizeof(query) - 1, player_ui_find_accepts, NULL);
+            g_settings_search = &search;
+            nk_ui_focus(rig.ui, nk_ui_child_id(PLAYER_UI_ID_SETTINGS_SEARCH, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN));
+        } else if (strstr(shot->name, "prefs-own")) {
+            g_flow_case = FLOW_SETTINGS_ACE_TITLE;
+            g_settings_icon = &icon;
+        }
         ok = capture_one(&rig, shot->name, NULL, NULL);
+        g_settings_search = NULL;
+        g_settings_icon = NULL;
         g_settings_section = -1;
         g_flow_case = FLOW_NONE;
         g_flow_width = 1280;
@@ -22090,6 +22324,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
                 games[i].title = "Sternenflotte: Die Weltraummeisterschaft im Morgenlicht";
         }
         games[i].icon = i == 12 ? NULL : &icon;
+        games[i].own_settings = i == 0 || i == 3;
         games[i].grey = setup ? &grey : NULL;
         games[i].setting_up = i == 3;
         games[i].setup_percent = 42;
@@ -22340,6 +22575,12 @@ static int capture_screens(const char *directory) {
     nk_ui_set_prompt_images(ui, &prompt_images);
 
     static const LauncherShot shots[] = {
+        {"prefs-search", 1280, 800, 100, PLAYER_UI_GAMES, false, false},
+        {"prefs-search-hand", 960, 544, 150, PLAYER_UI_GAMES, false, false},
+        {"prefs-search-phone", 412, 915, 150, PLAYER_UI_SECTIONS, false, false},
+        {"prefs-own", 1280, 800, 100, PLAYER_UI_GAMES, false, false},
+        {"prefs-own-hand", 960, 544, 150, PLAYER_UI_GAMES, false, false},
+        {"prefs-own-phone", 412, 915, 150, PLAYER_UI_SECTIONS, false, false},
         {"prefs-games", 1600, 900, 100, PLAYER_UI_GAMES, false, false},
         {"prefs-display", 1280, 720, 100, PLAYER_UI_DISPLAY, false, false},
         {"prefs-controls", 1600, 900, 100, PLAYER_UI_CONTROLS, false, false},
@@ -27284,6 +27525,7 @@ static void test_shelf_caption_edges(void) {
         games[i].grey = &grey;
         games[i].primary_action = PLAYER_UI_PRIMARY_BUILD;
     }
+    games[0].own_settings = true;
     PlayerUiLibraryModel model = {.titles = games, .title_count = 5, .game_total = 5,
                                    .logical_width = 1280, .logical_height = 720};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
@@ -27301,9 +27543,20 @@ static void test_shelf_caption_edges(void) {
                 (void)player_ui_screen_library(ui, &model);
                 draw = end_frame(ui);
             }
+            NkUiRect mark;
+            CHECK(nk_ui_element_rect(ui, nk_ui_child_id(id, 18), &mark) &&
+                  !nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(1), 18), &mark),
+                  "only the game with its own settings carries the mark");
+            CHECK(control_says(ui, id, "Custom settings") &&
+                  !control_says(ui, PLAYER_UI_ID_LIBRARY_ITEM(1), "Custom settings"),
+                  "the tile also names the mark for a screen reader");
             int lines = 0, images = 0;
             NkUiRect art = {0};
             CHECK(nk_ui_element_rect(ui, nk_ui_child_id(id, 1), &art), "first icon has a box");
+            NkUiRect setup;
+            CHECK(nk_ui_element_rect(ui, nk_ui_child_id(id, 2), &setup) &&
+                  mark.y == art.y && mark.x + mark.w == art.x + art.w &&
+                  mark.x >= setup.x + setup.w, "the mark stays clear of the setup badge");
             for (uint32_t k = 0; draw && k < draw->ncmd; ++k) {
                 const NkUiDrawCmd *cmd = &draw->cmd[k];
                 if (cmd->element_id == nk_ui_child_id(id, 3) && cmd->kind == NK_UI_DRAW_CUSTOM &&
@@ -32205,6 +32458,7 @@ int main(int argc, char **argv) {
     test_input_guides_choose_files_on_android();
     test_picked_file_copy_line();
     test_settings_sections();
+    test_settings_search();
     test_settings_pages();
     test_settings_notice_on_every_page();
     test_online_play_picker_keeps_back_under_a_warning();

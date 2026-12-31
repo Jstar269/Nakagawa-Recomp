@@ -29,6 +29,9 @@
 #define SET_ID_CARDS SET_ID(0x000023u)
 #define SET_ID_PROMPTS SET_ID(0x000040u)
 #define SET_ID_WAVES SET_ID(0x000050u)
+#define SET_ID_SEARCH SET_ID(0x000060u)
+#define SET_ID_KEYS SET_ID(0x000070u)
+#define SET_ID_KEYS_SPAN 8u
 #define SET_ID_TEXT SET_ID(0x001000u)
 #define SET_ID_TEXT_SPAN 0x1000u
 
@@ -228,10 +231,72 @@ typedef struct {
     float width;
     NkUiId side;
     PlayerUiAction result;
+    const char *query;
+    PlayerUiSection group;
+    NkUiId first;
 } SettingsList;
 
+static const char *settings_keywords(NkUiId id) {
+    switch (id) {
+    case PLAYER_UI_ID_SETTINGS_ACE_OPEN: return NK_UI_STR(PREF_FIND_ACE_OPEN);
+    case PLAYER_UI_ID_LANGUAGE: return NK_UI_STR(PREF_FIND_LANGUAGE);
+    case PLAYER_UI_ID_SETTINGS_PERFORMANCE: return NK_UI_STR(PREF_FIND_PERFORMANCE);
+    case PLAYER_UI_ID_SETTINGS_DISPLAY: return NK_UI_STR(PREF_FIND_DISPLAY);
+    case PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND: return NK_UI_STR(PREF_FIND_PAUSE_IN_BACKGROUND);
+    case PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED: return NK_UI_STR(PREF_FIND_BUILD_WHEN_ADDED);
+    case PLAYER_UI_ID_SETTINGS_BUILD_SPEED: return NK_UI_STR(PREF_FIND_BUILD_SPEED);
+    case PLAYER_UI_ID_SETTINGS_FONTS: return NK_UI_STR(PREF_FIND_FONTS);
+    case PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC: return NK_UI_STR(PREF_FIND_LAUNCHER_MUSIC);
+    case PLAYER_UI_ID_SETTINGS_GAME_MUSIC: return NK_UI_STR(PREF_FIND_GAME_MUSIC);
+    case PLAYER_UI_ID_SETTINGS_HIGH_CONTRAST: return NK_UI_STR(PREF_FIND_HIGH_CONTRAST);
+    case PLAYER_UI_ID_SETTINGS_ACCESSIBILITY: return NK_UI_STR(PREF_FIND_ACCESSIBILITY);
+    case PLAYER_UI_ID_SETTINGS_UPDATES: return NK_UI_STR(PREF_FIND_UPDATES);
+    case PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER: return NK_UI_STR(PREF_FIND_OPEN_DATA_FOLDER);
+    case PLAYER_UI_ID_SETTINGS_OPEN_LOGS: return NK_UI_STR(PREF_FIND_OPEN_LOGS);
+    case PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE: return NK_UI_STR(PREF_FIND_PERFORMANCE_TOGGLE);
+    case PLAYER_UI_ID_SETTINGS_RESOLUTION: return NK_UI_STR(PREF_FIND_RESOLUTION);
+    case PLAYER_UI_ID_SETTINGS_ENHANCED: return NK_UI_STR(PREF_FIND_ENHANCED);
+    case PLAYER_UI_ID_SETTINGS_SCALING: return NK_UI_STR(PREF_FIND_SCALING);
+    case PLAYER_UI_ID_SETTINGS_VSYNC: return NK_UI_STR(PREF_FIND_VSYNC);
+    case PLAYER_UI_ID_SETTINGS_FULLSCREEN:
+    case PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN: return NK_UI_STR(PREF_FIND_LAUNCHER_FULLSCREEN);
+    case PLAYER_UI_ID_SETTINGS_CONTROLLER: return NK_UI_STR(PREF_FIND_CONTROLLER);
+    case PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME: return NK_UI_STR(PREF_FIND_LAUNCHER_THEME);
+    case PLAYER_UI_ID_SETTINGS_BUILD_CACHE: return NK_UI_STR(PREF_FIND_BUILD_CACHE);
+    case PLAYER_UI_ID_SETTINGS_VOLUME_DOWN:
+    case PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN: return NK_UI_STR(PREF_FIND_MUSIC_VOLUME_DOWN);
+    case PLAYER_UI_ID_SETTINGS_UI_SOUNDS: return NK_UI_STR(PREF_FIND_UI_SOUNDS);
+    case PLAYER_UI_ID_SETTINGS_TEXT_SIZE: return NK_UI_STR(PREF_FIND_TEXT_SIZE);
+    case PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE: return NK_UI_STR(PREF_FIND_INTERFACE_SIZE);
+    case PLAYER_UI_ID_SETTINGS_REDUCE_MOTION: return NK_UI_STR(PREF_FIND_REDUCE_MOTION);
+    case PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN: return NK_UI_STR(PREF_FIND_SAVE_BACKUPS_DOWN);
+    case PLAYER_UI_ID_SETTINGS_MOVE_SHOW: return NK_UI_STR(PREF_FIND_MOVE_SHOW);
+    case PLAYER_UI_ID_SETTINGS_ONLINE: return NK_UI_STR(PREF_FIND_ONLINE);
+    case PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT: return NK_UI_STR(PREF_FIND_PROBLEM_REPORT);
+    case PLAYER_UI_ID_SETTINGS_NOTICES: return NK_UI_STR(PREF_FIND_NOTICES);
+    case PLAYER_UI_ID_SETTINGS_FACTORY_RESET: return NK_UI_STR(PREF_FIND_FACTORY_RESET);
+    default: return "";
+    }
+}
+
+/* Run the same rows as the section, including its visibility rules. A hit
+   has its own button so a press cannot also change the value. */
+static void settings_match(SettingsList *list, NkUiId id, const char *name, const char *hint) {
+    if (!player_ui_contains(name, list->query) &&
+        !player_ui_contains(hint ? hint : "", list->query) &&
+        !player_ui_contains(settings_keywords(id), list->query)) return;
+    const SettingsSection *section = &sections[list->group];
+    NkUiId hit = nk_ui_child_id(PLAYER_UI_ID_SETTINGS_SEARCH, id);
+    if (!list->first) list->first = hit;
+    if (scr_row(list->ui, hit, list->p, name, NULL, section->name, list->width,
+                SCR_LINK, 0, section->icon)) {
+        list->result = settings_select(list->group);
+        list->result.title_index = id;
+    }
+}
+
 static void settings_line(SettingsList *list, NkUiId id, const char *s, uint32_t color) {
-    if (!s || !*s) return;
+    if (list->query || !s || !*s) return;
     NkUiTextStyle text = scr_type(NK_UI_FONT_BODY, list->p->caption, color);
     nk_ui_text(list->ui, id, nk_ui_text_break(list->ui, s, &text, list->width), &text);
 }
@@ -240,6 +305,10 @@ static void settings_line(SettingsList *list, NkUiId id, const char *s, uint32_t
    touch and screen readers. Left always returns to this section's button. */
 static void settings_row(SettingsList *list, NkUiId id, PlayerUiSettingsOp op,
                          const char *name, const char *hint, const char *value, ScrRowEnd end) {
+    if (list->query) {
+        if (op != PLAYER_UI_SETTINGS_DONE) settings_match(list, id, name, hint);
+        return;
+    }
     if (scr_row(list->ui, id, list->p, name, hint, value, list->width, end, 0, SCR_NONE))
         list->result = settings_op(op);
     if (list->side) nk_ui_focus_beside(list->ui, id, list->side, 0);
@@ -249,6 +318,10 @@ static void settings_row(SettingsList *list, NkUiId id, PlayerUiSettingsOp op,
 static void settings_level(SettingsList *list, const char *name, const char *sentence,
                            int level, bool percent, NkUiId down, NkUiId up,
                            PlayerUiSettingsOp decrease, PlayerUiSettingsOp increase) {
+    if (list->query) {
+        settings_match(list, down, name, sentence);
+        return;
+    }
     NkUi *ui = list->ui;
     const NkUiPageSize *p = list->p;
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -319,7 +392,9 @@ static void settings_games(SettingsList *list, const PlayerUiSettingsModel *m) {
                  NK_UI_STR(SETTINGS_RESOLUTION), NK_UI_STR(SETTINGS_HELP_RESOLUTION), resolution, SCR_VALUE);
     settings_row(list, PLAYER_UI_ID_SETTINGS_ENHANCED, PLAYER_UI_SETTINGS_OPEN_ACE,
                  NK_UI_STR(TITLE_ENHANCED_OPTIONS), NULL, m->preset, SCR_LINK);
-    if (scr_row(list->ui, PLAYER_UI_ID_SETTINGS_DISPLAY, list->p, NK_UI_STR(PREF_DISPLAY),
+    if (list->query)
+        settings_match(list, PLAYER_UI_ID_SETTINGS_DISPLAY, NK_UI_STR(PREF_DISPLAY), NK_UI_STR(PREF_DISPLAY_HELP));
+    else if (scr_row(list->ui, PLAYER_UI_ID_SETTINGS_DISPLAY, list->p, NK_UI_STR(PREF_DISPLAY),
                 NK_UI_STR(PREF_DISPLAY_HELP), safe_text(m->scaling, NK_UI_STR(SETTINGS_SHARP)),
                 list->width, SCR_LINK, 0, SCR_NONE))
         list->result = settings_select(PLAYER_UI_DISPLAY);
@@ -459,7 +534,9 @@ static void settings_choices(SettingsList *list, const PlayerUiSettingsModel *m,
                          NK_UI_STR(SETTINGS_OPEN_LOGS), NULL, NULL, SCR_LINK);
         }
         /* Only opens the question. Its final action has the press delay. */
-        if (scr_row(list->ui, PLAYER_UI_ID_SETTINGS_FACTORY_RESET, list->p,
+        if (list->query)
+            settings_match(list, PLAYER_UI_ID_SETTINGS_FACTORY_RESET, NK_UI_STR(SETTINGS_FACTORY_RESET), NULL);
+        else if (scr_row(list->ui, PLAYER_UI_ID_SETTINGS_FACTORY_RESET, list->p,
                     NK_UI_STR(SETTINGS_FACTORY_RESET), NULL, NULL, list->width, SCR_LINK,
                     NK_UI_BUTTON_DANGER, SCR_NONE))
             list->result = settings_op(PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET);
@@ -2426,6 +2503,8 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     const char *const pacing = safe_text(model->pacing, NK_UI_STR(SETTINGS_PACING_PSP_TIMING));
     const NkUiTheme *theme = nk_ui_theme(ui);
     const bool title = model->enhanced_title != NULL;
+    const float icon_h = title && model->enhanced_icon ? NK_UI_SPACE_6 : 0;
+    const float icon_w = icon_h * NK_UI_TILE_ASPECT;
     const bool has_notice = model->notice != NULL && model->notice[0] != '\0';
     /* A switch sits in a row as the value boxes did, so every row keeps one height. */
     const float pinned_height = settings_enhanced_row_height(ui);
@@ -2551,7 +2630,8 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         /* Everything on the page but the list's rows: the heading, the box around the pinned
            rows, the tabs and the list's own padding, the notice, and Back. */
         float fixed = nk_ui_line_height(ui, &eyebrow) + nk_ui_line_height(ui, &heading) +
-                      settings_enhanced_text_height(ui, lead, NK_UI_TYPE_BODY_S, inner) +
+                      fmaxf(icon_h, settings_enhanced_text_height(ui, lead, NK_UI_TYPE_BODY_S,
+                            inner - (icon_w ? icon_w + NK_UI_SPACE_2 : 0))) +
                       (has_notice ? settings_enhanced_text_height(ui, model->notice,
                                                                   NK_UI_TYPE_CAPTION, inner) +
                                     page_gap : 0.0f) +
@@ -2569,7 +2649,13 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, title ? NK_UI_STR(SETTINGS_GAME) : NK_UI_STR(SETTINGS_SECTION),
         theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ENHANCED), NK_UI_TYPE_TITLE, theme->paper);
+    NkUiLayout scope = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_2);
+    scope.align_y = NK_UI_ALIGN_CENTER;
+    bool with_icon = icon_w && nk_ui_begin_container(ui, nk_ui_child_id(FLOW_ID_LEAD, 2), &scope, NULL);
+    if (with_icon)
+        nk_ui_disc_icon(ui, nk_ui_child_id(FLOW_ID_LEAD, 1), icon_w, icon_h, model->enhanced_icon, NULL, 0);
     nk_ui_text_role(ui, FLOW_ID_LEAD, lead, NK_UI_TYPE_BODY_S, theme->muted);
+    if (with_icon) nk_ui_end_container(ui);
     {
         NkUiLayout main = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                       NK_UI_SPACE_4);
@@ -5617,6 +5703,62 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     }
 }
 
+static PlayerUiAction settings_search(NkUi *ui, const PlayerUiSettingsModel *m,
+                                      const NkUiPageSize *p, float width, const UiKeyboardPad *pad) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const char *query = m->search->text;
+    const float edge = NK_UI_FOCUS_RING_OUTSET;
+    SettingsList list = {.ui = ui, .p = p, .width = width - 2*p->inset - NK_UI_SPACE_2, .query = query};
+    NkUiLayout page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), NK_UI_SPACE_2);
+    page.padding_left = page.padding_right = p->inset - edge;
+    page.padding_top = NK_UI_SPACE_2;
+    if (!nk_ui_begin_container(ui, SET_ID_SEARCH, &page, NULL)) return list.result;
+    NkUiLayout field = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->target), NK_UI_SPACE_2);
+    field.padding_left = field.padding_right = NK_UI_SPACE_3;
+    field.align_y = NK_UI_ALIGN_CENTER;
+    NkUiStyle style = {.fill_rgba = theme->surface_high, .corner_radius = NK_UI_RADIUS_CONTROL};
+    if (nk_ui_begin_container(ui, player_ui_library_find_box(), &field, &style)) {
+        scr_symbol(ui, nk_ui_child_id(SET_ID_SEARCH, 1), SCR_FIND, 20, theme->accent_dark);
+        NkUiTextStyle text = scr_type(NK_UI_FONT_BODY, p->body, theme->paper);
+        char shown[96];
+        snprintf(shown, sizeof(shown), NK_UI_STR(LIBRARY_FIND_EDIT_FORMAT), query);
+        const char *tail = shown;
+        while (*tail && nk_ui_text_width(ui, tail, &text) > list.width - 52) {
+            ++tail;
+            while (((unsigned char)*tail & 0xc0) == 0x80) ++tail;
+        }
+        nk_ui_text(ui, nk_ui_child_id(SET_ID_SEARCH, 2), tail, &text);
+        nk_ui_end_container(ui);
+    }
+    if (m->search_paste != UI_KEYBOARD_PASTE_WHOLE)
+        nk_ui_text_role(ui, nk_ui_child_id(SET_ID_SEARCH, 3),
+                        m->search_paste == UI_KEYBOARD_PASTE_PART ? NK_UI_STR(SHARED_KEYBOARD_PASTE_PART)
+                                                                 : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
+                        NK_UI_TYPE_CAPTION, theme->warning);
+    UiKeyboardView view = {.pad = pad, .key_base = PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE, .part_base = SET_ID_KEYS,
+                           .done_id = PLAYER_UI_ID_LIBRARY_FIND_DONE, .cancel_id = PLAYER_UI_ID_LIBRARY_FIND_CANCEL};
+    UiKeyboardResult key = ui_keyboard_draw(ui, m->search, &view);
+    NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
+    rows.scroll = rows.scroll_bar = true;
+    rows.padding_left = rows.padding_top = rows.padding_bottom = edge;
+    if (nk_ui_begin_container(ui, PLAYER_UI_ID_SETTINGS_RESULTS, &rows, NULL)) {
+        for (list.group = PLAYER_UI_GAMES; list.group < PLAYER_UI_SECTIONS; ++list.group)
+            settings_choices(&list, m, list.group);
+        if (!list.first)
+            nk_ui_text_role(ui, nk_ui_child_id(SET_ID_SEARCH, 4), NK_UI_STR(PREF_NO_MATCH),
+                            NK_UI_TYPE_BODY, theme->muted);
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+    if (key == UI_KEYBOARD_DONE && list.first) nk_ui_focus_return(ui, list.first);
+    if (key == UI_KEYBOARD_EDITED || key == UI_KEYBOARD_CANCEL || key == UI_KEYBOARD_PASTE) {
+        list.result.kind = PLAYER_UI_ACTION_FIND_KEY;
+        list.result.title_index = key == UI_KEYBOARD_CANCEL ? PLAYER_UI_FIND_CANCEL :
+                                  key == UI_KEYBOARD_PASTE ? PLAYER_UI_FIND_PASTE : PLAYER_UI_FIND_EDITED;
+    }
+    return list.result;
+}
+
 PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *m) {
     PlayerUiAction result = {0};
     if (!ui || !m) return result;
@@ -5642,7 +5784,14 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     nk_ui_page_background(ui, SET_ID_WAVES, (NkUiRect){0,0,width,height}, theme->surface, NULL, false);
     NkUiLayout root = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
     if (!nk_ui_begin_container(ui, SET_ID_ROOT, &root, NULL)) return result;
+    UiKeyboardPad keys;
+    if (m->search) ui_keyboard_take_pad(ui, &keys);
     result.kind = scr_mast(ui, SET_ID_TOP, &p, width, PLAYER_UI_ROUTE_SETTINGS, false, false, -1);
+    if (m->search) {
+        PlayerUiAction search = settings_search(ui, m, &p, width, &keys);
+        nk_ui_end_container(ui);
+        return search.kind ? search : result;
+    }
     NkUiLayout page = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), gap);
     /* The ring and the scrollbar live inside each independent scroll clip. */
     const float outset = NK_UI_FOCUS_RING_OUTSET;
@@ -5661,14 +5810,18 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
             nk_ui_begin_container(ui, SET_ID_COLUMN, &column, NULL)) {
             if (p.portrait)
                 scr_name(ui, SET_ID_HEAD, NK_UI_STR(SHARED_NAV_SETTINGS), room, p.heading, p.body, theme->paper, false);
-            settings_index(ui, &p, p.portrait ? room : side, group, &result);
+            float span = p.portrait ? room : side;
+            if (scr_command(ui, PLAYER_UI_ID_SETTINGS_SEARCH, &p, SCR_FIND,
+                            NK_UI_STR(STEAM_ART_SEARCH), span, NK_UI_BUTTON_NOT_DEFAULT, false))
+                result.kind = PLAYER_UI_ACTION_FIND_OPEN;
+            settings_index(ui, &p, span, group, &result);
             nk_ui_end_container(ui);
         }
         column.width = sizing_fixed(room + 2*outset + gutter);
         if (group != PLAYER_UI_SECTIONS &&
             nk_ui_begin_container(ui, SET_ID_BODY, &column, NULL)) {
             NkUiId tab = p.portrait ? 0 : PLAYER_UI_ID_SETTINGS_SECTION + selected;
-            SettingsList list = {ui, &p, room, tab, {0}};
+            SettingsList list = {.ui = ui, .p = &p, .width = room, .side = tab};
             if (group == PLAYER_UI_DISPLAY || p.portrait) {
                 if (scr_command(ui, PLAYER_UI_ID_SETTINGS_SECTIONS, &p, SCR_BACK, sections[group].name,
                                 0, 0, true))

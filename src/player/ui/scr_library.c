@@ -1587,6 +1587,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                             tile.note_badge = NK_UI_STR(LIBRARY_GRAPHICS_NOTE);
                         tile.art = (NkUiArtKind)title->art_kind;
                         tile.icon = title->icon;
+                        if (title->own_settings) tile.mark = scr_symbol_art(SCR_SETTINGS);
                         tile.grey = title->grey;
                         tile.needs_setup = title->primary_action == PLAYER_UI_PRIMARY_BUILD ||
                                            title->package_state == PLAYER_UI_PACKAGE_MISSING;
@@ -1603,6 +1604,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui, const PlayerUiLibraryModel *mo
                         }
                         if (nk_ui_tile(ui, id, &tile))
                             result = action(PLAYER_UI_ACTION_OPEN_TITLE, index, PLAYER_UI_PRIMARY_NONE);
+                        if (title->own_settings) nk_ui_access_add(ui, id, NK_UI_STR(PREF_OWN));
                         if (nk_ui_button_focused(ui, id)) {
                             if (!pointing && !nk_ui_touch_input(ui)) selected = index;
                             if (tile.art_key) focused_image = tile.disc_id;

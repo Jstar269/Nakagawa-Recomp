@@ -2444,11 +2444,18 @@ static void title_play_blank(PlayerTitlePlay *entry) {
 }
 
 static bool title_play_differs(const PlayerTitlePlay *t) {
-    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->render_scale || t->ace_offer) return true;
+    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->render_scale) return true;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         if (t->part[p] >= 0) return true;
     }
     return false;
+}
+
+/* Remembering an Ace introduction alone is not a choice for the game. */
+bool player_app_has_game_settings(const PlayerApp *app, const char *disc_id) {
+    const PlayerTitlePlay *play = player_settings_title_play(&app->settings, disc_id);
+    return (play && title_play_differs(play)) || player_settings_title_pack(&app->settings, disc_id) ||
+           input_settings_has_title_mapping(&app->input_settings, disc_id);
 }
 
 static int title_play_index(const PlayerSettings *settings, const char *key) {
@@ -2469,7 +2476,7 @@ static void title_play_remove_at(PlayerSettings *settings, int index) {
    changed. */
 static bool title_play_store(PlayerSettings *settings, const PlayerTitlePlay *entry) {
     int index = title_play_index(settings, entry->key);
-    if (!title_play_differs(entry)) {
+    if (!entry->ace_offer && !title_play_differs(entry)) {
         if (index >= 0) title_play_remove_at(settings, index);
         return true;
     }

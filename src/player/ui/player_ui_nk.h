@@ -147,7 +147,7 @@ typedef enum {
     PLAYER_UI_ACTION_STALL_STOP_GAME,
     PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER, /* fix a package-build preflight blocker */
     PLAYER_UI_ACTION_DISC,             /* a game-found card control; .primary carries the op */
-    PLAYER_UI_ACTION_SETTINGS_SECTION, /* .choice_index names the section */
+    PLAYER_UI_ACTION_SETTINGS_SECTION, /* .choice_index names the section, .title_index a search hit to focus */
     PLAYER_UI_ACTION_SETTINGS,         /* a Settings control; .primary carries the op */
     PLAYER_UI_ACTION_CONTROLLER,       /* a controller settings control; .primary carries the
                                           op, .title_index the PSP control it rebinds */
@@ -532,6 +532,7 @@ typedef struct {
     const char *last_played;
     bool setting_up;
     int setup_percent;
+    bool own_settings;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -1144,6 +1145,8 @@ typedef enum {
 
 typedef struct {
     PlayerUiSection section;
+    UiKeyboard *search;
+    UiKeyboardPaste search_paste;
     PlayerUiSettingsPage page;
     /* Main page: the current value of each control, in words */
     const char *resolution;         /* "2x (960x544)" */
@@ -1194,6 +1197,7 @@ typedef struct {
        above its tabs; the active tab lists its options, and one panel describes the focused
        one. The page is the library's, or one title's when enhanced_title is set. */
     bool enhanced_library_on;       /* the library's default is Enhanced */
+    const NkUiImage *enhanced_icon;
     const char *enhanced_title;     /* the game's name on its own page; NULL for the library */
     const char *enhanced_mode;      /* "Enhanced", "Ace", "Library (Authentic)" */
     const char *enhanced_mode_sentence;
@@ -2030,6 +2034,8 @@ enum {
     PLAYER_UI_ID_SETTINGS_DISPLAY = 0x4750u,
     PLAYER_UI_ID_SETTINGS_ENHANCED = 0x4751u,
     PLAYER_UI_ID_SETTINGS_SECTIONS = 0x4752u,
+    PLAYER_UI_ID_SETTINGS_SEARCH = 0x4753u,
+    PLAYER_UI_ID_SETTINGS_RESULTS = 0x4754u,
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */
     PLAYER_UI_ID_SETTINGS_VSYNC = 0x4503u,

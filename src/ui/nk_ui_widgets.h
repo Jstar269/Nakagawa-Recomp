@@ -358,6 +358,7 @@ typedef struct {
     bool needs_setup, building, list, solo;
     int percent;
     float art_height;
+    NkUiShapeArt mark;
 } NkUiTileSpec;
 
 bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec);
