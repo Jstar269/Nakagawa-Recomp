@@ -5716,6 +5716,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-THROUGHZ-001", "PSP-VFPU-RESERVED-001",
                 # The 2026-11-17 (UTC) acceptance-eligible safe-scalar (#2640, boot 221, XMB context)
                 # run of 86279e852.
+                "PSP-RTC-ZERO-001",
                 "PSP-SAFE-SCALAR-001",
                 # The 2026-12-08 hle-module-nostart (#3939, boot 302, XMB context) run of
                 # ef9efd3df.

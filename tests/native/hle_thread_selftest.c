@@ -39759,7 +39759,7 @@ static void test_psp_measured_safe_scalar_rtc_20261117(void) {
         { 2024, 1, 1, 0, 0, 61 },       /* a second past 60 */
         { 2024, 0, 0, 0, 0, 0 },        /* two fields out of range */
         { 1970, 1, 0, 0, 0, 0 },        /* a field out of range and a date before 1970 */
-        { 0, 1, 1, 0, 0, 0 },           /* year 0 */
+        { 0, 1, 2, 0, 0, 0 },           /* year 0, one day past a measured date */
         /* the measured out-of-range fields at a date that was not measured */
         { 2024, 0, 11, 0, 0, 0 },
         { 2025, 13, 1, 0, 0, 0 },

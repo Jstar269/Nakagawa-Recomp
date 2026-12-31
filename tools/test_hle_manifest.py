@@ -2447,7 +2447,6 @@ class LiveManifestTests(unittest.TestCase):
         "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
                                     "0x%08x (0x%08x, not PSP-measured)",
         "h_RtcGetDosTime": "PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year outside 1980-2107",
-        "h_RtcGetTime_t": "PPSSPP-derived, not PSP-measured: sceRtcGetTime_t with the all-zero date",
         "h_RtcParseDateTime": "PPSSPP-derived, not PSP-measured: sceRtcParseDateTime with a fraction, an RFC 2822 "
                               "time zone or a first word that is no weekday",
         "h_HtmlViewerInit": "PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "
@@ -3637,7 +3636,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001",
                 "PSP-MPEG-CSC16-001",
-                "PSP-MPEG-REST-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-MPEG-REST-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-RTC-ZERO-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
                 "PSP-SAS-004", "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008", "PSP-SAS-009", "PSP-SAS-010",
                 "PSP-SAS-011",
                 "PSP-SAS-012", "PSP-SAS-013",
