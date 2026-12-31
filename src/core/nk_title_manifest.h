@@ -317,12 +317,18 @@ typedef enum {
     NK_INBOX_READY,
     /* The page's, never nk_title_manifest_inspect_inbox's: the inbox has a build, but an installed
        one with files missing is in Import's way (player_ui_inbox_answer). */
-    NK_INBOX_INSTALLED_INCOMPLETE
+    NK_INBOX_INSTALLED_INCOMPLETE,
+    /* The player's too: the build is of another play mode, or of other Ace parts, than the game's. */
+    NK_INBOX_OTHER_MODE
 } NkInboxCopy;
 
 NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
 /* The same two records, without searching subfolders, for the launch gate. */
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+/* Whether the build of `disc_id` in `inbox` names another variant than `variant` (NULL or "" for the
+ * original game) in its package.json. False for a file that can't be read: Import's own check says what
+ * is wrong there. It reads the file again only once it changed, so the launch gate may ask each frame. */
+bool nk_title_manifest_inbox_other_variant(const char *inbox, const char *disc_id, const char *variant);
 /* Names the build of `disc_id` that is in `inbox` now, by its records and the metadata of the files
  * they list: another build, or a file that was changed, has another stamp. False while a listed
  * file is missing or unreadable. */
@@ -476,6 +482,7 @@ typedef struct {
        installed now. */
     bool inbox_imported;
     bool just_added; /* the player's: this answers the file the user just chose (#5532) */
+    bool other_mode; /* the player's: the inbox copy is of another variant, so nothing was compared */
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */
 } NkAndroidInboxReport;

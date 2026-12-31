@@ -7324,14 +7324,17 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     /* A result is reused only once every file it was read from opens again: a reused
      * result never skips the readability check (#4498 round 4 M1). */
     unreadable = android_inbox_inputs_unreadable(inbox, root, paths, disc, iso_path, is_experimental);
-    /* A local declaration or its symbol map can change independently of both packages. */
-    if (!variant[0] && !unreadable && out->stamp_ok && previous && previous->stamp_ok &&
-        android_inbox_result_final(previous) && strcmp(previous->stamp, out->stamp) == 0) {
+    const bool same_files = !unreadable && out->stamp_ok && previous && previous->stamp_ok &&
+        android_inbox_result_final(previous) && strcmp(previous->stamp, out->stamp) == 0;
+    /* A local declaration or its symbol map can change independently of both packages, so an enhanced
+       build is judged again. */
+    if (!variant[0] && same_files) {
         *out = *previous;
         goto done;
     }
-    /* Something changed since the result the page shows: that result is obsolete. */
-    if (rechecking) rechecking(cancel_user);
+    /* Something changed since the result the page shows: that result is obsolete. With the same files
+       it stands until this check ends, so the page keeps the player's choice (#6364). */
+    if (rechecking && !same_files) rechecking(cancel_user);
     out->result = NK_ANDROID_INBOX_UNKNOWN;
     /* A file that is there but cannot be opened decides nothing: look again later. */
     if (unreadable) goto done;
@@ -7495,6 +7498,55 @@ NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_
 
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
     return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
+}
+
+/* The variant a build's package.json records, as package_validate_variant reads it: "" for the
+   original game, <timing id>+<hook id> for both Ace parts. */
+static bool package_recorded_variant(const char *path, char out[NK_MAX_ENHANCEMENT_PACKAGE_ID]) {
+    char *text = NULL;
+    size_t length = 0;
+    const char *id = "", *hook = "";
+    if (!package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length, NULL, 0)) return false;
+    JsonNode *package = json_parse(text, length, NULL, 0);
+    free(text);
+    const JsonNode *options = obj_get(obj_get(package, "cache"), "codegen_options");
+    const JsonNode *recorded = obj_get(options, "enhancement_package_id");
+    const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
+    bool known = options && (!recorded || package_string(recorded, &id)) &&
+                 (!recorded_hook || package_string(recorded_hook, &hook));
+    if (known) {
+        int n = snprintf(out, NK_MAX_ENHANCEMENT_PACKAGE_ID, "%s%s%s", id, recorded_hook ? "+" : "", hook);
+        known = n >= 0 && n < (int)NK_MAX_ENHANCEMENT_PACKAGE_ID;
+    }
+    json_free(package);
+    return known;
+}
+
+bool nk_title_manifest_inbox_other_variant(const char *inbox, const char *disc_id, const char *variant) {
+    static _Thread_local struct {
+        char path[NK_MAX_PATH * 2], variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+        uint64_t changed, volume, file_id;
+        int64_t size;
+        bool known;
+    } last;
+    char disc[10], relative[32], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    uint64_t changed = 0, volume = 0, file_id = 0;
+    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc)) return false;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), inbox, relative) ||
+        !package_direct_file(package, "package.json", path, sizeof(path))) return false;
+    nk_platform_file_change_identity(path, &changed, &volume, &file_id);
+    const int64_t size = nk_platform_get_file_size(path);
+    if (!changed || strcmp(last.path, path) != 0 || last.changed != changed || last.volume != volume ||
+        last.file_id != file_id || last.size != size) {
+        last.known = package_recorded_variant(path, last.variant);
+        memcpy(last.path, path, sizeof(path));
+        last.changed = changed;
+        last.volume = volume;
+        last.file_id = file_id;
+        last.size = size;
+    }
+    return last.known && strcmp(last.variant, variant ? variant : "") != 0;
 }
 
 bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]) {

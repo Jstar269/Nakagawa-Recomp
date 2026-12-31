@@ -27245,6 +27245,7 @@ static void test_android_inbox_page(void) {
         {NK_INBOX_READY, "Choose Import and play to check the copied package."},
         {NK_INBOX_INSTALLED_INCOMPLETE,
          "Some files of this game's build are missing. Choose the game's .nkandroid file again."},
+        {NK_INBOX_OTHER_MODE, NK_UI_EN_TITLE_INBOX_OTHER_MODE},
     };
     /* #5924: whatever a check found, the page says something other than that it is checking. */
     for (int result = NK_ANDROID_INBOX_NONE; result < NK_ANDROID_INBOX_CANCELLED; ++result) {

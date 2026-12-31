@@ -12897,7 +12897,8 @@ static const char *player_android_package_inbox(const char *root, const GameReco
     char disc[PLAYER_DISC_ID_KEY_LEN];
     if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
         !nk_title_manifest_no_variant(root, disc, game->enhancement_package_id)) return NULL;
-    return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
+    return nk_title_manifest_inbox_ready(inbox, disc) &&
+           !nk_title_manifest_inbox_other_variant(inbox, disc, game->enhancement_package_id) ? inbox : NULL;
 }
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
@@ -13117,6 +13118,12 @@ NkInboxCopy player_android_inbox_check(
     const char *inbox, const char *root, const char *library, const GameRecord *game,
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    if (nk_title_manifest_inspect_inbox(inbox, game->disc_id) == NK_INBOX_READY &&
+        nk_title_manifest_inbox_other_variant(inbox, game->disc_id, game->enhancement_package_id)) {
+        if (rechecking && !(previous && previous->other_mode)) rechecking(cancel_user);
+        *out = (NkAndroidInboxReport){.result = NK_ANDROID_INBOX_NONE, .other_mode = true};
+        return NK_INBOX_OTHER_MODE;
+    }
     if (player_android_package_recheck(inbox, root, library, game, cancel, rechecking, cancel_user,
                                        previous, out) == NK_ANDROID_INBOX_CANCELLED)
         return NK_INBOX_PENDING;
@@ -13168,6 +13175,12 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
     if (report->inbox_imported && report->installed_plays) {
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
+    }
+    /* Nothing for the mode shown here, said only right after the user chose that build's file: the
+       page of its own mode offers it (#6364). */
+    if (report->other_mode) {
+        if (report->just_added) out->state = NK_UI_STR(TITLE_INBOX_OTHER_MODE);
+        return out->state != NULL;
     }
     /* The installed build itself: nothing to offer, only, right after the user chose its file, that
        it is installed (#5532). */

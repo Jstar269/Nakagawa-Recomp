@@ -263,6 +263,9 @@ void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
     case NK_INBOX_INSTALLED_INCOMPLETE:
         title->library_status_detail = NK_UI_STR(TITLE_INBOX_INCOMPLETE);
         break;
+    case NK_INBOX_OTHER_MODE:
+        title->library_status_detail = NK_UI_STR(TITLE_INBOX_OTHER_MODE);
+        break;
     }
 }
 

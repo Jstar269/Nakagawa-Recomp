@@ -12136,6 +12136,19 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(strstr(reason, "Android"));
     set_environment_value("NK_ANDROID_NATIVE_LIB_DIR", root);
     assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    /* #6364: the page of the original game doesn't judge the Ace build that waits for it: it says
+       which build it is once, right after its file was chosen. */
+    NkAndroidInboxReport other, again;
+    int calls = 0;
+    assert(player_android_inbox_check(inbox, destination, g_inbox_library, &game, NULL,
+                                      android_inbox_count, &calls, NULL, &other) == NK_INBOX_OTHER_MODE);
+    assert(calls == 1 && other.other_mode && other.result == NK_ANDROID_INBOX_NONE);
+    assert(player_android_inbox_check(inbox, destination, g_inbox_library, &game, NULL,
+                                      android_inbox_count, &calls, &other, &again) == NK_INBOX_OTHER_MODE);
+    assert(calls == 1 && !player_android_inbox_notice(&game, &game, &again, false, &notice));
+    again.just_added = true;
+    assert(player_android_inbox_notice(&game, &game, &again, false, &notice) && !notice.replace &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_OTHER_MODE) == 0);
     g_player_state_test_android_inbox = inbox;
     assert(player_app_add_build_ask_first(app, 0));
     player_app_add_build_answer(app, false);
@@ -12152,9 +12165,18 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(nk_launch_validate_runtime_package_for_launch(destination, &app->games[0], &sources,
         NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
     android_exported_file_put(pc, disc, file, inbox);
-    (void)assert_android_inbox_probe(inbox, destination, &app->games[0], save, NK_ANDROID_INBOX_SAME);
+    /* #6364: an Ace build is judged again on every look, but only a change takes the page's choice. */
+    other = assert_android_inbox_probe(inbox, destination, &app->games[0], save, NK_ANDROID_INBOX_SAME);
+    calls = 0;
+    assert(player_android_inbox_check(inbox, destination, g_inbox_library, &app->games[0], NULL,
+                                      android_inbox_count, &calls, &other, &again) == NK_INBOX_READY);
+    assert(calls == 0 && again.result == NK_ANDROID_INBOX_SAME && again.installed_plays);
     assert(!nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    android_inbox_rewrite(iso);
+    assert(player_android_inbox_check(inbox, destination, g_inbox_library, &app->games[0], NULL,
+                                      android_inbox_count, &calls, &again, &other) == NK_INBOX_READY);
+    assert(calls == 1 && other.result == NK_ANDROID_INBOX_SAME);
     nk_title_manifest_test_fail_android_replace_steps(2u | 4u);
     assert(!nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason)));
     nk_title_manifest_test_fail_android_replace_steps(0u);
@@ -12182,6 +12204,20 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
         android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
         g_fixture_primary_declaration = g_fixture_hook_declaration = NULL;
         android_exported_file_put(pc, disc, file, inbox);
+        /* Import is offered for the parts the build has, and for no others (#6364). */
+        assert(!nk_title_manifest_inbox_other_variant(inbox, disc, entry.enhancement_package_id));
+        assert(nk_title_manifest_inbox_other_variant(inbox, disc, NULL) &&
+               nk_title_manifest_inbox_other_variant(inbox, disc, "timing"));
+        g_player_state_test_android_inbox = inbox;
+        assert(player_app_add_build_ask_first(app, 0));
+        player_app_add_build_answer(app, false);
+        if (!both) {
+            snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id),
+                     "timing+wide");
+            assert(!player_app_add_build_ask_first(app, 0));
+            app->games[0] = entry;
+        }
+        g_player_state_test_android_inbox = NULL;
         assert(nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason)));
         assert(nk_launch_validate_runtime_package_for_launch(destination, &entry, &sources,
             NULL, reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);

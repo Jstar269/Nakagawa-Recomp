@@ -949,6 +949,9 @@ not confirm" notice, which offers nothing.
   different only when its completion record lists other files.
 - **Some files of the installed build are missing or damaged, with Replace and play.** The inbox has the same
   build, whole. An installed copy that passes its checks gets no notice.
+- **A build for another play mode.** The inbox copy names other Ace parts than the page's play mode, or none. The page
+  offers neither **Import and play** nor **Replace and play** for it. Right after you chose that file, or when the
+  chosen mode has no build yet, it says so: change Play mode to match the build.
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
