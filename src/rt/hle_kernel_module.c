@@ -2472,6 +2472,11 @@ int hle_module_release(LoadedModule *mod) {
     mod->state = MODULE_STATE_UNLOADED;
     if (!mod->image_base || !another_record_references_image(mod)) {
         close_psmf_players_with_module(mod);   /* before the exports go */
+        /* As for the player, a fresh copy starts empty (inferred). */
+        const uint32_t init = sr_hle_resolve_late_import(NID_SCE_MPEG_INIT);
+        if (mod->image_base ? init >= mod->image_base && init < mod->image_end
+                            : module_path_is(mod->path, "mpeg.prx"))
+            mpeg_reset();
         /* Stop leaves the image resident. Only the last unload retires its exports. */
         if (mod->image_base) {
             unload_prx_image(mod->image_base);

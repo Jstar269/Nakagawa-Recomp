@@ -288,6 +288,7 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     /* Inferred: a reloaded library starts empty. The user partition survives. */
     if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
     if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
+    if (module == PSP_AV_MODULE_MPEGBASE) mpeg_reset();
     hle_net_module_unloaded(module);
     if (module == PSP_AV_MODULE_AVCODEC) hle_jpeg_guest_reset();
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
@@ -2077,7 +2078,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++) {
         psmf_player_release(&s_psmf_players[i]);
     }
-    (void)mpeg_finish();
+    mpeg_reset();
     reset_atrac_slots();
     hle_atrac_context_reset();        /* the ATRAC context table's block went with the partition */
     hle_audio_guest_reset();

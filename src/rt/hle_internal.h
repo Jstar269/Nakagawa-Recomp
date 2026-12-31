@@ -1427,7 +1427,9 @@ void psmf_av_video_presented(uint32_t addr, int32_t stride, int32_t fmt);
 void psmf_av_audio_by_content(PsmfAvStream *st, int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_av_audio_submit(int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_player_release(SrPsmfPlayer *p);
+#define NID_SCE_MPEG_INIT 0x682a619bu
 uint32_t mpeg_finish(void);
+void mpeg_reset(void);
 unsigned psmf_live_players(void);
 FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;

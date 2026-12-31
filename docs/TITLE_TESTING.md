@@ -176,6 +176,10 @@ Movies are not on this route, and a retail movie runs only on a private route. T
 movie records these, from `SR_MPEGAV=1` (also turned on by `SR_MPEGLOG=1`; the fields are described in
 [`DEBUGGING.md`](DEBUGGING.md)), as counters only; no capture or log leaves the private workspace:
 
+- for [#279](https://github.com/Jstar269/Nakagawa-Recomp/issues/279), record `MPEG_PICTURES` per context and
+  `vdel`, `vmatch`, `vcompmatch`, `paired` and `av_mean_us` from `PSMF_AV_PRESENT_FINAL:`. Use a full movie with
+  direct flips. `vmatch` includes `vcompmatch` composited pictures. A mixed run cannot isolate direct flip timing.
+  Drift needs two paired windows. Report whether sound and picture stayed together.
 - from `PSMF_AV_PRESENT_FINAL:`, `adel`, `amatch`, `asuper` and `aevict`: audio blocks delivered, played, overwritten
   by the title before they played, and pushed out of the measurement ring. A nonzero `asuper` is reported with the
   movie's name;

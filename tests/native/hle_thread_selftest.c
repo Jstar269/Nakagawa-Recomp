@@ -1056,6 +1056,8 @@ static int s_mpi_init = 1;
 int mpeg_is_init(void) { return s_mpi_init; }
 uint32_t hle_cosim_export(uint32_t nid);
 int hle_import_is_guest_code(uint32_t nid);   /* hle_internal.h */
+static unsigned s_mpi_resets;
+void mpeg_reset(void) { s_mpi_resets++; s_mpi_live = 0; }
 uint32_t mpeg_finish(void) { s_mpi_finish_calls++; s_mpi_live = 0; return 0; }
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
                      uint32_t frameWidth, uint32_t mode, uint32_t ddrTop) {
@@ -3867,10 +3869,17 @@ static void test_player_library_unload_closes_its_players(void) {
     expect(player_library_create_at(SR_GUEST_RAM_END - 2u) == 0x80616008u && s_oor_calls == before &&
                sr_hle_test_psmf_players_used() == 0u, "psmf create: refuse a partial handle without writing");
     expect(player_library_create() == 0u, "psmf create: the next valid create succeeds");
-    const unsigned finishes = s_mpi_finish_calls;
+    const unsigned resets = s_mpi_resets, finishes = s_mpi_finish_calls;
     sr_hle_loadexec_reset_guest_state();
-    expect(sr_hle_test_psmf_players_used() == 0u && s_mpi_finish_calls == finishes + 1u,
-           "psmf unload: LoadExec releases the player and finishes MPEG for the old program");
+    expect(sr_hle_test_psmf_players_used() == 0u && s_mpi_resets == resets + 1u && s_mpi_finish_calls == finishes,
+           "psmf unload: LoadExec releases the player and resets MPEG for the old program");
+    s_disc_module_path = "disc0:/PSP_GAME/USRDIR/MODULE/MPEG.PRX";
+    player_library_head(0u, NULL);
+    const unsigned before_disc = s_mpi_resets;
+    const uint32_t mpeg = rt_load(s_disc_module_path, 0u);
+    expect(rt_lifecycle(sr_hle_test_unload_module, mpeg, 0u, 0u, 0u) == mpeg && s_mpi_resets == before_disc + 1u,
+           "mpeg: unloading the disc library resets MPEG");
+    const unsigned after_mpeg = s_mpi_resets;
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
         s_disc_module_path = CASES[i].path;
         player_library_head(CASES[i].at, CASES[i].name);
@@ -3888,6 +3897,7 @@ static void test_player_library_unload_closes_its_players(void) {
                        sr_hle_test_psmf_players_used() == 1u, "psmf unload: a stopped library keeps its player");
             expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "psmf unload: unloading the stopped module returns its UID");
+            expect(s_mpi_resets == after_mpeg, "mpeg: another library keeps MPEG live");
             expect(sr_hle_test_psmf_players_used() == (CASES[i].closes ? 0u : 1u), CASES[i].what);
         }
         CpuState cpu;
@@ -3988,6 +3998,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                "psmf create: sceMpegInit is asked for only while the host serves it");
     }
     s_mpi_init = 1;
+    const unsigned before_unload = s_mpi_resets;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = player;
     expect(sr_syscall(&cpu, 0x9b71a274u) == 0u, "psmf create: the player is deleted");
@@ -3998,6 +4009,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN &&
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u,
            "runtime placement: unload returns the shadowed NID to the builtin");
+    expect(s_mpi_resets == before_unload + 1u, "mpeg: retiring the image that exports Init resets MPEG");
     expect(rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: after unload the shadowed import reaches host HLE again");
     hle_test_setenv("SR_COSIM_NID", "3ea82a4b");
@@ -14648,10 +14660,12 @@ static void test_utility_av_module_state(void) {
 
     for (uint32_t module = 0x301u; module <= 0x307u; module++) {
         if (module == 0x302u) continue; /* already loaded above */
+        const unsigned resets = s_mpi_resets;
         expect(utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, module) == 0,
                "each remaining AV module ID loads once");
         expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, module) == 0,
                "each remaining AV module ID unloads once");
+        expect(s_mpi_resets == resets + (module == 0x303u), "mpeg: only MPEGBASE unload resets MPEG");
     }
     expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x302u) == 0,
            "ATRAC3+ unloads after use");
