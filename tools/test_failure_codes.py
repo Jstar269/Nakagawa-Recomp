@@ -177,7 +177,7 @@ PLAYER_NOT_CODES = {
     # countries that write Traditional Chinese (player_device_language)
     "HK", "MO", "TW",
     # PARAM.SFO keys, disc folders and placeholders
-    "DISC_ID", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
+    "DISC_ID", "DISC_NUMBER", "DISC_TOTAL", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
     # the success status of a decrypt (nk_psp_status_name for NK_PSP_OK)
     "VALIDATED_DECRYPTED",
     # how a disc check ended, in the player's DISC_CHECK log line (NkDiscVerifyResult)
@@ -194,7 +194,9 @@ PLAYER_NOT_CODES = {
     "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
-    "RELEASE_BUILD_DISC", "WITH_NEXT", "WINDOW_AWAY",
+    "RELEASE_BUILD_DISC", "WITH_NEXT", "WINDOW_AWAY", "KEY_TAB",
+    # the steps of a kept previous version, one letter each (player_state.c)
+    "NBLF", "NLFB", "NLFRBD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -451,7 +453,8 @@ class DiscTests(unittest.TestCase):
         source = (ROOT / "src" / "core" / "nk_disc_expand.c").read_text(encoding="utf-8")
         found = set(re.findall(r'#define NK_DISC_[A-Z_]+\s+"([A-Z_]+)"', header + source))
         iso = (ROOT / "src" / "core" / "nk_iso.c").read_text(encoding="utf-8")
-        found |= set(re.findall(r'"((?:PBP|DISC)_[A-Z_]+)"', iso)) - {"DISC_ID", "DISC_VERSION"}
+        found |= set(re.findall(r'"((?:PBP|DISC)_[A-Z_]+)"', iso)) - {
+            "DISC_ID", "DISC_NUMBER", "DISC_TOTAL", "DISC_VERSION"}
         self.assertGreater(len(found), 18)
         self.assertEqual(sorted(found - codes_in("disc")), [])
 

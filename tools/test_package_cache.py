@@ -5339,6 +5339,7 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         "nk_core/__init__.py": "names the package's modules and holds no build step",
         "nk_core/package_cache.py": "the key itself; the options and flags it picks are recorded in the key",
         "nk_core/plain_names.py": "gives folders another name for Make; the files in them are the same",
+        "make_app_icon.py": "names the version of Nakagawa that made the build, in builder.txt",
         "hle_manifest.py": "sorts imports for the build report's list of unsupported ones",
         "import_audit.py": "sorts imports for the build report's list of unsupported ones",
         "nk_doctor_checks.py": "checks for the PC's libraries before a build",

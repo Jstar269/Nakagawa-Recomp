@@ -7336,11 +7336,11 @@ class TestProductStatusCopy(unittest.TestCase):
             "A new, recompiled life for your PSP games.", english,
         )
         self._assert_ui_copy(
-            about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
+            about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LICENCE \+ 1u,", "ABOUT_LICENCE_VERSION",
             "GNU GPL version 3", english,
         )
         self._assert_ui_copy(
-            about, r"\bnk_ui_text_role\(ui,\s*0x50000202u,", "ABOUT_LICENCE_SUMMARY",
+            about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LICENCE \+ 2u,", "ABOUT_LICENCE_SUMMARY",
             "Free and open source. Third-party parts keep their own licenses. "
             "Read the license, notices and credits in Third-party notices.", english,
         )

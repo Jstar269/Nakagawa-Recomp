@@ -936,8 +936,8 @@ target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
 else()
-    # package_builder.c looks for the system's libcurl at run time (dlopen).
-    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS})
+    # package_builder.c looks for the system's libcurl at run time (dlopen); nk_ui_image.c needs libm.
+    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS} m)
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
