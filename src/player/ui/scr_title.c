@@ -1045,7 +1045,7 @@ static float game_links_height(const NkUiPageSize *p, bool bare) {
     return bare ? fmaxf(74, .8f * p->shortcuts) : p->shortcuts;
 }
 
-/* bare: straight on the picture, without a ground, a rule or an arrow of their own. */
+/* bare: straight on the page, without a ground, a rule or an arrow of their own. */
 static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p,
                                   float width, bool bare) {
     const PlayerUiTitle *game = m->title;
@@ -1162,11 +1162,13 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
     /* Give the warning and both choices the full width on a short screen. */
     bool warning = !phone && tight && p->large && m->stalled_game_notice_visible;
     if (warning) scene = NULL;
+    /* The text and the buttons stand at the bottom left, so Play keeps its place from game to game. */
+    bool low = !phone && !warning;
     float left = phone || warning ? room : w * (zoom ? .62f : .52f);
     NkUiScrollState at = {0};
     (void)nk_ui_scroll_state(ui, GAME_ID(3), &at);
     /* Large type, and a text that scrolls, keep the links on a ground of their own. */
-    bool bare = scene && !phone && !p->large && at.max_offset < 1;
+    bool bare = low && !p->large && at.max_offset < 1 && !nk_ui_high_contrast(ui);
     float foot = phone ? 0 : game_links_height(p, bare);
     float lead = p->portrait ? roundf(w * 470 / 412) : 0;   /* the phone's picture */
     nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,h}, theme.surface, NULL, false);
@@ -1197,7 +1199,7 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
         if (!phone) {
             body.padding_left = body.padding_right = p->inset;
             if (warning) body.padding_top = NK_UI_SPACE_2;
-            body.align_y = zoom || scene || warning ? NK_UI_ALIGN_START : NK_UI_ALIGN_CENTER;
+            body.align_y = NK_UI_ALIGN_START;
         }
         body.scroll = body.scroll_bar = true;
         if (nk_ui_begin_container(ui, GAME_ID(3), &body, NULL)) {
@@ -1209,12 +1211,11 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
                 nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1),
                              sizing_fixed(lead - 168 - body.gap - (icon ? icon / NK_UI_TILE_ASPECT + 12 : 0)));
             NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(phone ? w : left),
-                                            scene && !phone ? sizing_grow() : sizing_fit(), 12);
+                                            low ? sizing_grow() : sizing_fit(), 12);
             if (phone) column.padding_left = column.padding_right = p->inset;
             column.padding_bottom = phone ? 0 : p->gap;
             if (nk_ui_begin_container(ui, GAME_ID(5), &column, NULL)) {
-                if (scene && !phone)
-                    nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1), sizing_grow());
+                if (low) nk_ui_spacer(ui, GAME_ID(9), sizing_fixed(1), sizing_grow());
                 if (icon && (phone || scene))
                     game_picture(ui, GAME_ID(6), image, icon, icon / NK_UI_TILE_ASPECT);
                 PlayerUiAction intro = game_intro(ui, m, p, left, scene && !phone && !zoom ? .42f * w : left);
@@ -1223,8 +1224,8 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
             }
             if (!phone && !warning && (!scene || (!icon && image))) {
                 float art = fminf(.26f*w, NK_UI_TILE_MAX_ART*p->base);
-                NkUiLayout cover = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0);
-                cover.align_x = NK_UI_ALIGN_CENTER;
+                NkUiLayout cover = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
+                cover.align_x = cover.align_y = NK_UI_ALIGN_CENTER;
                 if (nk_ui_begin_container(ui, GAME_ID(7), &cover, NULL)) {
                     if (image) game_picture(ui, GAME_ID(8), image, art, art/NK_UI_TILE_ASPECT);
                     else if (game->art_kind != NK_UI_ART_NONE)
