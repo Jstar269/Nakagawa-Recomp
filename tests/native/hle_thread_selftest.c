@@ -65179,6 +65179,7 @@ static void test_ge_signal_jump_call_ret(void) {
 #define GSH_QID 0x35000000u
 #define GSH_SIG_FN   0x08949000u
 #define GSH_FIN_FN   0x08949010u
+#define GSH_VBL_FN   0x08949020u
 #define GSH_CB       0x08949100u
 #define GSH_CB_NULL  0x08949120u
 #define GSH_LIST     0x08948000u
@@ -65350,6 +65351,18 @@ static void test_ge_subintr(void) {
     (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, mask, 0u, 0u, 0u);
     expect(s_gsh_fin_calls == 2u && s_gsh_fin_arg == 42u && gsw_call(rel, 25u, 15u, 0u, 0u) == 0u,
            "GE slot 15 is the finish handler for ID 7");
+}
+
+static unsigned s_gsh_vblank_signal;
+static void gsh_vblank_fn(CpuState *cpu) {
+    const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+    const uint32_t state = gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u);
+    expect(q == GSH_QID && state == (s_gsh_vblank_signal == 3 ? 4u : 2u),
+           "only PAUSE reads as paused in VBLANK");
+    expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 2u,
+           "the queue is drawing while the signal waits");
+    expect(!s_gsh_sig_calls && !s_gsh_fin_calls, "neither callback nests in VBLANK");
+    cpu->r[2] = 0u;
 }
 
 static void test_ge_signal_handler_dispatch(void) {
@@ -65599,6 +65612,35 @@ static void test_ge_signal_handler_dispatch(void) {
                "a CONTINUE handler's new stall address moves on a list that stands at the old one");
     }
 
+    /* #6341: PSP-GE-SIGNAL-002 mask-b01/b02 and pspautotests gpu/signals/{suspend,continue}.
+     * Applying the mask to VBLANK is inferred from PSP-HLE-INTR-002. */
+    sr_test_register_guest_fn(GSH_VBL_FN, gsh_vblank_fn);
+    expect(gsw_call(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, 0u, GSH_VBL_FN, 0u) == 0u &&
+               gsw_call(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, 0u, 0u, 0u) == 0u,
+           "register the VBLANK handler that starts a GE list");
+    for (unsigned b = 1; b <= 3; b++) {
+        gsh_reset_counts();
+        s_gsh_vblank_signal = b;
+        gsh_write_list(GSH_LIST, b);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        sched_raise_interrupt(SCHED_INTR_VBLANK);
+        scheduler_service_pending();
+        if (b == 3) {
+            expect(sr_hle_test_unmodelled_stops() == stops + 1u && !s_gsh_sig_calls && !s_gsh_fin_calls,
+                   "PAUSE in VBLANK still stops by name");
+            continue;
+        }
+        expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
+                   s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == GSH_LIST + 12u &&
+                   s_gsh_before == 2u && s_gsh_mark_in == (b == 1 ? 0xcd0000aau : 0xcd0000bbu),
+               b == 1 ? "SUSPEND waits for VBLANK to return before marker B"
+                      : "CONTINUE shows marker B to the signal handler after VBLANK");
+        expect(s_gsh_fin_calls == 1u && s_gsh_fin_seq == 2u && s_gsh_fin_id == 0x5678u &&
+                   gsw_call(NID_SCE_GE_LIST_SYNC, GSH_QID, 1u, 0u, 0u) == 0u,
+               "the list finishes once after the signal");
+    }
+    (void)gsw_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+
     /* PSP-GE-SIGNAL-002 mask-ctl, mask-b01 and mask-b02. Release the stall while masked. */
     for (unsigned b = 0; b <= 2; b++) {
         gsh_reset_counts();
@@ -65607,6 +65649,16 @@ static void test_ge_signal_handler_dispatch(void) {
         const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, start, start, s_gsh_cbid, 0u);
         const uint32_t flags = gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
         const uint32_t rc = gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, GSH_LIST + 24u, 0u, 0u);
+        if (b) {
+            expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 2u,
+                   "a stall beyond the pending signal still reads as drawing");
+            const uint32_t pc = GSH_LIST + (b == 1 ? 12u : 16u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, pc | 0x40000000u, 0u, 0u);
+            expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 3u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 3u,
+                   "a real stall at the pending signal still reads as stalled");
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, GSH_LIST + 24u, 0u, 0u);
+        }
         expect(!s_gsh_sig_calls && !s_gsh_fin_calls, "PSP-GE-SIGNAL-002: both calls wait for resume");
         (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, flags, 0u, 0u, 0u);
         expect(!rc && s_gsh_sig_calls == (b != 0u) && s_gsh_fin_calls == 1u &&
@@ -66003,6 +66055,8 @@ static void test_ge_nothing_goes_on_after_a_stop_in_a_handler(void) {
             snprintf(msg, sizeof msg, "a SIGNAL 0x%02x handler that stops the run: its list does not "
                      "complete, no finish callback runs and the queued list does not start", behaviour);
             expect(fatal && sig == 1u && fin == 0u && first_state == 3u && second_state == 1u, msg);
+            expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 3u,
+                   "a failed signal handler leaves a stopped list with no callback pending");
         } else {
             expect(fatal && sig == 0u && fin == 1u && second_state == 1u,
                    "a finish callback that stops the run: the queued list does not start");
@@ -66130,6 +66184,24 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     expect(ge_run_list(rl, 0) == rl && ge_take_signal_fault(fault, sizeof fault) &&
                strstr(fault, "RET with an empty call stack") != NULL,
            "the empty-stack RET is named at its own address");
+
+    /* #6327: pspautotests gpu/callstack/depth covers matched returns only.
+     * Check the actual path across a stall without assuming an empty RET falls through. */
+    MEM_W32(rl - 4u, 0xcd0000aau);
+    char *old_log = hle_archive_route_env_copy(getenv("SR_GELOG"));
+    hle_test_setenv("SR_GELOG", "walk");
+    rt_capture_begin();
+    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl - 4u, rl, 0xffffffffu, 0u);
+    (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, id, 0u, 0u, 0u);
+    const char *log = rt_capture_end();
+    hle_test_setenv("SR_GELOG", old_log);
+    free(old_log);
+    expect(strstr(log, "GE walk pc=0x089460fc op=0xcd0000aa") &&
+               strstr(log, "GE walk pc=0x08946100 op=0x0b000000 depth=0") &&
+               !strstr(log, "GE walk pc=0x08946104"), "the walk ends at the empty RET");
+    expect(strstr(log, "queued at 0x089460fc") && strstr(log, "RET with an empty call stack"),
+           "a resumed RET fault names the original enqueue address");
+    sr_hle_test_ge_lists_reset();
 
     /* A list of 2^20 + 8 NOPs, then FOG1, FINISH and END, with no stall address. */
     for (uint32_t i = 0; i < long_nops; i++) MEM_W32(ll + i * 4u, 0u);

@@ -1104,6 +1104,12 @@ counters. Pair it with
 `SR_GE_ENQUEUE_TRACE_WINDOWS`, for example `8200-8300,34800-35200`, on long deterministic routes.
 The diagnostic does not skip guest work or change GE execution.
 
+For an empty `RET` (#6327), use `SR_GE_ENQUEUE_TRACE=1` with `SR_GELOG=walk` on a short private run.
+The walk logs each command address and word with the hardware and SIGNAL call depths before it runs.
+Match the queued address in the stop to the enqueue and follow the walk across stall updates.
+The run address can be a resume point. What a PSP does at an empty `RET` is unknown, so it still stops.
+Keep the log private.
+
 ### Input (→ SR_DBG_INPUT)
 
 | Variable | Description |

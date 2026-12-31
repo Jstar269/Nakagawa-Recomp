@@ -10763,7 +10763,7 @@ static void ge_run_close(unsigned long sig, unsigned long prims) {
  * which hle_ge.c reports through ge_take_signal_fault; the list stays at `pc`. */
 static void ge_list_fail(uint32_t list_addr, uint32_t pc, const char *why) {
     snprintf(s_ge_signal_fault, sizeof(s_ge_signal_fault),
-             "GE list 0x%08" PRIx32 " at 0x%08" PRIx32 ": %s", list_addr, pc, why);
+             "GE run 0x%08" PRIx32 " at 0x%08" PRIx32 ": %s", list_addr, pc, why);
 }
 
 /* Commands one run executes before it stops at a command boundary and resumes, as a
@@ -10913,6 +10913,8 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
     uint32_t list_addr=addr;
     const int flight_ge_enabled = sr_flight_class_enabled(SR_FLIGHT_CLASS_GE);
     ge_list_begin(list_addr, resume);
+    const char *log = getenv("SR_GELOG");
+    const int trace_walk = log && !strcmp(log, "walk");
     extern unsigned long g_tex_nonzero; unsigned long start_nz=g_tex_nonzero;
     unsigned long sig=s_list_sig; unsigned long prims=0;   /* prims: this run's */
     int pending_signal=s_stalled_signal;
@@ -10925,9 +10927,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
          * so one guest word can arrive under either spelling. A zero stall address still means
          * no fence. */
         if (g_ge_stall_addr && (addr & 0x0FFFFFFFu) == (g_ge_stall_addr & 0x0FFFFFFFu)) {
-            static int s_gelog_stall = -1;
-            if (s_gelog_stall < 0) s_gelog_stall = getenv("SR_GELOG") ? 1 : 0;
-            if (s_gelog_stall) {
+            if (log) {
                 fprintf(stderr, "GE STALL reached: 0x%08" PRIx32 "\n", addr);
             }
             /* A list streamed through stall updates reaches its END in a later run, which
@@ -10962,6 +10962,9 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         }
         /* A draw observer may stop the run before a draw command: nothing of it has run. */
         if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;
+        if (trace_walk)
+            fprintf(stderr, "GE walk pc=0x%08" PRIx32 " op=0x%08" PRIx32 " depth=%d signal_depth=%u\n",
+                    addr, op, s_sp - s_hw_floor, s_sig_sp);
         addr+=4;
         uint32_t cmd=op>>24, data=op&0xFFFFFF;
         s_ge_state_serial++;   /* any command may change state that light_consts() caches */
