@@ -678,6 +678,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
 static void settings_problem_report_device(NkUi *ui, const PlayerUiSettingsModel *model,
                                            float inner, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
+    if (model->report_step == PLAYER_UI_REPORT_DISK_FULL)
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x301u,
+                        safe_text(model->report_message, NK_UI_STR(SETTINGS_REPORT_DISK_FULL)),
+                        NK_UI_TYPE_BODY_S, theme->warning);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_REPORT_DEVICE_LEAD), NK_UI_TYPE_BODY_S,
                     theme->muted);
     if (scr_wizard_box_begin(ui, 0u)) {
@@ -730,7 +734,7 @@ static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model
     uint32_t lead_rgba = theme->muted;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PROBLEM_REPORT), NK_UI_TYPE_TITLE, theme->paper);
-    if (!player_ui_host_is_pc(model->host)) {
+    if (!player_ui_host_is_pc(model->host) || step == PLAYER_UI_REPORT_DISK_FULL) {
         settings_problem_report_device(ui, model, inner, result);
         return;
     }

@@ -4684,15 +4684,17 @@ static bool launch_run_log_read_marks(FILE *in, uint64_t cut, LaunchRunLogMarks 
     size_t used = 0; /* of the line read so far; line_max + 1 once it is too long */
     marks->count = 0;
     if (nk_fseek64(in, 0, SEEK_SET) != 0) return false;
-    while (cut > 0) {
-        size_t want = cut < sizeof(buffer) ? (size_t)cut : sizeof(buffer);
+    uint64_t offset = 0;
+    while (offset < cut) {
+        size_t want = cut - offset < sizeof(buffer) ? (size_t)(cut - offset) : sizeof(buffer);
         size_t got = fread(buffer, 1, want, in);
         if (got == 0) return false;
-        cut -= got;
+        offset += got;
+        if (!buffer[got - 1u]) offset = nk_platform_skip_file_hole(in, offset, cut);
         for (size_t at = 0; at < got;) {
             const char *end = (const char *)memchr(buffer + at, '\n', got - at);
             size_t length = end ? (size_t)(end - (buffer + at)) + 1u : got - at;
-            if (used <= line_max && length <= line_max - used) {
+            if (used <= line_max && length <= line_max - used && !memchr(buffer + at, 0, length)) {
                 memcpy(line + used, buffer + at, length);
                 used += length;
             } else {
@@ -4736,6 +4738,7 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
     if (!in) return false;
     int64_t size = -1;
     if (nk_fseek64(in, 0, SEEK_END) == 0) size = nk_ftell64(in);
+    LAUNCH_RUN_LOG_CHECKPOINT(NK_LAUNCH_RUN_LOG_MEASURED, part);
     uint64_t cut = size > 0 && (uint64_t)size > max_bytes ? (uint64_t)size - max_bytes : 0;
     if (size < 0 || nk_fseek64(in, (int64_t)cut, SEEK_SET) != 0) {
         fclose(in);
@@ -4744,10 +4747,16 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
     /* A cut run starts at its first whole line, so the kept lines read as the
        runtime wrote them. */
     if (cut > 0) {
-        int ch;
-        while ((ch = fgetc(in)) != EOF) {
+        while (cut < (uint64_t)size) {
+            int ch = fgetc(in);
+            if (ch == EOF) {
+                fclose(in);
+                return false;
+            }
             ++cut;
             if (ch == '\n') break;
+            if (!ch && cut % 16384u == 0u)
+                cut = nk_platform_skip_file_hole(in, cut, (uint64_t)size);
         }
     }
     /* The pause menu told the player that the problem report lists each mark, so the marks of the
@@ -4770,11 +4779,14 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
              launch_run_log_write_marks(out, &marks);
     }
     char buffer[16384];
-    size_t got;
-    while (ok && (got = fread(buffer, 1, sizeof(buffer), in)) > 0) {
-        if (fwrite(buffer, 1, got, out) != got) ok = false;
+    uint64_t left = (uint64_t)size - cut;
+    while (ok && left) {
+        size_t want = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
+        ok = fread(buffer, 1, want, in) == want && fwrite(buffer, 1, want, out) == want;
+        left -= want;
     }
-    if (ferror(in)) ok = false;
+    /* A hole or buffered read can hide a truncation. Keep the previous log if the run shrank. */
+    if (ferror(in) || nk_fseek64(in, 0, SEEK_END) != 0 || nk_ftell64(in) < size) ok = false;
     fclose(in);
     if (out && fclose(out) != 0) ok = false;
     if (!ok) {

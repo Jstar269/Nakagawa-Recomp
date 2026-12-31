@@ -13,6 +13,10 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+/* glibc and musl declare SEEK_DATA (nk_platform_skip_file_hole) only with _GNU_SOURCE. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 /* flock() is BSD, not POSIX: glibc declares it only with _DEFAULT_SOURCE; musl
@@ -89,6 +93,28 @@ bool nk_platform_absolute_path(const char *path, char *out_path, size_t max_len)
 
 int nk_fseek64(FILE *f, int64_t offset, int whence) {
     return fseeko(f, (off_t)offset, whence);
+}
+
+uint64_t nk_platform_skip_file_hole(FILE *file, uint64_t offset, uint64_t end) {
+#if defined(__linux__) && defined(SEEK_DATA)
+    /* lseek(2) moves the descriptor behind stdio's back. Restore its read-ahead
+       position before seeking the stream. A file system without holes reads normally. */
+    int fd = fileno(file);
+    off_t saved = lseek(fd, 0, SEEK_CUR);
+    if (saved < 0 || offset >= end) return offset;
+    off_t next = lseek(fd, (off_t)offset, SEEK_DATA);
+    if (next < 0) {
+        struct stat st;
+        if (errno != ENXIO || fstat(fd, &st) != 0 || st.st_size < (off_t)end) return offset;
+    }
+    if (next >= 0 && lseek(fd, saved, SEEK_SET) < 0) return offset;
+    uint64_t data = next < 0 || (uint64_t)next > end ? end : (uint64_t)next;
+    if (data > offset && nk_fseek64(file, (int64_t)data, SEEK_SET) == 0) return data;
+#else
+    (void)file;
+    (void)end;
+#endif
+    return offset;
 }
 
 int64_t nk_ftell64(FILE *f) {
@@ -3550,10 +3576,7 @@ int nk_android_open_disc(const char *key, const char *picked, int64_t expected) 
 const char *nk_android_disc_error(const char *path) {
     if (!nk_disc_document(path)) return NULL;
     int fd = nk_android_open_disc(path, NULL, -1);
-    if (fd == -2) return "The disc image may have moved or been deleted. Choose it again.";
-    if (fd == -3) return "Nakagawa lost permission to read the disc image. Choose it again.";
-    if (fd == -4) return "The SD card is unavailable. Put it back and try again.";
-    if (fd < 0) return "Nakagawa couldn't read the original disc image. Check it or add the disc again.";
+    if (fd < 0) return nk_android_disc_advice(fd);
     close(fd);
     return NULL;
 }

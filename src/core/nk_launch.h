@@ -747,12 +747,13 @@ bool nk_launch_keep_run_log(const char *events_path, const char *disc_id,
 
 #if defined(NK_LAUNCH_TEST_SEAMS)
 /* Test seam (launch test build only; production builds carry no seam): fn is called with
- * the staging file's path at two points of nk_launch_keep_run_log_in. NAMED: every name the
+ * the staging file's path during nk_launch_keep_run_log_in. NAMED: every name the
  * keep uses fits, before anything on disk is touched. PUBLISHING: the game's log lock is
  * held, the earlier logs are moved aside and the staging file is about to become -last,
  * where a test fails the publish or starts an overlapping keep. NULL turns it off. */
 typedef enum {
     NK_LAUNCH_RUN_LOG_NAMED,
+    NK_LAUNCH_RUN_LOG_MEASURED, /* the input length is known */
     NK_LAUNCH_RUN_LOG_PUBLISHING
 } NkLaunchRunLogPoint;
 typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,

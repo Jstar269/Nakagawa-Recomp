@@ -938,7 +938,8 @@ static void test_nk_library_save_refuses_unsynced_file(void) {
     assert(fclose(held) == 0);
     assert(after_length > 0);
     assert(strcmp(after, before) == 0);
-    assert(lstat(tmp, &st) != 0);
+    struct stat left_over;  /* apart from st, which says what the open library is */
+    assert(lstat(tmp, &left_over) != 0);
     remove(path);
     remove(bak);
 }

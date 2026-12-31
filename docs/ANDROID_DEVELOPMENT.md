@@ -28,6 +28,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
    once the library lists games. Pick the image. Leave a picked ISO in place and keep its SD card inserted.
+   If the card is missing, put it back. If you moved the image or the app lost access, use **Choose a disc
+   image** on the game's page to pick it again. The same image keeps its build and saves.
    If the app needs a copy, the page shows progress and **Cancel copying** before it checks the disc.
    Check the title and disc ID, then choose **Add to library** if offered: the
    game's page opens. Let any copying finish. A supported disc that is ready to
@@ -73,8 +75,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
    **If a package is already installed:** if the game is running, save in the game, wait for the save to finish,
    then quit to the library. Open the game's page, choose **Choose exported file** and pick the newer
-   `.nkandroid` file for that mode. Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
-   it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
+   `.nkandroid` file for that mode. Once the new build passes the checks, the top of the page offers
+   **Replace and play** and, if the old build still works, **Play installed**. **Replace and play** checks
+   the new build again, swaps it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
@@ -916,8 +919,8 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 
 Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
 package check finishes, for a library disc without the selected build and with a completion manifest
-in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
-an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
+in the inbox. If the matching package is already ready, the button is **Play** unless a replacement is
+offered. Only **Replace and play** replaces an installed package ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
 package folder without a `package.json` is not an installed package: **Remove from library** deletes that file first, so
 a removal that was stopped leaves such a folder, and Import takes its place. The launcher copies the listed files into private staging and checks them against the
 completion manifest and registered disc. A refusal says what happened and what to do next, one sentence for each
@@ -934,7 +937,9 @@ A refused import says what stopped it. It names free space only when the listed 
 device reports, or when a write fails because the device is full. A missing or unreadable file is named.
 
 While a game has an installed package, its title page checks the inbox copy for that game, without changing
-anything. **Play** always starts the installed build. The page says one of these:
+anything. The page waits for the first check and checks again after a file is added. When a replacement
+is offered, **Replace and play** gets focus at the top of the page. Choose **Play installed** to start
+the existing build instead. Without a replacement, **Play** starts the installed build.
 
 The page follows one rule. It offers **Replace and play** only when every fact the offer depends on was read
 successfully, from the same files Replace reads, and was read again rather than taken from an earlier check
@@ -1065,6 +1070,8 @@ earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a
 1 MiB is set aside the same way. That file has every line even on a device whose firmware keeps
 no info lines in its system log. A title started from the launcher writes to the run log the
 launcher names in the same `logs` folder. In a long run, most of the middle reads as zeros (#3750).
+The launcher skips holes the file system identifies with `SEEK_DATA` when it reads events, stops and
+marks. It reads through the log on a file system that cannot identify holes.
 The first 1 MiB, last 16 MiB and up to 1,024 event blocks take about 21 MiB with 4 KiB blocks
 or 33 MiB with 16 KiB blocks. Up to 256 problem marks can add at most two blocks each (#6197).
 The Android pause menu does not offer marks yet.
