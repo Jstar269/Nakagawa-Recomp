@@ -1597,6 +1597,10 @@ float nk_ui_layout_width(const NkUi *ui) {
     return ui != NULL ? ui->scale.logical_w : 0.0f;
 }
 
+float nk_ui_layout_height(const NkUi *ui) {
+    return ui != NULL ? ui->scale.logical_h : 0.0f;
+}
+
 void *nk_ui_screen_cache(const NkUi *ui) {
     return ui != NULL ? ui->screen_cache : NULL;
 }

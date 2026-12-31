@@ -146,6 +146,9 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                 : NK_UI_STR(DISC_UNSUPPORTED_DETAILS);
             break;
     }
+    scr_flow_title(ui, model->kind == PLAYER_UI_DISC_CHECKING
+                           ? NK_UI_STR(DISC_CHECKING_HEADING)
+                           : safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)));
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
         if (nk_ui_begin_container(ui, DISC_ID_CHIPS, &row, NULL)) {
@@ -158,14 +161,6 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             }
             nk_ui_end_container(ui);
         }
-    }
-    if (model->kind == PLAYER_UI_DISC_CHECKING) {
-        disc_text(ui, 0u, NK_UI_STR(DISC_CHECKING_HEADING), NK_UI_TYPE_TITLE, theme->paper);
-    } else {
-        const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
-        nk_ui_text(ui, DISC_ID_TEXT,
-                   nk_ui_text_break(ui, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)),
-                                    &name, inner), &name);
     }
     if (model->kind != PLAYER_UI_DISC_CHECKING && model->document_name && model->document_name[0]) {
         NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);

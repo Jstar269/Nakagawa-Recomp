@@ -13,7 +13,6 @@
 
 #define LOVE_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, (offset))
 #define LOVE_ID_ROOT LOVE_ID(0x00A000u)
-#define LOVE_ID_TOP LOVE_ID(0x00A001u)
 #define LOVE_ID_LIST LOVE_ID(0x00A002u)
 #define LOVE_ID_COLUMN LOVE_ID(0x00A003u)
 #define LOVE_ID_HEAD LOVE_ID(0x00A004u)
@@ -96,10 +95,6 @@ PlayerUiAction player_ui_screen_love_all(NkUi *ui, const PlayerUiLoveAllModel *m
     (void)nk_ui_waves_element(ui, LOVE_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
     if (!nk_ui_begin_container(ui, LOVE_ID_ROOT, &layout, NULL)) return result;
-    {
-        PlayerUiActionKind tab = player_ui_top_bar(ui, LOVE_ID_TOP, PLAYER_UI_ROUTE_ABOUT);
-        if (tab != PLAYER_UI_ACTION_NONE) result = action(tab, 0u, PLAYER_UI_PRIMARY_NONE);
-    }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), 0.0f);
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.padding_top = NK_UI_SPACE_6;

@@ -36,11 +36,11 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
         : launch ? PLAYER_UI_REBUILD_NOW : PLAYER_UI_REBUILD_ALL;
     PlayerUiRebuildOp back = page ? PLAYER_UI_REBUILD_NONE
         : launch ? PLAYER_UI_REBUILD_PLAY_ANYWAY : PLAYER_UI_REBUILD_LATER;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REBUILD_OLDER_BUILD), theme->info);
-    scr_flow_title(ui, launch ? model->title : NK_UI_STR(REBUILD_REBUILD_YOUR_GAMES), inner);
+    scr_flow_title(ui, launch ? model->title : NK_UI_STR(REBUILD_REBUILD_YOUR_GAMES));
     nk_ui_text_role(ui, FLOW_ID_LEAD, safe_text(model->text, ""), NK_UI_TYPE_BODY_S,
                     theme->muted);
     {

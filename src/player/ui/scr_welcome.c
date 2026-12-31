@@ -85,12 +85,12 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
         in.alpha = (float)fmin(1, elapsed / 0.45);
         out.alpha = 1 - in.alpha;
         if (steps && page == PLAYER_OPEN_LIBRARY) {
-            out.mark = nk_ui_child_id(FLOW_ID_TOP, 2u);
+            out.mark = nk_ui_child_id(FLOW_ID_HEADER_MARK, 2u);
             in.mark = nk_ui_child_id(NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x10u), 2u);
             if (change) (void)nk_ui_element_rect(ui, out.mark, &from);
             glide = ease(elapsed / duration, 0.4f, 0.2f);
         } else if (!steps) {
-            NkUiId top = page >= PLAYER_OPEN_SETUP ? FLOW_ID_TOP : NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x10u);
+            NkUiId top = page >= PLAYER_OPEN_SETUP ? FLOW_ID_HEADER_MARK : NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x10u);
             in.mark = page == PLAYER_OPEN_WELCOME ? WELCOME_MARK : nk_ui_child_id(top, 2u);
             out.mark = WELCOME_MARK;
             glide = ease(elapsed / 0.65, 0.4f, 0.2f);
@@ -100,7 +100,7 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
             float width = steps && page < o->from ? -w : w;
             in.x = width * 0.4f * (1 - slide);
             out.x = -width * 0.3f * slide;
-            in.divider = nk_ui_child_id(FLOW_ID_TOP, 8u);
+            in.divider = FLOW_ID_WAVES; /* the background stays, the panel slides */
             if (steps) out.divider = in.divider;
         } else if (start && page == PLAYER_OPEN_LIBRARY) {
             in.y = h * 0.05f * (1 - in.alpha);

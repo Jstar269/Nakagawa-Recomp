@@ -574,6 +574,7 @@ float nk_ui_text_scale(const NkUi *ui);
 float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
+float nk_ui_layout_height(const NkUi *ui);
 /* Screen-owned cache attached to a UI instance: freed automatically on
    nk_ui_destroy or when replaced with NULL. */
 void *nk_ui_screen_cache(const NkUi *ui);

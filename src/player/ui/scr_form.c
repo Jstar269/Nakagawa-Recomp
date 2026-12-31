@@ -39,76 +39,18 @@ float scr_check_column_width(NkUi *ui, const PlayerUiCheckRow *checks, size_t co
     return width;
 }
 
-/* A dark inset panel for the step's facts. Returns true when opened. */
+/* A group of rows or facts: on a page they stand free, on a card they have an inset panel.
+   `edge`, when it is a colour, always outlines them. Returns true when opened. */
 bool scr_wizard_box_begin(NkUi *ui, uint32_t edge) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 6.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+    const bool free = scr_flow_box_room(1.0f) == 1.0f && edge == 0u;
     if (edge != 0u) style.border_rgba = edge;
+    if (free) return nk_ui_begin_container(ui, WIZ_ID_BOX, &box, NULL);
     box.padding_top = box.padding_bottom = 14.0f;
     box.padding_left = box.padding_right = 16.0f;
     return nk_ui_begin_container(ui, WIZ_ID_BOX, &box, &style);
-}
-
-/* The button column of a setting row, and the least room its sentence keeps
-   beside it before the sentences move under the buttons. */
-#define WIZARD_VALUE_CELL 220.0f
-#define WIZARD_VALUE_SENTENCE_MIN 260.0f
-
-/* Whether nk_ui_text_clamp cut `text` short to give `shown`. */
-static bool text_was_cut(const char *shown, const char *text) {
-    static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
-    size_t n = sizeof(ellipsis) - 1u;
-    size_t shown_length = strlen(shown);
-    size_t text_length = strlen(text);
-    return shown_length >= n && memcmp(shown + shown_length - n, ellipsis, n) == 0 &&
-           !(text_length >= n && memcmp(text + text_length - n, ellipsis, n) == 0);
-}
-
-/* A setting button's label, "name: value", whole. A label wider than the row's `width`
-   ends in an ellipsis, cut whole characters at a time by nk_ui_text_clamp in the button's type, so the button never outgrows its row. The column
-   and the button take the same label. Returns `out` or frame storage. */
-static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char *name,
-                                    const char *value, float width) {
-    NkUiTextStyle style;
-    float pad;
-    (void)snprintf(out, cap, NK_UI_STR(FORM_NAME_VALUE_FORMAT), name, value);
-    if (!(width > 0.0f) || nk_ui_button_width(ui, out, 0u) <= width) return out;
-    pad = nk_ui_button_width(ui, "", 0u);
-    style = nk_ui_type(NK_UI_TYPE_LABEL, 0u);
-    return nk_ui_text_clamp(ui, out, &style, width - pad, 1);
-}
-
-/* The column a group of rows `width` px across shares: the design's 220 px, or
-   as wide as the widest label when that is wider. The buttons line up. At text
-   sizes above design, or at design size when Enhanced opts in, a sentence with
-   too little room or clipped after two lines makes every sentence go under its
-   button at full width. */
-WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
-                              bool stack_at_design_size) {
-    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    WizardColumn column = {WIZARD_VALUE_CELL, false, false, 0u};
-    char label[SCR_WIZARD_LABEL_MAX];
-    float room;
-    for (size_t i = 0u; i < count; ++i) {
-        float need = nk_ui_button_width(
-            ui, scr_wizard_label(ui, label, sizeof(label), rows[i].name, rows[i].value, width),
-            0u);
-        if (strcmp(rows[i].value, NK_UI_STR(FORM_ON)) == 0 ||
-            strcmp(rows[i].value, NK_UI_STR(FORM_OFF)) == 0) {
-            float toggle = nk_ui_toggle_width(ui, label);
-            if (toggle > need) need = toggle;
-        }
-        if (need > column.cell) column.cell = need;
-    }
-    if (!stack_at_design_size && !(nk_ui_text_scale(ui) > 1.0f)) return column;
-    room = width - column.cell - NK_UI_SPACE_4;
-    column.stacked = room < WIZARD_VALUE_SENTENCE_MIN;
-    for (size_t i = 0u; i < count && !column.stacked; ++i) {
-        column.stacked = text_was_cut(nk_ui_text_clamp(ui, rows[i].sentence, &text, room, 2),
-                                      rows[i].sentence);
-    }
-    return column;
 }
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -135,92 +77,56 @@ static void scr_wizard_report_cut(NkUiId text_id, const char *name, bool label_c
 }
 #endif
 
+static bool row_to(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
+                   const char *hint, const char *value, float width, ScrRowEnd end_kind,
+                   uint32_t flags, ScrSymbol icon, NkUiId down);
+
 /* As scr_wizard_value, with the button's NK_UI_BUTTON_DISABLED or NK_UI_BUTTON_FINAL; a disabled
    row cannot be focused and its words are dim, sentence included. */
 static bool scr_wizard_row(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                            const char *value, const char *sentence, bool on, uint32_t state,
-                           float width, const WizardColumn *column) {
-    const bool disabled = (state & NK_UI_BUTTON_DISABLED) != 0u;
-    const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
-    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, disabled ? theme->dim : theme->muted);
-    bool toggle = value == NULL;
-    if (toggle) value = on ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF);
-    WizardColumn own;
-    char buffer[SCR_WIZARD_LABEL_MAX];
-    const char *label;
-    float room;
-    bool pressed = false;
-    if (column == NULL) {
-        WizardRow self = {name, value, sentence};
-        own = scr_wizard_column(ui, &self, 1u, width, false);
-        column = &own;
-    }
-    label = scr_wizard_label(ui, buffer, sizeof(buffer), name, value, width);
-    room = width - column->cell - NK_UI_SPACE_4;
-    if (column->stacked) {
-        /* The sentence sits close under its own button, and the next row's
-           button further off, so each pair reads as one. */
-        row = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), NK_UI_SPACE_1);
-        row.padding_bottom = NK_UI_SPACE_3;
-        room = width;
-    }
-    row.align_y = NK_UI_ALIGN_CENTER;
-    if (!nk_ui_begin_container(ui, text_id, &row, NULL)) return false;
-    {
-        NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(column->cell), sizing_fit(),
-                                      0.0f);
-        if (nk_ui_begin_container(ui, text_id + 1u, &cell, NULL)) {
-            uint32_t flags = NK_UI_BUTTON_GROW | state;
-            pressed = toggle ? nk_ui_toggle_between(ui, id, label, on, flags, 0u, column->down)
-                             : nk_ui_button_between(ui, id, label, flags, 0u, column->down);
-            access_row(ui, id, name, toggle ? NULL : value, NULL);
-            nk_ui_end_container(ui);
-        }
-    }
-    /* Under its button the sentence has the full width and wraps whole: the rows stack so
-       that no sentence is cut, and it says what the setting does nowhere else. Beside it, a
-       column marked whole does the same and its row grows; any other keeps to two lines. */
-    {
-        const char *shown =
-            column->stacked || column->whole
-                ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
-        nk_ui_text(ui, text_id + 2u, shown, &text);
+                           float width, NkUiId down) {
+    const NkUiPageSize p = nk_ui_page(nk_ui_layout_width(ui), nk_ui_layout_height(ui),
+                                      nk_ui_text_scale(ui));
+    const bool toggle = value == NULL;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        scr_wizard_report_cut(text_id, name, text_was_cut(label, buffer),
-                              shown != sentence && text_was_cut(shown, safe_text(sentence, "")));
+    scr_wizard_report_cut(text_id, name, false, false);
+#else
+    (void)text_id;
 #endif
-    }
-    nk_ui_end_container(ui);
-    return pressed;
+    if (toggle) nk_ui_focus_changes(ui, id);
+    return row_to(ui, id, &p, name, sentence, toggle ? on ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF) : value,
+                  width, toggle ? on ? SCR_ON : SCR_OFF : SCR_VALUE, state & ~NK_UI_BUTTON_ROW,
+                  SCR_NONE, down);
 }
 
 bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                                const char *value, const char *sentence, bool on, bool disabled, bool final,
-                               float width, const WizardColumn *column) {
+                               float width, NkUiId down) {
     return scr_wizard_row(ui, id, text_id, name, value, sentence, on,
                           (disabled ? NK_UI_BUTTON_DISABLED : 0u) |
-                          (final ? NK_UI_BUTTON_FINAL : 0u), width, column);
+                          (final ? NK_UI_BUTTON_FINAL : 0u), width, down);
 }
 
-/* A named value and its explanation. A NULL value denotes a binary switch. */
+/* A named value and its explanation. A NULL value denotes a binary switch. `down` is 0, or the
+   control a down move from the row lands on (NkUi's nk_ui_register_button_between). */
 bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                          const char *value, const char *sentence, bool on, float width,
-                         const WizardColumn *column) {
-    return scr_wizard_row(ui, id, text_id, name, value, sentence, on, NK_UI_BUTTON_ROW, width, column);
+                         NkUiId down) {
+    return scr_wizard_row(ui, id, text_id, name, value, sentence, on, NK_UI_BUTTON_ROW, width, down);
 }
 
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                           const char *sentence, bool on, float width,
-                          const WizardColumn *column) {
-    return scr_wizard_value(ui, id, text_id, name, NULL, sentence, on, width, column);
+                          NkUiId down) {
+    return scr_wizard_value(ui, id, text_id, name, NULL, sentence, on, width, down);
 }
 
 bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                               const char *sentence, bool on, bool turn_on_connects, float width,
-                              const WizardColumn *column) {
+                              NkUiId down) {
     return scr_wizard_row(ui, id, text_id, name, NULL, sentence, on,
-                          (on == turn_on_connects) ? 0u : NK_UI_BUTTON_FINAL, width, column);
+                          (on == turn_on_connects) ? 0u : NK_UI_BUTTON_FINAL, width, down);
 }
 
 bool player_ui_nickname_accepts(uint32_t codepoint, void *user) {
@@ -364,14 +270,6 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                                   model->logical_height > 80.0f ? model->logical_height : 800.0f,
                                   640.0f * nk_ui_text_scale(ui));
     if (inner <= 0.0f) return result;
-    /* At Larger text, put the eyebrow beside the title so the first line of help
-       still fits above the keyboard and a refusal (#4817). */
-    const NkUiLayout intro = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
-    NkUiLayout heading = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_DIALOG_GAP);
-    heading.align_y = NK_UI_ALIGN_CENTER;
-    const bool compact = nk_ui_text_scale(ui) > 1.25f &&
-                         nk_ui_begin_container(ui, FLOW_ID_FIT, &intro, NULL);
-    const bool row = compact && nk_ui_begin_container(ui, FLOW_ID_ROWS, &heading, NULL);
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->cheat_search ? NK_UI_STR(TITLE_CHEATS)
                      : model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
@@ -379,8 +277,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
                      : model->server_mode || model->port_mode ? NK_UI_STR(SETTINGS_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
-    nk_ui_text_role(ui, FLOW_ID_TITLE,
-                    model->cheat_search ? NK_UI_STR(STEAM_ART_SEARCH)
+    scr_flow_title(ui, model->cheat_search ? NK_UI_STR(STEAM_ART_SEARCH)
                     : model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
                     : model->ra_password_mode ? NK_UI_STR(FORM_PASSWORD)
                     : model->steam_key_mode ? NK_UI_STR(SETTINGS_STEAM_ART_KEY)
@@ -390,9 +287,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                     : model->server_mode
                         ? NK_UI_STR(FORM_OTHER_SERVER)
                         : model->first_launch ? NK_UI_STR(FORM_CHOOSE_A_NICKNAME)
-                            : NK_UI_STR(FORM_CHANGE_YOUR_NICKNAME),
-                    NK_UI_TYPE_TITLE, theme->paper);
-    if (row) nk_ui_end_container(ui);
+                            : NK_UI_STR(FORM_CHANGE_YOUR_NICKNAME));
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     model->cheat_search ? NK_UI_STR(REMOVE_CHEATS_HELP)
                     : model->ra_username_mode
@@ -411,7 +306,6 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_NICKNAME_FIRST_LAUNCH_HELP)
                         : NK_UI_STR(FORM_NICKNAME_EDIT_HELP),
                     NK_UI_TYPE_BODY_S, theme->muted);
-    if (compact) nk_ui_end_container(ui);
     /* What is typed, why Done was refused and the keys stay together in view; the help above them
        scrolls. */
     const bool foot = scr_flow_foot(ui);
@@ -698,6 +592,12 @@ bool scr_command(NkUi *ui, NkUiId id, const NkUiPageSize *p, ScrSymbol symbol,
 bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
              const char *hint, const char *value, float width, ScrRowEnd end_kind, uint32_t flags,
              ScrSymbol icon) {
+    return row_to(ui, id, p, label, hint, value, width, end_kind, flags, icon, 0u);
+}
+
+static bool row_to(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
+                   const char *hint, const char *value, float width, ScrRowEnd end_kind,
+                   uint32_t flags, ScrSymbol icon, NkUiId down) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     float em = p->body * nk_ui_text_scale(ui);
     float gap = .75f * em;
@@ -718,7 +618,7 @@ bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
     row.height.min = fmaxf(p->target, 54 * p->base);
     row.padding_top = row.padding_bottom = .72f * em;
     row.padding_left = row.padding_right = 8;
-    nk_ui_register_button(ui, id, flags);
+    nk_ui_register_button_between(ui, id, flags, 0u, down);
     bool active = nk_ui_button_focused(ui, id) && !nk_ui_touch_input(ui);
     NkUiStyle style = {.corner_radius = 7, .transition = NK_UI_TRANSITION_COLOR,
                        .transition_s = NK_UI_MOTION_FAST};

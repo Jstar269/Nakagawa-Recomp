@@ -122,6 +122,7 @@ typedef struct {
 typedef struct {
     bool has_page, dialog; /* the last page is available, this frame draws over it */
     bool compact, battery, charging, open_queue;
+    bool still; /* Performance mode: no wave behind a page */
     int charge, progress; /* negative when the percentage is unknown */
     NkUiId build;
     char clock[32];

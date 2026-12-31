@@ -144,12 +144,10 @@ PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download
     };
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
-    float inner = scr_flow_begin(ui, width, height, 720.0f);
+    float inner = scr_question_begin(ui, width, height, 720.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, cancel, theme->warning);
-    nk_ui_text_role(ui, FLOW_ID_TITLE,
-                    download ? NK_UI_STR(DOWNLOAD_CANCEL_QUESTION) : NK_UI_STR(BUILD_CANCEL_QUESTION),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, download ? NK_UI_STR(DOWNLOAD_CANCEL_QUESTION) : NK_UI_STR(BUILD_CANCEL_QUESTION));
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     download ? NK_UI_STR(DOWNLOAD_CANCEL_NOTE) : NK_UI_STR(BUILD_CANCEL_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
@@ -211,12 +209,11 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     NkUiLayout button;
     NkUiStyle look;
     nk_ui_button_configuration(ui, flags, &button, &look);
+    const float used = scr_flow_title(ui, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)));
     NkUiLayout content = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                      NK_UI_DIALOG_GAP);
     content.scroll = true;
-    content.height.max = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
-                         2.0f * NK_UI_SPACE_4 - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM -
-                         NK_UI_DIALOG_GAP - NK_UI_SPACE_1 - button.height.value;
+    content.height.max = scr_flow_text_room() - used - NK_UI_DIALOG_GAP - NK_UI_SPACE_1 - button.height.value;
     if (!nk_ui_begin_container(ui, FLOW_ID_BUILD_CONTENT, &content, NULL)) {
         scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), prompts, prompt_count);
         return result;
@@ -225,7 +222,6 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                      finished ? NK_UI_STR(BUILD_PACKAGE_BUILT)
                      : model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
                      finished ? theme->ready : theme->accent_dark);
-    scr_flow_title(ui, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)), inner);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                      NK_UI_SPACE_2);
@@ -397,7 +393,7 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
     bool pin = nk_ui_bar_status(ui)->has_page;
     inner = pin ? scr_flow_begin_footed(ui, width, height, 720.0f) : scr_flow_begin(ui, width, height, 720.0f);
     if (inner <= 0.0f) return result;
-    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(BUILD_QUEUE_HEADING), theme->accent_dark);
+    scr_flow_title(ui, NK_UI_STR(BUILD_QUEUE_HEADING));
     if (model->total == 0u) {
         (void)snprintf(text, sizeof(text), NK_UI_STR(BUILD_QUEUE_EMPTY_FORMAT), NK_UI_STR(BUILD_QUEUE_EMPTY));
     } else if (model->total == 1u) {
@@ -407,8 +403,7 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
         (void)snprintf(text, sizeof(text), NK_UI_STR(BUILD_QUEUE_COUNT_FORMAT),
                        stopped ? NK_UI_STR(BUILD_QUEUE_PAUSED_PREFIX) : "", (unsigned long)model->total);
     }
-    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_EYEBROW, nk_ui_frame_text(ui, text), NK_UI_TYPE_HEADING, theme->paper);
     if (model->total == 0u) {
         lead = NK_UI_STR(BUILD_QUEUE_ADD_HELP);
     } else if (tools_cancelled) {

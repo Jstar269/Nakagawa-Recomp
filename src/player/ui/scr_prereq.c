@@ -31,7 +31,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     if (model->in_progress && model->asking_cancel)
         return scr_cancel_job(ui, model->logical_width, model->logical_height, true);
     theme = nk_ui_theme(ui);
-    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 820.0f);
     if (inner <= 0.0f) return result;
     if (!model->in_progress) {
@@ -39,10 +39,8 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, model->repair ? NK_UI_STR(PREREQ_REPAIR_EYEBROW)
                                                               : NK_UI_STR(PREREQ_CONSENT_EYEBROW),
                          theme->info);
-        nk_ui_text_role(ui, FLOW_ID_TITLE,
-                        model->repair ? NK_UI_STR(PREREQ_REPAIR_HEADING)
-                                      : NK_UI_STR(PREREQ_CONSENT_HEADING),
-                        NK_UI_TYPE_TITLE, theme->paper);
+        scr_flow_title(ui, model->repair ? NK_UI_STR(PREREQ_REPAIR_HEADING)
+                                      : NK_UI_STR(PREREQ_CONSENT_HEADING));
         nk_ui_text_role(ui, FLOW_ID_LEAD,
                         model->repair ? NK_UI_STR(PREREQ_REPAIR_NOTE) : NK_UI_STR(PREREQ_CONSENT_NOTE),
                         NK_UI_TYPE_BODY_S, theme->muted);
@@ -104,8 +102,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
         return result;
     }
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(PREREQ_INSTALLING_HEADING), theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(PREREQ_INSTALLING_NOTE),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, NK_UI_STR(PREREQ_INSTALLING_NOTE));
     if (model->unpacking) {
         (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(PREREQ_UNPACKING));
     } else {

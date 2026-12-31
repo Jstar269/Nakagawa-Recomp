@@ -8232,6 +8232,7 @@ static void player_ui_status(PlayerUiNk *player, const PlayerApp *app, bool comp
     const PackageBuildSession *build = &app->build_session;
     bar->has_page = app->active_view != VIEW_SETUP_WIZARD && nk_ui_sdlr_has_page(player->backend);
     bar->compact = compact;
+    bar->still = app->settings.performance_mode;
     bar->open_queue = false;
     bar->build = build->is_building ? PLAYER_UI_ID_BUILD_RING : 0;
     if (bar->build) {
@@ -8364,18 +8365,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                      pixel_h / display_scale);
     player_ui_status(player, app, compact);
     player->launcher_fullscreen_choice = player_ui_launcher_fullscreen_choice(pixel_w, pixel_h, compact);
-    PlayerUiRoute current = nk_ui_router_current(player->router);
-    bool responsive = app->active_view == VIEW_SETTINGS
-        ? !app->move.open && !app->performance_page
-        : !player_ui_nk_flow_view(app->active_view) &&
-          ((current == PLAYER_UI_ROUTE_LIBRARY && player->opening.page != PLAYER_OPEN_START &&
-            player->opening.page != PLAYER_OPEN_WELCOME) ||
-           (current == PLAYER_UI_ROUTE_TITLE && player->game_page != PLAYER_UI_GAME_DETAILS));
-    if (current == PLAYER_UI_ROUTE_LEAVE || current == PLAYER_UI_ROUTE_REBUILD ||
-        app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS)
-        responsive = true;
-    player->system_scale_pct = responsive ? player_ui_fit_viewport(&player->viewport, compact)
-                                          : player_ui_fit_panel(&player->viewport, compact);
+    player->system_scale_pct = player_ui_fit_viewport(&player->viewport, compact);
     scale = nk_ui_scale_for_viewport(&player->viewport);
     point_to_pixel = window_w > 0 ? (float)pixel_w / (float)window_w
                                   : display_scale;

@@ -2048,6 +2048,7 @@ enum {
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
     PLAYER_UI_ID_ABOUT_NEWS_REFRESH = 0x3004u,
     PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE = 0x3005u,    /* + the visible item's index (0 to 2) */
+    PLAYER_UI_ID_ABOUT_BACK = 0x3009u,
     PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME = 0x4512u, /* Accessibility: the launcher theme */
     PLAYER_UI_ID_SETTINGS_ICON_SIZE = 0x45F6u,
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
@@ -2362,7 +2363,6 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
                                               size_t demo_count, size_t *columns_out);
 bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact);
 /* Returns the display scale in percent for Accessibility. */
-int player_ui_fit_panel(NkUiViewport *viewport, bool compact);
 int player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
 bool player_ui_compact(int form, float width_dp, float height_dp);
 
@@ -2835,13 +2835,6 @@ size_t player_ui_sign_in_password_chars(const PlayerUiSignInForm *form);
 /* The find box's character filter (UiKeyboardFilter): any character a title name or
    a disc ID can hold, so nothing but control characters is refused. */
 bool player_ui_find_accepts(uint32_t codepoint, void *user);
-
-/* The top bar every launcher screen draws: LIBRARY, ABOUT and SETTINGS tabs,
-   focusable and switched with L / R. Returns the action for a tab the user
-   chose this frame (OPEN_LIBRARY, OPEN_ABOUT or OPEN_SETTINGS; the menu
-   prompt, Start or F1, also opens Settings), else NONE. `active` is the route
-   shown, or PLAYER_UI_ROUTE_SETTINGS on the Settings page. */
-PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active);
 
 /* The launcher's display settings, as every frame hands them to the design
    system. */

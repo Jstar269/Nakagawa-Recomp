@@ -20,12 +20,8 @@
 #include <string.h>
 
 #define TITLE_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_TITLE, (offset))
-#define TITLE_ID_ROOT TITLE_ID(0x000001u)
 #define TITLE_ID_TOP TITLE_ID(0x000010u)
 #define TITLE_ID_BODY TITLE_ID(0x000020u)
-#define TITLE_ID_ASIDE TITLE_ID(0x000021u)
-#define TITLE_ID_MAIN TITLE_ID(0x000022u)
-#define TITLE_ID_HERO TITLE_ID(0x000023u)
 #define TITLE_ID_STATUS_CARD TITLE_ID(0x000009u)
 #define TITLE_ID_STATUS_HEAD TITLE_ID(0x000024u)
 #define TITLE_ID_STATUS_EYEBROW TITLE_ID(0x000025u)
@@ -39,7 +35,6 @@
 #define TITLE_ID_INBOX_WORKING TITLE_ID(0x0000D7u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
-#define TITLE_ID_CRUMB TITLE_ID(0x000002u)
 #define TITLE_ID_NAME TITLE_ID(0x000003u)
 #define TITLE_ID_DISC TITLE_ID(0x000004u)
 #define TITLE_ID_DOCUMENT TITLE_ID(0x0000DCu)
@@ -130,8 +125,6 @@
 #define TITLE_ID_RECORD_PATH TITLE_ID(0x0000E6u)
 #define TITLE_ID_RECORD_PRIVATE TITLE_ID(0x0000E7u)
 #define TITLE_ID_RECORD_SPACE TITLE_ID(0x0000E8u)
-#define TITLE_ID_PROMPTS TITLE_ID(0x000040u)
-#define TITLE_ID_WAVES TITLE_ID(0x000050u)
 
 /* docs/COMPATIBILITY.md category -> player tier, for a title with no player
    record of its own (#1297). The same table is in the "Status words" section
@@ -1370,6 +1363,37 @@ static PlayerUiAction game_devices(NkUi *ui, const PlayerUiTitleModel *m,
     return result;
 }
 
+/* The frame of every page of a game but its first one: Back, the page's name and the mark over a
+   panel, with the game's picture behind it. The caller ends the container. */
+static bool sheet_begin(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p, const char *name,
+                        float width, float pad, PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    bool devices = m->page == PLAYER_UI_GAME_DEVICES || m->page == PLAYER_UI_GAME_ANDROID_NOTE;
+    bool gallery = m->page == PLAYER_UI_GAME_PICTURES;
+    nk_ui_page_background(ui, GAME_ID(30), (NkUiRect){0,0,m->logical_width,m->logical_height},
+                          devices && !m->performance && !nk_ui_high_contrast(ui) ? NK_UI_DEVICE_BACKDROP : theme->surface,
+                          gallery || devices ? NULL : m->title->picture, false);
+    NkUiLayout sheet = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_grow(), 0);
+    NkUiStyle fill = {.fill_rgba = theme->surface};
+    if (!nk_ui_begin_container(ui, GAME_ID(31), &sheet, &fill)) return false;
+    NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->bar), 10);
+    head.padding_left = head.padding_right = p->portrait ? pad : pad/2;
+    head.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_begin_container(ui, GAME_ID(32), &head, NULL)) {
+        /* On More details Play or Build has the first focus. */
+        if (scr_command(ui, PLAYER_UI_ID_TITLE_BACK, p, SCR_BACK, NULL, p->target,
+                        m->page == PLAYER_UI_GAME_DETAILS ? NK_UI_BUTTON_NOT_DEFAULT : 0u, true))
+            *result = action(PLAYER_UI_ACTION_BACK, m->title_index, PLAYER_UI_PRIMARY_NONE);
+        nk_ui_access_set(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK));
+        scr_name(ui, GAME_ID(33), name, width - 2*head.padding_left - p->target - 64, 24, 14, theme->paper, false);
+        nk_ui_spacer(ui, GAME_ID(34), sizing_grow(), sizing_fixed(1));
+        scr_brand(ui, GAME_ID(35), p, false, false);
+        nk_ui_end_container(ui);
+    }
+    scr_rule(ui, GAME_ID(36), false, theme->line);
+    return true;
+}
+
 static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
     PlayerUiAction result = {0};
     const PlayerUiTitle *game = m->title;
@@ -1384,25 +1408,7 @@ static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const Nk
         m->page == PLAYER_UI_GAME_ACHIEVEMENTS ? NK_UI_STR(SETTINGS_ACHIEVEMENTS) :
         m->page == PLAYER_UI_GAME_COPY ? NK_UI_STR(GAME_ABOUT) : NK_UI_STR(GAME_OPTIONS);
     bool devices = m->page == PLAYER_UI_GAME_DEVICES || m->page == PLAYER_UI_GAME_ANDROID_NOTE;
-    nk_ui_page_background(ui, GAME_ID(30), (NkUiRect){0,0,m->logical_width,m->logical_height},
-                          devices && !m->performance && !nk_ui_high_contrast(ui) ? NK_UI_DEVICE_BACKDROP : theme->surface,
-                          gallery || devices ? NULL : game->picture, false);
-    NkUiLayout sheet = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_grow(), 0);
-    NkUiStyle fill = {.fill_rgba = theme->surface};
-    if (!nk_ui_begin_container(ui, GAME_ID(31), &sheet, &fill)) return result;
-    NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->bar), 10);
-    head.padding_left = head.padding_right = p->portrait ? pad : pad/2;
-    head.align_y = NK_UI_ALIGN_CENTER;
-    if (nk_ui_begin_container(ui, GAME_ID(32), &head, NULL)) {
-        if (scr_command(ui, PLAYER_UI_ID_TITLE_BACK, p, SCR_BACK, NULL, p->target, 0, true))
-            result.kind = PLAYER_UI_ACTION_BACK;
-        nk_ui_access_set(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK));
-        scr_name(ui, GAME_ID(33), name, width - 2*head.padding_left - p->target - 64, 24, 14, theme->paper, false);
-        nk_ui_spacer(ui, GAME_ID(34), sizing_grow(), sizing_fixed(1));
-        scr_brand(ui, GAME_ID(35), p, false, false);
-        nk_ui_end_container(ui);
-    }
-    scr_rule(ui, GAME_ID(36), false, theme->line);
+    if (!sheet_begin(ui, m, p, name, width, pad, &result)) return result;
     NkUiLayout body = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
     if (m->page == PLAYER_UI_GAME_COPY) body.gap = p->gap;
     body.padding_left = body.padding_right = pad;
@@ -1503,146 +1509,37 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     bool compat_known;
     NkUiLayout layout;
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
-    float width;
-    float height;
-    float gutter;
-    float aside;
     if (ui == NULL || model == NULL || model->title == NULL) return result;
-    if (model->page != PLAYER_UI_GAME_DETAILS) {
-        NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
+    const NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
+    if (model->page != PLAYER_UI_GAME_DETAILS)
         return model->page == PLAYER_UI_GAME_HOME ? game_home(ui, model, &p) : game_sheet(ui, model, &p);
-    }
     theme = nk_ui_theme(ui);
     title = model->title;
     compat_known = title_compatibility_known(title);
-    width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
-    height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
-    gutter = width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
-    aside = (width - 2.0f * gutter - NK_UI_DETAIL_GAP) * 0.45f;
-    if (nk_ui_bar_status(ui)->compact && aside > 320.0f) aside = 320.0f;
-    if (aside > NK_UI_DETAIL_ASIDE_WIDTH) aside = NK_UI_DETAIL_ASIDE_WIDTH;
-    aside = (float)(int)aside;
+    const float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
+    const float pad = p.portrait ? p.inset : 32.0f;
+    const float room = p.panel - 2.0f * pad;
+    if (!sheet_begin(ui, model, &p, NK_UI_STR(GAME_MORE), p.panel, pad, &result)) return result;
 
-    (void)nk_ui_waves_element(ui, TITLE_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
-    layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
-    if (!nk_ui_begin_container(ui, TITLE_ID_ROOT, &layout, NULL)) {
-        return result;
-    }
-    {
-        PlayerUiActionKind tab = player_ui_top_bar(ui, TITLE_ID_TOP, PLAYER_UI_ROUTE_TITLE);
-        if (tab != PLAYER_UI_ACTION_NONE) {
-            result = action(tab, model->title_index, PLAYER_UI_PRIMARY_NONE);
-        }
-    }
-
-    layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), NK_UI_DETAIL_GAP);
-    layout.padding_top = NK_UI_BODY_PAD_TOP;
-    layout.padding_bottom = NK_UI_BODY_PAD_BOTTOM;
-    layout.padding_left = gutter;
-    layout.padding_right = gutter;
-    /* The body always scrolls between the bars (#2245): what a game's page shows varies
-       (the Enhancements card, the disc check, the compatibility notes, the stall notice), so
-       at the design text size it can still be taller than the room, and a body that did not
-       scroll pushed the prompt bar out of the window. A page that fits does not move. */
-    layout.scroll = SCR_PAGE_BODY_SCROLLS;
-    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
+    layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 14.0f);
+    layout.padding_left = layout.padding_right = pad;
+    layout.padding_top = layout.padding_bottom = 18.0f;
+    layout.scroll = layout.scroll_bar = true;
     title_page_scroll(ui);
     if (nk_ui_begin_container(ui, TITLE_ID_BODY, &layout, NULL)) {
-        /* Left column: the art and what the package needs. */
-        layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(aside), sizing_grow(),
-                             NK_UI_SPACE_4);
-        if (nk_ui_begin_container(ui, TITLE_ID_ASIDE, &layout, NULL)) {
-            bool demo = title->art_kind != NK_UI_ART_NONE;
-            if (title->cover != NULL) {
-                char cover_size[32];
-                (void)snprintf(cover_size, sizeof(cover_size), NK_UI_STR(TITLE_ART_DIMENSIONS_FORMAT),
-                               (unsigned)title->cover->width, (unsigned)title->cover->height);
-                nk_ui_hero(ui, TITLE_ID_HERO, NK_UI_ART_NONE, title->disc_id,
-                           title->cover, NULL, aside, NK_UI_STR(TITLE_BOX_ART), cover_size);
-            } else {
-                nk_ui_hero(ui, TITLE_ID_HERO, (NkUiArtKind)title->art_kind, title->disc_id,
-                           title->icon, title->picture, aside,
-                           demo ? NK_UI_STR(TITLE_PROJECT_PICTURE) : NK_UI_STR(TITLE_YOUR_DISC),
-                           NK_UI_STR(TITLE_DISC_PICTURE_DIMENSIONS));
-            }
-            if (nk_ui_card_begin(ui, TITLE_ID_STATUS_CARD, sizing_grow(), sizing_fit(),
-                                 NK_UI_SPACE_3)) {
-                NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                              NK_UI_SPACE_3);
-                head.align_y = NK_UI_ALIGN_CENTER;
-                if (nk_ui_begin_container(ui, TITLE_ID_STATUS_HEAD, &head, NULL)) {
-                    nk_ui_eyebrow(ui, TITLE_ID_STATUS_EYEBROW, NK_UI_STR(TITLE_PACKAGE_HEADING));
-                    if (title->package_state == PLAYER_UI_PACKAGE_STARTING ||
-                        title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
-                        title->package_state == PLAYER_UI_PACKAGE_STOPPING) {
-                        /* The header badge says Starting, Running or Ending once; the
-                           package card describes the package. */
-                        nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, "\xE2\x97\x8F", NK_UI_STR(TITLE_READY),
-                                          theme->ready);
-                    } else if (title->library_status != NULL && title->library_status[0] != '\0' &&
-                               (title->package_state != PLAYER_UI_PACKAGE_READY ||
-                                strcmp(title->library_status, NK_UI_STR(ADAPTER_LIBRARY_READY)) != 0)) {
-                        /* An older build can still play. Keep its warning here too. */
-                        nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, title->status_marker,
-                                          title->library_status, title->status_rgba);
-                    }
-                    nk_ui_end_container(ui);
-                }
-                {
-                    /* A starting or running game says so; otherwise the host's
-                       reason, or the package state's own sentence. */
-                    bool live = title->package_state == PLAYER_UI_PACKAGE_STARTING ||
-                                title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
-                                title->package_state == PLAYER_UI_PACKAGE_STOPPING;
-                    const char *state_text = package_state_text(model);
-                    nk_ui_text_role(ui, TITLE_ID_STATUS_DETAIL,
-                                    live ? state_text
-                                         : safe_text(title->library_status_detail, state_text),
-                                    NK_UI_TYPE_BODY_S, theme->muted);
-                }
-                /* Instructions for supplying a package or decrypted files are
-                   only relevant while the package is not ready. */
-                if (title->input_note != NULL && title->input_note[0] != '\0' &&
-                    (title->package_state == PLAYER_UI_PACKAGE_MISSING ||
-                     title->package_state == PLAYER_UI_PACKAGE_CHECKING ||
-                     title->package_state == PLAYER_UI_PACKAGE_CHECK_FAILED)) {
-                    NkUiLayout note = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
-                                                  sizing_fit(), 0.0f);
-                    NkUiStyle note_style;
-                    memset(&note_style, 0, sizeof(note_style));
-                    note_style.fill_rgba = theme->surface;
-                    note_style.border_rgba = theme->line_strong;
-                    note_style.border_width = NK_UI_BORDER_HAIRLINE;
-                    note_style.corner_radius = NK_UI_RADIUS_CONTROL;
-                    note.padding_top = note.padding_bottom = 10.0f;
-                    note.padding_left = note.padding_right = 14.0f;
-                    if (nk_ui_begin_container(ui, TITLE_ID_NOTE, &note, &note_style)) {
-                        nk_ui_text_role(ui, TITLE_ID_NOTE_TEXT, title->input_note,
-                                        NK_UI_TYPE_CAPTION, theme->info);
-                        nk_ui_end_container(ui);
-                    }
-                }
-                nk_ui_end_container(ui);
-            }
-            nk_ui_end_container(ui);
-        }
-
-        /* Right column: name, status, actions, compatibility. */
-        layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 14.0f);
-        if (nk_ui_begin_container(ui, TITLE_ID_MAIN, &layout, NULL)) {
+        {
             NkUiLayout row;
             /* What Up from the next card down the column goes to: the last control drawn so far
                that can take focus. By position the tab strip can be nearer on a scrolled page. */
             NkUiId above = title->save_folder_enabled ? PLAYER_UI_ID_TITLE_SAVES
                                                       : PLAYER_UI_ID_TITLE_BACK;
-            nk_ui_eyebrow(ui, TITLE_ID_CRUMB, NK_UI_STR(TITLE_BREADCRUMB));
             {
                 /* The one place that shows the whole name, so it takes the lines it needs. */
                 const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE_XL, theme->paper);
                 nk_ui_text(ui, TITLE_ID_NAME,
                            nk_ui_text_break(ui, safe_text(title->title,
                                                           NK_UI_STR(TITLE_UNTITLED_GAME)),
-                                            &name, width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside),
+                                            &name, room),
                            &name);
             }
             if (title->disc_id != NULL && title->disc_id[0] != '\0') {
@@ -1652,7 +1549,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (model->document_name && model->document_name[0]) {
                 NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                 nk_ui_text(ui, TITLE_ID_DOCUMENT, nk_ui_text_break(ui, model->document_name, &file,
-                           width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside), &file);
+                           room), &file);
             }
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, TITLE_ID_CHIPS, &row, NULL)) {
@@ -1693,7 +1590,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW, NK_UI_STR(ERROR_DETAILS));
                     NkUiTextStyle code = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
                     code.wrap = true;
-                    float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside - 2.0f * NK_UI_SPACE_5;
+                    float inner = room - 2.0f * NK_UI_SPACE_5;
                     nk_ui_text(ui, TITLE_ID_STALL_CODE,
                                nk_ui_text_break(ui, model->startup_stop, &code, inner), &code);
                 } else {
@@ -1770,7 +1667,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 const char *later = NK_UI_STR(TITLE_ACE_NOT_NOW);
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                 if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_OFFER_ACTIONS, &row,
-                                     width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                     room -
                                          2.0f * NK_UI_SPACE_5)) {
                     nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, accept, flags));
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_TURN_ON_ACE, accept, flags)) {
@@ -1820,7 +1717,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 /* A larger text size can wrap the row onto a second one. */
                 NkUiFlowRow flow;
                 if (nk_ui_flow_begin(ui, &flow, TITLE_ID_ACTIONS, &row,
-                                     width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
+                                     room)) {
                     /* While the no-new-frames card is up, its STOP GAME is the only
                        one on the page. */
                     bool stop_in_stall_card = model->stalled_game_notice_visible &&
@@ -1927,18 +1824,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }
-                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE)) {
-                        result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                        PLAYER_UI_PRIMARY_NONE);
-                    }
-                    /* Up from the next card must visit the last line of actions.
-                       Keep Play on a single line, and prefer Saves to Back when
-                       they wrap together. Back is always enabled. */
-                    const uint32_t back_row = flow.rows;
-                    if (back_row > 1u) {
-                        above = saves_row == back_row && title->save_folder_enabled
-                            ? PLAYER_UI_ID_TITLE_SAVES : PLAYER_UI_ID_TITLE_BACK;
+                    /* Up from the next card visits the last line of actions. */
+                    if (flow.rows > 1u) {
+                        if (saves_row == flow.rows && title->save_folder_enabled) above = PLAYER_UI_ID_TITLE_SAVES;
+                        else if (model->cheats_shown &&
+                                 !(model->missing_features & (NK_RUNTIME_CHEATS | NK_RUNTIME_CHOICES)))
+                            above = PLAYER_UI_ID_TITLE_CHEATS;
                     }
                     nk_ui_flow_end(ui, &flow);
                 }
@@ -1984,7 +1875,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
             if (scr_import_line(ui, model->import_line,
-                                width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
+                                room)) {
                 result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, model->title_index, PLAYER_UI_PRIMARY_NONE);
             }
             if (model->import_line && *model->import_line) above = PLAYER_UI_ID_IMPORT_CANCEL;
@@ -1994,7 +1885,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 if (model->inbox_folder && model->inbox_folder[0] && model->inbox_folder_shown) {
                     NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                     path.wrap = true;
-                    float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
                     nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
                                nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
                 }
@@ -2029,12 +1919,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     above = PLAYER_UI_ID_TITLE_INBOX_REPLACE;
                 }
             }
-            scr_input_note(ui, model->input_note, width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside);
+            scr_input_note(ui, model->input_note, room);
             if (scr_input_guide_present(&model->input_guide)) {
                 /* The build waits for decrypted copies from the user's disc
                    (#308): which files, where they go, and a check that runs
                    again without adding the disc again. */
-                float main_width = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
+                float main_width = room;
                 scr_input_guide_box(ui, TITLE_ID_INPUT_GUIDE, &model->input_guide, main_width,
                                 height >= 680.0f ? PLAYER_UI_INPUT_FILES : 2u);
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -2089,7 +1979,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (!model->startup_stop && title->package_state == PLAYER_UI_PACKAGE_STARTING &&
                 nk_ui_card_begin(ui, TITLE_ID_START_CARD, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_3)) {
-                float bar = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                float bar = room -
                             2.0f * NK_UI_SPACE_5;
                 char line[320];
                 NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_HEADING, theme->paper);
@@ -2162,7 +2052,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     const char *get_label =
                         pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
                     if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
-                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                         room -
                                              2.0f * NK_UI_SPACE_5)) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
                         const NkUiId get = pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
@@ -2204,7 +2094,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             if (model->achievements_status != NULL || model->achievements_notice != NULL) {
                 title_achievements_card(ui, model,
-                                        width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                        room -
                                             2.0f * NK_UI_SPACE_5);
                 /* The list is one focus stop: Up from what stands under it goes back into it. */
                 if (model->achievement_count > 0u && model->achievement_rows != NULL)
@@ -2231,7 +2121,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 /* Play mode sits with PLAY on games with Ace. Enhanced options
                    and Ace's own 60 FPS switch stay in this card. */
                 {
-                    float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                    float inner = room -
                                   2.0f * NK_UI_SPACE_5;
                     NkUiFlowRow buttons;
                     char label[48];
@@ -2343,7 +2233,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                one start turns it off again. */
             if (model->record_shown &&
                 nk_ui_card_begin(ui, TITLE_ID_RECORD_CARD, sizing_grow(), sizing_fit(), NK_UI_SPACE_3)) {
-                const float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside - 2.0f * NK_UI_SPACE_5;
+                const float inner = room - 2.0f * NK_UI_SPACE_5;
                 NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                               NK_UI_SPACE_3);
                 char label[64];
@@ -2402,6 +2292,65 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
+            if (nk_ui_card_begin(ui, TITLE_ID_STATUS_CARD, sizing_grow(), sizing_fit(),
+                                 NK_UI_SPACE_3)) {
+                NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_3);
+                head.align_y = NK_UI_ALIGN_CENTER;
+                if (nk_ui_begin_container(ui, TITLE_ID_STATUS_HEAD, &head, NULL)) {
+                    nk_ui_eyebrow(ui, TITLE_ID_STATUS_EYEBROW, NK_UI_STR(TITLE_PACKAGE_HEADING));
+                    if (title->package_state == PLAYER_UI_PACKAGE_STARTING ||
+                        title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
+                        title->package_state == PLAYER_UI_PACKAGE_STOPPING) {
+                        /* The header badge says Starting, Running or Ending once; the
+                           package card describes the package. */
+                        nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, "\xE2\x97\x8F", NK_UI_STR(TITLE_READY),
+                                          theme->ready);
+                    } else if (title->library_status != NULL && title->library_status[0] != '\0' &&
+                               (title->package_state != PLAYER_UI_PACKAGE_READY ||
+                                strcmp(title->library_status, NK_UI_STR(ADAPTER_LIBRARY_READY)) != 0)) {
+                        /* An older build can still play. Keep its warning here too. */
+                        nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, title->status_marker,
+                                          title->library_status, title->status_rgba);
+                    }
+                    nk_ui_end_container(ui);
+                }
+                {
+                    /* A starting or running game says so; otherwise the host's
+                       reason, or the package state's own sentence. */
+                    bool live = title->package_state == PLAYER_UI_PACKAGE_STARTING ||
+                                title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
+                                title->package_state == PLAYER_UI_PACKAGE_STOPPING;
+                    const char *state_text = package_state_text(model);
+                    nk_ui_text_role(ui, TITLE_ID_STATUS_DETAIL,
+                                    live ? state_text
+                                         : safe_text(title->library_status_detail, state_text),
+                                    NK_UI_TYPE_BODY_S, theme->muted);
+                }
+                /* Instructions for supplying a package or decrypted files are
+                   only relevant while the package is not ready. */
+                if (title->input_note != NULL && title->input_note[0] != '\0' &&
+                    (title->package_state == PLAYER_UI_PACKAGE_MISSING ||
+                     title->package_state == PLAYER_UI_PACKAGE_CHECKING ||
+                     title->package_state == PLAYER_UI_PACKAGE_CHECK_FAILED)) {
+                    NkUiLayout note = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
+                                                  sizing_fit(), 0.0f);
+                    NkUiStyle note_style;
+                    memset(&note_style, 0, sizeof(note_style));
+                    note_style.fill_rgba = theme->surface;
+                    note_style.border_rgba = theme->line_strong;
+                    note_style.border_width = NK_UI_BORDER_HAIRLINE;
+                    note_style.corner_radius = NK_UI_RADIUS_CONTROL;
+                    note.padding_top = note.padding_bottom = 10.0f;
+                    note.padding_left = note.padding_right = 14.0f;
+                    if (nk_ui_begin_container(ui, TITLE_ID_NOTE, &note, &note_style)) {
+                        nk_ui_text_role(ui, TITLE_ID_NOTE_TEXT, title->input_note,
+                                        NK_UI_TYPE_CAPTION, theme->info);
+                        nk_ui_end_container(ui);
+                    }
+                }
+                nk_ui_end_container(ui);
+            }
             /* Add to Steam (#2152), which opens its own dialog; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
@@ -2416,7 +2365,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 NkUiFlowRow flow;
                 TitleRowUp up = {above, above, 1u};
                 if (nk_ui_flow_begin(ui, &flow, TITLE_ID_REMOVE_ROW, &row,
-                                     width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
+                                     room)) {
                     if (offer_steam) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM),
@@ -2454,18 +2403,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     nk_ui_flow_end(ui, &flow);
                 }
             }
-            nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
-    }
-    {
-        static const NkUiPromptItem prompts[] = {
-            {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(TITLE_MOVE)},
-            {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(TITLE_SELECT)},
-            {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(TITLE_BACK)}
-        };
-        nk_ui_prompt_bar(ui, TITLE_ID_PROMPTS, "", prompts,
-                         sizeof(prompts) / sizeof(prompts[0]));
     }
     nk_ui_end_container(ui);
     return result;

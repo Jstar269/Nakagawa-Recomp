@@ -54,14 +54,13 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
     float width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     float card = nk_ui_bar_status(ui)->compact ? 1120.0f : has_details ? 880.0f : 700.0f;
     bool pin = nk_ui_text_scale(ui) > 1.5f && !model->report_available;
-    inner = pin ? scr_flow_begin_footed(ui, width, height, card) : scr_flow_begin(ui, width, height, card);
+    inner = pin ? scr_question_begin_footed(ui, width, height, card) : scr_question_begin(ui, width, height, card);
     if (inner <= 0.0f) return result;
     /* Only the Details box can give way: a card without one scrolls as a whole. */
-    const bool fit = !pin && has_details && scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u, height);
+    const bool fit = !pin && has_details && scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u);
     if (!has_details) (void)error_page_scroll(ui, FLOW_ID_CARD, NK_UI_TYPE_BODY);
     scr_flow_eyebrow(ui, FLOW_MARK_CROSS, safe_text(model->badge, NK_UI_STR(ERROR_BADGE)), theme->error);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(ERROR_TITLE)),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, safe_text(model->title, NK_UI_STR(ERROR_TITLE)));
     if (model->failed_stage != NULL && model->failed_stage[0] != '\0') {
         char stage[96];
         (void)snprintf(stage, sizeof(stage), NK_UI_STR(ERROR_FAILED_STAGE_FORMAT), model->failed_stage);
@@ -87,7 +86,7 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
                 const bool scrolls = error_page_scroll(ui, scroller, NK_UI_TYPE_DATA);
                 NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                                   NK_UI_DIALOG_GAP);
-                text_box.height.max = scr_flow_text_max(ui, scroller, height, NK_UI_TYPE_DATA);
+                text_box.height.max = scr_flow_text_max(ui, scroller, NK_UI_TYPE_DATA);
                 text_box.scroll = true;
                 nk_ui_eyebrow(ui, FLOW_ID_DETAILS + 1u, NK_UI_STR(ERROR_DETAILS));
                 if (nk_ui_begin_container(ui, scroller, &text_box, NULL)) {

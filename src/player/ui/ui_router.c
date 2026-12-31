@@ -281,7 +281,7 @@ bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact) {
     return w > h && !compact;
 }
 
-int player_ui_fit_panel(NkUiViewport *viewport, bool compact) {
+static int player_ui_fit_wide(NkUiViewport *viewport, bool compact) {
     int system_scale_pct = (int)(viewport->display_scale * 100.0f + 0.5f);
     viewport->min_logical_w = compact ? 960 : PLAYER_UI_DESIGN_WIDTH;
     viewport->min_logical_h = compact ? 540 : PLAYER_UI_DESIGN_HEIGHT;
@@ -294,42 +294,12 @@ int player_ui_fit_panel(NkUiViewport *viewport, bool compact) {
 }
 
 /* The safe area is in physical pixels. Keep a phone close to its native
-   density, allowing space for the keyboard and two full-size tile columns.
-   Older dialogs that still need a wide canvas use player_ui_fit_panel. */
+   density, allowing space for the keyboard and two full-size tile columns. */
 int player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
     if (viewport->pixel_w >= .96f * viewport->pixel_h)
-        return player_ui_fit_panel(viewport, compact);
+        return player_ui_fit_wide(viewport, compact);
     int system = (int)(viewport->display_scale * 100.0f + .5f);
     viewport->min_logical_w = 390;
     viewport->min_logical_h = 640;
     return system;
-}
-
-PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active) {
-    NkUiSection sections[3];
-    int chosen;
-    sections[0].label = NK_UI_STR(SHARED_NAV_LIBRARY);
-    sections[0].active = active != PLAYER_UI_ROUTE_ABOUT &&
-                         active != PLAYER_UI_ROUTE_SETTINGS;
-    sections[0].id = PLAYER_UI_ID_TAB_LIBRARY;
-    sections[1].label = NK_UI_STR(SHARED_NAV_ABOUT);
-    sections[1].active = active == PLAYER_UI_ROUTE_ABOUT;
-    sections[1].id = PLAYER_UI_ID_TAB_ABOUT;
-    sections[2].label = NK_UI_STR(SHARED_NAV_SETTINGS);
-    sections[2].active = active == PLAYER_UI_ROUTE_SETTINGS;
-    sections[2].id = PLAYER_UI_ID_TAB_SETTINGS;
-    /* Down from a top-bar tab goes to the nearest control under it. */
-    sections[0].down = sections[1].down = sections[2].down = 0u;
-    chosen = nk_ui_top_bar(ui, id, sections, 3u,
-                           nk_ui_input_chip_label(ui),
-                           nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS);
-    /* LIBRARY stays highlighted on a title page, its parent, and choosing it
-       there goes back to the grid; only on the grid itself does it do nothing.
-       SETTINGS on the Settings or Controls page closes it, as Start does. */
-    if (chosen == 0 && active != PLAYER_UI_ROUTE_LIBRARY) return PLAYER_UI_ACTION_OPEN_LIBRARY;
-    if (chosen == 1 && !sections[1].active) return PLAYER_UI_ACTION_OPEN_ABOUT;
-    if (chosen == 2 || (chosen < 0 && nk_ui_take_event(ui, NK_UI_EV_MENU, NULL))) {
-        return PLAYER_UI_ACTION_OPEN_SETTINGS;
-    }
-    return PLAYER_UI_ACTION_NONE;
 }

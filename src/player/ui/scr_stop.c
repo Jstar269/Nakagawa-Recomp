@@ -26,13 +26,13 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
     char text[320];
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(STOP_ACTION), theme->warning);
     (void)snprintf(text, sizeof(text), NK_UI_STR(STOP_QUESTION_FORMAT),
                    safe_text(model->title, NK_UI_STR(STOP_UNTITLED_GAME)));
-    scr_flow_title(ui, text, inner);
+    scr_flow_title(ui, text);
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     NK_UI_STR(STOP_CONSEQUENCE),
                     NK_UI_TYPE_BODY_S, theme->muted);
@@ -68,11 +68,10 @@ PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model)
     float inner;
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
-    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(LEAVE_QUESTION), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    scr_flow_title(ui, NK_UI_STR(LEAVE_QUESTION));
     if (model->running_game != NULL) {
         nk_ui_text_role(ui, FLOW_ID_LEAD, model->running_game, NK_UI_TYPE_BODY_S, theme->warning);
     }
@@ -117,11 +116,10 @@ PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel 
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
     if (ui == NULL || model == NULL) return result;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
-    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(ADD_BUILD_QUESTION), NK_UI_TYPE_TITLE,
-                    nk_ui_theme(ui)->paper);
+    scr_flow_title(ui, NK_UI_STR(ADD_BUILD_QUESTION));
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(ADD_BUILD_BODY), NK_UI_TYPE_BODY_S,
                     nk_ui_theme(ui)->paper);
     {
@@ -159,11 +157,10 @@ PlayerUiAction player_ui_screen_update_question(NkUi *ui,
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
     if (ui == NULL || model == NULL) return result;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
-    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(UPDATE_QUESTION_TITLE), NK_UI_TYPE_TITLE,
-                    nk_ui_theme(ui)->paper);
+    scr_flow_title(ui, NK_UI_STR(UPDATE_QUESTION_TITLE));
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(UPDATE_QUESTION_BODY), NK_UI_TYPE_BODY_S,
                     nk_ui_theme(ui)->paper);
     {
@@ -208,13 +205,12 @@ PlayerUiAction player_ui_screen_online_update(NkUi *ui, const PlayerUiOnlineUpda
     char title[96];
     float inner;
     if (ui == NULL || model == NULL) return result;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_question_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
     (void)snprintf(title, sizeof(title), NK_UI_STR(ONLINE_UPDATE_TITLE_FORMAT),
                    safe_text(model->version, ""));
-    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, title), NK_UI_TYPE_TITLE,
-                    nk_ui_theme(ui)->paper);
+    scr_flow_title(ui, nk_ui_frame_text(ui, title));
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(ONLINE_UPDATE_BODY), NK_UI_TYPE_BODY_S,
                     nk_ui_theme(ui)->paper);
     {
