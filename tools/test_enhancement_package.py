@@ -4896,6 +4896,49 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "more than the 64"):
             self._stacked(timing, self._hook_pkg("hook.json", id="h" * 30))
 
+    def test_android_uses_the_selected_packages_and_the_apks_library(self) -> None:
+        """#6315. Use the source-owned timing and culling declarations from section 9.9."""
+        import types
+
+        from nk_core import package_cache
+
+        timing = self._write_pkg(f"enhancements/{self.DISC.lower()}-60hz.json")
+        hook = self._hook_pkg(f"enhancements/{self.DISC.lower()}-cull.json")
+        manifest = json.loads((ROOT / "assets/titles/synthetic.json").read_text(encoding="utf-8"))
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        library = self.root / "libSDL3.so"
+        library.write_bytes(b"synthetic SDL")
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="EBOOT.BIN", executable_sha256=self.EXE_SHA,
+            modules=[], disc_id=self.DISC, region="TEST", disc_version="1.00",
+            param_sfo={"DISC_ID": self.DISC, "DISC_VERSION": "1.00"},
+            container={"format": "iso9660", "volume_id": "TEST", "size_bytes": 2048,
+                       "pvd_sector": 16, "sector_size": 2048})
+        keys = set()
+        for use_timing, use_hook in ((False, False), (True, False), (False, True), (True, True)):
+            args = types.SimpleNamespace(target="android", experimental_60hz=use_timing, ace_cull=use_hook)
+            state = types.SimpleNamespace(
+                args=args, actual_hash=self.EXE_SHA, entry={"title_id": self.TITLE}, disc_id=self.DISC,
+                cache_dir=self.root / "cache/packages" / self.DISC, cached_header=None, module_dir=None,
+                manifest=manifest, manifest_cache_path=path, reporter=mock.Mock(is_json_stdout=True),
+                stage_observer=None, title_input_identity=identity, user_root=self.root,
+                identity_path=self.root / "identity.json", elf_path=self.root / "fixture.elf")
+            with mock.patch.dict(os.environ, ANDROID_SDL3_LIBDIR=str(self.root)):
+                self.nk_cli._package_cache_check(state)
+            ids = (["synth.timing.60hz"] if use_timing else []) + (["synth.widen.clip"] if use_hook else [])
+            name = self.DISC + ("-enhanced-" + "+".join(ids) if ids else "")
+            self.assertEqual(state.target_dir, self.root / "exports/android" / name / "packages" / self.DISC)
+            keys.add(state.cache_key["aot"]["digest"])
+            self.assertEqual(state.cache_key["native"]["components"]["sdl3_library_sha256"],
+                             package_cache.sha256_file(library))
+            planner = self.nk_cli._package_planner_command(state, self.root / "out")
+            self.assertEqual(planner[planner.index("--target") + 1], "android")
+            self.assertEqual(str(timing) in planner, use_timing)
+            self.assertEqual(str(hook) in planner, use_hook)
+            self.assertEqual("--code-hook-package" in planner, use_timing and use_hook)
+        self.assertEqual(len(keys), 4)
+
     def test_the_cache_key_names_the_code_hook_package_only_when_there_is_one(self) -> None:
         from nk_core import package_cache
 

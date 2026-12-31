@@ -1991,24 +1991,21 @@ def android_export_root(user_root: Path, disc_id: str) -> Path:
 
 
 def _is_android_export_package(target_dir: Path) -> bool:
-    """True for <root>/exports/android/<disc>/packages/<disc>, an Android export's package."""
+    """Each version has its own export root. Inside it the inbox is always keyed by disc."""
     parents = target_dir.parents
     return (len(parents) >= 4 and parents[0].name == "packages" and
-            parents[1].name == target_dir.name and parents[2].name == "android" and
-            parents[3].name == "exports")
+            parents[2].name == "android" and parents[3].name == "exports" and
+            package_cache.android_export_matches(parents[1].name, target_dir.name))
 
 
-def _refuse_android_export_variants(args: argparse.Namespace) -> None:
-    """An export is the stock package: the app imports no enhanced or code-hook package."""
-    if (getattr(args, "enhancement_package", None) is not None or
-            getattr(args, "experimental_60hz", False) or
-            getattr(args, "code_hook_package", None) is not None or
-            getattr(args, "ace_cull", False)):
-        raise PackageBuildError(
-            "ANDROID_EXPORT_STOCK_ONLY: a build for Android makes the stock package only. "
-            "The Android app imports no enhanced or Ace package; build without "
-            "--enhancement-package, --experimental-60hz, --code-hook-package and --ace-cull."
-        )
+def _android_package_folders(user_root: Path, disc_id: str) -> list[Path]:
+    """The exports sharing this disc's cache, including any interrupted promotions."""
+    stock = android_export_root(user_root, disc_id)
+    folders = [stock / "packages"]
+    if not package_cache.has_link(user_root, stock.parent) and stock.parent.is_dir():
+        folders.extend(path / "packages" for path in stock.parent.iterdir()
+                       if path != stock and package_cache.android_export_matches(path.name, disc_id))
+    return folders
 
 
 def _refuse_n3ds_export_variants(args: argparse.Namespace) -> None:
@@ -2696,8 +2693,11 @@ def _installed_package_cache_references(
     # The PC's packages, and the disc's Android export, whose cache entry a PC build
     # would otherwise prune.
     package_dirs: list[Path] = []
-    for packages_root in (user_root / "packages",
-                          android_export_root(user_root, disc_id) / "packages"):
+    try:
+        exports = _android_package_folders(user_root, disc_id)
+    except OSError:
+        return None
+    for packages_root in (user_root / "packages", *exports):
         if package_cache.has_link(user_root, packages_root):
             return None
         if not packages_root.is_dir():
@@ -2833,9 +2833,13 @@ def _remove_stopped_build_folders(user_root: Path, disc_id: str, cache_dir: Path
         except (OSError, PackageBuildError):
             return []  # Missing, unreadable, or a link that leads somewhere else.
 
+    try:
+        exports = _android_package_folders(user_root, disc_id)
+    except OSError:
+        exports = []
     places = [
         (user_root / "packages", is_promotion),
-        (android_export_root(user_root, disc_id) / "packages", is_promotion),
+        *((folder, is_promotion) for folder in exports),
         (cache_dir / "aot-stages", is_build_work),
         *((entry, is_build_work) for entry in folders(cache_dir / "entries")),
         (user_root / "experimental" / disc_id, is_module_stage),
@@ -3039,7 +3043,7 @@ def _swap_backup_prefix(target_dir: Path) -> str:
     PC's package as the export.
     """
     if _is_android_export_package(target_dir):
-        return f"previous-android-{target_dir.name}-"
+        return f"previous-android-{target_dir.parents[1].name}-"
     return f"previous-{target_dir.name}-"
 
 
@@ -4499,8 +4503,10 @@ def _package_cache_check(st):
     enhancement_package_path, code_hook_package_path, target_dir = _stack_code_hook_package(
         user_root, disc_id, enhancement_package_path, code_hook_package_path, target_dir)
     if _android_export_build(args):
-        # The stock package for the Android app, beside the PC's own, never over it.
-        target_dir = android_export_root(user_root, disc_id) / "packages" / disc_id
+        # Keep the identity and the transfer file beside this version alone.
+        if not package_cache.android_export_matches(target_dir.name, disc_id):
+            raise PackageBuildError("Invalid Android package variant.")
+        target_dir = android_export_root(user_root, target_dir.name) / "packages" / disc_id
     _require_package_directory(user_root, target_dir, "Package destination")
     _require_package_directory(user_root, cache_dir, "Package cache")
     restored = _restore_interrupted_swap(target_dir, cache_dir)
@@ -5243,10 +5249,19 @@ def _recorded_title_input_identities(user_root: Path, disc_id: str,
                                      android_export: bool) -> list[dict[str, Any]]:
     """The identities a local compatibility record accepts for this build.
 
-    The PC's record holds one. An export may match its own record or the PC's, because
-    the PC's was registered for exactly the inputs it names.
+    Exports may also use records beside any version of this disc. The inputs must match.
     """
-    roots = [android_export_root(user_root, disc_id)] if android_export else []
+    roots = []
+    if android_export:
+        try:
+            folders = _android_package_folders(user_root, disc_id)
+        except OSError:
+            folders = [android_export_root(user_root, disc_id) / "packages"]
+        for folder in folders:
+            # As with an unreadable record, skip an export we cannot check.
+            with contextlib.suppress(OSError):
+                if not package_cache.has_link(user_root, folder.parent):
+                    roots.append(folder.parent)
     records = (package_cache.read_local_title_input_identity(root, disc_id)
                for root in (*roots, user_root))
     return [record for record in records if record is not None]
@@ -5304,8 +5319,12 @@ def _check_android_module_names(module_dir: Path, reporter: _BuildProgressReport
         raise PackageBuildError(first_error)
 
 
+def _android_file_stem(root: Path, disc: str) -> str:
+    return root.name if package_cache.android_export_matches(root.name, disc) else disc
+
+
 def write_android_file(export_root: Path, disc_id: str) -> Path:
-    """Write <export_root>/<DISC>.nkandroid, one archive of the export's two folders (#4212).
+    """Write <export_root>/<version>.nkandroid, one archive of the export's two folders (#4212).
 
     Deterministic: entries in ascending byte order of their names, nothing from the machine
     or the clock. Raises ValueError for a link, a name the rule refuses, a missing required
@@ -5359,8 +5378,9 @@ def write_android_file(export_root: Path, disc_id: str) -> Path:
               disc.encode("ascii").ljust(16, b"\0") +
               struct.pack("<QQ", len(table), total_bytes) + hashlib.sha256(table).digest())
     assert len(header) == ANDROID_FILE_HEADER_BYTES
-    final = export_root / f"{disc}{ANDROID_FILE_SUFFIX}"
-    partial = export_root / f".{disc}{ANDROID_FILE_SUFFIX}.partial"
+    stem = _android_file_stem(export_root, disc)
+    final = export_root / f"{stem}{ANDROID_FILE_SUFFIX}"
+    partial = export_root / f".{stem}{ANDROID_FILE_SUFFIX}.partial"
     try:
         with partial.open("wb") as out:
             out.write(header)
@@ -5394,7 +5414,7 @@ def _announce_android_export(target_dir: Path, reporter: Any) -> None:
             written = write_android_file(root, disc)
         except (ValueError, OSError) as exc:
             # A file an earlier build wrote no longer matches the folders: never leave it to be picked.
-            stale = root / f"{disc.upper()}{ANDROID_FILE_SUFFIX}"
+            stale = root / f"{_android_file_stem(root, disc)}{ANDROID_FILE_SUFFIX}"
             try:
                 stale.unlink(missing_ok=True)
                 note = "the two folders are still the export"
@@ -5567,7 +5587,6 @@ def _build_package(args: argparse.Namespace, stage_observer,
                 reporter.log(f"N3DS_TOOLCHAIN: {st.n3ds_toolchain.devkitpro}, "
                              f"SDL3 {st.n3ds_toolchain.sdl3}")
             if _android_export_build(args):
-                _refuse_android_export_variants(args)
                 overrides = _android_export_environment(
                     args, _user_data_root(args.user_data_root), os.environ)
                 for name in sorted(overrides):
@@ -9613,7 +9632,7 @@ def main() -> int:
                               "shared library the Android app loads (default: android "
                               "when this runs on Android, else host). Experimental on "
                               "another host: the package is written to "
-                              "<user data>/exports/android/<disc id>/, laid out as the "
+                              "<user data>/exports/android/<package name>/, laid out as the "
                               "app's package-import folder, and the PC's own package is "
                               "left as it is. n3ds (Experimental) builds the game for a New "
                               "3DS with your own devkitPro and writes the files for its SD "
