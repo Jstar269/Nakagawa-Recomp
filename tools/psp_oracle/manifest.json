@@ -6927,6 +6927,30 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-RTC-ZERO-001",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "rtc-time-zero", "rtc-time-zero-year", "rtc-time-year-one", "rtc-time-zero-hms",
+          "rtc-time64-zero", "rtc-tick-zero", "rtc-valid-zero", "rtc-dos-zero", "rtc-zero-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-31 (UTC) PSP-3000 launch of commit d5791322d5, case rtc-zero (case 313), on boot 519 in the XMB context, one launch on its own boot after the transport-write preflight. Firmware: system software 6.61 (operator-declared); PSPLink pspver recorded as 6.6.0; custom firmware ARK-5 5.3.1. Eight records and the done record, all PASS with no SKIP, COMPLETE PASS, acceptance-eligible with 0 blockers. sceRtcGetTime_t returns 0x800001fe and writes 0x7fffffff for 0-0-0, 0-1-1 and 1-0-0 at midnight and for 0-0-0 12:34:56. For the all-zero date sceRtcGetTime64_t returns 0 and writes 0x9a2ec10a00, sceRtcGetTick returns 0x800001fe and writes nothing, sceRtcCheckValid returns 0xffffffff and sceRtcGetDosTime returns 0xffffffff and writes 0. The raw stream stays private.",
+        "group": "kernel",
+        "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+        "prx": "rtc_zero.prx",
+        "apis": ["sceRtcGetTime_t", "sceRtcGetTime64_t", "sceRtcGetTick", "sceRtcCheckValid", "sceRtcGetDosTime"],
+        "diagnostic_case_ids": ["rtc-zero"],
+        "case_ids": [
+          "rtc-time-zero", "rtc-time-zero-year", "rtc-time-year-one", "rtc-time-zero-hms",
+          "rtc-time64-zero", "rtc-tick-zero", "rtc-valid-zero", "rtc-dos-zero", "rtc-zero-done"
+        ],
+        "invariant": "Record each return code, all output words and the following guard. CheckValid has no output. No expected values.",
+        "issues": [6326],
+        "risk": "Low. Only scalar RTC calls on probe buffers in XMB or game context.",
+        "reset": "one PRX launch"
+      },
+      {
         "id": "PSP-KERNEL-PARTITION-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

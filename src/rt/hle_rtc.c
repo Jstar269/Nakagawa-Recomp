@@ -277,8 +277,9 @@ static void hle_guest_fault(CpuState *s, const char *name, uint32_t addr, int st
  * Carrying is modelled as calendar arithmetic: months past 12 move into the following
  * years, and the day, hour, minute, second and microsecond fields add linearly through
  * rtc_datetime_to_tick(). The measurement records the return codes and that these
- * dates normalise; the exact seconds for them are this arithmetic. Year 0, month 0 and
- * day 0 are UNMEASURED and refused with 0x800001FE rather than converted. On a refusal
+ * dates normalise; the exact seconds for them are this arithmetic. The all-zero date returns 0
+ * and writes 0x9a2ec10a00 (PSP-RTC-ZERO-001, 2026-12-31). Any other date with a year, month or
+ * day of 0 is UNMEASURED and refused with 0x800001FE rather than converted. On a refusal
  * the output is not written (also UNMEASURED); a non-NULL output span that is not
  * writable takes the guest-fault stop, as the module would store through it. */
 static uint32_t h_RtcGetTime64_t(CpuState *s) {
@@ -293,17 +294,21 @@ static uint32_t h_RtcGetTime64_t(CpuState *s) {
     value.day = MEM_R16(A0 + 4u); value.hour = MEM_R16(A0 + 6u);
     value.minute = MEM_R16(A0 + 8u); value.second = MEM_R16(A0 + 10u);
     value.microsecond = MEM_R32(A0 + 12u);
-    if (value.year < 1u || value.month < 1u || value.day < 1u) return RTC_INVALID_VALUE;
-    value.year += (value.month - 1u) / 12u;
-    value.month = (value.month - 1u) % 12u + 1u;
-    uint64_t tick = rtc_datetime_to_tick(&value);
-    if (tick < RTC_UNIX_EPOCH_TICK) return RTC_INVALID_VALUE;
+    uint64_t seconds = 0x9a2ec10a00ull;   /* the all-zero date */
+    if ((value.year | value.month | value.day | value.hour | value.minute | value.second | value.microsecond) != 0u) {
+        if (value.year < 1u || value.month < 1u || value.day < 1u) return RTC_INVALID_VALUE;
+        value.year += (value.month - 1u) / 12u;
+        value.month = (value.month - 1u) % 12u + 1u;
+        const uint64_t tick = rtc_datetime_to_tick(&value);
+        if (tick < RTC_UNIX_EPOCH_TICK) return RTC_INVALID_VALUE;
+        seconds = (tick - RTC_UNIX_EPOCH_TICK) / 1000000u;
+    }
     if (!A1) return 0u;
     if (!sr_guest_span_writable(A1, 8u)) {
         hle_guest_fault(s, "sceRtcGetTime64_t", A1, 1);
         return 0u;
     }
-    return rtc_write_u64(A1, (tick - RTC_UNIX_EPOCH_TICK) / 1000000u) ? 0u : RTC_ILLEGAL_ADDR;
+    return rtc_write_u64(A1, seconds) ? 0u : RTC_ILLEGAL_ADDR;
 }
 /* sceRtcGetTime_t(const pspTime *date, u32 *time): the date as seconds since 1970-01-01 00:00:00,
  * the microseconds dropped, written as one 32-bit word. Measured on a PSP by pspautotests
@@ -322,26 +327,33 @@ static uint32_t h_RtcGetTime64_t(CpuState *s) {
  *     what the fields give when a month of 0 reads as January, a month of 13 as December and
  *     every other field is added as it stands. They are answered as exact dates (rtc_time_t_cell):
  *     the same out-of-range field at any other date is not measured.
- * Not measured, so each stops the run by name: every other date with a field out of range (a
+ * PSP-measured 2026-12-31 (PSP-3000, PSP-RTC-ZERO-001), four empty dates, answered as exact dates
+ * too: 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 12:34:56 return 0x800001fe and write 0x7fffffff.
+ * Each of these still stops the run by name: every other date with a field out of range (a
  * year outside 1..9999 among them), a valid date before 1601, and a NULL or unmapped pointer.
  * Valid dates from 2038-01-19 03:14:08 to 2106-02-07 06:28:15 keep the conversion they had: where
  * in that range the PSP begins to refuse is not measured. */
 static int rtc_time_t_cell(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t minute,
-                           uint32_t second, uint32_t microsecond, uint32_t *seconds) {
-    static const struct { uint16_t year, month, day, hour, minute, second; uint32_t seconds; } cells[] = {
-        { 2024, 0, 10, 0, 0, 0, 0x659dde00u },    /* rtc-time-month-0 */
-        { 2024, 13, 1, 0, 0, 0, 0x674ba700u },    /* rtc-time-month-13 */
-        { 2024, 1, 0, 0, 0, 0, 0x6590af00u },     /* rtc-time-day-0 */
-        { 2024, 1, 32, 0, 0, 0, 0x65badf00u },    /* rtc-time-day-32 */
-        { 2024, 2, 30, 0, 0, 0, 0x65e11a80u },    /* rtc-time-feb-30 */
-        { 2024, 1, 1, 24, 0, 0, 0x65935200u },    /* rtc-time-hour-24 */
-        { 2024, 1, 1, 0, 0, 60, 0x659200bcu },    /* rtc-time-second-60 */
+                           uint32_t second, uint32_t microsecond, uint32_t *seconds, uint32_t *result) {
+    static const struct { uint16_t year, month, day, hour, minute, second; uint32_t seconds, result; } cells[] = {
+        { 2024, 0, 10, 0, 0, 0, 0x659dde00u, 0u },    /* rtc-time-month-0 */
+        { 2024, 13, 1, 0, 0, 0, 0x674ba700u, 0u },    /* rtc-time-month-13 */
+        { 2024, 1, 0, 0, 0, 0, 0x6590af00u, 0u },     /* rtc-time-day-0 */
+        { 2024, 1, 32, 0, 0, 0, 0x65badf00u, 0u },    /* rtc-time-day-32 */
+        { 2024, 2, 30, 0, 0, 0, 0x65e11a80u, 0u },    /* rtc-time-feb-30 */
+        { 2024, 1, 1, 24, 0, 0, 0x65935200u, 0u },    /* rtc-time-hour-24 */
+        { 2024, 1, 1, 0, 0, 60, 0x659200bcu, 0u },    /* rtc-time-second-60 */
+        { 0, 0, 0, 0, 0, 0, 0x7fffffffu, RTC_INVALID_VALUE },      /* rtc-time-zero */
+        { 0, 1, 1, 0, 0, 0, 0x7fffffffu, RTC_INVALID_VALUE },      /* rtc-time-zero-year */
+        { 1, 0, 0, 0, 0, 0, 0x7fffffffu, RTC_INVALID_VALUE },      /* rtc-time-year-one */
+        { 0, 0, 0, 12, 34, 56, 0x7fffffffu, RTC_INVALID_VALUE },   /* rtc-time-zero-hms */
     };
     if (microsecond != 0u) return 0;
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
         if (cells[i].year == year && cells[i].month == month && cells[i].day == day &&
             cells[i].hour == hour && cells[i].minute == minute && cells[i].second == second) {
             *seconds = cells[i].seconds;
+            *result = cells[i].result;
             return 1;
         }
     }
@@ -358,13 +370,13 @@ static uint32_t h_RtcGetTime_t(CpuState *s) {
     if (year < 1u || year > 9999u || month < 1u || month > 12u || day < 1u ||
         day > rtc_days_in_month(year, month) || hour > 23u || minute > 59u || second > 59u ||
         microsecond > 999999u) {
-        uint32_t measured;
-        if (!rtc_time_t_cell(year, month, day, hour, minute, second, microsecond, &measured))
+        uint32_t measured, result;
+        if (!rtc_time_t_cell(year, month, day, hour, minute, second, microsecond, &measured, &result))
             return hle_unmodelled_stop("sceRtcGetTime_t", "with a field out of range (%u-%u-%u %u:%u:%u, "
                                        "microsecond %u) is not measured",
                                        year, month, day, hour, minute, second, microsecond);
         MEM_W32(A1, measured);
-        return 0;
+        return result;
     }
     const RtcDateTime date = { year, month, day, hour, minute, second, 0u };
     const int64_t seconds = (int64_t)(rtc_datetime_to_tick(&date) / 1000000u) -
@@ -429,7 +441,8 @@ static uint32_t h_RtcGetDosTime(CpuState *s) {
     const uint32_t year = MEM_R16(A0), month = MEM_R16(A0 + 2u), day = MEM_R16(A0 + 4u);
     const uint32_t hour = MEM_R16(A0 + 6u), minute = MEM_R16(A0 + 8u), second = MEM_R16(A0 + 10u);
     if (year < 1980u || year > 2107u) {
-        if (!noted) {
+        /* The all-zero date's answer is measured (PSP-RTC-ZERO-001). */
+        if (!noted && (year | month | day | hour | minute | second | MEM_R32(A0 + 12u)) != 0u) {
             noted = 1;
             fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year "
                             "outside 1980-2107\n");

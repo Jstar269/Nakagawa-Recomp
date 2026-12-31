@@ -3636,7 +3636,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001",
                 "PSP-MPEG-CSC16-001",
-                "PSP-MPEG-REST-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-MPEG-REST-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-RTC-ZERO-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
                 "PSP-SAS-004", "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008", "PSP-SAS-009", "PSP-SAS-010",
                 "PSP-SAS-011",
                 "PSP-SAS-012", "PSP-SAS-013",

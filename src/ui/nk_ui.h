@@ -432,7 +432,11 @@ enum {
        that takes another's place on the same page. */
     NK_UI_BUTTON_FINAL = 1u << 12,
     /* A choice of the welcome page: larger, with a fill of its own over the moving waves. */
-    NK_UI_BUTTON_WELCOME = 1u << 13
+    NK_UI_BUTTON_WELCOME = 1u << 13,
+    /* Parallel cards in one scrolling page. Up and Down stay in their
+       column or reach a shared (unmarked) row above or below the cards. */
+    NK_UI_BUTTON_LEFT_COLUMN = 1u << 14,
+    NK_UI_BUTTON_RIGHT_COLUMN = 1u << 15
 };
 #define NK_UI_FINAL_WAIT_S 1.0
 

@@ -39142,11 +39142,39 @@ static void test_rtc_time_t_add_years_resolution_autotest(void) {
     rtct_date(1970u, 1u, 1u, 0u, 0u, 0u, 0u);
     expect(td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u && MEM_R32(RTCT_OUT) == 0u,
            "sceRtcGetTime_t writes 0 for the epoch");
+
+    /* PSP-RTC-ZERO-001, measured 2026-12-31: four empty dates (#6326). */
+    static const uint16_t empty[][6] = { { 0 }, { 0, 1, 1 }, { 1 }, { 0, 0, 0, 12, 34, 56 } };
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (size_t i = 0; i < sizeof empty / sizeof empty[0]; i++) {
+        rtct_date(empty[i][0], empty[i][1], empty[i][2], empty[i][3], empty[i][4], empty[i][5], 0u);
+        MEM_W32(RTCT_OUT, 0xdeadbeefu); MEM_W32(RTCT_OUT + 4u, 0xa5a5a5a5u);
+        expect(td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0x800001feu &&
+                   MEM_R32(RTCT_OUT) == 0x7fffffffu && MEM_R32(RTCT_OUT + 4u) == 0xa5a5a5a5u &&
+                   sr_hle_test_unmodelled_stops() == stops,
+               "sceRtcGetTime_t refuses an empty date and writes 0x7fffffff (measured)");
+    }
+    for (int i = 1; i < 7; i++) {   /* a year of 1 alone is measured, above */
+        rtct_date(0, i == 1, i == 2, i == 3, i == 4, i == 5, i == 6);
+        MEM_W32(RTCT_OUT, 0xdeadbeefu);
+        stops = sr_hle_test_unmodelled_stops();
+        rt_capture_begin();
+        (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
+        expect(strstr(rt_capture_end(), "UNSUPPORTED_IMPORT: sceRtcGetTime_t ") &&
+                   sr_hle_test_unmodelled_stops() == stops + 1u && MEM_R32(RTCT_OUT) == 0xdeadbeefu,
+               "sceRtcGetTime_t stops by name without writing when a single field is set");
+    }
+    rtct_date(0, 0, 0, 0, 0, 0, 0);
+    stops = sr_hle_test_unmodelled_stops();
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, SR_GUEST_RAM_END - 15u, RTCT_OUT, 0u, 0u);
+    (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, SR_GUEST_RAM_END - 3u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2u, "sceRtcGetTime_t refuses short spans");
+
     /* 1969-12-31 23:59:59 and the first second past 32 bits stopped here until PSP-SAFE-SCALAR-001
      * measured them (test_psp_measured_safe_scalar_rtc_20261117); a date before 1601, a microsecond
      * out of range, (2025, 13, 1), which is not one of the measured dates, and a NULL pointer are
      * still not measured. */
-    uint32_t stops = sr_hle_test_unmodelled_stops();
+    stops = sr_hle_test_unmodelled_stops();
     rtct_date(1600u, 12u, 31u, 23u, 59u, 59u, 0u);
     (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
     rtct_date(2025u, 13u, 1u, 0u, 0u, 0u, 0u);
@@ -39333,6 +39361,20 @@ static void test_rtc_date_conversions_autotest(void) {
     expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u &&
                MEM_R32(RTCT_OUT) == ((25u << 25) | (12u << 21) | (1u << 16) | (13u << 11) | (1u << 5) | 29u),
            "sceRtcGetDosTime stores second 59 as 29 two-second units");
+    /* PSP-RTC-ZERO-001: the all-zero date, a measured answer, so without the line for a derived one. */
+    rtct_date(0, 0, 0, 0, 0, 0, 0u);
+    MEM_W32(RTCT_OUT, 0xdeadbeefu); MEM_W32(RTCT_OUT + 4u, 0xdeadbeefu);
+    rt_capture_begin();
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu && MEM_R32(RTCT_OUT) == 0u &&
+               MEM_R32(RTCT_OUT + 4u) == 0xdeadbeefu,
+           "sceRtcGetDosTime is -1 and writes 0 for the all-zero date");
+    expect(!strstr(rt_capture_end(), "not PSP-measured"), "the measured DOS answer logs no derived one");
+    MEM_W32(RTCT_DATE + 12u, 1u);
+    rt_capture_begin();
+    const uint32_t derived = td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u);
+    const char *derived_line = rt_capture_end();
+    expect(derived == 0xffffffffu && strstr(derived_line, "not PSP-measured"),
+           "sceRtcGetDosTime says that its answer is derived when only the microsecond is set");
     MEM_W16(RTCT_DATE, 1979u);
     expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 1979");
     MEM_W16(RTCT_DATE, 2108u);
@@ -39604,6 +39646,7 @@ static void test_rtc_tick_add_day_of_week_check_valid_autotest(void) {
     expect(rtca_check_valid(9999, 12, 31, 23, 59, 59, 999999) == 0u, "the last microsecond of year 9999 is valid");
     expect(rtca_check_valid(1, 1, 1, 0, 0, 0, 1) == 0u, "0001-01-01 .000001 is valid");
     expect(rtca_check_valid(10000, 1, 1, 0, 0, 0, 1) == 0xffffffffu, "year 10000 is -1");
+    expect(rtca_check_valid(0, 0, 0, 0, 0, 0, 0) == 0xffffffffu, "the all-zero date is -1 (PSP-RTC-ZERO-001)");
     expect(rtca_check_valid((uint16_t)-98, 56, 100, 26, 61, 61, 100000000u) == 0xffffffffu,
            "a date wrong in every field reports the year, -1");
     expect(rtca_check_valid((uint16_t)-98, 9, 20, 7, 0, 0, 0) == 0xffffffffu, "an invalid year is -1");
@@ -39723,7 +39766,7 @@ static void test_psp_measured_safe_scalar_rtc_20261117(void) {
         { 2024, 1, 1, 0, 0, 61 },       /* a second past 60 */
         { 2024, 0, 0, 0, 0, 0 },        /* two fields out of range */
         { 1970, 1, 0, 0, 0, 0 },        /* a field out of range and a date before 1970 */
-        { 0, 1, 1, 0, 0, 0 },           /* year 0 */
+        { 0, 1, 2, 0, 0, 0 },           /* year 0, one day past a measured date */
         /* the measured out-of-range fields at a date that was not measured */
         { 2024, 0, 11, 0, 0, 0 },
         { 2025, 13, 1, 0, 0, 0 },
@@ -39741,7 +39784,7 @@ static void test_psp_measured_safe_scalar_rtc_20261117(void) {
     rtct_date(2024, 1, 0, 0, 0, 0, 1u);   /* rtc-time-day-0 with a microsecond of 1 */
     (void)td24b_dispatch4(RTCT_NID_GET_TIME_T, RTCT_DATE, RTCT_OUT, 0u, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 18u,
-           "sceRtcGetTime_t still stops by name on every date with a field out of range but the seven measured");
+           "sceRtcGetTime_t stops by name on all 18 unmeasured dates above");
 
     /* sceRtcTickAddYears: the last measured source is 10001-01-01 00:00:00 (in the table above).
      * A tick between the two measured sources follows the recorded rule; one tick past the last
@@ -39798,6 +39841,8 @@ static void test_psp_measured_rtc_time64_20261024(void) {
         { 1, 1, 1, 0, 0, 0, 0u, 0x800001feu, 0ull, "year 1 is refused with 0x800001FE" },
         { 1969, 12, 31, 23, 59, 59, 0u, 0x800001feu, 0ull,
           "a date before the epoch is refused with 0x800001FE" },
+        { 0, 0, 0, 0, 0, 0, 0u, 0u, 0x9a2ec10a00ull, "the all-zero date returns 0 (PSP-RTC-ZERO-001)" },
+        { 0, 1, 1, 0, 0, 0, 0u, 0x800001feu, 0ull, "any other date in year 0 is refused (unmeasured)" },
     };
     reset_fixture();
     sr_hle_init();
@@ -39810,8 +39855,10 @@ static void test_psp_measured_rtc_time64_20261024(void) {
         MEM_W16(DATE + 8u, cases[i].minute); MEM_W16(DATE + 10u, cases[i].second);
         MEM_W32(DATE + 12u, cases[i].usec);
         MEM_W32(TIME_OUT, 0xDEADBEEFu); MEM_W32(TIME_OUT + 4u, 0xDEADBEEFu);
+        MEM_W32(TIME_OUT + 8u, 0xDEADBEEFu);
         cpu.r[4] = DATE; cpu.r[5] = TIME_OUT;
         expect(sr_syscall(&cpu, NID_RTC_GET_TIME64) == cases[i].result, cases[i].what);
+        expect(MEM_R32(TIME_OUT + 8u) == 0xDEADBEEFu, "sceRtcGetTime64_t writes eight bytes at most");
         expect(selftest_guest_u64(TIME_OUT) ==
                    (cases[i].result == 0u ? cases[i].seconds : 0xDEADBEEFDEADBEEFull),
                cases[i].result == 0u ? "sceRtcGetTime64_t writes the seconds since 1970"
@@ -40606,6 +40653,12 @@ static void test_rtc_conversion_errors_and_full_range(void) {
            "GetTick year 0 reports INVALID_VALUE");
     expect(selftest_guest_u64(TICK_OUT) == 0xDEADBEEFDEADBEEFull,
            "GetTick failure leaves the output tick untouched");
+    MEM_W16(DATE + 2u, 0u); MEM_W16(DATE + 4u, 0u);
+    cpu.r[4] = DATE; cpu.r[5] = TICK_OUT;
+    expect(sr_syscall(&cpu, NID_SCE_RTC_GET_TICK) == 0x800001feu &&
+               selftest_guest_u64(TICK_OUT) == 0xDEADBEEFDEADBEEFull,
+           "GetTick refuses the all-zero date and leaves the output untouched (PSP-RTC-ZERO-001)");
+    MEM_W16(DATE + 2u, 1u); MEM_W16(DATE + 4u, 1u);
 
     MEM_W16(DATE + 0u, 10000u);
     MEM_W32(TICK_OUT, 0xDEADBEEFu); MEM_W32(TICK_OUT + 4u, 0xDEADBEEFu);

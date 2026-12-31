@@ -161,6 +161,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: src/rt/hle_rtc.c:h_RtcGetTick
   - Evidence: public PSPSDK contract (psprtc.h: sceRtcGetTick, pspRtcCheckValidErrors component ranges)
   - Evidence: PSPAutotests tests/rtc/convert.expected (year 0/10000 -> 0x800001fe with output untouched; year 10/9998/9999 exact ticks)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-tick-zero)
 - **`h_RtcGetTickResolution`** (`sceRtc`): `sceRtcGetTickResolution` (0xc41c2853)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_time_t_add_years_resolution_autotest
   - Evidence: uOFW src/kd/rtc/rtc.c (MIT): sceRtcGetTickResolution returns 1000000, marked as matching the firmware assembly
@@ -3221,6 +3222,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/rtc/lookup.expected (f573fe8c, recorded on a PSP): checkRtcCheckValid and checkMaxYear
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-day-0, rtc-valid-feb-29-2023, rtc-valid-feb-29-1900, rtc-valid-feb-30-2024, rtc-valid-feb-31-2024, rtc-valid-apr-31-2024, rtc-valid-day-0-hour-24)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-valid-zero)
 - **`h_RtcCompareTick`** (`sceRtc`): `sceRtcCompareTick` (0x9ed0ae87)
   - Limitation: 1, 0 or -1; unsigned order for a tick with the top bit set follows the public u64 type and is not recorded; a NULL or unmapped pointer is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
@@ -3269,19 +3271,22 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
   - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkDaysInMonth, April 2010
 - **`h_RtcGetDosTime`** (`sceRtc`): `sceRtcGetDosTime` (0x36075567)
-  - Limitation: one date recorded, and -1 for years 1979 and 2108; the word written with -1 is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name
+  - Limitation: one date recorded, and -1 for years 1979 and 2108; the all-zero date returns -1 and writes 0 (PSP-RTC-ZERO-001); the word written with -1 for any other date is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
   - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcGetDosTime
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-dos-zero)
 - **`h_RtcGetTime64_t`** (`sceRtc`): `sceRtcGetTime64_t` (0xe1c93e47)
-  - Limitation: out-of-range fields normalise by calendar carry, whose exact seconds are this arithmetic rather than measured; year 0, month 0 and day 0 are refused with 0x800001fe and a refusal leaves the output unwritten, both unmeasured; a NULL or unreadable date and an unwritable non-NULL output take the HLE guest-fault stop
+  - Limitation: out-of-range fields normalise by calendar carry, whose exact seconds are this arithmetic rather than measured; the all-zero date returns 0 and writes 0x9a2ec10a00 (PSP-RTC-ZERO-001); any other date with a year, month or day of 0 is refused with 0x800001fe and a refusal leaves the output unwritten, both unmeasured; a NULL or unreadable date and an unwritable non-NULL output take the HLE guest-fault stop
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_rtc_time64_20261024
   - Evidence: hardware measurement 2026-10-24, PSP-3000 6.61 (valid dates convert; year 1 and pre-1970 dates return 0x800001fe; month 13, day 32, Feb 30 and hour 24 return 0 and normalise; NULL output returns 0; NULL date faults inside the module)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-time64-zero)
 - **`h_RtcGetTime_t`** (`sceRtc`): `sceRtcGetTime_t` (0x27c4594c)
-  - Limitation: converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert
+  - Limitation: converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; PSP-RTC-ZERO-001 measured four empty dates (0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 12:34:56), which return 0x800001fe and write 0x7fffffff and are answered as those exact dates only; every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_time_t_add_years_resolution_autotest
   - Evidence: PSPAutotests tests/rtc/convert.expected (2ed7c9c5, recorded on a PSP): checkRtcGetTime_t, 2012-09-20 07:12:15.000500 -> 1348125135
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-time-1969, rtc-time-1601, rtc-time-2106-past, rtc-time-9999 and the seven one-field-out-of-range cells, rtc-time-month-0 to rtc-time-second-60)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-RTC-ZERO-001: rtc-time-zero, rtc-time-zero-year, rtc-time-year-one, rtc-time-zero-hms)
 - **`h_RtcGetWin32FileTime`** (`sceRtc`): `sceRtcGetWin32FileTime` (0xcf561893)
   - Limitation: cold-first-call error reporting may differ from firmware (PSPAutotests convert.c notes errors report properly only after a prior error and that the rules are hard to determine); component bounds beyond the measured year/epoch/day-carry cases stay fail-closed rather than measured (#341)
   - Evidence: PSPAutotests tests/rtc/convert.expected at e614d1e0 (a date of 2005, 1 January 1601 as 0, and 0x800001fe for an empty date, the years 1 and 1600 and a NULL output)

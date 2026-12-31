@@ -189,10 +189,17 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   (`test_focus_ring_waits_for_keys_after_touch` in `tests/native/test_nk_ui_core.c`).
 - A focusable control calls `nk_ui_register_button` and, when focused, `nk_ui_focus_ring(ui, id, radius)`. A focused
   secondary button also fills with `surface_high`; a focused card's edge becomes `line_strong`.
-- Up and Down choose the next row before comparing columns. Left and Right reach the other controls on a row.
-  A control can name its neighbours with `nk_ui_register_button_between` or `nk_ui_button_between`.
-  For example, a tab in `nk_ui_section_tabs` names its first row in `NkUiSection.down`.
-  A named neighbour takes priority. If it lies outside the visible area, the move scrolls it into view.
+- Up and Down on the D-pad or arrow keys take the next row first, then use alignment and distance to choose a
+  control on it. They visit the rows clipped at either end of a scrolling list before leaving it. For a button
+  taller than the viewport they start at the near edge and scroll through to the other edge.
+  Left and Right cross between parallel lists. Cards that scroll together, as in Controls, mark
+  their buttons with `NK_UI_BUTTON_LEFT_COLUMN` or `NK_UI_BUTTON_RIGHT_COLUMN`. Vertical moves stay in that
+  card until they reach a shared row, including the first row of actions when the buttons wrap.
+  A row scrolled partly behind a tab strip counts as beside a tab only where the two are visible together.
+- A named neighbour (`nk_ui_register_button_between`, `nk_ui_button_between`) takes precedence when it can take
+  focus, even out of view. The move scrolls it in. For example, Down from each Enhanced tab enters the first
+  row of the list (`NkUiSection.down`). On a game's page, Up from the next card visits the last line of actions
+  when they wrap, including Build for other devices on its own line, or Play online below them when enabled.
 - A control that a scroll container clips away whole is otherwise reached only from inside that container, whose
   rows scroll it into view, never from a control outside it. A scroll container knows the one it sits in
   (`NkUiFocusScroller.parent`), and a control in the inner one counts as inside the outer one: the last row of a

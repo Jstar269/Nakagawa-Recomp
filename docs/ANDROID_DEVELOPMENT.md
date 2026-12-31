@@ -318,7 +318,7 @@ device tests; a release build keeps that activity private. Only a caller that ho
 may start it that way: adb's shell holds it, an ordinary app does not. It still takes only what the launcher
 sends ([Run in the emulator](#run-in-the-emulator)).
 
-The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
+By default the APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
 number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
 refuses an update with a lower one, so the code follows the version's order: `(MAJOR*100 + MINOR)*100 + PATCH`,
 times 1000, plus 0 for `X.Y.Z-dev`, N for `X.Y.Z-rc.N` and 999 for the release, so `0.0.4` is 4999, `0.1.0-dev`
@@ -412,6 +412,19 @@ python -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
 ```
 
 Without the three variables it reports `NOT_RUN` as a skip.
+
+### The nightly APK
+
+Add `-Pnk.nightly.versionName=nightly-20261230-a9fd43e` to the build below to make **Nakagawa Nightly**.
+Use the exact build name in the [nightly notes](PREVIEW_RELEASE.md#nightly-dev-builds). The tag stays `nightly`.
+The UTC date gives the version code (here `20261230`). The next day always sorts higher. A second build
+on the same day has the same code. Only the [nightly signer](RELEASE_SIGNING.md#the-key-for-nightly-android-apps)
+signs the published app.
+
+In the commands below, the nightly package is `io.github.jstar269.nakagawa.nightly`.
+Its inbox is `Android/data/io.github.jstar269.nakagawa.nightly/files/package-import`.
+For the smoke tests of a debug build with this ID, set `NK_ANDROID_NIGHTLY=1`.
+Class names stay the same, as in `io.github.jstar269.nakagawa.nightly/io.github.jstar269.nakagawa.LauncherActivity`.
 
 ### The release APK
 

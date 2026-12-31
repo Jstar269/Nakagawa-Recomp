@@ -646,6 +646,7 @@ publishes their words.
 
 | Case | Test id | Measurements |
 | --- | --- | --- |
+| `rtc-zero` | `PSP-RTC-ZERO-001` | **MEASURED** (2026-12-31 UTC, PSP-3000, `d5791322d5`). Case 313, XMB or game context. Eight RTC calls for #6326. Each row records the return code and, for calls with output, the output and one guard word preset to `0xa5a5a5a5`. |
 | `kernel-alarm` | `PSP-ALARM-001` | `SetAlarm` with a null handler and zero clock, alarm-table exhaustion count and error (capped at 1024 pending alarms; `out2` is the cap), cancellation after firing/cancel/unknown UID, handler-return re-arm timing, and a bounded semaphore wait from an alarm handler with interrupt state. |
 | `thread-scheduler` | `PSP-THREAD-003` | Suspend UID 0 and self, resume UID 0, out-of-range ready-queue rotation, ready order after rotation (bounded wait; `TIMEOUT` if the third thread never runs), and timeout of a waiting thread while suspended. |
 | `wait-outcomes` | `PSP-WAIT-001` | Semaphore and event-flag signal/cancel operations that occur before a deadline but are dispatched afterward. |

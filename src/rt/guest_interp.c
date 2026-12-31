@@ -2514,7 +2514,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * the callee returned and silently drop the rest of the interpreted
              * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL or
              * linking REGIMM branch to its own link address. It just reads the PC, here as
-             * in generated code; a body there that returns to the link stops by name. */
+             * in generated code; a body there that returns to the link isn't run again (#6332). */
             const int link_pc_read = !transfer.computed && transfer.target == pc + 8u;
             const int linked_call = transfer.taken && transfer.link_register >= 0 && !link_pc_read;
             if (linked_call && sr_lookup(transfer.target) &&

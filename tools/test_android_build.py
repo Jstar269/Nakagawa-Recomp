@@ -4463,12 +4463,32 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
             raise ValueError(f"{definitions[0]!r} is not one literal")
         return match.group(1)
 
+    def test_nightly_uses_the_build_name_and_its_own_app_and_test_ids(self) -> None:
+        gradle = self._gradle()
+        self.assertIn('providers.gradleProperty("nk.nightly.versionName").orNull', gradle)
+        self.assertIn('if (nightly == null) "io.github.jstar269.nakagawa" else "io.github.jstar269.nakagawa.nightly"', gradle)
+        self.assertIn("require(nightly == null || releaseSigning == null)", gradle)
+        code = self._kotlin_function("nightlyVersionCode")
+        pattern, = re.findall(r'Regex\("""(.*?)"""\)', code)
+        self.assertIn("LocalDate.parse(date, DateTimeFormatter.BASIC_ISO_DATE)", code)
+        self.assertIn("return date.toInt()", code)
+        for date in ("20261231", "20270101"):
+            match = re.fullmatch(pattern, f"nightly-{date}-abcdef0")
+            assert match is not None
+            self.assertEqual(match[1], date)
+        for bad in ("nightly", "nightly-20270101", "nightly-2027011-abcdef0", "nightly-20270101-gabcdef"):
+            self.assertIsNone(re.fullmatch(pattern, bad))
+        tests = self.MANIFEST.parent.parent / "androidTest"
+        self.assertIn('android:authorities="${applicationId}.exports"', (tests / "AndroidManifest.xml").read_text())
+        for name in ("PickerTest.java", "ExportProvider.java"):
+            self.assertIn('getContext().getPackageName() + ".exports"', next(tests.rglob(name)).read_text())
+
     def test_the_app_version_is_the_players(self) -> None:
         gradle = self._gradle()
         self.assertIn('val playerVersionHeader = File(repoRoot, "src/player/ui/player_ui_nk.h")', gradle)
         self.assertRegex(gradle, r"(?m)^val playerVersion: String = playerVersionFrom\(playerVersionHeader\.readText\(\), ")
-        self.assertRegex(gradle, r"(?m)^\s*versionName = playerVersion$")
-        self.assertRegex(gradle, r"(?m)^\s*versionCode = androidVersionCode\(playerVersion\)$")
+        self.assertRegex(gradle, r"(?m)^\s*versionName = nightly \?: playerVersion$")
+        self.assertRegex(gradle, r"(?m)^\s*versionCode = nightly\?\.let \{ nightlyVersionCode\(it\) \} \?: androidVersionCode\(playerVersion\)$")
         # No other assignment anywhere, a build type's or a flavour's, puts a typed number back.
         self.assertEqual(len(re.findall(r"\bversionName\s*=", gradle)), 1)
         self.assertEqual(len(re.findall(r"\bversionCode\s*=", gradle)), 1)
@@ -4569,7 +4589,7 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
 
     def test_the_application_says_what_it_is(self) -> None:
         application = self._application()
-        self.assertEqual(application.get(f"{ANDROID_NS}label"), "@string/app_name")
+        self.assertEqual(application.get(f"{ANDROID_NS}label"), "${appLabel}")
         self.assertEqual(application.get(f"{ANDROID_NS}description"), "@string/app_description")
         strings = self._strings()
         description = strings.get("app_description", "")
@@ -4586,21 +4606,22 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         activity's label, keeps "Nakagawa" under the icon."""
         strings = self._strings()
 
-        def label(element: Any) -> str:
+        def label(element: Any, key: str) -> str:
             reference = element.get(f"{ANDROID_NS}label")
-            self.assertIsNotNone(reference)
-            match = re.fullmatch(r"@string/([a-z0-9_]+)", reference)
+            self.assertEqual(reference, "${" + key + "}")
+            pattern = rf'manifestPlaceholders\["{key}"\] = if \(nightly == null\) "@string/([a-z_]+)" else "Nakagawa Nightly"'
+            match = re.search(pattern, self._gradle())
             self.assertIsNotNone(match, reference)
             assert match is not None
             return strings[match.group(1)]
 
         application = self._application()
-        self.assertEqual(label(application), "Nakagawa Recomp")
+        self.assertEqual(label(application, "appLabel"), "Nakagawa Recomp")
         launchers = [activity for activity in application.findall("activity")
                      if any(category.get(f"{ANDROID_NS}name") == "android.intent.category.LAUNCHER"
                             for category in activity.iter("category"))]
         self.assertEqual(len(launchers), 1)
-        self.assertEqual(label(launchers[0]), "Nakagawa")
+        self.assertEqual(label(launchers[0], "launcherLabel"), "Nakagawa")
 
     def test_uninstall_offers_to_keep_the_users_data_and_nothing_is_backed_up(self) -> None:
         application = self._application()
@@ -4726,13 +4747,15 @@ class AndroidReleaseSigningTests(unittest.TestCase):
                          self.SETTINGS)
         self.assertIn("gradle -p android assembleRelease -Pnk.abis=arm64-v8a", guide)
 
-    def test_no_workflow_holds_a_signing_setting(self) -> None:
-        """The APK signing key is the owner's and stays off CI (#4004): no workflow names a signing
-        setting, a keystore or apksigner's sign command."""
+    def test_no_workflow_holds_a_release_signing_setting(self) -> None:
+        """The release key stays offline (#4004). Only the nightly signer has its own key."""
         for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
             text = workflow.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow.name):
-                self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
+                self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_")
+                if workflow.name == "nightly.yml":
+                    text = re.sub(r"(?ms)^  sign_android:.*?(?=^  \w+:)", "", text)
+                self.assertNotRegex(text, r"(?i:keystore)|apksigner\s+sign")
 
     @staticmethod
     def _section(text: str, heading: str) -> str:
@@ -5127,7 +5150,7 @@ class FakeEmulator:
         if words[:2] == ["am", "instrument"]:
             assert self.export_staged and not self.pushed
             assert words[2:5] == ["-w", "-e", "scenario"]
-            assert words[-1] == f"{runner.APP_ID}.test/{runner.APP_ID}.PickerTest"
+            assert words[-1] == f"{runner.APP_ID}.test/{runner.APP_NAMESPACE}.PickerTest"
             case = words[5]
             self.cases.append(case)
             if self.launcher == "instrument timeout":
@@ -5461,7 +5484,11 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             for wanted in texts:
                 with self.subTest(source=path.name, text=wanted):
                     self.assertIn(wanted, text)
-        self.assertIn(f'applicationId = "{runner.APP_ID}"', (ROOT / APK_GRADLE).read_text(encoding="utf-8"))
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        self.assertIn(f'namespace = "{runner.APP_NAMESPACE}"', gradle)
+        self.assertIn(f'applicationId = if (nightly == null) "{runner.APP_NAMESPACE}" else "{runner.APP_NAMESPACE}.nightly"',
+                      gradle)
+        self.assertEqual(runner.LAUNCHER, f"{runner.APP_ID}/{runner.APP_NAMESPACE}.LauncherActivity")
         # The first-frame record is the one the app itself takes for a frame (TitleLibrary.Startup), but for
         # a black picture drawn by the processor, which the app takes and the smoke doesn't.
         library = (java / "TitleLibrary.java").read_text(encoding="utf-8")
@@ -5904,7 +5931,7 @@ class AndroidPackageExportTests(unittest.TestCase):
                     "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
         self.assertIn('getExternalFilesDir("package-import")', launcher)
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
+        self.assertIn('applicationId = if (nightly == null) "io.github.jstar269.nakagawa"', gradle)
         steps = re.findall(r"#define NK_UI_EN_REMOVE_ANDROID_STEP_\w+ (.*)", text)
         self.assertEqual(len(steps), 3)
         # Over USB only the one file: the app cannot read folders copied that way (#5535).
@@ -10645,8 +10672,7 @@ def _check_alignment_report(case: unittest.TestCase, variable: str, where: Path,
 
 class AndroidApkPageAlignmentTests(unittest.TestCase):
     """Every arm64 library a built APK ships is aligned for 16 KB pages, and the APK passes
-    `zipalign -c -P 16 -v 4` (#4544). Hosted CI builds no release APK, so this runs where the
-    release APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK
+    `zipalign -c -P 16 -v 4` (#4544). Run this where the release or nightly APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK
     or zipalign it reports NOT_RUN as a skip, and NK_ANDROID_ALIGNMENT_REQUIRED=1 makes each a
     failure. An APK that is supplied but holds no arm64 library fails either way."""
 
@@ -10662,7 +10688,7 @@ class AndroidApkPageAlignmentTests(unittest.TestCase):
                 self.assertFalse(name.endswith(".nkandroid"), name)
                 if name == "AndroidManifest.xml" or name.endswith(".dex"):
                     data = archive.read(entry)
-                    for marker in ("PickerTest", "ExportProvider", "nakagawa.test.exports"):
+                    for marker in ("PickerTest", "ExportProvider", ".test.exports"):
                         for encoding in ("ascii", "utf-16le"):
                             self.assertFalse(marker.encode(encoding) in data, f"{marker} in {name}")
                 if name.endswith("/libmain.so"):

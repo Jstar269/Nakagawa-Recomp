@@ -108,7 +108,7 @@ static void wizard_buttons(NkUi *ui, NkUiId row_id, const WizardButton *buttons,
     row.padding_top = NK_UI_SPACE_1;
     if (!nk_ui_begin_container(ui, row_id, &row, NULL)) return;
     for (size_t i = 0u; i < count; ++i) {
-        if (nk_ui_button(ui, buttons[i].id, buttons[i].label, buttons[i].flags)) {
+        if (nk_ui_button(ui, buttons[i].id, buttons[i].label, buttons[i].flags | NK_UI_BUTTON_ROW)) {
             *result = wizard_op(buttons[i].op);
         }
     }

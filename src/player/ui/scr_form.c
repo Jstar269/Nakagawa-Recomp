@@ -207,7 +207,7 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
 bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                          const char *value, const char *sentence, bool on, float width,
                          const WizardColumn *column) {
-    return scr_wizard_row(ui, id, text_id, name, value, sentence, on, 0u, width, column);
+    return scr_wizard_row(ui, id, text_id, name, value, sentence, on, NK_UI_BUTTON_ROW, width, column);
 }
 
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
@@ -741,8 +741,10 @@ bool scr_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label,
 
 static bool mast_tool(NkUi *ui, NkUiId id, const NkUiPageSize *p, ScrSymbol symbol,
                       const char *name, bool label) {
+    uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+    if (id == PLAYER_UI_ID_TAB_SETTINGS) flags |= NK_UI_BUTTON_ROW;
     bool hit = scr_command(ui, id, p, symbol, label ? name : NULL,
-                           label ? 0 : p->target, NK_UI_BUTTON_NOT_DEFAULT, true);
+                           label ? 0 : p->target, flags, true);
     nk_ui_access_set(ui, id, name);
     return hit;
 }
