@@ -1766,6 +1766,28 @@ One console is one data point; see §11. Nothing here closes issue #70
     word of `0x3c`, the attribute (0, then `0x4000`), index 0 then 1, block size `0x100`, 4 blocks, 3 free and 0
     waiting threads, and leaves the word after its 60 bytes untouched. Every free and delete returns 0, and the
     total and the largest free size end where they began.
+- **PSP-3000 single-case run of `rtc-zero` (2026-12-31 UTC)**: one PSP-3000, system software 6.61, custom firmware
+  ARK-5 5.3.1, PSPLink pspver 6.6.0, XMB context, boot 519, one launch on its own boot after the transport-write
+  preflight, from clean committed `d5791322d5` (#6326). Eight records and the done record, all PASS, acceptance-eligible. The
+  raw stream stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-31) |
+  | --- | --- | --- | --- |
+  | `PSP-RTC-ZERO-001` | the eight rows below and `rtc-zero-done` | any other date with a year, month or day of 0 | MEASURED |
+
+  Every field a row does not name is 0. `0xa5a5a5a5` is the probe's preset, left unwritten.
+
+  | Row | Call and date | Result | Words |
+  | --- | --- | --- | --- |
+  | `rtc-time-zero` | `sceRtcGetTime_t`, 0-0-0 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time-zero-year` | `sceRtcGetTime_t`, 0-1-1 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time-year-one` | `sceRtcGetTime_t`, 1-0-0 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time-zero-hms` | `sceRtcGetTime_t`, 0-0-0 12:34:56 | `0x800001fe` | `0x7fffffff` `0xa5a5a5a5` |
+  | `rtc-time64-zero` | `sceRtcGetTime64_t`, 0-0-0 | `0x00000000` | `0x2ec10a00` `0x0000009a` `0xa5a5a5a5` |
+  | `rtc-tick-zero` | `sceRtcGetTick`, 0-0-0 | `0x800001fe` | `0xa5a5a5a5` `0xa5a5a5a5` `0xa5a5a5a5` |
+  | `rtc-valid-zero` | `sceRtcCheckValid`, 0-0-0 | `0xffffffff` | none |
+  | `rtc-dos-zero` | `sceRtcGetDosTime`, 0-0-0 | `0xffffffff` | `0x00000000` `0xa5a5a5a5` |
+
 - **PSP-3000 single-case run of `partition-place` (2026-12-08)**: one PSP-3000, system software 6.61, through
   PSPLink, XMB context, one launch on boot 303. `partition-place` (case 200,
   `tests/fixtures/psp_oracle/probe_kernel_semantics.c`) at `d40719a76`: 20 records (19 rows and the done record),
@@ -6682,7 +6704,7 @@ not expected PSP values.
 
 | Case | Evidence id | Hardware status | Contract being measured |
 | --- | --- | --- | --- |
-| `rtc-zero` | `PSP-RTC-ZERO-001` | `NOT_RUN` | #6326, case 313. `sceRtcGetTime_t` for 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 at 12:34:56. The all-zero date also goes to Time64, GetTick, CheckValid and GetDosTime. pspautotests `tests/rtc/convert.expected` already records GetWin32FileTime for that date. |
+| `rtc-zero` | `PSP-RTC-ZERO-001` | `MEASURED` (2026-12-31 UTC, PSP-3000, boot 519, XMB context, `d5791322d5`; 8 records and the done record, all PASS, acceptance-eligible) | #6326, case 313. `sceRtcGetTime_t` for 0-0-0, 0-1-1 and 1-0-0 at midnight and 0-0-0 at 12:34:56. The all-zero date also goes to Time64, GetTick, CheckValid and GetDosTime. pspautotests `tests/rtc/convert.expected` already records GetWin32FileTime for that date. |
 | `kernel-alarm` | `PSP-ALARM-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Alarm creation with a null handler and zero clock; alarm-table exhaustion capped at 1024 pending alarms; cancel after one-shot fire, repeat cancel, unknown UID; handler-return re-arm base; interrupt state and a bounded blocking call in an alarm handler. |
 | `thread-scheduler` | `PSP-THREAD-003` | `MEASURED` (2026-10-10, `f6ccfb33`) | Suspend UID 0 and self; resume UID 0; invalid ready-queue priority; ready-thread ordering after rotation; a timed wait expiring while its thread is suspended. |
 | `wait-outcomes` | `PSP-WAIT-001` | `MEASURED` (2026-10-10, `f6ccfb33`) | Semaphore and event-flag signal/cancel before the timeout deadline, followed by dispatch after that deadline. |

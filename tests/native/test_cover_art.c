@@ -587,6 +587,39 @@ static bool holds(const char *path, const void *bytes, size_t size) {
     return count == size && memcmp(got, bytes, size) == 0;
 }
 
+/* #6219: the site's cover of Gran Turismo has a color profile whose CRC is wrong. It draws, and
+   the launcher refused it. What makes up the picture still needs its CRC. */
+static void test_a_note_with_a_wrong_crc_keeps_the_picture(void) {
+    enum { HEAD = 8 + 25, NOTE = 12 + 4 };
+    static const unsigned char kNote[4] = {1u, 2u, 3u, 4u};
+    static const struct { const char *type; bool taken; } kCases[] = {
+        {"iCCP", true}, {"zTXt", true}, {"tRNS", false}, {"PLTE", false}};
+    uint8_t plain[SMALL_PNG_SIZE], noted[SMALL_PNG_SIZE + NOTE];
+    char data_root[NK_MAX_PATH], dest[NK_MAX_PATH];
+    small_png(plain, 2u, 2u, 1u);
+    memcpy(noted, plain, HEAD);
+    memcpy(noted + HEAD + NOTE, plain + HEAD, sizeof(plain) - HEAD);
+    for (size_t i = 0u; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+        assert(png_chunk(noted + HEAD, kCases[i].type, kNote, (uint32_t)sizeof(kNote)) == NOTE);
+        assert(nk_cover_art_validate_png(noted, sizeof(noted), NK_COVER_ART_MAX_SIDE));
+        noted[HEAD + NOTE - 1] ^= 0x10u;
+        assert(nk_cover_art_validate_png(noted, sizeof(noted), NK_COVER_ART_MAX_SIDE) ==
+               kCases[i].taken);
+    }
+    /* The picture arrives as the site sent it. */
+    assert(png_chunk(noted + HEAD, "iCCP", kNote, (uint32_t)sizeof(kNote)) == NOTE);
+    noted[HEAD + NOTE - 1] ^= 0x10u;
+    assert(nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root)));
+    assert(nk_cover_art_cache_path(data_root, "7777777777777777777777777777777777777777", dest,
+                                   sizeof(dest)));
+    FakeNet net;
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, TEST_BOXART_URL, noted, sizeof(noted));
+    assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST, dest,
+                                  NULL, NULL, NULL) == NK_COVER_ART_OK);
+    assert(holds(dest, noted, sizeof(noted)));
+}
+
 /* The old picture stays until a whole new one has arrived, and one a person put there stays
    for good. Failing before: the refresh deleted every picture first, a picture with a good
    header took the place of the old one whatever followed it, and so did any picture of the
@@ -2030,6 +2063,7 @@ int main(void) {
     test_png_validation_and_fetch();
     test_redirect_refused();
     test_cache_lock_and_late_cancel();
+    test_a_note_with_a_wrong_crc_keeps_the_picture();
     test_a_fetch_never_loses_a_picture();
     test_route_over_loopback();
     test_steam_art_consent_and_key();
