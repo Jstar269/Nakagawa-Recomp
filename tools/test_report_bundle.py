@@ -329,7 +329,7 @@ class OutsideProfilePathTests(unittest.TestCase):
                 "open /storage/emulated/0/Android/database/Morgan/x\n"
                 "Use /storage or /sdcard for shared files.")
         self.assertEqual(rb.redact_text(text, rb.Identity()),
-                         f"read {app}\nbackup <path> failed\nopen <path>\n"
+                         f"read {app}\nbackup <path>\nopen <path>\n"
                          "Use /storage or /sdcard for shared files.")
 
     def test_a_posix_home_of_another_account_is_a_home_folder(self) -> None:

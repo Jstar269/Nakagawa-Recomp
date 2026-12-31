@@ -10989,7 +10989,7 @@ static bool player_report_is_shared_storage(const char *start, const char *p) {
     if (strncmp(p, app, sizeof(app) - 1u) != 0) return true;
     p += sizeof(app) - 1u;
     if (!strncmp(p, ".nightly", 8)) p += 8;
-    return *p != '\0' && *p != '/';
+    return *p != '\0' && !strchr("/\"\r\n", *p);
 }
 
 /* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
@@ -11180,30 +11180,43 @@ static void player_report_redact_posix_home(const char *in, char *out, size_t ou
     out[used] = '\0';
 }
 
-/* report_bundle._redact_shared_storage: such a path is hidden to the end of its line or quoted
-   text, since a folder's name can hold nearly any character. Text after a file stays when no
-   slash and no other file follows it. */
+/* report_bundle._shared_storage: a line or quoted text is hidden from such a path on, since a
+   folder's name can hold nearly any character. It starts at a drive or share before it, which can
+   have a folder of that name. A reason after a file ("x.iso: no space") stays. */
 static void player_report_redact_shared_storage(const char *in, char *out, size_t out_size) {
     size_t used = 0;
     if (out_size == 0) return;
     for (const char *p = in; *p != '\0';) {
-        if (!player_report_is_shared_storage(in, p)) {
-            if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
-            ++p;
-            continue;
-        }
         const char *end = p + strcspn(p, "\"\r\n");
-        if (*end == '"') while (end[-1] == '\\') --end;
-        const char *rest = end;
-        for (const char *q = p; q < end; ++q) {
-            size_t suffix = player_report_match_file_suffix(q);
-            if (suffix > 0) rest = q + suffix;
+        const char *path = p;
+        while (path < end && !player_report_is_shared_storage(in, path)) ++path;
+        if (path < end) {
+            const char *start = p;
+            while (start < path && player_report_match_outside_start(in, start) == 0) {
+                size_t below_len = player_report_match_below_home(start);
+                start += below_len > 0 ? below_len : 1u;
+            }
+            if (start < path) path = start;
+            const char *rest = NULL;
+            for (const char *q = path; q < end; ++q) {
+                size_t suffix = player_report_match_file_suffix(q);
+                if (suffix > 0) rest = q + suffix;
+            }
+            if (rest && (rest[0] != ':' || rest[1] != ' ')) rest = NULL;
+            for (const char *q = rest; q && q < end; ++q)
+                if (player_report_is_sep(*q)) {
+                    rest = NULL;
+                    break;
+                }
+            if (!rest)
+                for (rest = end; rest[-1] == '\\'; --rest) {}   /* they belong to an escaped quote */
+            if (!player_report_buf_append(out, out_size, &used, p, (size_t)(path - p)) ||
+                !player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+            p = rest;
         }
-        if (rest < end && !strchr(" ,;:')", *rest)) rest = end;
-        for (const char *q = rest; q < end; ++q)
-            if (player_report_is_sep(*q)) rest = end;
-        if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
-        p = rest;
+        if (*end != '\0') ++end;
+        if (!player_report_buf_append(out, out_size, &used, p, (size_t)(end - p))) break;
+        p = end;
     }
     out[used] = '\0';
 }

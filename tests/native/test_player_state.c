@@ -3810,9 +3810,9 @@ static const struct {
     {"", "", "", "/storage/My Card/Morgan/x.zip", "<path>"},
     {"", "", "", "/storage/\u5c71/Morgan/x.zip", "<path>"},
     {"", "", "", "open '/sdcard/Family, Morgan/x.iso' then '/storage/My Card/x.zip' now",
-     "open '<path>' now"},
+     "open '<path>"},
     {"", "", "", "\"/sdcard/Friends' saves/Morgan/x.zip\" failed", "\"<path>\" failed"},
-    {"", "", "", "/sdcard/one.iso, /storage/My Card/two.zip failed", "<path> failed"},
+    {"", "", "", "/sdcard/one.iso, /storage/My Card/two.zip failed", "<path>"},
     {"", "", "", "/sdcard/one.iso and /sdcard/two.zip", "<path>"},
     {"", "", "", "/sdcard/Android/data/Morgan/x", "<path>"},
     {"", "", "", "/sdcard/Android/data/io.github.jstar269.nakagawa.more/x", "<path>"},
@@ -3824,20 +3824,24 @@ static const struct {
     {"", "", "", "disc=/nk-disc/Morgan/x.iso", "disc=<path>"},
     {"", "", "", "\u30d5\u30a1\u30a4\u30eb\uff1a/sdcard/Morgan/x.iso", "\u30d5\u30a1\u30a4\u30eb\uff1a<path>"},
     {"", "", "", "open \u201c/storage/card/Morgan/game.iso\u201d", "open \u201c<path>"},
-    {"", "", "", "url='https://host/';file='/sdcard/Morgan/x.iso'", "url='https://host/';file='<path>'"},
-    {"", "", "", "['https://host/','/sdcard/Morgan/x.iso']", "['https://host/','<path>']"},
+    {"", "", "", "url='https://host/';file='/sdcard/Morgan/x.iso'", "url='https://host/';file='<path>"},
+    {"", "", "", "['https://host/','/sdcard/Morgan/x.iso']", "['https://host/','<path>"},
     {"", "", "", "open \"/sdcard/Download/Family, Morgan.iso\" failed", "open \"<path>\" failed"},
-    {"", "", "", "open '/sdcard/Family.iso, Morgan.iso' failed", "open '<path>' failed"},
+    {"", "", "", "open \"/sdcard/Game.iso (Morgan).zso\" failed", "open \"<path>\" failed"},
+    {"", "", "", "/storage/card/Save.zip (Morgan)", "<path>"},
     {"", "", "", "/sdcard/x.iso: no space left (28)", "<path>: no space left (28)"},
     {"", "", "", "/sdcard/x.iso, retry 1/2", "<path>"},
     {"", "", "", "/sdcard/Family/x.iso Morgan.zip", "<path>"},
     {"", "", "", "/sdcard/Family.isolated Morgan", "<path>"},
     {"", "", "", "/sdcard/x.iso to D:\\Morgan\\y.zip", "<path>"},
-    {"", "", "", "D:\\Morgan\\y.zip to /sdcard/Morgan", "<path> to <path>"},
+    {"", "", "", "D:\\Morgan\\y.zip to /sdcard/Morgan", "<path>"},
+    {"", "", "", "D:/Backups/Game.iso (Morgan)/sdcard/save.zip", "<path>"},
+    {"", "", "", "\\\\\u00c9mile/sdcard/PSP/disc.iso", "<path>"},
+    {"", "", "", "err\\n/sdcard/Morgan/x.iso failed", "err\\n<path>"},
     {"", "", "", "mount '/storage/card' failed; see https://example.invalid/docs",
      "mount '/storage/card' failed; see https://example.invalid/docs"},
     {"", "", "", "{\"log\":\"open \\\"/sdcard/Morgan/x\\\" failed\"}", "{\"log\":\"open \\\"<path>\\\" failed\"}"},
-    {"", "", "", "from /storage/ABCD-1234/Morgan/Save 1.zip failed", "from <path> failed"},
+    {"", "", "", "from /storage/ABCD-1234/Morgan/Save 1.zip failed", "from <path>"},
     {"", "", "", "/storage/emulated/12/Morgan/x", "<path>"},
     {"", "", "", "{\"log\":\"open /sdcard/Morgan/x\"}", "{\"log\":\"open <path>\"}"},
     {"", "", "", "/storage/emulated/0/Android/data/io.github.jstar269.nakagawa/files/x",
@@ -4301,7 +4305,8 @@ static void test_report_this_game(void) {
             assert(player_report_discussion_url(&outside_link, RP_HOME, user, NULL,
                                                 url, sizeof(url)));
             assert(report_query_value(url, "title", value, sizeof(value)));
-            assert(strstr(value, "Game/storage/card/x") && strstr(value, "0x08801234 at <path> failed"));
+            assert(strstr(value, "Game/storage/card/x") && strstr(value, "0x08801234 at <path>") &&
+                   !strstr(value, "failed"));
             assert(!strstr(url, "Morgan"));
 
             /* #4489: machine name redaction matches report_bundle.redact_text: replaced as a

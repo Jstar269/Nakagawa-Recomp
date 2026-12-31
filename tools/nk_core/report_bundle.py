@@ -117,13 +117,13 @@ _POSIX_HOME = re.compile(
 # _outside_path_end says where it ends.
 _UNC_HOST = r"(?:\\\\){1,2}(?:[A-Za-z0-9_$]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")" \
             r"(?:[A-Za-z0-9._$-]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")*"
-# A path on Android's shared storage, to the end of its line or quoted text. This app's own folder
-# there, by the two application IDs of android/app/build.gradle.kts, stays readable.
+# Where a path on Android's shared storage starts. This app's own folder there, by the two
+# application IDs of android/app/build.gradle.kts, stays readable.
 _SHARED_STORAGE = re.compile(
     r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
     r'/(?:sdcard|storage/(?:emulated/[0-9]+|(?!emulated/)[^/:"\r\n\t]+))/'
-    r"(?!Android/data/io\.github\.jstar269\.nakagawa(?:\.nightly)?(?:/|\Z))"
-    r'(?:[^\\"\r\n]|\\+(?!["\\]))*')
+    r"(?!Android/data/io\.github\.jstar269\.nakagawa(?:\.nightly)?(?:/|\Z))")
+_LINE_OR_QUOTED = re.compile(r'[^"\r\n]+')
 _OUTSIDE_PATH_START = re.compile(
     r"/nk-disc/|"
     # A folder below the profile folder, JSON-escaped ("~\\AppData\\Local"): its double backslashes
@@ -288,12 +288,25 @@ def _outside_path_end(text: str, start: int, body: int) -> int:
 
 
 def _shared_storage(match: re.Match[str]) -> str:
-    """``<path>``, and what follows the last file when that is no more of a path: a folder's name can
-    hold nearly any character, so nothing else tells where the path ends."""
-    path = match.group()
+    """A line or quoted text, hidden from a path on shared storage on: a folder's name can hold nearly
+    any character, so nothing tells where the path ends. It starts at a drive or share before it,
+    which can have a folder of that name. A reason after a file ("x.iso: no space") stays."""
+    text = match.group()
+    shared = _SHARED_STORAGE.search(text)
+    if shared is None:
+        return text
+    start = shared.start()
+    outside = _OUTSIDE_PATH_START.search(text)
+    while outside is not None and outside.group("below") is not None:
+        outside = _OUTSIDE_PATH_START.search(text, outside.end())
+    if outside is not None:
+        start = min(start, outside.start())
+    path = text[start:]
     files = list(_FILE_END.finditer(path))
     rest = path[files[-1].end():] if files else ""
-    return "<path>" + (rest if re.fullmatch(r"[ ,;:')][^\\/]*", rest) else "")
+    if not re.fullmatch(r": [^\\/]*", rest):
+        rest = path[len(path.rstrip("\\")):]  # they belong to an escaped quote
+    return text[:start] + "<path>" + rest
 
 
 def _redact_outside_paths(text: str) -> str:
@@ -369,7 +382,7 @@ def redact_text(text: str, identity: Identity) -> str:
         # would touch the "~" and look like a JSON-escaped folder below it.
         return "~" + name[-1] if name[-1] in " =" else "~"
 
-    text = _SHARED_STORAGE.sub(_shared_storage, text)
+    text = _LINE_OR_QUOTED.sub(_shared_storage, text)
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
     text = _redact_outside_paths(text)
