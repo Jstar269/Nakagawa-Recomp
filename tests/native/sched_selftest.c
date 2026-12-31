@@ -2751,13 +2751,22 @@ static void mmcss_play(unsigned ms, unsigned percent) {
     }
 }
 
+/* A pause of half a second and its resume, which the system refuses to join or not. */
+static void mmcss_pause(int refuse) {
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 500000000u;
+    g_mmcss_refuse = refuse;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    g_mmcss_refuse = 0;
+}
+
 static void mmcss_test_begin(void) {
     pause_test_reset(1, 100000u);   /* the clock's first look comes half a second after it starts */
     pause_test_set_env("SR_MMCSS", NULL);
     s_mmcss_wanted = -1;
     s_mmcss_handle = NULL;
     s_mmcss_look_ns = s_mmcss_look_cpu_ns = 0;
-    s_mmcss_out = s_mmcss_was_in = 0;
+    s_mmcss_out = s_mmcss_was_in = s_mmcss_heavy = 0;
     g_mmcss_refuse = g_mmcss_revert_fails = g_mmcss_reverts = 0;
     g_mmcss_reverted = NULL;
     SDL_SetAtomicInt(&g_mmcss_sets, 0);
@@ -2787,7 +2796,8 @@ static void mmcss_test_end(void) {
 static void test_mmcss_heavy_game_stays_out(void) {
     mmcss_test_begin();
     mmcss_play(20000u, 74u);
-    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 0, "a thread at 74 % of a core stays in the task");
+    mmcss_play(500u, 75u);
+    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 0, "a thread at 75 % of a core stays in the task");
     mmcss_play(250u, 100u);
     expect(s_mmcss_handle != NULL, "a quarter of a second decides nothing");
     mmcss_play(250u, 0u);
@@ -2847,7 +2857,10 @@ static void test_mmcss_reads_the_load_of_play_only(void) {
 }
 
 /* The way back in. MUTANT: drop s_mmcss_was_in from sched_mmcss_join -- one refusal keeps the thread out
- * for good. MUTANT: drop the stop test in sched_mmcss_look -- a run that ends registers again. */
+ * for good. MUTANT: drop the stop test in sched_mmcss_look -- a run that ends registers again.
+ * MUTANT: ask for two thirds of a core after a refusal too -- the thread at 70 % stays out. MUTANT: set
+ * s_mmcss_out before the leave -- after a refused revert the resume doesn't join. MUTANT: keep
+ * s_mmcss_wanted after the first refusal -- the resume asks a second time. */
 static void test_mmcss_joins_again_only_in_a_running_game(void) {
     mmcss_test_begin();
     mmcss_play(1000u, 93u);
@@ -2868,14 +2881,41 @@ static void test_mmcss_joins_again_only_in_a_running_game(void) {
     mmcss_play(1000u, 40u);
     expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "a run that ends does not join again");
 
+    /* A refused resume: the game was never too heavy, so 75 % is light enough. */
+    mmcss_test_begin();
+    mmcss_play(1000u, 70u);
+    mmcss_pause(1);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "the system refuses the resume");
+    mmcss_play(250u, 70u);    /* the first look after the pause only starts the clock */
+    mmcss_play(4500u, 70u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "nothing is asked for five seconds");
+    mmcss_play(500u, 76u);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2, "nor while the game needs more than three quarters of a core");
+    mmcss_play(500u, 75u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "then the thread at 75 % is back");
+
+    /* A refused leave: the thread is still in the task, so nothing waits. */
+    mmcss_test_begin();
+    g_mmcss_revert_fails = 1;
+    mmcss_play(1000u, 93u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 1, "the system keeps the heavy thread in");
+    g_mmcss_revert_fails = 0;
+    mmcss_play(1000u, 70u);
+    mmcss_pause(0);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "a pause leaves and the resume joins");
+
+    /* Refused at the start: never asked again, not even by a resume. */
     mmcss_test_begin();
     sched_mmcss_leave();
+    s_mmcss_wanted = -1;
     s_mmcss_was_in = 0;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
     g_mmcss_refuse = 1;
     sched_mmcss_join();
-    g_mmcss_refuse = 0;
+    mmcss_pause(0);
     mmcss_play(20000u, 40u);
-    expect(!s_mmcss_handle, "a thread that was never in the task asks only at the start");
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 1,
+           "a thread that was never in the task asks only at the start");
     mmcss_test_end();
 }
 
@@ -2922,7 +2962,7 @@ static void test_mmcss_games_task_policy(void) {
     SDL_SetAtomicInt(&g_mmcss_sets, 0);
     s_mmcss_wanted = -1;
     s_mmcss_handle = NULL;
-    s_mmcss_out = s_mmcss_was_in = 0;
+    s_mmcss_out = s_mmcss_was_in = s_mmcss_heavy = 0;
 }
 
 /* Runs one pause through sched_pause_run with the thread in the task; the stop hook answers from

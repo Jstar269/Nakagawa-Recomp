@@ -309,7 +309,9 @@ class TestFatalStopsFinishRecording(unittest.TestCase):
         """#4275: sceKernelExitGame ends the process itself, on the scheduler's thread, which joined the task."""
         body = _without_comments(function_body(hle_sources.text(), "static uint32_t h_ExitGame(CpuState *s) {"))
         self.assertEqual(body.count("sched_host_thread_end();"), 1)
-        self.assertLess(body.index("sched_host_thread_end();"), body.index("exit(code);"))
+        self.assertLess(body.index("sched_host_thread_end();"), body.index("sr_cheats_run_end();"),
+                        "the finalizers, a recording's among them, run outside the task")
+        self.assertLess(body.index("sr_cheats_run_end();"), body.index("exit(code);"))
 
     def test_every_stop_passes_a_named_reason_and_its_status(self):
         """Each call names its stop for the recording, with the status it exits with, and gives

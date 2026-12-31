@@ -5147,7 +5147,8 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * the resume joins it again, unless the run is stopping; the end of the run leaves it on the same
  * thread (sched_host_thread_end). When the system refuses to take the thread out, the handle is
  * kept: the thread is still in the task, so nothing joins it a second time and the next leave
- * tries again. A thread that was in the task and is refused later asks again five seconds after.
+ * tries again. A thread that was in the task and is refused later asks again five seconds after,
+ * while it needs no more than three quarters of a core. One refused at the start doesn't ask again.
  * SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and leaves it
  * off). Linux is unchanged.
  *
@@ -5225,6 +5226,7 @@ static void *s_mmcss_handle;
 static int s_mmcss_wanted = -1;   /* -1 until the scheduler's thread first asks */
 static int s_mmcss_was_in;        /* it has been in the task in this run */
 static int s_mmcss_out;           /* out for its load or a later refusal; the looks left before it may join */
+static int s_mmcss_heavy;         /* out for its load: back only under two thirds of a core */
 static uint64_t s_mmcss_look_ns, s_mmcss_look_cpu_ns;   /* the last look; no CPU time: nothing to compare with */
 
 static void sched_mmcss_join(void) {
@@ -5241,8 +5243,10 @@ static void sched_mmcss_join(void) {
     unsigned long error = 0;
     s_mmcss_handle = SCHED_MMCSS_SET(&error);
     const int in = s_mmcss_handle != NULL;
+    s_mmcss_heavy = 0;
     if (in) s_mmcss_was_in = 1;
     else if (s_mmcss_was_in) s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
+    else s_mmcss_wanted = 0;
     if (s_said[in]) return;
     s_said[in] = 1;
     if (in)
@@ -5293,17 +5297,20 @@ static void sched_mmcss_look(uint64_t now) {
     s_mmcss_look_cpu_ns = cpu;
     if (!before || cpu < before || span > 2u * SCHED_MMCSS_LOOK_NS) return;
     if (s_mmcss_handle && used * 4u > span * 3u) {
-        s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
         sched_mmcss_leave();
+        if (s_mmcss_handle) return;   /* still in the task: the next look tries again */
+        s_mmcss_heavy = 1;
+        s_mmcss_out = SCHED_MMCSS_LOOKS_OUT;
         static int s_said;
-        if (s_said || s_mmcss_handle) return;
+        if (s_said) return;
         s_said = 1;
         fprintf(stderr, "sched: this game needs most of a core; the scheduler's thread is out of "
                         "the MMCSS task Games while it does\n");
         fflush(stderr);
     } else if (s_mmcss_out > 1) {
         s_mmcss_out--;
-    } else if (s_mmcss_out && used * 3u < span * 2u && !sched_mmcss_run_is_ending()) {
+    } else if (s_mmcss_out && (s_mmcss_heavy ? used * 3u < span * 2u : used * 4u <= span * 3u) &&
+               !sched_mmcss_run_is_ending()) {
         s_mmcss_out = 0;
         sched_mmcss_join();
     }

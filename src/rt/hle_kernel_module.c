@@ -2010,6 +2010,7 @@ static uint32_t h_ExitGame(CpuState *s) {
     fputc('\n', stderr);
     fflush(stderr);
     sr_flight_exit(0u);
+    sched_host_thread_end();    /* as sr_run_end: the finalizers run outside the MMCSS task (#4275) */
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status("the game exited (sceKernelExitGame)", code);
@@ -2017,7 +2018,6 @@ static uint32_t h_ExitGame(CpuState *s) {
     /* Terminal on hardware in every context.  Do not park the calling thread to keep the
      * runtime observable; that legacy diagnostic path allowed execution after ExitGame. */
     sr_trace_close();
-    sched_host_thread_end();   /* as sr_run_end: the finalizers run outside the MMCSS task (#4275) */
 
     /* Write crash dump and exit flag for tools/mem_debug.py to trap and trace. They go
      * beside the executable that produced them, where tools/mem_debug.py
