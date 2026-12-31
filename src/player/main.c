@@ -5424,6 +5424,7 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
 static void player_run_stop_older_saves(PlayerRun *run);
 static void player_removal_start(PlayerRun *run, int game_index, unsigned also);
 static void player_calibration_bind(PlayerRun *run, const PlayerApp *app);
+static bool player_run_inbox_changed(const PlayerRun *run);
 
 static void player_pad_setup_begin(PlayerRun *run);
 
@@ -5436,7 +5437,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     /* A change can arrive after layout, including while an expose action is held. */
     if ((action->kind == PLAYER_UI_ACTION_PLAY_ONLINE ||
          (action->kind == PLAYER_UI_ACTION_PRIMARY && action->primary == PLAYER_UI_PRIMARY_PLAY)) &&
-        player_ui_nk_inbox_changed(run->next_ui)) return;
+        player_run_inbox_changed(run)) return;
     player_app_android_file_note_end(app);
     if (action->kind == PLAYER_UI_ACTION_QUIT) {
         /* The question the player answered already said what a running game loses. */
@@ -13621,6 +13622,11 @@ static void player_calibration_bind(PlayerRun *run, const PlayerApp *app) {
     if (run == NULL) return;
     run->calibration_pad = run->gamepad && input_settings_is_calibrating(&app->input_settings)
         ? SDL_GetGamepadID(run->gamepad) : 0;
+}
+
+/* A copied file changed after the page was laid out (player_ui_nk_inbox_changed). */
+static bool player_run_inbox_changed(const PlayerRun *run) {
+    return run != NULL && player_ui_nk_inbox_changed(run->next_ui);
 }
 
 /* The running game and the window handoff to it, and the controller's live input. */
