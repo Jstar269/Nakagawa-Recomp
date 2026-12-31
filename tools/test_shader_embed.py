@@ -907,7 +907,8 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash; the last one is the coordinate picked by mix() (#6291), before it the nearest filter's edge at
+    # updates this hash. The latest is the integer texture function (#2808), before it the
+    # coordinate picked by mix() (#6291), before it the nearest filter's edge at
     # large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to a
     # whole number,
     # and a smooth vertex colour cut to whole steps (#6099, both finer in Enhanced above 1x, pc.bl.x bit 30), before them the partial write mask merged from the destination
@@ -919,7 +920,7 @@ class DstReadVariantTests(unittest.TestCase):
     # bits 24-28), and first the palette lookup of an 8888 render target read as CLUT32
     # (#3216, u_pal in set 3); the module is the same with and without the variant's #ifdef
     # blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "5f55fed8607fa14bc2532f7a0d7cc0fdce8fbfe6cc0bb7643248dce2002ec338"
+    DEFAULT_FRAG_SPIRV_SHA256 = "2462611ac10a31859c9640fc4c0f4c0aeac2ed22daf2c39cf256c52c65af8f33"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)

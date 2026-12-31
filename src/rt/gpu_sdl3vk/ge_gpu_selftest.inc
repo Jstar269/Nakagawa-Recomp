@@ -5565,16 +5565,16 @@ static int coherence_run_blend_parity(void) {
                 const uint32_t fixa = PARITY_FIXA, fixb = PARITY_FIXB;
                 const uint32_t mode = sfp | (dfp << 4) | (eq << 8);
                 const uint32_t list = parity_list(base, vaddr, mode, fixa, fixb, sprites, 0);
-                /* the matrix draws onto an 8888 framebuffer with dithering off, so
-                 * build_state's routing reduces to blend_needs_shader() */
-                int shader_path = blend_needs_shader(sfp, dfp, eq, fixa, fixb);
+                /* Only min and max ignore both products on the pipeline. */
+                const int shader_path = eq != 3u && eq != 4u;
                 ParityTally *tally = shader_path ? &shader : &ff;
 
                 /* Vulkan path */
                 coherence_reset_targets();
                 parity_fill_background(base);
                 ge_set_gpu_hooks(&k_hooks);
-                ge_run_list(list, 0);
+                const unsigned long long fell = s_replay_stats.fallback_prims;
+                if (ge_run_list(list, 0) != 0 || s_replay_stats.fallback_prims != fell) { ok = 0; break; }
                 GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = stride,
                                            .width = 480, .height = FB_H };
                 if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) { ok = 0; break; }
@@ -5584,7 +5584,7 @@ static int coherence_run_blend_parity(void) {
                 coherence_reset_targets();
                 parity_fill_background(base);
                 ge_set_gpu_hooks(NULL);
-                ge_run_list(list, 0);
+                if (ge_run_list(list, 0) != 0) { ok = 0; break; }
                 ge_set_gpu_hooks(&k_hooks);
                 const uint32_t *sw_out = (const uint32_t *)SR_HOST(base);
 
@@ -5622,7 +5622,7 @@ static int coherence_run_blend_parity(void) {
                 if (max_gr > tally->max_gpu_vs_r6) tally->max_gpu_vs_r6 = max_gr;
                 if (max_sr > tally->max_sw_vs_r6) tally->max_sw_vs_r6 = max_sr;
 
-                if ((shader_path && max_gs != 0) || (!shader_path && max_gs > PARITY_FF_BOUND)) {
+                if (max_gs || max_sr) {
                     /* first deviating pixel, with its inputs, for the failure report */
                     for (uint32_t i = 0; i < sprites * 16u; i++) {
                         uint32_t sprite = i / 16u, px = i % 4u, py = (i / 4u) % 4u;
@@ -5635,9 +5635,8 @@ static int coherence_run_blend_parity(void) {
                                 parity_src(sprite), parity_bg(idx));
                         break;
                     }
-                    fprintf(stderr, "gpu coherence selftest [blend-parity]: %s blend deviates from ge.c "
-                                    "by %u (bound %u)\n", shader_path ? "shader" : "fixed-function",
-                            max_gs, shader_path ? 0u : (unsigned)PARITY_FF_BOUND);
+                    fprintf(stderr, "gpu coherence selftest [blend-parity]: %s blend differs from ge.c by %u, "
+                                    "ge.c from R6 by %u\n", shader_path ? "shader" : "fixed-function", max_gs, max_sr);
                     ok = 0;
                 }
                 coherence_reset_targets();
@@ -5649,8 +5648,8 @@ static int coherence_run_blend_parity(void) {
     if (!ok) return 0;
     printf("gpu coherence selftest: PASS %-22s combos=%u max_delta_vs_ge_c=0 (shader blend, exact)\n",
            "blend-parity-shader", shader.combos);
-    printf("gpu coherence selftest: PASS %-22s combos=%u max_delta_vs_ge_c=%u (fixed-function, bound %d)\n",
-           "blend-parity-ff", ff.combos, ff.max_gpu_vs_sw, PARITY_FF_BOUND);
+    printf("gpu coherence selftest: PASS %-22s combos=%u max_delta_vs_ge_c=%u (min/max, exact)\n",
+           "blend-parity-ff", ff.combos, ff.max_gpu_vs_sw);
     printf("gpu coherence selftest: INFO r6-reference shader gpu_vs_r6=%u sw_vs_r6=%u "
            "ff gpu_vs_r6=%u sw_vs_r6=%u\n",
            shader.max_gpu_vs_r6, shader.max_sw_vs_r6, ff.max_gpu_vs_r6, ff.max_sw_vs_r6);
@@ -6465,7 +6464,7 @@ static void stp_cell_state(StpList *l, uint32_t cell, uint32_t func, uint32_t op
 }
 
 /* Two sprites overlap in each cell, so a pixel blends at most twice; each fixed-function blend
- * adds at most blend-parity-ff's bound, and the second carries the first's error through a
+ * adds at most PARITY_FF_BOUND, and the second carries the first's error through a
  * destination factor of at most 1. */
 #define STP_FF_BLEND_BOUND (2 * PARITY_FF_BOUND)
 
@@ -6844,7 +6843,7 @@ static int coherence_run_logic_op(void) {
             const uint32_t x = i % FB_W, y = i / FB_W;
             const uint32_t cell = (y - STP_ORIGIN) / STP_PITCH * STP_CELLS_X + (x - STP_ORIGIN) / STP_PITCH;
             /* COPY blended (cell 19, unstenciled) is the blend without a logic op: on an 8888 target
-             * the fixed-function blend within blend-parity-ff's bound, on a 16-bit one the shader
+             * the fixed-function blend within PARITY_FF_BOUND, on a 16-bit one the shader
              * blend's intra-batch hazard on the snapshot path (stencil_reads_own_writes). */
             if (!depth && cell == LOP_COPY_BLENDED && x >= STP_ORIGIN && y >= STP_ORIGIN) { copy_skipped++; continue; }
             if (!d_fmt++)
@@ -17234,7 +17233,7 @@ static int dro_run_both(const DroState *st, uint32_t list, uint8_t *gpu_out, uin
     const unsigned long long f0 = s_replay_stats.fallback_prims, t0 = s_cnt_twin_rmw_ops;
     const unsigned long long z0 = s_cnt_rmw_zruns;
     ge_set_gpu_hooks(&k_hooks);
-    ge_run_list(list, 0);
+    if (ge_run_list(list, 0) != 0) return 0;
     GeGpuFbDescriptor desc = { .addr = DRO_BASE, .format = st->fmt, .stride = 512u,
                                .width = 480, .height = FB_H };
     if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
@@ -17258,10 +17257,10 @@ static int dro_run_both(const DroState *st, uint32_t list, uint8_t *gpu_out, uin
     coherence_reset_targets();
     stp_fill_background(DRO_BASE, st->fmt);
     ge_set_gpu_hooks(NULL);
-    ge_run_list(list, 0);
+    const int done = ge_run_list(list, 0) == 0;
     ge_set_gpu_hooks(&k_hooks);
-    if (sw_z) dro_depth(sw_z);
-    return 1;
+    if (done && sw_z) dro_depth(sw_z);
+    return done;
 }
 
 /* The path the cells expect: the interlock where the device was made for it, host twin or not. */
@@ -20729,8 +20728,8 @@ static void vtc_psp(uint32_t *out) {
     memcpy(out + 64u * 256u, out, 64u * 256u * 4u);
 }
 /* colour-modes (#6099): where a smooth colour is cut (ge_gpu.c psp_exact). A ramp from black to 127 over 256 pixels under a white
- * texture and a texture function that doubles: cut, it has the 128 even greys; not cut, the odd ones between them too. Authentic
- * is cut at every render scale, Enhanced at 1x. */
+ * texture. PSP-GE-EXACT-002 doubled MODULATE gives ((v + 1) * 510) >> 8, or 2v + 1 here.
+ * Authentic cuts at every render scale, Enhanced at 1x. */
 static int coherence_run_colour_modes(void) {
     const char *name = "colour-modes";
     static const float px[4][2] = { { 0, 0 }, { 256, 0 }, { 0, 16 }, { 256, 16 } };
@@ -20769,9 +20768,9 @@ static int coherence_run_colour_modes(void) {
             odd += c & 1u;
         }
         const int smooth = enhanced && s_scale > 1;
-        ok = ok && (smooth ? greys[enhanced] > 200 && odd > 100 : greys[enhanced] <= 128 && greys[enhanced] > 120 && !odd);
+        ok = ok && (smooth ? greys[enhanced] > 200 && odd > 100 : greys[enhanced] == 127 && odd == 256 && !seen[255]);
         if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a doubled ramp in %s at %dx: %d greys, %d pixels of an odd one, want %s\n",
-                         name, enhanced ? "Enhanced" : "Authentic", s_scale, greys[enhanced], odd, smooth ? "a smooth ramp" : "a PSP's even greys");
+                         name, enhanced ? "Enhanced" : "Authentic", s_scale, greys[enhanced], odd, smooth ? "a smooth ramp" : "the 127 odd greys from 1 to 253");
     }
     g_ace_on = ace; s_tmpl_ok = 0;
     coherence_reset_targets();
@@ -22663,25 +22662,8 @@ static const struct {
     {"fog-k1-c", 0x75e634dc776d8575ull},
 };
 
-/* PSP-GE-RASTER-001 (#343) on the Vulkan path at render scale 1. Every cell of the block above
- * runs the probe's own list, vertices, textures and destination pattern through ge.c with the
- * GPU hooks on, and the window read back from the GPU is compared with the digest the PSP-3000
- * gave (s_gr_psp, the table test_ge_raster_cells_match_psp also reads). A cell drawn by the software
- * fallback fails the case, and so does one that leaves its class, so neither a new fallback nor a
- * new divergence can hide:
- *  - drawn on the GPU and equal to the PSP (every cell not named below);
- *  - drawn on the GPU within a bound (k_gr_vk_divergent): the Vulkan blend and texture-function
- *    arithmetic most likely rounds in floating point where the PSP truncates integer products
- *    (not measured), so these may differ by 1 or 2 per channel; each pixel must stay within
- *    GR_VK_DIVERGENT_MAX_DELTA of ge.c's, which equals the PSP's (docs/HARDWARE_ORACLE.md, "GE raster pixel
- *    corpus"). Whether a cell lands on the PSP's value depends on the driver's rounding (lavapipe
- *    draws tf-mod-rgba-1 exact, an RTX 3080 does not), so equal passes too and is counted. */
-static int gr_vk_named(const char *const *names, size_t n, const char *cell) {
-    for (size_t i = 0; i < n; i++)
-        if (strcmp(names[i], cell) == 0) return 1;
-    return 0;
-}
-
+/* PSP-GE-RASTER-001. Both renderers must give the PSP's digest. A fallback
+ * or failed readback cannot stand in for a GPU result. */
 /* The largest difference of one native colour field between two pixels of format psm. */
 static uint32_t gr_vk_channel_delta(uint32_t psm, uint32_t a, uint32_t b) {
     static const uint8_t k_fields[4][4][2] = {
@@ -23505,13 +23487,22 @@ static int coherence_run_clear_masks(void) {
     return ok;
 }
 
-static int coherence_run_psp_raster(void) {
-    if (s_scale != 1) {
-        fprintf(stderr, "gpu coherence selftest [psp-raster]: compares PSP pixels, so it runs only at render "
-                        "scale 1, not %d\n", s_scale);
+/* Repeat b-sa-isa's blend on overlapping sprites. A single pre-draw snapshot
+ * would lose the first blend in the overlap. */
+static int gr_vk_blend_order(void) {
+    static uint8_t pixels[FB_W * FB_H * 4u];
+    const DroState st = { "8888 source alpha", 3u, 0u, 0x32u, 0u, 0u, 0u };
+    DroRun run;
+    unsigned outside, kept;
+    if (!dro_run_both(&st, dro_pair_list(&st), pixels, NULL, NULL, &run) || run.fallbacks ||
+        dro_compare("psp-raster", &st, pixels, (const uint8_t *)SR_HOST(DRO_BASE), &k_dro_overlap, &outside, &kept)) {
+        fprintf(stderr, "psp-raster: overlapping alpha blends differ from ge.c or failed to draw on the GPU\n");
         return 0;
     }
-    enum { GR_VK_DIVERGENT = sizeof(k_gr_vk_divergent) / sizeof(k_gr_vk_divergent[0]) };
+    return 1;
+}
+
+static int coherence_run_psp_raster(void) {
     const uint32_t clut = 0x08618000u;
     uint32_t tex[GR_T_COUNT];
     for (uint32_t t = 0; t < GR_T_COUNT; t++) {
@@ -23520,9 +23511,8 @@ static int coherence_run_psp_raster(void) {
     }
     gr_clut((uint8_t *)SR_HOST(clut));
     GeState saved = *s_ge;
-    unsigned gpu_match = 0, gpu_div = 0, div_exact = 0;
-    uint32_t worst_div = 0;
-    int ok = 1;
+    unsigned checked = 0;
+    int ok = gr_vk_blend_order();
     for (uint32_t k = 0; k < GR_CELL_COUNT; k++) {
         const struct gr_cell *c = &gr_cells[k];
         uint32_t px[GR_N], ref[GR_N];
@@ -23534,71 +23524,45 @@ static int coherence_run_psp_raster(void) {
             ok = 0;
             continue;
         }
-        /* ge.c alone gives the PSP's window (test_ge_raster_cells_match_psp): the reference a
-         * divergent GPU window is measured against, pixel by pixel. */
+        /* A scaled readback can sample off centre. Triangle edges and
+         * stretched texture coordinates can change inside a guest pixel. */
+        if (s_scale != 1 && (c->kind == GR_K_TRI || c->kind == GR_K_XTRI || c->kind == GR_K_WRAP)) continue;
+        checked++;
         if (!gr_vk_draw(c, 0, tex, clut, ref, &ref_fell, &ref_sync) ||
             !gr_vk_draw(c, 1, tex, clut, px, &fell, &sync)) {
             fprintf(stderr, "gpu coherence selftest [psp-raster/%s]: the list did not reach its END\n", c->name);
             ok = 0;
             continue;
         }
-        const int want_div = gr_vk_named(k_gr_vk_divergent, GR_VK_DIVERGENT, c->name);
         const int ref_ok = gr_digest(ref) == s_gr_psp[k].psp;
         const int matches = gr_digest(px) == s_gr_psp[k].psp;
-        /* Drawn on the GPU: no primitive fell back and the GPU target was read back. Drawn by the
-         * software fallback: some primitive fell back and the readback did not fail. Anything else
-         * (a failed readback, or nothing drawn at all) is neither and fails. */
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
-        const int on_sw = fell > 0u && sync != GEGPU_SYNC_FAILED;
+        if (ref_ok && on_gpu && matches) continue;
         uint32_t delta = 0;
         for (uint32_t i = 0; i < GR_N; i++) {
             const uint32_t d = gr_vk_channel_delta(c->psm, px[i], ref[i]);
             if (d > delta) delta = d;
         }
-        const char *got = on_gpu ? (matches ? "GPU, equal to the PSP" : "GPU, not equal to the PSP")
-                        : on_sw ? (matches ? "software fallback, equal to the PSP"
-                                           : "software fallback, not equal to the PSP")
-                        : "neither drawn on the GPU nor by the fallback";
-        int pass;
-        if (!ref_ok) pass = 0;
-        else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;   /* equal included */
-        else pass = on_gpu && matches;
-        if (on_gpu && !matches) {
-            gpu_div++;
-            if (delta > worst_div) worst_div = delta;
-        } else if (on_gpu) {
-            gpu_match++;
-            if (want_div) div_exact++;
-        }
-        if (pass) continue;
         ok = 0;
-        fprintf(stderr, "gpu coherence selftest [psp-raster/%s]: %s (fell %llu, sync %d), expected %s; "
+        fprintf(stderr, "gpu coherence selftest [psp-raster/%s]: %dx (fell %llu, sync %d), expected GPU, equal to the PSP; "
                 "largest field difference from ge.c %u; ge.c %s the PSP; gpu=0x%016llx psp=0x%016llx",
-                c->name, got, fell, sync,
-                want_div ? "GPU, within 2 per field of ge.c (which equals the PSP)" : "GPU, equal to the PSP",
+                c->name, s_scale, fell, sync,
                 (unsigned)delta, ref_ok ? "equals" : "does not equal",
                 (unsigned long long)gr_digest(px), (unsigned long long)s_gr_psp[k].psp);
         for (uint32_t i = 0; i < GR_N; i++)
             fprintf(stderr, "%s%08x", i % GR_WW ? " " : "\n  ", (unsigned)px[i]);
         fprintf(stderr, "\n");
     }
-    for (size_t n = 0; n < GR_VK_DIVERGENT; n++) {
-        const char *name = k_gr_vk_divergent[n];
-        uint32_t k = 0;
-        while (k < GR_CELL_COUNT && strcmp(gr_cells[k].name, name) != 0) k++;
-        if (k == GR_CELL_COUNT) {
-            fprintf(stderr, "gpu coherence selftest [psp-raster/%s]: no such cell\n", name);
-            ok = 0;
-        }
-    }
     *s_ge = saved;
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
+    if (checked != (s_scale == 1 ? GR_CELL_COUNT : 172u)) {
+        fprintf(stderr, "psp-raster: unexpected cell count %u at %dx\n", checked, s_scale);
+        ok = 0;
+    }
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s PSP-GE-RASTER-001 at 1x: %u cells drawn on the GPU "
-               "equal the PSP (%u of them pinned as rounding cells, exact on this driver), %u differ as "
-               "pinned (at most %u per field), none drawn by the software fallback (%u cells)\n",
-               "psp-raster", gpu_match, div_exact, gpu_div, (unsigned)worst_div, (unsigned)GR_CELL_COUNT);
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-RASTER-001 at %dx: %u GPU windows equal the PSP\n",
+               "psp-raster", s_scale, checked);
     return ok;
 }
 
@@ -23846,8 +23810,7 @@ static int coherence_run_corner_grid(void) {
 
 /* The measured DXT windows of PSP-GE-FAMILY-001 (#5608; hle_thread_selftest.c s_dxt_psp has the same
  * rows for ge.c alone): generated blocks drawn 1:1, or over white with blend factors FIX 0 and
- * source alpha, which shows the alpha. ge.c gives the PSP's window; the GPU gives it too, or for
- * the blended rows stays within the raster cells' rounding. */
+ * source alpha, which shows the alpha. Both renderers must give the PSP's window. */
 static uint8_t dxt_byte(uint32_t seed, uint32_t i) {
     uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
     x ^= x >> 15;
@@ -23875,11 +23838,6 @@ static int coherence_run_psp_dxt(void) {
         {"al-dxt5-a", 11u, 0u, 10u, 1u, 0x0eeb6795f3aaa03aull},
         {"al-dxt5-b", 11u, 64u, 10u, 1u, 0x24276e2096927959ull},
     };
-    if (s_scale != 1) {
-        fprintf(stderr, "gpu coherence selftest [psp-dxt]: compares PSP pixels, so it runs only at render "
-                        "scale 1, not %d\n", s_scale);
-        return 0;
-    }
     const uint32_t blocks = 0x08610000u;
     uint32_t tex[GR_T_COUNT];
     for (uint32_t t = 0; t < GR_T_COUNT; t++) tex[t] = blocks;
@@ -23888,7 +23846,7 @@ static int coherence_run_psp_dxt(void) {
     for (size_t k = 0; k < sizeof(k_rows) / sizeof(k_rows[0]); k++) {
         struct gr_cell c = {.name = k_rows[k].name, .kind = GR_K_SPRITE, .psm = 3u, .tex = GR_T_8888,
                             .dst = GR_D_WHITE};
-        uint32_t px[GR_N], ref[GR_N], delta = 0;
+        uint32_t px[GR_N] = {0}, ref[GR_N] = {0}, delta = 0;
         unsigned long long fell = 0, ref_fell = 0;
         int sync = 0, ref_sync = 0;
         c.w[0] = 0xc3000000u | k_rows[k].format;
@@ -23910,9 +23868,8 @@ static int coherence_run_psp_dxt(void) {
             const uint32_t d = gr_vk_channel_delta(3u, px[i], ref[i]);
             if (d > delta) delta = d;
         }
-        const int in_near = gr_vk_named(k_dxt_vk_near, sizeof(k_dxt_vk_near) / sizeof(k_dxt_vk_near[0]), c.name);
         const int pass = done && sync == GEGPU_SYNC_OK && fell == 0u && gr_digest(ref) == k_rows[k].psp &&
-                         in_near == k_rows[k].alpha && delta <= (in_near ? GR_VK_DIVERGENT_MAX_DELTA : 0u);
+                         gr_digest(px) == k_rows[k].psp && delta == 0;
         if (pass) continue;
         ok = 0;
         fprintf(stderr, "gpu coherence selftest [psp-dxt/%s]: %s, fell %llu, sync %d, ge.c 0x%016llx, GPU "
@@ -23925,9 +23882,8 @@ static int coherence_run_psp_dxt(void) {
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP's in ge.c; the GPU's do too, "
-               "the blended ones within the raster cells' rounding\n",
-               "psp-dxt", (unsigned)(sizeof(k_rows) / sizeof(k_rows[0])));
+        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP on both renderers at %dx\n",
+               "psp-dxt", (unsigned)(sizeof(k_rows) / sizeof(k_rows[0])), s_scale);
     return ok;
 }
 
@@ -23962,9 +23918,8 @@ static int coherence_run_psp_textures(void) {
  *
  * Both blocks and both digest tables are hle_thread_selftest.c's, which carries them from the probe
  * (tools/test_psp_oracle.py compares the copies). Every cell runs through ge.c with the Vulkan hooks at
- * render scale 1 and once more without them. Without them each equals the PSP. With them each is drawn on the
- * GPU and equals the PSP, or a PSP draws nothing and neither do they, but for the cells of k_gf_vk_near, which
- * are within GR_VK_DIVERGENT_MAX_DELTA per colour field. */
+ * render scale 1 and once more without them. Both must match the PSP, including empty windows.
+ * Only the moved region starts use the software fallback (#5717). */
 /* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ====
  * This block is carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (the PSP
  * side, CASE=ge-family) and tests/native/hle_thread_selftest.c (the software GE side);
@@ -25138,6 +25093,79 @@ static int dc_sprite_fraction(void) {
     return t.failed == 0;
 }
 
+/* pspautotests c7536502, gpu/primitives/indices.expected.bmp. CRC32 of
+ * RGB in seven 50x50 tiles from (5,5), left to right, top row first. */
+static int dc_index_picture(int gpu) {
+    static const uint32_t psp[] = { 0xdbc82cda, 0x02229025, 0x3ec4b3cc, 0x12311340,
+                                    0x2eb1d6ef, 0xf73d8c56, 0x85fb9177 };
+    static const uint32_t colours[] = { 0xff0000ff, 0xff00ff00, 0xffff0000,
+                                        0xff00ffff, 0xffff00ff, 0xffffff00 };
+    static const uint8_t order[] = { 0, 1, 2, 3, 1, 2, 0, 3 };
+    DcTest t = {0};
+    dc_begin(&t, "primitives/indices", 0, 0, 240, -136, -32767.5f, 32767.5f, 0);
+    for (unsigned i = 0; i < 8; i++) {
+        MEM_W8(DC_INDEX + i, order[i]);
+        MEM_W16(DC_INDEX + 8 + 2*i, order[i]);
+        MEM_W32(DC_INDEX + 24 + 4*i, order[i]);
+    }
+    DcShort *v = (DcShort *)SR_HOST(DC_V);
+    for (int i = 0; i < 6; i++) {
+        int x = 10 + 50*i;
+        for (int j = 0; j < 4; j++)
+            v[4*i+j] = (DcShort){colours[i], x + (j == 1 || j == 2 ? 40 : 0), j < 2 ? 10 : 50, 0, 0};
+    }
+    /* Lines with 8, 16 and 32-bit indices, then a line continued after one vertex. */
+    for (unsigned i = 0; i < 4; i++) {
+        dc_word(&t, 2, DC_INDEX + (i == 1 ? 8 : i == 2 ? 24 : 0));
+        dc_prim(&t, 0x80091c + (i % 3) * 0x800, DC_V + 4*i*sizeof *v, 1, i == 3 ? 1 : 8);
+    }
+    dc_word(&t, 2, DC_INDEX + 1);
+    dc_word(&t, 4, 0x70007);
+    /* Index 255 is unsigned. Then reuse the vertex base and let the index pointer advance. */
+    memset(v + 24, 0, 257 * sizeof *v);
+    v[24] = v[17];
+    v[25] = v[16];
+    v[280] = v[19];
+    MEM_W16(DC_INDEX + 56, 0xff00);
+    dc_word(&t, 2, DC_INDEX + 56);
+    dc_prim(&t, 0x80091c, DC_V + 25*sizeof *v, 1, 2);
+    dc_word(&t, 2, DC_INDEX);
+    dc_prim(&t, 0x80091c, DC_V + 20*sizeof *v, 1, 2);
+    dc_word(&t, 2, DC_INDEX + 2);
+    for (int i = 0; i < 3; i++) dc_word(&t, 4, 0x10002);
+    /* Continue across a change of both vertex format and index width. */
+    v[284] = (DcShort){0xffffffff, 310, 10, 0, 0};
+    for (int i = 285; i < 288; i++) v[i] = (DcShort){0xff0000ff, 320, 20, 0, 0};
+    const DcVertex last[] = { {0xff0000ff,320,20,0}, {0xffffffff,350,10,0},
+                              {0xff777777,350,50,0}, {0xff777777,310,50,0} };
+    memcpy(v + 288, last, sizeof last);
+    dc_word(&t, 2, DC_INDEX);
+    dc_prim(&t, 0x80091c, DC_V + 284*sizeof *v, 1, 1);
+    dc_word(&t, 2, DC_INDEX + 10);
+    dc_prim(&t, 0x80119c, DC_V + 288*sizeof *v, 7, 2);
+    dc_word(&t, 2, DC_INDEX + 36);
+    dc_prim(&t, 0x80199c, DC_V + 288*sizeof *v, 7, 1);
+    dc_word(&t, 0x0f, 0);
+    dc_word(&t, 0x0c, 0);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    const int done = gpu ? dc_submit(DC_LIST, 0) : ge_run_list(DC_LIST, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    if (!done) {
+        fprintf(stderr, "primitives/indices: list or readback failed\n");
+        return 0;
+    }
+    for (t.cell = 0; t.cell < 7; t.cell++) {
+        uint32_t crc = ~0u;
+        for (int y = 5; y < 55; y++)
+            for (int x = 5; x < 55; x++) {
+                crc = pr_crc(crc, SR_HOST(DC_FB + 4*(512*y + 50*t.cell + x)), 3);
+            }
+        dc_check(&t, ~crc, psp[t.cell]);
+    }
+    printf("primitives/indices: %s, %d tiles, %d failures\n", gpu ? "Vulkan" : "ge.c", t.checked, t.failed);
+    return !t.failed;
+}
+
 static int coherence_run_psp_depth_clip(void) {
     if (s_scale != 1 || s_depth32) {
         fprintf(stderr, "psp-depth-clip needs scale 1 and 16-bit depth\n");
@@ -25146,6 +25174,8 @@ static int coherence_run_psp_depth_clip(void) {
     const GeState saved = *s_ge;
     ge_set_gpu_hooks(&k_hooks);
     int ok = dc_recordings();
+    if (!dc_index_picture(0)) ok = 0;
+    if (!dc_index_picture(1)) ok = 0;
     if (!dc_sprite_fraction()) ok = 0;
     coherence_reset_depths();
     *s_ge = saved;
@@ -25153,7 +25183,6 @@ static int coherence_run_psp_depth_clip(void) {
 }
 
 static int coherence_run_psp_family(void) {
-    enum { GF_VK_NEAR = sizeof(k_gf_vk_near) / sizeof(k_gf_vk_near[0]) };
     static uint32_t px[GF_STRIDE * GF_ROWS], ref[GF_STRIDE * GF_ROWS];
     if (s_scale != 1) {
         fprintf(stderr, "gpu coherence selftest [psp-family]: compares PSP pixels, so it runs only at render "
@@ -25161,7 +25190,7 @@ static int coherence_run_psp_family(void) {
         return 0;
     }
     GeState saved = *s_ge;
-    unsigned equal = 0, close = 0, empty = 0, soft = 0;
+    unsigned equal = 0, empty = 0, soft = 0;
     int ok = 1;
     for (uint32_t k = 0; k < GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT; k++) {
         const struct gf_cell *c = k < GF_CELL_COUNT ? &gf_cells[k] : NULL;
@@ -25196,30 +25225,25 @@ static int coherence_run_psp_family(void) {
         const int moved = start >> 24 == 0x15u && (start & 0xFFFFFu) != 0u;   /* ge.c's (#5717) */
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         const int nothing = sync == GEGPU_SYNC_NO_TARGET && fell == 0u && lit == 0u;
-        const int in_near = gr_vk_named(k_gf_vk_near, GF_VK_NEAR, name);
-        int pass;
-        if (in_near) pass = on_gpu && ref_ok && delta <= GR_VK_DIVERGENT_MAX_DELTA;
-        else pass = (moved ? fell != 0u : on_gpu || nothing) && ref_ok && matches;
+        const int pass = (moved ? fell != 0u : on_gpu || nothing) && ref_ok && matches;
         if (moved) soft++;
         else if (nothing) empty++;
         else if (matches) equal++;
-        else close++;
         if (done && pass) continue;
         ok = 0;
         fprintf(stderr, "gpu coherence selftest [psp-family/%s]: %s (fell %llu, sync %d); the PSP's result: "
-                        "ge.c %s, this draw %s; largest field difference between the two %u; listed as %s\n",
+                        "ge.c %s, this draw %s; largest field difference between the two %u\n",
                 name, !done ? "the list did not reach its END" : on_gpu ? "drawn on the GPU" :
                 fell ? "drawn by the software fallback" : "nothing drawn",
-                fell, sync, ref_ok ? "equal" : "not equal", matches ? "equal" : "not equal", (unsigned)delta,
-                in_near ? "near" : "equal to the PSP");
+                fell, sync, ref_ok ? "equal" : "not equal", matches ? "equal" : "not equal", (unsigned)delta);
     }
     *s_ge = saved;
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-001 to -003 at 1x: %u cells drawn on the GPU "
-               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP, and ge.c draws %u with a "
-               "region start as the PSP does (%u cells)\n", "psp-family", equal, close, GR_VK_DIVERGENT_MAX_DELTA,
+               "equal the PSP, %u draw nothing, as on the PSP, and ge.c draws %u with a "
+               "region start as the PSP does (%u cells)\n", "psp-family", equal,
                empty, soft, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
     return ok;
 }
@@ -28134,6 +28158,12 @@ static uint32_t coherence_batch_state_list(uint32_t fba, int blend_pair) {
     sb_emit(&l, 0xD5, ((FB_H - 1u) << 10) | (FB_W - 1u));
     sb_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23)); /* 8888 colour, float position */
     if (blend_pair) {
+        if (blend_pair == 2) {
+            /* ALWAYS, KEEP: this blend uses the pipeline's dynamic constants. */
+            sb_emit(&l, 0x24, 1u);
+            sb_emit(&l, 0xDC, 1u);
+            sb_emit(&l, 0xDD, 0u);
+        }
         sb_emit(&l, 0x21, 1u);
         sb_emit(&l, 0xDF, 10u); /* FIXA * src + SRC * dst over a zero target: the constant is the pixel */
         sb_emit(&l, 0xE0, 0x204060u);
@@ -28141,6 +28171,7 @@ static uint32_t coherence_batch_state_list(uint32_t fba, int blend_pair) {
         sb_emit(&l, 0xE0, 0xD0A050u);
         sb_sprite(&l, 0, 88.0f, 36.0f, 0.0f, 0.0f, 24.0f, 0xFFFFFFFFu);
         sb_emit(&l, 0x21, 0u);
+        if (blend_pair == 2) sb_emit(&l, 0x24, 0u);
     } else {
         /* The Z-test toggle changes only the pipeline key. All five batches keep the same
          * set-0 descriptor, scissor and blend constants, and all fragments pass. */
@@ -28203,7 +28234,7 @@ static int coherence_run_record_range_state_counts(void) {
     return ok;
 }
 
-static int coherence_run_batch_blend_change(void) {
+static int coherence_run_batch_blend_change(int pair) {
     enum { FBA = 0x00000000u };
     const uint32_t base = 0x04000000u | FBA;
     const int saved_twin = s_twin;
@@ -28217,7 +28248,7 @@ static int coherence_run_batch_blend_change(void) {
     gegpu_replay_stats_get(&before);
     s_selftest_record_commands = (GegpuSelftestRecordCommands){0};
     ge_set_gpu_hooks(&k_hooks);
-    int ok = ge_run_list(coherence_batch_state_list(FBA, 1), 0) == 0;
+    int ok = ge_run_list(coherence_batch_state_list(FBA, pair), 0) == 0;
     ge_set_gpu_hooks(&k_hooks);
     if (s_nbatch) ok = submit_pending() && ok;
     GeGpuFbDescriptor desc = { base, 3u, 512u, FB_W, FB_H };
@@ -28225,13 +28256,14 @@ static int coherence_run_batch_blend_change(void) {
     gegpu_replay_stats_get(&after);
     const unsigned long long recorded_batches = after.batches - before.batches;
     const unsigned blend_commands = s_selftest_record_commands.blend_constants;
+    const unsigned expected = pair == 2 ? 2u : 1u;
     const int command_counts_ok = recorded_batches == 2u &&
                                   s_selftest_record_commands.render_pass_begins == 1u &&
-                                  blend_commands == 2u;
+                                  blend_commands == expected;
     if (!command_counts_ok) {
         fprintf(stderr, "gpu coherence selftest [batch-blend-change]: production range recorded %llu batches in %u "
-                        "pass(es) with %u blend-constant commands (want 2 in 1 pass, 2 commands)\n",
-                recorded_batches, s_selftest_record_commands.render_pass_begins, blend_commands);
+                        "pass(es) with %u blend-constant commands (want 2 in 1 pass, %u commands)\n",
+                recorded_batches, s_selftest_record_commands.render_pass_begins, blend_commands, expected);
     }
     for (uint32_t y = 0; ok && y < BATCH_STATE_ROWS; y++)
         memcpy(gpu + (size_t)y * FB_W, (uint32_t *)SR_HOST(base) + (size_t)y * 512u,
@@ -28240,7 +28272,7 @@ static int coherence_run_batch_blend_change(void) {
     coherence_reset_targets();
     coherence_batch_state_fill(FBA);
     ge_set_gpu_hooks(NULL);
-    ok = (ge_run_list(coherence_batch_state_list(FBA, 1), 0) == 0) && ok;
+    ok = (ge_run_list(coherence_batch_state_list(FBA, pair), 0) == 0) && ok;
     ge_set_gpu_hooks(&k_hooks);
     for (uint32_t y = 0; ok && y < BATCH_STATE_ROWS; y++) {
         const uint32_t *ref = (const uint32_t *)SR_HOST(base) + (size_t)y * 512u;
@@ -28257,7 +28289,7 @@ static int coherence_run_batch_blend_change(void) {
     coherence_reset_targets();
     s_twin = saved_twin;
     free(gpu);
-    if (ok) puts("gpu coherence selftest: PASS two same-pass FIXA batches match ge.c");
+    if (ok && command_counts_ok) puts("gpu coherence selftest: PASS two same-pass FIXA batches match ge.c");
     return ok && command_counts_ok;
 }
 
@@ -28311,7 +28343,7 @@ static int coherence_run_batch_state_elision(void) {
         return 0;
     }
     if (!coherence_run_record_range_state_counts()) return 0;
-    if (!coherence_run_batch_blend_change()) return 0;
+    if (!coherence_run_batch_blend_change(1) || !coherence_run_batch_blend_change(2)) return 0;
     puts("gpu coherence selftest: PASS batch-state helper invariants and production-path cases");
     return 1;
 }
@@ -32867,6 +32899,7 @@ static int coherence_selftest_cases(void) {
      * lands on other device pixels at a higher scale). Any other value fails. */
     const char *only = getenv("SR_GPU_COHERENCE_CASE");
     if (only && *only) {
+        if (strcmp(only, "blend-parity") == 0) return coherence_run_blend_parity();
         if (strcmp(only, "batch-state-elision") == 0) return coherence_run_batch_state_elision();
         if (strcmp(only, "scaled-upload") == 0) return coherence_run_scaled_upload();
         if (strcmp(only, "mip-lod") == 0) return coherence_run_mip_lod();

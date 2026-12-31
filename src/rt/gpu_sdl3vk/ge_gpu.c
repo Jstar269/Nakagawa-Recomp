@@ -55,8 +55,9 @@
  *    identical to ge.c pack_fb/unpack_color) and applies the GE's 4x4 ordered dither,
  *    so the RGBA8 target image round-trips guest VRAM bit-exactly — no color or
  *    depth drift across consecutive frames.
- *  - Blending: simple states map to Vulkan fixed function (min/max are exact because
- *    both the PSP and Vulkan ignore the factors). Everything fixed function cannot
+ *  - Blending: min/max map exactly to Vulkan because both ignore the factors.
+ *    Ordinary 8888 sums and differences cut each product in the shader. They split
+ *    overlapping primitives on the snapshot path. Everything fixed function cannot
  *    express — every doubled alpha factor, absdiff, equations 6 and 7, two distinct FIX
  *    constants, and any blend onto a 16-bit target
  *    (the hardware quantizes/dithers the blend RESULT on store) — runs as SHADER
@@ -91,8 +92,8 @@
  *    An 8888 state whose test always passes and whose stored stencil is the old one or a
  *    constant (stencil_fixed_alpha) reads no destination: the colour mask keeps the
  *    stencil, the shader writes the constant as alpha, or, blended, the alpha blend factors
- *    store 0, with no snapshot; a blended colour is then the fixed-function blend's, within
- *    blend-parity-ff's bound of ge.c, as for a draw without the stencil test.
+ *    store 0, with no snapshot. The pipeline can round a blended colour up to two
+ *    steps away from ge.c per channel.
  *  - Write masks: a channel whose native bits are all masked or all written maps to the
  *    colour write mask. Any other mask (and in clear mode an alpha mask that is not) is merged
  *    per bit in psp.frag from the destination it reads (BL_WMASK, #3294).
@@ -321,6 +322,7 @@ typedef struct {
     /* 1: a write-once stencil state (stencil_write_once). Primitives that overlap share the batch,
      * and the snapshot path draws its triangles last to first (submit_range). */
     uint8_t once;
+    uint8_t ordered_blend;  /* keep primitive order when moving a pipeline blend into the shader */
     /* 1: primitives whose boxes meet, or the triangles of one T&L primitive, share this stencil batch
      * that reads its own writes, because the interlock orders its fragments (interlock_orders). Its
      * op must take the interlock (submit_list). */
@@ -10201,8 +10203,7 @@ static int blend_needs_shader(uint32_t sfp, uint32_t dfp, uint32_t eq, uint32_t 
  *    the shader stores it as its alpha (F_SALPHA). Blended, the alpha blend factors ZERO and
  *    ZERO store 0 (PipeKey.azero), while the colour factors still read the source alpha; no
  *    blend factor stores another constant, so those keep the shader.
- * The colour is what the same draw without the stencil test gives: the source colour, or the
- * fixed-function blend, which is within blend-parity-ff's bound of ge.c. A blend that needs
+ * This path can use the pipeline blend, within two steps of ge.c per channel. A blend that needs
  * the shader, dither, the stencil-reading ops (INVERT, INCR, DECR), a test that compares, a
  * partial alpha mask and a 16-bit target keep the shader's stencil (SFIX_NONE), which reads a
  * destination snapshot and splits overlapping primitives. In a title that tags its blended
@@ -11007,8 +11008,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (g->stencil_enable && stencil_fixed_alpha(g) != SFIX_KEEP) k->cmask |= VK_COLOR_COMPONENT_A_BIT;
     }
     /* A stencil state that cannot read the destination (stencil_fixed_alpha) needs no shader
-     * stencil test: the colour takes the path of a draw without the stencil test (blended, the
-     * fixed-function blend, within blend-parity-ff's bound of ge.c), and the stored stencil is
+     * stencil test. The pipeline can blend the colour, and the stored stencil is
      * the write mask above, F_SALPHA's value or, blended, PipeKey.azero's 0. */
     const int sfix = !clear && g->stencil_enable ? stencil_fixed_alpha(g) : SFIX_NONE;
     const int stencil = !clear && g->stencil_enable && sfix == SFIX_NONE;
@@ -11016,7 +11016,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
      * blends there too. */
     const int logic = ge_logic_active(g);
 
-    /* blending: fixed-function VK when it maps exactly, shader blend otherwise */
+    /* Blending: prefer the integer products for add and subtract. */
     int shblend = 0;
     b->bconst[3] = 1.0f;
     if (!clear && g->blend_enable) {
@@ -11034,6 +11034,13 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
 #endif
                   wmask ||
                   blend_needs_shader(sfp, dfp, eq, g->blend_fixa, g->blend_fixb);
+        /* PSP-GE-EXACT-001 cuts both products before add or subtract. Keep the
+         * fixed stencil path above and preserve primitive order for the blends
+         * that move from the pipeline to the shader. */
+        if (!shblend && sfix == SFIX_NONE && eq <= 2u) {
+            b->ordered_blend = 1;
+            shblend = 1;
+        }
         if (shblend) {
             if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_STATE, 1);
             if ((g->fbfmt & 3) != 3) {
@@ -11586,8 +11593,8 @@ static int state_get(int persp, int sprite, const TexPrim *prim, Batch *out) {
  * does when it blends (the shader blends every stencil state), or when the stencil it
  * stores depends on the old one through the test or the op. Only the ops that can run
  * count: the stencil-fail op unless the test always passes, the depth-fail op only under
- * the depth test, and the depth-pass op unless the test never passes. Non-stencil shader
- * blending keeps its documented intra-batch hazard (header). A logic-op state that reads the
+ * the depth test, and the depth-pass op unless the test never passes. Ordered blends
+ * need the same split without stencil. A logic-op state that reads the
  * destination, through its operation or its blend, reads its own writes too (#3285): its primitives
  * split where they meet on the snapshot path, as a stencil state's do, so each one's operation sees
  * the pixels the one before it stored, as in ge.c. So does a blended state with a partial write
@@ -11599,6 +11606,8 @@ static int stencil_reads_own_writes(const Batch *b) {
 #if SR_GPU_LOGIC_MUTANT != 1
     if (((uint32_t)b->pc.bl[0] & BL_LOGIC) && batch_reads_dst(b)) return 1;
 #endif
+    /* A later add or subtract must see the previous primitive's result. */
+    if (b->ordered_blend) return 1;
     if (!(flags & F_STENCIL)) return 0;
     if (flags & F_SHBLEND) return 1;
     const uint32_t func = (uint32_t)b->pc.bl[2] & 7u, ops = (uint32_t)b->pc.bl[3];
@@ -15573,7 +15582,7 @@ enum { START_W = 16, START_H = 4, START_ROWS = START_H * START_CELLS, START_PX =
 #define START_STEST (7u | (0x80u << 8) | (0xFFu << 16))      /* reference 0x80 GEQUAL the stencil */
 #define START_SOP   (3u << 16)                               /* keep on a fail, invert on a pass */
 #define START_Z     32768.0f
-#define START_BLEND_BOUND 2   /* fixed-function blending rounds, ge.c truncates: blend-parity-ff's bound */
+#define START_BLEND_BOUND 2   /* fixed-function blending rounds, ge.c truncates */
 static const char *const k_start_names[START_CELLS] = {
     "texture", "dither", "alpha test", "depth test", "blend", "stencil test"
 };
