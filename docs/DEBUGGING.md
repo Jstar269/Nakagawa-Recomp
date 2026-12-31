@@ -159,9 +159,18 @@ For a game-free comparison on Linux, run
 Pick an available core. Each round times 40 runs of 160 small draws with matrix uploads,
 skinning, lighting and clipping. A triangle hook takes the result before rasterization.
 `ns` covers all 6,400 draws. Compare medians for each row spacing (`stride` in vertices)
-on the same core. The 256-wide case tests cache conflicts. The selftest checks that each
-indexed corner needs one transform per draw and that both layouts give the same colour
-and depth. The benchmark allows at most 200 list checks per 160 draws on average.
+on the same core. The 256 and 272 layouts test cache conflicts. Each row shows the colour
+and depth hash of an untimed software draw of the same list. The selftest compares the
+buffers and allows one transform per distinct indexed corner. The benchmark allows at
+most 200 list checks per 160 draws on average. For a title run, add `SR_GPU_STATS=1`
+to the profile above and compare the same frames, separating readback waits from CPU work.
+
+Use `--2d 10` in place of `--frontend 10` for 40 software draws per round. Cases 0 to 4
+draw a CLUT4 sprite, a swizzled CLUT8 triangle, a masked clear, a movie strip and a
+CLUT4 sprite at texel centres. Compare hashes before comparing times. The selftest
+also compares pixels and counters with the shortcuts off. The sampler checks the RAM
+span once per large draw. Direct writes need linear VRAM and step aside for watches,
+capture, statistics and the colour twin. No draw result is saved across frames.
 
 `ge_cpu_profile_validate()` checks a `ge_cpu_profile_get()` snapshot against the relations the GE's
 own counting code establishes: sub-phase time inside list time, phase calls against their
