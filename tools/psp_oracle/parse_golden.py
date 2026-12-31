@@ -5477,10 +5477,20 @@ def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> Sequen
     return sequence
 
 
-# Every probe of CAMPAIGN_PROBE_CASES writes its result and out words with 0x%08x. A shorter word lost
-# digits on its way here and would read as another, smaller number (#6273). protocol._HEX_RE stays
-# wider: other probes write fields of their own in other widths.
+# probe.c writes 0x%08x. Only two campaign readers keep protocol._HEX_RE's 1 to 16 digits
+# for older fixtures: the DMA size matrix compares unpadded sizes and counters numerically,
+# and model-profile reads a short model ordinal and clock alongside the firmware word.
 _CAMPAIGN_WORD_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+
+
+def validate_campaign_words(records: Iterable[TestResult]) -> None:
+    """A truncated word would silently read as a smaller number (#6273)."""
+    for record in records:
+        for name, value in record.values:
+            if (name == "result" or name.startswith("out")) and not _CAMPAIGN_WORD_HEX_RE.fullmatch(value):
+                raise ProtocolError(
+                    f"{record.test_id}: {record.case_id} {name}={value!r} must have 8 hex digits"
+                )
 
 
 def parse_campaign_probe_output(
@@ -5494,12 +5504,7 @@ def parse_campaign_probe_output(
         raise ProtocolError(f"unknown campaign probe {campaign_case!r}") from exc
     sequence = parse_sequence(text, spec, require_complete=require_complete)
     _validate_scalar_shape(sequence, counts)
-    for record in sequence.results.values():
-        for name, value in record.values:
-            if (name == "result" or name.startswith("out")) and not _CAMPAIGN_WORD_HEX_RE.fullmatch(value):
-                raise ProtocolError(
-                    f"{spec.test_id}: {record.case_id} {name}={value!r} must have 8 hex digits"
-                )
+    validate_campaign_words(sequence.results.values())
     if campaign_case == GE_SOLID_TRIANGLE_CASE and require_complete:
         ge_solid_triangle_readback(sequence)
     if campaign_case == "rtc-zero" and sequence.terminal_present:

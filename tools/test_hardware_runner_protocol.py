@@ -657,7 +657,7 @@ class SimulatedPsplinkTransport:
             if case_id == "transport-write":
                 result_record = (
                     "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-TRANSPORT-001 "
-                    "case_id=host0-write-readback status=PASS result=0x0\n"
+                    "case_id=host0-write-readback status=PASS result=0x00000000\n"
                 )
             elif case_id == "model-profile":
                 result_record = (
@@ -5053,7 +5053,7 @@ class ConsoleCaptureRegressionTests(unittest.TestCase):
     def test_every_queued_case_returns_the_typed_record_view(self):
         stream = CAMPAIGN_META + (
             "NAKAGAWA_PSP_TEST schema=1 test_id=SYNTHETIC case_id=row "
-            "status=PASS result=0x0\n"
+            "status=PASS result=0x00000000\n"
         )
         for case_id in CAMPAIGN_QUEUE_CASES:
             with self.subTest(case_id=case_id):

@@ -1700,6 +1700,21 @@ def stop_between(self, target):
     return move(self, target)
 
 
+if role == "copying":
+    copy = stage_runtime_dlls.shutil.copyfile
+
+    def hold_copy(source, destination):
+        if Path(destination).name == "SDL3_ttf.dll":
+            with Path(destination).open("wb") as out:
+                out.write(b"MZ")
+                out.flush()
+                mark("between")
+                wait_for(["second-waits", "second-ended"], 120)
+                if Path(destination).stat().st_size != 2:
+                    raise RuntimeError("the other step overwrote the open DLL")
+        return copy(source, destination)
+
+    stage_runtime_dlls.shutil.copyfile = hold_copy
 if role in ("first", "killed"):
     Path.rename = stop_between
 if role == "second":
@@ -1799,6 +1814,27 @@ class TwoStagingStepsTests(unittest.TestCase):
                 self._ends_well(first, "the first step")
                 self._ends_well(second, "the second step")
                 self.assertEqual(self._tree(package), alone)
+
+    def test_a_second_step_waits_for_the_open_dll(self) -> None:
+        package = self._folder("shared")
+        marks = self.tmp / "marks"
+        first = self._start(package, marks, "copying")
+        self._wait_for(marks / "between", first)
+        second = self._start(package, marks, "second")
+        self._ends_well(first, "the DLL copy")
+        self._ends_well(second, "the waiting step")
+        self.assertEqual(self._tree(package), self._alone())
+
+    def test_an_unfinished_neighbour_names_the_possible_writer(self) -> None:
+        package = self.tmp / "package"
+        package.mkdir()
+        (self.dlls / "bin").mkdir()
+        with (package / "nakagawa_player_ui_test.exe").open("wb") as out:
+            out.write(b"MZ")
+            out.flush()
+            with self.assertRaisesRegex(package_notices.PackageRouteError,
+                                        r"nakagawa_player_ui_test.exe.*another build"):
+                package_notices.generate_package_notices(package, toolchain_root=self.dlls)
 
     def test_a_killed_step_blocks_no_other(self) -> None:
         alone = self._alone()

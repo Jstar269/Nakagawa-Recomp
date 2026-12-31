@@ -443,6 +443,17 @@ def stage_runtime_dlls(
     executable and DLL then in ``target_dir``.
     """
     target_dir.mkdir(parents=True, exist_ok=True)
+    with package_notices._sole_writer(target_dir.resolve()):
+        return _stage_locked(target_dir, roots, search_dirs, env, imports_of, is_system, notices,
+                             repo_root, toolchain_root, include_ui_fonts, refresh, runtime_manifest)
+
+
+def _stage_locked(
+    target_dir: Path, roots: Sequence[str] | None, search_dirs: Sequence[Path] | None,
+    env: Mapping[str, str] | None, imports_of: Callable[[Path], list[str]],
+    is_system: Callable[[str], bool], notices: bool, repo_root: Path, toolchain_root: Path | None,
+    include_ui_fonts: bool, refresh: bool, runtime_manifest: bool,
+) -> list[str]:
     names = list(roots) if roots is not None else [name for name, _ in RUNTIME_ROOTS]
     overrides = dict(RUNTIME_ROOTS)
     environ = os.environ if env is None else env
@@ -507,7 +518,7 @@ def stage_runtime_dlls(
         staged.update(redump)
 
     if notices:
-        package_notices.generate_package_notices(
+        package_notices._generate_package_notices_locked(
             target_dir, repo_root=repo_root, toolchain_root=toolchain_root
         )
         if runtime_manifest:

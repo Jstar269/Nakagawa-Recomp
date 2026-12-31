@@ -19,9 +19,11 @@ from tempfile import TemporaryFile
 try:
     from .nk_core.git_isolation import isolated_git_env
     from .publication_policy import load_policy
+    from .publish_audit import _guest_header_kind
 except ImportError:
     from nk_core.git_isolation import isolated_git_env  # type: ignore[no-redef]
     from publication_policy import load_policy  # type: ignore[no-redef]
+    from publish_audit import _guest_header_kind  # type: ignore[no-redef]
 
 ROOT = Path(__file__).resolve().parent.parent
 #: The canonical publication policy; its ``private_roots`` name the local
@@ -445,12 +447,11 @@ def _reachable_blob_ids(repo_root: Path,
 
 
 def _binary_magic(data: bytes) -> str | None:
-    if data.startswith((b"~PSP", b"~SCE")):
-        return "encrypted PSP module"
+    guest = _guest_header_kind(data)
+    if guest:
+        return guest
     if data.startswith(b"\x7fELF"):
         return "ELF executable"
-    if data.startswith(b"\0PBP"):
-        return "PSP PBP"
     if data[4:8] == b"PGF0" or data.startswith((b"PGF0", b"\0PGF")):
         return "PSP PGF font"
     if data.startswith((b"\x03\x02\x23\x07", b"\x07\x23\x02\x03")):

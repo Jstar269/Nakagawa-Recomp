@@ -614,6 +614,13 @@ def build_evidence(build_root: Path, title_id: str, compiler: str, revision: str
             "compiler_identity": compiler, "compile_result": "PASS"}
 
 
+# package_cache records the driver alone in older reports. New ones add the version
+# and the hashes of the programs the driver runs (the list varies with Clang).
+_COMPILER_IDENTITY = re.compile(
+    r"[^:|\r\n]+:[0-9a-f]{64}(?:\|version=[^|\r\n]+(?:\|[^:|\r\n]+:[0-9a-f]{64})+)?"
+)
+
+
 def verify_build_evidence(report: dict, build_root: Path) -> None:
     evidence = report.get("build_evidence")
     if not isinstance(evidence, dict):
@@ -623,7 +630,7 @@ def verify_build_evidence(report: dict, build_root: Path) -> None:
         raise QualificationError("BUILD_EVIDENCE_INVALID")
     if (not re.fullmatch(r"[0-9a-f]{40,64}", str(evidence.get("source_revision", "")))
             or not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("artifact_sha256", "")))
-            or not re.fullmatch(r"[^:]+:[0-9a-f]{64}", str(evidence.get("compiler_identity", "")))
+            or not _COMPILER_IDENTITY.fullmatch(str(evidence.get("compiler_identity", "")))
             or evidence.get("compile_result") != "PASS"
             or report.get("stages", {}).get("compile", {}).get("status") != "PASS"):
         raise QualificationError("BUILD_EVIDENCE_INVALID")
@@ -675,6 +682,15 @@ def run_smoke(
         stage_input_profile(sandbox, input_profile)
         returncode, output, timed_out, duration_ms = run_player(
             player, sandbox, runtime_root, surface["launch_index"], timeout_seconds)
+        # The player keeps the child's output inside this run's temporary user data.
+        kept = re.search(r"^\[PLAYER\] Game output kept in (.+)$", output, re.MULTILINE)
+        if kept:
+            try:
+                log = Path(kept[1].strip()).resolve(strict=True)
+                if log.is_relative_to(sandbox.resolve()) and log.is_file():
+                    output += "\n" + log.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                output += f"\nGame log unavailable ({type(exc).__name__}).\n"
     (output_dir / OUTPUT_LOG_NAME).write_text(output, encoding="utf-8")
     report = launch_report(
         title=manifest, output=output, returncode=returncode,

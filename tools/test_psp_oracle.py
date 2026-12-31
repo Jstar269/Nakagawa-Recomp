@@ -1043,6 +1043,50 @@ class NewProbeResultParserTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             parse_campaign_probe_output(malformed, "kernel-alarm")
 
+    def test_word_widths_in_all_public_psp_captures(self) -> None:
+        # The project's retained PSP logs, including the two incomplete runs.
+        captures = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle_captures"
+        files = sorted(captures.glob("*.txt"))
+        self.assertGreaterEqual(len(files), 9)
+        for path in files:
+            with self.subTest(capture=path.name):
+                body = path.read_text(encoding="utf-8").split("NAKAGAWA_PSP_COMPLETE", 1)[0]
+                case = path.name.split(".")[0].replace("_", "-")
+                rows = parse_output(body).results
+                self.assertTrue(rows)
+                for row in rows:
+                    for name, value in row.values:
+                        if name == "result" or name.startswith("out"):
+                            self.assertRegex(value, r"^0x[0-9a-fA-F]{8}$", (row.case_id, name))
+                if "-partial" in path.name:
+                    continue
+                if case == "mutex-interrupt-context":
+                    with self.assertRaisesRegex(ProtocolError, "not a completed trial"):
+                        run_psplink._parse_campaign_records(body, case)
+                    continue
+                self.assertEqual(run_psplink._parse_campaign_records(body, case).results, rows)
+                word = "result=" + dict(rows[0].values)["result"]
+                with self.assertRaisesRegex(ProtocolError, rows[0].case_id + " result="):
+                    run_psplink._parse_campaign_records(body.replace(word, word[:-1], 1), case)
+
+    def test_dma_and_model_readers_accept_one_to_sixteen_digits(self) -> None:
+        matrix = dmac_matrix_stream()
+        model = matrix.splitlines()[0] + "\n" + (
+            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-SYSTEM-001 case_id=model-profile "
+            "status=PASS result=0x3 out0=0x3 out1=0x06060110 out2=0xde\n")
+        for case, body in (("dma-size-matrix", matrix), ("model-profile", model)):
+            for width in (0, 1, 8, 16, 17):
+                with self.subTest(case=case, width=width):
+                    value = "0" if case == "dma-size-matrix" else "3"
+                    digits = value.zfill(width) if width else ""
+                    text = body.replace("result=0x" + value, "result=0x" + digits, 1)
+                    if width in (0, 17):
+                        with self.assertRaises(ProtocolError):
+                            run_psplink._parse_campaign_records(text, case)
+                    else:
+                        parsed = run_psplink._parse_campaign_records(text, case)
+                        self.assertEqual(dict(parsed.results[0].values)["result"], "0x" + digits)
+
     def test_campaign_probe_parser_rejects_truncated_result_word(self) -> None:
         captures = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle_captures"
         for filename, campaign_case, require_complete in (
@@ -2439,7 +2483,7 @@ class PspOracleRunnerTests(unittest.TestCase):
             firmware="test",
             binary="0" * 64,
             commit="0" * 40,
-        ) + "NAKAGAWA_PSP_TEST schema=1 test_id=SMOKE case_id=one status=PASS result=0x1\n"
+        ) + "NAKAGAWA_PSP_TEST schema=1 test_id=SMOKE case_id=one status=PASS result=0x00000001\n"
         cache_clear = getattr(run_psplink._parse_campaign_records, "cache_clear", None)
         if cache_clear is not None:
             cache_clear()
@@ -11347,12 +11391,12 @@ class HleIssuesProbeTests(unittest.TestCase):
                  "binary_sha256=" + "0" * 64 + " source_commit=" + "b" * 40 + " fixture=hle-measure"]
         for case_id, status, result, outs in records:
             lines.append(f"NAKAGAWA_PSP_STEP schema=1 case_id=hle-intr-cells step={case_id}")
-            fields = " ".join(f"out{i}=0x{value:x}" for i, value in enumerate(outs))
+            fields = " ".join(f"out{i}=0x{value:08x}" for i, value in enumerate(outs))
             lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-INTR-001 case_id={case_id} "
-                         f"status={status} result=0x{result:x} {fields}".rstrip())
+                         f"status={status} result=0x{result:08x} {fields}".rstrip())
         count = len(records) if done is None else done
         lines.append("NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-INTR-001 case_id=hle-intr-cells-done "
-                     f"status=PASS result=0x0 out0=0x{count:x}")
+                     f"status=PASS result=0x00000000 out0=0x{count:08x}")
         return "\n".join(lines) + "\n"
 
     def test_intr_parser_accepts_every_shape_the_probe_can_emit(self) -> None:

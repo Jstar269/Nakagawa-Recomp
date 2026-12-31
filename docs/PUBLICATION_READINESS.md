@@ -70,7 +70,8 @@ or a human legal decision.
 4. **History and object audit.** `tools/history_audit.py` scans every reachable
    commit's full message (against the local-path, secret and policy
    `private_roots` patterns), tree path, ref, and blob content in the proposed
-   history. A clean tip is not sufficient. Published history is never rewritten;
+   history. It recognizes a `PARAM.SFO` by its header even after a rename and deletion.
+   Published history is never rewritten;
    a historical blob or commit message the maintainer has reviewed and accepted
    is listed by its exact blob or commit id, finding code, path and reason in
    `assets/history_audit_reviewed.json`, and is reported separately instead of
@@ -1314,8 +1315,9 @@ manifest already waives or its profile (`assets/public_source_profile.json`) alr
 * A VFPU table the base carries is exempt only as the bytes the base carries, and one the base only declares is
   not exempt.
 
-A path the base neither carries, waives nor declares is new. The candidate's own pin applies to it, a new VFPU
-table is exempt by its path, and whether the path may be published is the admission's decision. A new waived
+A path the base neither carries, waives nor declares is new. Before admission the local hooks refuse a new
+binary under `assets/vfpu/` even if the branch pins it. At attestation the candidate's pin or the VFPU
+exemption applies to a new path and the trusted admission decides whether it may be published. A new waived
 file, any new file under `assets/vfpu/` (text included) and any other new binary is therefore admitted bound to
 its bytes (`"binding": "bytes"`), which approves exactly one file; the verifier refuses a claim-bound admission
 for it ([V4 policy deltas](#v4-policy-deltas)).

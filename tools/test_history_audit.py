@@ -487,6 +487,15 @@ class TestHistoryAudit(unittest.TestCase):
         import json
         path.write_text(json.dumps({"schema_version": 1, "reviewed": entries}), encoding="utf-8")
 
+    def test_removed_param_sfo_under_another_name(self):
+        # The PARAM.SFO header from publish_audit._guest_header_kind, with no game data.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._repo_with_removed_blob(root, "note.dat", "\0PSF" + "\0" * 40)
+            findings = history_audit.audit_history_blob_contents(root, private_roots=())
+        self.assertEqual([(f.code, f.path) for f in findings], [("HISTORICAL_BLOB_MAGIC", "note.dat")])
+        self.assertIsNone(history_audit._binary_magic(b"note: \0PSF"))
+
     def test_reviewed_blob_is_reported_but_not_a_finding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"

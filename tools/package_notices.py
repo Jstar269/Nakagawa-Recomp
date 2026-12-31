@@ -481,7 +481,8 @@ def resolve_toolchain_root() -> Path | None:
 def _pe_import_failure(binary_path: Path, detail: str) -> PackageRouteError:
     return PackageRouteError(
         "PACKAGE_BUILD_FAILED",
-        f"cannot parse PE imports from {binary_path.name}: {detail}",
+        f"cannot parse PE imports from {binary_path.name}: {detail}. "
+        "If another build is still writing this file, wait for it to finish and try again.",
     )
 
 
@@ -1256,8 +1257,7 @@ def _is_package_executable(path: Path) -> bool:
     return parse_elf_dynamic(path).soname is None
 
 
-@_one_at_a_time
-def generate_package_notices(
+def _generate_package_notices_locked(
     package_dir: Path,
     *,
     repo_root: Path = ROOT,
@@ -1663,6 +1663,10 @@ def generate_package_notices(
         _promote_notice_bundle(package_dir, staged_root)
 
     return index_data
+
+
+# DLL staging already holds this lock. Standalone notice writers take it here.
+generate_package_notices = _one_at_a_time(_generate_package_notices_locked)
 
 
 def main(argv: list[str] | None = None) -> int:

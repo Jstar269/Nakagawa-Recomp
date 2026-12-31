@@ -1141,7 +1141,12 @@ def _parse_campaign_records(text: str, case_id: str) -> ParsedOutput:
     """
 
     _validate_campaign_contract(text, case_id)
-    return parse_output(text)
+    parsed = parse_output(text)
+    # parse_campaign_probe_output already checked its own rows.
+    if (case_id not in CAMPAIGN_PROBE_CASES and case_id != "model-profile"
+            and _campaign_completeness_contract(case_id) != "strict-dmac-sequence"):
+        _parse_golden.validate_campaign_words(parsed.results)
+    return parsed
 
 
 def _campaign_stream_complete(text: str, case_id: str) -> bool:

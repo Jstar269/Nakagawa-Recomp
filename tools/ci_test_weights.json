@@ -566,13 +566,6 @@
     },
     {
       "tests": [
-        "test_title_qualification.PublicSmokeTests"
-      ],
-      "reason": "the public smoke needs the display fixture and native player",
-      "why": "The Linux run ends DISPLAY_PROGRESS_UNVERIFIED, and no Windows part builds both the fixture and the player. `make display-smoke player` prepares a local run."
-    },
-    {
-      "tests": [
         "test_player_package_route.TestPlayerPackageRoute.test_player_cheats_file_choice_reaches_windowed_guest"
       ],
       "reason": "the windowed display-smoke-player-cheats gate runs this case",

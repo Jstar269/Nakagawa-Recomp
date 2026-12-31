@@ -4,6 +4,11 @@ This directory contains source-owned PSPDEV/PSPLink fixtures. They are
 synthetic and independent of the HST executable, retail assets, firmware
 files, keys, and private traces.
 
+Campaign logs use eight hex digits after `0x` for each `result` and `out` word.
+Two readers also accept one to sixteen digits for older fixtures. The DMA size
+matrix compares unpadded counts and sizes. The model profile reads a short model
+number and clock alongside the firmware word.
+
 The fixture prints the versioned `NAKAGAWA_PSP_META` and
 `NAKAGAWA_PSP_TEST` records defined in
 [`tools/psp_oracle/protocol.py`](../../../tools/psp_oracle/protocol.py). Every

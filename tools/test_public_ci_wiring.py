@@ -1979,6 +1979,10 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         compile_step = " ".join(_required(self.steps[compile_name], f"workflow step {compile_name!r} is missing"))
         self.assertIn("runtime-objects", compile_step)
 
+    def test_windows_player_runs_title_qualification(self) -> None:
+        self.assertIn("VULKAN_SDK=/ucrt64 -j4 title-qualification-smoke",
+                      "\n".join(self.steps["Build and link the native player"] or []))
+
     def test_installer_package_steps_are_scoped_to_the_player_group(self) -> None:
         for name in _WINDOWS_INSTALLER_STEPS:
             with self.subTest(step=name):
@@ -2149,6 +2153,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux GPU snapshot sync selftest":
         'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
+    "Qualify the display fixture through the player": "run: make CC=gcc -j4 title-qualification-smoke",
     "Run native player UI regressions headlessly": "run: make CC=gcc player-ui-regressions",
     "Run Linux native player UI tests headlessly":
         "run: SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests",
@@ -2664,6 +2669,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         player = [
             "Run host present pacing selftest (links SDL3)",
+            "Qualify the display fixture through the player",
             "Run native player UI regressions headlessly",
             "Run Linux native player UI tests headlessly",
             "Configure, build, and test CMake Linux player",
@@ -4852,6 +4858,7 @@ class CoverageWiringTests(unittest.TestCase):
     )
     #: Gates that are not C self-tests, or that would measure deliberately broken code.
     C_NOT_MEASURED = {
+        "Qualify the display fixture through the player": "a launch through the player",
         **dict.fromkeys(_SANITIZER_PROOFS.values(), "a proof of the compilers, not a self-test"),
         "Run import-coverage and fake-success audit gate": "a Python audit",
         "Run provenance record and disposition gap check": "a Python check",
