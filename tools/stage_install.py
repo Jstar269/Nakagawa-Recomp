@@ -1500,6 +1500,36 @@ def _deflate_tables() -> dict[str, bytes]:
     }
 
 
+def _aes_tables() -> dict[str, bytes]:
+    """The tables of AES's public C implementation (rijndael-alg-fst.c, kept in OpenBSD's rijndael.c), as a
+    little-endian machine holds them, computed from FIPS 197."""
+
+    def times(left: int, right: int) -> int:  # section 4.2, multiplication of two bytes
+        product = 0
+        for _bit in range(8):
+            product ^= left if right & 1 else 0
+            left = left << 1 ^ (0x11B if left & 0x80 else 0)
+            right >>= 1
+        return product
+    powers = [1]  # of 3, which reaches every byte but 0
+    while len(powers) < 255:
+        powers.append(times(powers[-1], 3))
+    inverses = [0] + [powers[-powers.index(value) % 255] for value in range(1, 256)]
+    box = []  # section 5.1.1: each bit of the inverse and the four after it, and 0x63
+    for inverse in inverses:
+        turned = inverse * 0x101
+        box.append((turned ^ turned >> 4 ^ turned >> 5 ^ turned >> 6 ^ turned >> 7) & 0xFF ^ 0x63)
+    inverse_box = [box.index(value) for value in range(256)]
+    tables = {}
+    for name, substitute, factors in (("Te", box, (2, 1, 1, 3)), ("Td", inverse_box, (14, 9, 13, 11))):
+        columns = [bytes(times(value, factor) for factor in factors) for value in substitute]
+        for turn in range(4):
+            tables[f"AES {name}{turn} (FIPS 197; rijndael-alg-fst.c)"] = b"".join(
+                (column[4 - turn:] + column[:4 - turn])[::-1] for column in columns)
+        tables[f"AES {name}4 (FIPS 197; rijndael-alg-fst.c)"] = b"".join(bytes([value] * 4) for value in substitute)
+    return tables
+
+
 def _public_tables() -> dict[str, bytes]:
     """The reviewed exceptions of the original bytes scan, by their public source.
 
@@ -1548,6 +1578,7 @@ def _public_tables() -> dict[str, bytes]:
         "zigzag order of an 8 by 8 block (ITU-T T.81 figure A.6)": bytes(zigzag),
         "places of an 8 by 8 block in the zigzag order (ITU-T T.81 figure A.6)": bytes(places),
         **_deflate_tables(),
+        **_aes_tables(),
         "MD5 T[1] to T[64] (RFC 1321 section 3.4)":
             struct.pack("<64I", *(int(abs(math.sin(n)) * 2 ** 32) for n in range(1, 65))),
         "2/pi in 24-bit digits (Sun fdlibm e_rem_pio2.c, two_over_pi)":

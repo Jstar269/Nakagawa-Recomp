@@ -3347,6 +3347,13 @@ class OriginalBytesTests(unittest.TestCase):
                 ends = (table[:struct.calcsize(word)], table[-struct.calcsize(word):])
                 self.assertEqual(ends, tuple(struct.pack(word, *(end if isinstance(end, tuple) else (end,)))
                                              for end in (first, last)))
+        source = (TOOLS.parent / "src/core/nk_psp_aes.c").read_text(encoding="utf-8")  # the public file, as imported
+        for name in (f"{direction}{number}" for direction in ("Te", "Td") for number in range(5)):
+            with self.subTest(name):
+                numbers, = re.findall(rf"\b{name}\[256\] = \{{(.*?)\}};", source, re.DOTALL)
+                printed = [int(word, 16) for word in re.findall(r"0x([0-9a-fA-F]+)", numbers)]
+                table, = (table for label, table in tables.items() if label.startswith(f"AES {name} "))
+                self.assertEqual(table, struct.pack("<256I", *printed))
         for zeros in range(8):
             crc = [zlib.crc32(bytes([value]) + bytes(zeros), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
             self.assertIn(struct.pack("<256I", *crc), tables.values())
@@ -3360,6 +3367,8 @@ class OriginalBytesTests(unittest.TestCase):
             "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa", "7543b37fa53fde2c",
             "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b", "3389c80ad68d015d",
             "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f", "906a3584938396dd",
+            "783fb0a44be7670e", "15a0e7628178b3fe", "e8058399671d1308", "09fdc69aa887ac8d", "00f9e0a8d0a09aee",
+            "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e", "a9bec6bc6dbfe7e4",
             "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "555a5cf4dd430d6c", "ec3438eea867cafc",
             "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
         )
