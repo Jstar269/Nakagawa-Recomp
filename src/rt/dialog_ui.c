@@ -163,6 +163,7 @@ int savelist_overlay_result(const SaveListOverlay *l, int *row) {
 static SaveListOverlay s_list;
 static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
 static int s_msg_shown;          /* the current message was presented whole */
+static int s_msg_progress;       /* the open message only reports: it has no button (#3387) */
 static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
 static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
 static uint64_t s_question;      /* sr_dialog_ui_question while a dialog waits */
@@ -202,11 +203,31 @@ int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_c
     if (!sr_msgdialog_overlay_open_request(text, error_mode, error_code, options)) return 0;
     s_msg_no_cancel = no_cancel != 0;
     s_msg_shown = 0;
+    s_msg_progress = 0;
     memset(&s_msg_lines, 0, sizeof s_msg_lines);
     s_msg_top = s_msg_end_shown = 0;
     s_hold_dir = s_hold_count = s_hold_ready = 0;
     s_question++;
     return 1;
+}
+
+int sr_dialog_ui_progress_only(void) { return s_msg_progress && sr_msgdialog_overlay_active(); }
+
+void sr_dialog_ui_progress(const char *line, unsigned percent) {
+    uint16_t text[MSGDIALOG_TEXT_MAX];
+    size_t n = 0;
+    if (!sr_msgdialog_overlay_active()) return;
+    while (*line && n < MSGDIALOG_TEXT_MAX - 24) text[n++] = (unsigned char)*line++;
+    text[n++] = '\n';
+    text[n++] = '[';
+    for (unsigned i = 0; i < 20; i++) text[n++] = i * 5 < percent ? '#' : '-';
+    text[n++] = ']';
+    text[n] = 0;
+    s_msg_progress = 1;
+    if (!memcmp(text, sr_msgdialog_overlay_view()->text, (n + 1) * sizeof text[0])) return;
+    sr_msgdialog_overlay_abandon();   /* keeps the held pad */
+    (void)sr_msgdialog_overlay_open_request(text, 0, 0u, 0u);
+    s_msg_shown = 0;
 }
 
 int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *rows, int count,
@@ -354,7 +375,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
      * reads as a new press there; a person lets go long before. */
     const uint32_t keep = sr_msgdialog_overlay_active() && s_msg_no_cancel
                               ? ~(uint32_t)MSGDIALOG_BTN_CIRCLE : ~(uint32_t)0;
-    const int unseen = msg_question_unseen();
+    const int unseen = msg_question_unseen() || sr_dialog_ui_progress_only();
     s_unseen_msg_pad = unseen ? scripted : s_unseen_msg_pad & scripted;
     if (!unseen && sr_dialog_ui_msg_scrolls()) {
         /* The buttons the scrolling takes never reach the message dialog, not even as held ones:
@@ -386,7 +407,8 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
 
 void sr_dialog_ui_key(MsgDialogKey key) {
     if (sr_msgdialog_overlay_active()) {
-        if (msg_question_unseen() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
+        if (msg_question_unseen() || sr_dialog_ui_progress_only() ||
+            (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
         if (!msg_scroll_key(key)) sr_msgdialog_overlay_key(key);
         return;
     }

@@ -1084,6 +1084,45 @@ static void test_gdi_question(void) {
 }
 #endif
 
+/* A game data install (#3387) shows its progress in the message window: no press answers it, and a
+ * button held through it doesn't answer the next question either. */
+static void test_progress_takes_no_answer(void) {
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+    sr_dialog_ui_progress("no window", 5u);
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_progress_only(), "progress opens no window by itself");
+    CHECK(sr_dialog_ui_msg_open(units("0%"), 0, 0u, 0u, 0) == 1 && !sr_dialog_ui_progress_only(),
+          "a plain message has its button");
+    sr_dialog_ui_progress("42%", 42u);
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    CHECK(sr_dialog_ui_progress_only() && view->len == 26 && view->text[0] == '4' && view->text[3] == '\n' &&
+              view->text[4] == '[' && view->text[13] == '#' && view->text[14] == '-' && view->text[25] == ']',
+          "the line and a bar of twenty steps, nine of them full");
+    CHECK(sr_dialog_ui_awaiting_draw(), "new progress is drawn");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_progress("42%", 42u);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "the same progress is not drawn again");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_YES);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CROSS);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active() && !sr_msgdialog_overlay_poll(), "no key, tap or button answers it");
+    sr_dialog_ui_progress("43%", 43u);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active(), "a held button doesn't answer the next step");
+    sr_msgdialog_overlay_abandon();
+    CHECK(!sr_dialog_ui_progress_only(), "a closed window shows no progress");
+    CHECK(sr_dialog_ui_msg_open(units("Done"), 0, 0u, 0u, 0) == 1 && !sr_dialog_ui_progress_only(),
+          "the closing message has its button again");
+    sr_dialog_ui_shown_whole();
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active(), "the button held through the copy doesn't close it");
+    sr_dialog_ui_pad(0u, 0u);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "a new press does");
+    sr_dialog_ui_pad(0u, 0u);
+}
+
 int main(void) {
 #ifdef SR_GDI_DIALOG_SELFTEST
     test_gdi_question();
@@ -1102,6 +1141,7 @@ int main(void) {
     test_session();
     test_long_messages();
     test_moved_text_is_shown_again();
+    test_progress_takes_no_answer();
     printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }

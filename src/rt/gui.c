@@ -1678,7 +1678,7 @@ static DialogUiResult gdi_dialog_compose_at(GdiDialogPanel *p, HDC target, int c
                     y += gap;
                 }
                 int x = pad + (inner - buttons_w) / 2;
-                for (int b = 0; !q->installing && b < (q->yesno ? 2 : 1); b++) {
+                for (int b = 0; !sr_dialog_ui_progress_only() && b < (q->yesno ? 2 : 1); b++) {
                     const RECT r = { x, y, x + button_w, y + button_h };
                     gdi_dialog_box(p->dc, &r, q->cursor == b);
                     gdi_dialog_line(p->dc, !q->yesno ? NK_UI_STR(RUNTIME_DIALOG_OK)
@@ -1688,7 +1688,7 @@ static DialogUiResult gdi_dialog_compose_at(GdiDialogPanel *p, HDC target, int c
                     x += button_w + gap;
                 }
                 y += button_h + gap;
-                if (hint && !q->installing) {
+                if (hint && !sr_dialog_ui_progress_only()) {
                     char controls[128];
                     const RECT r = { pad, y, pad + inner, y + line_h };
                     snprintf(controls, sizeof(controls), "%s%s",
@@ -6150,7 +6150,7 @@ static void gui_dialog_box_step(void) {
                                                          NK_UI_STR(RUNTIME_SAVES_SAVE)) : "";
     int yesno = 1, cursor = 1;
     if (q) {
-        if (q->installing) return; /* A modal box would block the next Update. */
+        if (sr_dialog_ui_progress_only()) return; /* A modal box would block the next Update. */
         if (q->error_mode) snprintf(text, sizeof(text), NK_UI_STR(RUNTIME_DIALOG_ERROR), (unsigned)q->error_code);
         else gui_dialog_box_words(q->text, q->len, text, sizeof(text));
         if (list) title = save_words;        /* the save the list's question is about */

@@ -1088,7 +1088,7 @@ static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
         char line[96];
         snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_DIALOG_INSTALL_PROGRESS),
                  (unsigned)percent, (unsigned)((us + 59999999u) / 60000000u));
-        sr_msgdialog_overlay_progress(line, percent);
+        sr_dialog_ui_progress(line, percent);
     }
     return 0;
 }
@@ -1134,7 +1134,7 @@ static int gamedata_step(uint32_t p, uint32_t size, uint32_t *result) {
         }
         s_gdi.phase = INSTALL_COPY;
         s_gdi.visible = gamedata_window(p, "0%", 0);
-        if (s_gdi.visible) sr_msgdialog_overlay_progress("0%", 0);
+        if (s_gdi.visible) sr_dialog_ui_progress("0%", 0);
         return 0;
     }
     if (s_gdi.phase == INSTALL_ABORT) {

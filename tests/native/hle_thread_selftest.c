@@ -116090,7 +116090,7 @@ static void test_gamedata_install(void) {
     sr_dialog_ui_shown_whole();
     (void)gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
     expect(gamedata_ui_frame(&cpu, 0) == 2 && sr_msgdialog_overlay_active() &&
-           MEM_R32(p + 0x55c) == 94 && view->installing && view->text[0] == '9',
+           MEM_R32(p + 0x55c) == 94 && sr_dialog_ui_progress_only() && view->text[0] == '9',
            "Yes starts the visible copy");
     expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2 && sr_msgdialog_overlay_active() &&
            MEM_R32(p + 0x55c) == 94, "the progress window has no OK button");

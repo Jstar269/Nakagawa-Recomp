@@ -502,7 +502,7 @@ Plain and split files return the bytes available at EOF. A host I/O failure give
 
 ### Issue #299: libfont registry import boundary
 
-`sceRegOpenRegistry` (NID `0x92e41280`, library `sceReg`) and the rest of the `sceReg` family use a virtual system registry in mode 1 (read) or 2 (read/write). A PSP-3000 running 6.6.1 supplied the `/CONFIG` tree, key types, sizes and listing order on 2026-10-09. A missing key returned `0x8008271D` and a bad category handle returned `0x8008272E`. Opening a missing category under `/CONFIG` creates it in both modes here. Only mode 1 was measured there.
+`sceRegOpenRegistry` (NID `0x92e41280`, library `sceReg`) and the rest of the `sceReg` family run against a read/write virtual system registry, opened in mode 1 (read) or mode 2 (read/write). Its `/CONFIG` tree, key types, sizes and listing order were measured on a PSP-3000 running 6.6.1 on 2026-10-09. A missing key returned `0x8008271D` and a bad category handle returned `0x8008272E`. Opening a missing category under `/CONFIG` creates it in both modes here. Only mode 1 was measured there.
 
 `sceRegOpenCategory` returns `0x80082715` for a bad registry handle, as does `sceRegCloseRegistry`. An empty path or `/` returns `0x80082716`. A missing child of `/DATA` in mode 2 returns `0x80082718` (PSPAutotests `tests/misc/reg.expected` at `e614d1e0`).
 
