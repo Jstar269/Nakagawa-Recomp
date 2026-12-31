@@ -3,10 +3,10 @@
 The policy for AI agents and human contributors in this repository. Scoped instruction files (`CLAUDE.md`,
 `.github/copilot-instructions.md`, `.github/instructions/c-generated.instructions.md`) may add guidance but never weaken
 a rule here. There is no nested `AGENTS.md` ([how tools read it](docs/AI_USAGE.md#how-each-tool-reads-these-rules)).
-Personal instruction files and tool settings stay untracked. The maintainer keeps the rules for their own agents and
-workspace outside this repository; those rules only add to this file and never relax it. A section this file says to
-read before a kind of change is part of this policy, and its rules bind that change. If such a section disagrees with
-this file, this file wins and the difference is a bug to fix.
+Personal instruction files and tool settings stay untracked. The maintainer's rules for their own agents and
+workspace stay outside the repository; they only add to this file and never relax it. A section this file says to
+read before a kind of change is part of this policy and binds that change. If one disagrees with this file, this
+file wins; fix it.
 
 **Who is who.** The *maintainer* owns the repository and decides. A *contributor* is anyone else who sends a change. *A
 contributor's agent* is an AI agent working for one, and *the person* is that contributor. *The maintainer's agents*
@@ -59,7 +59,7 @@ cited section has the rest of the rule.
 - **No private captures in public** (Section 5). Never commit or publish private traces, captures, frame, memory or
   audio dumps, private logs, or anything showing a user name or local path.
 - Everything the two limits above name stays in a private workspace, where an authorized task's own agent may collect
-  and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Curated presentation
+  and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Presentation
   media are the one exception (Section 5).
 - **No firmware in the project** (Section 5). The project never ships, commits, packages, uploads or sends anywhere PSP
   firmware or anything decrypted or generated from it, and neither the player nor any tool downloads firmware.
@@ -175,7 +175,7 @@ adding or removing a path, or changing a byte-identical import, read
 - **Presentation media.** The maintainer may publish curated PNG screenshots and H.264 MP4 clips of a title running in
   Nakagawa, up to about 60 seconds with the game's sound. Each is checked for personal data and notes that the game
   belongs to its publisher, no game data is in the repository, and users need their own copy. Raw captures stay
-  private.
+  private. Users may post their own screenshots and short clips, without personal data.
 - **Decryption and firmware**: PPSSPP 2.0's own line, and no further. A user's own game is decrypted locally into the
   private per-title folder and stays there. Firmware the user obtains may be decrypted and run locally too, starting
   from an explicit user action (**Add firmware**). [Your own firmware](docs/SETUP.md#your-own-firmware) lists what that
