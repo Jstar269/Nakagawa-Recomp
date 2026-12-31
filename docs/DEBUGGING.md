@@ -3383,16 +3383,30 @@ python tools/hle_manifest.py --ppsspp-gaps /path/to/ppsspp
 - Check first which module owns the function. If the game ships the library, its own code runs
   ([LLE first](../AGENTS.md#6-correctness-and-evidence)).
 
-What a game may still miss, and why:
+The four startup stops in #6328 have different limits. Check the arguments and the game's next call in the log.
+The disc reports name the imports but do not show how the games use their results.
 
-| Group | What it needs |
+| Game | What the runtime can answer offline |
 | --- | --- |
-| Thread events, redirected standard output, remote control callbacks, power requests | An event or a device state that the runtime doesn't have |
-| When the clock was last set or reset | A history. A made-up date would mislead the game |
-| Deleting registry entries | Rules for writes to the PSP's settings |
-| Microphone, camera, GPS, infrared and other USB devices | A device. A call must not claim that one is running |
-| Screenshot and sign-in windows | A window of our own. Only the size checks of `utility/dialog/sizes.expected` answer |
-| A list's saved registers (`sceGeGetStack`) | The PSP's full register frame |
+| UCES01531 | `sceUsbStart("USBBusDriver", 0, NULL)` starts the bus alone. `sceUsbGetDrvState` reports 1 until `sceUsbStop` and 2 otherwise. Other drivers and repeated requests stop. See PSPSDK `pspusb.h` and `samples/usb/storage/main.c`. |
+| ULES01302 | `sceVaudioSetAlcMode(0)` leaves normalization off (PSPSDK `pspvaudio.h`). Other modes stop. |
+| ULJM05637 | The first `sceNpInit` after loading COMMON, INET and NP_COMMON returns 0 (pspautotests `net/npauth/ticketparam.expected`). It makes no connection and signs nobody in. Other cases stop. |
+| ULJM05800 | `scePauth_98B83B5D` still stops by name. There is no recorded offline error for this operation. |
+
+What a game may still miss (#6266). The dialog answers marked PPSSPP come from
+`hrydgard/ppsspp` at `22ceb12c0a`. The log identifies them on first use. They have no PSP recording here.
+
+| Group | What works or is missing |
+| --- | --- |
+| Microphone | `sceAudioInput` and `sceAudioInputBlocking` check arguments. Capture, extended setup, completion and USB microphone calls stop. |
+| Power | No suspend is required under normal power (PSPSDK `psppower.h`). Power requests, their status, cancellation and battery temperature still stop. |
+| Thread events and remote control | Thread event handlers and remote callbacks need event delivery. |
+| Redirected output | Standard output and error need a pipe that receives writes. |
+| Clock history | A made-up adjustment or reset date would mislead the game. |
+| Registry | Deletion needs rules for writes to PSP settings. |
+| USB and infrared | Both `sceUsbAcc` queries report no accessory (0x80243007, PSPSDK `pspusbacc.h`). Cable state, activation, waits, camera, GPS and infrared remain unsupported. |
+| Screenshot and sign-in | Invalid sizes and idle status follow pspautotests `utility/dialog`. Update, shutdown and screenshot continuation return WRONG_TYPE (PPSSPP). Opening either window still stops. |
+| A list's saved registers | `sceGeGetStack` reports depth. Asking for the saved registers still stops. |
 | Protected content and console values | A value that only the user's own console has |
 | Network services | A supported service and the user's opt-in (#4323) |
 

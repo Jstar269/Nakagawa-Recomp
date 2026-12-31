@@ -2072,6 +2072,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "writes min(num, 18) styles in index order from the served registry values, of which the capture shows only the first; an index whose font is not served, a library that is not live and an unwritable array stop the run by name",
     },
+    "h_PowerIsSuspendRequired": {
+        "status": "partial",
+        "evidence": ["PSPSDK psppower.h", "tests/native/hle_thread_selftest.c:test_idle_system_calls"],
+        "limitation": "No suspend required in either normal power state. The low battery threshold is unknown.",
+    },
     "h_PowerGetBatteryLifeTime": {
         "status": "partial",
         "evidence": [
@@ -2253,6 +2258,41 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_utility_av_module_state",
         ],
         "limitation": "module state only: the codes for a bad id and for a module that is not loaded are not measured; no firmware module is unloaded",
+    },
+    "h_UsbStart": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusb.h and samples/usb/storage/main.c", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Only USBBusDriver with no arguments. A second start stops by name.",
+    },
+    "h_UsbStop": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusb.h and samples/usb/storage/main.c", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Only a running USBBusDriver with no arguments.",
+    },
+    "h_UsbGetDrvState": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusb.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Only USBBusDriver. This says nothing about a cable or device.",
+    },
+    "h_UsbAccGetAuthStat": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusbacc.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "No accessory is attached. Returns 0x80243007.",
+    },
+    "h_UsbAccGetInfo": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusbacc.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "No accessory is attached. Null and kernel pointers return 0x80243002. A short buffer stops.",
+    },
+    "h_NpInit": {
+        "status": "partial",
+        "evidence": ["pspautotests 0db6fab6 tests/net/npauth/ticketparam.expected", "tests/native/hle_thread_selftest.c:test_offline_imports"],
+        "limitation": "First offline init with COMMON, INET and NP_COMMON loaded. No account or service.",
+    },
+    "h_InactiveDialog": {
+        "status": "partial",
+        "evidence": ["hrydgard/ppsspp 22ceb12c0a sceUtility.cpp", "tests/native/hle_thread_selftest.c:test_idle_system_calls"],
+        "limitation": "PPSSPP-derived, not PSP-measured. Only WRONG_TYPE for unopened screenshot and sign-in dialogs.",
     },
     "h_UtilityLoadUsbModule": {
         "status": "partial",
@@ -3781,6 +3821,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block; what an unreadable buffer gives is unmeasured; rates other than 44100 Hz use a band-limited converter to the mixer (#339)",
     },
     # sceVaudio* (#286) plays through the SRC slot above.
+    "h_VaudioSetAlcMode": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspvaudio.h", "tests/native/hle_thread_selftest.c:test_offline_imports"],
+        "limitation": "Only ALC_OFF. Normalization stops by name.",
+    },
     "h_VaudioChReserve": {
         "status": "partial",
         "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
@@ -7125,6 +7170,8 @@ SUBSYSTEM_BY_PREFIX = {
     # --- utility dialogs and impose ---
     "sceImpose": "utility",
     "sceUtility": "utility",
+    "sceUsb": "utility",
+    "sceNpInit": "utility",
     # --- kernel: interrupts ---
     "sceKernelCpuResumeIntr": "kernel_interrupt",
     "sceKernelCpuSuspendIntr": "kernel_interrupt",

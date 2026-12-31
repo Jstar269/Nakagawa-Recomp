@@ -1400,6 +1400,12 @@ static uint32_t h_VaudioChReserve(CpuState *s) {
     if (s_audio_src_owned == AUDIO_SRC_BY_VAUDIO) return SCE_KERNEL_ERROR_BUSY;
     return audio_src_reserve(AUDIO_SRC_BY_VAUDIO, samples, freq, 2u);
 }
+/* PSPSDK pspvaudio.h: ALC_OFF leaves the samples unchanged. */
+static uint32_t h_VaudioSetAlcMode(CpuState *s) {
+    if (A0) return hle_unmodelled_stop("sceVaudioSetAlcMode", "only ALC_OFF is supported");
+    fprintf(stderr, "sceVaudioSetAlcMode: automatic level control is off\n");
+    return 0;
+}
 static uint32_t h_VaudioChRelease(CpuState *s) {
     (void)s;
     return audio_src_release(AUDIO_SRC_BY_VAUDIO);
@@ -1415,6 +1421,7 @@ void hle_register_output2_audio_handlers(void) {
     sr_hle_register(0x5c37c0ae, "sceAudioSRCChRelease", h_AudioSRCChRelease);
     sr_hle_register(0xe0727056, "sceAudioSRCOutputBlocking", h_AudioSRCOutputBlocking);
     sr_hle_register(0x03b6807d, "sceVaudioChReserve", h_VaudioChReserve);
+    sr_hle_register(0xcbd4ac51, "sceVaudioSetAlcMode", h_VaudioSetAlcMode);
     sr_hle_register(0x67585dfd, "sceVaudioChRelease", h_VaudioChRelease);
     sr_hle_register(0x8986295e, "sceVaudioOutputBlocking", h_VaudioOutputBlocking);
     sr_hle_register(0x01562ba3, "sceAudioOutput2Reserve", h_AudioOutput2Reserve);

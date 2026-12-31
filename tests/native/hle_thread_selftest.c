@@ -14607,6 +14607,112 @@ static void test_watchdog_wait_object_names(void) {
            "watchdog names: a deleted object is no longer described");
 }
 
+/* PSPSDK 4f7dddd7, pspusb.h, pspusbacc.h and samples/usb/storage/main.c.
+ * Starting the bus and plugging in an accessory are separate operations. */
+static void test_usb_without_accessory(void) {
+    const uint32_t start = 0xae5de6afu, stop = 0xc2464fa0u, state = 0x112cc951u;
+    const uint32_t auth = 0x79a1c743u, info = 0x0cd7d4aau, name = 0x08900000u;
+    CpuState cpu;
+    reset_fixture();
+    loadexec_reset_with_threads();
+    title_hle_write_cstr(name, "USBBusDriver");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == 2, "USB bus starts stopped");
+    rt_capture_begin();
+    expect(rt_import_call(&cpu, start, name) && cpu.r[2] == 0, "sceUsbStart starts the bus alone");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == 1, "USB bus driver is running");
+    expect(rt_import_call(&cpu, auth, 0) && cpu.r[2] == 0x80243007u, "no USB accessory to authenticate");
+    MEM_W32(name + 32, 17);
+    MEM_W32(name + 36, 29);
+    expect(rt_import_call(&cpu, info, name + 32) && cpu.r[2] == 0x80243007u &&
+           MEM_R32(name + 32) == 17 && MEM_R32(name + 36) == 29, "no USB accessory data written");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceUsbStart") && strstr(log, "sceUsbAccGetAuthStat") &&
+           strstr(log, "sceUsbAccGetInfo") && strstr(log, "0x80243007"), "USB log names the absent accessory");
+    expect(rt_import_call(&cpu, info, 0) && cpu.r[2] == 0x80243002u, "null USB info pointer");
+    expect(rt_import_call(&cpu, info, name | 0x80000000u) && cpu.r[2] == 0x80243002u, "kernel USB info pointer");
+    expect(rt_import_call(&cpu, info, SR_GUEST_RAM_END - 4) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "short USB info span stops");
+    expect(rt_import_call(&cpu, start, name) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "a second bus start is unmeasured");
+    expect(rt_import_call(&cpu, stop, name) && cpu.r[2] == 0, "USB bus stops");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == 2, "bus stopped after sceUsbStop");
+    expect(rt_import_call(&cpu, stop, name) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "a second bus stop is unmeasured");
+    if (!sr_hle_test_is_registered(start) || !sr_hle_test_is_registered(state)) return;
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (int reg = 5; reg <= 6; ++reg) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = name;
+        cpu.r[reg] = 1;
+        expect(sr_syscall(&cpu, start) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "USB start with arguments stops");
+    }
+    title_hle_write_cstr(name, "USBCamDriver");
+    expect(utility_module_call(&cpu, start, name) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "camera start stops");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "a camera driver has no bus state");
+    title_hle_write_cstr(name, "USBBusDriver");
+    (void)utility_module_call(&cpu, start, name | 0x80000000u);
+    MEM_W8(SR_GUEST_RAM_END - 1, 'U');
+    (void)utility_module_call(&cpu, start, SR_GUEST_RAM_END - 1);
+    expect(sr_hle_test_unmodelled_stops() == stops + 6 && utility_module_call(&cpu, state, name) == 2,
+           "unmodelled arguments, driver and bad names leave the bus stopped");
+    expect(utility_module_call(&cpu, start, name) == 0, "bus restarts");
+    loadexec_reset_with_threads();
+    expect(utility_module_call(&cpu, state, name) == 2, "LoadExec drops the USB bus");
+}
+
+/* #6328. pspautotests 0db6fab6 net/npauth/ticketparam.expected records one
+ * offline init after COMMON, INET and NP_COMMON. PSPSDK pspvaudio.h defines ALC_OFF. */
+static void test_offline_imports(void) {
+    const uint32_t init = 0x857b47d3u, alc = 0xcbd4ac51u;
+    CpuState cpu;
+    reset_fixture();
+    loadexec_reset_with_threads();
+    rt_capture_begin();
+    for (unsigned missing = 0; missing <= 3; ++missing) {
+        if (missing != 0) expect(utility_module_call(&cpu, 0x1579a159u, 1) == 0, "load COMMON");
+        if (missing != 1) expect(utility_module_call(&cpu, 0x1579a159u, 3) == 0, "load INET");
+        if (missing != 2) expect(utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x400) == 0, "load NP");
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        expect(rt_import_call(&cpu, init, 0) && cpu.r[2] == (missing == 3 ? 0 : SCE_KERNEL_ERROR_NOT_IMPLEMENTED) &&
+               sr_hle_test_unmodelled_stops() == stops + (missing != 3), "sceNpInit needs all three modules");
+        if (missing == 3)
+            expect(rt_import_call(&cpu, init, 0) && sr_hle_test_unmodelled_stops() == stops + 1,
+                   "a second sceNpInit stops");
+        loadexec_reset_with_threads();
+    }
+    expect(rt_import_call(&cpu, alc, 0) && cpu.r[2] == 0, "sceVaudioSetAlcMode accepts ALC_OFF");
+    expect(rt_import_call(&cpu, alc, 1) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "ALC processing stops");
+    expect(rt_import_call(&cpu, alc, 2) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "unknown ALC mode stops");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceNpInit: initialized offline") != NULL, "NP log reports offline initialization");
+    expect(strstr(log, "sceVaudioSetAlcMode: automatic level control is off") != NULL, "ALC log reports off");
+    rt_capture_begin();
+    expect(!rt_import_call(&cpu, 0x98b83b5du, 0), "no invented Pauth result");
+    expect(strstr(rt_capture_end(), "scePauth_98B83B5D") != NULL, "Pauth stops by name");
+}
+
+/* PSPSDK psppower.h and, for WRONG_TYPE, hrydgard/ppsspp 22ceb12c0a sceUtility.cpp. */
+static void test_idle_system_calls(void) {
+    CpuState cpu;
+    const uint32_t dialogs[] = {0xab083ea9u, 0xf9e0008cu, 0x86a03a27u, 0xf3fbc572u, 0xe19c97d6u};
+    expect(rt_import_call(&cpu, 0x78a1a796u, 0) && cpu.r[2] == 0, "suspend is not required");
+    sr_hle_test_power_set_low_battery(1);
+    expect(rt_import_call(&cpu, 0x78a1a796u, 0) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "low battery alone cannot establish the suspend threshold");
+    sr_hle_test_power_set_low_battery(0);
+    rt_capture_begin();
+    expect(!rt_import_call(&cpu, 0x7fa406ddu, 0), "no invented power request state");
+    for (unsigned i = 0; i < sizeof dialogs / sizeof dialogs[0]; ++i)
+        expect(rt_import_call(&cpu, dialogs[i], 1) && cpu.r[2] == 0x80110005u,
+               "an unopened screenshot or sign-in dialog returns WRONG_TYPE");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "scePowerIsRequest") != NULL, "power request query stops by name");
+    expect(strstr(log, "sceUtilityScreenshotUpdate: WRONG_TYPE (PPSSPP-derived, not PSP-measured)") &&
+           strstr(log, "sceUtilityNpSigninUpdate: WRONG_TYPE (PPSSPP-derived, not PSP-measured)"),
+           "the dialog log identifies its source");
+}
+
 static void test_utility_usb_module_state(void) {
     const uint32_t load = 0x0d5bc6d2u, unload = 0xf64910f0u;
     CpuState cpu = {0};
@@ -115778,6 +115884,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--utility-usb") == 0) {
         test_utility_usb_module_state();
+        test_usb_without_accessory();
+        test_idle_system_calls();
+        test_offline_imports();
         fprintf(stderr, "utility-usb: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -116114,6 +116223,9 @@ static int hle_selftest_main(int argc, char **argv) {
 #endif
     test_utility_av_module_state();
     test_utility_usb_module_state();
+    test_usb_without_accessory();
+    test_idle_system_calls();
+    test_offline_imports();
     test_utility_module_table();
     test_player_library_unload_closes_its_players();
     test_watchdog_wait_object_names();

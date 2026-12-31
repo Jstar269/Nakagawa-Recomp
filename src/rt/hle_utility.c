@@ -197,7 +197,7 @@ typedef struct {
     const char *name;
     uint16_t deps[5];
 } UtilityModuleInfo;
-enum { UTILITY_NET_COMMON = 0x100u, UTILITY_NET_INET = 0x102u };
+enum { UTILITY_NET_COMMON = 0x100u, UTILITY_NET_INET = 0x102u, UTILITY_NP_COMMON = 0x400u };
 static const UtilityModuleInfo s_utility_modules[] = {
     {UTILITY_NET_COMMON, "net_common", {0}},
     {0x101, "net_adhoc", {0}},
@@ -224,7 +224,7 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {PSP_AV_MODULE_MP4, "av_mp4", {PSP_AV_MODULE_AVCODEC, 0}},
     {0x3fe, "me_stuff", {0}},
     {0x3ff, "me_core", {0}},
-    {0x400, "np_common", {0}},
+    {UTILITY_NP_COMMON, "np_common", {0}},
     {0x401, "np_service", {0}},
     {0x402, "np_matching2", {0}},
     {0x403, "np_unk_0x403", {0}},
@@ -233,6 +233,9 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {0x601, "unk_0x601", {0}},
 };
 #define UTILITY_MODULE_COUNT (sizeof(s_utility_modules) / sizeof(s_utility_modules[0]))
+/* A loaded NP_COMMON also records whether sceNpInit ran. Unload and LoadExec
+ * clear the module byte. The USB bus shares the saved USB mask with modules 1 to 5. */
+enum { MODULE_LOADED = 1, NP_INITIALIZED = 2, USB_BUS_STARTED = 1u << 5 };
 static uint8_t s_utility_module_loaded[UTILITY_MODULE_COUNT];
 static unsigned s_utility_usb_loaded;
 
@@ -260,7 +263,7 @@ static uint32_t utility_module_load(const char *api, uint32_t module, int av_api
         int dep = utility_module_index(info->deps[d]);
         if (dep < 0 || !s_utility_module_loaded[dep]) return SCE_ERROR_AV_LIBRARY_NOT_FOUND;
     }
-    s_utility_module_loaded[index] = 1u;
+    s_utility_module_loaded[index] = MODULE_LOADED;
     fprintf(stderr, "%s: recognized %s (utility module state loaded)\n", api, info->name);
     fflush(stderr);
     return 0;
@@ -351,7 +354,7 @@ static uint32_t h_UtilityUnloadNetModule(CpuState *s) {
 /* sceUtilityLoadUsbModule(n) numbers its modules 1 to 5 (PSPSDK psputility_usbmodules.h:
  * PSPCM, ACC, MIC, CAM, GPS), an order that does not follow the 0x108 and 0x2xx IDs of the
  * utility-module table above, and which table ID each loads is unmeasured, so their state is
- * kept here rather than guessed into the table. The USB functions themselves are not provided.
+ * kept here. Loading a module does not start the bus.
  * The error mapping is inferred from the generic utility-module API, not measured. */
 static uint32_t utility_usb_module(uint32_t id, int load) {
     if (id < 1u || id > 5u) return SCE_ERROR_MODULE_BAD_ID;
@@ -367,6 +370,54 @@ static uint32_t utility_usb_module(uint32_t id, int load) {
 }
 static uint32_t h_UtilityLoadUsbModule(CpuState *s) { return utility_usb_module(A0, 1); }
 static uint32_t h_UtilityUnloadUsbModule(CpuState *s) { return utility_usb_module(A0, 0); }
+
+/* pspautotests 0db6fab6 net/npauth/ticketparam.expected records this first
+ * call after loading COMMON, INET and NP_COMMON. It does not sign anyone in. */
+static uint32_t h_NpInit(CpuState *s) {
+    (void)s;
+    const int np = utility_module_index(UTILITY_NP_COMMON);
+    if (np < 0 || s_utility_module_loaded[np] != MODULE_LOADED || !hle_utility_inet_modules_loaded())
+        return hle_unmodelled_stop("sceNpInit", "only the first call with all three modules loaded is recorded");
+    s_utility_module_loaded[np] = NP_INITIALIZED;
+    fprintf(stderr, "sceNpInit: initialized offline without signing in\n");
+    return 0;
+}
+
+/* PSPSDK pspusb.h and samples/usb/storage/main.c start the bus separately
+ * from any device driver. No cable or accessory is attached. */
+static int usb_bus_name(uint32_t addr) {
+    char name[sizeof("USBBusDriver")];
+    return !(addr & 0x80000000u) && guest_cstr(addr, name, sizeof name) && !strcmp(name, "USBBusDriver");
+}
+
+static uint32_t usb_bus_change(CpuState *s, int start) {
+    const char *api = start ? "sceUsbStart" : "sceUsbStop";
+    if (!usb_bus_name(A0) || A1 || A2)
+        return hle_unmodelled_stop(api, "only USBBusDriver without arguments is supported");
+    if (((s_utility_usb_loaded & USB_BUS_STARTED) != 0) == start)
+        return hle_unmodelled_stop(api, "repeated bus request");
+    if (start) s_utility_usb_loaded |= USB_BUS_STARTED;
+    else s_utility_usb_loaded &= ~USB_BUS_STARTED;
+    fprintf(stderr, "%s: USB bus %s without a cable\n", api, start ? "started" : "stopped");
+    return 0;
+}
+static uint32_t h_UsbStart(CpuState *s) { return usb_bus_change(s, 1); }
+static uint32_t h_UsbStop(CpuState *s) { return usb_bus_change(s, 0); }
+static uint32_t h_UsbGetDrvState(CpuState *s) {
+    if (!usb_bus_name(A0)) return hle_unmodelled_stop("sceUsbGetDrvState", "only USBBusDriver is supported");
+    return (s_utility_usb_loaded & USB_BUS_STARTED) ? 1u : 2u;
+}
+
+/* PSPSDK pspusbacc.h: both queries return BUS_DRIVER_NOT_STARTED without
+ * an accessory. GetInfo also checks its eight-byte user buffer. */
+static uint32_t h_UsbAccGetAuthStat(CpuState *s) {
+    return hle_controlled_refusal(s, 0x80243007u);
+}
+static uint32_t h_UsbAccGetInfo(CpuState *s) {
+    if (!A0 || (A0 & 0x80000000u)) return hle_controlled_refusal(s, 0x80243002u);
+    if (!sr_guest_span_writable(A0, 8u)) return hle_unmodelled_stop("sceUsbAccGetInfo", "invalid buffer");
+    return hle_controlled_refusal(s, 0x80243007u);
+}
 
 /* sceUtilitySavedata: real persistence on a virtual memory stick (src/rt/savedata.c). */
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
@@ -1498,6 +1549,22 @@ static uint32_t h_NpSigninStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILIT
  * htmlviewer.expected (rev 1a9e6c31, recorded on a PSP): "shot=WRONG_TYPE" at boot, while a message
  * dialog runs, and after it. */
 static uint32_t h_ScreenshotStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
+
+/* PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 22ceb12c0a,
+ * Core/HLE/sceUtility.cpp, the five calls below. Neither dialog can own the slot. */
+static uint32_t h_InactiveDialog(CpuState *s) {
+    (void)s;
+    static uint32_t noted[5];
+    for (unsigned i = 0; i < sizeof noted / sizeof noted[0]; ++i) {
+        if (noted[i] == sr_import_nid) break;
+        if (!noted[i]) {
+            noted[i] = sr_import_nid;
+            fprintf(stderr, "%s: WRONG_TYPE (PPSSPP-derived, not PSP-measured)\n", hle_import_name(sr_import_nid));
+            break;
+        }
+    }
+    return SCE_ERROR_UTILITY_WRONG_TYPE;
+}
 static uint32_t h_SharingDialogInit(CpuState *s) { return utility_storage_init(&s_sharing_dialog, A0); }
 UTILITY_DIALOG_HANDLERS(h_SharingDialog, s_sharing_dialog)
 uint32_t s_osk_param = 0;
@@ -1963,6 +2030,11 @@ void hle_register_utility_dialog_handlers(void) {
     sr_hle_register(0xbda7d894, "sceUtilityHtmlViewerGetStatus", h_HtmlViewerStatus);
     sr_hle_register(0x05afb9e4u, "sceUtilityHtmlViewerUpdate", h_HtmlViewerUpdate);
     sr_hle_register(0xf5ce1134u, "sceUtilityHtmlViewerShutdownStart", h_HtmlViewerShutdown);
+    sr_hle_register(0xf3fbc572u, "sceUtilityNpSigninUpdate", h_InactiveDialog);
+    sr_hle_register(0xe19c97d6u, "sceUtilityNpSigninShutdownStart", h_InactiveDialog);
+    sr_hle_register(0xab083ea9u, "sceUtilityScreenshotUpdate", h_InactiveDialog);
+    sr_hle_register(0xf9e0008cu, "sceUtilityScreenshotShutdownStart", h_InactiveDialog);
+    sr_hle_register(0x86a03a27u, "sceUtilityScreenshotContStart", h_InactiveDialog);
     sr_hle_register(0x16d02af0u, "sceUtilityNpSigninInitStart", h_NpSigninInit);
     sr_hle_register(0x86abdb1bu, "sceUtilityNpSigninGetStatus", h_NpSigninStatus);
     sr_hle_register(0x0251b134u, "sceUtilityScreenshotInitStart", h_ScreenshotInit);
@@ -1980,6 +2052,12 @@ void hle_register_utility_module_handlers(void) {
     sr_hle_register(0xe49bfe92, "sceUtilityUnloadModule", h_UtilityUnloadModule);
     sr_hle_register(0x1579a159, "sceUtilityLoadNetModule", h_UtilityLoadNetModule);
     sr_hle_register(0x64d50c56, "sceUtilityUnloadNetModule", h_UtilityUnloadNetModule);
+    sr_hle_register(0x857b47d3u, "sceNpInit", h_NpInit);
+    sr_hle_register(0xae5de6afu, "sceUsbStart", h_UsbStart);
+    sr_hle_register(0xc2464fa0u, "sceUsbStop", h_UsbStop);
+    sr_hle_register(0x112cc951u, "sceUsbGetDrvState", h_UsbGetDrvState);
+    sr_hle_register(0x79a1c743u, "sceUsbAccGetAuthStat", h_UsbAccGetAuthStat);
+    sr_hle_register(0x0cd7d4aau, "sceUsbAccGetInfo", h_UsbAccGetInfo);
     sr_hle_register(0x0d5bc6d2, "sceUtilityLoadUsbModule", h_UtilityLoadUsbModule);
     sr_hle_register(0xf64910f0, "sceUtilityUnloadUsbModule", h_UtilityUnloadUsbModule);
     sr_hle_register(0x4b85c861, "sceUtilityOskUpdate", h_OskUpdate);
