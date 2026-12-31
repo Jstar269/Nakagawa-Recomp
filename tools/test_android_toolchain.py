@@ -2214,9 +2214,9 @@ class BuildTreeTests(unittest.TestCase):
         _git(self.repo, "commit", "-q", "-m", "tree")
         for name, files in SDL_HEADERS.items():
             for file in files:
-                path = self.root / "inc" / name / file
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(f"/* {name}/{file} */\n".encode())
+                header = self.root / "inc" / name / file
+                header.parent.mkdir(parents=True, exist_ok=True)
+                header.write_bytes(f"/* {name}/{file} */\n".encode())
         (self.root / "inc" / "SDL3" / "notes.txt").write_bytes(b"not a header")
         self.out = self.root / "out"
 
@@ -2302,7 +2302,9 @@ class BuildTreeTests(unittest.TestCase):
             for path in TREE_IN:
                 expected = {"assets/third_party_components.json": self.components.encode(),
                             HLE_TABLE: self.hle_evidence.encode()}.get(path, path.encode())
-                self.assertEqual(tar.extractfile(f"source/{path}").read(), expected, path)
+                member = tar.extractfile(f"source/{path}")
+                assert member is not None
+                self.assertEqual(member.read(), expected, path)
 
     def test_the_archives_have_fixed_metadata_and_regular_members_only(self) -> None:
         self._run()
