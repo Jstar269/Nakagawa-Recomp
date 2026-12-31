@@ -86,13 +86,8 @@ enum {
 /* The render scales the row offers: the launcher's (nk_shared_helpers.h, NK_RENDER_SCALE_CHOICES). gui.c checks
    that their number and the highest agree. */
 #define NK_OVERLAY_RENDER_SCALE_MAX 8
-#ifdef __ANDROID__
-#define NK_OVERLAY_RENDER_SCALES {1, 2, 3, 4}
-#define NK_OVERLAY_RENDER_SCALE_COUNT 4
-#else
 #define NK_OVERLAY_RENDER_SCALES {1, 2, 3, 4, NK_OVERLAY_RENDER_SCALE_MAX}
 #define NK_OVERLAY_RENDER_SCALE_COUNT 5
-#endif
 
 /* Game scaling, in the order of the runtime's SDL3VK_SCALING_* values. */
 enum {

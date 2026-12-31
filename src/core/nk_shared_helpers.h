@@ -464,17 +464,12 @@ int nk_local_play_room_event_parse(const char *line);
 #define NK_LOCAL_PLAY_SAME_ID_TEXT \
     "Quit, then Settings > Online and developer > Online play > New console ID"
 
-/* The render scales the player can pick, in order: 1x to 4x, and on a computer 8x for a 4K screen (3840 x 2176,
+/* The render scales the player can pick, in order: 1x to 4x, and 8x for a 4K screen (3840 x 2176,
  * #6385). The renderer itself runs at every whole scale up to NK_RENDER_SCALE_MAX (ge_gpu.h,
  * GEGPU_RENDER_SCALE_MAX). */
 #define NK_RENDER_SCALE_MAX 8
-#ifdef __ANDROID__
-#define NK_RENDER_SCALE_CHOICES {1, 2, 3, 4}
-#define NK_RENDER_SCALE_CHOICE_COUNT 4
-#else
 #define NK_RENDER_SCALE_CHOICES {1, 2, 3, 4, NK_RENDER_SCALE_MAX}
 #define NK_RENDER_SCALE_CHOICE_COUNT 5
-#endif
 /* The place of `scale` among them, or -1 for a scale the player cannot pick. */
 int nk_render_scale_choice(int scale);
 

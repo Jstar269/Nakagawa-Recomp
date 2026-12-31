@@ -241,9 +241,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
     static const char *const render_scales[NK_OVERLAY_RENDER_SCALE_COUNT] = {
         NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_1X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_2X),
         NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_3X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_4X),
-#ifndef __ANDROID__
         NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_8X)
-#endif
     };
     static const int render_scale_values[NK_OVERLAY_RENDER_SCALE_COUNT] = NK_OVERLAY_RENDER_SCALES;
     const NkUiTheme *theme = nk_ui_theme(ui);

@@ -3572,7 +3572,7 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 ### 10.25. Changing the Render Scale While a Game Runs
 
 The render scale is fixed when the Vulkan renderer starts (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
-run can change it from the pause menu, **Settings > Render scale** (1x to 4x and, on a computer, 8x; #3391, #6385), without a relaunch. A run in
+run can change it from the pause menu, **Settings > Render scale** (1x to 4x, or 8x; #3391, #6385), without a relaunch. A run in
 which nobody touches the row is byte for byte the run it was: nothing is made, copied or printed for it. An Authentic
 run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
 
