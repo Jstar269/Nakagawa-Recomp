@@ -1346,7 +1346,7 @@ class StackShapeTests(unittest.TestCase):
              'note = "sr_note_stack_return(s); " if own_sp else ""', 'note = ""',
              "split 110, offset -512, memory False", -0x20),
             ("a piece that frees another's frame counts as a whole function", "generated", "codegen.py",
-             "    if not written:\n        return True\n", "    if not made:\n        return True\n",
+             "if not any(part[3] for part in parts):", "if not any(part[1] for part in parts):",
              "split 110, offset -512, memory False", -0x20),
             ("the end of a chain hides the guest's $sp", "the rest", "guest_interp.c",
              "    sr_note_stack_return(s);\n", "", "split 110, offset 512, memory False", _ABOVE - 0x20),

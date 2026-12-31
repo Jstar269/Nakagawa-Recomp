@@ -2362,65 +2362,74 @@ def guest_owns_entry_sp(elf, start, insns, labels, ranges, edges=None):
     return bool(guest_sp_exits(elf, start, insns, labels, ranges, edges))
 
 
+def _sp_words(elf, words, body):
+    """The `jr $ra` words, frames made, frames freed and writes of $sp among ``words`` of ``body``,
+    or None where one of them writes $sp in another way or cannot be read."""
+    returns, made, freed, written = set(), [], [], set()
+    for addr in words:
+        w = read32(elf, addr)
+        if w is None or w >> 26 == 0 and w & 0x3F == 0x09 and rd(w) == 29:
+            return None
+        if is_control(w):
+            if addr + 4 not in body:    # a body holds its delay slots
+                return None
+            if w == 0x03E00008:
+                returns.add(addr)
+        elif (w >> 16 & 31 == 29 or w >> 11 & 31 == 29) and 29 in _walk_writes(w):
+            if w >> 26 not in (0x08, 0x09) or rs(w) != 29:
+                return None
+            written.add(addr)
+            (made if s16(w) < 0 else freed).append((addr, abs(s16(w))))
+    return returns, made, freed, written
+
+
 def _returns_at_entry_sp(elf, start, insns, labels, repeats, edges):
     """True when one look at each word shows that every `jr $ra` leaves with the entry $sp: nothing
     writes $sp, or the code the entry runs straight through makes the only frame, and each free of it
     runs straight out of the body. ``repeats`` is whether a branch leads back to the entry. A piece
-    that frees a frame another piece made (#6201) is not such a body."""
-    returns, made, freed, written = set(), [], [], set()
-
-    def writes(addr, w):
-        if (w >> 16 & 31 != 29 and w >> 11 & 31 != 29) or 29 not in _walk_writes(w):
-            return True
-        written.add(addr)
-        if w >> 26 not in (0x08, 0x09) or rs(w) != 29:
-            return False
-        (made if s16(w) < 0 else freed).append((addr, abs(s16(w))))
+    that frees a frame another piece made (#6201) is not such a body. Words that entries share are
+    looked at once for all of them."""
+    if isinstance(insns, _RegionWords):
+        region = insns.region
+        if region.sp_words is None:
+            region.sp_words = (_sp_words(elf, region.words, region.words),)
+        parts = _sp_words(elf, insns.head, insns), region.sp_words[0]
+    else:
+        parts = (_sp_words(elf, insns, insns),)
+    if None in parts:
+        return False
+    if not any(part[3] for part in parts):
         return True
+    made = [frame for part in parts for frame in part[1]]
+    if len(made) != 1 or repeats or any(size != made[0][1] for part in parts for _, size in part[2]):
+        return False
+    for addr in range(start, made[0][0], 4):
+        if addr not in insns or addr + 4 in labels or is_control(read32(elf, addr)):
+            return False
 
     def way_out(addr):
         # The transfer that the word at `addr` runs straight to, when it leaves the body.
-        while addr not in returns:
+        while not any(addr in part[0] for part in parts):
             w = read32(elf, addr)
             if is_control(w):
                 away = (edges.jumps_out(addr, jump_target(addr, w)) or jump_target(addr, w) not in insns
                         if w >> 26 == 2 else w >> 26 == 0 and w & 0x3F == 0x08)
                 return addr if away else None
             addr += 4
-            if addr not in insns or addr in labels or addr in written:
+            if addr not in insns or addr in labels or any(addr in part[3] for part in parts):
                 return None
         return addr
 
-    for addr in insns:
-        w = read32(elf, addr)
-        if w is None:
-            return False
-        if is_control(w):
-            if w >> 26 == 0 and w & 0x3F == 0x09 and rd(w) == 29:
-                return False
-            if w == 0x03E00008:
-                returns.add(addr)
-            if addr + 4 not in insns:   # a body holds its delay slots
-                return False
-        elif not writes(addr, w):
-            return False
-    if not written:
-        return True
-    if len(made) != 1 or repeats or any(size != made[0][1] for _, size in freed):
-        return False
-    for addr in range(start, made[0][0], 4):
-        if addr not in insns or addr + 4 in labels or is_control(read32(elf, addr)):
-            return False
     ends = set()
-    for addr, _ in freed:
+    for addr in (addr for part in parts for addr, _ in part[2]):
         in_slot = addr - 4 in insns and is_control(read32(elf, addr - 4))
         if in_slot and addr in labels:
             return False    # a branch leads there too
         end = way_out(addr - 4 if in_slot else addr)
-        if end is None or not in_slot and (end + 4 in written or end + 4 in labels):
+        if end is None or not in_slot and (end + 4 in labels or any(end + 4 in part[3] for part in parts)):
             return False
         ends.add(end)
-    return returns <= ends
+    return all(part[0] <= ends for part in parts)
 
 
 def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False, own_sp=False):
@@ -5088,6 +5097,7 @@ class _Region:
         self.calls_body = None
         self.delayed = None
         self.skips = None
+        self.sp_words = None
         self.slots_checked = False
         self.counted = []
 
@@ -5126,9 +5136,9 @@ class _RegionWords:
                 key.append(w)
         return tuple(key)
 
-    def emit_order(self, out, key):
+    def emit_order(self, out, key, own_sp):
         """Emit the head in address order. Reuse the lines on either side
-        only when the frame and the position among the labels agree."""
+        only when the frame, the position among the labels and ``own_sp`` agree."""
         region = self.region
         head = sorted(self.head)
         at = bisect.bisect_left(region.ordered, head[0])
@@ -5136,10 +5146,10 @@ class _RegionWords:
             yield from region.ordered[:at]
             yield from head
             yield from region.ordered[at:]
-        elif region.code is not None and region.code[:2] == (key, at):
-            out.extend(region.code[2])
-            yield from head
+        elif region.code is not None and region.code[:3] == (key, at, own_sp):
             out.extend(region.code[3])
+            yield from head
+            out.extend(region.code[4])
         else:
             begin = len(out)
             yield from region.ordered[:at]
@@ -5147,7 +5157,7 @@ class _RegionWords:
             yield from head
             begin = len(out)
             yield from region.ordered[at:]
-            region.code = key, at, before, out[begin:]
+            region.code = key, at, own_sp, before, out[begin:]
 
     def __contains__(self, pc):
         return pc in self.head or pc in self.region.words
@@ -6797,8 +6807,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
                        guest_continuations, sp_kept,
                        notes.words(elf, insns) if sp_kept else frozenset(),
-                       # The words entries share are written once for all of them, so with the note.
-                       own_sp=not (resumable or stack_census or region is None and _returns_at_entry_sp(
+                       own_sp=not (resumable or stack_census or _returns_at_entry_sp(
                            elf, start, insns, labels, start in flow_labels, edges)), options=options)
     ctx.delayed.update(_condition_delays(elf, insns))
     for pc, (reader, source, gap) in sorted(ctx.delayed.items()):
@@ -6816,7 +6825,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     try:
         consumed = set()
         promo = RegisterPromotion() if options.promote_registers else None
-        order = insns.emit_order(out, key) if isinstance(insns, _RegionWords) else sorted(insns)
+        order = insns.emit_order(out, key, ctx.own_sp) if isinstance(insns, _RegionWords) else sorted(insns)
         for addr in order:
             if addr in consumed:
                 continue
