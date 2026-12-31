@@ -329,17 +329,21 @@ static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wid
         row.align_y = NK_UI_ALIGN_START;
         row.gap = 4;
         if (nk_ui_begin_container(ui, id, &row, NULL)) {
+            nk_ui_register_button(ui, id, NK_UI_BUTTON_READS);
+            nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
             NkUiTextStyle file = scr_type(NK_UI_FONT_BODY, p->caption, theme->muted);
             file.wrap = true;
             NkUiTextStyle reason = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, theme->paper);
             reason.wrap = true;
             nk_ui_text(ui, id + 1, item->reason, &reason);
             nk_ui_text(ui, id + 2, nk_ui_text_break_path(ui, item->file, &file, width - 16), &file);
+            nk_ui_access_set(ui, id, item->file);
+            nk_ui_access_add(ui, id, item->reason);
             nk_ui_end_container(ui);
         }
         return false;
     }
-    nk_ui_register_button(ui, id, looking ? NK_UI_BUTTON_DISABLED : NK_UI_BUTTON_NOT_DEFAULT);
+    nk_ui_register_button(ui, id, looking ? NK_UI_BUTTON_READS : NK_UI_BUTTON_NOT_DEFAULT);
     bool focus = nk_ui_button_focused(ui, id);
     NkUiStyle style = {.corner_radius = 8, .fill_rgba =
         !looking && (focus || nk_ui_hovered(ui, id)) ? theme->surface_high : 0};
@@ -492,10 +496,6 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
                             m->result && !m->button ? NK_UI_BUTTON_PRIMARY : 0, false))
                 answer = collection_action(PLAYER_UI_COLLECTION_CLOSE, 0);
             nk_ui_access_add(ui, close, m->line);
-            for (size_t i = 0; m->details && i < m->count; i++) {
-                nk_ui_access_add(ui, close, m->rows[i].file);
-                nk_ui_access_add(ui, close, m->rows[i].reason);
-            }
             nk_ui_end_container(ui);
         }
     }

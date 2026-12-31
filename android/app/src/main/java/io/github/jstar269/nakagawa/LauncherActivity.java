@@ -175,14 +175,18 @@ public class LauncherActivity extends SDLActivity {
                         SaveTree.Entry entry;
                         try {
                             entry = SaveDocuments.entry(cursor);
-                        } catch (IOException bad) {
-                            String name = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME));
-                            if (!gameDocument(new byte[][] {null, SaveCopy.shown(name).getBytes(StandardCharsets.UTF_8)}))
+                            if (!entry.directory && (entry.name == null || entry.name.isEmpty()))
+                                throw new IOException("Missing document name");
+                        } catch (IOException | NumberFormatException bad) {
+                            String name = SaveCopy.shown(cursor.getString(
+                                    cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)));
+                            if (name.isEmpty()) name = "?";
+                            if (!gameDocument(new byte[][] {null, name.getBytes(StandardCharsets.UTF_8)}))
                                 return false;
                             continue;
                         }
                         if (entry.directory) folders.add(entry);
-                        else if (entry.name != null && !gameDocument(new byte[][] {
+                        else if (!gameDocument(new byte[][] {
                                 docs.document(entry.id).toString().getBytes(StandardCharsets.UTF_8),
                                 entry.name.getBytes(StandardCharsets.UTF_8) })) return false;
                     }

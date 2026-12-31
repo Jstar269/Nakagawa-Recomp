@@ -63090,6 +63090,56 @@ static void test_collection(void) {
     assert(nk_library_find_by_disc_id(&app->library, "TEST00901"));
     nk_platform_test_set_host_kind(host);
     player_collection_shutdown(app);
+    free(app);
+
+    /* Scan the same tree in a fresh library with 2,000 games. A program is
+       ignored even if it holds a disc. A program named like a disc fails. */
+    for (int i = 901; i < 2000; ++i) {
+        snprintf(id, sizeof(id), "TEST%05d", i);
+        snprintf(name, sizeof(name), "Game %d.iso", i);
+        test_content_uri_path(file, sub, name);
+        write_player_package_preflight_iso(file, id, name, false);
+    }
+    test_content_uri_path(file, root, "Program.exe");
+    write_player_package_preflight_iso(file, "TEST02000", "Ignore", false);
+    test_content_uri_path(file, sub, "Program.iso");
+    write_text_file(file, "MZ this is a program header, not a disc image");
+    app = calloc(1, sizeof(*app));
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    test_content_uri_path(app->library.library_path, native_test_get_root(), "large.json");
+    test_content_uri_path(app->settings_path, native_test_get_root(), "large-settings.json");
+    paths[0] = root;
+    list = &app->collection;
+    assert(player_collection_start(app, paths, 1));
+    while (list->work) {
+        size_t before = list->count;
+        player_collection_poll(app);
+        assert(list->count - before <= 16);
+    }
+    assert(list->selected == 2000 && player_collection_add(app));
+    collection_wait(app);
+    assert(!strcmp(list->line, "Added 2000 games. Duplicates: 1. Couldn't read: 3."));
+    assert(app->game_count == 2000 && !app->rebuild_queue.count && !app->added_game_count);
+    bool broken = false, empty = false, program = false, copy = false;
+    for (size_t j = 0; j < list->count; ++j) {
+        const PlayerCollectionRow *row = list->rows[j];
+        if (!row->reason) continue;
+        const char *leaf = player_path_base_name(row->game.iso_path);
+        if (!strcmp(row->reason, NK_UI_STR(COLLECTION_COPY))) {
+            copy = !strcmp(leaf, "another.iso") || !strcmp(leaf, "Game 3.ISO");
+        } else {
+            assert(!strcmp(row->reason, NK_UI_STR(COLLECTION_UNREAD)));
+            if (!strcmp(leaf, "broken.cso")) broken = true;
+            if (!strcmp(leaf, "empty.iso")) empty = true;
+            if (!strcmp(leaf, "Program.iso")) program = true;
+        }
+    }
+    assert(broken && empty && program && copy);
+    test_content_uri_path(file, native_test_get_root(), "large.json");
+    assert(nk_library_load(&app->library, file) == NK_OK);
+    assert(app->library.count == 2000);
+    player_collection_shutdown(app);
     puts("[PLAYER_STATE_TEST] collection PASS");
     free(app);
 }

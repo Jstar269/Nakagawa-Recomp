@@ -1731,7 +1731,8 @@ The launcher uses the provider's display name and checks its declared length whe
 The disc wizard and the library's disc picker show the same copy and
 local write-check progress. In the library, use **Add files or a folder**, then **Choose files**.
 
-**Adding a folder.** Choose **Choose a folder** on Welcome or under **Add files or a folder**.
+**Adding a folder.** Use **Choose a folder** on Welcome. Later, open **Add game** (+) in the library
+or **Add files or a folder** in an empty library, then **Choose a folder**.
 Allow Android to keep read access. Nakagawa opens seekable discs in place. Keep the card inserted.
 Review the ticks and add the games together. **Set up** checks the selected discs. Build the games on
 a computer. **Look again** checks the last folder only when you ask.

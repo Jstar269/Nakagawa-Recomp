@@ -3215,8 +3215,22 @@ static void test_library_centres_in_a_wide_window(void) {
     nk_ui_destroy(ui);
 }
 
-/* The library's SORT button names the sort and asks for the next one; there
-   is none without games or without a sort. */
+/* #6316. A controller or keyboard must reach the last file below the fold. */
+static void collection_details(PlayerUiCollectionModel *model) {
+    model->line = "Added 1 game. Duplicates: 1. Couldn't read: 5.";
+    model->result = model->summary = model->selected = true;
+    model->details = model->has_details = true;
+    static const char *const files[] = {
+        "Games/Copy.iso", "Games/More/Broken disc.cso", "Games/Empty.iso",
+        "Games/More/Rally.chd", "Games/More/Arcade.pbp", "Games/More/Last.zso"
+    };
+    model->count = sizeof(files) / sizeof(files[0]);
+    for (size_t i = 0; i < model->count; ++i) {
+        model->rows[i].file = files[i];
+        model->rows[i].reason = i ? NK_UI_STR(COLLECTION_UNREAD) : NK_UI_STR(COLLECTION_COPY);
+    }
+}
+
 static void test_collection_screen(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
@@ -3247,6 +3261,53 @@ static void test_collection_screen(void) {
           action.choice_index == PLAYER_UI_COLLECTION_TICK && action.title_index == 42,
           "confirm toggles the game's own row");
 
+    PlayerUiCollectionModel search = review;
+    search.looking = true;
+    search.button = NULL;
+    search.line = "Looking for games. Found 1.";
+    nk_ui_focus(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x0030a9u));
+    NkUiEvent up = {.type = NK_UI_EV_NAV, .dir = NK_UI_DIR_UP};
+    for (int frame = 0; frame < 4; ++frame) {
+        if (frame == 2) nk_ui_push_event(ui, &up);
+        if (frame == 3) nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        action = player_ui_screen_collection(ui, &search);
+        (void)end_frame(ui);
+        CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a game is read only during the search");
+    }
+    CHECK(nk_ui_focused(ui) == NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003002u),
+          "Up from Cancel reaches the game");
+
+    PlayerUiCollectionModel details = {0};
+    collection_details(&details);
+    const int sizes[][2] = {{1280, 800}, {960, 544}, {412, 915}};
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        NkUiViewport viewport = {sizes[s][0], sizes[s][1], 1, 100, 150, 0, 0};
+        nk_ui_set_viewport(ui, &viewport);
+        details.width = viewport.pixel_w;
+        details.height = viewport.pixel_h;
+        nk_ui_focus(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x0030a5u));
+        for (size_t i = 0; i <= details.count; ++i) {
+            NkUiEvent down = {.type = NK_UI_EV_NAV, .dir = NK_UI_DIR_DOWN};
+            if (i) nk_ui_push_event(ui, &down);
+            for (int frame = 0; frame < 3; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                action = player_ui_screen_collection(ui, &details);
+                (void)end_frame(ui);
+                CHECK(g_ended_ok && action.kind == PLAYER_UI_ACTION_NONE, "reading keeps the result open");
+            }
+            if (!i) continue;
+            NkUiId row = NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003002u + (i - 1) * 16);
+            NkUiRect file, body;
+            CHECK(nk_ui_focused(ui) == row, "Down reaches each skipped file");
+            CHECK(control_says(ui, row, details.rows[i - 1].file), "read the file name");
+            CHECK(control_says(ui, row, details.rows[i - 1].reason), "read the reason");
+            CHECK(nk_ui_element_rect(ui, row, &file) &&
+                  nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &body) &&
+                  file.y >= body.y && file.y + file.h <= body.y + body.h, "show the whole row");
+        }
+    }
+    set_test_viewport(ui, 1280, 800);
     PlayerUiTitle *games = calloc(900, sizeof(*games));
     CHECK(games != NULL, "allocate the large library");
     if (games) {
@@ -3280,6 +3341,8 @@ static void test_collection_screen(void) {
     nk_ui_destroy(ui);
 }
 
+/* The library's SORT button names the sort and asks for the next one; there
+   is none without games or without a sort. */
 static void test_library_sort_button(void) {
     NkUiConfig config;
     NkUi *ui;
@@ -22529,6 +22592,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
                      model.looking ? "Looking for games. Found 17." :
                      review ? "Found 50 games. Duplicates: 1. Couldn't read: 1." :
                               "Added 50 games. Duplicates: 1. Couldn't read: 1.";
+        if (strstr(shot->name, "-details-")) collection_details(&model);
         if (review) model.button = "Add 50 games";
         if (review || model.looking) {
             model.next = true;
@@ -22544,6 +22608,7 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         rig.welcome = strstr(shot->name, "-welcome-") != NULL;
         rig.collection = &model;
         nk_ui_focus(rig.ui, rig.welcome ? NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 19u) :
+                    model.details ? NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003002u) :
                     model.looking ? NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x0030a9u) : PLAYER_UI_ID_DISC_PRIMARY);
         ok = capture_one(&rig, shot->name, &library, NULL);
         goto done;
@@ -22900,7 +22965,7 @@ static int capture_screens(const char *directory) {
         {"tv", 1920, 1080, 100, 0, false, false}, {"compact", 960, 540, 100, 0, false, false},
         {"zoom-phone", 412, 915, 200, 0, false, false}
     };
-    static const char *const stages[] = {"welcome", "choice", "search", "review", "result"};
+    static const char *const stages[] = {"welcome", "choice", "search", "review", "result", "details"};
     for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
         for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j) {
             char label[80];
@@ -32584,6 +32649,10 @@ int main(int argc, char **argv) {
     size_t title_size = 0u;
     bool write = false;
     const char *capture_dir = NULL;
+    if (argc == 2 && strcmp(argv[1], "--collection") == 0) {
+        test_collection_screen();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--online-review") == 0) {
         test_online_count_host_sentence();
         return failures ? 1 : 0;

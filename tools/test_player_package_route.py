@@ -1323,15 +1323,21 @@ class TestReleaseDocumentation(unittest.TestCase):
         for text in (readme, glance, quick_start):
             self.assertNotIn("in the works", text.lower())
         self.assertIn("START SETUP WIZARD", quick_start)
-        # The default launcher adds later games through the library's add tile,
-        # not the legacy renderer's ADD ANOTHER ISO button.
-        self.assertIn("Add a disc image you own", quick_start)
+        # Both library buttons open the file and folder choices (#6316).
         english = launcher_english_catalog(ROOT)
         library = launcher_c_source(ROOT / "src/player/ui/scr_library.c")
-        self.assertRegex(library,
-                         r"\bnk_ui_add_tile\(ui,\s*PLAYER_UI_ID_LIBRARY_ADD,\s*"
-                         r"NK_UI_STR\(LIBRARY_ADD_DISC_TITLE\)\s*,")
-        self.assertEqual(english["LIBRARY_ADD_DISC_TITLE"], '"Add a disc image you own"')
+        bar = launcher_c_source(ROOT / "src/player/ui/scr_form.c")
+        choices = launcher_c_source(ROOT / "src/player/ui/scr_disc.c")
+        self.assertIn("mast_tool(ui, PLAYER_UI_ID_LIBRARY_ADD, p, SCR_ADD, NK_UI_STR(LIBRARY_ADD_GAME)", bar)
+        self.assertIn("nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(COLLECTION_SOURCE)", library)
+        self.assertEqual(english["COLLECTION_SOURCE"], '"Add files or a folder"')
+        self.assertIn("**Add files or a folder**", setup)
+        for key, label in (("LIBRARY_ADD_GAME", "Add game"), ("FLOW_INPUT_CHOOSE_FILES", "Choose files"),
+                           ("COLLECTION_FOLDER", "Choose a folder")):
+            self.assertEqual(english[key], f'"{label}"')
+            self.assertIn(f"**{label}**", quick_start)
+            if key != "LIBRARY_ADD_GAME":
+                self.assertIn(f"NK_UI_STR({key})", choices)
         # The player decrypts the user's disc itself (#295), so the setup wizard asks for
         # a disc image, not a decrypted one.
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")

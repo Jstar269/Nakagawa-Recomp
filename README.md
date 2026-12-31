@@ -72,7 +72,7 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
    page opens.
 4. On that page, choose **Build game**, then **Play**.
 
-In the development build, choose **Choose a folder** on Welcome or **Add files or a folder** in the
+In the development build, use **Choose a folder** on Welcome. Later, use **Add game** (+) in the
 library. You can also drop a folder or several images onto the window. Review the games, then add the
 ones you want. You can set them up together or later. [Adding a folder](docs/SETUP.md#adding-a-folder)
 explains how to check the folder again.

@@ -3833,6 +3833,14 @@ class ContentResolver {
         if (!uri.children) return new Cursor(columns, row(uri.tree, uri.id));
         if (uri.tree.equals("games") && uri.id.equals("nested"))
             return new Cursor(columns, row(uri.tree, "root"), row(uri.tree, "data"));
+        if (uri.tree.equals("broken") && uri.id.equals("root"))
+            return new Cursor(columns,
+                    new String[] {"nested", null, Document.MIME_TYPE_DIR, null, "0", null},
+                    new String[] {"a", null, "file", null, "0", null},
+                    new String[] {"b", "", "file", null, "0", null},
+                    new String[] {"c", "Partial.iso", "file", null, "8192", null},
+                    new String[] {"d", "Bad size.iso", "file", "bad", "0", null},
+                    new String[] {"e", "Good.iso", "file", null, "0", null});
         if (!uri.id.equals("root")) return new Cursor(columns, row(uri.tree, "data"));
         Cursor files = new Cursor(columns, row(uri.tree, "param"), row(uri.tree, "nested"));
         files.closing = folderCopied;
@@ -3881,7 +3889,8 @@ public class SaveRoute extends SDLActivity {
     private static final List<String> found = new ArrayList<>();
     private static boolean stop;
     private static boolean gameDocument(byte[][] row) {
-        if (row != null) found.add(new String(row[0], StandardCharsets.UTF_8));
+        if (row != null) found.add(row[0] == null ? new String(row[1], StandardCharsets.UTF_8)
+                                                  : new String(row[0], StandardCharsets.UTF_8));
         return !stop;
     }
     private byte[][] queryImportMetadata(String address) { throw new AssertionError(address); }
@@ -3978,6 +3987,11 @@ public class SaveRoute extends SDLActivity {
                 || !found.equals(List.of("games/param", "games/data"))) throw new AssertionError(found);
         stop = true;
         if (activity.walkGames("games") || found.size() != 2) throw new AssertionError("Cancel");
+        stop = false;
+        found.clear();
+        if (!activity.walkGames("broken")
+                || !found.equals(List.of("?", "?", "Partial.iso", "Bad size.iso", "broken/e", "broken/data")))
+            throw new AssertionError(found);
         activity.mSaveInbox = new File(args[1], "save-import");
         // Only the second game has saves of the picked names, so a question is about that game.
         openLibrary("TEST00006", "TEST00005");

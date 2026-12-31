@@ -502,7 +502,8 @@ when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](
 
 ### Adding a folder
 
-Choose **Choose a folder** on Welcome. Later, choose **Add files or a folder** in the library.
+Use **Choose a folder** on Welcome. Later, open **Add game** (+) in the library and choose
+**Choose a folder**. An empty library shows **Add files or a folder**.
 Pick a folder or select several files. On a computer you can also drop them onto the window.
 Nakagawa looks in subfolders too. It leaves the files in place and reads the title and icon
 from each game it can identify in an ISO, CSO, ZSO, CHD or PBP. **Cancel** adds nothing.
@@ -513,7 +514,7 @@ and reasons. If a game needs a check to tell it apart, pick its file on its own.
 
 Adding games this way starts no builds. Keep all the ticks or choose a few games and select
 **Set up** to check the discs and queue builds on a computer. To do this later, choose
-**Add files or a folder**, then **Set up games**. Choose **Look again** there to check the last
+**Add game**, then **Set up games**. Choose **Look again** there to check the last
 folder for new games. Nakagawa never watches the folder.
 
 On Windows, the picture and sound pause while you move or resize the game window.
@@ -1818,7 +1819,7 @@ the released version, check out the `v0.1.0` tag, whose player calls itself `0.1
    `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
    `mingw32-make player`.
 2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
-   Later games go in through the **Add a disc image you own** tile in the library.
+   For more games, open **Add game** (+) in the library, then **Choose files** or **Choose a folder**.
 3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
    game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
    from your own disc instead.
