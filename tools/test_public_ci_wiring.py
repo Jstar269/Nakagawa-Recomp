@@ -3028,6 +3028,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
         first, second = (_named_step(text, name) for name in self._SMOKES)
         self.assertLess(text.index(first), text.index(second))
         self.assertNotIn("if", _step_fields(second))
+        # The background emulator may not have made its log yet when a smoke fails at once.
+        self.assertLess(first.index(': > "$RUNNER_TEMP/smoke-evidence/emulator.txt"'), first.index("nohup "))
         for step, smoke in zip((first, second), self._SMOKES.values(), strict=True):
             for uninstall, status in ((0, 0), (0, 2), *([(1, 0)] if step is second else [])):
                 with self.subTest(smoke=smoke, uninstall=uninstall, status=status), \

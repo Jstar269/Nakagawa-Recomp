@@ -4297,6 +4297,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/smoke-evidence"
+          # The file is there before the emulator is: the end of this step reads it, however soon that comes.
+          : > "$RUNNER_TEMP/smoke-evidence/emulator.txt"
           # -accel on: without KVM the emulator stops at once, instead of booting for an hour.
           nohup "$ANDROID_HOME/emulator/emulator" -avd nk-smoke -accel on -gpu swiftshader \
             -cores 4 -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
