@@ -62680,6 +62680,7 @@ static int run_player_state_test(int argc, char **argv) {
         test_every_error_code_has_a_friendly_card();
         return focused_run_status();
     }
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(__ANDROID__)
     if (argc == 2 && strcmp(argv[1], "--blocked-python-card") == 0) {
         char self[NK_MAX_PATH];
         native_test_create_root("py");  /* short on purpose, as "ps" below */
@@ -62688,6 +62689,7 @@ static int run_player_state_test(int argc, char **argv) {
         test_blocked_python_is_not_a_missing_one(self);
         return focused_run_status();
     }
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     if (argc == 2 && strcmp(argv[1], "--backup-held-save") == 0) {
         native_test_create_root("backup-held-save");
@@ -63119,7 +63121,9 @@ static int run_player_state_test(int argc, char **argv) {
     nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
     test_placeholder_spawn_guard_tells_a_program_apart();
     test_fixture_program_waits_for_its_name();
+#if !defined(__ANDROID__)   /* a device has no Python of its own */
     test_outside_python_is_told_apart();
+#endif
 #endif
     if (ace_declarations_only) {
         test_title_package_switches_and_notices();
