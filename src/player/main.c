@@ -7353,7 +7353,8 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char sha1[41];
     char crc32[9];
-    bool had_picture;       /* a refresh: a cover was there when the batch was made */
+    bool had_picture;
+    NkCoverArtOptions options;
     NkCoverArtStatus status;
 } PlayerCoverArtWorkItem;
 
@@ -7463,7 +7464,7 @@ static int SDLCALL cover_art_thread_main(void *userdata) {
         job->items[i].status = nk_cover_art_fetch_for_disc(
             job->transport, &job->http, &dat, job->data_root,
             job->items[i].disc_id, job->items[i].sha1, job->items[i].crc32,
-            NULL, cover_art_cancelled, job, &job->cache_lock, &art_source);
+            &job->items[i].options, cover_art_cancelled, job, &job->cache_lock, &art_source);
     }
     if (loaded) nk_disc_dat_free(&dat);
     if (player_worker_ends_alone(&job->done)) {
@@ -7648,8 +7649,10 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
         const bool refresh = player_app_cover_art_refresh_due(app, game->content_sha1);
         if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED && !refresh) continue;
         bool there;
-        bool ask = nk_cover_art_needs_download(data_root, game->content_sha1, refresh, &there);
+        NkCoverArtOptions options = {0};
+        bool ask = nk_cover_art_needs_download(data_root, game->content_sha1, refresh, &options, &there);
         if (there) app->cover_art_state[g] = PLAYER_COVER_CACHED;
+        else if (!ask) app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
         if (!ask || (there && !app->cover_art_available)) continue;
         if (!app->cover_art_available) {
             /* Where covers can't download, no request is made and no worker starts (#5663). */
@@ -7657,7 +7660,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
             continue;
         }
         if (!downloads) {
-            app->cover_art_state[g] = PLAYER_COVER_HELD;
+            if (!there) app->cover_art_state[g] = PLAYER_COVER_HELD;
             continue;
         }
         if (!batch) {
@@ -7687,7 +7690,8 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
             snprintf(slot->sha1, sizeof(slot->sha1), "%s", game->content_sha1);
             snprintf(slot->crc32, sizeof(slot->crc32), "%s", game->content_crc32);
             slot->had_picture = there;
-        } else if (!seen && !there) {
+            slot->options = options;
+        } else if (!seen) {
             app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
         }
     }

@@ -27481,9 +27481,9 @@ void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtSta
         }
     }
     if (cancelled) return;
-    /* Not requested again this session (a library sync resets cover_art_state); Refresh
-       forgets it. */
-    if (!there) (void)nk_cover_art_misses_add(&app->cover_art_misses, sha1);
+    /* A library sync can retry a failed connection. Only a definite miss lasts. */
+    if (!there && status == NK_COVER_ART_NOT_FOUND)
+        (void)nk_cover_art_misses_add(&app->cover_art_misses, sha1);
     player_dev_log_add(app, "covers", "%s: %s%s", disc_id, nk_cover_art_status_name(status),
                        had_picture && status != NK_COVER_ART_OK ? ", the old cover stays" : "");
     if (!player_app_cover_art_refresh_due(app, sha1)) return;

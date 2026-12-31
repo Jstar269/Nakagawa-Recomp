@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define NK_COVER_ART_READ_CHUNK 16384u
 
@@ -466,10 +467,61 @@ cleanup:
     return status;
 }
 
-bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached) {
-    char path[NK_MAX_PATH];
-    *cached = nk_cover_art_cache_path(root, sha1, path, sizeof(path)) && nk_platform_file_exists(path);
-    return refresh || !*cached;
+/* A .retry file holds M (no picture) or F (a fallback) and the last check in Unix seconds.
+   Neither record applies if the picture has since appeared or disappeared. */
+static int64_t last_check(const char *record, bool cached) {
+    char text[24];
+    FILE *f = nk_fopen_utf8(record, "rb");
+    if (!f) return 0;
+    size_t n = fread(text, 1, sizeof(text), f);
+    bool complete = feof(f) && !ferror(f);
+    fclose(f);
+    if (!complete || n < 2 || n >= sizeof(text) || text[0] != (cached ? 'F' : 'M')) return 0;
+    text[n] = '\0';
+    char *end;
+    int64_t when = strtoll(text + 1, &end, 10);
+    return end == text + n && when > 0 ? when : 0;
+}
+
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh,
+                                 NkCoverArtOptions *options, bool *cached) {
+    char path[NK_MAX_PATH], record[NK_MAX_PATH + 8];
+    *cached = false;
+    if (!nk_cover_art_cache_path(root, sha1, path, sizeof(path))) return false;
+    *cached = nk_platform_file_exists(path);
+    if (options) options->preferred_only = *cached && !refresh;
+    if (refresh) return true;
+    snprintf(record, sizeof(record), "%s.retry", path);
+    int64_t checked = last_check(record, *cached);
+    if (!checked) return !*cached;
+    const int64_t now = options && options->now ? options->now : time(NULL);
+    return now < checked || now - checked >= (*cached ? 7 : 1) * 86400;
+}
+
+static NkCoverArtStatus remember_result(const char *path, NkCoverArtStatus status,
+                                       bool fallback, int64_t now,
+                                       NkCoverArtCancelFn cancel, void *context,
+                                       const NkCoverArtCacheLock *lock) {
+    char record[NK_MAX_PATH + 8], text[24];
+    snprintf(record, sizeof(record), "%s.retry", path);
+    const bool locked = lock && lock->lock && lock->unlock;
+    if (locked) lock->lock(lock->context);
+    if (cancel && cancel(context)) {
+        if (status == NK_COVER_ART_NOT_FOUND) status = NK_COVER_ART_CANCELLED;
+    } else if (status != NK_COVER_ART_NOT_FOUND && !fallback) {
+        (void)nk_remove_utf8(record);
+    } else {
+        bool cached = nk_platform_file_exists(path);
+        /* A failed refresh must not turn a personal or preferred picture into a fallback. */
+        if (fallback || !cached || last_check(record, true)) {
+            if (!now) now = time(NULL);
+            int n = snprintf(text, sizeof(text), "%c%lld", cached ? 'F' : 'M', (long long)now);
+            if (now > 0 && n > 0 && (size_t)n < sizeof(text))
+                (void)write_file_atomic(record, (const uint8_t *)text, (size_t)n);
+        }
+    }
+    if (locked) lock->unlock(lock->context);
+    return status;
 }
 
 #define COVER_LIMIT 4u
@@ -548,7 +600,7 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              const char *disc_id,
                                              const char *sha1_hex,
                                              const char *crc32_hex,
-                                             const NkCoverArtProviders *providers,
+                                             const NkCoverArtOptions *options,
                                              NkCoverArtCancelFn should_cancel, void *cancel_ctx,
                                              const NkCoverArtCacheLock *cache_lock,
                                              NkCoverArtSource *out_source) {
@@ -567,6 +619,9 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
     /* A disc with one of its two hashes in the list is no unlisted copy: ask for nothing. */
     const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
     size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
+    const int64_t now = options ? options->now : 0;
+    const bool preferred_only = options && options->preferred_only;
+    if (preferred_only && count) count = 1;
     for (size_t i = 0; i < count; i++) {
         if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;
         primary_status = nk_cover_art_fetch_url(transport, transport_context, url,
@@ -574,41 +629,40 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                                 should_cancel, cancel_ctx, cache_lock);
         if (primary_status == NK_COVER_ART_OK || primary_status == NK_COVER_ART_UNCHANGED) {
             if (out_source) *out_source = NK_COVER_ART_SOURCE_LIBRETRO;
-            return primary_status;
+            return remember_result(dest_path, primary_status, i != 0, now,
+                                   should_cancel, cancel_ctx, cache_lock);
         }
         if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
     }
 
-    if (count == COVER_LIMIT) return primary_status;
     if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
 
     /* RetroAchievements (#1316) fallback seam: only queried when primary lookup
        found no Redump/libretro box art and a provider is installed. */
-    if (providers && providers->fallback) {
+    if (count < COVER_LIMIT && !preferred_only && options && options->fallback) {
         char fb_url[NK_COVER_ART_URL_MAX];
         char fb_hosts[256];
         memset(fb_url, 0, sizeof(fb_url));
         memset(fb_hosts, 0, sizeof(fb_hosts));
-        if (providers->fallback(providers->fallback_context,
-                                disc_id ? disc_id : "",
-                                sha1_hex ? sha1_hex : "",
-                                crc32_hex ? crc32_hex : "",
-                                fb_url, sizeof(fb_url),
-                                fb_hosts, sizeof(fb_hosts)) &&
+        if (options->fallback(options->fallback_context,
+                              disc_id ? disc_id : "",
+                              sha1_hex ? sha1_hex : "",
+                              crc32_hex ? crc32_hex : "",
+                              fb_url, sizeof(fb_url),
+                              fb_hosts, sizeof(fb_hosts)) &&
             strncmp(fb_url, "https://", 8u) == 0 && fb_hosts[0] != '\0') {
             NkCoverArtStatus fb_status = nk_cover_art_fetch_url(
                 transport, transport_context, fb_url, fb_hosts, dest_path,
                 should_cancel, cancel_ctx, cache_lock);
             if (fb_status == NK_COVER_ART_OK || fb_status == NK_COVER_ART_UNCHANGED) {
                 if (out_source) *out_source = NK_COVER_ART_SOURCE_RETROACHIEVEMENTS;
-                return fb_status;
+                return remember_result(dest_path, fb_status, true, now,
+                                       should_cancel, cancel_ctx, cache_lock);
             }
-            if (fb_status == NK_COVER_ART_CANCELLED || fb_status == NK_COVER_ART_OWN_PICTURE ||
-                fb_status == NK_COVER_ART_UNSUPPORTED) {
-                return fb_status;
-            }
+            if (fb_status != NK_COVER_ART_NOT_FOUND) return fb_status;
         }
     }
 
-    return primary_status;
+    if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
+    return remember_result(dest_path, primary_status, false, now, should_cancel, cancel_ctx, cache_lock);
 }

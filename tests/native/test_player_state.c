@@ -62390,6 +62390,15 @@ static void test_cover_art_eligible(void) {
     app->disc_check.running = false;
     app->cover_art_available = true;
     app->settings.download_cover_art = true;
+    /* #6256: a failed request settles this pass, but a library sync can try again. */
+    const NkCoverArtStatus failures[] = {NK_COVER_ART_UNREACHABLE, NK_COVER_ART_INVALID_PNG,
+        NK_COVER_ART_REDIRECT_REFUSED, NK_COVER_ART_IO_ERROR, NK_COVER_ART_NO_MATCH};
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        app->cover_art_state[0] = PLAYER_COVER_FETCHING;
+        player_app_cover_art_result(app, game->content_sha1, failures[i], false);
+        assert(app->cover_art_state[0] == PLAYER_COVER_UNAVAILABLE);
+        assert(!nk_cover_art_misses_contains(&app->cover_art_misses, game->content_sha1));
+    }
     player_app_refresh_cover_art(app);
     app->cover_art_state[0] = PLAYER_COVER_FETCHING;
     player_app_cover_art_result(app, game->content_sha1, NK_COVER_ART_NOT_FOUND, false);
