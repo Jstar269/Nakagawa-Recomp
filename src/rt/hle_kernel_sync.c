@@ -972,10 +972,11 @@ static uint32_t h_CreateMbx(CpuState *s) {
     /* a0=name, a1=attr, a2=option (PSPSDK SceKernelMbxOptParam, unused). */
     (void)A2;
     char name[32] = {0};   /* as in h_CreateMsgPipe */
-    name[0] = '\0';
-    if (A0) {
-        if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    }
+    if (!A0) return SCE_KERNEL_ERROR_ERROR;
+    if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    /* PSPAutotests threads/mbx/create records these refusals, not a complete mask. */
+    if (A1 == 0x200u || A1 == 0x300u || A1 == 0x900u || A1 == 0x1200u)
+        return SCE_KERNEL_ERROR_ILLEGAL_ATTR;
     Mbx *m = mbx_new_slot();   /* the PSP has no mailbox limit; the table grows */
     memset(m, 0, sizeof *m);
     m->used = 1;
@@ -1086,9 +1087,9 @@ static uint32_t h_SendMbx(CpuState *s) {
 static uint32_t h_PollMbx(CpuState *s) {
     Mbx *m = mbx_find(A0);
     if (!m) return SCE_KERNEL_ERROR_UNKNOWN_MBXID;
+    if (m->nmsgs <= 0) return SCE_KERNEL_ERROR_MBX_EMPTY;
     uint32_t pmsg = A1;
     if (!pmsg || !sr_guest_span_writable(pmsg, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (m->nmsgs <= 0) return SCE_KERNEL_ERROR_MBX_EMPTY;
     MEM_W32(pmsg, mbx_dequeue(m));
     return 0;
 }

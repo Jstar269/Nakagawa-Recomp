@@ -15646,8 +15646,32 @@ static void test_sysreg_virtual_registry(void) {
     expect(r == SYSREG_E_NOT_FOUND, "a category path without its leading '/' is refused as not found");
     (void)sysreg_open_category(reg, "/CONFIG//SYSTEM", 1u, &r);
     expect(r == SYSREG_E_NOT_FOUND, "a category path with an empty component is refused as not found");
+    /* PSPAutotests tests/misc/reg.expected at e614d1e0. */
+    (void)sysreg_open_category(reg, "", 2u, &r);
+    expect(r == 0x80082716u, "an empty category path returns 0x80082716");
     (void)sysreg_open_category(reg, "/", 1u, &r);
-    expect(r == SYSREG_E_NOT_FOUND, "the bare root path names no category");
+    expect(r == 0x80082716u, "the bare root path names no category");
+    (void)sysreg_open_category(reg, "/", 2u, &r);
+    expect(r == 0x80082716u, "the root path returns 0x80082716 in mode 2");
+    (void)sysreg_open_category(reg, "/DATA/FANT", 2u, &r);
+    expect(r == 0x80082718u && MEM_R32(SYSREG_OUT) == 0u, "mode 2 refuses a missing DATA category");
+    (void)sysreg_open_category(reg, "/DATA/FANT/", 2u, &r);
+    expect(r == 0x80082718u, "one trailing slash leaves the category unchanged");
+    (void)sysreg_open_category(reg, "CONFIG", 2u, &r);
+    expect(r == SYSREG_E_NOT_FOUND, "a relative path keeps its error in mode 2");
+    (void)sysreg_open_category(reg, "/DATA/FONT/extra", 2u, &r);
+    expect(r == SYSREG_E_NOT_FOUND, "a missing font entry keeps its own error");
+    (void)sysreg_open_category(reg, "/DATA/FANT", 1u, &r);
+    expect(r == SYSREG_E_NOT_FOUND, "mode 1 still finds no such DATA category");
+    uint32_t font = sysreg_open_category(reg, "/DATA/FONT", 2u, &r);
+    expect(r == 0u && font != 0u, "mode 2 opens an existing DATA category");
+    (void)sysreg_open_category(0x12345678u, "/DATA/FONT", 2u, &r);
+    expect(r == 0x80082715u, "a bad registry handle cannot open DATA/FONT");
+    (void)sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, font, 0u, 0u, 0u, 0u);
+    /* Only mode 1 under /CONFIG is measured (PSP-REGISTRY-001). Keep the mode-2 model. */
+    uint32_t added = sysreg_open_category(reg, "/CONFIG/NEW", 2u, &r);
+    expect(r == 0u && added != 0u && sysreg_keys_num(config) == 24u, "mode 2 still creates a CONFIG child");
+    (void)sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, added, 0u, 0u, 0u, 0u);
     memset(long_text, 'A', sizeof(long_text) - 1u);
     long_text[0] = '/';
     long_text[sizeof(long_text) - 1u] = '\0';
@@ -15657,7 +15681,7 @@ static void test_sysreg_virtual_registry(void) {
     MEM_W8((SR_GUEST_RAM_END - 0x1u), 'C');
     expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, reg, (SR_GUEST_RAM_END - 0x2u), 1u, SYSREG_OUT, 0u) == SYSREG_E_ILLEGAL_ADDR,
            "a category name that runs off guest memory is refused with ILLEGAL_ADDR");
-    expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, 0x12345678u, SYSREG_NAME, 1u, SYSREG_OUT, 0u) == SYSREG_E_BAD_HANDLE,
+    expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, 0x12345678u, SYSREG_NAME, 1u, SYSREG_OUT, 0u) == 0x80082715u,
            "sceRegOpenCategory refuses a bad registry handle");
 
     /* Unknown keys, bad handles and spans on the key calls. */
@@ -85305,14 +85329,34 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
         cpu.r[5] = (SR_GUEST_RAM_END - 0x1u); /* 4-byte output crosses the guest-memory boundary */
         expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0x800200d3u,
                "sceKernelGetMemoryBlockAddr rejects an invalid output span");
+        expect(b1_call(NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR, uid, 0u, 0u, 0u) == 0x800200d3u,
+               "sceKernelGetMemoryBlockAddr rejects a NULL output");
         expect(memblock_free(uid) == 0u, "sceKernelFreeMemoryBlock releases its allocation");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
         cpu.r[5] = addr_out;
-        expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0x800200cbu,
-               "sceKernelGetMemoryBlockAddr rejects a freed UID");
+        MEM_W32(addr_out, 0xdeadbeefu);
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0u && MEM_R32(addr_out) == 0u,
+               "sceKernelGetMemoryBlockAddr returns 0 and writes a null head after free");
         expect(memblock_free(uid) == 0x800200cbu, "sceKernelFreeMemoryBlock rejects a freed UID");
     }
+
+    /* PSPAutotests tests/sysmem/memblock.expected at e614d1e0, Partition usage and Invalid uids.
+     * The output word follows uOFW sceKernelGetMemoryBlockAddr and sysmem/partition.expected. */
+    const uint32_t get_head = 0x9d9a5ba1u;
+    uid = memblock_alloc(name, 1u, 0x100u, 0u);
+    uint32_t head = b1_call(get_head, uid, 0u, 0u, 0u);
+    expect(head != 0u && head == memblock_addr(uid, addr_out), "GetBlockHeadAddr takes a memory block UID");
+    expect(b1_call(0xb6d61d02u, uid, 0u, 0u, 0u) == 0u, "FreePartitionMemory takes a memory block UID");
+    expect(memblock_free(uid) == 0x800200cbu, "FreePartitionMemory already released the memory block");
+    uid = b1_call(0x237dbd4fu, 2u, name, 1u, 0x100u);
+    head = b1_call(get_head, uid, 0u, 0u, 0u);
+    expect(head != 0u && head == memblock_addr(uid, addr_out), "GetMemoryBlockAddr takes a partition UID");
+    expect(memblock_free(uid) == 0u, "FreeMemoryBlock takes a partition UID");
+    expect(memblock_free(uid) == 0x800200cbu, "a partition block can only be freed once");
+    MEM_W32(addr_out, 0xdeadbeefu);
+    expect(b1_call(NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR, uid, addr_out, 0u, 0u) == 0u &&
+               MEM_R32(addr_out) == 0u, "a freed partition block has a null head");
 
     /* Names: NULL fails with 0x80020001; empty and longer than the name field allocate. */
     expect(memblock_alloc(0u, 1u, 0x100u, 0u) == 0x80020001u, "a NULL name returns 0x80020001");
@@ -91661,6 +91705,18 @@ static void test_mbx_lifecycle_and_ordering(void) {
     expect(selftest_mbx_delete(0xdeadbeefu) == MBX_UNKNOWN_ID_ERR,
            "MBX: DeleteMbx unknown id is 0x8002019B");
 
+    /* PSPAutotests tests/threads/mbx/{create/create,poll/poll}.expected at e614d1e0. */
+    expect(b1_call(NID_MBX_CREATE, 0u, 0u, 0u, 0u) == 0x80020001u, "CreateMbx refuses a NULL name");
+    expect(selftest_mbx_create(0x200u) == 0x80020191u, "CreateMbx refuses attr 0x200");
+    expect(selftest_mbx_create(0x300u) == 0x80020191u, "CreateMbx refuses attr 0x300");
+    expect(selftest_mbx_create(0x900u) == 0x80020191u, "CreateMbx refuses attr 0x900");
+    expect(selftest_mbx_create(0x1200u) == 0x80020191u, "CreateMbx refuses attr 0x1200");
+    const uint32_t attrs[] = { 1u, 0x10u, 0x100u, 0x122u, 0x400u, 0x422u, 0x500u };
+    for (unsigned i = 0; i < sizeof attrs / sizeof attrs[0]; i++) {
+        uint32_t box = selftest_mbx_create(attrs[i]);
+        expect((int32_t)box > 0 && selftest_mbx_delete(box) == 0u, "CreateMbx accepts a recorded attribute");
+    }
+
     /* ---- 2. Empty poll is MBX_EMPTY (0x800201B2) ---- */
     uint32_t mbx = selftest_mbx_create(0);
     expect(mbx != 0 && (mbx >> 31) == 0, "MBX: CreateMbx returns a UID");
@@ -91668,6 +91724,7 @@ static void test_mbx_lifecycle_and_ordering(void) {
     expect(selftest_mbx_poll(mbx, out) == MBX_EMPTY_ERR,
            "MBX: empty poll returns 0x800201B2");
     expect(MEM_R32(out) == 0xfeedfaceu, "MBX: empty poll leaves outptr untouched");
+    expect(selftest_mbx_poll(mbx, 0u) == MBX_EMPTY_ERR, "an empty mailbox needs no output pointer");
 
     /* ---- 3. FIFO circular delivery ---- */
     uint32_t m0 = MBX_MSG_BASE + 0x00u;
@@ -91679,6 +91736,8 @@ static void test_mbx_lifecycle_and_ordering(void) {
     expect(selftest_mbx_send(mbx, m0) == 0, "MBX: SendMbx #0 succeeds");
     expect(selftest_mbx_send(mbx, m1) == 0, "MBX: SendMbx #1 succeeds");
     expect(selftest_mbx_send(mbx, m2) == 0, "MBX: SendMbx #2 succeeds");
+    expect(selftest_mbx_poll(mbx, 0u) == 0x80000103u, "a queued packet still needs a writable output");
+    expect(selftest_mbx_poll(mbx, SR_GUEST_RAM_END - 1u) == 0x80000103u, "a poll needs the whole output word");
 
     /* HARDWARE_ORACLE: FIFO mailboxes link packets circularly. */
     expect(MEM_R32(m0 + 0) == m1, "MBX: FIFO circular link m0->next == m1");
@@ -108870,6 +108929,14 @@ static void test_vtimer_lifecycle(void) {
     s_pace_on = 0;          /* turbo: guest time moves only through sr_hle_advance_time */
     s_vtime_us = 2000000u;
 
+    /* PSPAutotests tests/threads/vtimers/{create,start,stop}.expected at e614d1e0. */
+    uint32_t nameless = vt_call(NID_VT_CREATE, 0u, 0u);
+    expect(nameless == 0x80020001u, "CreateVTimer refuses a NULL name");
+    if ((int32_t)nameless > 0) (void)vt_call(NID_VT_DELETE, nameless, 0u);
+    expect(vt_call(NID_VT_START, 0u, 0u) == 0x800201bfu, "StartVTimer distinguishes UID zero");
+    expect(vt_call(NID_VT_STOP, 0u, 0u) == 0x800201bfu, "StopVTimer distinguishes UID zero");
+    expect(vt_call(NID_VT_START, 0xdeadbeefu, 0u) == VT_BAD_ID_ERR, "StartVTimer refuses an unknown UID");
+    expect(vt_call(NID_VT_STOP, 0xdeadbeefu, 0u) == VT_BAD_ID_ERR, "StopVTimer refuses an unknown UID");
     uint32_t vt = vt_create_named("vt-life");
     expect((int32_t)vt > 0, "CreateVTimer returns a valid UID");
     expect(vt_refer(vt, VT_INFO_SIZE) == 0u, "ReferVTimerStatus returns 0 on a created timer");
@@ -109178,6 +109245,7 @@ static uint32_t s_vth_uid[8], s_vth_common[8], s_vth_returns[8];
 static uint64_t s_vth_sched[8], s_vth_actual[8];
 static int s_vth_intr[8];
 static uint64_t s_vth_episodes[8];   /* VBLANK episodes served before the call */
+static uint64_t s_vth_last_episode;
 static int s_vth_cancel_inside;
 static uint32_t s_vth_cancel_self_rc, s_vth_cancel_zero_rc;
 static uint32_t s_vth_delete_uid, s_vth_delete_rc;   /* a timer the handler deletes, when set */
@@ -109213,6 +109281,7 @@ static void vth_handler_fn(CpuState *cpu) {
         s_vth_intr[n] = sched_is_intr_context();
     }
     if (n < 8u) s_vth_episodes[n] = s_vblank_episodes_served;
+    s_vth_last_episode = s_vblank_episodes_served;
     if (s_vth_cancel_inside) {
         s_vth_cancel_self_rc = vt_call(NID_VT_CANCEL_HANDLER, cpu->r[4], 0u);
         s_vth_cancel_zero_rc = vt_call(NID_VT_CANCEL_HANDLER, 0u, 0u);
@@ -109496,6 +109565,33 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
     expect(s_vth_calls == 4u && s_vth_uid[3] == vt && s_vth_sched[0] == 10000u &&
                s_vth_sched[1] == 15000u && s_vth_sched[2] == 45000u && s_vth_sched[3] == 46000u,
            "returns of 100 us and more count from the scheduled time as returned");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* PSPAutotests tests/threads/vtimers/create.expected at e614d1e0 records 1024 creates.
+ * Delivering all 1024 before VBLANK checks the scheduler's own due list. */
+static void test_vtimer_full_due_list(void) {
+    int saved_pace = s_pace_on;
+    vth_fixture();
+    uint32_t timers[1024];
+    unsigned armed = 0;
+    for (unsigned i = 0; i < 1024u; i++) {
+        uint32_t uid = timers[i] = vt_create_named("full");
+        if ((int32_t)uid > 0 && vt_call(NID_VT_START, uid, 0u) == 0u &&
+            vth_set(uid, 4000u, VTH_ENTRY, 0u) == 0u) armed++;
+    }
+    expect(armed == 1024u, "1024 VTimers can run at once");
+    expect((int32_t)vt_create_named("overflow") < 0, "the runtime refuses a timer beyond its table");
+    const uint64_t episodes = s_vblank_episodes_served;
+    const uint32_t token = sched_suspend_interrupts();
+    s_vbl_next_us = 2005000u;
+    s_vtime_us = 2010000u;
+    sched_resume_interrupts(token);
+    expect(s_vth_calls == 1024u && s_vth_last_episode == episodes && s_vblank_episodes_served == episodes + 1u,
+           "all 1024 due VTimers run before the pending VBLANK");
+    for (unsigned i = 0; i < 1024u; i++)
+        if ((int32_t)timers[i] > 0) (void)vt_call(NID_VT_DELETE, timers[i], 0u);
     s_cur = -1;
     s_pace_on = saved_pace;
 }
@@ -116185,6 +116281,7 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--vtimer") == 0) {
         test_vtimer_lifecycle();
         test_vtimer_measured_limits_and_base();
+        test_vtimer_full_due_list();
         test_vtimer_time_wide_and_setters();
         test_vtimer_set_time_while_scheduled();
         test_vtimer_handler_registration_and_errors();
@@ -116693,6 +116790,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_loadexec_pipe_and_timer();
     test_vtimer_lifecycle();
     test_vtimer_measured_limits_and_base();
+    test_vtimer_full_due_list();
     test_vtimer_time_wide_and_setters();
     test_vtimer_set_time_while_scheduled();
     test_vtimer_handler_registration_and_errors();

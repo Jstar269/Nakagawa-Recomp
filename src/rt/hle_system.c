@@ -40,10 +40,8 @@
  *    sceRegFlushCategory and sceRegFlushRegistry before closing.
  *
  * UNMEASURED: the oracle never writes the registry, so every write semantic below is unmeasured.
- * Apart from the three measured codes (not-found 0x8008271D and bad handle 0x8008272E, applied to
- * every other not-found and invalid-handle case by analogy with the one call each was measured on,
- * and sceRegCloseRegistry's own 0x80082715), the
- * error codes are errno-class (0x8001xxxx, newlib numbering) project choices, as is the check order.
+ * Unmeasured errors reuse the key lookup and handle codes above or errno (0x8001xxxx, newlib
+ * numbering). The check order is a project choice.
  *
  * Model (project choices where the sources are silent; each one is unmeasured):
  *  - Defaults: the measured tree, except the user's own saved network profiles
@@ -57,7 +55,7 @@
  *    (passwords, network and account keys) never hold a real value. Reading a placeholder logs
  *    once, naming the key. RegParam regtype and name are
  *    not checked; every open serves the one system registry.
- *  - An open of a missing category creates it in either mode (measured for mode 1), cutting each
+ *  - Under /CONFIG a missing category is created in either mode (measured for mode 1), cutting each
  *    new name to 26 bytes; lookups compare whole names, so a longer name never matches a stored
  *    one. sceRegCreateKey cuts names the same way (inferred: categories are DIR keys in the same
  *    name table).
@@ -99,7 +97,9 @@
 #define SREG_TAG_KEY 0x524b0000u /* 'RK' key handle; low 16 bits = the entry's node id */
 #define SREG_ERR_ILLEGAL_ADDR 0x80000103u /* SCE_KERNEL_ERROR_ILLEGAL_ADDR: bad guest pointer or span */
 #define SREG_ERR_BAD_HANDLE 0x8008272eu   /* measured: sceRegGetKeysNum on a forged handle */
-#define SREG_ERR_CLOSE_HANDLE 0x80082715u /* measured: sceRegCloseRegistry on a closed or forged handle */
+#define SREG_ERR_REG_HANDLE 0x80082715u   /* CloseRegistry and OpenCategory */
+#define SREG_ERR_ROOT 0x80082716u
+#define SREG_ERR_NO_CATEGORY 0x80082718u
 #define SREG_ERR_PERM 0x80010001u         /* EPERM: a default category cannot be removed */
 #define SREG_ERR_NOMEM 0x8001000cu        /* ENOMEM: handle slots exhausted */
 #define SREG_ERR_ACCES 0x8001000du        /* EACCES: a write through a mode-1 (read-only) handle */
@@ -248,7 +248,7 @@ static uint32_t h_RegOpenRegistry(CpuState *s) {
 
 static uint32_t h_RegCloseRegistry(CpuState *s) {
     int slot = sreg_reg_slot(A0);
-    if (slot < 0) return SREG_ERR_CLOSE_HANDLE;
+    if (slot < 0) return SREG_ERR_REG_HANDLE;
     s_sreg_reg[slot].open = 0;
     return 0;
 }
@@ -259,30 +259,33 @@ static uint32_t h_RegFlushRegistry(CpuState *s) {
     return sreg_persist("sceRegFlushRegistry");
 }
 
-/* sceRegOpenCategory(REGHANDLE h, const char *name, int mode, REGHANDLE *hd). An open of a missing
- * category creates it in either mode (measured for mode 1; see the model above); mode 2 also
- * allows writes through the handle. */
+/* PSPAutotests tests/misc/reg.expected at e614d1e0 records a bad handle, both root
+ * spellings and a missing child of /DATA in mode 2. Mode 2 under /CONFIG is unmeasured. */
 static uint32_t h_RegOpenCategory(CpuState *s) {
     uint32_t reg = A0, name = A1, mode = A2, out = A3, err = 0, rc;
     char path[SREG_PATH_BYTES];
     int slot = -1, node, created = 0;
-    if (sreg_reg_slot(reg) < 0) return SREG_ERR_BAD_HANDLE;
+    if (sreg_reg_slot(reg) < 0) return SREG_ERR_REG_HANDLE;
     if (!out || !sr_guest_span_writable(out, 4u)) return SREG_ERR_ILLEGAL_ADDR;
     rc = sreg_guest_name(name, path, SREG_PATH_BYTES);
     if (rc) return rc;
     if (mode != 1u && mode != 2u) return SREG_ERR_INVAL;
+    if (!path[0] || !strcmp(path, "/")) return SREG_ERR_ROOT;
     for (uint32_t i = 0; i < SREG_CAT_SLOTS && slot < 0; i++)
         if (!s_sreg_cat[i].open) slot = (int)i;
     if (slot < 0) return SREG_ERR_NOMEM;
     node = sreg_walk(path, 1, 0u, &err, &created);
     if (node < 0) {
+        if (mode == 2u && err == SREG_ERR_NOT_FOUND && !strncmp(path, "/DATA/", 6u)) {
+            const char *slash = strchr(path + 6, '/');
+            if (!slash || !slash[1]) err = SREG_ERR_NO_CATEGORY;
+        }
         nk_guest_log("sceRegOpenCategory: refused category path \"%s\" (0x%08x)\n", path, err);
         return err;
     }
     if (created) {
         s_sreg_dirty = 1;
-        fprintf(stderr, "sceRegOpenCategory: created category \"%s\" (an open of a missing category "
-                        "creates it, as measured on a PSP-3000)\n", path);
+        nk_guest_log("sceRegOpenCategory: created \"%s\" in mode %u\n", path, mode);
     }
     if ((s_sreg_nodes[node].flags & SREG_NODE_READONLY) && getenv("SR_FONTLOG"))
         fprintf(stderr, "sceRegOpenCategory: opened \"%s\" (mode %u, read-only font subtree)\n", path, mode);

@@ -1359,7 +1359,6 @@ void sr_hle_test_partition_reset(void) {
     s_heap_last_bump = 0;
     s_nblocks = 0;
     memset(s_blocks, 0, sizeof(s_blocks));
-    memset(s_memory_blocks, 0, sizeof(s_memory_blocks));
     s_nfree_blocks = 0;
     memset(s_free_blocks, 0, sizeof(s_free_blocks));
     hle_atrac_context_reset();   /* the ATRAC context table's block is gone with the partition */
@@ -5579,7 +5578,6 @@ void loadexec_reset_user_partition(void) {
     s_heap_last_bump = 0;
     s_nblocks = 0;
     memset(s_blocks, 0, sizeof(s_blocks));
-    memset(s_memory_blocks, 0, sizeof(s_memory_blocks));
     s_nfree_blocks = 0;
     memset(s_free_blocks, 0, sizeof(s_free_blocks));
 }

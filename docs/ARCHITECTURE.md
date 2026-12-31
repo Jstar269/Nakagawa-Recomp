@@ -1373,7 +1373,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |
 | Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
 | Mutexes, lightweight mutexes, mailboxes, with their waiters and queued messages | `s_mutexes` and `s_mbx_table`, `src/rt/hle.c`; `s_lwwait`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
-| Fixed, variable and thread-local pools, memory blocks, the volatile region's lock, with their waiters | `s_fpl_table` and `s_vpl_table`, `src/rt/hle.c`; `s_memory_blocks`, `s_tlspls` and `s_volatile_locked`, `src/rt/hle_kernel_memory.c` | held (`POOL`) |
+| Fixed, variable and thread-local pools, the volatile region's lock and their waiters | `s_fpl_table` and `s_vpl_table` in `src/rt/hle.c`, `s_tlspls` and `s_volatile_locked` in `src/rt/hle_kernel_memory.c` | held (`POOL`) |
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
 | VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
 | System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |

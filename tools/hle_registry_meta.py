@@ -578,7 +578,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
             "PSPAutotests tests/sysmem/memblock.expected lines 9 and 25 to 33 (774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party recording made on a PSP): type 1 allocates, and a second type-1 block lies its size rounded up to 0x100 below the first",
         ],
-        "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)",
+        "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; both allocation calls return partition block IDs (memblock.expected, Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)",
     },
     "h_AtracGetAtracID": {
         "status": "partial",
@@ -890,11 +890,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_GetMemoryBlockAddr": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/sysmem/memblock.expected at e614d1e0 (the addresses of blocks of 1 to 0x10001 bytes)",
+            "PSPAutotests tests/sysmem/memblock.expected at e614d1e0 (size deltas and a partition block before and after free)",
+            "uOFW src/kd/sysmem/memblock.c (sceKernelGetMemoryBlockAddr writes the block head)",
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias",
             "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
         ],
-        "limitation": "takes only the ids of sceKernelAllocMemoryBlock: that recording gives 0 for an id of sceKernelAllocPartitionMemory, also after it was freed, where this gives 0x800200cb; the refusal of a bad output pointer is not measured",
+        "limitation": "both kinds of ID return 0. The null head after free and the bad output pointer code follow uOFW. The recording shows only the return code after free",
     },
     "h_FreeMemoryBlock": {
         "status": "partial",
@@ -903,7 +904,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias",
             "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
         ],
-        "limitation": "takes only the ids of sceKernelAllocMemoryBlock: that recording frees a block of sceKernelAllocPartitionMemory with it too, where this gives 0x800200cb",
+        "limitation": "either kind of block can be freed once. Rescheduling during a free is unmeasured",
     },
     "h_DisplayWaitVblankStartMulti": {
         "status": "partial",
@@ -3600,7 +3601,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering",
             "tests/native/hle_thread_selftest.c:test_mbx_has_no_host_table_limits",
         ],
-        "limitation": "a NULL name and the attributes 0x200, 0x300, 0x900 and 0x1200 make a mailbox here, where that recording refuses them with 0x80020001 and 0x80020191; the answer inside an interrupt handler is unmeasured (#339, #341)",
+        "limitation": "a NULL name returns 0x80020001. Attributes 0x200, 0x300, 0x900 and 0x1200 return 0x80020191. The full attribute mask and interrupt context are unmeasured (#339, #341)",
     },
     "h_DeleteMbx": {
         "status": "partial",
@@ -3643,7 +3644,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering",
             "tests/native/hle_thread_selftest.c:test_mbx_send_already_queued_packet",
         ],
-        "limitation": "an empty mailbox without a message pointer gives the bad-pointer code here, where that recording gives 0x800201b2; what a bad pointer gives while a packet waits is unmeasured (#339, #341)",
+        "limitation": "an empty mailbox returns 0x800201b2 even without a message pointer. The bad pointer code when a packet waits is unmeasured (#339, #341)",
     },
     "h_CancelReceiveMbx": {
         "status": "partial",
@@ -3689,8 +3690,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-VTIMER-001 and PSP-HLE-VTIMER-003)",
             "tests/native/hle_thread_selftest.c:test_vtimer_lifecycle",
             "tests/native/hle_thread_selftest.c:test_vtimer_measured_limits_and_base",
+            "tests/native/hle_thread_selftest.c:test_vtimer_full_due_list",
         ],
-        "limitation": "the option struct is ignored, as on a PSP (pspautotests vtimers/create.expected at 2ed7c9c5, recorded on a PSP: every declared size creates the same timer), and an unreadable one stops the run by name; 64 creates in a row are measured (PSP-HLE-VTIMER-003), so the table holds 64, while the same PSP-recorded output shows 1024 creates succeed; a NULL name is accepted here, where that output shows 0x80020001; the no-slot code 0x80020190 is unmeasured; the microsecond unit is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)",
+        "limitation": "a NULL name returns 0x80020001. The option size is ignored. An unreadable option stops the run by name. The table holds 1024 timers as recorded. The PSP limit and the no-slot code 0x80020190 are unmeasured (#325)",
     },
     "h_StartVTimer": {
         "status": "partial",
@@ -3700,7 +3702,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_vtimer_lifecycle",
             "tests/native/hle_thread_selftest.c:test_vtimer_measured_limits_and_base",
         ],
-        "limitation": "id 0 gives 0x800201be here, where that recording gives 0x800201bf; the base, the system time at Start, and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)",
+        "limitation": "ID 0 returns 0x800201bf. The base, the system time at Start, and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)",
     },
     "h_StopVTimer": {
         "status": "partial",
@@ -3710,7 +3712,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_vtimer_lifecycle",
             "tests/native/hle_thread_selftest.c:test_vtimer_measured_limits_and_base",
         ],
-        "limitation": "id 0 gives 0x800201be here, where that recording gives 0x800201bf; the microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)",
+        "limitation": "ID 0 returns 0x800201bf. The microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)",
     },
     "h_DeleteVTimer": {
         "status": "partial",
@@ -4819,11 +4821,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-REGISTRY-001: registry-category-*)",
-            "PSPAutotests tests/misc/reg.expected at e614d1e0 (0 for DATA/FONT and CONFIG/PREMO)",
+            "PSPAutotests tests/misc/reg.expected at e614d1e0 (DATA/FONT, CONFIG/PREMO, missing DATA/FANT in mode 2, root paths and a bad registry handle)",
             "tests/native/hle_thread_selftest.c:test_sysreg_virtual_registry",
             "tests/native/hle_thread_selftest.c:test_sysreg_write_model",
         ],
-        "limitation": "opens a category of the measured tree with 512 project-bounded handles; an open of a missing category creates it in either mode, cutting new names to 26 bytes (measured on PSP-3000 6.6.1, 2026-10-09, read-only enumeration for mode 1); the recording's other answers are not modeled: 0x80082718 for a missing category under DATA in mode 2, 0x80082716 for no name and for /, 0x80082715 for a bad registry handle; the console's failure to reopen such a cut name is not modeled either; write semantics and the errno-class codes are not hardware measured",
+        "limitation": "a bad registry handle returns 0x80082715, an empty path or / returns 0x80082716 and a missing child of /DATA in mode 2 returns 0x80082718. Under /CONFIG both modes create missing categories and cut names to 26 bytes. Only mode 1 was measured there. The console failed to reopen the cut name. The runtime allows 512 handles. Writes and errno codes are unmeasured",
     },
     "h_RegCloseCategory": {
         "status": "partial",

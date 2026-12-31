@@ -3599,7 +3599,7 @@ void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
  * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
  * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
  * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
-#define SR_SCHED_VTIMER_DUE_MAX 64u
+#define SR_SCHED_VTIMER_DUE_MAX 1024u
 typedef struct {
     uint64_t deadline;
     uint32_t uid;

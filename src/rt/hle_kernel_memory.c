@@ -13,8 +13,6 @@
 #include "hle_internal.h"
 #include "state_direct.h" /* direct save states: the pools and their waits (#2146) */
 
-HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
-
 static uint32_t h_SetCompiledSdkVersion(CpuState *s) { return sr_sdkver_set(&g_sdk_version, A0); }
 /* sceKernelGetCompiledSdkVersion(void): the number the last Set call stored. PSPAutotests
  * tests/misc/sdkver.expected (rev 49ed32cd, recorded on a PSP) reads it back after every Set variant. */
@@ -221,13 +219,6 @@ static uint32_t h_FreePartitionMemory(CpuState *s) {
     return free_block(A0);
 }
 
-static HleMemoryBlock *memory_block_find(uint32_t uid) {
-    if (uid == 0u) return NULL;
-    for (int i = 0; i < HLE_MAX_MEMORY_BLOCKS; i++)
-        if (s_memory_blocks[i].uid == uid) return &s_memory_blocks[i];
-    return NULL;
-}
-
 /* sceKernelAllocMemoryBlock(name, type, size, SceKernelMemoryBlockAllocOption *opt): a block of
  * the main user partition. Measured on a PSP by pspautotests tests/sysmem/memblock.expected
  * (2ed7c9c5): type 0 and 1 allocate; -1, 2..5 and every larger type return 0x800200D8; size 0 and
@@ -257,42 +248,22 @@ static uint32_t h_AllocMemoryBlock(CpuState *s) {
     if (!A0) return HLE_KERNEL_ERROR_ERROR;
     if (size == 0u || size > UINT32_MAX - 0xffu)
         return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
-    int slot = -1;
-    for (int i = 0; i < HLE_MAX_MEMORY_BLOCKS; i++) {
-        if (s_memory_blocks[i].uid == 0u) { slot = i; break; }
-    }
-    if (slot < 0 || !partition_block_record_free())
+    if (!partition_block_record_free())
         return memory_block_records_full_stop("sceKernelAllocMemoryBlock");
-    uint32_t backing_uid = kind == 1u ? alloc_block_high(size) : alloc_block(size);
-    if (backing_uid == 0xffffffffu) return HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
-    uint32_t uid = sr_alloc_uid();
-    s_memory_blocks[slot].uid = uid;
-    s_memory_blocks[slot].backing_uid = backing_uid;
-    return uid;
+    uint32_t uid = kind == 1u ? alloc_block_high(size) : alloc_block(size);
+    return uid == 0xffffffffu ? HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED : uid;
 }
 
 static uint32_t h_GetMemoryBlockAddr(CpuState *s) {
-    (void)s;
-    HleMemoryBlock *block = memory_block_find(A0);
-    if (!block) return HLE_KERNEL_ERROR_UNKNOWN_UID;
     if (!A1 || !sr_guest_span_writable(A1, 4u))
         return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
-    uint32_t addr = block_addr(block->backing_uid);
-    if (addr == 0u) return HLE_KERNEL_ERROR_UNKNOWN_UID;
-    MEM_W32(A1, addr);
+    /* uOFW sceKernelGetMemoryBlockAddr writes GetBlockHeadAddr even after a free. */
+    MEM_W32(A1, block_addr(A0));
     return 0;
 }
 
 static uint32_t h_FreeMemoryBlock(CpuState *s) {
-    (void)s;
-    HleMemoryBlock *block = memory_block_find(A0);
-    if (!block) return HLE_KERNEL_ERROR_UNKNOWN_UID;
-    uint32_t result = free_block(block->backing_uid);
-    if (result == 0u) {
-        block->uid = 0u;
-        block->backing_uid = 0u;
-    }
-    return result;
+    return free_block(A0);
 }
 
 /* The free bytes above the bump pointer. A block takes whole 256-byte slots, so the count starts at
@@ -2025,7 +1996,6 @@ int sr_hle_test_pool_pointers_loaded(void) {
 #endif
 
 void hle_pool_state_walk(SrStateIo *io) {
-    SR_STATE_FIELD(io, s_memory_blocks);
     uint64_t fpls = fpl_slot_count(), vpls = vpl_slot_count();
     SR_STATE_FIELD(io, fpls);
     SR_STATE_FIELD(io, vpls);

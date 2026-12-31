@@ -142,10 +142,6 @@ _Static_assert(HLE_MAX_PARTITION_BLOCKS <= SR_SCHED_ARENA_HIGH_BLOCK_MAX,
 /* 1 when the partition can record one more block (hle.c). */
 int partition_block_record_free(void);
 
-typedef struct { uint32_t uid, backing_uid; } HleMemoryBlock;
-/* Every memory block holds a partition block, so this table never fills before that one. */
-#define HLE_MAX_MEMORY_BLOCKS HLE_MAX_PARTITION_BLOCKS
-
 /* Free list for partition memory reuse. Real PSP firmware (SysMem) keeps partition
  * blocks sorted by address and uses First-Fit from the bottom (PSP_SMEM_Low)
  * coalescing adjacent free blocks on release.
@@ -746,15 +742,14 @@ enum { MEMSTICK_CALLBACK_MAX = 32 };
  * so no game relies on the output.
  *
  * Other assumptions, not measured:
- *   - The limit above 64 timers and the no-slot CreateVTimer error are unmeasured.
+ *   - The limit above 1024 timers and the no-slot CreateVTimer error are unmeasured.
  *   - A size word of 0 writes nothing. That is the status-write rule the sema, event-flag and
  *     mailbox calls share, not a VTimer-specific citation.
  *
  * The Wide getter and the two time setters are below their own header, after GetVTimerTime; the
  * handler family is below its own header. */
-/* The PSP-3000 accepted 64 creates in a row without a refusal (PSP-HLE-VTIMER-003), so the table
- * holds 64 timers. What the console does past 64 is unmeasured. */
-#define VTIMER_MAX 64
+/* PSPAutotests tests/threads/vtimers/create.expected at e614d1e0 records 1024 live timers. */
+#define VTIMER_MAX 1024
 #define VTIMER_INFO_SIZE 0x48u        /* PSPSDK SceKernelVTimerInfo, 72 bytes */
 
 typedef struct {
@@ -1255,7 +1250,6 @@ uint32_t user_partition_size(void);
 uint32_t user_partition_top(void);
 uint32_t partition_gap_bytes(uint32_t *largest);
 extern int s_nblocks;
-extern HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 extern FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 extern int s_nfree_blocks;
 uint32_t alloc_block(uint32_t size);
