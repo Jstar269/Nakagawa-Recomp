@@ -1109,7 +1109,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                  NK_UI_SPACE_2)) {
                 nk_ui_eyebrow(ui, TITLE_ID_OFFER_HEADING, title->enhancement_released
                     ? NK_UI_STR(TITLE_TRY_ACE) : NK_UI_STR(TITLE_TRY_ACE_EXPERIMENTAL));
-                nk_ui_text_role(ui, TITLE_ID_OFFER_TEXT, NK_UI_STR(TITLE_ACE_OFFER),
+                nk_ui_text_role(ui, TITLE_ID_OFFER_TEXT,
+                                model->host == NK_HOST_ANDROID ? NK_UI_STR(TITLE_ACE_OFFER_ANDROID)
+                                                               : NK_UI_STR(TITLE_ACE_OFFER),
                                 NK_UI_TYPE_BODY_S, theme->paper);
                 NkUiFlowRow buttons;
                 const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
@@ -1694,7 +1696,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 if (title->enhancement_shown) {
                     nk_ui_text_role(ui, TITLE_ID_ENH_TEXT,
-                                    NK_UI_STR(TITLE_ENHANCEMENT_60HZ_DETAIL),
+                                    model->host == NK_HOST_ANDROID
+                                        ? NK_UI_STR(TITLE_ENHANCEMENT_60HZ_ANDROID)
+                                        : NK_UI_STR(TITLE_ENHANCEMENT_60HZ_DETAIL),
                                     NK_UI_TYPE_BODY_S, theme->paper);
                     if (title->enhancement_problem != NULL &&
                         title->enhancement_problem[0] != '\0') {

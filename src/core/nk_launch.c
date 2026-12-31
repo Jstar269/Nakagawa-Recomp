@@ -1473,18 +1473,17 @@ static bool launch_android_package(const char *inbox, const char *user_data_root
                                    const NkGameEntry *game, bool replace, char *reason,
                                    size_t reason_size) {
     if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
-        nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
+        nk_platform_path_is_device(game->iso_path) ||
+        !memchr(game->enhancement_package_id, '\0', sizeof(game->enhancement_package_id)) ||
         game->is_sample || game->is_showcase_package) {
         if (reason && reason_size) snprintf(reason, reason_size,
-            "ANDROID_IMPORT_NO_BUILD: An Android package requires a stock library disc with a valid "
+            "ANDROID_IMPORT_NO_BUILD: An Android package requires a library disc with a valid "
             "source path.");
         return false;
     }
-    return (replace ? nk_title_manifest_replace_android_package
-                    : nk_title_manifest_import_android_package)(
-        inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
-        game->selected_executable, game->disc_version, game->iso_path,
-        SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+    return nk_title_manifest_install_android_package(
+        inbox, user_data_root, game, SR_CPUSTATE_ABI_VERSION, nk_launch_android_declaration_problem,
+        replace, reason, reason_size);
 }
 
 bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
@@ -1575,6 +1574,47 @@ static bool launch_declaration_identities(
            launch_declaration_identity(game, sources, true, plus + 1, read_symbol_map, &out->companion);
 }
 
+static const char *launch_declaration_problem(const NkGameEntry *game,
+                                               const NkLaunchEnhancementSources *sources,
+                                               const NkRuntimePackageInfo *checked) {
+    const char *failure = NULL;
+    LaunchDeclarationIdentities current;
+    if (!checked->enhancement_declaration.fingerprint[0] ||
+        (strchr(game->enhancement_package_id, '+') &&
+         !checked->code_hook_declaration.fingerprint[0])) {
+        failure = "The enhanced runtime package predates declaration identity checks. "
+                  "Rebuild it from the library.";
+    } else if (!launch_declaration_identities(
+                   game, sources, !checked->enhancement_explicit_symbol_map, &current)) {
+        failure = "The selected Ace declaration or symbol map is unavailable or invalid. "
+                  "Check the inputs before rebuilding the enhanced package.";
+    } else if (strcmp(checked->enhancement_declaration.fingerprint, current.primary.fingerprint) != 0 ||
+               strcmp(checked->code_hook_declaration.fingerprint, current.companion.fingerprint) != 0) {
+        failure = "The selected Ace declaration changed. Rebuild the enhanced package "
+                  "from the library.";
+    } else if (strcmp(checked->enhancement_declaration.symbol_map_sha256,
+                      current.primary.symbol_map_sha256) != 0 ||
+               strcmp(checked->code_hook_declaration.symbol_map_sha256,
+                      current.companion.symbol_map_sha256) != 0) {
+        failure = "The selected Ace symbol map changed. Rebuild the enhanced package "
+                  "from the library.";
+    }
+    return failure;
+}
+
+const char *nk_launch_android_declaration_problem(const char *root, const NkGameEntry *game,
+                                                   const NkRuntimePackageInfo *info) {
+    if (!game->enhancement_package_id[0]) return NULL;
+    NkLaunchEnhancementSources sources = {0};
+    const char *shipped = getenv("NK_ANDROID_ENHANCEMENTS");
+    if (strlen(root) >= sizeof(sources.user_root) ||
+        (shipped && strlen(shipped) >= sizeof(sources.shipped_root)))
+        return "The Ace declaration path is too long.";
+    snprintf(sources.user_root, sizeof(sources.user_root), "%s", root);
+    if (shipped) snprintf(sources.shipped_root, sizeof(sources.shipped_root), "%s", shipped);
+    return launch_declaration_problem(game, &sources, info);
+}
+
 NkRuntimePackageStatus nk_launch_validate_runtime_package_for_launch(
     const char *user_data_root,
     const NkGameEntry *game,
@@ -1587,28 +1627,7 @@ NkRuntimePackageStatus nk_launch_validate_runtime_package_for_launch(
     NkRuntimePackageStatus status = nk_launch_validate_runtime_package(
         user_data_root, game, &checked, reason, reason_size);
     if (status == NK_RUNTIME_PACKAGE_OK && game->enhancement_package_id[0]) {
-        const char *failure = NULL;
-        LaunchDeclarationIdentities current;
-        if (!checked.enhancement_declaration.fingerprint[0] ||
-            (strchr(game->enhancement_package_id, '+') &&
-             !checked.code_hook_declaration.fingerprint[0])) {
-            failure = "The enhanced runtime package predates declaration identity checks. "
-                      "Rebuild it from the library.";
-        } else if (!launch_declaration_identities(
-                       game, sources, !checked.enhancement_explicit_symbol_map, &current)) {
-            failure = "The selected Ace declaration or symbol map is unavailable or invalid. "
-                      "Check the inputs before rebuilding the enhanced package.";
-        } else if (strcmp(checked.enhancement_declaration.fingerprint, current.primary.fingerprint) != 0 ||
-                   strcmp(checked.code_hook_declaration.fingerprint, current.companion.fingerprint) != 0) {
-            failure = "The selected Ace declaration changed. Rebuild the enhanced package "
-                      "from the library.";
-        } else if (strcmp(checked.enhancement_declaration.symbol_map_sha256,
-                          current.primary.symbol_map_sha256) != 0 ||
-                   strcmp(checked.code_hook_declaration.symbol_map_sha256,
-                          current.companion.symbol_map_sha256) != 0) {
-            failure = "The selected Ace symbol map changed. Rebuild the enhanced package "
-                      "from the library.";
-        }
+        const char *failure = launch_declaration_problem(game, sources, &checked);
         if (failure) {
             launch_error(reason, reason_size, failure);
             memset(&checked, 0, sizeof(checked));

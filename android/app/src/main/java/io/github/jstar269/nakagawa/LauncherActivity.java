@@ -1137,6 +1137,9 @@ public class LauncherActivity extends SDLActivity {
                 }
             });
         }
+        // Play mode and Import read the same declarations, even without a build toolchain.
+        NakagawaHost.setenv("NK_ANDROID_ENHANCEMENTS",
+                new File(NakagawaHost.appDir(this), "assets/enhancements").getAbsolutePath());
         File packageInbox = getExternalFilesDir("package-import");
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());

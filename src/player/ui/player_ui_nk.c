@@ -397,6 +397,7 @@ struct PlayerUiNk {
     char update_data_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
     char report_lines[PLAYER_UI_REPORT_LINES][112];
+    char report_log[PLAYER_UI_REPORT_LOG_LINES][PLAYER_LOG_REPORT_LINE_MAX];
     char update_notice[96];
     char pad_bindings[PLAYER_UI_CONTROLLER_CONTROLS][128];
     PlayerUiTouchEditor touch_editor;
@@ -565,6 +566,7 @@ struct PlayerUiNk {
     unsigned steam_art_screen;
     /* Build for Android (#3956): the title the dialog is for and the focus to give next
        frame. What it shows comes from app->android_export each frame. */
+    char android_title[sizeof(((GameRecord *)0)->title_name) + 128];
     NkUiId android_focus;
     PlayerAndroidExportState android_shown;  /* the state drawn last frame */
     bool android_more;                       /* the result card shows the export's folder */
@@ -1807,7 +1809,8 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 snprintf(player->enhanced_smooth_sentence,
                          sizeof(player->enhanced_smooth_sentence),
                          NK_UI_STR(ADAPTER_SMOOTH_AT_60_DESCRIPTION), row->value);
-                row->value = ENHANCED_SMOOTH_AT_60_VALUE;
+                row->value = player_ui_host() == NK_HOST_ANDROID ? NK_UI_STR(SETTINGS_OFF)
+                                                                : ENHANCED_SMOOTH_AT_60_VALUE;
                 row->sentence = player->enhanced_smooth_sentence;
                 /* The row marks what runs, Off; its sentence names the choice it keeps. */
                 row->selected_index = player_ui_enhanced_value_index(p, 0) + 1;
@@ -2663,10 +2666,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             const size_t count = player_dev_log_count(app);
             const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
             model.report_copied = report->copied;
+            model.report_line_count = 0u;
             for (size_t i = 0u; i < shown; ++i) {
-                model.report_lines[i] = player_dev_log_line(app, count - shown + i);
+                if (player_report_log_line(app, count - shown + i, player->report_log[i],
+                                           sizeof(player->report_log[i]))) {
+                    model.report_lines[model.report_line_count++] = player->report_log[i];
+                }
             }
-            model.report_line_count = model.report_file_total = shown;
+            model.report_file_total = model.report_line_count;
         }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         {
@@ -6685,7 +6692,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
                  ace && out->enhancement_on ? NK_UI_STR(ADAPTER_TITLE_LOGIC_60) : "",
                  ace && out->enhancement_on && count ? ", " : "",
                  count ? words : (ace && out->enhancement_on ? "" : NK_UI_STR(ADAPTER_TITLE_ALL_PARTS_OFF)),
-                 smooth_held ? NK_UI_STR(ADAPTER_TITLE_SMOOTH_HELD) : "",
+                 !smooth_held ? "" : player_ui_host() == NK_HOST_ANDROID
+                     ? NK_UI_STR(ADAPTER_TITLE_SMOOTH_HELD_ANDROID) : NK_UI_STR(ADAPTER_TITLE_SMOOTH_HELD),
                  cull_problem[0] ? NK_UI_STR(ADAPTER_TITLE_CULL_UNSUPPORTED) : "",
                  cull_problem);
         out->ace_line = player->ace_line;
@@ -9110,7 +9118,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                             player_app_set_title_60hz(app, index, true);
                         else
                             player_app_set_title_play_mode(app, index, PLAYER_PLAY_ACE);
-                        if (game->enhancement_package_id[0]) player->ace_build = *game;
+                        if (can_build && game->enhancement_package_id[0]) player->ace_build = *game;
                     }
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
@@ -9605,7 +9613,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const char *apk_path = export_state->apk_path;
             const char *apk_name;
             memset(&model, 0, sizeof(model));
-            model.title = app->games[index].title_name;
+            GameRecord target;
+            bool available = player_app_android_export_variant(app, index, &target);
+            const char *version = !available ? NK_UI_STR(ADAPTER_MODE_ACE)
+                : !target.enhancement_package_id[0] ? NK_UI_STR(SETTINGS_STANDARD)
+                : target.enhancement_hook_only ? NK_UI_STR(ADAPTER_QUEUE_CULL)
+                : strchr(target.enhancement_package_id, '+') ? NK_UI_STR(ADAPTER_QUEUE_BOTH)
+                : NK_UI_STR(ADAPTER_QUEUE_TIMING);
+            snprintf(player->android_title, sizeof(player->android_title), "%s - %s",
+                     version, app->games[index].title_name);
+            model.title = player->android_title;
             model.title_index = (size_t)index;
             const PlayerAndroidExportState shown = player_app_android_export_state_for(app, index);
             model.stage = player_ui_android_stage(app, index);
@@ -9641,6 +9658,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             } else if (player_app_android_export_blocked(app, index)) {
                 /* One build at a time: the PC build, or Android's for another game. */
                 model.blocked = NK_UI_STR(REMOVE_ANDROID_BUSY);
+            } else if (!available) {
+                model.blocked = player_app_title_60hz_blocked(app, index)
+                    ? NK_UI_STR(ADAPTER_TITLE_ENHANCEMENT_MISSING)
+                    : player_app_title_cull_problem(app, index);
+                if (!model.blocked[0]) model.blocked = NK_UI_STR(ADAPTER_PART_CULL_NOT_IN_GAME);
             }
             model.replaces_other_image = player_app_android_export_replaces_other_image(app, index);
             model.folder = export_state->folder;

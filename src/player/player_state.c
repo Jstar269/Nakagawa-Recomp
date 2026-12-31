@@ -5125,6 +5125,12 @@ bool player_app_set_launcher_theme(PlayerApp *app, const char *id) {
 bool player_app_shipped_enhancements_root(const PlayerApp *app, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
     out[0] = '\0';
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+        const char *folder = getenv("NK_ANDROID_ENHANCEMENTS");
+        if (!folder || !*folder || strlen(folder) >= out_size) return false;
+        memcpy(out, folder, strlen(folder) + 1u);
+        return true;
+    }
     /* The tree whose tools/nk_cli.py builds packages ships them: the same root a build uses. */
     char source[NK_MAX_PATH];
     char assets[NK_MAX_PATH];
@@ -5459,7 +5465,8 @@ bool player_app_title_60hz_blocked(const PlayerApp *app, int game_index) {
 bool player_app_title_60hz_released(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
-    return enhancement->available && enhancement->shipped && !enhancement->experimental;
+    return nk_platform_host_kind() != NK_HOST_ANDROID &&
+           enhancement->available && enhancement->shipped && !enhancement->experimental;
 }
 
 /* player_app_title_cull_on for the resolved play and its 60 FPS answer
@@ -8793,6 +8800,22 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     return true;
 }
 
+/* An interrupted removal can leave the import record without its package. */
+static bool player_removal_variant_record(const char *name, void *ctx) {
+    PlayerRemovalVariantScan *scan = ctx;
+    if (strncmp(name, scan->prefix, scan->prefix_length) != 0) return true;
+    const char *id = name + scan->prefix_length;
+    const char *ext = strrchr(id, '.');
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    if (!ext || strcmp(ext, ".json") != 0 || (size_t)(ext - id) >= sizeof(variant)) return true;
+    memcpy(variant, id, (size_t)(ext - id));
+    variant[ext - id] = '\0';
+    if (!nk_title_manifest_enhancement_variant_valid(variant)) return true;
+    scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
+                                  NULL, scan->build_root, "imported-packages", name, NULL) && scan->ok;
+    return true;
+}
+
 /* The copies of a package that builds left in packages/ when they were stopped while moving
    it into place (#5703): the folders named prefix (".<DISC>.staging-") and the eight characters
    Python's tempfile.mkdtemp ends a name with, which is how the builder names each one
@@ -8891,6 +8914,12 @@ bool player_app_list_game_removal(const PlayerApp *app, int game_index,
             scan.prefix_length = strlen(scan.prefix);
             if (nk_platform_dir_exists(packages_dir) &&
                 !nk_platform_list_dir(packages_dir, player_removal_variant_entry, &scan)) {
+                ok = false;
+            }
+            char records[NK_MAX_PATH];
+            if (!player_join_path(records, sizeof(records), build_root, "imported-packages") ||
+                (nk_platform_dir_exists(records) &&
+                 !nk_platform_list_files(records, player_removal_variant_record, &scan))) {
                 ok = false;
             }
             ok = scan.ok && ok;
@@ -10851,6 +10880,27 @@ static bool player_report_is_next_path(const char *start, const char *at) {
            (!isalnum((unsigned char)at[-1]) || player_redact_after_escape(start, at));
 }
 
+/* Where the profile name at `name` ends, in a match that began at p (report_bundle._profile_name). A
+   bracket ends it, unless it opens in the name and the folder goes on to its next slash: "Taylor
+   (Morgan)\Desktop". One right before that slash opens another path. A POSIX name can hold a
+   backslash, a Windows one only a JSON escape's. */
+static const char *player_report_profile_name_end(const char *p, const char *name, bool posix) {
+    for (int brackets = 1;; --brackets) {
+        const char *cur = name;
+        bool opened = false;
+        while (!player_report_is_next_path(p, cur)) {
+            size_t escaped = posix ? 0u : player_report_match_escaped_char(cur);
+            if (brackets && cur > name && *cur != '\0' && strchr("({[", *cur)) opened = true;
+            if (escaped == 0 && !player_report_is_profile_name_char(*cur, posix) &&
+                !(opened && *cur != '\0' && strchr("(){}[]", *cur)) &&
+                !player_report_is_apostrophe(cur)) break;
+            cur += escaped > 0 ? escaped : 1u;
+        }
+        if (!brackets || (cur > name && !strchr("({[", cur[-1]) &&
+                          (*cur == '/' || (!posix && *cur == '\\')))) return cur;
+    }
+}
+
 /* Matches report_bundle._USERS_DIR at p (case-insensitive). */
 static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
     const char *cur = p;
@@ -10891,12 +10941,7 @@ static size_t player_report_match_users_dir(const char *p, bool *is_generic_out)
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     const char *name_start = cur;
-    while (!player_report_is_next_path(p, cur)) {
-        size_t escaped = player_report_match_escaped_char(cur);
-        if (escaped == 0 && !player_report_is_profile_name_char(*cur, false) &&
-            !player_report_is_apostrophe(cur)) break;
-        cur += escaped > 0 ? escaped : 1u;
-    }
+    cur = player_report_profile_name_end(p, name_start, false);
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -10925,9 +10970,7 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
         return 0;
     }
     const char *name_start = cur;
-    while (!player_report_is_next_path(p, cur) &&
-           (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur)))
-        ++cur;
+    cur = player_report_profile_name_end(p, name_start, true);
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -10961,17 +11004,44 @@ static size_t player_report_match_unc_host(const char *p) {
     return share != NULL ? (size_t)(share - p) : 0;
 }
 
+/* Whether p goes on with the word before it. After a JSON-escaped line break or character it does
+   not (report_bundle._PATH_BOUNDARY). */
+static bool player_report_in_word(const char *start, const char *p) {
+    if (p == start || (p - start >= 6 && player_report_match_escaped_char(p - 6) > 0)) return false;
+    char prev = p[-1];
+    bool escaped_break = p - start >= 2 && p[-2] == '\\' && (prev == 'n' || prev == 'r' || prev == 't');
+    return !escaped_break && (isalnum((unsigned char)prev) || (prev != '\0' && strchr("_.\\-", prev)));
+}
+
+/* Whether a path on Android's shared storage starts at p (report_bundle._SHARED_STORAGE). This
+   app's own folder there, by the two application IDs of android/app/build.gradle.kts, is none. */
+static bool player_report_is_shared_storage(const char *start, const char *p) {
+    static const char app[] = "Android/data/io.github.jstar269.nakagawa";
+    if (player_report_in_word(start, p)) return false;
+    if (!strncmp(p, "/storage/emulated/", 18)) {
+        p += 18;
+        if (!isdigit((unsigned char)*p)) return false;
+        while (isdigit((unsigned char)*p)) ++p;
+    } else if (!strncmp(p, "/storage/", 9)) {
+        size_t card = strcspn(p + 9, "/:\"\r\n\t");
+        if (card == 0) return false;
+        p += 9 + card;
+    } else if (!strncmp(p, "/sdcard", 7)) {
+        p += 7;
+    } else {
+        return false;
+    }
+    if (*p++ != '/') return false;
+    if (strncmp(p, app, sizeof(app) - 1u) != 0) return true;
+    p += sizeof(app) - 1u;
+    if (!strncmp(p, ".nightly", 8)) p += 8;
+    return *p != '\0' && !strchr("/\"\r\n", *p);
+}
+
 /* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
 static size_t player_report_match_outside_start(const char *start, const char *p) {
     if (!strncmp(p, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1)) return sizeof(NK_DISC_DOCUMENT) - 1;
-    if (p > start) {
-        char prev = p[-1];
-        bool escaped_break = (p - start >= 2) && p[-2] == '\\' &&
-                             (prev == 'n' || prev == 'r' || prev == 't');
-        bool word_before = isalnum((unsigned char)prev) || prev == '_' ||
-                           prev == '.' || prev == '\\' || prev == '-';
-        if (word_before && !escaped_break) return 0;
-    }
+    if (player_report_in_word(start, p)) return 0;
     const char *cur = p;
     size_t device = player_report_match_device_prefix(cur);
     if (device > 0 && isalpha((unsigned char)cur[device]) && cur[device + 1u] == ':') {
@@ -11036,15 +11106,22 @@ static size_t player_report_match_file_suffix(const char *p) {
 
 /* Where the outside path at p ends, its drive or server ending at `body`; the rule and its
    reasons are report_bundle._outside_path_end's. */
-static const char *player_report_outside_end(const char *p, const char *body) {
+static const char *player_report_outside_end(const char *start, const char *p, const char *body) {
     const char *end = body;
-    while (*end != '\0' && (strchr("\r\n\t\"'<>|*,;", *end) == NULL ||
-                            player_report_is_apostrophe(end))) {
+    while (*end) {
+        /* The log may already have replaced a folder's name with an identity marker. */
+        if (!strncmp(end, "<user>", 6) || !strncmp(end, "<host>", 6)) {
+            end += 6;
+            continue;
+        }
+        if (strchr("\r\n\t\"'<>|*,;", *end) && !player_report_is_apostrophe(end)) break;
         /* A question mark between backslashes is the next "\\?\", and a colon after a lone letter
-           and before a slash the next drive. */
+           (which can follow a JSON escape) and before a slash the next drive. */
         if (*end == '?' && (end[-1] != '\\' || end[1] != '\\')) break;
-        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && !isalnum((unsigned char)end[-2]) &&
-                             player_report_is_sep(end[1]))) break;
+        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && player_report_is_sep(end[1]) &&
+                             (!isalnum((unsigned char)end[-2]) ||
+                              (end - p >= 3 && end[-3] == '\\' && strchr("nrt", end[-2]) != NULL) ||
+                              (end - p >= 7 && player_report_match_escaped_char(end - 7) > 0)))) break;
         ++end;
     }
     const char *line_end = end + strcspn(end, "\r\n\"");
@@ -11063,9 +11140,17 @@ static const char *player_report_outside_end(const char *p, const char *body) {
             ++doubled;
             continue;
         }
-        if ((*q == '"' && doubled > 0) ||
-            ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u)) end = line_end = q - 1;
+        if (player_report_match_escaped_char(q - 1) > 0) continue; /* "\\u00fc" in a folder's name */
+        if ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u) end = line_end = q - 1;
         break;
+    }
+    if (*end == '"') {
+        size_t run = 0;
+        while (end - run > p && end[-1 - (ptrdiff_t)run] == '\\') ++run;
+        /* After a drive alone the backslash is the drive's, unless the quote before it is escaped too. Then
+           this is a drive without a folder, which is no path, and the end is before `body`. */
+        if (run % 2u == 1u && (doubled > 0 || run > 1u || end[-2] != ':' ||
+                               (p - start >= 2 && p[-1] == '"' && p[-2] == '\\'))) line_end = --end;
     }
     const char *file_end = NULL;
     for (const char *q = body; q < end; ++q) {
@@ -11100,11 +11185,14 @@ static void player_report_redact_home(const char *in, const char *home, char *ou
 
 /* "~" for the user folder that ends at `end`, and the space or "=" its match ends in: no folder name
    does, so it parts the folder from the next path. Without it, a share there would touch the "~" and
-   look like a JSON-escaped folder below it (users_dir in report_bundle.redact_text). */
+   look like a JSON-escaped folder below it. A backslash at the end belongs to an escaped quote
+   (users_dir in report_bundle.redact_text). */
 static bool player_report_append_home(char *out, size_t out_size, size_t *used, const char *end) {
-    const char shown[2] = {'~', end[-1]};
-    return player_report_buf_append(out, out_size, used, shown,
-                                    end[-1] == ' ' || end[-1] == '=' ? 2u : 1u);
+    size_t kept = end[-1] == ' ' || end[-1] == '=' ? 1u : 0u;
+    if (kept == 0)
+        while (end[-1 - (ptrdiff_t)kept] == '\\') ++kept;
+    return player_report_buf_append(out, out_size, used, "~", 1u) &&
+           player_report_buf_append(out, out_size, used, end - kept, kept);
 }
 
 static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
@@ -11151,6 +11239,47 @@ static void player_report_redact_posix_home(const char *in, char *out, size_t ou
     out[used] = '\0';
 }
 
+/* report_bundle._shared_storage: a line or quoted text is hidden from such a path on, since a
+   folder's name can hold nearly any character. It starts at a drive or share before it, which can
+   have a folder of that name. A reason after a file ("x.iso: no space") stays. */
+static void player_report_redact_shared_storage(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    if (out_size == 0) return;
+    for (const char *p = in; *p != '\0';) {
+        const char *end = p + strcspn(p, "\"\r\n");
+        const char *path = p;
+        while (path < end && !player_report_is_shared_storage(in, path)) ++path;
+        if (path < end) {
+            const char *start = p;
+            while (start < path && player_report_match_outside_start(in, start) == 0) {
+                size_t below_len = player_report_match_below_home(start);
+                start += below_len > 0 ? below_len : 1u;
+            }
+            if (start < path) path = start;
+            const char *rest = NULL;
+            for (const char *q = path; q < end; ++q) {
+                size_t suffix = player_report_match_file_suffix(q);
+                if (suffix > 0) rest = q + suffix;
+            }
+            if (rest && (rest[0] != ':' || rest[1] != ' ')) rest = NULL;
+            for (const char *q = rest; q && q < end; ++q)
+                if (player_report_is_sep(*q)) {
+                    rest = NULL;
+                    break;
+                }
+            if (!rest)
+                for (rest = end; rest[-1] == '\\'; --rest) {}   /* they belong to an escaped quote */
+            if (!player_report_buf_append(out, out_size, &used, p, (size_t)(path - p)) ||
+                !player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+            p = rest;
+        }
+        if (*end != '\0') ++end;
+        if (!player_report_buf_append(out, out_size, &used, p, (size_t)(end - p))) break;
+        p = end;
+    }
+    out[used] = '\0';
+}
+
 static void player_report_redact_outside_paths(const char *in, char *out, size_t out_size) {
     size_t used = 0;
     const char *p = in;
@@ -11171,7 +11300,15 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
                 p += shape_len;
                 continue;
             }
-            const char *end = player_report_outside_end(p, p + start_len);
+            const char *end = player_report_outside_end(in, p, p + start_len);
+            /* A drive, or a server in JSON, with no slash after it is no path in a plain line either. After
+               a server that isn't JSON-escaped, the backslash was the slash. */
+            if (end < p + start_len && !player_report_is_sep(end[-1]) &&
+                (*p != '\\' || strncmp(p, "\\\\\\\\", 4) == 0)) {
+                if (!player_report_buf_append(out, out_size, &used, p, start_len)) break;
+                p += start_len;
+                continue;
+            }
             if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
             p = end;
             continue;
@@ -11213,9 +11350,10 @@ static void player_report_redact_onedrive(const char *in, char *out, size_t out_
 /* Copy details and the report link share one redaction, following the report ZIP's
    order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
    "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
-   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
-   UNC path as "<path>", the company in a One Drive folder's name too, then the account name as a
-   whole word as "<user>", then the machine name as a whole word as "<host>". */
+   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/,
+   Android shared storage or UNC path as "<path>", the company in a One Drive folder's
+   name too, then the account name as a whole word as "<user>", then the machine name
+   as a whole word as "<host>". */
 static bool player_report_redact(const char *in, const char *profile, const char *user,
                                  const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -11239,15 +11377,19 @@ static bool player_report_redact(const char *in, const char *profile, const char
     const int longer = homes.length[1] > homes.length[0];
     player_report_redact_home(buf_b, homes.length[longer] ? homes.text[longer] : NULL, buf_a, cap);
     player_report_redact_home(buf_a, homes.length[!longer] ? homes.text[!longer] : NULL, buf_b, cap);
-    player_report_redact_users_dir(buf_b, buf_a, cap);
-    player_report_redact_posix_home(buf_a, buf_b, cap);
+    /* Before Users can turn a folder on shared storage into "~". */
+    player_report_redact_shared_storage(buf_b, buf_a, cap);
+    player_report_redact_users_dir(buf_a, buf_b, cap);
+    player_report_redact_posix_home(buf_b, buf_a, cap);
+    /* Again, as "~" ends the word that a profile folder's name was. */
+    player_report_redact_shared_storage(buf_a, buf_b, cap);
     player_report_redact_outside_paths(buf_b, buf_a, cap);
     player_report_redact_onedrive(buf_a, buf_b, cap);
     (void)player_dev_log_redact(buf_b, NULL, user, buf_a, cap);
-    (void)player_redact_whole_word(buf_a, host, "<host>", out, out_size);
+    bool fits = player_redact_whole_word(buf_a, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
-    return true;
+    return fits;
 }
 
 /* The report being written: each quoted value is redacted on its own, so the report's own
@@ -11448,24 +11590,39 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     return strlen(out);
 }
 
+bool player_report_log_line(const PlayerApp *app, size_t index, char *out, size_t out_size) {
+    PlayerUserIdentity identity;
+    const char *profile, *user, *host;
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    return index < player_dev_log_count(app) &&
+           player_report_redact(player_dev_log_line(app, index), profile, user, host, out, out_size);
+}
+
 size_t player_app_format_log_report(const PlayerApp *app, const char *version,
                                     char *out, size_t out_size) {
+    static const char heading[] = "Latest log lines:\n";
     size_t used = player_app_format_error_report(app, version, out, out_size);
     const size_t count = player_dev_log_count(app);
-    size_t first = count, room;
-    if (used == 0u || count == 0u) return used;
-    player_report_append(out, out_size, &used, "", "Latest log lines:");
-    room = out_size - used - 1u;
-    while (first > 0u && count - first < PLAYER_LOG_REPORT_LINES) {
-        const size_t length = strlen(player_dev_log_line(app, first - 1u)) + 3u;
-        if (length > room) break;
-        room -= length;
-        --first;
+    if (!used || !count || out_size - used < sizeof(heading)) return used;
+
+    /* Build backwards in the spare room so each line is redacted just once. */
+    const size_t start = used + sizeof(heading) - 1u;
+    size_t first = out_size - 1u;
+    for (size_t i = 0; i < count && i < PLAYER_LOG_REPORT_LINES; ++i) {
+        char shown[PLAYER_LOG_REPORT_LINE_MAX];
+        if (!player_report_log_line(app, count - 1u - i, shown, sizeof(shown))) break;
+        size_t length = strlen(shown);
+        if (length + 3u > first - start) break;
+        first -= length + 3u;
+        memcpy(out + first, "  ", 2u);
+        memcpy(out + first + 2u, shown, length);
+        out[first + 2u + length] = '\n';
     }
-    for (; first < count; ++first) {
-        player_report_append(out, out_size, &used, "  ", player_dev_log_line(app, first));
-    }
-    return used;
+    if (first == out_size - 1u) return used;
+    memcpy(out + used, heading, sizeof(heading) - 1u);
+    out[out_size - 1u] = '\0';
+    memmove(out + start, out + first, out_size - first);
+    return start + (out_size - first - 1u);
 }
 
 /* ---- Report this game -------------------------------------------------------
@@ -12680,14 +12837,19 @@ static const char *player_android_inbox_folder(void) {
     return nk_platform_android_package_inbox();
 }
 
+static bool player_game_takes_android_package(const GameRecord *game) {
+    char name[NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
+    return game && !game->is_sample && !player_game_is_showcase(game) &&
+           game->iso_path[0] && !nk_platform_path_is_device(game->iso_path) &&
+           nk_launch_package_dir_name(game, name, sizeof(name));
+}
+
 static const char *player_android_package_inbox(const char *root, const GameRecord *game) {
-    if (!root || !game ||
-        game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
-        game->enhancement_package_id[0]) return NULL;
+    if (!root || !player_game_takes_android_package(game)) return NULL;
     const char *inbox = player_android_inbox_folder();
     char disc[PLAYER_DISC_ID_KEY_LEN];
     if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
-        !nk_title_manifest_no_package(root, disc)) return NULL;
+        !nk_title_manifest_no_variant(root, disc, game->enhancement_package_id)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
@@ -12706,14 +12868,6 @@ static bool player_app_android_package_idle(const PlayerApp *app, int index) {
 
 bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
     return player_app_android_package_idle(app, index) && player_android_inbox_folder();
-}
-
-/* A game whose package the user copies over: not a demo or an enhancement's entry, and its
-   disc image is a file. */
-static bool player_game_takes_android_package(const GameRecord *game) {
-    return game && !game->is_sample && !player_game_is_showcase(game) &&
-           game->iso_path[0] && !game->enhancement_package_id[0] &&
-           !nk_platform_path_is_device(game->iso_path);
 }
 
 bool player_app_android_file_can_replace(const PlayerApp *app, int index) {
@@ -12884,8 +13038,7 @@ NkAndroidInboxComparison player_android_package_recheck(
     memset(out, 0, sizeof(*out));
     if (!inbox || !root || !player_game_takes_android_package(game)) return NK_ANDROID_INBOX_NONE;
     NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
-        inbox, root, game->disc_id, game->title_id, game->is_experimental,
-        game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
+        inbox, root, game, SR_CPUSTATE_ABI_VERSION, nk_launch_android_declaration_problem,
         cancel, rechecking, cancel_user, previous, out);
     out->library_shared = false;
     if (!player_android_inbox_offers(out)) return result;
@@ -16303,7 +16456,6 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     if (game_index < 0 || game_index >= app->game_count) return false;
-    /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
     bool pinned = entry && entry->pinned;
     if (pinned && !player_rebuild_target(app, game_index, entry->variant, &target)) {
@@ -16311,7 +16463,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                      "This build is no longer available.");
         return false;
     }
-    if (!android_apk && !pinned && player_app_title_60hz_blocked(app, game_index)) {
+    if (!pinned && player_app_title_60hz_blocked(app, game_index)) {
         player_app_set_error(
             app, "ENHANCEMENT_UNAVAILABLE", "60 FPS enhancement unavailable",
             "60 FPS game logic is on for this game, but its enhancement package is missing "
@@ -16321,6 +16473,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     const GameRecord *game = &app->games[game_index];
+    if (android_apk && !pinned && !player_app_android_export_variant(app, game_index, &target)) {
+        player_app_set_build_refusal(app, game, false, NK_UI_STR(ADAPTER_TITLE_ENHANCEMENT_MISSING));
+        return false;
+    }
     const bool wait = !android_apk && !checked && player_build_needs_disc_check(app, game, entry);
     if (checked ? !checked->preflight.passed
                 : !wait && !player_app_build_package_preflight(app, game_index, true)) {
@@ -16340,10 +16496,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
     if (!android_apk && !from_queue && !pinned) player_added_game_forget(app, game_index);
-    player_build_session_open(app, game, pinned ? &target : game, pinned && !from_queue);
+    player_build_session_open(app, game, pinned || android_apk ? &target : game, pinned && !from_queue);
     if (android_apk) {
-        app->build_session.enhancement_package_id[0] = '\0';
-        app->build_session.enhancement_hook_only = false;
+        snprintf(app->android_export.variant, sizeof(app->android_export.variant), "%s",
+                 target.enhancement_package_id);
         snprintf(app->build_session.android_apk_path,
                  sizeof(app->build_session.android_apk_path), "%s", android_apk);
     }
@@ -16626,6 +16782,20 @@ bool player_app_can_build_for_android(const PlayerApp *app, int game_index) {
     return player_app_can_build_for_android_on(app, game_index, nk_platform_host_kind());
 }
 
+bool player_app_android_export_variant(const PlayerApp *app, int index, GameRecord *target) {
+    if (!app || !target || index < 0 || index >= app->game_count) return false;
+    *target = app->games[index];
+    int parts = (player_app_title_60hz_on(app, index) ? 1 : 0) |
+                (player_app_title_cull_on(app, index) ? 2 : 0);
+    return player_build_variant(&app->title_enhancements[index], parts, target);
+}
+
+static bool player_android_export_matches_mode(const PlayerApp *app, int index) {
+    GameRecord target;
+    return player_app_android_export_variant(app, index, &target) &&
+           !strcmp(app->android_export.variant, target.enhancement_package_id);
+}
+
 /* Whether android_export is games[game_index]'s: its disc ID and its image, so another
    image with the same disc ID is not taken for it. */
 static bool player_android_export_is_for(const PlayerApp *app, int game_index) {
@@ -16637,7 +16807,8 @@ static bool player_android_export_is_for(const PlayerApp *app, int game_index) {
 
 PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *app,
                                                              int game_index) {
-    if (!app || !player_android_export_is_for(app, game_index)) {
+    if (!app || !player_android_export_is_for(app, game_index) ||
+        !player_android_export_matches_mode(app, game_index)) {
         return PLAYER_ANDROID_EXPORT_IDLE;
     }
     if (app->android_export.state == PLAYER_ANDROID_EXPORT_BUILDING) {
@@ -16652,6 +16823,7 @@ bool player_app_android_export_replaces_other_image(const PlayerApp *app, int ga
     return app && game_index >= 0 && game_index < app->game_count &&
            app->android_export.state == PLAYER_ANDROID_EXPORT_READY &&
            strcmp(app->android_export.disc_id, app->games[game_index].disc_id) == 0 &&
+           player_android_export_matches_mode(app, game_index) &&
            !player_android_export_is_for(app, game_index);
 }
 
@@ -16666,7 +16838,7 @@ void player_app_android_export_leave_ndk(PlayerApp *app) {
     }
 }
 
-bool player_app_start_android_export(PlayerApp *app, int game_index) {
+static bool player_start_android_export(PlayerApp *app, int game_index, PlayerRebuildEntry *target) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !app->android_export.apk_path[0] || app->build_session.is_building ||
         /* android_export can hold what that download is for: nothing here may change it. */
@@ -16685,7 +16857,7 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     export_state->log_file_path[0] = '\0';
     export_state->resume_after_tools = false;
     /* The dialog shows the build, so the build card does not open. */
-    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL,
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, target,
                                              false, NULL) ||
         !app->build_session.is_building) {
         return false;
@@ -16697,6 +16869,10 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     return true;
 }
 
+bool player_app_start_android_export(PlayerApp *app, int game_index) {
+    return player_start_android_export(app, game_index, NULL);
+}
+
 bool player_app_build_session_is_android_export(const PlayerApp *app) {
     return app && app->build_session.android_apk_path[0] != '\0' &&
            !player_app_build_session_is_prerequisite_fetch(app);
@@ -16706,7 +16882,7 @@ bool player_app_build_session_is_android_export(const PlayerApp *app) {
 static const char *const k_android_export_codes[] = {
     "ANDROID_NDK_MISSING", "ANDROID_NDK_UNUSABLE", "ANDROID_APK_REQUIRED",
     "ANDROID_APK_UNUSABLE", "ANDROID_APK_UNREADABLE", "ANDROID_SDL3_HEADERS_MISSING",
-    "ANDROID_EXPORT_STOCK_ONLY", "ANDROID_MODULE_NAME_TOO_LONG"
+    "ANDROID_MODULE_NAME_TOO_LONG"
 };
 
 const char *player_android_export_code(const char *message, const char **rest) {
@@ -16738,6 +16914,7 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
     PlayerAndroidExport *export_state = &app->android_export;
     snprintf(export_state->disc_id, sizeof(export_state->disc_id), "%s", session->disc_id);
     snprintf(export_state->iso_path, sizeof(export_state->iso_path), "%s", session->iso_path);
+    snprintf(export_state->variant, sizeof(export_state->variant), "%s", session->enhancement_package_id);
     export_state->session_generation = session->session_generation;
     snprintf(export_state->log_file_path, sizeof(export_state->log_file_path), "%s",
              session->log_file_path);
@@ -16748,10 +16925,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
         char root[NK_MAX_PATH];
         const char separator = nk_platform_path_separator();
         int written = -1;
-        if (player_app_data_root(app, root, sizeof(root))) {
+        char name[NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
+        if (player_app_data_root(app, root, sizeof(root)) &&
+            nk_title_manifest_package_dir_name(session->disc_id, session->enhancement_package_id,
+                                                name, sizeof(name))) {
             written = snprintf(export_state->folder, sizeof(export_state->folder),
                                "%s%cexports%candroid%c%s", root, separator, separator,
-                               separator, session->disc_id);
+                               separator, name);
         }
         if (written < 0 || (size_t)written >= sizeof(export_state->folder)) {
             export_state->folder[0] = '\0';
@@ -17497,7 +17677,11 @@ static bool player_prereq_resume_build(PlayerApp *app) {
         if (app->active_view == VIEW_PREREQ_PROGRESS || app->active_view == VIEW_PREREQ_CONSENT) {
             app->active_view = VIEW_LIBRARY;
         }
-        return player_app_start_android_export(app, game_index);
+        /* Play mode may have changed while the tools were downloading. */
+        PlayerRebuildEntry target = {0};
+        target.pinned = true;
+        snprintf(target.variant, sizeof(target.variant), "%s", app->android_export.variant);
+        return player_start_android_export(app, game_index, &target);
     }
     /* The queue's build when its entry waits on this fetch with no build yet. A pending
        entry for the same game can still be built from its own page, and stays the person's. */
